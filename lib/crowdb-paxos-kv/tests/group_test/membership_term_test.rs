@@ -26,7 +26,7 @@ use crowdb_paxos_kv::cluster::group_election::LeaderElection;
 use crowdb_paxos_kv::cluster::local_replica::{PxLocalReplica, PxLocalReplicaRole};
 use crowdb_paxos_kv::cluster::px_kv_store::PxKvStore;
 use crowdb_paxos_kv::cluster::remote_replica::PxRemoteReplica;
-use crowdb_paxos_kv::cluster::replica::{ReplicaClient, VoteRequestPayload};
+use crowdb_paxos_kv::cluster::replica::{HeartbeatRequestPayload, ReplicaClient, VoteRequestPayload};
 use crowdb_paxos_kv::cluster::PaxosKvServer;
 use crowdb_paxos_kv::common::config::PxElectionConfig;
 use crowdb_paxos_kv::paxos::roles::{PxAcceptReply, PxBallot, PxLogEntry};
@@ -286,6 +286,77 @@ async fn a_vote_is_given_only_in_the_candidates_membership_epoch() {
             .granted
     );
     assert_eq!(voter.local_replica().voted_for(), Some(1));
+    cluster.shutdown().await;
+}
+
+/// A heartbeat carries no membership epoch. A member that has not installed
+/// the next epoch takes that epoch's term from the heartbeat of its leader
+/// and stays in its own epoch. A vote it then gives in its own epoch is not
+/// forgotten when it installs: its term is already at the next epoch's, so
+/// the install does not start a new term. A candidate of the next epoch
+/// gets its vote only in a later term, and so two configurations that
+/// share this member never elect two leaders in one term.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vote_given_under_the_next_epochs_term_is_kept_through_the_install() {
+    let cluster = start_cluster_without_drivers(&[1, 2, 3]).await;
+    let (one, two) = (&cluster.nodes()[0], &cluster.nodes()[1]);
+    let members = members_of(&cluster.nodes().iter().collect::<Vec<_>>());
+    install(one, 1, &members);
+    let term = membership_epoch_floor(1) + 1;
+    lead(one, term);
+    let leader = one.get_group(1).unwrap();
+    let heartbeat = HeartbeatRequestPayload {
+        term,
+        leader_id: 1,
+        prev_log_slot: 0,
+        prev_log_term: 0,
+        committed_safe_slot: 0,
+        lease_grant_until_ms_mono: 0,
+        t_send_ms_mono: 0,
+        gc_before_slot: 0,
+        gc_membership_epoch: 1,
+    };
+    let reply = leader
+        .get_remote_replica(2)
+        .unwrap()
+        .send_heartbeat(heartbeat, 1)
+        .await
+        .expect("heartbeat reply");
+    assert!(reply.success);
+    let voter = two.get_group(1).unwrap();
+    assert_eq!(voter.membership_epoch(), 0);
+    assert_eq!(voter.local_replica().current_term(), term);
+
+    // Replica 3, in the member's epoch, asks for its vote in the next term.
+    voter.local_replica().clear_vote_lockout();
+    let asked = VoteRequestPayload {
+        term: term + 1,
+        candidate_id: 3,
+        accepted_log_tip_slot: 0,
+        accepted_log_tip_term: 0,
+        membership_epoch: 0,
+    };
+    let third = cluster.nodes()[2].get_group(1).unwrap();
+    let to_voter = third.get_remote_replica(2).unwrap();
+    assert!(to_voter.send_request_vote(asked, 1).await.expect("vote").granted);
+
+    install(two, 1, &members);
+    let voter = two.get_group(1).unwrap();
+    assert_eq!(voter.local_replica().current_term(), term + 1);
+    assert_eq!(voter.local_replica().voted_for(), Some(3));
+    voter.local_replica().clear_vote_lockout();
+    let to_voter = leader.get_remote_replica(2).unwrap();
+    let again = VoteRequestPayload {
+        candidate_id: 1,
+        membership_epoch: 1,
+        ..asked
+    };
+    assert!(!to_voter.send_request_vote(again, 1).await.expect("vote").granted);
+    let later = VoteRequestPayload {
+        term: term + 2,
+        ..again
+    };
+    assert!(to_voter.send_request_vote(later, 1).await.expect("vote").granted);
     cluster.shutdown().await;
 }
 

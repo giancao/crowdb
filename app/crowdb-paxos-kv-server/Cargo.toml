@@ -123,3 +123,7 @@ path = "tests/engine_resource_metrics_test.rs"
 [[test]]
 name = "runtime_shutdown_test"
 path = "tests/runtime_shutdown_test.rs"
+
+[[test]]
+name = "damaged_group_test"
+path = "tests/damaged_group_test.rs"

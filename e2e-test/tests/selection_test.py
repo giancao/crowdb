@@ -50,7 +50,7 @@ class SelectionTest(unittest.TestCase):
 
     def test_console_operations_combines_host_client_scopes(self):
         cases = json.loads(self.invoke("--list", "--scope", "console.operations"))
-        self.assertEqual(len(cases), 154)
+        self.assertEqual(len(cases), 168)
         self.assertEqual(sum(case["scope"] == "console.managed" for case in cases), 2)
         exact = json.loads(self.invoke("--list", "--scope", "console.operations", "--case", cases[0]["case"]))
         self.assertEqual(exact, [cases[0]])
@@ -111,9 +111,16 @@ class SelectionTest(unittest.TestCase):
                           ["dataset.http", "dataset.http", "dataset.http", "dataset.sdk", "dataset.sdk"])
         self.assertTrue(all(case["nodes"] == 13 for case in dataset))
         console = json.loads(self.invoke("--list", "--layer", "console"))
-        self.assertEqual(len(console), 154)
+        self.assertEqual(len(console), 168)
         wal_nodes = {"remove_leader_from_five_node_group_elects_new_leader": 6,
-                     "remove_unreachable_leader_retains_group0_membership": 6, "replica_add_remove_wires_peers_bidirectionally": 3, "restart_3node_1group": 4, "restart_5node_1group": 6,
+                     "quorum_grows_and_shrinks_while_the_group_is_written": 6,
+                     "group_zero_loses_and_gains_a_member": 5,
+                     "an_operation_goes_on_without_the_console_that_submitted_it": 4,
+                     "an_addition_is_completed_when_the_leader_of_group_zero_stops": 6,
+                     "an_addition_waits_for_group_zero_and_its_group_does_not": 6,
+                     "a_member_whose_node_stopped_is_removed_and_the_group_gets_another": 5,
+                     "a_change_that_waits_for_a_frozen_node_is_completed_without_it": 5,
+                     "remove_unreachable_leader_retains_group0_membership": 6, "replica_add_remove_wires_peers_bidirectionally": 3, "damaged_replica_is_reported_and_replaced": 4, "damaged_replica_is_replaced_while_the_group_is_written": 4, "damaged_replica_is_deleted_and_a_replica_added_back": 4, "add_replica_finishes_a_replacement_stopped_after_its_first_step": 4, "add_replica_completes_while_the_group_is_written": 4, "a_replica_left_catching_up_is_deleted_and_its_node_gets_a_replica": 3, "an_addition_that_fails_after_it_started_is_reported_by_the_group": 4, "restart_3node_1group": 4, "restart_5node_1group": 6,
                      "restart_5node_2group": 6, "restart_6node_2group_overlap": 7}
         for case in console:
             if case["case"] == "console::cli_container::pending_free_accounting":

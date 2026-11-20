@@ -31,6 +31,9 @@ pub struct PxResolveQueryReply {
     pub highest_accepted_slot: SlotIndex,
     /// The slots of the range that hold an accepted proposal, in slot order.
     pub slots: Vec<PxResolveSlot>,
+    /// Bytes of journal the member holds in segments that may carry slots
+    /// at or above the first slot asked for. 0 unless the query asked.
+    pub journal_bytes: u64,
 }
 
 impl PxResolveQueryReply {

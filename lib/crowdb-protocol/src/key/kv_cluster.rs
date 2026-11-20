@@ -130,6 +130,78 @@ impl TextKey for KvGroupMembersKey {
     }
 }
 
+// ── KvGroupOperationKey ─────────────────────────────────────────
+
+/// The membership operation of one store/group: the one in progress, or
+/// the last that ended.
+/// Text path: `/kv/operation/<store_id>/<group_id>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct KvGroupOperationKey {
+    pub store_id: StoreId,
+    pub group_id: GroupId,
+}
+
+impl KvGroupOperationKey {
+    #[must_use]
+    pub fn prefix_all() -> String {
+        "/kv/operation/".to_string()
+    }
+}
+
+impl TextKey for KvGroupOperationKey {
+    const PATH_MAGIC: &'static str = "/kv";
+    const PATH_TYPE: &'static str = "operation";
+
+    fn encode_to_path(&self, out: &mut String) {
+        encode_path_header(out, Self::PATH_MAGIC, Self::PATH_TYPE);
+        encode_path_u64(out, self.store_id);
+        encode_path_u64(out, self.group_id);
+    }
+
+    fn decode_path(parts: &[&str]) -> Result<Self, KeyError> {
+        if parts.len() < 2 {
+            return Err(KeyError::ShortInput);
+        }
+        let store_id = decode_path_u64(parts[0])?;
+        let group_id = decode_path_u64(parts[1])?;
+        check_path_exact(parts, 2)?;
+        Ok(Self { store_id, group_id })
+    }
+}
+
+// ── KvNextReplicaKey ────────────────────────────────────────────
+
+/// The next replica id Group 0 gives out for one store/group. A replica
+/// that joins a group takes its id from here, so that two additions made
+/// at once never use one id.
+/// Text path: `/kv/next_replica/<store_id>/<group_id>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct KvNextReplicaKey {
+    pub store_id: StoreId,
+    pub group_id: GroupId,
+}
+
+impl TextKey for KvNextReplicaKey {
+    const PATH_MAGIC: &'static str = "/kv";
+    const PATH_TYPE: &'static str = "next_replica";
+
+    fn encode_to_path(&self, out: &mut String) {
+        encode_path_header(out, Self::PATH_MAGIC, Self::PATH_TYPE);
+        encode_path_u64(out, self.store_id);
+        encode_path_u64(out, self.group_id);
+    }
+
+    fn decode_path(parts: &[&str]) -> Result<Self, KeyError> {
+        if parts.len() < 2 {
+            return Err(KeyError::ShortInput);
+        }
+        let store_id = decode_path_u64(parts[0])?;
+        let group_id = decode_path_u64(parts[1])?;
+        check_path_exact(parts, 2)?;
+        Ok(Self { store_id, group_id })
+    }
+}
+
 // ── KvReplicaKey ────────────────────────────────────────────────
 
 /// Key for a KV-cluster replica record.

@@ -247,7 +247,7 @@ async fn main() {
     // - First-boot mode: no group 0 on disk. Use --stores/--groups CLI
     //   args (if given) to create stores; otherwise boot empty so the
     //   operator can call POST /system/init.
-    let mut local_groups =
+    let scanned =
         match crowdb_paxos_kv_server::recovery::restore::scan_local_groups(&registry.config.wal_root).await {
             Ok(groups) => groups,
             Err(error) => {
@@ -262,9 +262,22 @@ async fn main() {
     let cleanup_pending = mgmt::system_cleanup_pending(&registry.config.config_root)
         .await
         .expect("cannot inspect system cleanup fence");
-    if cleanup_pending {
-        local_groups.retain(|group| group.store_id != 0);
-    }
+    // Hold the journal directories against the node's group entries before
+    // anything is restored: a removal that did not complete is completed,
+    // and a replica whose journal is missing keeps the node from starting.
+    let local_groups = match crowdb_paxos_kv_server::recovery::restore::groups_to_restore(
+        &registry,
+        &scanned,
+        cleanup_pending,
+    )
+    .await
+    {
+        Ok(groups) => groups,
+        Err(error) => {
+            error!(%error, "local groups do not match the node's records; refusing to start");
+            std::process::exit(1);
+        }
+    };
     if local_groups.is_empty() {
         info!("first-boot mode: no group 0 on disk");
         if let Some(b) = bootstrap.as_ref().filter(|_| !cleanup_pending) {
@@ -290,12 +303,8 @@ async fn main() {
         if bootstrap.is_some() {
             warn!("restore mode: --stores/--groups ignored (local disk is the source of truth)");
         }
-        if let Err(error) = crowdb_paxos_kv_server::recovery::restore::load_local_groups(
-            &local_groups,
-            args.replica,
-            &registry,
-        )
-        .await
+        if let Err(error) =
+            crowdb_paxos_kv_server::recovery::restore::load_local_groups(&local_groups, &registry).await
         {
             error!(%error, "restore failed; refusing to continue with partial local state");
             std::process::exit(1);
@@ -364,6 +373,22 @@ async fn main() {
         None
     };
 
+    // The leader of Group 0 carries out the membership operations recorded
+    // in it. Every server runs the task; it works only while it leads. The
+    // consoles rely on it for every membership change, so it does not stop
+    // with the domain monitors.
+    let membership_operations = {
+        let mgmt_endpoint = args.management_advertise_addr.map_or_else(
+            || format!("http://{display_addr}"),
+            |address| format!("http://{}", SocketAddr::new(address, bound_mgmt_addr.port())),
+        );
+        crowdb_paxos_kv_server::background::membership_operations::spawn(
+            Arc::clone(&registry),
+            mgmt_endpoint,
+            args.group0_management_seeds.clone(),
+        )
+    };
+
     // Wire engine stats collector into the metrics runner, then start it.
     // The collector polls C++ engine counters via ct_get_stats each tick,
     // computes deltas, and inc_by()s on registered Rust counters so they
@@ -411,6 +436,8 @@ async fn main() {
         monitors.stop_and_wait().await;
         info!("domain monitor supervisor stopped");
     }
+    membership_operations.stop_and_wait().await;
+    info!("membership operations task stopped");
     graceful_shutdown(registry, member_routes, metrics_runner).await;
 }
 

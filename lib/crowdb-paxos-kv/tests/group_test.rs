@@ -65,6 +65,10 @@ mod election_interleaving;
 #[path = "group_test/learner_heartbeat_test.rs"]
 mod learner_heartbeat;
 
+#[cfg(feature = "test-util")]
+#[path = "group_test/learner_catch_up_test.rs"]
+mod learner_catch_up;
+
 #[path = "group_test/remote_error_test.rs"]
 mod remote_error;
 

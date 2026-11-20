@@ -18,6 +18,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crowdb_protocol::kv_membership::{ChangeStep, GroupOperation, GroupOperationKind, GroupOperationState};
 pub use crowdb_protocol::{common_type::DiskGroupId, GroupId, NodeId, RackId, ReplicaId, StoreId};
 
 use crate::snapshot::CrowdbTreeStatsSnapshot;
@@ -196,6 +197,146 @@ pub enum ReplicaState {
     Running,
     Draining,
     Failed,
+    /// The node found the replica's journal damaged and does not run it.
+    /// The replica answers no request until it is replaced.
+    Damaged,
+    /// The replica is joining the group: it does not vote yet and catches
+    /// up with the members. No membership record names it.
+    CatchingUp,
+}
+
+/// What kind of membership change a group undergoes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupChangeKind {
+    AddReplica,
+    ReplaceReplica,
+    RemoveReplica,
+}
+
+/// Where a membership change stands: one of its steps, or how it ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupChangeStep {
+    Preparing,
+    Removing,
+    Joining,
+    CatchingUp,
+    Promoting,
+    Done,
+    Failed,
+}
+
+impl GroupChangeStep {
+    /// Whether the change is still running.
+    #[must_use]
+    pub const fn in_progress(self) -> bool {
+        !matches!(self, Self::Done | Self::Failed)
+    }
+}
+
+impl From<ChangeStep> for GroupChangeStep {
+    fn from(step: ChangeStep) -> Self {
+        match step {
+            ChangeStep::Preparing => Self::Preparing,
+            ChangeStep::Removing => Self::Removing,
+            ChangeStep::Joining => Self::Joining,
+            ChangeStep::CatchingUp => Self::CatchingUp,
+            ChangeStep::Promoting => Self::Promoting,
+        }
+    }
+}
+
+/// The membership change of a group that is in progress, or the last one
+/// that ended. It is the operation Group 0 records for the group, which
+/// every console reads alike. Group 0 records none for its own members:
+/// that change is kept in the memory of the console that runs it, and a
+/// restart of the console forgets it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupChange {
+    /// The number of the operation among those of its group. Absent for a
+    /// change of Group 0 itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub state: GroupOperationState,
+    pub kind: GroupChangeKind,
+    /// The replica the change adds or, for a removal, removes. Absent
+    /// until the id of a replica that is added has been taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replica_id: Option<ReplicaId>,
+    /// `0` when the node is not known.
+    pub node_id: NodeId,
+    /// The damaged replica a replacement removes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_replica_id: Option<ReplicaId>,
+    pub step: GroupChangeStep,
+    /// What the step waits for, with the values last read.
+    #[serde(default)]
+    pub waiting: String,
+    /// Why the change failed or stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub started_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_unix_ms: Option<u64>,
+}
+
+impl GroupChange {
+    /// The change as the operation record of its group tells it. `node_of`
+    /// tells the node of a member: a removal and a replacement that has
+    /// not begun name their replica, not its node.
+    ///
+    /// `step` is the step the operation is in, `preparing` before its
+    /// executor has reported one; an operation that succeeded is `done`,
+    /// one that failed or was cancelled is `failed`.
+    #[must_use]
+    pub fn of_operation(operation: &GroupOperation, node_of: impl Fn(ReplicaId) -> Option<NodeId>) -> Self {
+        // The member the operation takes out, and whether another replaces it.
+        let (kind, leaves, replaced) = match operation.kind {
+            GroupOperationKind::AddReplica { .. } => (GroupChangeKind::AddReplica, None, None),
+            GroupOperationKind::RemoveReplica { replica_id, .. } => {
+                (GroupChangeKind::RemoveReplica, Some(replica_id), None)
+            }
+            GroupOperationKind::ReplaceReplica { replica_id } => (
+                GroupChangeKind::ReplaceReplica,
+                Some(replica_id),
+                Some(replica_id),
+            ),
+        };
+        let step = match operation.state {
+            GroupOperationState::Succeeded => GroupChangeStep::Done,
+            GroupOperationState::Failed | GroupOperationState::Cancelled => GroupChangeStep::Failed,
+            GroupOperationState::Submitted | GroupOperationState::Running | GroupOperationState::Stopped => {
+                operation
+                    .step
+                    .map_or(GroupChangeStep::Preparing, GroupChangeStep::from)
+            }
+        };
+        Self {
+            id: Some(operation.id),
+            state: operation.state,
+            kind,
+            replica_id: operation.replica_id,
+            node_id: operation
+                .node_id
+                .or_else(|| leaves.and_then(node_of))
+                .unwrap_or(0),
+            replaced_replica_id: replaced,
+            step,
+            waiting: operation.waiting.clone(),
+            error: operation.error.clone(),
+            started_unix_ms: operation.submitted_unix_ms,
+            finished_unix_ms: operation.finished_unix_ms,
+        }
+    }
+}
+
+/// Why a replica is [`ReplicaState::Damaged`], as its node reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicaDamage {
+    /// The damaged journal segments and what is wrong with each.
+    pub reason: String,
+    pub detected_unix_ms: u64,
 }
 
 // ── Logical (usage) view ────────────────────────────────────────────
@@ -246,6 +387,10 @@ pub struct GroupView {
     pub membership_epoch: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub membership_state: Option<String>,
+    /// The membership change of the group that is in progress, or the
+    /// last one that ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<GroupChange>,
 }
 
 impl GroupView {
@@ -298,6 +443,15 @@ pub struct ReplicaView {
     /// See [`LocalReplicaInfo::election`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub election: Option<crate::snapshot::ElectionStateSnapshot>,
+    /// Present when `state` is [`ReplicaState::Damaged`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub damage: Option<ReplicaDamage>,
+    /// For a replica that is [`ReplicaState::CatchingUp`]: the slot it has
+    /// applied and the slot the leader has applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catch_up_target: Option<u64>,
 }
 
 #[cfg(test)]
@@ -336,11 +490,15 @@ mod tests {
                 engine_healthy: true,
                 crowtree_stats: None,
                 election: None,
+                damage: None,
+                applied: None,
+                catch_up_target: None,
             }],
             state: GroupHealth::Healthy,
             read_state: None,
             membership_epoch: None,
             membership_state: None,
+            change: None,
         };
         let s = serde_json::to_string(&v).unwrap();
         assert!(s.contains("\"node_id\":1"));

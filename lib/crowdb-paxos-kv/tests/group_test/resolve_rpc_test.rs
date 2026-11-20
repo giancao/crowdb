@@ -190,3 +190,64 @@ async fn a_fetch_returns_the_entries_held_with_the_asked_number() {
     assert_eq!(responder.journal.write_count(), writes);
     responder.stop().await;
 }
+
+/// A resolve round does not ask how much journal a member holds. A replica
+/// that decides whether to start from the Tree it has does: it is told the
+/// member's membership epoch and the bytes of journal from the slot after
+/// its Tree's coverage on, or that the member no longer holds that history.
+#[tokio::test]
+async fn the_journal_a_member_holds_is_reported_to_the_replica_that_asks_for_it() {
+    use crowdb_paxos_kv::paxos::roles::Acceptor;
+    let _network = crate::common::net_lock::lock().await;
+    let responder = Responder::start().await;
+    let group = responder.group();
+    let replica = group.local_replica();
+    for slot in 1..=3 {
+        assert!(matches!(
+            replica.on_accept(&entry(slot, 1, b"v")).await,
+            PxAcceptReply::Accepted { .. }
+        ));
+    }
+    let held_from_two = replica.journal_bytes_from(2).await.unwrap();
+    assert!(held_from_two > 0);
+
+    let PxResolveAnswer::Reply(reply) = responder
+        .remote
+        .send_resolve_query(GROUP, group.membership_epoch(), 2, 2)
+        .await
+        .unwrap()
+    else {
+        panic!("the epochs are equal");
+    };
+    assert_eq!(
+        reply.journal_bytes, 0,
+        "a resolve round was told the journal size"
+    );
+
+    let endpoint = responder.store.listen_addr().unwrap().to_string();
+    let asking = PxGroup::new(GROUP, PxLocalReplica::new(3, PxLocalReplicaRole::Follower));
+    let held = asking
+        .history_after_is_held(&endpoint, 1)
+        .await
+        .unwrap()
+        .expect("the member holds what follows slot 1");
+    assert_eq!(held.membership_epoch, group.membership_epoch());
+    assert_eq!(held.journal_bytes, held_from_two);
+
+    // The member has applied what follows: that does not keep the replica
+    // from starting at slot 1.
+    for slot in 1..=3 {
+        replica.learn_chosen(&entry(slot, 1, b"v"), &[]).await;
+    }
+    assert_eq!(replica.contiguous_applied(), 3);
+    assert!(asking
+        .history_after_is_held(&endpoint, 1)
+        .await
+        .unwrap()
+        .is_some());
+
+    // Once the member no longer answers for slot 2, it does.
+    replica.acceptor.trim(10);
+    assert_eq!(asking.history_after_is_held(&endpoint, 1).await.unwrap(), None);
+    responder.stop().await;
+}

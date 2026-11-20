@@ -10,7 +10,7 @@ import { cn } from '../utils/cn';
 import { Domain, Node, Rack, EnrichedStoreView, CrowdbKVServerView, CapacityUsageResponse, DiskdbInstanceInfo, HardwareCapacitySummary, ElectionState, ReadState, ReplicaRole } from '../types';
 import { DEFAULT_DC_NAME } from '../data/defaultDatacenter';
 import { ActivityLog } from '../panels/ActivityLog';
-import { groupLabel, localReplicaLabel, nodeLabel, rackLabel, serverLabel, storeLabel } from '../utils/entityDisplay';
+import { changeStopped, changeTitle, membershipChangeLine, membershipChanging, groupLabel, isCatchingUpReplica, isDamagedReplica, localReplicaLabel, nodeLabel, rackLabel, serverLabel, storeLabel } from '../utils/entityDisplay';
 import { ElectionStateRegion, ReadStateRegion } from '../components/ConsensusState';
 import type { ServerSummary } from '../api';
 import { isAuxiliaryKind, serviceDisplayNames } from '../services/client';
@@ -182,7 +182,7 @@ interface DetailsTabProps {
   pendingSelectionRef?: MutableRefObject<SelectedEntity | null>;
 }
 
-function DetailsTab({ entity, nodes, racks, servers, stores, capacityUsage, hardwareCapacity, diskdbInstances, selectEntity, setDomain, pendingSelectionRef, nodeManagement }: DetailsTabProps) {
+export function DetailsTab({ entity, nodes, racks, servers, stores, capacityUsage, hardwareCapacity, diskdbInstances, selectEntity, setDomain, pendingSelectionRef, nodeManagement }: DetailsTabProps) {
   const displayType = entity.type === 'Server'
     ? (entity.serviceType === 'diskdb' ? 'DiskDB' : 'KV')
     : entity.type;
@@ -285,7 +285,32 @@ function DetailsTab({ entity, nodes, racks, servers, stores, capacityUsage, hard
     ...Object.entries(entity.parentIds || {})
       .filter(([k, v]) => v && k !== 'disk_id')
       .map(([k, v]) => ({ label: `Parent: ${k}`, value: String(v) })),
-    ...(replica && typeof replica.engine_healthy === 'boolean'
+    ...(isDamagedReplica(replica)
+      ? [
+          { label: 'State', value: 'Damaged' },
+          { label: 'Damage', value: replica?.damage?.reason ?? 'Unknown' },
+          { label: 'Detected', value: replica?.damage ? new Date(replica.damage.detected_unix_ms).toISOString() : 'Unknown' },
+        ]
+      : []),
+    ...(entity.type === 'Group' && groupView?.change && changeStopped(groupView.change)
+      ? [{ label: 'Change stopped', value: groupView.change.error ?? 'Unknown' }]
+      : []),
+    ...(entity.type === 'Group' && !changeStopped(groupView?.change) && membershipChanging(groupView)
+      ? [{ label: 'Change', value: membershipChangeLine(groupView) ?? '' }]
+      : []),
+    ...(entity.type === 'Group' && groupView?.change?.state === 'failed'
+      ? [{ label: 'Last change failed', value: groupView.change.error ?? 'Unknown' }]
+      : []),
+    ...(entity.type === 'Group' && groupView?.change?.state === 'cancelled'
+      ? [{ label: 'Last change cancelled', value: changeTitle(groupView.change) }]
+      : []),
+    ...(isCatchingUpReplica(replica)
+      ? [
+          { label: 'State', value: 'Catching up' },
+          { label: 'Applied', value: `${replica?.applied ?? 'Unknown'} / ${replica?.catch_up_target ?? 'Unknown'}` },
+        ]
+      : []),
+    ...(replica && !isDamagedReplica(replica) && !isCatchingUpReplica(replica) && typeof replica.engine_healthy === 'boolean'
       ? [{ label: 'Engine Healthy', value: replica.engine_healthy ? 'Yes' : 'No' }]
       : []),
     ...(replica?.crowtree_stats
@@ -331,6 +356,9 @@ function DetailsTab({ entity, nodes, racks, servers, stores, capacityUsage, hard
           </div>
         ))}
       </dl>
+      {isDamagedReplica(replica) && <p role="status" data-testid="replica-damaged-hint" className="tw-text-xs tw-text-red-500">
+        This replica does not vote. Right-click it and choose "Replace Damaged Replica…" to restore the group's redundancy. The damaged journal is kept on the node, renamed.
+      </p>}
       {nodeManagement && entity.type === 'Disk' && entity.parentIds?.node_id !== undefined && entity.parentIds?.disk_group_id !== undefined &&
         <DiskBackingProperties observationKey={entity} key={entity.id} nodeId={Number(entity.parentIds.node_id)} groupId={Number(entity.parentIds.disk_group_id)} diskId={entity.id} />}
 

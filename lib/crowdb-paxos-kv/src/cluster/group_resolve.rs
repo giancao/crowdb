@@ -359,8 +359,9 @@ impl PxGroup {
     /// slots this replica has applied, for a reader of history. The
     /// acceptor's entry is used where it is the chosen proposal; any other
     /// is fetched from a member that holds it. Nothing is staged, accepted
-    /// or journaled. `None` when the replies do not prove every slot or a
-    /// chosen entry cannot be fetched.
+    /// or journaled. `None` when the replies do not prove every slot, a
+    /// chosen entry cannot be fetched, or the range reaches down to the
+    /// membership boundary.
     pub(crate) async fn resolve_applied_range(
         &self,
         start: SlotIndex,
@@ -368,6 +369,12 @@ impl PxGroup {
     ) -> Option<Vec<(SlotIndex, PxLogEntry)>> {
         let replica = &self.local_replica;
         if end < start || end > replica.contiguous_applied() || end - start >= MAX_RESOLVE_QUERY_SLOTS {
+            return None;
+        }
+        // Slots up to the boundary were decided by earlier configurations,
+        // whose majorities this one need not meet: a majority of its
+        // members may hold a proposal that was never chosen there.
+        if start <= self.membership_boundary_slot() {
             return None;
         }
         // What this replica accepted there, from memory or its journal.

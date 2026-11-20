@@ -20,14 +20,17 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 
-use tracing::{debug, info};
+use tracing::{debug, error, info, warn};
 
 use crowdb_paxos_kv::cluster::local_replica::PxLocalReplicaRole;
 use crowdb_paxos_kv::cluster::node_config::NodeConfigStore;
 use crowdb_paxos_kv::cluster::paxos_kv_server::PaxosKvServer;
 use crowdb_paxos_kv::cluster::px_kv_store::PxKvStore;
+use crowdb_paxos_kv::wal::replay::journal_damage;
+use crowdb_paxos_kv::wal::IoBackend;
 
-use super::startup::create_group_with_wal_on_runtime;
+use super::damaged::{journal_was_set_aside, unix_ms, DamagedGroup};
+use super::startup::{create_group_with_wal_on_runtime, remove_group_dirs, store_wal_root};
 use crate::mgmt::persisted_port_for_store;
 use crate::store_registry::PaxosKvStoreRegistry;
 
@@ -86,6 +89,190 @@ pub fn group0_exists(wal_root: &Path) -> bool {
     wal_root.join("store0").join("group0").exists()
 }
 
+/// The groups a restore brings up: `scanned`, the journal directories found,
+/// held against the group entries of `node-config.json`. An entry says
+/// which replica of a group this node hosts; the journal directory is that
+/// replica's journal. A creation writes the entry before the directory and
+/// a removal removes the entry before the directory, so:
+///
+/// - entry and directory: the group is restored;
+/// - a directory without an entry: a removal that did not complete. Its
+///   Tree and journal directories are deleted;
+/// - entry and directory, and the node's ownership of the group is
+///   retired: a removal that stopped before it removed the entry. It is
+///   completed;
+/// - an entry that names only the local replica, without a directory: a
+///   creation that did not complete. Nothing is restored;
+/// - an entry that names other members, without a directory: the replica's
+///   journal is missing. What it promised, accepted and voted cannot be
+///   read, so the node does not start. A journal that was set aside for
+///   that replica is not missing.
+///
+/// With `system_cleanup_pending` store 0 takes no part: its cleanup deals
+/// with what it left. A journal kept in memory is gone with the process;
+/// with that backend `scanned` is returned as it is.
+///
+/// # Errors
+/// Returns an error that names every replica whose journal is missing; an
+/// error when journal directories exist and `node-config.json` does not,
+/// because the replica each belongs to is then unknown; and the IO error of
+/// a leftover that could not be deleted.
+pub async fn groups_to_restore(
+    registry: &PaxosKvStoreRegistry,
+    scanned: &[LocalGroup],
+    system_cleanup_pending: bool,
+) -> Result<Vec<LocalGroup>, String> {
+    let considered = |store_id: u64| !(system_cleanup_pending && store_id == 0);
+    let scanned: Vec<LocalGroup> = scanned
+        .iter()
+        .copied()
+        .filter(|group| considered(group.store_id))
+        .collect();
+    if matches!(*registry.wal_backend, IoBackend::MemBlock(_)) {
+        return Ok(scanned);
+    }
+    let config = &registry.config;
+    let root = &config.config_root;
+    let entries = NodeConfigStore::new(root);
+    let read = |error: io::Error| format!("restore: cannot read {}: {error}", root.display());
+    if !entries.exists().await.map_err(read)? {
+        if scanned.is_empty() {
+            return Ok(scanned);
+        }
+        return Err(format!(
+            "restore: {} holds {} journal directories and {}/node-config.json does not exist: the \
+             replica each of them belongs to is unknown. Nothing was changed.",
+            config.wal_root.display(),
+            scanned.len(),
+            root.display()
+        ));
+    }
+    let recorded = entries.load().await.map_err(read)?;
+
+    // Checked before anything is deleted: a node that does not start leaves
+    // its disk as it was.
+    let missing = missing_journals(registry, &recorded, &scanned, &considered).await?;
+    if !missing.is_empty() {
+        return Err(format!(
+            "restore: the journal of {} is missing. A replica without its journal cannot answer under \
+             its identity. Restore the directory and start again, or treat the node as lost.",
+            missing.join(", ")
+        ));
+    }
+    let mut restore = Vec::new();
+    for group in &scanned {
+        let (store_id, group_id) = (group.store_id, group.group_id);
+        let failed = |error: &dyn std::fmt::Display| {
+            format!("restore: the removal of store {store_id} group {group_id} cannot be completed: {error}")
+        };
+        let entry = recorded.group(store_id, group_id).is_some();
+        let retired = crate::mgmt::group_creation::retired(root, store_id, group_id)
+            .await
+            .map_err(|error| failed(&error))?;
+        if entry && !retired {
+            restore.push(*group);
+            continue;
+        }
+        warn!(
+            s = store_id,
+            g = group_id,
+            entry,
+            "restore: completing a removal that was interrupted; the group is not restored"
+        );
+        if entry {
+            entries
+                .remove_group(store_id, group_id)
+                .await
+                .map_err(|error| failed(&error))?;
+        }
+        remove_group_dirs(&registry.wal_backend, config, store_id, group_id)
+            .await
+            .map_err(|error| failed(&error))?;
+        crate::mgmt::group_creation::complete_removal(root, store_id, group_id)
+            .await
+            .map_err(|error| failed(&error))?;
+    }
+
+    Ok(restore)
+}
+
+/// The replicas whose journal is missing: a group entry that names other
+/// members, no journal directory among `scanned`, and no journal set aside
+/// for the replica. Each is given as its ids and the path of its journal.
+async fn missing_journals(
+    registry: &PaxosKvStoreRegistry,
+    recorded: &crowdb_paxos_kv::cluster::node_config::NodeConfig,
+    scanned: &[LocalGroup],
+    considered: &dyn Fn(u64) -> bool,
+) -> Result<Vec<String>, String> {
+    let config = &registry.config;
+    let mut missing = Vec::new();
+    for store in recorded.stores.iter().filter(|store| considered(store.store_id)) {
+        for entry in &store.groups {
+            let found = scanned
+                .iter()
+                .any(|group| group.store_id == store.store_id && group.group_id == entry.group_id);
+            // An entry that names the local replica only was written by a
+            // creation that got no further.
+            let alone = entry
+                .members
+                .iter()
+                .all(|member| member.replica_id == entry.replica_id);
+            if found || alone {
+                continue;
+            }
+            let set_aside = journal_was_set_aside(
+                &registry.wal_backend,
+                &config.wal_root,
+                store.store_id,
+                entry.group_id,
+                entry.replica_id,
+            )
+            .await
+            .map_err(|error| format!("restore: cannot read {}: {error}", config.wal_root.display()))?;
+            if !set_aside {
+                let journal =
+                    store_wal_root(&config.wal_root, store.store_id).join(format!("group{}", entry.group_id));
+                missing.push(format!(
+                    "store {} group {} replica {} ({})",
+                    store.store_id,
+                    entry.group_id,
+                    entry.replica_id,
+                    journal.display()
+                ));
+            }
+        }
+    }
+    Ok(missing)
+}
+
+/// A store of this node with the registry's server settings, not started.
+///
+/// # Panics
+/// Panics if `port` does not form a socket address, which the port pool and
+/// the persisted port rule out.
+fn new_store(registry: &PaxosKvStoreRegistry, store_id: u64, port: u16) -> Arc<PxKvStore> {
+    let addr: SocketAddr = format!("0.0.0.0:{port}").parse().unwrap();
+    debug!(s = store_id, bind_addr = %addr, "restore: creating PxKvStore");
+    let mut store = PxKvStore::new(store_id, addr);
+    store.rpc_workers = registry.rpc_workers;
+    if let Some(ref mr) = registry.metrics_registry {
+        store.set_metrics_registry(Arc::clone(mr));
+    }
+    store.set_scan_byte_budget(registry.config.server.scan_byte_budget);
+    store.set_peer_pool_size(registry.config.server.peer_pool_size);
+    store.set_enable_nagle(registry.config.server.enable_nagle);
+    store.set_quickack(registry.config.server.quickack);
+    store.set_event_write(registry.config.server.event_write);
+    store.set_send_queue_capacity(registry.config.server.send_queue_capacity);
+    store.set_snapshot_source_config(
+        registry.config.server.snapshot_chunk_bytes,
+        registry.config.server.snapshot_source_sessions,
+        registry.config.server.snapshot_session_lease_ms,
+    );
+    Arc::new(store)
+}
+
 /// Load every local store/group from disk and start them.
 ///
 /// Groups `local_groups` by `store_id`, creates each `PxKvStore`
@@ -96,17 +283,18 @@ pub fn group0_exists(wal_root: &Path) -> bool {
 /// Restore is all-or-fail for the scanned local state: a failed group or
 /// store start returns an error before the partially restored store is
 /// published to the registry. This prevents a partial local restore from
-/// being reported as a healthy server.
+/// being reported as a healthy server. The one exception is a group whose
+/// journal is damaged: it is listed in the registry as damaged and not
+/// started, and the rest is restored.
 ///
-/// The local `replica_id` for each group is read from `node-config.json`
-/// (where it was persisted when the group was first created). If the
-/// entry is missing (e.g. first boot after migrate, or stale config),
-/// falls back to the `replica_id` CLI arg.
+/// The local replica id of each group is read from its entry in
+/// `node-config.json`, which the group's creation wrote before its journal
+/// directory. [`groups_to_restore`] passes on groups that have an entry.
 ///
 /// # Errors
-/// Returns an error when a persisted group identity cannot be read, a group
-/// cannot be restored, or a store cannot be started. No partially restored
-/// store is published.
+/// Returns an error when a group has no entry or its entry cannot be read,
+/// a group cannot be restored, or a store cannot be started. No partially
+/// restored store is published.
 ///
 /// # Panics
 /// Panics if the computed bind address `"0.0.0.0:{port}"` fails to
@@ -114,7 +302,6 @@ pub fn group0_exists(wal_root: &Path) -> bool {
 /// the port pool / persisted-port logic prevents).
 pub async fn load_local_groups(
     local_groups: &[LocalGroup],
-    replica_id: u64,
     registry: &Arc<PaxosKvStoreRegistry>,
 ) -> Result<(), String> {
     // Group by store_id, preserving scan (sorted) order.
@@ -135,29 +322,11 @@ pub async fn load_local_groups(
         } else {
             registry.next_port().unwrap_or(0)
         };
-        let addr: SocketAddr = format!("0.0.0.0:{port}").parse().unwrap();
-        debug!(s = store_id, bind_addr = %addr, "restore: creating PxKvStore");
-        let mut store = PxKvStore::new(store_id, addr);
-        store.rpc_workers = registry.rpc_workers;
-        if let Some(ref mr) = registry.metrics_registry {
-            store.set_metrics_registry(Arc::clone(mr));
-        }
-        store.set_scan_byte_budget(registry.config.server.scan_byte_budget);
-        store.set_peer_pool_size(registry.config.server.peer_pool_size);
-        store.set_enable_nagle(registry.config.server.enable_nagle);
-        store.set_quickack(registry.config.server.quickack);
-        store.set_event_write(registry.config.server.event_write);
-        store.set_send_queue_capacity(registry.config.server.send_queue_capacity);
-        store.set_snapshot_source_config(
-            registry.config.server.snapshot_chunk_bytes,
-            registry.config.server.snapshot_source_sessions,
-            registry.config.server.snapshot_session_lease_ms,
-        );
-        let store = Arc::new(store);
+        let store = new_store(registry, store_id, port);
 
         for group_id in group_ids {
-            // Read the persisted replica_id from node-config.json;
-            // fall back to the CLI arg if not found.
+            // The identity a journal was written under is the one its
+            // group entry records; no other may answer with that journal.
             let effective_replica_id = persisted_replica_id(&registry.config.config_root, store_id, group_id)
                 .await
                 .map_err(|error| {
@@ -166,7 +335,12 @@ pub async fn load_local_groups(
                          group {group_id}: {error}"
                     )
                 })?
-                .unwrap_or(replica_id);
+                .ok_or_else(|| {
+                    format!(
+                        "restore: store {store_id} group {group_id} has a journal directory and no group \
+                         entry in node-config.json"
+                    )
+                })?;
             debug!(
                 s = store_id,
                 g = group_id,
@@ -187,6 +361,24 @@ pub async fn load_local_groups(
             {
                 Ok(group) => group,
                 Err(error) => {
+                    // A damaged journal keeps this group from running; the
+                    // other groups of the node are restored as usual.
+                    if let Some(damage) = journal_damage(&error) {
+                        error!(
+                            s = store_id,
+                            g = group_id,
+                            replica = effective_replica_id,
+                            "restore: {damage}; the group is not started and waits to be replaced"
+                        );
+                        registry.add_damaged(&DamagedGroup {
+                            store_id,
+                            group_id,
+                            replica_id: effective_replica_id,
+                            reason: damage.summary(),
+                            detected_unix_ms: unix_ms(),
+                        });
+                        continue;
+                    }
                     return Err(format!(
                         "restore: failed to load store {store_id} group {group_id} from disk: {error}"
                     ));
@@ -226,9 +418,8 @@ fn parse_group_dir(name: &str) -> Option<u64> {
 /// Read the persisted `replica_id` for `(store_id, group_id)` from
 /// `node-config.json`. Returns `None` if the file or entry is missing.
 ///
-/// A present but unreadable or invalid file is an error. Falling back to the
-/// CLI replica id in that case could restore a WAL with the wrong identity and
-/// make a damaged node appear healthy.
+/// A present but unreadable or invalid file is an error: a journal must not
+/// be restored under an identity the node did not record for it.
 async fn persisted_replica_id(config_root: &Path, store_id: u64, group_id: u64) -> io::Result<Option<u64>> {
     let store = NodeConfigStore::new(config_root);
     let config = store.load().await?;

@@ -27,6 +27,16 @@ pub(crate) fn api_error(error: Error) -> ApiError {
         Error::NotFound { .. } => StatusCode::NOT_FOUND,
         Error::Conflict { .. } => StatusCode::CONFLICT,
         Error::Validation { .. } => StatusCode::BAD_REQUEST,
+        // What Group 0 holds of the group's membership operation does not
+        // allow the request; the reason is said without the client's prefix.
+        Error::KvClient(conflict @ crowdb_paxos_kv_client::Error::OperationConflict { .. }) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(ErrorBody {
+                    error: conflict.to_string(),
+                }),
+            );
+        }
         _ => StatusCode::SERVICE_UNAVAILABLE,
     };
     (
@@ -156,10 +166,12 @@ pub(crate) async fn remove_group(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// The replica's id is not part of the request: Group 0 gives it. A body
+/// that names one is refused instead of being given another id.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct CreateReplica {
     node_id: u64,
-    replica_id: Option<u64>,
 }
 
 pub(crate) async fn list_replicas(
@@ -201,27 +213,58 @@ pub(crate) async fn add_replica(
         return Err(protected_record());
     }
     let context = state.op_context().await.map_err(api_error)?;
-    let replica_id =
-        ops::kv_logical::add_replica(&context, store_id, group_id, body.node_id, body.replica_id)
-            .await
-            .map_err(api_error)?;
-    Ok((
-        StatusCode::CREATED,
-        Json(
-            json!({"store_id": store_id, "group_id": group_id, "replica_id": replica_id, "node_id": body.node_id}),
-        ),
-    ))
+    crate::mgmt::replica_added(&context, (store_id, group_id), body.node_id)
+        .await
+        .map_err(api_error)
 }
 
 pub(crate) async fn remove_replica(
     State(state): State<AppState>,
     Path((store_id, group_id, replica_id)): Path<(u64, u64, u64)>,
+    axum::extract::Query(query): axum::extract::Query<crate::mgmt::RemoveReplicaQuery>,
 ) -> Result<StatusCode, ApiError> {
     if store_id == 0 && group_id == 0 {
         return Err(protected_record());
     }
     let context = state.op_context().await.map_err(api_error)?;
-    ops::kv_logical::remove_replica(&context, store_id, group_id, replica_id)
+    crate::mgmt::replica_removed(&context, (store_id, group_id), (replica_id, query.unreachable))
+        .await
+        .map_err(|(status, body)| match status {
+            StatusCode::NOT_FOUND | StatusCode::CONFLICT | StatusCode::BAD_REQUEST => (status, body),
+            _ => (StatusCode::SERVICE_UNAVAILABLE, body),
+        })
+}
+
+pub(crate) async fn replace_replica(
+    State(state): State<AppState>,
+    Path((store_id, group_id, replica_id)): Path<(u64, u64, u64)>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if store_id == 0 && group_id == 0 {
+        return Err(protected_record());
+    }
+    let context = state.op_context().await.map_err(api_error)?;
+    crate::mgmt::replica_replaced(&context, (store_id, group_id), replica_id)
+        .await
+        .map_err(api_error)
+}
+
+pub(crate) async fn cancel_change(
+    State(state): State<AppState>,
+    Path((store_id, group_id)): Path<(u64, u64)>,
+) -> Result<StatusCode, ApiError> {
+    let context = state.op_context().await.map_err(api_error)?;
+    crate::mgmt::membership_operation::cancel(&context, store_id, group_id)
+        .await
+        .map_err(api_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn retry_change(
+    State(state): State<AppState>,
+    Path((store_id, group_id)): Path<(u64, u64)>,
+) -> Result<StatusCode, ApiError> {
+    let context = state.op_context().await.map_err(api_error)?;
+    crate::mgmt::membership_operation::retry(&context, store_id, group_id)
         .await
         .map_err(api_error)?;
     Ok(StatusCode::NO_CONTENT)

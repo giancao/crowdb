@@ -248,6 +248,14 @@ impl PaxosKvClient {
         self.client_id
     }
 
+    /// How many KV requests this client has sent, repeated attempts
+    /// included. A caller reads it twice to tell that the work in between
+    /// sent none.
+    #[must_use]
+    pub fn requests_sent(&self) -> u64 {
+        self.request_ids.issued()
+    }
+
     /// Snapshot the client's internal metrics counters (per-op counts,
     /// leader-related retry events, topology refreshes). Values are
     /// cumulative since client creation.

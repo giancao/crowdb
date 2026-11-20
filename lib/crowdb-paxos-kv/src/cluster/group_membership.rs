@@ -31,7 +31,33 @@ use crate::common::report::OperationReport;
 use crate::paxos::roles::SlotIndex;
 use crate::paxos::{PxGroupId, PxNodeId};
 
+/// What a member holds of the history after a slot: the answer to
+/// [`PxGroup::history_after_is_held`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeldHistory {
+    /// The member's membership epoch.
+    pub membership_epoch: u64,
+    /// Bytes of journal in the member's segments that may carry slots after
+    /// the one asked about. The segment that holds that slot counts whole.
+    pub journal_bytes: u64,
+}
+
 impl PxGroup {
+    /// The live key and value bytes of the root the local Tree has open,
+    /// when the Tree's summary of that root is exact. `None` for another
+    /// engine or a summary that is not exact.
+    #[must_use]
+    pub fn local_tree_live_bytes(&self) -> Option<u64> {
+        let stats = self
+            .local_replica
+            .learner
+            .engine()
+            .as_any()
+            .downcast_ref::<crate::kv::CrowdbTreeEngine>()?
+            .stats();
+        stats.summary_exact.then_some(stats.summary_live_logical_bytes)
+    }
+
     /// Seed the membership epoch from a persisted/prior value, without
     /// going through the bump logic in [`Self::add_remote_replica`] /
     /// [`Self::remove_remote_replica`]. Used by restart-from-disk restore
@@ -238,7 +264,11 @@ impl PxGroup {
         if entered_epoch {
             prior.local_replica().enter_membership_epoch(epoch);
         }
-        self.local_replica = PxLocalReplica::new_inheriting_election_state(prior.local_replica());
+        // Whether the replica votes belongs to the configuration being
+        // installed, not to the state it inherits.
+        let voting = self.local_replica.voting;
+        self.local_replica =
+            PxLocalReplica::new_inheriting_election_state(prior.local_replica()).with_voting(voting);
         // The inherited learner and its Tree already use this maintenance wake.
         self.flush_notify = Arc::clone(&prior.flush_notify);
         // Preserve the caller's bootstrap demotion after the last state handoff.
@@ -290,6 +320,14 @@ impl PxGroup {
         self.recompute_quorum();
     }
 
+    /// Set whether the local replica is a voting member of this group's
+    /// configuration. A joining replica is created non-voting and becomes
+    /// voting with the install that promotes it.
+    pub fn set_local_voting(&mut self, voting: bool) {
+        self.local_replica.voting = voting;
+        self.recompute_quorum();
+    }
+
     /// Replace the endpoint of a remote replica, inserting it if the slot is
     /// a `Placeholder` or does not yet exist (upsert semantics).
     ///
@@ -331,13 +369,19 @@ impl PxGroup {
     }
 
     /// Apply a persisted group configuration, wiring remote replicas from the
-    /// durable config snapshot. The local replica is skipped.
+    /// durable config snapshot. Of the local replica's entry only the voting
+    /// flag is read: a replica that was still joining comes back non-voting.
     ///
     /// This is the restore-window seed (W9): a restarted node that loads a
     /// persisted config file starts with the same intended membership it had
     /// before the crash, instead of starting as a `quorum=1` singleton.
     pub fn apply_config(&mut self, config: &PxGroupConfig) {
         let local_id = self.local_replica().id;
+        self.local_replica.voting = config
+            .members
+            .iter()
+            .find(|m| m.replica_id == local_id)
+            .map_or(true, |m| m.voting);
         let remotes: Vec<PxRemoteReplica> = config
             .members
             .iter()
@@ -402,22 +446,6 @@ impl PxGroup {
                     term,
                     replica_count = config.members.len(),
                     "persisted group config to node-config.json"
-                );
-            }
-        } else if let Some(store) = &self.config_store {
-            if let Err(e) = store.save(&config).await {
-                error!(
-                    g = self.group_id,
-                    term,
-                    error = %e,
-                    "persist group config failed"
-                );
-            } else {
-                info!(
-                    g = self.group_id,
-                    term,
-                    replica_count = config.members.len(),
-                    "persisted group config to file"
                 );
             }
         }
@@ -735,6 +763,51 @@ impl PxGroup {
     pub async fn join_via_snapshot(&self, peer_endpoint: &str) -> Result<u64, String> {
         self.join_via_snapshot_with_config(peer_endpoint, 1024 * 1024, 3)
             .await
+    }
+
+    /// Ask the member at `peer_endpoint` whether it still holds the journal
+    /// history that follows `slot`. A replica whose engine already covers
+    /// `slot` can then start from there instead of importing a snapshot:
+    /// once its members hold it as a non-voting remote it resolves what
+    /// follows `slot` in their membership epoch. Returns the member's
+    /// membership epoch and how much journal it holds after `slot`; `None`
+    /// when it reclaimed that history.
+    ///
+    /// # Errors
+    /// Returns an error when the member does not answer.
+    pub async fn history_after_is_held(
+        &self,
+        peer_endpoint: &str,
+        slot: SlotIndex,
+    ) -> Result<Option<HeldHistory>, String> {
+        use crate::paxos::resolve::PxResolveAnswer;
+        use crate::rpc::px_rpc_transport::ReplicaDestination;
+        use crate::rpc::PxRpcTransport;
+
+        let transport = PxRpcTransport::for_snapshot_join();
+        let next = slot.saturating_add(1);
+        let mut epoch = self.membership_epoch();
+        // The member answers for its own epoch only; it names it once.
+        for _ in 0..2 {
+            let destination = ReplicaDestination {
+                endpoint: peer_endpoint,
+                replica_id: 0,
+            };
+            match transport
+                .send_resolve_query(destination, self.group_id, epoch, (next, next), true)
+                .await
+                .map_err(|error| format!("history query: {error}"))?
+            {
+                PxResolveAnswer::Reply(reply) => {
+                    return Ok((reply.trim_slot <= next).then_some(HeldHistory {
+                        membership_epoch: epoch,
+                        journal_bytes: reply.journal_bytes,
+                    }));
+                }
+                PxResolveAnswer::EpochMismatch { responder_epoch } => epoch = responder_epoch,
+            }
+        }
+        Err("history query: the member's membership epoch kept changing".to_string())
     }
 
     /// Configured form of [`Self::join_via_snapshot`].

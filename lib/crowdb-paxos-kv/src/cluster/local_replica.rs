@@ -225,6 +225,8 @@ pub struct PxLocalReplica {
     pub(super) wal: Option<Arc<WalEngine>>,
     /// Idempotency gate for [`Self::shutdown`].
     shutdown_started: AtomicBool,
+    /// Set once a membership change has taken this replica out of its group.
+    pub(super) left_group: AtomicBool,
     /// Per-replica leader-election counters. Cheap `Relaxed` atomic
     /// increments on the election hot path; consumed by
     /// Wall-clock-monotonic instant of the most recent accepted
@@ -399,6 +401,7 @@ impl PxLocalReplica {
             admin_step_down_signal: tokio::sync::Notify::new(),
             deadline_reset_signal: tokio::sync::Notify::new(),
             shutdown_started: AtomicBool::new(false),
+            left_group: AtomicBool::new(false),
             last_heartbeat_at: Mutex::new(None),
             election_handles: OnceLock::new(),
             replication_handles: OnceLock::new(),
@@ -455,6 +458,7 @@ impl PxLocalReplica {
             admin_step_down_signal: tokio::sync::Notify::new(),
             deadline_reset_signal: tokio::sync::Notify::new(),
             shutdown_started: AtomicBool::new(false),
+            left_group: AtomicBool::new(prior.left_group.load(Ordering::Acquire)),
             last_heartbeat_at: Mutex::new(None),
             election_handles: OnceLock::new(),
             replication_handles: OnceLock::new(),

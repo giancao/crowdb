@@ -8,7 +8,9 @@
 //! frames end. Rebuilds acceptor state, `current_term` and `voted_for`.
 //! Replay only reads: it never truncates or rewrites a file.
 
+use std::fmt;
 use std::io;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -19,11 +21,92 @@ use crate::paxos::{PxGroupId, PxNodeId, PxTerm};
 
 use super::index::{SegmentIndex, SegmentMeta, SlotLocation};
 use super::record::WALRecord;
-use super::scan::{scan_group_after, scan_unread_segment, GroupScan, MetadataUse, SegmentState};
+use super::scan::{scan_group_after, scan_unread_segment, Damage, GroupScan, MetadataUse, SegmentState};
 use super::segment_meta::SealedEntry;
 use super::IoBackend;
 
 mod records;
+
+/// One segment of a journal that a scan cannot repair.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DamagedSegment {
+    pub disk_idx: usize,
+    pub segment_id: u64,
+    pub damage: Damage,
+    /// Invalid regions of the segment, in file order.
+    pub invalid: Vec<Range<u64>>,
+    /// Records read after the first invalid region.
+    pub records_after_invalid: u32,
+}
+
+/// The journal of a group holds data that was read and is not valid: what
+/// this replica promised, accepted or voted may be lost. A replay that ends
+/// with a read error does not report this.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournalDamage {
+    pub group_id: PxGroupId,
+    /// The damaged segments, by segment id.
+    pub segments: Vec<DamagedSegment>,
+}
+
+impl JournalDamage {
+    /// The damage of a scan, if any of its segments is damaged.
+    fn of(group_id: PxGroupId, scan: &GroupScan) -> Option<Self> {
+        let segments: Vec<DamagedSegment> = scan
+            .damaged()
+            .filter_map(|segment| match segment.state {
+                SegmentState::Damaged(damage) => Some(DamagedSegment {
+                    disk_idx: segment.disk_idx,
+                    segment_id: segment.segment_id,
+                    damage,
+                    invalid: segment.invalid.clone(),
+                    records_after_invalid: segment.records_after_invalid,
+                }),
+                _ => None,
+            })
+            .collect();
+        (!segments.is_empty()).then_some(Self { group_id, segments })
+    }
+
+    /// The damaged segments and what is wrong with each, in one line.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let segments: Vec<String> = self
+            .segments
+            .iter()
+            .map(|segment| {
+                let what = match segment.damage {
+                    Damage::InvalidRegions => format!("has invalid regions {:?}", segment.invalid),
+                    Damage::ShorterThanSeal { file_len } => {
+                        format!("is {file_len} bytes long, shorter than its seal length")
+                    }
+                    Damage::FileMissing => "has no file".to_string(),
+                };
+                format!("segment {} {what}", segment.segment_id)
+            })
+            .collect();
+        segments.join("; ")
+    }
+}
+
+impl fmt::Display for JournalDamage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the journal of group {} is damaged: {}",
+            self.group_id,
+            self.summary()
+        )
+    }
+}
+
+impl std::error::Error for JournalDamage {}
+
+/// The journal damage a replay ended with, if that is why it failed.
+#[must_use]
+pub fn journal_damage(error: &io::Error) -> Option<&JournalDamage> {
+    error.get_ref()?.downcast_ref()
+}
 
 /// Result of replaying all WAL segments for a group.
 #[derive(Debug)]
@@ -202,17 +285,9 @@ async fn replay(
     )
     .await?;
 
-    if let Some(damaged) = scan.damaged().next() {
-        let msg = format!(
-            "critical: WAL segment {} of group {group_id} on disk {} is damaged ({:?}, invalid regions {:?},              {} records after them). next step: fail node out of group and rebuild from peers.",
-            damaged.segment_id,
-            disk_paths[damaged.disk_idx].display(),
-            damaged.state,
-            damaged.invalid,
-            damaged.records_after_invalid,
-        );
-        error!(g = group_id, segment_id = damaged.segment_id, "{msg}");
-        return Err(io::Error::new(io::ErrorKind::InvalidData, msg));
+    if let Some(damage) = JournalDamage::of(group_id, &scan) {
+        error!(g = group_id, "critical: {damage}");
+        return Err(io::Error::new(io::ErrorKind::InvalidData, damage));
     }
 
     let mut pending_entries = Vec::new();

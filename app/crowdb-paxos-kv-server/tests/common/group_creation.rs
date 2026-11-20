@@ -22,8 +22,13 @@ pub struct TestGroupCreation {
 
 impl TestGroupCreation {
     pub async fn start(block_data: bool) -> Self {
+        Self::start_configured(block_data, |_| {}).await
+    }
+
+    /// As [`Self::start`], with `configure` applied to the node's config.
+    pub async fn start_configured(block_data: bool, configure: impl FnOnce(&mut PaxosKvConfig)) -> Self {
         let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("native-group-creation");
-        let config = PaxosKvConfig {
+        let mut config = PaxosKvConfig {
             data_root: root.path().join("data"),
             wal_root: root.path().join("wal"),
             config_root: root.path().join("config"),
@@ -31,6 +36,7 @@ impl TestGroupCreation {
             wal_backend: "file".into(),
             ..PaxosKvConfig::for_tests()
         };
+        configure(&mut config);
         if block_data {
             std::fs::write(&config.data_root, b"blocked").unwrap();
         }
@@ -91,6 +97,28 @@ impl Drop for TestGroupCreation {
         self.server.abort();
         self.store.stop();
     }
+}
+
+/// A node's management API over `registry`, for a node that was restored.
+pub struct Management {
+    pub origin: String,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Management {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+pub async fn serve(registry: &Arc<PaxosKvStoreRegistry>) -> Management {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let router = mgmt::router(AppState::new(Arc::clone(registry)));
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    Management { origin, server }
 }
 
 pub fn request() -> Value {

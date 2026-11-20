@@ -3,15 +3,16 @@
 import { serviceLifecycle } from './serviceLifecycle';
 import { storageLifecycleMenu } from './storage';
 import { useCallback } from 'react';
-import { Server, Database, Plus, Trash2, Activity, RotateCw, Square, HardDrive } from 'lucide-react';
-import { removeRack, removeNode, removeStore, removeGroup, removeReplica, stopServer, restartServer, pingNode, setDiskStatus, setDiskGroupStatus, restartDiskdb, stopDiskdb, removeServer, removeDiskdb, removeDiskGroup, removeDisk } from '../api';
+import { Server, Database, Plus, Trash2, Activity, RotateCw, Square, HardDrive, XCircle } from 'lucide-react';
+import { removeRack, removeNode, removeStore, removeGroup, removeReplica, cancelMembershipChange, retryMembershipChange, stopServer, restartServer, pingNode, setDiskStatus, setDiskGroupStatus, restartDiskdb, stopDiskdb, removeServer, removeDiskdb, removeDiskGroup, removeDisk } from '../api';
 import { Domain } from '../types';
 import type { MenuTarget } from '../topology/TopologyCanvas';
 import type { MenuItemOrSeparator } from '../components/ContextMenu';
 import { buildStatusSubmenu } from './status';
+import { MEMBERSHIP_CHANGE_HINT, damagedReplicaDeleteWarning, unreachableReplicaDeleteWarning } from '../utils/entityDisplay';
 import type { MenuContext } from './context';
 import { isAuxiliaryKind, serviceNames, serviceInstanceLabel, type AuxiliaryKind } from '../services/client';
-export function useClusterMenus({ readonly, managed, nodeManagement, onAddNodeCandidate, onManageNodeStorage, managementAuthorized, draftEditable, clusterInitialized = true, domain, physicalActive, modules, requestDelete, runMutation, serverNodeIds, diskdbNodeIds, allServers, setDialog }: MenuContext) {
+export function useClusterMenus({ readonly, managed, nodeManagement, onAddNodeCandidate, onManageNodeStorage, managementAuthorized, draftEditable, clusterInitialized = true, domain, physicalActive, modules, requestDelete, runMutation, serverNodeIds, diskdbNodeIds, allServers, setDialog, damagedReplicas, unreachableReplicas, changingGroups, stoppedGroups, cancellableGroups }: MenuContext) {
   /** Build per-layer context menu items for a normalized target. */
   return useCallback(
     (t: MenuTarget): MenuItemOrSeparator[] => {
@@ -269,14 +270,34 @@ export function useClusterMenus({ readonly, managed, nodeManagement, onAddNodeCa
           const storeId = p.store_id;
           const isSystemGroup = storeId === '0' && t.id === '0';
           if (modules?.replicas !== false) {
+            const changing = changingGroups?.has(`${storeId}:${t.id}`) ?? false;
             items.push({
               id: 'add-replica',
               label: 'Add Replica',
+              disabled: changing,
+              hint: changing ? MEMBERSHIP_CHANGE_HINT : undefined,
               icon: <Plus className="tw-h-4 tw-w-4" />,
               onSelect: () => {
                 if (storeId) setDialog((d) => ({ ...d, addReplica: { storeId: String(storeId), groupId: t.id } }));
               },
             });
+            // The operation Group 0 holds for the group: tried again once it stopped, cancelled while it is carried out.
+            if (storeId && stoppedGroups?.has(`${storeId}:${t.id}`)) {
+              items.push({
+                id: 'retry-change',
+                label: 'Retry Membership Change',
+                icon: <RotateCw className="tw-h-4 tw-w-4" />,
+                onSelect: () => runMutation('Retry Membership Change', `${storeId}/${t.id}`, () => retryMembershipChange(String(storeId), t.id), 'Membership change submitted again'),
+              });
+            }
+            if (storeId && cancellableGroups?.has(`${storeId}:${t.id}`)) {
+              items.push({
+                id: 'cancel-change',
+                label: 'Cancel Membership Change',
+                icon: <XCircle className="tw-h-4 tw-w-4" />,
+                onSelect: () => runMutation('Cancel Membership Change', `${storeId}/${t.id}`, () => cancelMembershipChange(String(storeId), t.id), 'Cancellation requested'),
+              });
+            }
           }
           // System group (store 0, group 0) cannot be deleted individually.
           if (!isSystemGroup) {
@@ -297,23 +318,46 @@ export function useClusterMenus({ readonly, managed, nodeManagement, onAddNodeCa
         } else if (t.type === 'Replica') {
           const storeId = p.store_id;
           const groupId = p.group_id;
+          const damaged = damagedReplicas?.has(`${storeId}:${groupId}:${t.id}`) ?? false;
+          // While the console changes the group's membership, no action starts another change of it.
+          const replacing = changingGroups?.has(`${storeId}:${groupId}`) ?? false;
+          const replacingHint = replacing ? MEMBERSHIP_CHANGE_HINT : undefined;
+          if (damaged && storeId != null && groupId != null) {
+            items.push({
+              id: 'replace-replica',
+              label: 'Replace Damaged Replica…',
+              disabled: replacing,
+              hint: replacingHint,
+              icon: <RotateCw className="tw-h-4 tw-w-4" />,
+              onSelect: () => setDialog((d) => ({ ...d, replaceReplica: { storeId: String(storeId), groupId: String(groupId), replicaId: t.id, nodeId: p.node_id == null ? undefined : String(p.node_id) } })),
+            });
+          }
+          // A member whose node does not answer is taken out without its node. That stays possible while the
+          // group changes: it is the way out of a change that waits for that node.
+          const unreachable = unreachableReplicas?.has(`${storeId}:${groupId}:${t.id}`) ?? false;
           items.push({
             id: 'del-replica',
             label: 'Delete Replica',
+            disabled: replacing && !unreachable,
+            hint: unreachable ? undefined : replacingHint,
             icon: <Trash2 className="tw-h-4 tw-w-4" />,
             destructive: true,
             onSelect: () => {
-              if (storeId && groupId)
-                requestDelete('Replica', t.id, async () => {
-                  await runMutation('Delete Replica', `${storeId}/${groupId}/${t.id}`, () => removeReplica(String(storeId), String(groupId), t.id));
-                });
+              if (!storeId || !groupId) return;
+              const remove = async () => {
+                await runMutation('Delete Replica', `${storeId}/${groupId}/${t.id}`, () => removeReplica(String(storeId), String(groupId), t.id, unreachable ? { unreachable: true } : undefined));
+              };
+              // A damaged replica is not replaced by its deletion; the confirmation says so.
+              if (unreachable) requestDelete('Replica', t.id, remove, unreachableReplicaDeleteWarning(t.id));
+              else if (damaged) requestDelete('Replica', t.id, remove, damagedReplicaDeleteWarning(t.id));
+              else requestDelete('Replica', t.id, remove);
             },
           });
         }
       }
       return storageLifecycleMenu(items, t, onManageNodeStorage);
     },
-    [readonly, managed, nodeManagement, onAddNodeCandidate, onManageNodeStorage, managementAuthorized, draftEditable, clusterInitialized, domain, physicalActive, modules, requestDelete, runMutation, serverNodeIds, diskdbNodeIds, allServers, buildStatusSubmenu],
+    [readonly, managed, nodeManagement, onAddNodeCandidate, onManageNodeStorage, managementAuthorized, draftEditable, clusterInitialized, domain, physicalActive, modules, requestDelete, runMutation, serverNodeIds, diskdbNodeIds, allServers, buildStatusSubmenu, damagedReplicas, unreachableReplicas, changingGroups, stoppedGroups, cancellableGroups, setDialog],
   );
 
 }

@@ -125,9 +125,7 @@ async fn verify_cleanup(reject_cleanup: bool) {
     );
     let node = target(&ctx, reject_cleanup).await;
     seed(&ctx, 700).await;
-    let error = kv_logical::add_replica(&ctx, 77, 7, 702, Some(701))
-        .await
-        .unwrap_err();
+    let error = kv_logical::add_replica(&ctx, 77, 7, 702).await.unwrap_err();
     assert_eq!(
         node.state.deletes.load(Ordering::SeqCst),
         1,
@@ -165,7 +163,7 @@ async fn automatic_replica_identity_exhaustion_is_validation_error() {
         ConsoleConfig::default(),
     );
     seed(&ctx, u64::MAX).await;
-    let error = kv_logical::add_replica(&ctx, 77, 7, 702, None).await.unwrap_err();
+    let error = kv_logical::add_replica(&ctx, 77, 7, 702).await.unwrap_err();
     assert!(matches!(
         error,
         crowdb_console_shared::error::Error::Validation { .. }
@@ -183,9 +181,7 @@ async fn existing_replica_host_is_rejected_before_local_mutation() {
     );
     let node = target(&ctx, false).await;
     seed(&ctx, 700).await;
-    let error = kv_logical::add_replica(&ctx, 77, 7, 701, Some(701))
-        .await
-        .unwrap_err();
+    let error = kv_logical::add_replica(&ctx, 77, 7, 701).await.unwrap_err();
     assert!(matches!(
         error,
         crowdb_console_shared::error::Error::Conflict { .. }

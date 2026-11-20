@@ -18,13 +18,22 @@ pub struct TestDefaultMetadata {
     pub authority: TestPreparationAuthority,
     pub accepted: DefaultPreparation,
     pub stores: Vec<Arc<PxKvStore>>,
+    #[allow(dead_code)]
     pub endpoints: Vec<String>,
     servers: Vec<tokio::task::JoinHandle<()>>,
     _root: crowdb_test_harness::test_dirs::TestDir,
 }
 
 impl TestDefaultMetadata {
+    #[allow(dead_code)]
     pub async fn start(members: &[u64]) -> Self {
+        Self::start_layered(members, |router| router).await
+    }
+
+    /// As [`Self::start`], with every node's management router passed
+    /// through `layer`, for a test that watches the requests a node gets.
+    #[allow(dead_code)]
+    pub async fn start_layered(members: &[u64], layer: impl Fn(axum::Router) -> axum::Router) -> Self {
         let authority = TestPreparationAuthority::start(members).await;
         let accepted = preparation::reserve(&authority.ctx, &authority.bootstrap.identity)
             .await
@@ -54,7 +63,7 @@ impl TestDefaultMetadata {
             registry.add_store(0, &store);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let origin = format!("http://{}", listener.local_addr().unwrap());
-            let router = mgmt::router(AppState::new(registry));
+            let router = layer(mgmt::router(AppState::new(registry)));
             servers.push(tokio::spawn(async move {
                 axum::serve(listener, router).await.unwrap();
             }));

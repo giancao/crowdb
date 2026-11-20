@@ -774,29 +774,27 @@ export async function listReplicas(storeId: string, groupId: string, options?: R
 
 /**
  * Body accepted by `POST /api/stores/:sid/groups/:gid/replicas`
- * (`AddReplicaBody`). `replica_id` is optional and assigned by the
- * backend (`max(existing) + 1`) when omitted.
+ * (`AddReplicaBody`). The replica's id is given by Group 0 and returned in
+ * the reply; a request cannot name one.
  */
 export interface AddReplicaRequest {
   node_id: number;
-  replica_id?: number | string;
 }
 
 /**
- * Add a replica to a group.
+ * Add a replica to a group. The request returns when the addition is
+ * recorded in Group 0, whose leader carries it out; the group view's
+ * `change` reports where it stands. The reply names the operation. The
+ * replica has no id yet: one is taken when the addition begins. Only an
+ * addition to Group 0 itself, which the console runs, names the replica.
  */
 export async function addReplica(
   storeId: string,
   groupId: string,
   req: AddReplicaRequest,
   options?: RequestOptions
-): Promise<ReplicaView> {
-  const body = JSON.stringify({
-    node_id: req.node_id,
-    ...(req.replica_id !== undefined && req.replica_id !== ''
-      ? { replica_id: Number(req.replica_id) }
-      : {}),
-  });
+): Promise<{ operation_id?: number; replica_id?: number; node_id: number }> {
+  const body = JSON.stringify({ node_id: req.node_id });
   const url = `/api/stores/${encodeURIComponent(storeId)}/groups/${encodeURIComponent(groupId)}/replicas`;
   return jsonOrThrow(
     await fetchWithOptions(url, {
@@ -810,11 +808,42 @@ export async function addReplica(
 }
 
 /**
- * Remove a replica from a group
+ * Remove a replica from a group. The request returns when the removal has
+ * ended, or after it has waited for it: the removal then goes on and the
+ * group view's `change` reports where it stands.
  */
-export async function removeReplica(storeId: string, groupId: string, replicaId: string, options?: RequestOptions): Promise<void> {
-  const url = `/api/stores/${encodeURIComponent(storeId)}/groups/${encodeURIComponent(groupId)}/replicas/${encodeURIComponent(replicaId)}`;
-  await jsonOrThrow(await fetchWithOptions(url, { ...options, method: 'DELETE', skipDeduplication: true }));
+export async function removeReplica(storeId: string, groupId: string, replicaId: string, options?: RequestOptions & { unreachable?: boolean }): Promise<void> {
+  // `unreachable` takes a member out without its node, which does not answer.
+  const { unreachable, ...request } = options ?? {};
+  const url = `/api/stores/${encodeURIComponent(storeId)}/groups/${encodeURIComponent(groupId)}/replicas/${encodeURIComponent(replicaId)}${unreachable ? '?unreachable=true' : ''}`;
+  await jsonOrThrow(await fetchWithOptions(url, { ...request, method: 'DELETE', skipDeduplication: true }));
+}
+
+/**
+ * Replace a replica whose journal its node found damaged: the replica is
+ * removed from the group and a new one is added on the same node. The
+ * request returns when the replacement has started; the group view's
+ * `change` reports where it stands.
+ */
+export async function replaceReplica(storeId: string, groupId: string, replicaId: string, options?: RequestOptions): Promise<{ operation_id?: number; replica_id?: number }> {
+  const url = `/api/stores/${encodeURIComponent(storeId)}/groups/${encodeURIComponent(groupId)}/replicas/${encodeURIComponent(replicaId)}/replace`;
+  return jsonOrThrow(await fetchWithOptions(url, { ...options, method: 'POST', skipDeduplication: true }));
+}
+
+/**
+ * Ask for the membership operation a group has in progress to be
+ * cancelled. An operation whose change is recorded is refused: it can only
+ * be completed.
+ */
+export async function cancelMembershipChange(storeId: string, groupId: string, options?: RequestOptions): Promise<void> {
+  const url = `/api/stores/${encodeURIComponent(storeId)}/groups/${encodeURIComponent(groupId)}/change/cancel`;
+  await jsonOrThrow(await fetchWithOptions(url, { ...options, method: 'POST', skipDeduplication: true }));
+}
+
+/** Have the stopped membership operation of a group tried again. */
+export async function retryMembershipChange(storeId: string, groupId: string, options?: RequestOptions): Promise<void> {
+  const url = `/api/stores/${encodeURIComponent(storeId)}/groups/${encodeURIComponent(groupId)}/change/retry`;
+  await jsonOrThrow(await fetchWithOptions(url, { ...options, method: 'POST', skipDeduplication: true }));
 }
 
 // ─────────────────────────────────────────────────────────────────────

@@ -46,7 +46,7 @@ mod store_shutdown;
 pub mod watch_registry;
 
 pub use group::ProposeResult;
-pub use group_config::{GroupConfigStore, PxGroupConfig, PxGroupMember};
+pub use group_config::{PxGroupConfig, PxGroupMember};
 pub use node_config::{NodeConfig, NodeConfigStore, NodeGroupEntry, NodeStoreEntry};
 
 pub use local_replica::*;

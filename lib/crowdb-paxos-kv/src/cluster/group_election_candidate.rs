@@ -31,6 +31,13 @@ impl PxGroup {
     ) {
         let replica = self.local_replica();
 
+        // A replica that is still joining is not a member of the
+        // configuration it catches up in: it does not stand in it.
+        if !replica.voting {
+            debug!("no election: this replica is not a voting member");
+            return;
+        }
+
         // A leader recovers nothing at or below the boundary; one that
         // does not hold those slots could not finish its recovery.
         if replica.contiguous_chosen() < self.membership_boundary_slot() {

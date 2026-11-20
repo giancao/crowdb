@@ -76,7 +76,8 @@ test('shell defaults and tree interactions distinguish live and stopped release 
   await group.click({ button: 'right' });
   await page.getByRole('menuitem', { name: 'Add Replica', exact: true }).click();
   const replica = page.getByRole('dialog', { name: 'Add Replica', exact: true });
-  await expect(replica.getByLabel('Replica ID (optional)')).toHaveValue('3');
+  // Group 0 gives the replica its id: the dialog does not ask for one.
+  await expect(replica.getByLabel(/Replica ID/)).toHaveCount(0);
   const eligible = async () => replica.getByLabel('Node', { exact: true }).locator('option').evaluateAll(options =>
     options.filter(option => !(option as HTMLOptionElement).disabled).map(option => (option as HTMLOptionElement).value));
   expect(await eligible()).toEqual(['3', '4']);
@@ -85,9 +86,17 @@ test('shell defaults and tree interactions distinguish live and stopped release 
     await replica.getByRole('button', { name: 'Add Replica', exact: true }).click();
     await expect(replica).toHaveCount(0);
   });
+  // The dialog does not wait for the addition. The leader of Group 0 carries it out, and the group then elects a leader in
+  // its new membership epoch: the replica Group 0 numbered 3 shows as a follower, with no change left running.
+  await step('shell defaults: added replica follows', async () => {
+    const groupBranch = sidebar.getByTestId('tree-node-G-207-1');
+    await expect(groupBranch.getByTestId('tree-node-LR-207-1-3').getByTitle('Follower', { exact: true })).toBeVisible({ timeout: 10_000 });
+    await expect(groupBranch.getByTestId('replica-catching-up')).toHaveCount(0);
+    await expect(groupBranch.getByTestId('group-change-running')).toHaveCount(0);
+    await expect(groupBranch.getByTestId('group-change-failed')).toHaveCount(0);
+  });
   await group.click({ button: 'right' });
   await page.getByRole('menuitem', { name: 'Add Replica', exact: true }).click();
-  await expect(replica.getByLabel('Replica ID (optional)')).toHaveValue('4');
   expect(await eligible()).toEqual(['4']);
   await replica.getByRole('button', { name: 'Cancel', exact: true }).click();
   await page.getByTestId('domain-cluster').click();

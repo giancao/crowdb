@@ -106,7 +106,6 @@ async fn restore_rejects_corrupt_node_config_instead_of_using_cli_replica() {
             store_id: 0,
             group_id: 1,
         }],
-        99,
         &registry,
     )
     .await

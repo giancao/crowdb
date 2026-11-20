@@ -43,16 +43,40 @@ class WalWebCluster(Cluster):
                      "--cpu-shares", "1024", "--env", "TOKIO_WORKER_THREADS=1", "--memory", "64m",
                      "--mount", f"type=bind,source={data},target=/opt/crowdb/data", self.image,
                      "-R", "crowdb:crowdb", "/opt/crowdb/data/persistent/console/default")
+        # A fixed address: a case that stops the console finds it there again.
         self.addresses.append(start_node(self, index, data,
             ("server", "web", "--skip-startup-restore", "--bind", "0.0.0.0", "--port", "6135",
              "--ui-root", "/opt/crowdb/ui", "--log-dir", "/opt/crowdb/data/log/web"),
+            str(subnet.network_address + index + 2),
             environment=("CROWDB_RUNTIME_ROOT=/opt/crowdb/data",)))
         wait(lambda: HTTP.open(f"http://{self.addresses[-1]}:6135/healthz", timeout=5).read(),
              lambda body: body == b"ok", "WAL recovery release Web listener", seconds=20)
         return self
 
+    def damage_journal(self, body):
+        node, store, group = body.get("node"), body.get("store"), body.get("group")
+        if any(type(value) is not int for value in (node, store, group)) or not 0 <= node < self.node_count:
+            raise ValueError("journal damage needs an owned KV node, a store and a group")
+        super().control({"action": "stop", "node": node})
+        # One byte of the first record of the newest segment that holds
+        # several records: valid frames follow the damage, so it is no torn tail.
+        script = ('my @s = sort grep { -s $_ > 400 } glob("$ARGV[0]/seg-*.ck"); die "no segment" unless @s; '
+                  'open(my $f, "+<", $s[-1]) or die $!; binmode $f; seek($f, 40, 0); read($f, my $b, 1); '
+                  'seek($f, 40, 0); print $f chr(ord($b) ^ 1); close $f or die $!; print $s[-1];')
+        helper = f"{self.run_id}-journal-damage-{node}"
+        self.containers.append(helper)
+        segment = self.command(
+            "run", "--rm", "--name", helper, "--label", f"{LABEL}={self.run_id}", "--network", "none",
+            "--entrypoint", "/usr/bin/perl", "--cpu-shares", "1024", "--memory", "64m",
+            "--mount", f"type=bind,source={self.data_paths[node]},target=/opt/crowdb/data", self.image,
+            "-e", script, f"/opt/crowdb/data/kv/waldata/store{store}/group{group}")
+        super().control({"action": "start", "node": node})
+        return {"segment": segment}
+
     def control(self, body):
         action = body.get("action")
+        if action == "damage-journal":
+            return self.damage_journal(body)
         if action not in ("stop-voters", "start-voters"):
             return super().control(body)
         if type(body.get("node")) is not int or body["node"] != 0:

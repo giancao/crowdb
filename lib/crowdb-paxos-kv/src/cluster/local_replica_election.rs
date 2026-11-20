@@ -77,11 +77,16 @@ impl PxLocalReplica {
     /// Refused, with nothing changed, unless `new_term` is above the current
     /// term. The round that proposes `new_term` started earlier: since then
     /// this replica may have voted in `new_term` or adopted a later term.
+    /// Refused as well for a replica that is not a voting member: it has no
+    /// vote to give itself and does not lead.
     ///
     /// Caller is responsible for fanning out `RequestVote` to peers.
     #[must_use]
     #[tracing::instrument(level = "info", skip_all, fields(s = self.log_store_id.load(Ordering::Acquire), g = self.log_group_id.load(Ordering::Acquire), replica = self.id, new_term))]
     pub fn become_candidate(&self, new_term: PxTerm) -> bool {
+        if !self.voting {
+            return false;
+        }
         let lease = Duration::from_millis(self.lease_duration_ms());
         let now = Instant::now();
         let entered = self.with_election_state(|s| {
@@ -177,6 +182,7 @@ impl PxLocalReplica {
     }
 
     /// `PreVote` decision (no state mutation). Reply iff:
+    /// - this replica is a voting member, AND
     /// - `req.term > current_term` (we'd vote in that term), AND
     /// - candidate's log is up-to-date, AND
     /// - `now >= vote_lockout_until`.
@@ -186,7 +192,8 @@ impl PxLocalReplica {
     pub(super) fn handle_pre_vote(&self, req: VoteRequestPayload) -> VoteReply {
         let now = Instant::now();
         let state = self.election_state.lock();
-        let granted = req.term > state.current_term
+        let granted = self.voting
+            && req.term > state.current_term
             && self.candidate_log_up_to_date(&req)
             && now >= state.vote_lockout_until
             && (state.role != PxLocalReplicaRole::Leader || self.lease_read_until() <= now);
@@ -213,7 +220,8 @@ impl PxLocalReplica {
     /// `RequestVote` decision (state-mutating). Same checks as `handle_pre_vote`
     /// plus a `voted_for ∈ {None, candidate_id}` check in `req.term`. On grant
     /// the responder adopts `req.term`, sets `voted_for = candidate_id`, and
-    /// extends `vote_lockout_until`.
+    /// extends `vote_lockout_until`. A replica that is not a voting member
+    /// grants nothing and changes nothing.
     pub(super) async fn handle_request_vote(&self, req: VoteRequestPayload) -> VoteReply {
         // Vote lockout extension reuses the configured lease duration so
         // followers honor the per-group profile (e.g. WAN) rather than the
@@ -230,7 +238,7 @@ impl PxLocalReplica {
                 || (req.term == state.current_term
                     && state.voted_for.map_or(true, |v| v == req.candidate_id));
             let mut granted = false;
-            if term_ok && log_up_to_date && lockout_ok {
+            if self.voting && term_ok && log_up_to_date && lockout_ok {
                 if req.term > state.current_term {
                     state.current_term = req.term;
                     state.voted_for = None;

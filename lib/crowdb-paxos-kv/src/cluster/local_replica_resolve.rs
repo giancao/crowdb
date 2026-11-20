@@ -95,6 +95,19 @@ impl PxLocalReplica {
             trim_slot,
             highest_accepted_slot: self.acceptor.accepted_log_tip().map_or(0, |(_, slot)| slot),
             slots,
+            journal_bytes: 0,
+        }
+    }
+
+    /// Bytes of journal this replica holds in segments that may carry slots
+    /// at or above `first`. A replica without a journal holds none.
+    ///
+    /// # Errors
+    /// Returns the journal's error when its segment metadata cannot be read.
+    pub async fn journal_bytes_from(&self, first: SlotIndex) -> std::io::Result<u64> {
+        match self.wal.as_ref() {
+            Some(wal) => wal.journal_bytes_from(first).await,
+            None => Ok(0),
         }
     }
 

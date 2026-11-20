@@ -27,7 +27,7 @@ use super::pipeline_backend::{WalBlockAlignment, WalPipelineBackend};
 use super::pipeline_writer::{spawn_pipeline_writer, EncodedRecord, PendingWrite, WriterCommand};
 use super::record::WALRecord;
 use super::replay::PendingSealedEntry;
-use super::scan::{read_slot_range_with_active, ActiveTail, SlotRangeRead};
+use super::scan::{journal_bytes_from, read_slot_range_with_active, ActiveTail, SlotRangeRead};
 use super::segment_meta::SealedEntry;
 use super::IoBackend;
 
@@ -412,6 +412,28 @@ impl WalEngine {
         read_slot_range_with_active(&self.backend, &disks, self.group_id, first, last, &active).await
     }
 
+    /// Bytes of journal held in segments that may carry slots at or above
+    /// `first`; see [`journal_bytes_from`]. Reads segment metadata, no
+    /// segment.
+    ///
+    /// # Errors
+    /// Returns IO error if segment metadata cannot be read.
+    pub async fn journal_bytes_from(&self, first: SlotIndex) -> io::Result<u64> {
+        // Taken before the segment metadata is read: a segment sealed in
+        // between is then found sealed, with its seal length.
+        let active: Vec<ActiveTail> = self
+            .pipelines
+            .iter()
+            .filter_map(|pipeline| pipeline.active_tail.load_full().map(|tail| *tail))
+            .collect();
+        let disks: Vec<std::path::PathBuf> = self
+            .pipelines
+            .iter()
+            .filter_map(|pipeline| pipeline.pipeline_path.parent().map(std::path::Path::to_path_buf))
+            .collect();
+        journal_bytes_from(&self.backend, &disks, self.group_id, first, &active).await
+    }
+
     /// Seal all active segments (used during shutdown or forced rotation).
     ///
     /// # Errors
@@ -499,9 +521,10 @@ impl WalEngine {
         self.snapshot_slot.load(Ordering::Acquire)
     }
 
-    /// Set the highest slot covered by a persisted snapshot marker.
+    /// Raise the highest slot covered by a persisted snapshot marker. It
+    /// never moves back: two persistence rounds may report in either order.
     pub fn set_snapshot_slot(&self, slot: SlotIndex) {
-        self.snapshot_slot.store(slot, Ordering::Release);
+        self.snapshot_slot.fetch_max(slot, Ordering::AcqRel);
     }
 
     /// Backend reference (for replay, GC file ops).

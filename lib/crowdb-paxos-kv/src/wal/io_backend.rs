@@ -197,6 +197,17 @@ impl IoBackend {
         }
     }
 
+    /// Rename a directory with everything in it.
+    ///
+    /// # Errors
+    /// Returns IO error if the rename fails or the directory does not exist.
+    pub async fn rename_dir(&self, from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
+        match self {
+            Self::File | Self::Uring(_) | Self::BlockDevice(_) => tokio::fs::rename(from, to).await,
+            Self::MemBlock(disk) => disk.rename_prefix(from.as_ref(), to.as_ref()),
+        }
+    }
+
     /// Make a directory's entries durable: a created file, a rename or an
     /// unlink is not durable until its directory is synced.
     ///

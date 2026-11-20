@@ -2,14 +2,14 @@
 // Licensed under the Apache License, Version 2.0.
 
 import { useEffect, useState, useMemo } from 'react';
-import { FolderTree, Monitor, Database, Boxes, HardDrive, Cog, Rocket, Building2, ExternalLink } from 'lucide-react';
+import { FolderTree, Monitor, Database, Boxes, HardDrive, Cog, Rocket, Building2, ExternalLink, RefreshCw, ShieldAlert, AlertTriangle } from 'lucide-react';
 import { useDomain, useNavigationSnapshot } from '../contexts/DomainContext';
 import { Tree, TreeNode } from '../components/Tree';
 import { Button } from '../components/ui/Button';
 import { Domain, Rack, EnrichedStoreView, NodeStore, CrowdbKVServerView, NodeHealth, DiskdbInstanceInfo, CapacityUsageResponse, HardwareCapacitySummary } from '../types';
 import { crowdbKvServerByNodeId } from '../data/crowdbKvServers';
 import { DEFAULT_DC_ID, DEFAULT_DC_NAME } from '../data/defaultDatacenter';
-import { groupLabel, localReplicaLabel, nodeLabel, rackLabel, storeLabel, toUiHealth, toUiReplicaRole, toUiRole } from '../utils/entityDisplay';
+import { changeStopped, membershipChanging, groupLabel, isCatchingUpReplica, isDamagedReplica, localReplicaLabel, nodeLabel, rackLabel, storeLabel, toUiHealth, toUiReplicaRole, toUiRole } from '../utils/entityDisplay';
 import type { NodeDiskGroups } from '../data/useCapacityTree';
 import type { NodeDeploymentStatus, ServerSummary } from '../api';
 import { isAuxiliaryKind, serviceInstanceLabel } from '../services/client';
@@ -20,6 +20,33 @@ import { storageTree } from './storageTree';
 import type { CandidateSummary } from '../storage/types';
 
 /** Fixed UI-only datacenter root wrapping the rack/store children. */
+/** `Damaged` or `Catching up` in the place of the role of a replica that is no running member. */
+function replicaStateSuffix(replica: { state?: string | null }) {
+  if (isDamagedReplica(replica)) return <span data-testid="replica-damaged"
+    className="tw-inline-flex tw-items-center tw-gap-1 tw-px-1 tw-py-0.5 tw-text-xs tw-rounded tw-bg-red-500/10 tw-text-red-500 tw-border tw-border-red-500/30">
+    <ShieldAlert className="tw-h-3 tw-w-3" aria-hidden="true" />Damaged</span>;
+  if (isCatchingUpReplica(replica)) return <span data-testid="replica-catching-up"
+    className="tw-inline-flex tw-items-center tw-gap-1 tw-px-1 tw-py-0.5 tw-text-xs tw-rounded tw-bg-blue-500/10 tw-text-blue-500 tw-border tw-border-blue-500/30">
+    <RefreshCw className="tw-h-3 tw-w-3" aria-hidden="true" />Catching up</span>;
+  return undefined;
+}
+
+/** Whether a replica runs as a member: only then it has a role to show. */
+function hasRole(replica: { state?: string | null }) {
+  return !isDamagedReplica(replica) && !isCatchingUpReplica(replica);
+}
+
+/** Next to the health of a group: its membership change stopped, its membership changes, or the last change failed. */
+function groupChangeSuffix(group: { change?: { state: string }; membership_state?: string }) {
+  if (changeStopped(group.change)) return <span data-testid="group-change-stopped" role="img" aria-label="Membership change stopped" className="tw-text-amber-500">
+    <AlertTriangle className="tw-h-3.5 tw-w-3.5" aria-hidden="true" /></span>;
+  if (membershipChanging(group)) return <span data-testid="group-change-running" role="img" aria-label="Membership change in progress" className="tw-text-blue-500">
+    <RefreshCw className="tw-h-3.5 tw-w-3.5" aria-hidden="true" /></span>;
+  if (group.change?.state === 'failed') return <span data-testid="group-change-failed" role="img" aria-label="Last membership change failed" className="tw-text-amber-500">
+    <AlertTriangle className="tw-h-3.5 tw-w-3.5" aria-hidden="true" /></span>;
+  return undefined;
+}
+
 function datacenterRoot(children: TreeNode[]): TreeNode {
   return {
     id: `DC-${DEFAULT_DC_ID}`,
@@ -215,6 +242,7 @@ export function Sidebar({
           label: groupLabel(String(group.group_id)),
           type: 'Group' as const,
           icon: <Boxes className="tw-h-4 tw-w-4 tw-text-muted" />,
+          suffix: groupChangeSuffix(group),
           health: toUiHealth(group.state),
           parentIds: { store_id: String(store.store_id) },
           children: (group.replicas || []).map((replica) => ({
@@ -223,7 +251,8 @@ export function Sidebar({
             label: localReplicaLabel(replica.replica_id),
             type: 'Replica' as const,
             icon: <HardDrive className="tw-h-4 tw-w-4 tw-text-muted" />,
-            role: toUiRole(String(replica.role)),
+            role: hasRole(replica) ? toUiRole(String(replica.role)) : undefined,
+            suffix: replicaStateSuffix(replica),
             health: toUiHealth(String(replica.state)),
             parentIds: { store_id: String(store.store_id), group_id: String(group.group_id), node_id: String(replica.node_id) },
           })),
@@ -250,6 +279,7 @@ export function Sidebar({
             label: groupLabel(gid),
             type: 'Group' as const,
             icon: <Boxes className="tw-h-4 tw-w-4 tw-text-muted" />,
+            suffix: groupChangeSuffix(group),
             health: toUiHealth(group.state),
             parentIds: { store_id: sid },
             children: replicas.map((r) => ({
@@ -258,7 +288,8 @@ export function Sidebar({
               label: localReplicaLabel(r.replica_id),
               type: 'Replica' as const,
               icon: <HardDrive className="tw-h-4 tw-w-4 tw-text-muted" />,
-              role: toUiReplicaRole(String(r.role), String(r.state)),
+              role: hasRole(r) ? toUiReplicaRole(String(r.role), String(r.state)) : undefined,
+              suffix: replicaStateSuffix(r),
               health: toUiHealth(String(r.state)),
               parentIds: { store_id: sid, group_id: gid, node_id: String(r.node_id ?? '') },
             })),

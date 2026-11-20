@@ -1,8 +1,8 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! Per-node configuration cache: single JSON file replacing per-group
-//! `GroupConfigStore` files.
+//! Per-node configuration cache: one JSON file for all the groups a node
+//! hosts.
 //!
 //! `NodeConfig` is the durable, per-node snapshot of all stores and
 //! groups hosted on this node, including their membership. On restart,
@@ -164,6 +164,15 @@ impl NodeConfigStore {
     #[allow(dead_code)]
     pub(crate) fn path(&self) -> &Path {
         &self.config_path
+    }
+
+    /// Whether the config file exists. A node that has created a group has
+    /// one: the group's entry is written before its journal directory.
+    ///
+    /// # Errors
+    /// Returns IO error if the file's presence cannot be determined.
+    pub async fn exists(&self) -> io::Result<bool> {
+        fs::try_exists(&self.config_path).await
     }
 
     /// Load the full node config, or `NodeConfig::default()` if no file

@@ -552,6 +552,47 @@ pub async fn read_slot_range(
     read_slot_range_with_active(backend, disk_paths, group_id, first, last, &[]).await
 }
 
+/// Bytes of journal a group holds in segments that may carry slots at or
+/// above `first`: the seal length of every sealed segment whose highest slot
+/// is not below `first`, and the written part of the segments in `active`.
+/// A segment counts whole, so the segment that holds `first` adds what it
+/// holds below `first` as well. The caller takes `active` from the writers
+/// before this reads the segment metadata; a segment sealed in between is
+/// counted once, as sealed. No segment is read.
+///
+/// # Errors
+/// Returns IO error if segment metadata cannot be read.
+pub async fn journal_bytes_from(
+    backend: &Arc<IoBackend>,
+    disk_paths: &[PathBuf],
+    group_id: PxGroupId,
+    first: SlotIndex,
+    active: &[ActiveTail],
+) -> io::Result<u64> {
+    let mut bytes = 0u64;
+    for (disk_idx, disk_path) in disk_paths.iter().enumerate() {
+        let group_dir = disk_path.join(format!("group{group_id}"));
+        if !backend.exists(&group_dir).await {
+            continue;
+        }
+        let meta = load_segment_meta(backend, &group_dir, group_id).await?;
+        // Slot 0 belongs to votes; a segment without slot records has
+        // `max_slot` 0.
+        bytes += meta
+            .live()
+            .filter(|entry| entry.max_slot >= first.max(1))
+            .map(|entry| entry.seal_length)
+            .sum::<u64>();
+        bytes += active
+            .iter()
+            .filter(|tail| tail.disk_idx == disk_idx)
+            .filter(|tail| meta.sealed(tail.segment_id).is_none() && !meta.is_removed(tail.segment_id))
+            .map(|tail| tail.written_len)
+            .sum::<u64>();
+    }
+    Ok(bytes)
+}
+
 /// [`read_slot_range`] that also reads the written part of the segments in
 /// `active`. The caller takes `active` from the writers before this reads
 /// the segment metadata: a segment sealed in between is then found sealed.

@@ -167,6 +167,33 @@ pub struct JoinGroupRequest {
     pub peer_endpoint: String,
     #[serde(default)]
     pub bootstrap: Option<SystemBootstrapIdentity>,
+    /// The membership boundary of the epoch the members are in, read from
+    /// the supplying member's group status. The joining replica catches up
+    /// in that epoch and, like its members, decides nothing at or below it.
+    #[serde(default)]
+    pub membership_boundary_slot: u64,
+}
+
+/// Where a joining replica starts from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum JoinStart {
+    /// A snapshot imported from the supplying member.
+    Snapshot,
+    /// The Tree the node already held for the group.
+    LocalTree,
+    /// The replica had joined before this request.
+    AlreadyJoined,
+}
+
+/// `POST /stores/{sid}/groups/{gid}/join` reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
+pub struct JoinGroupResult {
+    pub start: JoinStart,
+    /// The slot the replica's Tree covers when the join returns.
+    pub start_slot: u64,
 }
 
 // ── Step-down ───────────────────────────────────────────────────
@@ -208,6 +235,33 @@ pub struct DecideThroughResult {
     /// its repair is still filling slots: ask again.
     pub done: bool,
     pub contiguous_chosen: u64,
+}
+
+// ── Flush ───────────────────────────────────────────────────────
+
+/// `POST /stores/{sid}/groups/{gid}/flush` body. A request without a body
+/// is an ordinary flush.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
+pub struct FlushRequest {
+    /// Run one flush with persistent and return when it has ended: the
+    /// replica's durable coverage then includes what it had applied. An
+    /// ordinary flush gives no durability.
+    #[serde(default)]
+    pub persistent: bool,
+}
+
+/// `POST /stores/{sid}/groups/{gid}/flush` response.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
+pub struct FlushResult {
+    pub store_id: u64,
+    pub group_id: u64,
+    pub accepted: bool,
+    /// The slot up to which the replica's Tree is durable, as the group
+    /// status reports it. Only a persistent flush advances it.
+    #[serde(default)]
+    pub durable_slot: u64,
 }
 
 // ── Wipe user data ──────────────────────────────────────────────
@@ -347,6 +401,23 @@ pub struct StoreStatus {
     pub messages: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<GroupStatus>,
+    /// Groups of this store that the node hosts but does not run: their
+    /// journal was found damaged at startup. They are not in `groups`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub damaged_groups: Vec<DamagedGroupStatus>,
+}
+
+/// A group whose journal the node found damaged at startup. The replica
+/// answers no request until it is replaced under a new replica id.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
+pub struct DamagedGroupStatus {
+    pub group_id: u64,
+    /// The replica id the node holds for this group.
+    pub replica_id: u64,
+    /// The damaged segments and what is wrong with each.
+    pub reason: String,
+    pub detected_unix_ms: u64,
 }
 
 /// One group within a `StoreStatus`.

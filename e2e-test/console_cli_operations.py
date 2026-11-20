@@ -3,6 +3,8 @@
 """Retained CLI metadata and data semantics against normal admitted nodes."""
 
 import json
+import signal
+import subprocess
 
 
 def observation(cluster):
@@ -42,12 +44,54 @@ def logical(cluster):
     assert "90" in groups and "91" in groups, groups
     cluster.invoke("paxos-kv", "data", "put", "--store", "9", "--group", "90", "--key", "witness", "--value", "owned")
     assert "owned" in cluster.invoke("paxos-kv", "data", "get", "--store", "9", "--group", "90", "--key", "witness")
+    replicas(cluster)
     cluster.invoke("paxos-kv", "group", "remove", "--store", "9", "--group", "91")
     groups = cluster.invoke("paxos-kv", "group", "list", "--store", "9")
     assert "90" in groups and "91" not in groups, groups
     cluster.invoke("paxos-kv", "store", "remove", "--id", "9")
     stores = cluster.invoke("paxos-kv", "store", "list")
     assert not any(line.split()[0] == "9" for line in stores.splitlines() if line.split()), stores
+
+
+def replicas(cluster):
+    """A replica is added and removed by operations the leader of Group 0 carries out."""
+    group = ("--store", "9", "--group", "90")
+    add = ("paxos-kv", "replica", "add", *group, "--node", "2")
+    # Group 0 gives the ids: the group began at 900, and an id is given out once.
+    added = cluster.invoke(*add)
+    assert added.strip() == "added replica 901 to group 90 in store 9", added
+    # The operation has ended: there is nothing to cancel or to try again.
+    cluster.invoke("paxos-kv", "replica", "cancel", *group, expected_exit=2)
+    cluster.invoke("paxos-kv", "replica", "retry", *group, expected_exit=2)
+    removed = cluster.invoke("paxos-kv", "replica", "remove", *group, "--replica-id", "901")
+    assert removed.strip() == "removed replica 901 from group 90 in store 9", removed
+
+    # The command that submitted an addition is interrupted at its first line of progress. The
+    # addition is Group 0's and goes on.
+    command = cluster.arguments(*add)
+    process = subprocess.Popen(command, env=cluster.environment(), stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True)
+    try:
+        seen = []
+        while not (seen and seen[-1].startswith("[")):
+            line = process.stderr.readline()
+            assert line, ("the command ended before it reported progress", seen, process.poll())
+            seen.append(line)
+        process.send_signal(signal.SIGINT)
+        process.wait(timeout=30)
+    finally:
+        process.kill()
+        process.wait()
+    assert process.returncode != 0, seen
+    # The same command again follows the operation while it is in progress. Once the operation has
+    # ended, the node holds the replica and the command says so.
+    again = subprocess.run(command, env=cluster.environment(), capture_output=True, text=True, timeout=210)
+    if again.returncode == 0:
+        assert again.stdout.strip() == "added replica 902 to group 90 in store 9", again.stdout + again.stderr
+    else:
+        assert again.returncode == 2 and "already exists" in again.stderr, again.stdout + again.stderr
+    removed = cluster.invoke("paxos-kv", "replica", "remove", *group, "--replica-id", "902")
+    assert removed.strip() == "removed replica 902 from group 90 in store 9", removed
 
 
 def data(cluster):

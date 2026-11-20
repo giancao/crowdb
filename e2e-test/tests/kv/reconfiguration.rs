@@ -72,12 +72,17 @@ async fn imported_value(ip: &str, required: u64) {
 async fn add_member(http: &Client, ips: &[String], index: usize, epoch: u64) {
     let source = leader(http, &ips[..index], 1).await;
     let required = applied(http, &ips[source]).await;
+    // The joining replica catches up in the members' epoch, under its boundary.
+    let boundary = topology(http, &ips[source]).await["stores"][0]["groups"][0]["membership_boundary_slot"]
+        .as_u64()
+        .expect("group membership boundary");
     request(
         http,
         &origin(&ips[index]),
         Method::POST,
         &format!("/stores/{index}/groups/1/join"),
-        json!({"replica_id": index + 1, "peer_endpoint": format!("{}:7001", ips[source])}),
+        json!({"replica_id": index + 1, "peer_endpoint": format!("{}:7001", ips[source]),
+            "membership_boundary_slot": boundary}),
         201,
     )
     .await;
@@ -100,13 +105,15 @@ async fn add_member(http: &Client, ips: &[String], index: usize, epoch: u64) {
         .enumerate()
         .map(|(peer, ip)| json!({"replica_id": peer + 1, "endpoint": format!("{ip}:7001"), "voting": true}))
         .collect();
-    membership(
+    // Registered without a membership epoch: it stays non-voting in the
+    // epoch the members are in.
+    request(
         http,
-        &ips[index],
+        &origin(&ips[index]),
         Method::POST,
         &format!("/stores/{index}/groups/1/remotes"),
         json!(remotes),
-        epoch,
+        200,
     )
     .await;
     let required = applied(http, &ips[source]).await;
@@ -129,6 +136,17 @@ async fn add_member(http: &Client, ips: &[String], index: usize, epoch: u64) {
         )
         .await;
     }
+    // The install on the new member names the member itself: it votes from
+    // this epoch on.
+    membership(
+        http,
+        &ips[index],
+        Method::POST,
+        &format!("/stores/{index}/groups/1/remotes"),
+        json!([{"replica_id": index + 1, "endpoint": format!("{}:7001", ips[index]), "voting": true}]),
+        epoch,
+    )
+    .await;
     leader(http, &ips[..=index], 1).await;
 }
 

@@ -343,8 +343,8 @@ impl PxRemoteReplica {
                 },
                 group_id,
                 membership_epoch,
-                start_slot,
-                end_slot,
+                (start_slot, end_slot),
+                false,
             ),
         )
         .await;

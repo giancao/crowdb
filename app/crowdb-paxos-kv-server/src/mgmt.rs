@@ -29,7 +29,6 @@ use axum::{Json, Router};
 use serde::Serialize;
 use utoipa::{OpenApi, ToSchema};
 
-use crowdb_paxos_kv::cluster::group_config::GroupConfigStore;
 use crowdb_paxos_kv::cluster::node_config::NodeConfigStore;
 use crowdb_paxos_kv::cluster::status::{GroupStatus, RemoteStatus, ReplicaStatus, StoreStatus};
 use crowdb_protocol::mgmt::{
@@ -84,48 +83,20 @@ pub(crate) async fn resolve_store_port(state: &RegistryArc, explicit: Option<u16
     }
 }
 
-/// Resolve the persisted listen port for `store_id` from the on-disk
-/// node config. Checks `node-config.json` first (the primary format),
-/// then falls back to legacy `store{S}_group{G}.json` files for
-/// migration. Returns `None` if no config exists or no valid endpoint
-/// is found.
+/// Resolve the persisted listen port for `store_id` from the group entries
+/// of `node-config.json`. Returns `None` if the store has no entry or no
+/// member endpoint names a port.
 ///
 /// Priority: explicit port > persisted config port > OS-assigned (port 0).
 pub async fn persisted_port_for_store(config_root: &std::path::Path, store_id: u64) -> Option<u16> {
-    // Primary: node-config.json.
-    let node_store = NodeConfigStore::new(config_root);
-    if let Ok(config) = node_store.load().await {
-        if let Some(store_entry) = config.store(store_id) {
-            for group in &store_entry.groups {
-                if let Some(port) = extract_port_from_members(&group.members) {
-                    return Some(port);
-                }
-            }
-        }
-    }
-
-    // Fallback: legacy per-group config files.
-    let conf_dir = std::fs::read_dir(config_root).ok()?;
-    for entry in conf_dir.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if let Some(rest) = name.strip_prefix(&format!("store{store_id}_group")) {
-            if let Some(group_str) = rest.strip_suffix(".json") {
-                if let Ok(group_id) = group_str.parse::<u64>() {
-                    let store = GroupConfigStore::new(config_root, store_id, group_id);
-                    if let Ok(Some(config)) = store.load().await {
-                        if let Some(port) = extract_port_from_members(&config.members) {
-                            return Some(port);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
+    let config = NodeConfigStore::new(config_root).load().await.ok()?;
+    config
+        .store(store_id)?
+        .groups
+        .iter()
+        .find_map(|group| extract_port_from_members(&group.members))
 }
 
-/// Extract the first non-zero port from a list of group members.
 fn extract_port_from_members(
     members: &[crowdb_paxos_kv::cluster::group_config::PxGroupMember],
 ) -> Option<u16> {
@@ -239,12 +210,15 @@ pub fn router(state: RegistryArc) -> Router {
             AddStoreRequest,
             AddGroupRequest,
             crowdb_protocol::mgmt::JoinGroupRequest,
+            crowdb_protocol::mgmt::JoinGroupResult,
+            crowdb_protocol::mgmt::JoinStart,
             RemoteReplicaInfo,
             RemoteListResponse,
             TopologyResponse,
             StepDownRequest,
             StepDownResult,
-            group_ops::FlushResult,
+            crowdb_protocol::mgmt::FlushRequest,
+            crowdb_protocol::mgmt::FlushResult,
             WipeResult,
             group_ops::ReadinessResponse,
             group_ops::OperationResponse,

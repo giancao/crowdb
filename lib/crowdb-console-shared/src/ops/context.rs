@@ -179,6 +179,29 @@ impl OpContext {
         GroupMembershipClient::from_shared(Arc::clone(&self.kv))
     }
 
+    /// What the membership operations of a group work with: Group 0 and
+    /// the management addresses of the nodes, from their registrations in
+    /// Group 0 or, in a test scenario, from the local config.
+    ///
+    /// # Panics
+    /// Panics if the config `RwLock` is poisoned.
+    #[must_use]
+    pub fn membership_ops(&self) -> crowdb_paxos_kv_client::membership_ops::MembershipContext {
+        use crowdb_paxos_kv_client::membership_ops::{MembershipContext, NodeDirectory};
+        let nodes = if self.test_scenario {
+            NodeDirectory::Fixed(
+                self.config()
+                    .servers
+                    .iter()
+                    .filter_map(|server| Some((server.node_id?, server.url.clone())))
+                    .collect(),
+            )
+        } else {
+            NodeDirectory::Registered
+        };
+        MembershipContext::new(Arc::clone(&self.kv), nodes)
+    }
+
     /// Re-seed the group-0 leader hint. Called after deploying servers
     /// (e.g. `local_deploy`) so subsequent sysdata writes target the
     /// correct endpoint.
@@ -274,6 +297,21 @@ impl OpContext {
             });
         }
         Ok(endpoint)
+    }
+
+    /// The nodes with a live `crowdb-paxos-kv-server` registration in Group 0.
+    ///
+    /// # Errors
+    /// Returns the Group 0 read error.
+    pub async fn live_kv_server_nodes(&self) -> Result<Vec<u64>> {
+        let instances = self.sysmd.read_all_kv_server_instances().await?;
+        let mut nodes: Vec<u64> = instances
+            .into_iter()
+            .filter_map(|(_, instance)| instance.extra?.kv_server?.node_id)
+            .collect();
+        nodes.sort_unstable();
+        nodes.dedup();
+        Ok(nodes)
     }
 
     /// Access the [`ServiceDiscoveryClient`] for discovering living

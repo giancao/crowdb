@@ -60,6 +60,16 @@ impl PxRpcService {
                     Ok(reply) => reply,
                     Err(error) => return fail(FBKvRetCode::Internal, &format!("journal read: {error}")),
                 };
+                let journal_bytes = if fb_req.journal_bytes() {
+                    match group.local_replica().journal_bytes_from(start_slot).await {
+                        Ok(bytes) => bytes,
+                        Err(error) => {
+                            return fail(FBKvRetCode::Internal, &format!("journal metadata: {error}"))
+                        }
+                    }
+                } else {
+                    0
+                };
                 let slots: Vec<FBResolveSlot> = reply
                     .slots
                     .iter()
@@ -78,6 +88,7 @@ impl PxRpcService {
                     trim_slot: reply.trim_slot,
                     highest_accepted_slot: reply.highest_accepted_slot,
                     slots: Some(builder.create_vector(&slots)),
+                    journal_bytes,
                 }
             } else {
                 // Answered for no other configuration, and nothing adopted.
@@ -94,6 +105,7 @@ impl PxRpcService {
                     trim_slot: 0,
                     highest_accepted_slot: 0,
                     slots: None,
+                    journal_bytes: 0,
                 }
             };
             let response = FBResolveQueryResponse::create(&mut builder, &args);

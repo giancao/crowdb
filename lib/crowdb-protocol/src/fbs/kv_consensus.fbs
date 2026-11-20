@@ -320,6 +320,9 @@ table FBResolveQueryRequest {
     membership_epoch:uint64;
     start_slot:uint64;
     end_slot:uint64;
+    // Also report `journal_bytes`. Asked by a replica that decides whether
+    // to start from the Tree it holds; a resolve round does not ask.
+    journal_bytes:bool;
 }
 
 // `slots` lists, in slot order, the slots of the requested range that hold
@@ -338,6 +341,9 @@ table FBResolveQueryResponse {
     trim_slot:uint64;
     highest_accepted_slot:uint64;
     slots:[FBResolveSlot];
+    // Bytes of journal the responder holds in segments that may carry slots
+    // at or above `start_slot`; 0 unless the request asked for it.
+    journal_bytes:uint64;
 }
 
 table FBResolveFetchRequest {

@@ -3,6 +3,7 @@
 
 //! Boot, disk restore, group-0 reconciliation, and group rebuild.
 
+pub mod damaged;
 pub mod group_rebuild;
 pub mod member_routes;
 pub mod reconcile;

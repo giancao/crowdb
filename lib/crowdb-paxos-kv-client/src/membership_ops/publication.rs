@@ -3,17 +3,21 @@
 
 //! Publish logical membership without overwriting a concurrent winner.
 
-use crowdb_paxos_kv_client::{
+use crate::{
     BatchOp, Error as KvError, GetOutcome, GroupMembershipClient, GroupMembershipSnapshot, ReadMode,
 };
 use crowdb_protocol::common::{GroupValue, ReplicaValue, StoreValue};
 use crowdb_protocol::key::{KvGroupKey, KvReplicaKey, KvStoreKey, TextKey};
 use crowdb_protocol::kv_membership::{canonical_members, GroupMember, GroupMembershipState};
 
-use crate::error::{Error, Result};
-use crate::ops::OpContext;
+use super::MembershipContext;
+use crate::mgmt::{Error, Result};
 
-pub(super) async fn store(ctx: &OpContext, store_id: u64, node_ids: &[u64]) -> Result<()> {
+/// Record a store and the nodes that hold it in Group 0.
+///
+/// # Errors
+/// Returns a conflict for a store that is recorded otherwise.
+pub async fn store(ctx: &MembershipContext, store_id: u64, node_ids: &[u64]) -> Result<()> {
     create(
         ctx,
         KvStoreKey { store_id }.to_path(),
@@ -25,8 +29,12 @@ pub(super) async fn store(ctx: &OpContext, store_id: u64, node_ids: &[u64]) -> R
     .await
 }
 
-pub(super) async fn group(
-    ctx: &OpContext,
+/// Record a group, its replicas and its first membership in Group 0.
+///
+/// # Errors
+/// Returns a conflict for a group that is recorded otherwise.
+pub async fn group(
+    ctx: &MembershipContext,
     store_id: u64,
     group_id: u64,
     members: &[(u64, u64)],
@@ -106,7 +114,11 @@ pub(super) async fn group(
     }
 }
 
-pub(super) async fn initial_membership(
+/// Record the first membership of a group, or find it recorded as it is.
+///
+/// # Errors
+/// Returns a conflict for other members or another epoch.
+pub async fn initial_membership(
     authority: &GroupMembershipClient,
     store_id: u64,
     group_id: u64,
@@ -131,7 +143,11 @@ pub(super) async fn initial_membership(
     }
 }
 
-pub(super) async fn complete_initial(
+/// Complete the first membership of a group.
+///
+/// # Errors
+/// Returns a conflict for a record that changed.
+pub async fn complete_initial(
     authority: &GroupMembershipClient,
     snapshot: &GroupMembershipSnapshot,
 ) -> Result<()> {
@@ -160,7 +176,9 @@ fn put<T: serde::Serialize>(key: &str, value: &T) -> Result<BatchOp> {
     })
 }
 
-pub(super) fn replica_value(store_id: u64, group_id: u64, replica_id: u64, node_id: u64) -> ReplicaValue {
+/// The record of a voting replica, before its endpoint is known.
+#[must_use]
+pub fn replica_value(store_id: u64, group_id: u64, replica_id: u64, node_id: u64) -> ReplicaValue {
     ReplicaValue {
         store_id,
         group_id,
@@ -172,7 +190,7 @@ pub(super) fn replica_value(store_id: u64, group_id: u64, replica_id: u64, node_
     }
 }
 
-pub(super) async fn replica(ctx: &OpContext, value: &ReplicaValue) -> Result<()> {
+pub async fn replica(ctx: &MembershipContext, value: &ReplicaValue) -> Result<()> {
     let store_key = KvStoreKey {
         store_id: value.store_id,
     }
@@ -232,7 +250,7 @@ pub(super) async fn replica(ctx: &OpContext, value: &ReplicaValue) -> Result<()>
     Err(KvError::CasBusy.into())
 }
 
-async fn create<T: serde::Serialize>(ctx: &OpContext, key: String, value: &T) -> Result<()> {
+async fn create<T: serde::Serialize>(ctx: &MembershipContext, key: String, value: &T) -> Result<()> {
     let payload = serde_json::to_vec(value).map_err(|error| Error::Config(error.to_string()))?;
     match ctx.kv().put_cas(0, 0, key.as_bytes(), &payload, 0).await {
         Ok(_) => Ok(()),
@@ -256,7 +274,11 @@ async fn create<T: serde::Serialize>(ctx: &OpContext, key: String, value: &T) ->
     }
 }
 
-pub(super) async fn remove(ctx: &OpContext, key: impl TextKey) -> Result<()> {
+/// Delete a record of the logical plane from Group 0.
+///
+/// # Errors
+/// Returns the error of the delete.
+pub async fn remove(ctx: &MembershipContext, key: impl TextKey) -> Result<()> {
     let path = key.to_path();
     match ctx.kv().delete(0, 0, path.as_bytes(), None).await {
         Ok(_) => Ok(()),

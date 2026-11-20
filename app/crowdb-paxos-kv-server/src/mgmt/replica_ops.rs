@@ -65,8 +65,8 @@ pub(super) async fn list_remote_replicas(
         ),
         request_body = Vec<RemoteReplicaInfo>,
         responses(
-            (status = 200, description = "Remote replicas added"),
-            (status = 400, description = "Invalid remote replica", body = ErrorResponse),
+            (status = 200, description = "Remote replicas added; with the local replica's own entry, the local replica became a voting member"),
+            (status = 400, description = "Invalid remote replica, or the local replica's entry without `voting: true` and a membership epoch", body = ErrorResponse),
             (status = 404, description = "Store or group not found", body = ErrorResponse)
         )
     )]
@@ -94,20 +94,23 @@ pub(super) async fn add_remote_replicas(
     let expected_epoch = check_expected_epoch(&headers, group.membership_epoch())?;
     let boundary = check_boundary_slot(&headers, group.membership_boundary_slot())?;
 
+    // The local replica's own entry belongs to one request only: the install
+    // that promotes a joining replica. It votes from the membership epoch
+    // that request installs. The entry's endpoint is not used.
     let local_id = group.local_replica().id;
-    for r in &remotes {
-        if r.replica_id == local_id {
-            return Err(err_json(
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "cannot add local replica {} as remote; local replicas are managed with the group",
-                    r.replica_id
-                ),
-            ));
-        }
+    let (local, remotes): (Vec<_>, Vec<_>) = remotes.into_iter().partition(|r| r.replica_id == local_id);
+    let promote_local = !local.is_empty();
+    if promote_local && (expected_epoch.is_none() || local.iter().any(|r| !r.voting)) {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "local replica {local_id} is named only by the install that makes it a voting member: \
+                 `voting: true` with a membership epoch"
+            ),
+        ));
     }
     if expected_epoch == Some(group.membership_epoch()) {
-        if remotes_match_existing(&group, &remotes) {
+        if remotes_match_existing(&group, &remotes) && (!promote_local || group.local_replica().voting) {
             return Ok(StatusCode::OK);
         }
         return Err(err_json(
@@ -123,6 +126,7 @@ pub(super) async fn add_remote_replicas(
         s = sid,
         g = gid,
         count = remotes.len(),
+        promote_local,
         "adding remote replicas via management API"
     );
     for r in &remotes {
@@ -139,8 +143,10 @@ pub(super) async fn add_remote_replicas(
         .iter()
         .map(|r| (r.replica_id, r.endpoint.clone(), r.voting))
         .collect();
-    let new_group = rebuild_group_with_new_remotes(&group, &new_remotes);
-    let new_group = new_group;
+    let mut new_group = rebuild_group_with_new_remotes(&group, &new_remotes);
+    if promote_local {
+        new_group.set_local_voting(true);
+    }
     if let Some(epoch) = expected_epoch {
         new_group.set_membership_epoch(epoch);
     }
@@ -166,6 +172,7 @@ pub(super) async fn add_remote_replicas(
         s = sid,
         g = gid,
         count = remotes.len(),
+        promote_local,
         "remote replicas added via management API"
     );
     Ok(StatusCode::OK)
@@ -445,6 +452,33 @@ pub(super) fn check_expected_epoch(
         ));
     }
     Ok(Some(expected))
+}
+
+const REPLICA_ID_HEADER: &str = "x-crowdb-replica-id";
+
+/// A removal that names the replica it means removes that replica only:
+/// one that arrives late, or at the wrong node, finds another replica of
+/// the group here and removes nothing. The named replica is not on this
+/// node, which the caller hears as it hears a group that is gone.
+pub(super) fn check_named_replica(
+    headers: &HeaderMap,
+    local_replica_id: u64,
+) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+    let Some(value) = headers.get(REPLICA_ID_HEADER) else {
+        return Ok(());
+    };
+    let named = value
+        .to_str()
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| err_json(StatusCode::BAD_REQUEST, "invalid replica id header"))?;
+    if named != local_replica_id {
+        return Err(err_json(
+            StatusCode::NOT_FOUND,
+            format!("replica {named} is not on this node: the replica here is {local_replica_id}"),
+        ));
+    }
+    Ok(())
 }
 
 const MEMBERSHIP_BOUNDARY_HEADER: &str = "x-crowdb-membership-boundary-slot";

@@ -26,3 +26,20 @@ it('preserves keyboard selection when live menu items refresh', () => {
   rerender(<ContextMenu items={items()} position={{ x: 10, y: 10 }} onClose={close} />);
   expect(screen.getByRole('menuitem', { name: 'Join' })).toHaveAttribute('tabindex', '0');
 });
+
+it('shows the hint of a disabled item under its label and does not run it', () => {
+  const run = vi.fn();
+  const close = vi.fn();
+  render(<ContextMenu items={[
+    { id: 'held', label: 'Delete Replica', disabled: true, hint: 'Membership change in progress', onSelect: run },
+    { id: 'free', label: 'Add Replica' },
+  ]} position={{ x: 10, y: 10 }} onClose={close} />);
+  const held = screen.getByRole('menuitem', { name: /Delete Replica/ });
+  expect(held).toBeDisabled();
+  expect(held).toHaveTextContent('Membership change in progress');
+  expect(held).not.toHaveAttribute('title');
+  fireEvent.click(held);
+  expect(run).not.toHaveBeenCalled();
+  expect(close).not.toHaveBeenCalled();
+  expect(screen.getByRole('menuitem', { name: 'Add Replica' })).not.toHaveTextContent('Membership change in progress');
+});

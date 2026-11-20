@@ -13,7 +13,11 @@ use std::time::Duration;
 use crate::common::cluster::{start_cluster_without_drivers, TestCluster};
 use crate::test_util::encode_put_payload;
 use crowdb_paxos_kv::cluster::group::PxGroup;
+use crowdb_paxos_kv::cluster::group_election::LeaderElection;
 use crowdb_paxos_kv::cluster::kv_store::KvStore;
+use crowdb_paxos_kv::cluster::local_replica::{PxLocalReplica, PxLocalReplicaRole};
+use crowdb_paxos_kv::cluster::remote_replica::PxRemoteReplica;
+use crowdb_paxos_kv::cluster::PaxosKvServer;
 use crowdb_paxos_kv::paxos::roles::{PxAcceptReply, PxBallot, PxLogEntry};
 use crowdb_paxos_kv::rpc::{KvErrorCode, KvJournalScanResponse, ReadMode};
 
@@ -111,5 +115,75 @@ async fn a_slot_applied_from_another_member_is_resolved_and_never_read_from_the_
     assert!(response.ok, "{response:?}");
     assert_eq!(response.ops.len(), 1);
     assert_eq!(response.ops[0].value.as_ref(), b"Z");
+    cluster.shutdown().await;
+}
+
+/// A group of five shrinks to three. In the configuration of five, slot 1
+/// was decided: replicas 1, 4 and 5 chose Y; replicas 2 and 3 accepted X,
+/// which was never chosen. Replica 3 applied Y from another member's entry
+/// and still holds X in its acceptor. Replicas 4 and 5 then left, and slot
+/// 1 is at the boundary of the configuration of three.
+///
+/// The three do not prove what the five chose: with replica 1 down,
+/// replicas 2 and 3 are a majority of them and hold X. The scan reports a
+/// journal gap for slot 1; it does not return X.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slot_of_an_earlier_configuration_is_not_resolved_against_this_one() {
+    let cluster = start_cluster_without_drivers(&[1, 2, 3, 4, 5]).await;
+    let (stale, chosen) = (entry(1, 1, 3, b"X"), entry(1, 2, 1, b"Y"));
+    accept(&cluster, &[2, 3], &stale).await;
+    accept(&cluster, &[1, 4, 5], &chosen).await;
+    let reader = group(&cluster, 3);
+    // Three of five accepted Y: the round proves it and takes the entry.
+    reader.resolve_range_for_tests(1, 1, 0).await;
+    wait_applied(&reader, 1).await;
+    assert_eq!(reader.local_replica().accepted_at(1).await, Some(stale));
+    let response = scan(&cluster, 1).await;
+    assert!(response.ok, "{response:?}");
+    assert_eq!(response.ops[0].value.as_ref(), b"Y");
+
+    // Replicas 4 and 5 leave: the three install the next epoch over
+    // themselves, with slot 1 as its boundary.
+    let staying = &cluster.nodes()[..3];
+    let members: Vec<(u64, String)> = staying
+        .iter()
+        .map(|node| {
+            let id = node.get_group(1).unwrap().local_replica().id;
+            (id, node.listen_addr().expect("node started").to_string())
+        })
+        .collect();
+    for node in staying {
+        let prior = node.get_group(1).unwrap();
+        let local = prior.local_replica().id;
+        let mut installed = PxGroup::new(1, PxLocalReplica::new(local, PxLocalReplicaRole::Follower));
+        installed.set_remote_replicas(
+            members
+                .iter()
+                .filter(|(id, _)| *id != local)
+                .map(|(id, endpoint)| PxRemoteReplica::new(*id, endpoint.clone()))
+                .collect(),
+        );
+        installed.set_membership_epoch(1);
+        installed.set_election_config(prior.election_config());
+        node.add_group_without_election(installed);
+        node.wire_rpc_transport();
+        node.get_group(1).unwrap().set_membership_boundary_slot(1);
+    }
+    let reader = group(&cluster, 3);
+    assert_eq!(reader.local_replica().contiguous_applied(), 1);
+    assert_eq!(
+        reader.local_replica().accepted_at(1).await,
+        Some(entry(1, 1, 3, b"X"))
+    );
+
+    cluster.nodes()[0].shutdown(Duration::from_secs(1)).await;
+    let response = scan(&cluster, 1).await;
+    assert!(!response.ok, "{response:?}");
+    assert_eq!(
+        response.error_code,
+        KvErrorCode::KvErrorJournalScanGcGap as i32,
+        "{response:?}"
+    );
+    assert!(response.ops.is_empty());
     cluster.shutdown().await;
 }

@@ -47,6 +47,8 @@ pub use services::observation::{
 pub use state::AppState;
 
 #[cfg(feature = "test-util")]
+pub use mgmt::{project_group_for_tests, project_group_with_others_for_tests};
+#[cfg(feature = "test-util")]
 pub use node::authority::projection::project_confirmed_servers_for_tests;
 
 #[cfg(feature = "test-util")]
@@ -65,6 +67,13 @@ pub use node::observation::service_detail_for_tests;
 #[must_use]
 pub fn start_node_auto_join(state: AppState) -> tokio::task::JoinHandle<()> {
     node::auto_join::start(state)
+}
+
+/// Take up the membership changes that a console which stopped left
+/// recorded as begun.
+#[must_use]
+pub fn start_membership_takeover(state: AppState) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(mgmt::membership_change::take_up_what_was_left(state))
 }
 
 /// Build the Axum router used by both the binary and integration tests.
@@ -159,6 +168,18 @@ pub fn router(state: AppState) -> axum::Router {
             .route(
                 "/api/stores/:sid/groups/:gid/replicas/:rid",
                 get(managed_logical::get_replica).merge(delete(managed_logical::remove_replica)),
+            )
+            .route(
+                "/api/stores/:sid/groups/:gid/replicas/:rid/replace",
+                post(managed_logical::replace_replica),
+            )
+            .route(
+                "/api/stores/:sid/groups/:gid/change/cancel",
+                post(managed_logical::cancel_change),
+            )
+            .route(
+                "/api/stores/:sid/groups/:gid/change/retry",
+                post(managed_logical::retry_change),
             )
             .route("/api/*path", any(health::managed_api_unavailable))
             .route("/internal/reset", any(health::managed_api_unavailable))
@@ -447,6 +468,18 @@ pub fn router(state: AppState) -> axum::Router {
         .route(
             "/api/stores/:sid/groups/:gid/replicas/:rid",
             get(mgmt::http_get_replica).delete(mgmt::http_remove_replica),
+        )
+        .route(
+            "/api/stores/:sid/groups/:gid/replicas/:rid/replace",
+            post(mgmt::http_replace_replica),
+        )
+        .route(
+            "/api/stores/:sid/groups/:gid/change/cancel",
+            post(mgmt::http_cancel_change),
+        )
+        .route(
+            "/api/stores/:sid/groups/:gid/change/retry",
+            post(mgmt::http_retry_change),
         )
         // Leader crowdb-rpc endpoint resolver (CLI bench dials crowdb-rpc directly).
         .route("/api/stores/:sid/groups/:gid/endpoint", get(kv::http_kv_endpoint))

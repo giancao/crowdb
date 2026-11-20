@@ -155,6 +155,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let _node_observer = crowdb_web::start_node_observer(&state)?;
     let _service_observer = crowdb_web::start_service_observer(&state)?;
     let auto_join = crowdb_web::start_node_auto_join(state.clone());
+    let _membership_takeover = crowdb_web::start_membership_takeover(state.clone());
     if args.test_mode {
         let cleanup_state = state.clone();
         axum::serve(listener, crowdb_web::router(state))

@@ -56,8 +56,19 @@ export async function addGroup(baseURL: string, storeId: number, groupId: number
   await post(baseURL, `/api/stores/${storeId}/groups`, { group_id: groupId, replica_id: replicaId, nodes: nodeIds });
 }
 
-export async function addReplica(baseURL: string, storeId: number, groupId: number, nodeId: number, replicaId: number) {
-  await post(baseURL, `/api/stores/${storeId}/groups/${groupId}/replicas`, { node_id: nodeId, replica_id: replicaId });
+/** Group 0 gives the replica its id: the next one above the group's. */
+export async function addReplica(baseURL: string, storeId: number, groupId: number, nodeId: number) {
+  // The request returns once the addition is recorded in Group 0; the group view says when its leader has done it.
+  await post(baseURL, `/api/stores/${storeId}/groups/${groupId}/replicas`, { node_id: nodeId }, 202);
+  const api = await apiContext(baseURL);
+  try {
+    await expect.poll(async () => {
+      const response = await api.get(`/api/stores/${storeId}/groups/${groupId}`);
+      return response.ok() ? (await response.json()).change?.step : undefined;
+    }, { timeout: 10_000, intervals: [100] }).toBe('done');
+  } finally {
+    await api.dispose();
+  }
 }
 
 export async function waitForLeader(baseURL: string, storeId: number, groupId: number, timeout = 3000) {

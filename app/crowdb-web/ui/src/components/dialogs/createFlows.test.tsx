@@ -695,12 +695,13 @@ describe('Add Group dialog', () => {
 });
 
 describe('Add Replica dialog', () => {
-  it('POSTs { node_id, replica_id } when replica id supplied', async () => {
-    installFetchMock({ replica_id: 2 }, 201);
+  it('offers no replica id field, POSTs only { node_id } and closes when the addition has started', async () => {
+    installFetchMock({ operation_id: 3, node_id: 2 }, 202);
+    const onClose = vi.fn();
     render(
       <AddReplicaDialog
         isOpen
-        onClose={() => {}}
+        onClose={onClose}
         storeId="7"
         groupId="70"
         nodes={mockNodes}
@@ -708,40 +709,23 @@ describe('Add Replica dialog', () => {
       { wrapper },
     );
 
+    // Group 0 gives the replica its id: the dialog does not ask for one.
+    expect(screen.queryByLabelText(/Replica ID/)).toBeNull();
     fireEvent.change(screen.getByLabelText('Node'), { target: { value: '2' } });
-    fireEvent.change(screen.getByLabelText('Replica ID (optional)'), { target: { value: '2' } });
     fireEvent.click(screen.getByRole('button', { name: /add replica/i }));
 
     await waitFor(() => expect(captured.length).toBe(1));
     expect(captured[0]).toMatchObject({
       url: '/api/stores/7/groups/70/replicas',
       method: 'POST',
-      body: { node_id: 2, replica_id: 2 },
     });
-  });
-
-  it('omits replica_id when blank, letting the backend auto-assign', async () => {
-    installFetchMock({ replica_id: 3 }, 201);
-    render(
-      <AddReplicaDialog
-        isOpen
-        onClose={() => {}}
-        storeId="7"
-        groupId="70"
-        nodes={mockNodes}
-      />,
-      { wrapper },
-    );
-
-    fireEvent.change(screen.getByLabelText('Node'), { target: { value: '2' } });
-    fireEvent.click(screen.getByRole('button', { name: /add replica/i }));
-
-    await waitFor(() => expect(captured.length).toBe(1));
     expect(captured[0].body).toEqual({ node_id: 2 });
+    // The dialog does not wait for the replica to catch up.
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
   });
 
-  it('can submit with prefilled replica defaults', async () => {
-    installFetchMock({ replica_id: 4 }, 201);
+  it('can submit with the prefilled node default', async () => {
+    installFetchMock({ operation_id: 4, node_id: 1 }, 202);
     render(
       <AddReplicaDialog
         isOpen
@@ -750,7 +734,6 @@ describe('Add Replica dialog', () => {
         groupId="70"
         nodes={mockNodes}
         defaultNodeId={1}
-        defaultReplicaId="4"
       />,
       { wrapper },
     );
@@ -758,7 +741,7 @@ describe('Add Replica dialog', () => {
     fireEvent.click(screen.getByRole('button', { name: /add replica/i }));
 
     await waitFor(() => expect(captured.length).toBe(1));
-    expect(captured[0].body).toEqual({ node_id: 1, replica_id: 4 });
+    expect(captured[0].body).toEqual({ node_id: 1 });
   });
 });
 
@@ -829,7 +812,6 @@ describe('end-to-end create flow', () => {
       { wrapper },
     );
     fireEvent.change(screen.getByLabelText('Node'), { target: { value: '2' } });
-    fireEvent.change(screen.getByLabelText('Replica ID (optional)'), { target: { value: '701' } });
     fireEvent.click(screen.getByRole('button', { name: /add replica/i }));
     await waitFor(() => expect(captured.length).toBe(6));
     replica.unmount();
@@ -847,7 +829,7 @@ describe('end-to-end create flow', () => {
       nodes: [1],
     });
     expect(captured[4].body).toEqual({ group_id: 80, replica_id: 800, nodes: [1] });
-    expect(captured[5].body).toEqual({ node_id: 2, replica_id: 701 });
+    expect(captured[5].body).toEqual({ node_id: 2 });
   });
 });
 

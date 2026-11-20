@@ -8,12 +8,12 @@ use crowdb_protocol::{
     mgmt::{AddGroupInitialRole, AddGroupRequest, GroupDeploymentIdentity},
 };
 
-use super::{group_wiring, publication};
 use crate::{
     deployment::preparation::{self, DefaultPreparation},
     error::{Error, Result},
     ops::OpContext,
 };
+use crowdb_paxos_kv_client::membership_ops;
 
 /// Create/wire/publish exactly the accepted ordinary group, then observe a read.
 ///
@@ -28,7 +28,7 @@ pub async fn ensure(ctx: &OpContext, accepted: &DefaultPreparation) -> Result<bo
         .iter()
         .map(|replica| (replica.node_id, replica.replica_id))
         .collect();
-    let resolved = group_wiring::resolve(ctx, group.store_id, &members).await?;
+    let resolved = membership_ops::resolve(&ctx.membership_ops(), group.store_id, &members).await?;
     let complete = published(
         ctx,
         accepted,
@@ -70,13 +70,13 @@ pub async fn ensure(ctx: &OpContext, accepted: &DefaultPreparation) -> Result<bo
     }
     for (client, request) in &requests {
         current(ctx, accepted).await?;
-        group_wiring::create_local(client, group.store_id, request).await?;
+        membership_ops::create_local(client, group.store_id, request).await?;
     }
     if !complete {
         current(ctx, accepted).await?;
-        group_wiring::wire(ctx, group.store_id, group.group_id, &members).await?;
+        membership_ops::wire(&ctx.membership_ops(), group.store_id, group.group_id, &members).await?;
         current(ctx, accepted).await?;
-        publication::group(ctx, group.store_id, group.group_id, &members).await?;
+        membership_ops::group(&ctx.membership_ops(), group.store_id, group.group_id, &members).await?;
     }
     ctx.kv()
         .seed_leader(group.store_id, group.group_id, resolved[0].1.clone());
@@ -143,7 +143,7 @@ async fn published(ctx: &OpContext, accepted: &DefaultPreparation, endpoints: &[
     let mut expected_replicas: Vec<_> = expected
         .iter()
         .map(|replica| {
-            let mut value = publication::replica_value(
+            let mut value = membership_ops::replica_value(
                 group.store_id,
                 group.group_id,
                 replica.replica_id,

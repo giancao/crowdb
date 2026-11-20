@@ -12,5 +12,6 @@ export { AssignDiskGroupDialog } from './AssignDiskGroupDialog';
 export { DeployServerDialog } from './DeployServerDialog';
 export { DeployDiskdbDialog } from './DeployDiskdbDialog';
 export { ConfirmDeleteDialog } from './ConfirmDeleteDialog';
+export { ReplaceReplicaDialog } from './ReplaceReplicaDialog';
 export { InitClusterDialog } from './InitClusterDialog';
 export { ZoneSelectDialog } from './ZoneSelectDialog';

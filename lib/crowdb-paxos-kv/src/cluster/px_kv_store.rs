@@ -355,6 +355,7 @@ impl PxKvStore {
             status,
             messages,
             groups,
+            damaged_groups: Vec::new(),
         }
     }
 

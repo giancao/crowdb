@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crowdb_paxos_kv::cluster::status::StoreStatus;
-use crowdb_protocol::mgmt::{MetricField, MetricPoint, MetricsResponse, TopologyResponse};
+use crowdb_protocol::mgmt::{
+    DamagedGroupStatus, MetricField, MetricPoint, MetricsResponse, StatusLevel, TopologyResponse,
+};
 
 use super::RegistryArc;
 
@@ -25,10 +27,31 @@ pub(super) async fn export_topology(State(state): State<RegistryArc>) -> impl In
     let stores: Vec<StoreStatus> = state
         .stores_snapshot()
         .values()
-        .map(|store| store.status())
+        .map(|store| with_damaged_groups(store.status(), &state))
         .collect();
     let body = serde_json::to_string_pretty(&TopologyResponse { stores }).unwrap();
     ([("content-type", "application/json")], body)
+}
+
+/// Add the groups of the store that do not run because their journal is
+/// damaged. They are not among the store's groups.
+fn with_damaged_groups(mut status: StoreStatus, state: &RegistryArc) -> StoreStatus {
+    for damaged in state.damaged_in_store(status.store_id) {
+        if status.status == StatusLevel::Ok {
+            status.status = StatusLevel::Degraded;
+        }
+        status.messages.push(format!(
+            "group#{}: journal damaged, replica {} is not running: {}",
+            damaged.group_id, damaged.replica_id, damaged.reason
+        ));
+        status.damaged_groups.push(DamagedGroupStatus {
+            group_id: damaged.group_id,
+            replica_id: damaged.replica_id,
+            reason: damaged.reason,
+            detected_unix_ms: damaged.detected_unix_ms,
+        });
+    }
+    status
 }
 
 /// Query params for `GET /metrics`.

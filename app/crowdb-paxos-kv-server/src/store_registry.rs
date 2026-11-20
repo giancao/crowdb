@@ -7,6 +7,8 @@ use crowdb_paxos_kv::common::config::PaxosKvConfig;
 use crowdb_paxos_kv::kv::CrowdbTreeStoreKind;
 use crowdb_paxos_kv::metrics::MetricsRegistry;
 use crowdb_paxos_kv::wal::IoBackend;
+
+use crate::recovery::damaged::DamagedGroup;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -25,6 +27,8 @@ fn parse_wal_backend(s: &str) -> std::io::Result<IoBackend> {
 
 pub struct PaxosKvStoreRegistry {
     stores: ArcSwap<HashMap<u64, Arc<PxKvStore>>>,
+    /// Groups found with a damaged journal at startup. They do not run.
+    damaged: ArcSwap<Vec<DamagedGroup>>,
     pub(crate) bootstrap_executing: std::sync::atomic::AtomicBool,
     pub(crate) bootstrap_idle: tokio::sync::Notify,
     /// Unified cluster configuration (all sub-configs + flags + paths).
@@ -115,6 +119,7 @@ impl PaxosKvStoreRegistry {
         let rpc_workers = config.server.rpc_workers;
         Ok(Self {
             stores: ArcSwap::from_pointee(HashMap::new()),
+            damaged: ArcSwap::from_pointee(Vec::new()),
             bootstrap_executing: std::sync::atomic::AtomicBool::new(false),
             bootstrap_idle: tokio::sync::Notify::new(),
             wal_backend,
@@ -222,6 +227,52 @@ impl PaxosKvStoreRegistry {
                 return Some(store);
             }
         }
+    }
+
+    /// List a group as damaged, replacing an earlier entry of the same group.
+    pub fn add_damaged(&self, group: &DamagedGroup) {
+        self.damaged.rcu(|current| {
+            let mut replacement: Vec<DamagedGroup> = current
+                .iter()
+                .filter(|other| (other.store_id, other.group_id) != (group.store_id, group.group_id))
+                .cloned()
+                .collect();
+            replacement.push(group.clone());
+            replacement.sort_by_key(|group| (group.store_id, group.group_id));
+            replacement
+        });
+    }
+
+    /// The damaged entry of a group, if it has one.
+    #[must_use]
+    pub fn damaged_group(&self, store_id: u64, group_id: u64) -> Option<DamagedGroup> {
+        self.damaged
+            .load()
+            .iter()
+            .find(|group| (group.store_id, group.group_id) == (store_id, group_id))
+            .cloned()
+    }
+
+    /// The damaged groups of a store, by group id.
+    #[must_use]
+    pub fn damaged_in_store(&self, store_id: u64) -> Vec<DamagedGroup> {
+        self.damaged
+            .load()
+            .iter()
+            .filter(|group| group.store_id == store_id)
+            .cloned()
+            .collect()
+    }
+
+    /// Drop the damaged entry of a group: its journal was set aside.
+    pub(crate) fn clear_damaged(&self, store_id: u64, group_id: u64) {
+        self.damaged.rcu(|current| {
+            current
+                .iter()
+                .filter(|group| (group.store_id, group.group_id) != (store_id, group_id))
+                .cloned()
+                .collect::<Vec<_>>()
+        });
     }
 
     #[must_use]

@@ -9,12 +9,12 @@ use crowdb_paxos_kv::paxos::roles::{PxBallot, PxLogEntry, PxProposalNumber};
 use crowdb_paxos_kv::wal::record::{SegmentEpoch, WALRecord};
 use crowdb_paxos_kv::wal::replay::replay_group;
 use crowdb_paxos_kv::wal::scan::{
-    read_slot_range, repair_group, scan_group, Damage, GroupScan, MetadataUse, RepairMode, SegmentScan,
-    SegmentState,
+    journal_bytes_from, read_slot_range, repair_group, scan_group, Damage, GroupScan, MetadataUse,
+    RepairMode, SegmentScan, SegmentState,
 };
 use crowdb_paxos_kv::wal::segment_meta::{load_segment_meta, SealedEntry, SEGMENT_META_FILE};
 use crowdb_paxos_kv::wal::wal_engine::WalEngine;
-use crowdb_paxos_kv::wal::{IoBackend, WalConfig};
+use crowdb_paxos_kv::wal::{IoBackend, MemBlockDevice, WalConfig};
 use crowdb_protocol::frame::{encode_frame, local_frame_id, FrameType, MAX_FRAME_BYTES};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -682,6 +682,82 @@ async fn a_slot_range_is_read_from_the_sealed_segments_that_hold_it() {
     }
 }
 
+/// The journal a group holds from a slot on is counted by segment: every
+/// sealed segment whose highest slot is not below it, whole. A segment of
+/// votes only holds no slot, and an unsealed segment the caller did not
+/// name as active is not counted. No segment is read or changed.
+#[tokio::test]
+async fn the_journal_from_a_slot_on_is_counted_by_whole_segments() {
+    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("wal-scan-journal-bytes");
+    let backend = Arc::new(IoBackend::File);
+    let disks = [root.path().to_path_buf()];
+    slot_range_segments(root.path()).await;
+    let before = files(root.path());
+    let meta = load_segment_meta(&backend, &root.path().join("group1"), 1)
+        .await
+        .unwrap();
+    let sealed = |id: u64| meta.sealed(id).unwrap().seal_length;
+    assert!(sealed(4) > 0, "the vote segment holds a record");
+
+    let from = |first: u64| journal_bytes_from(&backend, &disks, 1, first, &[]);
+    // Segments 1, 2 and 3 hold slots; segment 3 reaches slot 7.
+    assert_eq!(from(1).await.unwrap(), sealed(1) + sealed(2) + sealed(3));
+    // Slot 0 belongs to votes: asking from it counts the same segments.
+    assert_eq!(from(0).await.unwrap(), sealed(1) + sealed(2) + sealed(3));
+    // Slot 3 is the last of segment 1: the segment counts whole.
+    assert_eq!(from(3).await.unwrap(), sealed(1) + sealed(2) + sealed(3));
+    assert_eq!(from(4).await.unwrap(), sealed(2) + sealed(3));
+    assert_eq!(from(7).await.unwrap(), sealed(3));
+    assert_eq!(from(8).await.unwrap(), 0);
+    assert_eq!(files(root.path()), before);
+}
+
+/// The engine adds the written part of the segment its writer appends to,
+/// whatever slots that segment holds: it is where the next slots go.
+#[tokio::test]
+async fn the_journal_from_a_slot_on_includes_the_active_segment() {
+    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("wal-scan-journal-bytes-active");
+    let backend = Arc::new(IoBackend::File);
+    let wal = WalEngine::create(backend.clone(), config(root.path()), 1)
+        .await
+        .unwrap();
+    assert_eq!(wal.journal_bytes_from(1).await.unwrap(), 0);
+
+    wal.append(&accepted_record(1, 1, PxBallot::new(0, 1), "a1"))
+        .await
+        .unwrap();
+    let one = wal.journal_bytes_from(1).await.unwrap();
+    assert!(one > 0);
+    wal.append(&accepted_record(2, 1, PxBallot::new(0, 1), "a2"))
+        .await
+        .unwrap();
+    let two = wal.journal_bytes_from(1).await.unwrap();
+    assert!(two > one);
+    // Asked from a slot the active segment does not hold yet.
+    assert_eq!(wal.journal_bytes_from(9).await.unwrap(), two);
+
+    // Sealed, the segment counts by its seal entry: once, and only for the
+    // slots it reaches.
+    wal.seal_all().await.unwrap();
+    let meta = load_segment_meta(&backend, &root.path().join("group1"), 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        wal.journal_bytes_from(1).await.unwrap(),
+        meta.sealed(1).unwrap().seal_length
+    );
+    assert_eq!(wal.journal_bytes_from(3).await.unwrap(), 0);
+    wal.append(&accepted_record(3, 1, PxBallot::new(0, 1), "a3"))
+        .await
+        .unwrap();
+    let active = wal.journal_bytes_from(3).await.unwrap();
+    assert!(active > 0);
+    assert_eq!(
+        wal.journal_bytes_from(1).await.unwrap(),
+        meta.sealed(1).unwrap().seal_length + active
+    );
+}
+
 #[tokio::test]
 async fn a_damaged_segment_fails_the_slot_ranges_it_spans() {
     let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("wal-scan-range-damage");
@@ -978,4 +1054,68 @@ async fn the_vote_of_an_unread_segment_is_taken_from_its_entry() {
     let replay = replay_group_after(&backend, &disks, 1, 1).await.unwrap();
     assert_eq!(replay.unread_segments, [1]);
     assert_eq!((replay.current_term, replay.voted_for), (5, Some(9)));
+}
+
+/// A replay that read invalid data names the damaged segments, the same
+/// ones every time. One that could not read reports no damage: a failed
+/// read says nothing about what the journal holds.
+#[tokio::test]
+async fn a_replay_tells_journal_damage_from_a_read_error() {
+    use crowdb_paxos_kv::wal::replay::{journal_damage, replay_group_after};
+    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("wal-replay-damage-kind");
+    let backend = Arc::new(IoBackend::File);
+    let disks = [root.path().to_path_buf()];
+    covered_segments(root.path()).await;
+    let healthy = std::fs::read(segment_file(root.path(), 3)).unwrap();
+
+    damage(root.path(), 3);
+    let error = replay_group_after(&backend, &disks, 1, 6).await.unwrap_err();
+    let found = journal_damage(&error).expect("invalid data is damage").clone();
+    assert_eq!(found.group_id, 1);
+    let [segment] = found.segments.as_slice() else {
+        panic!("one damaged segment: {found:?}");
+    };
+    assert_eq!((segment.segment_id, segment.damage), (3, Damage::InvalidRegions));
+    assert!(!segment.invalid.is_empty());
+    assert!(
+        error.to_string().contains("segment 3 has invalid regions"),
+        "{error}"
+    );
+    let again = replay_group_after(&backend, &disks, 1, 6).await.unwrap_err();
+    assert_eq!(journal_damage(&again), Some(&found));
+
+    std::fs::write(segment_file(root.path(), 3), &healthy[..healthy.len() - 1]).unwrap();
+    let error = replay_group_after(&backend, &disks, 1, 6).await.unwrap_err();
+    let short = journal_damage(&error).expect("a short sealed segment is damage");
+    assert!(matches!(
+        short.segments[0].damage,
+        Damage::ShorterThanSeal { file_len } if file_len == healthy.len() as u64 - 1
+    ));
+
+    std::fs::remove_file(segment_file(root.path(), 3)).unwrap();
+    let error = replay_group_after(&backend, &disks, 1, 6).await.unwrap_err();
+    let missing = journal_damage(&error).expect("a missing sealed segment is damage");
+    assert_eq!(missing.segments[0].damage, Damage::FileMissing);
+
+    // The same journal on a device that fails its reads.
+    let device = MemBlockDevice::new();
+    let backend = Arc::new(IoBackend::MemBlock(device.clone()));
+    let disks = [PathBuf::from("/journal")];
+    let wal = WalEngine::create(
+        backend.clone(),
+        WalConfig {
+            wal_disks: disks.to_vec(),
+            ..WalConfig::default()
+        },
+        1,
+    )
+    .await
+    .unwrap();
+    wal.append(&record(1)).await.unwrap();
+    wal.seal_all().await.unwrap();
+    drop(wal);
+    assert!(replay_group(&backend, &disks, 1).await.is_ok());
+    device.controller().inject_io_error(true);
+    let error = replay_group(&backend, &disks, 1).await.unwrap_err();
+    assert!(journal_damage(&error).is_none(), "{error}");
 }

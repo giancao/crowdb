@@ -9,13 +9,21 @@
 
 mod cluster_init;
 mod group_ops;
+pub(crate) mod membership_change;
+pub(crate) mod membership_operation;
 mod replica_ops;
 mod store_ops;
 mod topology;
 
 pub(crate) use cluster_init::http_cluster_init;
 pub(crate) use group_ops::{http_add_group, http_get_group, http_list_groups, http_remove_group};
-pub(crate) use replica_ops::{http_add_replica, http_get_replica, http_list_replicas, http_remove_replica};
+#[cfg(feature = "test-util")]
+pub use group_ops::{project_group_for_tests, project_group_with_others_for_tests};
+pub(crate) use replica_ops::{
+    added as replica_added, http_add_replica, http_cancel_change, http_get_replica, http_list_replicas,
+    http_remove_replica, http_replace_replica, http_retry_change, removed as replica_removed,
+    replaced as replica_replaced, RemoveReplicaQuery,
+};
 pub(crate) use store_ops::{http_add_store, http_get_store, http_list_stores, http_remove_store};
 pub(crate) use topology::restore_persisted_topology_for_node;
 pub use topology::startup_topology_check;

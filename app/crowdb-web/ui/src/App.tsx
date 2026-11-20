@@ -39,6 +39,7 @@ import {
   DeployServerDialog,
   DeployDiskdbDialog,
   ConfirmDeleteDialog,
+  ReplaceReplicaDialog,
   InitClusterDialog,
   ZoneSelectDialog,
 } from './components/dialogs';
@@ -50,7 +51,7 @@ import { setApiBase, resetCluster, compactDiskdbZones, rebuildDiskdbZoneBitmap }
 import { deployPortDefaultsForNode, diskdbPortDefaultsForNode, nextIdFromSuffix, nextNumericId } from './components/dialogs/defaults';
 import { buildCrowdbKVServers, crowdbKvServerNodeIds } from './data/crowdbKvServers';
 import { isCrowdbKVServerAvailable } from './data/crowdbKvServers';
-import { toUiHealth } from './utils/entityDisplay';
+import { changeInProgress, changeStopped, isDamagedReplica, isUnreachableReplica, membershipChanging, replicaNodesInUse, toUiHealth } from './utils/entityDisplay';
 import { ClusterView } from './views/ClusterView';
 import { NodeStorage } from './storage/NodeStorage';
 import { CreateFileDiskDialog } from './storage/CreateFileDiskDialog';
@@ -269,11 +270,12 @@ function AppContent({ apiPrefix = '/api', readonly = false, modules, onEvent, ma
 
   /** Run a mutation, surface toast + activity, then refresh. */
   const runMutation = useCallback(
-    async (action: string, target: string, fn: () => Promise<unknown>) => {
+    // `started` names a request that only starts its work: the outcome of the work is shown by the views.
+    async (action: string, target: string, fn: () => Promise<unknown>, started?: string) => {
       try {
         await fn();
         log({ action, target, status: 'Success' });
-        success(`${action}: ${target}`);
+        success(`${started ?? action}: ${target}`);
         onEvent?.({ type: 'mutation', payload: { action, target } });
         await handleRefresh();
       } catch (err) {
@@ -314,7 +316,29 @@ function AppContent({ apiPrefix = '/api', readonly = false, modules, onEvent, ma
     if (node) selectEntity({ domain: Domain.Cluster, type: 'Node', id: String(node.id), parentIds: { rack_id: node.rack_id }, section: 'storage' });
   }, [nodes, selectEntity]);
   const manageNodeStorage = nodeManagement && !managed ? openNodeStorage : undefined;
-  const menuContext = { readonly, managed, nodeManagement, onAddNodeCandidate: openNodeCandidates, onManageNodeStorage: manageNodeStorage, managementAuthorized, draftEditable, clusterInitialized, domain: activeDomain, physicalActive: activeDomain === Domain.Cluster, modules, requestDelete, runMutation, serverNodeIds, diskdbNodeIds, allServers, setDialog, capacityUsage };
+  // Groups whose membership is changing, for the menus of the group and its replicas.
+  const changingGroups = useMemo(() => new Set(groups
+    .filter((group) => membershipChanging(group))
+    .map((group) => `${group.store_id}:${group.group_id}`)), [groups]);
+  // Groups whose operation in Group 0 can be tried again or cancelled. The change of Group 0 itself is no such operation: it has no id.
+  const stoppedGroups = useMemo(() => new Set(groups
+    .filter((group) => group.change?.id != null && changeStopped(group.change))
+    .map((group) => `${group.store_id}:${group.group_id}`)), [groups]);
+  const cancellableGroups = useMemo(() => new Set(groups
+    .filter((group) => group.change?.id != null && changeInProgress(group.change))
+    .map((group) => `${group.store_id}:${group.group_id}`)), [groups]);
+  // Members whose node does not answer: they can be taken out without it. Not those of Group 0.
+  const unreachableReplicas = useMemo(() => new Set(groups
+    .filter((group) => !(String(group.store_id) === '0' && String(group.group_id) === '0'))
+    .flatMap((group) => (group.replicas || [])
+      .filter((replica) => isUnreachableReplica(replica))
+      .map((replica) => `${group.store_id}:${group.group_id}:${replica.replica_id}`))), [groups]);
+  // Replicas their node reports as damaged, for the menu of the replica.
+  const damagedReplicas = useMemo(() => new Set(groups.flatMap((group) => (group.replicas || [])
+    .filter((replica) => isDamagedReplica(replica))
+    .map((replica) => `${group.store_id}:${group.group_id}:${replica.replica_id}`))), [groups]);
+
+  const menuContext = { readonly, managed, nodeManagement, onAddNodeCandidate: openNodeCandidates, onManageNodeStorage: manageNodeStorage, managementAuthorized, draftEditable, clusterInitialized, domain: activeDomain, physicalActive: activeDomain === Domain.Cluster, modules, requestDelete, runMutation, serverNodeIds, diskdbNodeIds, allServers, setDialog, capacityUsage, damagedReplicas, unreachableReplicas, changingGroups, stoppedGroups, cancellableGroups };
   const buildMenuItems = useClusterMenus(menuContext);
   const buildCapacityMenuItems = useCapacityMenus(menuContext);
 
@@ -449,12 +473,11 @@ function AppContent({ apiPrefix = '/api', readonly = false, modules, onEvent, ma
   }, [groups, nodes, servers, stores]);
 
   const replicaDialogDefaults = useMemo(() => {
-    const defaults: Record<string, { nodeId: number; replicaId: string }> = {};
+    const defaults: Record<string, { nodeId: number }> = {};
 
     for (const group of groups) {
       const key = `${group.store_id}:${group.group_id}`;
-      const existingReplicaIds = (group.replicas || []).map((replica) => String(replica.replica_id));
-      const usedNodeIds = new Set((group.replicas || []).map((replica) => replica.node_id || 0));
+      const usedNodeIds = replicaNodesInUse(group);
       const preferredNode =
         servers.find((server) => !usedNodeIds.has(server.node_id))?.node_id ||
         servers[0]?.node_id ||
@@ -462,7 +485,6 @@ function AppContent({ apiPrefix = '/api', readonly = false, modules, onEvent, ma
 
       defaults[key] = {
         nodeId: typeof preferredNode === 'number' ? preferredNode : (preferredNode?.id ?? 0),
-        replicaId: nextNumericId(existingReplicaIds, 1),
       };
     }
 
@@ -474,7 +496,7 @@ function AppContent({ apiPrefix = '/api', readonly = false, modules, onEvent, ma
 
     for (const group of groups) {
       const key = `${group.store_id}:${group.group_id}`;
-      const usedNodeIds = new Set((group.replicas || []).map((replica) => replica.node_id || 0));
+      const usedNodeIds = replicaNodesInUse(group);
       info[key] = { allNodes: nodes, usedNodeIds };
     }
 
@@ -667,7 +689,6 @@ function AppContent({ apiPrefix = '/api', readonly = false, modules, onEvent, ma
           nodes={replicaDialogNodeInfo[`${dialog.addReplica.storeId}:${dialog.addReplica.groupId}`]?.allNodes || []}
           usedNodeIds={replicaDialogNodeInfo[`${dialog.addReplica.storeId}:${dialog.addReplica.groupId}`]?.usedNodeIds || new Set()}
           defaultNodeId={replicaDialogDefaults[`${dialog.addReplica.storeId}:${dialog.addReplica.groupId}`]?.nodeId ?? 0}
-          defaultReplicaId={replicaDialogDefaults[`${dialog.addReplica.storeId}:${dialog.addReplica.groupId}`]?.replicaId || ''}
           onSuccess={handleRefresh}
         />
       )}
@@ -686,6 +707,17 @@ function AppContent({ apiPrefix = '/api', readonly = false, modules, onEvent, ma
             }));
             await handleRefresh();
           }}
+        />
+      )}
+      {dialog.replaceReplica && (
+        <ReplaceReplicaDialog
+          isOpen
+          onClose={closeDialogs}
+          storeId={dialog.replaceReplica.storeId}
+          groupId={dialog.replaceReplica.groupId}
+          replicaId={dialog.replaceReplica.replicaId}
+          nodeId={dialog.replaceReplica.nodeId}
+          runMutation={runMutation}
         />
       )}
       {dialog.delete && (

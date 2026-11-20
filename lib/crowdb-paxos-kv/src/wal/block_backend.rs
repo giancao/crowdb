@@ -603,6 +603,42 @@ impl MemBlockDevice {
         Ok(())
     }
 
+    /// Move every segment and layout under `from` to the same place under `to`.
+    pub(super) fn rename_prefix(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.controller.check_io()?;
+        let mut segments = self.segments.lock();
+        let mut layouts = self.layouts.lock();
+        let moved = |path: &PathBuf| path.strip_prefix(from).ok().map(|rest| to.join(rest));
+        let segment_keys: Vec<PathBuf> = segments
+            .keys()
+            .filter(|path| path.starts_with(from))
+            .cloned()
+            .collect();
+        let layout_keys: Vec<PathBuf> = layouts
+            .iter()
+            .filter(|path| path.starts_with(from))
+            .cloned()
+            .collect();
+        if segment_keys.is_empty() && layout_keys.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("MemBlockDevice rename_prefix: not found: {}", from.display()),
+            ));
+        }
+        for key in segment_keys {
+            if let (Some(data), Some(target)) = (segments.remove(&key), moved(&key)) {
+                segments.insert(target, data);
+            }
+        }
+        for key in layout_keys {
+            layouts.remove(&key);
+            if let Some(target) = moved(&key) {
+                layouts.insert(target);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn list_layout(&self, layout_path: &Path) -> io::Result<Vec<PathBuf>> {
         self.controller.check_io()?;
         let segments = self.segments.lock();

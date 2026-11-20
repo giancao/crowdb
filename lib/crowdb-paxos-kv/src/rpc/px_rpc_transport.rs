@@ -582,14 +582,15 @@ impl PxRpcTransport {
     }
 
     /// Ask a replica which proposals it accepted at `start_slot..=end_slot`.
-    /// Read-only on the responder.
+    /// With `journal_bytes` it also reports the bytes of journal it holds
+    /// from `start_slot` on. Read-only on the responder.
     pub async fn send_resolve_query(
         &self,
         destination: ReplicaDestination<'_>,
         group_id: u64,
         membership_epoch: u64,
-        start_slot: SlotIndex,
-        end_slot: SlotIndex,
+        (start_slot, end_slot): (SlotIndex, SlotIndex),
+        journal_bytes: bool,
     ) -> Result<PxResolveAnswer<PxResolveQueryReply>, PxReplicaError> {
         let rpc_endpoint = destination.endpoint;
         let req_id = self.next_id();
@@ -606,6 +607,7 @@ impl PxRpcTransport {
             membership_epoch,
             start_slot,
             end_slot,
+            journal_bytes,
         };
         let fb_req = FBResolveQueryRequest::create(&mut builder, &args);
         builder.finish(fb_req, None);
@@ -638,6 +640,7 @@ impl PxRpcTransport {
             trim_slot: r.trim_slot(),
             highest_accepted_slot: r.highest_accepted_slot(),
             slots,
+            journal_bytes: r.journal_bytes(),
         }))
     }
 

@@ -149,8 +149,6 @@ pub struct ResetResult {
 #[derive(Debug, Clone, Serialize)]
 pub struct AddReplicaBody {
     pub node_id: NodeId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub replica_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]

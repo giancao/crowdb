@@ -62,6 +62,11 @@ pub fn map_config_err(e: Error) -> (StatusCode, Json<ErrorBody>) {
         Error::KvClient(crowdb_paxos_kv_client::Error::MembershipConflict { .. }) => {
             (StatusCode::CONFLICT, Json(ErrorBody { error: msg }))
         }
+        // What Group 0 holds of the group's membership operation does not
+        // allow the request; the reason is said without the client's prefix.
+        Error::KvClient(conflict @ crowdb_paxos_kv_client::Error::OperationConflict { .. }) => {
+            err_409(conflict.to_string())
+        }
         Error::NotFound { .. } => (StatusCode::NOT_FOUND, Json(ErrorBody { error: msg })),
         Error::Validation { .. } => err_400(msg),
         _ => err_500(msg),

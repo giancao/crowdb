@@ -12,7 +12,10 @@ use crowdb_paxos_kv::{
 };
 use crowdb_paxos_kv_server::{
     mgmt::{self, operation_registry::AppState},
-    recovery::startup::{create_group_with_wal_on_runtime, store_crowdb_tree_path, store_wal_root},
+    recovery::startup::{
+        create_group_with_wal_on_runtime, create_joining_group_on_runtime, store_crowdb_tree_path,
+        store_wal_root,
+    },
     store_registry::PaxosKvStoreRegistry,
 };
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -33,6 +36,16 @@ impl TestRuntimeShutdown {
     }
 
     pub async fn start_with_backend(backend: &str) -> Self {
+        Self::start_replica(backend, false).await
+    }
+
+    /// As [`Self::start`], with a replica that is still joining: it does
+    /// not vote.
+    pub async fn start_joining() -> Self {
+        Self::start_replica("mem-block", true).await
+    }
+
+    async fn start_replica(backend: &str, joining: bool) -> Self {
         let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("runtime-host-shutdown");
         let mut config = PaxosKvConfig {
             wal_backend: "file".into(),
@@ -45,17 +58,30 @@ impl TestRuntimeShutdown {
         config.server.shutdown_timeout_ms = 20;
         config.tree_runtime.host.workers = Some(1);
         let registry = Arc::new(PaxosKvStoreRegistry::try_with_config(config).unwrap());
-        let group = create_group_with_wal_on_runtime(
-            1,
-            1,
-            1,
-            PxLocalReplicaRole::Follower,
-            &registry.config,
-            registry.wal_backend.clone(),
-            registry.crowtree_store_kind,
-            registry.tree_runtime.clone(),
-        )
-        .await
+        let group = if joining {
+            create_joining_group_on_runtime(
+                1,
+                1,
+                1,
+                &registry.config,
+                registry.wal_backend.clone(),
+                registry.crowtree_store_kind,
+                registry.tree_runtime.clone(),
+            )
+            .await
+        } else {
+            create_group_with_wal_on_runtime(
+                1,
+                1,
+                1,
+                PxLocalReplicaRole::Follower,
+                &registry.config,
+                registry.wal_backend.clone(),
+                registry.crowtree_store_kind,
+                registry.tree_runtime.clone(),
+            )
+            .await
+        }
         .unwrap();
         let store = Arc::new(PxKvStore::new(1, "127.0.0.1:0".parse().unwrap()));
         store.add_group_without_election(group);
@@ -107,16 +133,51 @@ impl TestRuntimeShutdown {
         }
     }
     pub async fn request(&self, method: reqwest::Method, path: &str) -> (reqwest::StatusCode, String) {
+        self.request_at_epoch(method, path, None).await
+    }
+
+    /// As [`Self::request`], naming the replica the request means.
+    pub async fn request_for_replica(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        replica_id: u64,
+    ) -> (reqwest::StatusCode, String) {
+        self.send(method, path, &[("x-crowdb-replica-id", replica_id)])
+            .await
+    }
+
+    /// As [`Self::request`]; with `epoch` the request names the membership
+    /// epoch it belongs to, as the install of a membership change does.
+    pub async fn request_at_epoch(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        epoch: Option<u64>,
+    ) -> (reqwest::StatusCode, String) {
+        let headers: Vec<_> = epoch
+            .map(|epoch| ("x-crowdb-membership-epoch", epoch))
+            .into_iter()
+            .collect();
+        self.send(method, path, &headers).await
+    }
+
+    async fn send(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        headers: &[(&str, u64)],
+    ) -> (reqwest::StatusCode, String) {
         let client = reqwest::Client::builder()
             .no_proxy()
             .timeout(DEADLINE)
             .build()
             .unwrap();
-        let result = client
-            .request(method, format!("{}{path}", self.origin))
-            .send()
-            .await
-            .unwrap();
+        let mut request = client.request(method, format!("{}{path}", self.origin));
+        for (name, value) in headers {
+            request = request.header(*name, value.to_string());
+        }
+        let result = request.send().await.unwrap();
         (result.status(), result.text().await.unwrap())
     }
     pub fn assert_retained(&self) {

@@ -3,7 +3,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { Dialog } from '../Dialog';
-import { Input, Select } from '../ui/Input';
+import { Select } from '../ui/Input';
 import { useToast } from '../../contexts/ToastContext';
 import { addReplica } from '../../api';
 import { Node } from '../../types';
@@ -16,12 +16,12 @@ export interface AddReplicaDialogProps {
   nodes: Node[];
   usedNodeIds?: Set<number>;
   defaultNodeId?: number;
-  defaultReplicaId?: string;
   onSuccess?: () => void | Promise<void>;
 }
 
 /**
- * Dialog for adding a new replica to a group.
+ * Dialog for adding a new replica to a group. Only the node is chosen: the
+ * replica's id is given by Group 0.
  */
 export function AddReplicaDialog({
   isOpen,
@@ -31,16 +31,13 @@ export function AddReplicaDialog({
   nodes,
   usedNodeIds = new Set(),
   defaultNodeId = 0,
-  defaultReplicaId = '',
   onSuccess,
 }: AddReplicaDialogProps) {
   const [nodeId, setNodeId] = useState<number>(defaultNodeId);
-  const [replicaId, setReplicaId] = useState(defaultReplicaId);
   const [isLoading, setIsLoading] = useState(false);
   const wasOpenRef = useRef(false);
   const { success, error } = useToast();
 
-  const replicaIdValid = replicaId.trim() === '' || /^\d+$/.test(replicaId.trim());
   const availableNodes = nodes.filter((node) => !usedNodeIds.has(node.id));
   const hasAvailableNodes = availableNodes.length > 0;
   const resolvedDefaultNodeId = defaultNodeId && availableNodes.some((node) => node.id === defaultNodeId)
@@ -50,10 +47,9 @@ export function AddReplicaDialog({
   useEffect(() => {
     if (isOpen && !wasOpenRef.current) {
       setNodeId(resolvedDefaultNodeId);
-      setReplicaId(defaultReplicaId);
     }
     wasOpenRef.current = isOpen;
-  }, [defaultReplicaId, isOpen, resolvedDefaultNodeId]);
+  }, [isOpen, resolvedDefaultNodeId]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -62,18 +58,16 @@ export function AddReplicaDialog({
   }, [isOpen, nodeId, availableNodes, resolvedDefaultNodeId]);
 
   const handleSubmit = async () => {
-    if (!hasAvailableNodes || !nodeId || !replicaIdValid) return;
+    if (!hasAvailableNodes || !nodeId) return;
 
     setIsLoading(true);
     try {
-      await addReplica(storeId, groupId, {
-        node_id: nodeId,
-        replica_id: replicaId.trim() || undefined,
-      });
+      // The request returns once the addition has started; the tree and Properties show how it goes on.
+      const started = await addReplica(storeId, groupId, { node_id: nodeId });
 
-      success(`Replica added to node "${nodeId}" successfully`);
+      // The replica gets its id when the addition begins; only an addition to Group 0 itself names it at once.
+      success(started.replica_id == null ? `Add Replica started on node ${nodeId}` : `Add Replica started: replica ${started.replica_id} on node ${nodeId}`);
       setNodeId(resolvedDefaultNodeId);
-      setReplicaId(defaultReplicaId);
       onClose();
       await onSuccess?.();
     } catch (err) {
@@ -86,7 +80,6 @@ export function AddReplicaDialog({
 
   const handleClose = () => {
     setNodeId(resolvedDefaultNodeId);
-    setReplicaId(defaultReplicaId);
     onClose();
   };
 
@@ -98,7 +91,7 @@ export function AddReplicaDialog({
       description={`Add a new replica to group "${groupId}" in store "${storeId}"`}
       confirmLabel="Add Replica"
       onConfirm={handleSubmit}
-      confirmDisabled={!hasAvailableNodes || !nodeId || !replicaIdValid || isLoading}
+      confirmDisabled={!hasAvailableNodes || !nodeId || isLoading}
       confirmLoading={isLoading}
     >
       <div className="tw-space-y-4">
@@ -129,12 +122,6 @@ export function AddReplicaDialog({
             No available node. Every node already has a replica in this group.
           </div>
         )}
-        <Input
-          label="Replica ID (optional)"
-          placeholder="Leave empty for auto-generated"
-          value={replicaId}
-          onChange={(e) => setReplicaId(e.target.value)}
-        />
       </div>
     </Dialog>
   );

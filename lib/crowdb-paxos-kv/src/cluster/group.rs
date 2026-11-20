@@ -17,7 +17,6 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info_span, warn, Instrument};
 
-use crate::cluster::group_config::GroupConfigStore;
 use crate::cluster::group_config::{PxGroupConfig, PxGroupMember};
 use crate::cluster::group_election::{LeaderElection, PendingLeaderHandoff, ReadBarrierOutcome};
 use crate::cluster::group_resolve::run_resolve_driver;
@@ -213,15 +212,9 @@ pub struct PxGroup {
     /// `ProposeResult::Busy` (Reject) or blocks on `acquire().await`
     /// (Queue).
     pub(crate) inflight: InflightAdmission,
-    /// Optional file-based config store for persisting group membership.
-    /// Set via [`Self::set_config_store`] when the group has a WAL directory.
-    /// When set, [`Self::persist_config`] writes to the config file instead
-    /// of the WAL metadata lane.
-    pub(crate) config_store: Option<GroupConfigStore>,
-    /// Optional per-node config store (node-config.json). When set,
-    /// [`Self::persist_config`] writes to the combined node config file
-    /// instead of the legacy per-group file. Takes priority over
-    /// `config_store`.
+    /// Per-node config store (node-config.json) with this group's store and
+    /// group id. When set, [`Self::persist_config`] writes the group's
+    /// membership to its entry in that file.
     pub(crate) node_config_store: Option<(NodeConfigStore, u64, u64)>,
     /// Monotonic counter bumped by exactly 1 whenever a mutation changes
     /// the *voting set* (a voting member added/removed, or an existing
@@ -427,7 +420,6 @@ impl PxGroup {
                 PaxosConfig::DEFAULT.max_inflight_proposals,
                 PaxosConfig::DEFAULT.reject_on_inflight_window_full,
             ),
-            config_store: None,
             node_config_store: None,
             membership_epoch: AtomicU64::new(0),
             membership_boundary_slot: AtomicU64::new(0),
@@ -488,20 +480,11 @@ impl PxGroup {
         group
     }
 
-    /// Set the file-based config store for this group.
-    ///
-    /// When set, [`Self::persist_config`] writes the group membership to a
-    /// dedicated config file (`store{sid}_group{gid}.json`) in the group's conf directory.
-    pub fn set_config_store(&mut self, store: GroupConfigStore) {
-        self.config_store = Some(store);
-    }
-
     /// Set the per-node config store for this group.
     ///
-    /// When set, `persist_config` writes to `node-config.json`
-    /// (the combined per-node cache) instead of the legacy per-group
-    /// file. The `(store_id, group_id)` pair identifies this group's
-    /// entry within the file.
+    /// When set, `persist_config` writes to `node-config.json` (the
+    /// combined per-node cache). The `(store_id, group_id)` pair identifies
+    /// this group's entry within the file.
     pub fn set_node_config_store(&mut self, store: NodeConfigStore, store_id: u64, group_id: u64) {
         self.node_config_store = Some((store, store_id, group_id));
     }
@@ -558,12 +541,6 @@ impl PxGroup {
         self.inflight.reject_on_window_full
     }
 
-    /// Get the config store, if set.
-    #[must_use]
-    pub fn config_store(&self) -> Option<&GroupConfigStore> {
-        self.config_store.as_ref()
-    }
-
     /// Get the node config store, if set.
     #[must_use]
     pub fn node_config_store(&self) -> Option<&NodeConfigStore> {
@@ -606,12 +583,9 @@ impl PxGroup {
             membership_epoch: self.membership_epoch(),
             membership_boundary_slot: self.membership_boundary_slot(),
         };
-        if let Some((store, sid, _)) = &self.node_config_store {
-            store.save_group(*sid, &config, local_id).await
-        } else if let Some(store) = &self.config_store {
-            store.save(&config).await
-        } else {
-            Ok(())
+        match &self.node_config_store {
+            Some((store, sid, _)) => store.save_group(*sid, &config, local_id).await,
+            None => Ok(()),
         }
     }
 

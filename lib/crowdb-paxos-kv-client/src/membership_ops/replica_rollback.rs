@@ -3,13 +3,13 @@
 
 //! Undo local replica creation without hiding incomplete cleanup.
 
-use crate::error::{Error, Result};
-use crate::ops::OpContext;
+use super::MembershipContext;
+use crate::mgmt::{Error, Result};
 
 use super::{already_absent, server_client};
 
 pub(super) struct ReplicaRollback<'a> {
-    pub ctx: &'a OpContext,
+    pub ctx: &'a MembershipContext,
     pub store_id: u64,
     pub group_id: u64,
     pub replica_id: u64,
@@ -36,10 +36,10 @@ impl ReplicaRollback<'_> {
     }
 
     async fn remove_remote(&self, node_id: u64) -> Result<()> {
-        server_client(self.ctx, node_id)
-            .await?
-            .remove_remote_replica(self.store_id, self.group_id, self.replica_id)
+        let client = server_client(self.ctx, node_id).await?;
+        remove_non_voting_remote(&client, self.store_id, self.group_id, self.replica_id)
             .await
+            .map(|_| ())
     }
 
     async fn remove_target(&self) -> Result<()> {
@@ -47,8 +47,31 @@ impl ReplicaRollback<'_> {
         if self.remove_store {
             client.remove_store(self.store_id).await
         } else {
-            client.remove_group(self.store_id, self.group_id).await
+            client
+                .remove_replica(self.store_id, self.group_id, self.replica_id)
+                .await
         }
+    }
+}
+
+/// Remove `replica_id` from a member's remotes when the member holds it as
+/// a non-voting remote. A voting remote is a member of the configuration:
+/// only a membership change removes it. Returns whether the member holds
+/// the replica as a voting remote.
+pub(super) async fn remove_non_voting_remote(
+    client: &crate::mgmt::ServerClient,
+    store_id: u64,
+    group_id: u64,
+    replica_id: u64,
+) -> Result<bool> {
+    let remotes = client.list_remote_replicas(store_id, group_id).await?;
+    match remotes.iter().find(|remote| remote.replica_id == replica_id) {
+        Some(remote) if remote.voting => Ok(true),
+        Some(_) => client
+            .remove_remote_replica(store_id, group_id, replica_id)
+            .await
+            .map(|()| false),
+        None => Ok(false),
     }
 }
 

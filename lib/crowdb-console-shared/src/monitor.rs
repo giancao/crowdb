@@ -201,6 +201,9 @@ impl MonitorCache {
                 engine_healthy: g.local.engine_healthy,
                 crowtree_stats: g.local.crowtree_stats,
                 election: g.local.election,
+                damage: None,
+                applied: None,
+                catch_up_target: None,
             });
         }
         if replicas.is_empty() {
@@ -234,6 +237,7 @@ impl MonitorCache {
             read_state,
             membership_epoch: None,
             membership_state: None,
+            change: None,
         })
     }
 

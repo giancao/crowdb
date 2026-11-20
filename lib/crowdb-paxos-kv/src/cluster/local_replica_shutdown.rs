@@ -7,7 +7,25 @@ use crate::kv::{checkpoint_engine, flush_engine};
 use super::local_replica::PxLocalReplica;
 
 impl PxLocalReplica {
+    /// A membership change took this replica out of its group: the epoch
+    /// that is installed on the members that stay no longer names it. What
+    /// it accepted counts in no quorum from then on, and its deletion does
+    /// not wait for it to apply the commit prefix.
+    pub fn leave_group(&self) {
+        self.left_group.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The slot a shutdown waits for the Tree to reach before it stops or
+    /// deletes this replica: what a voting member accepted of the commit
+    /// prefix is applied first. A replica that does not vote is still
+    /// joining, and one that left its group was taken out by a membership
+    /// change. The accepts of either count in no quorum and it may be
+    /// unable to reach the commit prefix at all, so only the apply tasks
+    /// it already started are waited for.
     pub(super) fn shutdown_apply_target(&self) -> u64 {
+        if !self.voting || self.left_group.load(std::sync::atomic::Ordering::Acquire) {
+            return self.contiguous_applied();
+        }
         self.last_chosen_slot()
             .max(self.known_commit_slot.load(std::sync::atomic::Ordering::Acquire))
     }

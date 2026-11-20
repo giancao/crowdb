@@ -48,6 +48,12 @@ impl RequestIdGen {
     pub fn next(&self) -> RequestId {
         RequestId(self.counter.fetch_add(1, Ordering::Relaxed))
     }
+
+    /// How many ids this generator has handed out.
+    #[must_use]
+    pub fn issued(&self) -> u64 {
+        self.counter.load(Ordering::Relaxed) - 1
+    }
 }
 
 impl Default for RequestIdGen {

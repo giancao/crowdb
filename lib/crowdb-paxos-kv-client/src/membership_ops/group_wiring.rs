@@ -5,17 +5,19 @@
 
 use crowdb_protocol::mgmt::{AddGroupRequest, RemoteReplicaInfo};
 
-use crate::clients::http::ServerClient;
-use crate::error::{Error, Result};
-use crate::ops::OpContext;
+use super::MembershipContext;
+use crate::mgmt::ServerClient;
+use crate::mgmt::{Error, Result};
 
 use super::server_client;
 
-pub(super) async fn create_local(
-    client: &ServerClient,
-    store_id: u64,
-    request: &AddGroupRequest,
-) -> Result<bool> {
+/// Create the group on the node `client` talks to, unless the node holds
+/// it already with the same replica. Returns whether it was created.
+///
+/// # Errors
+/// Returns a conflict for another replica of the group on the node, and
+/// transport errors.
+pub async fn create_local(client: &ServerClient, store_id: u64, request: &AddGroupRequest) -> Result<bool> {
     let groups = client.list_groups(store_id).await?;
     if let Some(group) = groups.iter().find(|group| group.group_id == request.group_id) {
         return if group.local_replica_id == request.replica_id {
@@ -71,8 +73,12 @@ async fn verify_creation(client: &ServerClient, store_id: u64, request: &AddGrou
     Ok(())
 }
 
-pub(super) async fn resolve(
-    ctx: &OpContext,
+/// The management client and the RPC endpoint of every member's node.
+///
+/// # Errors
+/// Fails when a node has no kv-server or does not report the store.
+pub async fn resolve(
+    ctx: &MembershipContext,
     store_id: u64,
     members: &[(u64, u64)],
 ) -> Result<Vec<(ServerClient, String)>> {
@@ -95,8 +101,12 @@ pub(super) async fn resolve(
     .collect()
 }
 
-pub(super) async fn wire(
-    ctx: &OpContext,
+/// Register every member with every other member of the group.
+///
+/// # Errors
+/// Returns the first error of a node.
+pub async fn wire(
+    ctx: &MembershipContext,
     store_id: u64,
     group_id: u64,
     members: &[(u64, u64)],
@@ -123,8 +133,10 @@ pub(super) async fn wire(
     results.into_iter().collect()
 }
 
-pub(super) async fn rollback(
-    ctx: &OpContext,
+/// Remove the group from the nodes it was created on, after `original`
+/// failed its creation. Returns `original`, or what the rollback left.
+pub async fn rollback(
+    ctx: &MembershipContext,
     store_id: u64,
     group_id: u64,
     created: &[(u64, u64)],

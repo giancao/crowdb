@@ -124,12 +124,51 @@ pub(super) async fn retire(state: &RegistryArc, store: u64, group: u64) -> Resul
     Ok(())
 }
 
+/// Hand the node's ownership of a group to another replica id: the replica
+/// that held it is replaced on this node. A retired ownership stays retired.
+pub(super) async fn reassign(
+    state: &RegistryArc,
+    store: u64,
+    group: u64,
+    replica: u64,
+) -> Result<(), ManagementError> {
+    if let Some(mut current) = read(&state.config.config_root, store, group).await? {
+        if !current.retired && current.replica_id != replica {
+            current.replica_id = replica;
+            validate(&current)?;
+            publish(&state.config.config_root, &current, true).await?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn finish_removal(
     state: &RegistryArc,
     store: u64,
     group: u64,
 ) -> Result<(), ManagementError> {
-    let root = &state.config.config_root;
+    finish_removal_at(&state.config.config_root, store, group).await
+}
+
+/// Whether the node's ownership of the group is retired: its removal began.
+pub(crate) async fn retired(root: &Path, store: u64, group: u64) -> std::io::Result<bool> {
+    let status = read(root, store, group)
+        .await
+        .map_err(|(_, error)| std::io::Error::new(std::io::ErrorKind::InvalidData, error.0.error))?;
+    Ok(status.is_some_and(|status| status.retired))
+}
+
+/// [`finish_removal_at`] for a restore, which completes a removal that was
+/// interrupted.
+pub(crate) async fn complete_removal(root: &Path, store: u64, group: u64) -> std::io::Result<()> {
+    finish_removal_at(root, store, group)
+        .await
+        .map_err(|(_, error)| std::io::Error::other(error.0.error))
+}
+
+/// The end of a removal: a retired ownership without a deployment is
+/// deleted, one with a deployment stays retired.
+async fn finish_removal_at(root: &Path, store: u64, group: u64) -> Result<(), ManagementError> {
     if read(root, store, group)
         .await?
         .is_some_and(|current| current.deployment.is_none() && current.retired)

@@ -78,16 +78,40 @@ async fn create_five_node_group(cluster: &Cluster) {
     for node_id in 2u64..=5 {
         let resp = http
             .post(format!("{base}/api/stores/{sid}/groups/{gid}/replicas"))
-            .json(&json!({"node_id": node_id, "replica_id": node_id}))
+            .json(&json!({"node_id": node_id}))
             .send()
             .await
             .unwrap();
-        assert_eq!(
-            resp.status(),
-            201,
-            "add replica {node_id}: {:?}",
-            resp.text().await.ok()
-        );
+        let status = resp.status();
+        let submitted: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(status, 202, "add replica {node_id}: {submitted}");
+        // The leader of Group 0 carries the addition out: wait until the
+        // group reports that operation as succeeded.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let group: serde_json::Value = http
+                .get(format!("{base}/api/stores/{sid}/groups/{gid}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let change = &group["change"];
+            assert_eq!(
+                change["id"], submitted["operation_id"],
+                "add replica {node_id}: {group}"
+            );
+            assert_ne!(change["state"], "failed", "add replica {node_id}: {group}");
+            if change["state"] == "succeeded" {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "add replica {node_id}: {group}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
     }
 }
 
@@ -245,7 +269,8 @@ async fn remove_unreachable_leader_retains_group0_membership() {
         .expect("leader should be elected in 5-node group");
 
     // Kill the leader process before asking the console to remove it.
-    // Physical removal must fail closed and preserve Group-0 membership.
+    // The removal is submitted, fails before its change is recorded and
+    // preserves Group-0 membership: the request reports how it ended.
     let index = usize::try_from(leader_node - 1).unwrap();
     crate::common::control::node("kill", index).await;
     let dead = Instant::now() + Duration::from_secs(5);
@@ -273,11 +298,11 @@ async fn remove_unreachable_leader_retains_group0_membership() {
     let status = resp.status();
     let error = resp.text().await.unwrap();
     assert_eq!(
-        status, 500,
+        status, 409,
         "delete must fail closed when the target is unreachable: {error}"
     );
     assert!(
-        error.contains("error sending request"),
+        error.contains("failed") && error.contains("error sending request"),
         "unexpected error: {error}"
     );
 

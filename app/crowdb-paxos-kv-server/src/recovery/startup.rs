@@ -8,13 +8,12 @@ use std::sync::Arc;
 use tracing::info;
 
 use crowdb_paxos_kv::cluster::group::PxGroup;
-use crowdb_paxos_kv::cluster::group_config::{GroupConfigStore, PxGroupConfig, PxGroupMember};
+use crowdb_paxos_kv::cluster::group_config::{PxGroupConfig, PxGroupMember};
 use crowdb_paxos_kv::cluster::group_election::LeaderElection;
 use crowdb_paxos_kv::cluster::local_replica::{PxLocalReplica, PxLocalReplicaRole};
 use crowdb_paxos_kv::cluster::node_config::NodeConfigStore;
 use crowdb_paxos_kv::common::config::PaxosKvConfig;
 use crowdb_paxos_kv::kv::{CrowdbTreeConfig, CrowdbTreeEngine, CrowdbTreeStoreKind, KVEngine};
-use crowdb_paxos_kv::wal::replay::replay_group_after;
 use crowdb_paxos_kv::wal::{IoBackend, WalEngine};
 
 /// Load persisted group config and apply it to the group.
@@ -30,29 +29,9 @@ async fn maybe_apply_persisted_config(
     store_id: u64,
 ) -> io::Result<()> {
     let node_store = NodeConfigStore::new(config_root);
-    match node_store.load_group(store_id, group.group_id()).await {
-        Ok(Some(config)) => {
-            if config.group_id == group.group_id() {
-                group.apply_config(&config);
-            }
-        }
-        Ok(None) => {
-            // Fall back to legacy per-group config file for migration.
-            let legacy_store = GroupConfigStore::new(config_root, store_id, group.group_id());
-            match legacy_store.load().await {
-                Ok(Some(config)) => {
-                    if config.group_id == group.group_id() {
-                        group.apply_config(&config);
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    return Err(e);
-                }
-            }
-        }
-        Err(e) => {
-            return Err(e);
+    if let Some(config) = node_store.load_group(store_id, group.group_id()).await? {
+        if config.group_id == group.group_id() {
+            group.apply_config(&config);
         }
     }
     group.set_node_config_store(node_store, store_id, group.group_id());
@@ -64,6 +43,7 @@ async fn persist_creation_identity(
     store_id: u64,
     group_id: u64,
     replica_id: u64,
+    voting: bool,
 ) -> io::Result<()> {
     let store = NodeConfigStore::new(config_root);
     if let Some(existing) = store.load().await?.group(store_id, group_id) {
@@ -75,18 +55,15 @@ async fn persist_creation_identity(
         }
         return Ok(());
     }
-    let seed = GroupConfigStore::new(config_root, store_id, group_id)
-        .load()
-        .await?
-        .unwrap_or_else(|| PxGroupConfig {
-            group_id,
-            members: vec![PxGroupMember {
-                replica_id,
-                endpoint: String::new(),
-                voting: true,
-            }],
-            ..PxGroupConfig::default()
-        });
+    let seed = PxGroupConfig {
+        group_id,
+        members: vec![PxGroupMember {
+            replica_id,
+            endpoint: String::new(),
+            voting,
+        }],
+        ..PxGroupConfig::default()
+    };
     // A WAL directory makes the group discoverable after a crash. Persist its
     // local identity first, so restore cannot substitute the CLI default.
     store.save_group(store_id, &seed, replica_id).await
@@ -95,6 +72,43 @@ async fn persist_creation_identity(
 #[must_use]
 pub fn store_wal_root(wal_root: &Path, store_id: u64) -> PathBuf {
     wal_root.join(format!("store{store_id}"))
+}
+
+/// Delete what a group holds on disk: its Tree directory, then its journal
+/// directory. The journal directory goes last: it is what a restore finds
+/// a removal that did not complete by. The group's entry in
+/// `node-config.json` is removed before this is called; that is the point
+/// from which the group is gone. A directory that does not exist is no
+/// error.
+///
+/// # Errors
+/// Returns the IO error of the directory that could not be deleted.
+pub async fn remove_group_dirs(
+    wal_backend: &IoBackend,
+    config: &PaxosKvConfig,
+    store_id: u64,
+    group_id: u64,
+) -> io::Result<()> {
+    let absent = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
+    let tree = store_crowdb_tree_path(&config.data_root, store_id, group_id);
+    if let Err(error) = tokio::fs::remove_dir_all(&tree).await {
+        if !absent(&error) {
+            return Err(io::Error::new(
+                error.kind(),
+                format!("failed to delete engine dir {}: {error}", tree.display()),
+            ));
+        }
+    }
+    let journal = store_wal_root(&config.wal_root, store_id).join(format!("group{group_id}"));
+    if let Err(error) = wal_backend.remove_dir_all(&journal).await {
+        if !absent(&error) {
+            return Err(io::Error::new(
+                error.kind(),
+                format!("failed to delete WAL dir {}: {error}", journal.display()),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Durable per-group crowdb-tree directory path: `{data_root}/store{store_id}/group{group_id}`.
@@ -220,6 +234,61 @@ pub async fn create_group_with_wal_on_runtime(
     crowtree_store_kind: CrowdbTreeStoreKind,
     runtime: Arc<crowdb_tree_ffi::TreeRuntime>,
 ) -> io::Result<PxGroup> {
+    create_group(
+        store_id,
+        group_id,
+        replica_id,
+        initial_role,
+        config,
+        wal_backend,
+        crowtree_store_kind,
+        runtime,
+        true,
+    )
+    .await
+}
+
+/// Create the group of a replica that joins an existing group. The replica
+/// does not vote until an install promotes it, and the identity written
+/// before its journal exists says so: a restart in the middle of the join
+/// does not bring it back as a voter.
+/// # Errors
+/// As [`create_group_with_wal_on_runtime`].
+pub async fn create_joining_group_on_runtime(
+    store_id: u64,
+    group_id: u64,
+    replica_id: u64,
+    config: &PaxosKvConfig,
+    wal_backend: Arc<IoBackend>,
+    crowtree_store_kind: CrowdbTreeStoreKind,
+    runtime: Arc<crowdb_tree_ffi::TreeRuntime>,
+) -> io::Result<PxGroup> {
+    create_group(
+        store_id,
+        group_id,
+        replica_id,
+        PxLocalReplicaRole::Follower,
+        config,
+        wal_backend,
+        crowtree_store_kind,
+        runtime,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn create_group(
+    store_id: u64,
+    group_id: u64,
+    replica_id: u64,
+    initial_role: PxLocalReplicaRole,
+    config: &PaxosKvConfig,
+    wal_backend: Arc<IoBackend>,
+    crowtree_store_kind: CrowdbTreeStoreKind,
+    runtime: Arc<crowdb_tree_ffi::TreeRuntime>,
+    local_voting: bool,
+) -> io::Result<PxGroup> {
     if !matches!(
         crowtree_store_kind,
         CrowdbTreeStoreKind::Disk | CrowdbTreeStoreKind::Mem
@@ -233,7 +302,7 @@ pub async fn create_group_with_wal_on_runtime(
         .validate_tree_config()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     crate::mgmt::group_creation::check_restore(&config.config_root, store_id, group_id, replica_id).await?;
-    persist_creation_identity(&config.config_root, store_id, group_id, replica_id).await?;
+    persist_creation_identity(&config.config_root, store_id, group_id, replica_id, local_voting).await?;
     // Preserve the typed WAL tunables from the effective server config while
     // deriving the per-store root. Rebuilding a fresh `WalConfig` here would
     // silently discard segment, flush, retention, and alignment settings.
@@ -256,7 +325,10 @@ pub async fn create_group_with_wal_on_runtime(
     let tree_coverage = engine.resume_from_slot();
     // The journal behind the Tree's coverage is history: its sealed
     // segments are not read, other members ask for it by slot range.
-    let mut replay = replay_group_after(&wal_backend, &wal_config.wal_disks, group_id, tree_coverage).await?;
+    // Journal damage is reported only when every reading agrees on it.
+    let mut replay =
+        super::damaged::replay_confirmed(&wal_backend, &wal_config.wal_disks, group_id, tree_coverage)
+            .await?;
     let wal = WalEngine::create_from_replay(
         wal_backend,
         wal_config,
@@ -273,6 +345,10 @@ pub async fn create_group_with_wal_on_runtime(
 
     let mut group = PxGroup::new(group_id, local_replica);
     maybe_apply_persisted_config(&mut group, &config.config_root, store_id).await?;
+    // A join starts the replica non-voting whatever entry it found.
+    if !local_voting {
+        group.set_local_voting(false);
+    }
     // If the caller initialized the group as Leader, the proposal leadership
     // gate (current_term == proposing_term) will not open until the term is
     // stamped. The election driver handles this on a real win, but groups

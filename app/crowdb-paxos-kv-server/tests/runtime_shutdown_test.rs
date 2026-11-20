@@ -61,6 +61,103 @@ async fn wipe_retains_registry_and_wal_until_accepted_gap_drains() {
     removal_preserves_accepted_work(Method::POST, "/stores/1/groups/1/wipe-user-data").await;
 }
 
+/// A replica that is still joining holds slot 2 of a commit prefix it cannot
+/// reach: slot 1 never arrives. It counts in no quorum, so a removal does
+/// not wait for it to catch up, as the rollback of a failed addition needs.
+async fn removal_does_not_wait_for_a_joining_replica_to_catch_up(path: &str) {
+    let mut fixture = TestRuntimeShutdown::start_joining().await;
+    let replica = fixture.group().local_replica();
+    assert!(!replica.voting);
+    assert_eq!(replica.last_chosen_slot(), 2);
+    assert_eq!(replica.contiguous_applied(), 0);
+
+    let (status, body) = fixture.request(Method::DELETE, path).await;
+    // The test still holds the group: the Tree is released when it lets go.
+    assert!(!body.contains("shutdown incomplete"), "{status}: {body}");
+    assert!(
+        status == StatusCode::OK || body.contains("old Tree release"),
+        "{status}: {body}"
+    );
+    drop(fixture.group.take());
+    tokio::time::timeout(DEADLINE, fixture.registry.wait_management_idle())
+        .await
+        .unwrap();
+    assert!(fixture.store.get_group(1).is_none());
+    assert!(!fixture.engine_marker.exists());
+    assert!(!fixture.wal_marker.exists());
+    if fixture.registry.get_store(1).is_some() {
+        assert!(fixture.store.shutdown(DEADLINE).await.is_clean());
+    }
+}
+#[tokio::test(flavor = "current_thread")]
+async fn group_removal_does_not_wait_for_a_joining_replica_to_catch_up() {
+    removal_does_not_wait_for_a_joining_replica_to_catch_up("/stores/1/groups/1").await;
+}
+#[tokio::test(flavor = "current_thread")]
+async fn store_removal_does_not_wait_for_a_joining_replica_to_catch_up() {
+    removal_does_not_wait_for_a_joining_replica_to_catch_up("/stores/1").await;
+}
+
+/// A removal that names a replica removes that replica only. One that
+/// names another replica than the group has on this node is answered as a
+/// group that is not here, and nothing is touched: it arrived late, or at
+/// a node that holds a later replica of the group. One that names the
+/// replica here goes on as the removal without a name does.
+#[tokio::test(flavor = "current_thread")]
+async fn group_removal_that_names_another_replica_removes_nothing() {
+    let fixture = TestRuntimeShutdown::start().await;
+    let here = fixture.group().local_replica().id;
+    let path = "/stores/1/groups/1";
+    let (status, body) = fixture.request_for_replica(Method::DELETE, path, here + 1).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(body.contains(&format!("replica {}", here + 1)), "{body}");
+    fixture.assert_retained();
+
+    let unnamed = fixture.request(Method::DELETE, path).await;
+    let named = fixture.request_for_replica(Method::DELETE, path, here).await;
+    assert_eq!(named, unnamed);
+    assert_eq!(named.0, StatusCode::SERVICE_UNAVAILABLE, "{}", named.1);
+    fixture.assert_retained();
+}
+
+/// A voting replica holds slot 2 of a commit prefix it cannot reach: slot
+/// 1 never arrives. A membership change took it out of its group, and the
+/// removal names the epoch that change installs: what the replica accepted
+/// counts in no quorum any more, so its deletion does not wait for it. The
+/// same deletion without that epoch is the removal of a member, and waits.
+#[tokio::test(flavor = "current_thread")]
+async fn group_removal_does_not_wait_for_a_replica_that_left_its_group() {
+    let mut fixture = TestRuntimeShutdown::start().await;
+    let replica = fixture.group().local_replica();
+    assert!(replica.voting);
+    assert_eq!(replica.last_chosen_slot(), 2);
+    assert_eq!(replica.contiguous_applied(), 0);
+    let path = "/stores/1/groups/1";
+    let (status, body) = fixture.request(Method::DELETE, path).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(body.contains("shutdown incomplete"), "{body}");
+    fixture.assert_retained();
+
+    let next = fixture.group().membership_epoch() + 1;
+    let (status, body) = fixture.request_at_epoch(Method::DELETE, path, Some(next)).await;
+    // The test still holds the group: the Tree is released when it lets go.
+    assert!(!body.contains("shutdown incomplete"), "{status}: {body}");
+    assert!(
+        status == StatusCode::OK || body.contains("old Tree release"),
+        "{status}: {body}"
+    );
+    drop(fixture.group.take());
+    tokio::time::timeout(DEADLINE, fixture.registry.wait_management_idle())
+        .await
+        .unwrap();
+    assert!(fixture.store.get_group(1).is_none());
+    assert!(!fixture.engine_marker.exists());
+    assert!(!fixture.wal_marker.exists());
+    if fixture.registry.get_store(1).is_some() {
+        assert!(fixture.store.shutdown(DEADLINE).await.is_clean());
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "current_thread")]
 async fn group_removal_waits_for_independent_block_reader_after_tree_close() {

@@ -24,6 +24,9 @@ pub struct AppState {
     pub(crate) node_observations: Arc<crate::node::observation::NodeObservations>,
     pub(crate) service_observations: Arc<crate::services::observation::ServiceObservations>,
     pub(crate) service_operations: Arc<arc_swap::ArcSwap<std::collections::HashSet<String>>>,
+    /// The membership change this console runs or last ran, by group.
+    pub(crate) membership_changes: Arc<crate::mgmt::membership_change::Changes>,
+    pub(crate) membership_sightings: Arc<crate::mgmt::membership_change::Sightings>,
     pub config: Arc<RwLock<ConsoleConfig>>,
     pub(crate) config_path: Option<PathBuf>,
     pub runtime_root: Arc<PathBuf>,
@@ -104,6 +107,8 @@ impl AppState {
             node_observations: Arc::default(),
             service_observations: Arc::default(),
             service_operations: Arc::new(arc_swap::ArcSwap::from_pointee(std::collections::HashSet::new())),
+            membership_changes: Arc::default(),
+            membership_sightings: Arc::default(),
             config: Arc::new(RwLock::new(config)),
             config_path: None,
             runtime_root: Arc::new(runtime_root),
