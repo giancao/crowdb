@@ -25,7 +25,7 @@ impl S3WritePolicy {
             small_object_limit,
             large_write: LargeWritePolicy {
                 ec_scheme: EcScheme::new(8, 4),
-                client: Arc::new(ChunkClientConfig::new(ChunkType::S3)),
+                client: Arc::new(ChunkClientConfig::new(ChunkType::S3Dedicated)),
             },
         }
     }
@@ -44,7 +44,7 @@ impl S3Executor {
             .and_then(|length| usize::try_from(length).ok())
             .filter(|length| *length <= policy.small_object_limit)
         {
-            if length > crowdb_protocol::frame::MAX_FRAME_V2_PAYLOAD_BYTES {
+            if length > crowdb_protocol::frame::MAX_FRAME_PAYLOAD_BYTES {
                 return self
                     .storage
                     .chunks

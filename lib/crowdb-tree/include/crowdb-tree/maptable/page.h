@@ -5,8 +5,8 @@
 //
 // The core in-memory engine represents pages as C++ objects (not the
 // byte-packed on-disk offset-array layout; that lives in the persistence plan).
-// Semantics match the design: leaves hold sorted (key, cell) entries with a
-// right-sibling link; inner pages hold separator keys + child PIDs. Delta
+// Semantics match the design: leaves hold sorted (key, cell) entries; inner
+// pages hold separator keys + child PIDs. Delta
 // records (CT8) link in front of a LeafBase via the chain fields in PageBase.
 #pragma once
 
@@ -25,7 +25,7 @@
 namespace crowdb::tree
 {
 
-// Owned backing bytes for a decoded or constructed base page. Reference
+// Owned page block bytes for a decoded or constructed base page. Reference
 // identity follows the allocation; shared cache residency is managed
 // separately.
 struct FrameStore
@@ -106,7 +106,7 @@ class LeafBase : public PageBase
     // so take them by const ref: this both avoids requiring a move at every call
     // site and works with the move-only `buffer` cell (leaf_entry is
     // non-copyable).
-    static LeafBase *build(const std::vector<leaf_entry> &sorted_entries, uint64_t right_sibling = kInvalidPageId)
+    static LeafBase *build(const std::vector<leaf_entry> &sorted_entries)
     {
         auto  *p    = new LeafBase();
         size_t need = kFrameHeaderSize + kFrameTrailerSize + (sorted_entries.size() * kLeafSlotSize);
@@ -118,7 +118,7 @@ class LeafBase : public PageBase
         for (const auto &e : sorted_entries) {
             b.try_append_sorted(Slice(e.key), Slice(e.cell));
         }
-        b.finish(p->page_id, right_sibling);
+        b.finish(p->page_id);
         PageSummary summary;
         summary.reachable_leaf_pages          = 1;
         summary.reachable_page_capacity_bytes = p->fs_.page_bytes;
@@ -173,17 +173,6 @@ class LeafBase : public PageBase
     [[nodiscard]] bool empty() const
     {
         return count() == 0;
-    }
-
-    [[nodiscard]] uint64_t right_sibling() const
-    {
-        return view().right_sibling();
-    }
-
-    void set_right_sibling(uint64_t page_id) const
-    {
-        frame_put_u64(fs_.ptr, fh::kRightSibling, page_id);
-        frame_restamp_crc(fs_.ptr, fs_.page_bytes);
     }
 
     // Zero-copy accessors.

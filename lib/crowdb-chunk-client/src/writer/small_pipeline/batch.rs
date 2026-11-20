@@ -1,8 +1,8 @@
 use std::collections::VecDeque;
 
 use super::{
-    batch_shape, Bytes, FrameMagic, IoError, Location, OwnedChunk, PendingObject, Result, SmallWriteMetrics,
-    SystemTime, UNIX_EPOCH,
+    batch_shape, Bytes, IoError, Location, OwnedChunk, PendingObject, Result, SmallWriteMetrics, SystemTime,
+    UNIX_EPOCH,
 };
 
 impl OwnedChunk {
@@ -11,7 +11,8 @@ impl OwnedChunk {
         batch: &mut [PendingObject],
         metrics: &SmallWriteMetrics,
     ) -> Result<Vec<Location>> {
-        let (physical_bytes, logical_bytes, buffer_count) = batch_shape(batch)?;
+        let unit_bytes = self.unit_bytes();
+        let (physical_bytes, logical_bytes, buffer_count) = batch_shape(batch, unit_bytes)?;
         if physical_bytes as u64 > self.remaining_in_chunk() {
             return Err(IoError::Internal("assembled batch crosses chunk".into()));
         }
@@ -20,7 +21,7 @@ impl OwnedChunk {
             .chunk
             .id
             .ok_or_else(|| IoError::AllocationFailed("shared chunk missing id".into()))?;
-        let (locations, views) = pack_batch(batch, chunk_id, start)?;
+        let (locations, views) = pack_batch(batch, chunk_id, start, unit_bytes)?;
         for (object, location) in batch.iter_mut().zip(&locations) {
             if let Some(intent) = &object.intent {
                 intent.before_write(location).await?;
@@ -97,6 +98,8 @@ impl OwnedChunk {
             self.retained_views.truncate(retained_count);
         }
         result?;
+        // The owning writer records validity itself; callers never supply a bitmap.
+        crowdb_protocol::chunk_bitmap::mark_written(&mut self.chunk, self.cursor, end);
         self.cursor = end;
         let strip_end = u64::from(strip.chunk_offset.saturating_add(strip.capacity)) * 1024;
         if end == strip_end {
@@ -135,10 +138,14 @@ fn take_views(source: &mut VecDeque<Bytes>, mut length: usize) -> Vec<Bytes> {
     views
 }
 
+/// Zero bytes appended after an object's last frame to complete its bitmap unit.
+static PADDING: [u8; 4096] = [0; 4096];
+
 fn pack_batch(
     batch: &mut [PendingObject],
     chunk_id: super::ChunkId,
     start: u64,
+    unit_bytes: u32,
 ) -> Result<(Vec<Location>, Vec<Bytes>)> {
     let mut views = Vec::new();
     let mut copied = 0usize;
@@ -148,6 +155,8 @@ fn pack_batch(
         .map_or(0, |duration| {
             u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
         });
+    let frame_type = crowdb_protocol::frame::chunk_frame_type(chunk_id)
+        .map_err(|error| IoError::WriteFailed(error.to_string()))?;
     for object in batch {
         let frame_length = if let Some(owner) = &mut object.framed {
             let mut end = 0;
@@ -157,7 +166,7 @@ fn pack_batch(
                     .frame_payload_len(index)
                     .ok_or_else(|| IoError::WriteFailed("missing frame payload".into()))?;
                 let range = owner
-                    .finalize_frame(index, FrameMagic::RepoSmallV2, chunk_id, write_time_ms)
+                    .finalize_frame(index, frame_type, chunk_id, write_time_ms)
                     .map_err(|error| IoError::WriteFailed(error.to_string()))?;
                 if range.start != end {
                     return Err(IoError::WriteFailed(
@@ -181,7 +190,7 @@ fn pack_batch(
             let mut fragments: VecDeque<Bytes> = object.fragments.iter().cloned().collect();
             let mut remaining = object.len;
             while remaining > 0 {
-                let length = remaining.min(crowdb_protocol::frame::MAX_FRAME_V2_PAYLOAD_BYTES);
+                let length = remaining.min(crowdb_protocol::frame::MAX_FRAME_PAYLOAD_BYTES);
                 let payload = take_views(&mut fragments, length);
                 if payload.iter().map(Bytes::len).sum::<usize>() != length {
                     return Err(IoError::SourceRead(
@@ -189,26 +198,30 @@ fn pack_batch(
                     ));
                 }
                 views.extend(
-                    crowdb_protocol::frame::encode_frame_views(
-                        FrameMagic::RepoSmallV2,
-                        chunk_id,
-                        payload,
-                        write_time_ms,
-                    )
-                    .map_err(|error| IoError::WriteFailed(error.to_string()))?,
+                    crowdb_protocol::frame::encode_frame_views(frame_type, chunk_id, payload, write_time_ms)
+                        .map_err(|error| IoError::WriteFailed(error.to_string()))?,
                 );
                 remaining -= length;
             }
             super::frame_bytes(object.len)?
         };
+        // Each object owns whole bitmap units: pad to the next unit boundary.
+        let mut padding = super::allocated_bytes(object.len, unit_bytes)? - frame_length;
         locations.push(Location {
             chunk_id: Some(chunk_id),
             offset: start + copied as u64,
             length: frame_length as u64,
             logical_offset: 0,
             logical_length: object.len as u64,
+            padding_length: u32::try_from(padding)
+                .map_err(|error| IoError::WriteFailed(error.to_string()))?,
         });
-        copied += frame_length;
+        copied += frame_length + padding;
+        while padding > 0 {
+            let chunk = padding.min(PADDING.len());
+            views.push(Bytes::from_static(&PADDING[..chunk]));
+            padding -= chunk;
+        }
     }
     Ok((locations, views))
 }

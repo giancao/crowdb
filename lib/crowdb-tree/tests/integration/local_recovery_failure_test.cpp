@@ -140,7 +140,8 @@ TEST(LocalRecoveryFailure, BudgetExhaustionAfterReadCannotPublishPartialOwnershi
     EXPECT_EQ(done.status.code(), Code::kResourceExhausted);
     EXPECT_FALSE(test.operation->result().ledger);
     EXPECT_FALSE(test.operation->result().registry);
-    EXPECT_EQ(test.store->reads, 1U);
+    // Both commit record slots are read before the first catalog allocation.
+    EXPECT_EQ(test.store->reads, 2U);
     pressure.reset();
     test.operation.reset();
     test.credits.seal();

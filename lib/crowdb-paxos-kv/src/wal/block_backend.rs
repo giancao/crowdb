@@ -458,15 +458,14 @@ impl MemBlockDevice {
         let end = usize::try_from(segment_size)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         Ok(Self {
-            segment_capacity: self.capacity_with_footer(end)?,
+            segment_capacity: self.aligned_capacity(end)?,
             ..self.clone()
         })
     }
 
-    fn capacity_with_footer(&self, end: usize) -> io::Result<usize> {
+    fn aligned_capacity(&self, end: usize) -> io::Result<usize> {
         let unit = self.alignment.io_unit_bytes().unwrap_or(1);
-        end.checked_add(super::segment::MAX_FOOTER_LEN)
-            .and_then(|sealed_end| sealed_end.checked_next_multiple_of(unit))
+        end.checked_next_multiple_of(unit)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "MemBlock segment capacity overflow"))
     }
 
@@ -660,19 +659,14 @@ pub(crate) struct MemBlockSegment {
 
 impl MemBlockSegment {
     pub(super) fn write_at(&self, data: &[u8], offset: u64) -> io::Result<usize> {
-        self.write_slices(&[std::io::IoSlice::new(data)], offset, false)
+        self.write_slices(&[std::io::IoSlice::new(data)], offset)
     }
 
     pub(super) fn write_vectored_at(&self, bufs: &[std::io::IoSlice<'_>], offset: u64) -> io::Result<usize> {
-        self.write_slices(bufs, offset, self.device.segment_capacity != 0)
+        self.write_slices(bufs, offset)
     }
 
-    fn write_slices(
-        &self,
-        bufs: &[std::io::IoSlice<'_>],
-        offset: u64,
-        reserve_footer: bool,
-    ) -> io::Result<usize> {
+    fn write_slices(&self, bufs: &[std::io::IoSlice<'_>], offset: u64) -> io::Result<usize> {
         self.device.controller.check_write()?;
         let total_len = bufs.iter().map(|buf| buf.len()).sum();
         if !bufs.is_empty() {
@@ -685,12 +679,7 @@ impl MemBlockSegment {
                 .get_mut(&self.segment_path)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "MemBlockSegment: segment removed"))?;
             let capacity = segment_data.capacity();
-            let required = if reserve_footer && end > capacity.saturating_sub(super::segment::MAX_FOOTER_LEN)
-            {
-                self.device.capacity_with_footer(start + total_len)?
-            } else {
-                end
-            };
+            let required = end;
             if required > capacity {
                 let reserved = if self.device.segment_capacity == 0 {
                     segment_data.try_reserve(required - segment_data.len())

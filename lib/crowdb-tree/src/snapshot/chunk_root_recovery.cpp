@@ -14,14 +14,15 @@ ChunkRootRecovery::ChunkRootRecovery(ConstructionKey /*unused*/, std::shared_ptr
 {
 }
 
-Status ChunkRootRecovery::create(ChunkRootManifest root, std::shared_ptr<const ChunkBackingDomain> domain,
+Status ChunkRootRecovery::create(ChunkRootManifest root, std::shared_ptr<const PageChunkStoreDomain> domain,
                                  std::shared_ptr<detail::ChunkRuntimeIds> ids, ChunkRecoveryLimits limits,
                                  std::shared_ptr<AllocationBudget> metadata, std::shared_ptr<AllocationBudget> window,
                                  std::shared_ptr<ChunkRootRecovery> *out)
 try {
     if (!domain || !domain->supported() || !ids || !metadata || !window || out == nullptr || *out ||
         root.identity.tree != domain->tree || root.identity.root_generation == 0 ||
-        limits.max_frame_bytes <= kFrameHeaderSize + kFrameTrailerSize || limits.max_blob_bytes < kDurableBlobHeader) {
+        limits.max_frame_bytes <= kFrameHeaderSize + kFrameTrailerSize ||
+        limits.max_blob_bytes < kDurablePageOverhead) {
         return Status::invalid_argument();
     }
     auto result          = detail::reserved_shared<ChunkRootRecovery>(metadata, ConstructionKey{}, metadata, window);
@@ -35,8 +36,9 @@ try {
     pages.root_page_id   = identity.root_page_id;
     pages.next_page_id   = identity.next_page_id;
     pages.coverage       = identity.coverage;
+    pages.root_summary   = result->root_.root_summary;
     pages.generation     = identity.page_generation;
-    pages.backend_id     = result->domain_->backend_id;
+    pages.page_store_id  = result->domain_->page_store_id;
     *out                 = std::move(result);
     return Status::Ok();
 }

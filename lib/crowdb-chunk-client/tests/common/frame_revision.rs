@@ -6,7 +6,7 @@ use bytes::Bytes;
 use crowdb_chunk_client::{ChunkReadPolicy, ChunkReader};
 use crowdb_protocol::chunkdb::rpc::{Chunk, ChunkState, ChunkStrip, Location, MirrorStrip, Strip};
 use crowdb_protocol::common::ChunkId;
-use crowdb_protocol::frame::{encode_frames, FrameMagic};
+use crowdb_protocol::frame::{encode_frames, FrameType};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -18,8 +18,11 @@ pub struct TestFramedReader {
 }
 
 impl TestFramedReader {
-    pub fn new(objects: &[(FrameMagic, Bytes)], window: usize) -> Self {
-        let id = ChunkId { high: 13, low: 37 };
+    pub fn new(objects: &[(FrameType, Bytes)], window: usize) -> Self {
+        let id = ChunkId {
+            high: (6 << 56) + 13,
+            low: 37,
+        };
         let mut bytes = Vec::new();
         let mut locations = Vec::new();
         let mut logical_offset = 0;
@@ -31,6 +34,7 @@ impl TestFramedReader {
                 length: frame.len() as u64,
                 logical_offset,
                 logical_length: payload.len() as u64,
+                padding_length: 0,
             });
             logical_offset += payload.len() as u64;
             bytes.extend(frame);

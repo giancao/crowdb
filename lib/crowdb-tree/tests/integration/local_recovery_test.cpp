@@ -1,5 +1,6 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
+#include "common/test_metadata_frame.h"
 #include "crowdb-common/crc32c.h"
 #include "crowdb-tree/maptable/mapping_persist.h"
 #include "crowdb-tree/maptable/mapping_slot.h"
@@ -25,8 +26,9 @@ Status recover(TestRecovery &test, LocalRecoveryLimits limits = {})
 
 std::vector<DirEntry> read_directory(TestRecovery &test)
 {
-    std::vector<uint8_t> bytes(round_up_to_iu(test.anchor.segdir_len, 4096));
-    EXPECT_TRUE(test.store->device->read_at(test.anchor.segdir_addr, bytes.data(), bytes.size()).ok());
+    std::vector<uint8_t> stored(round_up_to_iu(snapshot::metadata_framed_bytes(test.root.segdir_len), 4096));
+    EXPECT_TRUE(test.store->device->read_at(test.root.segdir_addr, stored.data(), stored.size()).ok());
+    const auto bytes = test_metadata::content(stored, test.root.segdir_len, snapshot::MetadataKind::kDirectory, 0);
     std::vector<DirEntry> entries;
     EXPECT_TRUE(decode_segment_directory(bytes.data(), bytes.size(), &entries).ok());
     return entries;
@@ -36,31 +38,32 @@ void write_directory(TestRecovery &test, const std::vector<DirEntry> &entries)
 {
     std::vector<uint8_t> bytes;
     encode_segment_directory(entries, &bytes);
-    test.anchor.segdir_len = static_cast<uint32_t>(bytes.size());
-    test.anchor.segdir_crc = common::crc32c(bytes.data(), bytes.size());
+    test.root.segdir_len = static_cast<uint32_t>(bytes.size());
+    test.root.segdir_crc = common::crc32c(bytes.data(), bytes.size());
+    bytes                = test_metadata::framed(bytes, snapshot::MetadataKind::kDirectory, 0);
     bytes.resize(round_up_to_iu(bytes.size(), 4096));
-    ASSERT_TRUE(test.store->device->write_at(test.anchor.segdir_addr, bytes.data(), bytes.size()).ok());
-    bytes.clear();
-    snapshot::encode_anchor(test.anchor, 4096, &bytes);
-    ASSERT_TRUE(
-        test.store->device->write_at(test.anchor.snapshot_seq % 2 == 0 ? 4096 : 0, bytes.data(), bytes.size()).ok());
+    ASSERT_TRUE(test.store->device->write_at(test.root.segdir_addr, bytes.data(), bytes.size()).ok());
+    test.write_root();
 }
 
-std::vector<uint64_t> read_segment(TestRecovery &test, const DirEntry &entry, SegmentImageHeader *header)
+std::vector<uint64_t> read_segment(TestRecovery &test, const DirEntry &entry, MappingSegmentImageHeader *header)
 {
-    std::vector<uint8_t> bytes(round_up_to_iu(entry.image_len, 4096));
-    EXPECT_TRUE(test.store->device->read_at(entry.image_addr, bytes.data(), bytes.size()).ok());
+    std::vector<uint8_t> stored(round_up_to_iu(snapshot::metadata_framed_bytes(entry.image_len), 4096));
+    EXPECT_TRUE(test.store->device->read_at(entry.image_addr, stored.data(), stored.size()).ok());
+    const auto bytes = test_metadata::content(stored, entry.image_len, snapshot::MetadataKind::kSegment, entry.seg_idx);
     std::vector<uint64_t> words;
     EXPECT_TRUE(decode_segment_image(bytes.data(), bytes.size(), header, &words).ok());
     return words;
 }
 
-void write_segment(TestRecovery &test, DirEntry &entry, const SegmentImageHeader &header,
+void write_segment(TestRecovery &test, DirEntry &entry, const MappingSegmentImageHeader &header,
                    const std::vector<uint64_t> &words)
 {
     std::vector<uint8_t> bytes;
     encode_segment_image(header, words, &bytes, &entry.image_crc);
     entry.image_len = static_cast<uint32_t>(bytes.size());
+    // The frame names the segment the directory entry refers to.
+    bytes = test_metadata::framed(bytes, snapshot::MetadataKind::kSegment, entry.seg_idx);
     bytes.resize(round_up_to_iu(bytes.size(), 4096));
     ASSERT_TRUE(test.store->device->write_at(entry.image_addr, bytes.data(), bytes.size()).ok());
 }
@@ -85,8 +88,7 @@ TEST(LocalRecovery, FreshDomainActivatesAnEmptyRegistryBeforeItsFirstAllocation)
     ASSERT_TRUE(result.ledger);
     ASSERT_TRUE(result.registry);
     EXPECT_FALSE(result.latest);
-    EXPECT_FALSE(result.anchors[0]);
-    EXPECT_FALSE(result.anchors[1]);
+    EXPECT_FALSE(result.roots);
     EXPECT_EQ(result.registry->snapshot_sequence(), 0U);
     EXPECT_EQ(result.ledger->stats().protected_ranges, 0U);
     auto allocated = await_ledger(
@@ -97,23 +99,26 @@ TEST(LocalRecovery, FreshDomainActivatesAnEmptyRegistryBeforeItsFirstAllocation)
     EXPECT_EQ(result.ledger->stats().appended_allocations, 1U);
 }
 
-TEST(LocalRecovery, ChoosesTheNewestAnchorAcrossParityRotationAndReleasesUnrelatedOwners)
+TEST(LocalRecovery, ChoosesTheNewestCommitRecordAcrossParityRotationAndReleasesUnrelatedOwners)
 {
-    TestRecovery test;
+    TestRecovery test(kLatestRootOnly);
     test.checkpoint("first");
     test.checkpoint("second");
     test.checkpoint("third");
     ASSERT_TRUE(recover(test).ok());
     auto        ledger = test.operation->result().ledger;
     const auto &result = test.operation->result();
-    ASSERT_TRUE(result.anchors[0]);
-    ASSERT_TRUE(result.anchors[1]);
-    EXPECT_EQ(result.anchors[0]->anchor.snapshot_seq, 3U);
-    EXPECT_EQ(result.anchors[1]->anchor.snapshot_seq, 2U);
-    EXPECT_EQ(result.latest, result.anchors[0]->pages);
+    ASSERT_TRUE(result.roots);
+    ASSERT_EQ(result.roots->roots.size(), 1U);
+    EXPECT_EQ(result.roots->commit_seq, 3U);
+    EXPECT_EQ(result.roots->roots[0]->root.snapshot_seq, 3U);
+    EXPECT_EQ(result.latest, result.roots->roots[0]->pages);
     EXPECT_EQ(result.registry->snapshot_sequence(), 3U);
-    EXPECT_EQ(ledger->stats().protected_ranges, 6U);
-    auto leaf = result.latest->frames.at(0).backing;
+    // The root the last commit retired stays pinned by the other commit
+    // record: leaf, mapping segment, directory and catalog of each commit.
+    EXPECT_TRUE(result.registry->needs_root_retirement());
+    EXPECT_EQ(ledger->stats().protected_ranges, 8U);
+    auto leaf = result.latest->frames.at(0).page_block;
     EXPECT_EQ(leaf->generation, 2U);
     test.original.expect_read("third");
     test.operation.reset();
@@ -137,11 +142,13 @@ TEST(LocalRecovery, NewestSequenceWinsAfterAChangedGenerationResetsCoverage)
     const auto status = recover(test);
     ASSERT_TRUE(status.ok()) << status.to_string();
     const auto &result = test.operation->result();
-    ASSERT_TRUE(result.anchors[0]);
-    ASSERT_TRUE(result.anchors[1]);
-    EXPECT_EQ(result.anchors[0]->anchor.last_applied_slot, 10U);
-    EXPECT_EQ(result.anchors[1]->anchor.last_applied_slot, 0U);
-    EXPECT_EQ(result.latest, result.anchors[1]->pages);
+    ASSERT_TRUE(result.roots);
+    ASSERT_EQ(result.roots->roots.size(), 2U);
+    EXPECT_EQ(result.roots->roots[0]->root.last_applied_slot, 10U);
+    EXPECT_EQ(result.roots->roots[1]->root.last_applied_slot, 0U);
+    EXPECT_FALSE(result.roots->roots[0]->pages);
+    EXPECT_EQ(result.latest, result.roots->roots[1]->pages);
+    EXPECT_EQ(result.registry->oldest_retained_coverage(), 0U);
     EXPECT_EQ(result.registry->snapshot_sequence(), 2U);
     EXPECT_EQ(result.registry->durable_coverage(), 0U);
     EXPECT_EQ(result.latest->root_page_id, kInvalidPageId);
@@ -168,22 +175,22 @@ TEST(LocalRecovery, RecoveredRegistryCanCommitTheNextCheckpointAndAdvanceDurable
     ASSERT_EQ(done.values.load(), 1U) << done.status.to_string();
     EXPECT_EQ(result.registry->snapshot_sequence(), 2U);
     EXPECT_EQ(result.registry->durable_coverage(), 11U);
-    EXPECT_EQ(checkpoint->result().checkpoint->anchor.last_applied_slot, 11U);
-    EXPECT_EQ(checkpoint->result().checkpoint->pages->frames.at(0).backing, result.latest->frames.at(0).backing);
+    EXPECT_EQ(checkpoint->result().checkpoint->root.last_applied_slot, 11U);
+    EXPECT_EQ(checkpoint->result().checkpoint->pages->frames.at(0).page_block, result.latest->frames.at(0).page_block);
     test.original.expect_read("reopened");
 }
 
-TEST(LocalRecovery, SegmentGenerationIsIndependentOfTheAnchorSequence)
+TEST(LocalRecovery, SegmentGenerationIsIndependentOfTheRootSequence)
 {
     for (const uint64_t generation : {uint64_t{0}, uint64_t{77}}) {
         TestRecovery test;
         test.checkpoint();
         auto entries = read_directory(test);
         ASSERT_EQ(entries.size(), 1U);
-        SegmentImageHeader header;
-        const auto         words = read_segment(test, entries[0], &header);
-        header.generation        = generation;
-        entries[0].generation    = generation;
+        MappingSegmentImageHeader header;
+        const auto                words = read_segment(test, entries[0], &header);
+        header.generation               = generation;
+        entries[0].generation           = generation;
         write_segment(test, entries[0], header, words);
         write_directory(test, entries);
         ASSERT_TRUE(recover(test).ok());
@@ -192,26 +199,74 @@ TEST(LocalRecovery, SegmentGenerationIsIndependentOfTheAnchorSequence)
     }
 }
 
-TEST(LocalRecovery, ValidAnchorWithCorruptDirectoryOrSegmentNeverFallsBackSilently)
+TEST(LocalRecovery, CorruptDirectoryOrSegmentDropsThatRootAndOpensTheNewestValidOne)
 {
     for (const bool older : {false, true}) {
         for (const bool segment : {false, true}) {
             TestRecovery test;
             test.checkpoint("first");
-            const auto first = test.anchor;
+            const auto first = test.root;
             test.checkpoint("second");
             if (older) {
-                test.anchor = first;
+                test.root = first;
             }
             const auto entries = read_directory(test);
             ASSERT_EQ(entries.size(), 1U);
-            const auto                address = segment ? entries[0].image_addr : test.anchor.segdir_addr;
+            const auto                address = segment ? entries[0].image_addr : test.root.segdir_addr;
             std::array<uint8_t, 4096> bytes{};
             ASSERT_TRUE(test.store->device->read_at(address, bytes.data(), bytes.size()).ok());
             bytes[0] ^= 1;
             ASSERT_TRUE(test.store->device->write_at(address, bytes.data(), bytes.size()).ok());
-            expect_corruption(test);
+            const auto status = recover(test);
+            ASSERT_TRUE(status.ok()) << status.to_string();
+            const auto &result = test.operation->result();
+            ASSERT_EQ(result.roots->roots.size(), 1U);
+            EXPECT_EQ(result.roots->roots[0]->root.snapshot_seq, older ? 2U : 1U);
+            EXPECT_EQ(result.latest, result.roots->roots[0]->pages);
+            EXPECT_EQ(result.registry->snapshot_sequence(), older ? 2U : 1U);
+            // The next commit still takes a sequence above the dropped root's.
+            EXPECT_EQ(result.roots->commit_seq, 2U);
+            test.original.expect_read(older ? "second" : "first");
         }
+    }
+}
+
+TEST(LocalRecovery, EveryRootCorruptIsCorruptionRatherThanAnEmptyStore)
+{
+    TestRecovery test;
+    test.checkpoint("first");
+    const auto first = test.root;
+    test.checkpoint("second");
+    for (const auto address : {first.segdir_addr, test.root.segdir_addr}) {
+        std::array<uint8_t, 4096> bytes{};
+        ASSERT_TRUE(test.store->device->read_at(address, bytes.data(), bytes.size()).ok());
+        bytes[0] ^= 1;
+        ASSERT_TRUE(test.store->device->write_at(address, bytes.data(), bytes.size()).ok());
+    }
+    expect_corruption(test);
+}
+
+TEST(LocalRecovery, RejectsUnsupportedCommitRecordVersionEvenWithoutACurrentRoot)
+{
+    for (const bool have_current_record : {false, true}) {
+        TestRecovery test;
+        test.checkpoint("first");
+        if (have_current_record) {
+            test.checkpoint("second");
+        }
+        const auto           slot_bytes = snapshot::superblock_slot_bytes(test.store->device->iu_size());
+        const auto           slot       = snapshot::commit_record_slot(test.root.snapshot_seq);
+        std::vector<uint8_t> stored(slot_bytes);
+        ASSERT_TRUE(test.store->device->read_at(slot * slot_bytes, stored.data(), stored.size()).ok());
+        auto content = test_metadata::content(stored, snapshot::kCommitRecordContentBytes,
+                                              snapshot::MetadataKind::kCommitRecord, slot);
+        ASSERT_EQ(content.size(), snapshot::kCommitRecordContentBytes);
+        content[4]   = static_cast<uint8_t>(snapshot::kFormatVersion - 1);
+        auto encoded = test_metadata::framed(content, snapshot::MetadataKind::kCommitRecord, slot);
+        encoded.resize(slot_bytes);
+        ASSERT_TRUE(test.store->device->write_at(slot * slot_bytes, encoded.data(), encoded.size()).ok());
+        EXPECT_EQ(recover(test).code(), Code::kNotSupported);
+        EXPECT_FALSE(test.operation->result().latest);
     }
 }
 
@@ -220,9 +275,9 @@ TEST(LocalRecovery, ChecksSegmentIdentityGenerationBodyCrcAndLiveCountAgainstDir
     for (size_t mode = 0; mode < 4; ++mode) {
         TestRecovery test;
         test.checkpoint();
-        auto               entries = read_directory(test);
-        SegmentImageHeader header;
-        const auto         words = read_segment(test, entries.at(0), &header);
+        auto                      entries = read_directory(test);
+        MappingSegmentImageHeader header;
+        const auto                words = read_segment(test, entries.at(0), &header);
         if (mode == 0) {
             ++header.seg_idx;
         }
@@ -245,10 +300,10 @@ TEST(LocalRecovery, RejectsMappingExtentsThatOverlapProtectedMetadata)
 {
     TestRecovery test;
     test.checkpoint();
-    auto               entries = read_directory(test);
-    SegmentImageHeader header;
-    auto               words = read_segment(test, entries.at(0), &header);
-    words[0]                 = slot_word::pack_unloaded((entries[0].image_addr + 4096) / 4096, 1);
+    auto                      entries = read_directory(test);
+    MappingSegmentImageHeader header;
+    auto                      words = read_segment(test, entries.at(0), &header);
+    words[0]                        = slot_word::pack_unloaded((entries[0].image_addr + 4096) / 4096, 1);
     write_segment(test, entries[0], header, words);
     write_directory(test, entries);
     expect_corruption(test);
@@ -279,7 +334,7 @@ TEST(LocalRecovery, DeclaredSegmentAndFrameLimitsCannotSelectAnOlderSnapshot)
     }
 }
 
-TEST(LocalRecovery, UnreferencedCrashTailBecomesReusableAfterAllAnchorsAreProtected)
+TEST(LocalRecovery, UnreferencedCrashTailBecomesReusableAfterAllRootsAreProtected)
 {
     TestRecovery test;
     test.checkpoint();

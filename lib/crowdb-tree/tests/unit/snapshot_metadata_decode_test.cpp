@@ -1,9 +1,10 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 #include "crowdb-common/crc32c.h"
+#include "crowdb-protocol/frame.h"
 #include "crowdb-tree/maptable/mapping_slot.h"
-#include "snapshot/commit_anchor.h"
 #include "snapshot/metadata_decode.h"
+#include "snapshot/root_catalog.h"
 
 #include <gtest/gtest.h>
 
@@ -65,8 +66,8 @@ TEST(SnapshotMetadataDecode, SegmentMatchesLocalFormatAndIgnoresIuPadding)
         const std::vector<uint64_t> expected{0, word, slot_word::pack_unloaded(9, 1), 0};
         auto                        input = segment(expected, 2);
         input.resize(4096, 0xAA);
-        std::array<uint64_t, 5> words{42, 42, 42, 42, 42};
-        SegmentImageHeader      header;
+        std::array<uint64_t, 5>   words{42, 42, 42, 42, 42};
+        MappingSegmentImageHeader header;
         ASSERT_TRUE(decode_segment_into(input, &header, words).ok());
         EXPECT_TRUE(std::equal(expected.begin(), expected.end(), words.begin()));
         EXPECT_EQ(words.back(), 42U);
@@ -77,15 +78,15 @@ TEST(SnapshotMetadataDecode, SegmentMatchesLocalFormatAndIgnoresIuPadding)
         EXPECT_EQ(header.format_version, 1U);
         EXPECT_EQ(header.body_crc, common::crc32c(input.data() + 32, expected.size() * sizeof(uint64_t)));
     }
-    SegmentImageHeader header;
+    MappingSegmentImageHeader header;
     EXPECT_TRUE(decode_segment_into(segment({}, 0), &header, {}).ok());
 }
 
 TEST(SnapshotMetadataDecode, SegmentTruncationAndOutputCapacityAreCheckedWithoutPartialWrites)
 {
-    const auto              input = segment({0, slot_word::pack_unloaded(1, 1)}, 1);
-    std::array<uint64_t, 2> words{42, 42};
-    SegmentImageHeader      header{.seg_idx = 99};
+    const auto                input = segment({0, slot_word::pack_unloaded(1, 1)}, 1);
+    std::array<uint64_t, 2>   words{42, 42};
+    MappingSegmentImageHeader header{.seg_idx = 99};
     for (size_t length = 0; length < input.size(); ++length) {
         EXPECT_EQ(decode_segment_into(std::span(input).first(length), &header, words).code(), Code::kCorruption);
         EXPECT_EQ(header.seg_idx, 99U);
@@ -98,9 +99,9 @@ TEST(SnapshotMetadataDecode, SegmentTruncationAndOutputCapacityAreCheckedWithout
 
 TEST(SnapshotMetadataDecode, SegmentRejectsMagicCrcVersionFlagsCountsAndIllegalWords)
 {
-    const auto              valid = segment({slot_word::pack_unloaded(1, 1)}, 1);
-    std::array<uint64_t, 1> words{42};
-    SegmentImageHeader      header{.seg_idx = 99};
+    const auto                valid = segment({slot_word::pack_unloaded(1, 1)}, 1);
+    std::array<uint64_t, 1>   words{42};
+    MappingSegmentImageHeader header{.seg_idx = 99};
     for (const size_t offset : {0U, 28U, 32U, 40U}) {
         auto input = valid;
         input[offset] ^= 1;
@@ -231,42 +232,102 @@ TEST(SnapshotMetadataDecode, DirectoryRejectsHeaderBodyTrailerCrcAndReservedEntr
     EXPECT_EQ(decoder.next(input).code(), Code::kCorruption);
 }
 
-TEST(SnapshotMetadataDecode, AnchorSpanDecoderChecksLengthMagicFormatAndCrcWithoutChangingFailedOutput)
+TEST(SnapshotMetadataDecode, CommitRecordDecoderChecksFrameMagicFormatAndCatalogLengthWithoutChangingFailedOutput)
 {
-    const CommitAnchor   anchor{.magic             = kAnchorMagic,
-                                .format_version    = kFormatVersion,
-                                .snapshot_seq      = 7,
-                                .root_page_id      = 2,
-                                .last_applied_slot = 99,
-                                .next_page_id      = 9,
-                                .segment_slots     = 1024,
-                                .segdir_addr       = 8192,
-                                .segdir_len        = 84,
-                                .segdir_crc        = 42,
-                                .leaf_count        = 4,
-                                .inner_count       = 1};
-    std::vector<uint8_t> input;
-    encode_anchor(anchor, 4096, &input);
-    CommitAnchor output;
-    ASSERT_TRUE(decode_anchor(std::span(input).first(80), &output));
-    EXPECT_EQ(output.snapshot_seq, 7U);
-    EXPECT_EQ(output.last_applied_slot, 99U);
-    EXPECT_EQ(output.leaf_count, 4U);
-    EXPECT_EQ(output.inner_count, 1U);
-    input[80] = 0xAA;
-    EXPECT_TRUE(decode_anchor(input, &output));
-    for (size_t length = 0; length < 80; ++length) {
-        EXPECT_FALSE(decode_anchor(std::span(input).first(length), &output));
+    const CommitRecord record{
+        .commit_seq = 7, .catalog_addr = 8192, .catalog_len = root_catalog_bytes(3), .catalog_crc = 42};
+    std::vector<uint8_t> input(4096);
+    ASSERT_TRUE(encode_commit_record_into(record, input).ok());
+    CommitRecord output{.commit_seq = 99};
+    // The slot starts with one PageIndex write frame around the record fields.
+    constexpr size_t content = crowdb::protocol::kFrameHeaderBytes;
+    constexpr size_t size    = content + kCommitRecordContentBytes + crowdb::protocol::kFrameFooterBytes;
+    EXPECT_EQ(input[0], 0xC3);
+    EXPECT_EQ(input[2], 3);
+    EXPECT_EQ(commit_record_slot(record.commit_seq), 0U);
+    ASSERT_TRUE(decode_commit_record(std::span(input).first(size), 0, &output));
+    EXPECT_EQ(output.commit_seq, 7U);
+    EXPECT_EQ(output.catalog_addr, 8192U);
+    EXPECT_EQ(output.catalog_len, root_catalog_bytes(3));
+    EXPECT_EQ(output.catalog_crc, 42U);
+    // The frame's owner id names the slot: the same bytes are not slot 1's record.
+    EXPECT_FALSE(decode_commit_record(input, 1, &output));
+    for (size_t length = 0; length < size; ++length) {
+        EXPECT_FALSE(decode_commit_record(std::span(input).first(length), 0, &output));
     }
-    EXPECT_FALSE(decode_anchor(input, nullptr));
-    for (const size_t offset : {0U, 4U, 8U, 76U}) {
+    EXPECT_FALSE(decode_commit_record(input, 0, nullptr));
+    const auto restamp = [&](std::vector<uint8_t> &bytes) {
+        put_u32(bytes, size - crowdb::protocol::kFrameFooterBytes,
+                common::crc32c(bytes.data(), size - crowdb::protocol::kFrameFooterBytes));
+    };
+    // Frame header, frame payload and frame CRC damage fail the frame check.
+    for (const size_t offset : std::array<size_t, 4>{0, 2, content + 16, size - crowdb::protocol::kFrameFooterBytes}) {
         auto corrupt = input;
         corrupt[offset] ^= 1;
-        if (offset < 8) {
-            header_crc(corrupt, 76);
-        }
-        EXPECT_FALSE(decode_anchor(corrupt, &output));
-        EXPECT_EQ(output.snapshot_seq, 7U);
+        EXPECT_FALSE(decode_commit_record(corrupt, 0, &output));
+        EXPECT_EQ(output.commit_seq, 7U);
     }
+    // A valid frame around a wrong magic, another version, a sequence of the
+    // other slot or a catalog length that is not whole records is rejected.
+    for (const size_t offset : std::array<size_t, 4>{0, 4, 8, 24}) {
+        auto corrupt = input;
+        corrupt[content + offset] ^= 1;
+        restamp(corrupt);
+        bool unsupported = false;
+        EXPECT_FALSE(decode_commit_record(corrupt, 0, &output, &unsupported));
+        EXPECT_EQ(unsupported, offset == 4);
+        EXPECT_EQ(output.commit_seq, 7U);
+    }
+}
+
+TEST(SnapshotMetadataDecode, RootRecordRoundTripsEveryField)
+{
+    const RootRecord root{
+        .snapshot_seq      = 7,
+        .root_page_id      = 2,
+        .last_applied_slot = 99,
+        .next_page_id      = 9,
+        .commit_time_ms    = 1'700'000'000'123,
+        .segment_slots     = 1024,
+        .segdir_addr       = 8192,
+        .segdir_len        = 84,
+        .segdir_crc        = 42,
+        .leaf_count        = 4,
+        .inner_count       = 1,
+        .root_summary      = IndexSummary{.live_kv = 4, .live_key_bytes = 6, .live_value_bytes = 42, .exact = true},
+        .summaries_addr    = 12288,
+        .summaries_len     = 32,
+        .summaries_crc     = 77
+    };
+    std::array<uint8_t, kRootRecordBytes> bytes{};
+    encode_root_record(root, bytes);
+    RootRecord output;
+    ASSERT_TRUE(decode_root_record(bytes, &output));
+    EXPECT_EQ(output.snapshot_seq, 7U);
+    EXPECT_EQ(output.root_page_id, 2U);
+    EXPECT_EQ(output.last_applied_slot, 99U);
+    EXPECT_EQ(output.next_page_id, 9U);
+    EXPECT_EQ(output.commit_time_ms, 1'700'000'000'123U);
+    EXPECT_EQ(output.segment_slots, 1024U);
+    EXPECT_EQ(output.segdir_addr, 8192U);
+    EXPECT_EQ(output.segdir_len, 84U);
+    EXPECT_EQ(output.segdir_crc, 42U);
+    EXPECT_EQ(output.leaf_count, 4U);
+    EXPECT_EQ(output.inner_count, 1U);
+    EXPECT_EQ(output.root_summary, root.root_summary);
+    EXPECT_EQ(output.summaries_addr, 12288U);
+    EXPECT_EQ(output.summaries_len, 32U);
+    EXPECT_EQ(output.summaries_crc, 77U);
+    auto absent         = root;
+    absent.root_summary = std::nullopt;
+    encode_root_record(absent, bytes);
+    ASSERT_TRUE(decode_root_record(bytes, &output));
+    EXPECT_FALSE(output.root_summary);
+    // Sequence zero and a set reserved field are not a root record.
+    bytes[124] = 1;
+    EXPECT_FALSE(decode_root_record(bytes, &output));
+    bytes[124] = 0;
+    std::fill_n(bytes.begin(), 8, uint8_t{0});
+    EXPECT_FALSE(decode_root_record(bytes, &output));
 }
 } // namespace crowdb::tree::snapshot

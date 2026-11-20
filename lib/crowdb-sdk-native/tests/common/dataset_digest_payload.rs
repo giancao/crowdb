@@ -23,11 +23,15 @@ impl PayloadStorage for TestDigestPayload {
         intent: Arc<dyn SmallWriteIntent>,
     ) -> Result<Vec<Location>, UploadError> {
         let location = Location {
-            chunk_id: Some(ChunkId { high: 1, low: 1 }),
+            chunk_id: Some(ChunkId {
+                high: (6 << 56) + 1,
+                low: 1,
+            }),
             offset: 0,
             length: data.len() as u64,
             logical_offset: 0,
             logical_length: data.len() as u64,
+            padding_length: 0,
         };
         intent
             .before_write(&location)

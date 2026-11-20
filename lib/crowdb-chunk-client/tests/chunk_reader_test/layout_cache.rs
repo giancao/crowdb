@@ -3,8 +3,11 @@
 
 use super::*;
 
-const ID: ChunkId = ChunkId { high: 83, low: 89 };
-const MAGIC: FrameMagic = FrameMagic::RepoSmallV2;
+const ID: ChunkId = ChunkId {
+    high: (6 << 56) + 83,
+    low: 89,
+};
+const MAGIC: FrameType = FrameType::S3Shared;
 
 fn fixture(
     first_end: Option<u64>,
@@ -47,7 +50,7 @@ fn fixture(
     });
     let mut damaged = bytes.to_vec();
     if corrupt_second {
-        damaged[frames[0].len() + crowdb_protocol::frame::FRAME_V2_HEADER_BYTES] ^= 1;
+        damaged[frames[0].len() + crowdb_protocol::frame::FRAME_HEADER_BYTES] ^= 1;
     }
     let disks = Arc::new(MemoryDiskIo {
         shards: vec![

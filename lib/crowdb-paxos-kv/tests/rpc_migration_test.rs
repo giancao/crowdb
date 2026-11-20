@@ -324,8 +324,16 @@ async fn verify_coalesced_put(cluster: CrowdbRpcCluster, coalesced_value_len: us
     assert_eq!(follower_second.payload, second.payload);
     let record = crowdb_paxos_kv::wal::record::WALRecord::from_accepted(1, &second);
     let canonical_record = crowdb_paxos_kv::wal::record::WALRecord::from_accepted(1, &follower_second);
-    assert_eq!(record.encode(), canonical_record.encode());
-    assert_eq!(record.encode_text_line(), canonical_record.encode_text_line());
+    // The segmented and the contiguous payload encode to the same record.
+    let decode = |record: &crowdb_paxos_kv::wal::record::WALRecord| {
+        let epoch = crowdb_paxos_kv::wal::record::SegmentEpoch::from_bits(3).unwrap();
+        crowdb_paxos_kv::wal::record::WALRecord::decode(&record.encode_at(epoch, 0), 1, epoch, 0).unwrap()
+    };
+    assert_eq!(decode(&record).1, decode(&canonical_record).1);
+    assert_eq!(
+        decode(&record).0.payload.to_bytes(),
+        decode(&canonical_record).0.payload.to_bytes()
+    );
     let frame = record.encode_frame();
     let mut slices = Vec::new();
     frame.append_io_slices(&mut slices);
@@ -545,13 +553,19 @@ async fn verify_peer_connection_reuse(cluster: CrowdbRpcCluster) {
         reverse.unwrap(),
         PxPrepareReply::Promised { slot: 12, .. }
     ));
-    unrelated.close();
-    client.stop();
-
     let (leader_connection, follower_connection) = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let (Some(a), Some(b)) = (connection_ids(&cluster.leader), connection_ids(&cluster.follower)) {
-                break (a, b);
+                let status: serde_json::Value =
+                    serde_json::from_slice(&cluster.leader.client_rpc_transport_status().unwrap()).unwrap();
+                let clients = status["connections"].as_array().unwrap();
+                if clients.len() == 1 {
+                    assert_eq!(
+                        clients[0]["path"],
+                        if unrelated.is_rdma() { "rdma" } else { "tcp" }
+                    );
+                    break (a, b);
+                }
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -566,6 +580,8 @@ async fn verify_peer_connection_reuse(cluster: CrowdbRpcCluster) {
     assert_eq!(connection_ids(&cluster.follower), Some(follower_connection));
 
     verify_peer_reconnect(&cluster, to_follower, &leader_connection).await;
+    unrelated.close();
+    client.stop();
     cluster.shutdown().await;
 }
 
@@ -618,8 +634,17 @@ async fn verify_peer_reconnect(
         .send_prepare(15, PxBallot::new(1, 2), 0, 1, 0)
         .await
         .is_ok());
-    assert!(connection_ids(&restarted).is_some());
-    assert_ne!(connection_ids(&cluster.leader).unwrap(), old_connections);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let (Some(leader), Some(_)) = (connection_ids(&cluster.leader), connection_ids(&restarted)) {
+                assert_ne!(leader, old_connections);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("old peer connections should retire after the replacement pool connects");
     restarted.stop();
     restarted.join().await;
 }

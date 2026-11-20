@@ -3,7 +3,7 @@
 #pragma once
 
 #include "btree/page_writeback.h"
-#include "crowdb-tree/backend/block_page_store.h"
+#include "crowdb-tree/page_store/page_disk_store.h"
 #include "load_budget_test_support.h"
 #include "published_read_test_support.h"
 
@@ -16,7 +16,7 @@ using namespace test_read;
 class TestWriteStore final : public AsyncPageStore
 {
   public:
-    std::shared_ptr<PageStore> device              = std::make_shared<MemPageStore>(4096);
+    std::shared_ptr<PageStore> device              = std::make_shared<PageMemStore>(4096);
     bool                       reloadable          = true;
     bool                       deferred            = false;
     bool                       throw_after_capture = false;
@@ -91,7 +91,7 @@ inline PageWriteInput write_input(size_t bytes = 4096, bool overflow = false)
     LeafFrameBuilder builder(owner->data(), bytes);
     const auto       cell = overflow ? encode_overflow_cell(3, 11, 1000) : encode_cell(3, OpKind::kPut, "value");
     EXPECT_TRUE(builder.try_append_sorted("a", Slice(cell)));
-    builder.finish(7, kInvalidPageId);
+    builder.finish(7);
     return {
         .info                = {.page_id = 7, .type = page_type::kLeafBase, .bytes = static_cast<uint32_t>(bytes)},
         .frame               = *owner,
@@ -116,7 +116,7 @@ struct TestWriter
         return PageWriteOperation::create(
             store, runtime, lane, std::move(input), limits, credits.credits,
             [this](uint64_t length, PageWriteOperation::ExtentComplete done) {
-                ReservedWriteExtent reserved{.backend_id       = 1,
+                ReservedWriteExtent reserved{.page_store_id    = 1,
                                              .address          = next_address,
                                              .length           = length,
                                              .content_id       = 10,

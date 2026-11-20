@@ -44,6 +44,7 @@ crowdb-tree-ffi = { path = "../crowdb-tree/ffi" }
 crowdb-rpc-ffi = { path = "../crowdb-rpc/ffi" }
 flatbuffers = { workspace = true }
 crossbeam-skiplist = "0.1"
+getrandom = "0.2"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time", "test-util"] }

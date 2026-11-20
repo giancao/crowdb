@@ -16,7 +16,7 @@ use crowdb_paxos_kv_client::{ClientConfig, PaxosKvClient};
 use crowdb_protocol::chunkdb::rpc::*;
 use crowdb_protocol::common::{ChunkId, DiskId};
 use crowdb_protocol::diskdb::rpc::Segment;
-use crowdb_protocol::frame::{encode_frame, FrameMagic};
+use crowdb_protocol::frame::{encode_frame, FrameType};
 use crowdb_rpc_ffi::OwnedPayload;
 use crowdb_sdk_native::runtime::RuntimeClients;
 use crowdb_sdk_native::s3::S3Client;
@@ -40,7 +40,7 @@ impl TestReadStorage {
                 .map(|(index, payload)| {
                     let mut frame = Vec::with_capacity(4096);
                     frame.extend_from_slice(
-                        &encode_frame(FrameMagic::RepoSmallV2, chunk_id(index), payload, 1).unwrap(),
+                        &encode_frame(FrameType::S3Shared, chunk_id(index), payload, 1).unwrap(),
                     );
                     OwnedPayload::from(frame)
                 })
@@ -56,7 +56,7 @@ impl TestReadStorage {
 
 fn chunk_id(index: usize) -> ChunkId {
     ChunkId {
-        high: 1,
+        high: (6 << 56) + 1,
         low: index as u64 + 1,
     }
 }
@@ -97,7 +97,7 @@ impl ChunkAllocator for TestReadStorage {
                     strip: Some(Strip::MirrorStrip(MirrorStrip {
                         segments: vec![Segment {
                             disk_id: Some(DiskId {
-                                high: id.high,
+                                high: id.high & 0xFF,
                                 low: id.low,
                             }),
                             unit_count: 1,
@@ -171,7 +171,11 @@ impl TestFixture {
                 metadata_transport: Arc::new(
                     ChunkKvRpcTransport::with_config(8, 1, 1, &ChunkKvRpcTransportConfig::default()).unwrap(),
                 ),
-                chunks: Arc::new(ChunkIoClient::from_parts(backend.clone(), disk, ChunkType::S3)),
+                chunks: Arc::new(ChunkIoClient::from_parts(
+                    backend.clone(),
+                    disk,
+                    ChunkType::S3Shared,
+                )),
             },
             RuntimeLimits {
                 held_bytes,
@@ -211,6 +215,7 @@ impl TestFixture {
                 chunk_id: Some(chunk_id(index)),
                 length: self.backend.data[index].len() as u64,
                 logical_length: payload.len() as u64,
+                padding_length: 0,
                 ..Location::default()
             }])
             .unwrap(),

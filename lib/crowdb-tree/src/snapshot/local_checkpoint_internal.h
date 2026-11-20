@@ -5,6 +5,7 @@
 #include "crowdb-tree/maptable/mapping_geometry.h"
 #include "snapshot/local_checkpoint.h"
 #include "snapshot/metadata_codec.h"
+#include "snapshot/metadata_frame.h"
 
 namespace crowdb::tree
 {
@@ -19,8 +20,12 @@ struct LocalCheckpointOperation::State : std::enable_shared_from_this<State>
         DirectoryReserved,
         DirectoryWrite,
         DirectoryWritten,
-        BeforeAnchor,
-        AnchorWritten,
+        SummariesReserved,
+        SummariesWritten,
+        CatalogReserved,
+        CatalogWritten,
+        BeforeCommitRecord,
+        CommitRecordWritten,
         Commit
     };
 
@@ -42,6 +47,7 @@ struct LocalCheckpointOperation::State : std::enable_shared_from_this<State>
         std::shared_ptr<State>                     owner;
         std::shared_ptr<Window>                    window;
         std::shared_ptr<const ProtectedCheckpoint> checkpoint;
+        std::shared_ptr<const LocalRootSet>        roots;
 
         Status                completion_status;
         Status                submission_status;
@@ -60,47 +66,64 @@ struct LocalCheckpointOperation::State : std::enable_shared_from_this<State>
     void        finish_segments();
     Status      pack_frame(const DurableCapturedFrame &frame, uint64_t *word);
     void        directory_window();
-    void        anchor();
+    void        prepare_summaries();
+    void        summaries_window();
+    void        begin_catalog();
+    void        catalog_window();
+    void        commit_record();
     void        reserve(uint64_t length, Stage next);
-    void        io(bool barrier, uint64_t address, size_t bytes, Stage next, bool anchor = false);
+    void        io(bool barrier, uint64_t address, size_t bytes, Stage next, bool commit = false);
     void        event(Status status) noexcept;
     void        finish(Status status) noexcept;
 
-    PageLoadBudget                               budget;
-    LocalCheckpointLimits                        limits;
-    std::shared_ptr<LocalCheckpointRegistry>     registry;
-    std::shared_ptr<AsyncPageStore>              store;
-    std::shared_ptr<detail::FlushRuntime>        runtime;
-    std::shared_ptr<detail::FlushRuntime::Lane>  lane;
-    std::shared_ptr<ProtectedCheckpoint>         image;
-    std::shared_ptr<const ProtectedCheckpoint>   previous;
-    std::shared_ptr<Window>                      window;
-    detail::ReservedVector<DirEntry>             directory;
-    std::optional<snapshot::DirectoryEncoder>    encoder;
-    std::array<uint64_t, kMappingSegmentSize>    words{};
-    CapturedDurablePages::Frames::const_iterator position;
-    DirEntry                                     segment_entry;
-    ProtectedExtent                              reserved;
-    uint64_t                                     directory_address = 0;
-    uint64_t                                     directory_offset  = 0;
-    size_t                                       segment_bytes     = 0;
-    uint32_t                                     iu                = 0;
-    Stage                                        stage             = Stage::Begin;
-    bool                                         admitted          = false;
-    bool                                         reused_segments   = true;
-    bool                                         unchanged         = false;
-    bool                                         anchor_touched    = false;
-    bool                                         waiting           = false;
-    Status                                       event_status;
-    Status                                       dispatch_failure;
-    std::atomic<bool>                            event_ready{false};
-    std::atomic<bool>                            stopped{false};
-    std::atomic<bool>                            scheduled{false};
-    std::atomic<bool>                            wake_requested{false};
-    std::atomic<uint8_t>                         lifecycle{0};
-    std::shared_ptr<State>                       queued_owner;
-    detail::CallbackComplete                     complete = nullptr;
-    void                                        *context  = nullptr;
-    LocalCheckpointResult                        report;
+    PageLoadBudget                                  budget;
+    LocalCheckpointLimits                           limits;
+    std::shared_ptr<LocalCheckpointRegistry>        registry;
+    std::shared_ptr<AsyncPageStore>                 store;
+    std::shared_ptr<detail::FlushRuntime>           runtime;
+    std::shared_ptr<detail::FlushRuntime::Lane>     lane;
+    std::shared_ptr<ProtectedCheckpoint>            image;
+    std::shared_ptr<const ProtectedCheckpoint>      previous;
+    std::shared_ptr<LocalRootSet>                   roots;
+    std::array<uint8_t, snapshot::kRootRecordBytes> root_piece{};
+    size_t                                          root_piece_index = SIZE_MAX;
+    uint32_t                                        catalog_bytes    = 0;
+    uint32_t                                        catalog_position = 0;
+    uint32_t                                        catalog_crc      = 0;
+    uint64_t                                        catalog_offset   = 0;
+    uint64_t                                        commit_seq       = 0;
+    std::shared_ptr<Window>                         window;
+    detail::ReservedVector<DirEntry>                directory;
+    std::optional<snapshot::DirectoryEncoder>       encoder;
+    std::optional<snapshot::MetadataFrameWriter>    framer;
+    std::array<uint8_t, 32>                         summary_piece{};
+    size_t                                          summary_piece_offset = 32;
+    std::array<uint64_t, kMappingSegmentSize>       words{};
+    CapturedDurablePages::Frames::const_iterator    position;
+    DirEntry                                        segment_entry;
+    ProtectedExtent                                 reserved;
+    uint64_t                                        directory_address = 0;
+    uint64_t                                        directory_offset  = 0;
+    uint32_t                                        summary_pid       = 0;
+    uint64_t                                        summary_offset    = 0;
+    size_t                                          segment_bytes     = 0;
+    uint32_t                                        iu                = 0;
+    Stage                                           stage             = Stage::Begin;
+    bool                                            admitted          = false;
+    bool                                            reused_segments   = true;
+    bool                                            unchanged         = false;
+    bool                                            record_touched    = false;
+    bool                                            waiting           = false;
+    Status                                          event_status;
+    Status                                          dispatch_failure;
+    std::atomic<bool>                               event_ready{false};
+    std::atomic<bool>                               stopped{false};
+    std::atomic<bool>                               scheduled{false};
+    std::atomic<bool>                               wake_requested{false};
+    std::atomic<uint8_t>                            lifecycle{0};
+    std::shared_ptr<State>                          queued_owner;
+    detail::CallbackComplete                        complete = nullptr;
+    void                                           *context  = nullptr;
+    LocalCheckpointResult                           report;
 };
 } // namespace crowdb::tree

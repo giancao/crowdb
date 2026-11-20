@@ -9,13 +9,15 @@ PortableImportBuilder::PortableImportBuilder(const Config &config, PageLoadLimit
     : loads_(loads),
       metadata_(std::move(metadata)),
       catalog_(detail::reserved_shared<ReadablePageCatalog>(metadata_, metadata_)),
-      leaf_frame_(config.frame_bytes, detail::ReservationAllocator<uint8_t, AllocationKind::kScratch>(metadata_)),
-      scratch_(config.frame_bytes, detail::ReservationAllocator<uint8_t, AllocationKind::kScratch>(metadata_)),
+      leaf_frame_(page_frame_bytes(config), detail::ReservationAllocator<uint8_t, AllocationKind::kScratch>(metadata_)),
+      scratch_(page_frame_bytes(config), detail::ReservationAllocator<uint8_t, AllocationKind::kScratch>(metadata_)),
       level_(detail::ReservationAllocator<Node>(metadata_))
 {
-    config_.frame_bytes      = config.frame_bytes;
-    config_.max_key_size     = config.max_key_size;
-    config_.max_inline_value = config.max_inline_value;
+    // The local copy holds the page frame size; key and inline limits keep
+    // deriving from the configured durable size, as the destination Tree does.
+    config_.frame_bytes      = static_cast<uint32_t>(page_frame_bytes(config));
+    config_.max_key_size     = config.max_key_size != 0 ? config.max_key_size : config.frame_bytes / 2;
+    config_.max_inline_value = config.max_inline_value != 0 ? config.max_inline_value : config.frame_bytes / 4;
     config_.inner_max_keys   = config.inner_max_keys;
     if (config.key_range.start()) {
         range_.lower = OwnedKey(Slice(*config.key_range.start()), metadata_);
@@ -47,7 +49,7 @@ std::optional<size_t> PortableImportBuilder::allocation_bound(const NativeImport
 
 Status PortableImportBuilder::reserve_pid(uint64_t *out)
 {
-    if (next_pid_ >= MappingView::kPageLimit || next_pid_ == NativeImportLimits{}.max_frames) {
+    if (next_pid_ >= MappingTable::kPageLimit || next_pid_ == NativeImportLimits{}.max_frames) {
         return Status::resource_exhausted("portable import frame namespace is full");
     }
     *out = next_pid_++;
@@ -80,12 +82,12 @@ Status PortableImportBuilder::validate(Slice key, Slice encoded) const
     return Status::Ok();
 }
 
-Status PortableImportBuilder::save_leaf(uint64_t right)
+Status PortableImportBuilder::save_leaf()
 {
     if (!leaf_) {
         return Status::internal_error("portable import leaf is absent");
     }
-    leaf_->finish(leaf_pid_, right);
+    leaf_->finish(leaf_pid_);
     auto status = append_native_frame(*catalog_, leaf_pid_, leaf_frame_, config_, loads_, {}, metadata_);
     if (!status.ok()) {
         return status;
@@ -118,7 +120,7 @@ Status PortableImportBuilder::append_impl(Slice key, Slice encoded)
             return status;
         }
         if (leaf_) {
-            status = save_leaf(next);
+            status = save_leaf();
             if (!status.ok()) {
                 return status;
             }
@@ -175,7 +177,7 @@ try {
         return status_;
     }
     if (leaf_) {
-        status_ = save_leaf(kInvalidPageId);
+        status_ = save_leaf();
         if (status_.ok()) {
             status_ = build_index();
         }

@@ -27,7 +27,9 @@ use super::pipeline_backend::{WalBlockAlignment, WalPipelineBackend};
 use super::pipeline_writer::{
     spawn_pipeline_writer, EncodedRecord, PendingWrite, WriteCompletion, WriteRequest, WriterCommand,
 };
-use super::record::{WALRecord, WalRecordFormat};
+use super::record::WALRecord;
+use super::replay::PendingSealedEntry;
+use super::segment_meta::SealedEntry;
 use super::IoBackend;
 
 /// Snapshot of WAL batch aggregation stats for observability/benchmarking.
@@ -162,11 +164,17 @@ impl WalEngine {
             group_id,
             initial_next_segment_id,
             SegmentIndex::new(),
+            Vec::new(),
         )
         .await
     }
 
     /// Resume a WAL with the verified index and next segment id recovered locally.
+    ///
+    /// `pending_entries` are the sealed entries replay calls for: segments
+    /// without a seal entry, and entries that miscount their segment. Each
+    /// disk's writer appends them and then starts a new segment: a segment
+    /// is never written again after a restart.
     ///
     /// # Errors
     /// Returns an error if recovered disks are unavailable or writers cannot start.
@@ -176,11 +184,21 @@ impl WalEngine {
         group_id: PxGroupId,
         max_segment_id: u64,
         index: SegmentIndex,
+        pending_entries: &[PendingSealedEntry],
     ) -> io::Result<Arc<Self>> {
         let next_segment_id = max_segment_id
             .checked_add(1)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "WAL segment id exhausted"))?;
-        Self::create_with_index(backend, config, group_id, next_segment_id.max(1), index).await
+        let mut by_disk = vec![Vec::new(); config.wal_disks.len()];
+        for segment in pending_entries {
+            by_disk
+                .get_mut(segment.disk_idx)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "replayed WAL disk is unavailable")
+                })?
+                .push(segment.entry);
+        }
+        Self::create_with_index(backend, config, group_id, next_segment_id.max(1), index, by_disk).await
     }
 
     async fn create_with_index(
@@ -189,6 +207,7 @@ impl WalEngine {
         group_id: PxGroupId,
         initial_next_segment_id: u64,
         recovered_index: SegmentIndex,
+        mut pending_entries: Vec<Vec<SealedEntry>>,
     ) -> io::Result<Arc<Self>> {
         let pipeline_count = config.wal_disks.len();
         let failed = Arc::new(AtomicBool::new(false));
@@ -227,7 +246,6 @@ impl WalEngine {
                     WalPipelineBackend::block(disk_path.to_string_lossy(), alignment)
                 }
             };
-            let record_format = select_record_format(config.wal_record_format);
 
             // macOS skips per-write fsync because APFS makes it prohibitively
             // expensive. The shutdown flush (flush_all) remains durable.
@@ -237,7 +255,6 @@ impl WalEngine {
                 idx,
                 backend.clone(),
                 group_dir.clone(),
-                record_format,
                 group_id,
                 next_segment_id.clone(),
                 segment_size,
@@ -251,6 +268,10 @@ impl WalEngine {
                 skip_runtime_fsync,
                 Arc::clone(&fsync_summary),
                 Arc::clone(&write_bandwidth),
+                pending_entries
+                    .get_mut(idx)
+                    .map(std::mem::take)
+                    .unwrap_or_default(),
             );
             writer_tasks.push(task);
 
@@ -258,7 +279,6 @@ impl WalEngine {
                 pipeline_path: group_dir,
                 backend: pipeline_backend,
                 writer_tx,
-                record_format,
             });
         }
 
@@ -311,7 +331,7 @@ impl WalEngine {
 
         // Encode the record using the format resolved for this pipeline. Binary
         // uses the zero-copy frame; text-line keeps the formatted line.
-        let encoded = EncodedRecord::encode(record, pipeline.record_format);
+        let encoded = EncodedRecord::encode(record);
 
         // Enqueue to the writer task and await the durable-flush ack.
         //
@@ -325,7 +345,8 @@ impl WalEngine {
             encoded,
             slot: record.slot,
             term: record.term,
-            is_vote: record.record_type == super::record::RecordType::VoteGranted,
+            vote: (record.record_type == super::record::RecordType::VoteGranted)
+                .then(|| record.voted_for_id().unwrap_or(0)),
             completion: WriteCompletion::Ack(ack_tx),
         };
 
@@ -429,6 +450,25 @@ impl WalEngine {
                 .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "WAL writer dropped ack"))??;
         }
         Ok(())
+    }
+
+    /// Record in a disk's segment metadata that GC is about to unlink these
+    /// sealed segments. Their files may be removed once this returns `Ok`.
+    pub(super) async fn record_removed(&self, disk_idx: usize, segment_ids: Vec<u64>) -> io::Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.pipelines[disk_idx]
+            .writer_tx
+            .send(WriterCommand::Remove { segment_ids, ack: tx })
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "WAL writer stopped"))?;
+        rx.await
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "WAL writer dropped ack"))?
+    }
+
+    /// Tell a disk's writer that the files of these removed segments are gone.
+    pub(super) fn notify_unlinked(&self, disk_idx: usize, segment_ids: Vec<u64>) {
+        let _ = self.pipelines[disk_idx]
+            .writer_tx
+            .send(WriterCommand::Unlinked { segment_ids });
     }
 
     /// Access the segment index (for GC, replay, lookup).
@@ -561,12 +601,5 @@ impl WalEngine {
     #[must_use]
     pub fn block_device_counter_handles(&self) -> Option<&BlockDeviceCounterHandles> {
         self.block_device_counters.get()
-    }
-}
-
-fn select_record_format(configured: WalRecordFormat) -> WalRecordFormat {
-    match configured {
-        WalRecordFormat::Auto => WalRecordFormat::Binary,
-        explicit => explicit,
     }
 }

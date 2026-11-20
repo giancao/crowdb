@@ -153,7 +153,7 @@ impl AppendRequest {
     }
 
     fn physical_len(&self) -> Result<usize> {
-        let length = FrameLayout::StreamGroupV2
+        let length = FrameLayout::Extended
             .physical_length(self.data.len() as u64)
             .map_err(|error| StreamError::InvalidRequest(error.to_string()))?;
         usize::try_from(length)

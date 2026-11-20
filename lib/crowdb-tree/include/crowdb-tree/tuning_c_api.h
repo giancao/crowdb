@@ -34,6 +34,9 @@ struct ct_tree_tuning
     size_t   maintenance_metadata_bytes;
     size_t   cache_max_pages;
     uint32_t memtable_flush_count;
+    // Persistent root retention; see Config::min_retained_roots.
+    uint32_t min_retained_roots;
+    uint64_t root_retention_duration_ms;
 };
 
 void ct_tree_tuning_default(ct_tree_tuning *out);

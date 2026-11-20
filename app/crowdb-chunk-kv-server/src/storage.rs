@@ -915,6 +915,8 @@ fn assignment_recovery_error(
 }
 
 /// Opens the production root authority adapter without a chunk IO fixture.
+/// It keeps the two newest generations and applies no retention duration, so
+/// reclamation depends only on the caller's watermark and pins.
 ///
 /// # Errors
 ///
@@ -926,6 +928,29 @@ pub async fn open_root_catalog_for_tests(
     group_id: u64,
     entry: &ChunkKvRangeCatalogEntry,
 ) -> Result<Arc<dyn crowdb_tree_ffi::RootCatalogStore>, StorageRuntimeError> {
-    let catalog = KvRootCatalogStore::for_assignment(kv, store_id, group_id, entry).await?;
+    open_root_catalog_with_retention_for_tests(kv, store_id, group_id, entry, 2, 0).await
+}
+
+/// Opens the production root authority adapter with an explicit root
+/// retention policy.
+///
+/// # Errors
+///
+/// Returns a root identity, KV availability or stale authority error.
+#[cfg(feature = "test-util")]
+pub async fn open_root_catalog_with_retention_for_tests(
+    kv: Arc<PaxosKvClient>,
+    store_id: u64,
+    group_id: u64,
+    entry: &ChunkKvRangeCatalogEntry,
+    min_retained_roots: u64,
+    root_retention_duration_ms: u64,
+) -> Result<Arc<dyn crowdb_tree_ffi::RootCatalogStore>, StorageRuntimeError> {
+    let catalog = KvRootCatalogStore::for_assignment(kv, store_id, group_id, entry)
+        .await?
+        .with_retention(root_catalog::RootRetention {
+            min_retained_roots,
+            duration_ms: root_retention_duration_ms,
+        });
     Ok(Arc::new(catalog))
 }

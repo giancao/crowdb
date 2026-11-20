@@ -64,7 +64,7 @@ void LocalRecoveryOperation::State::read(uint64_t address, size_t bytes, Stage n
 void LocalRecoveryOperation::State::protect(uint64_t address, uint64_t bytes, Stage next)
 {
     if (!valid_extent(address, bytes)) {
-        finish(Status::corruption());
+        reject(Status::corruption());
         return;
     }
     stage   = next;

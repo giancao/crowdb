@@ -25,11 +25,13 @@ Status primary_bytes(Slice key, const LogicalCell &cell, const PageMaintenanceLi
 }
 } // namespace
 
-SplitWindowCursor::SplitWindowCursor(std::shared_ptr<const PageState> page, const PageMaintenanceLimits &limits)
+SplitWindowCursor::SplitWindowCursor(std::shared_ptr<const PageState> page, const PageMaintenanceLimits &limits,
+                                     bool final_pages)
     : page_(std::move(page)),
       limits_(limits),
       layout_(limits.metadata),
-      cursor_(page_, page_ ? page_->range : PageKeyRange{}, UINT64_MAX, limits.max_sources, false, limits.metadata)
+      cursor_(page_, page_ ? page_->range : PageKeyRange{}, UINT64_MAX, limits.max_sources, false, limits.metadata),
+      final_pages_(final_pages)
 {
     layout_.source = page_;
 }
@@ -77,6 +79,17 @@ Status SplitWindowCursor::advance(bool complete)
     while (cursor_.valid()) {
         if (complete && step_entries == limits.max_work_entries) {
             return Status::Ok();
+        }
+        if (const auto cell = cursor_.cell(); final_pages_ && cell.tombstone() && cell.slot <= limits.gc_floor) {
+            ++step_entries;
+            cursor_.next();
+            if (!cursor_.status().ok()) {
+                return cursor_.status();
+            }
+            if (cursor_.needs_base()) {
+                return Status::Ok();
+            }
+            continue;
         }
         const bool work_limit = !complete && entries_ == limits.max_work_entries;
         size_t     bytes      = 0;

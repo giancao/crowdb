@@ -10,7 +10,54 @@ use bytes::Bytes;
 use crowdb_paxos_kv_client::{BatchOp, ReadMode};
 use crowdb_tree_ffi::CtError;
 
+/// Root history kept by this catalog. A generation beyond the newest
+/// `min_retained_roots` is reclaimed once its root is older than
+/// `duration_ms`; the count is a lower bound and a zero duration leaves the
+/// count as the only condition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in super::super) struct RootRetention {
+    pub(in super::super) min_retained_roots: u64,
+    pub(in super::super) duration_ms: u64,
+}
+
+impl Default for RootRetention {
+    fn default() -> Self {
+        Self {
+            min_retained_roots: 3,
+            duration_ms: 3_600_000,
+        }
+    }
+}
+
+impl RootRetention {
+    /// Whether the root stored as `manifest` has outlived the duration. A
+    /// generation without a manifest retains nothing. A manifest whose commit
+    /// time cannot be read, or lies in the future, has not expired.
+    fn expired(self, manifest: Option<&[u8]>, now_ms: u64) -> bool {
+        if self.duration_ms == 0 {
+            return true;
+        }
+        manifest.map_or(true, |bytes| {
+            crowdb_tree_ffi::chunk::chunk_root_manifest_commit_time_ms(bytes)
+                .is_some_and(|committed| now_ms.saturating_sub(committed) > self.duration_ms)
+        })
+    }
+}
+
+fn wall_clock_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
 impl KvRootCatalogStore {
+    pub(in super::super) fn with_retention(mut self, retention: RootRetention) -> Self {
+        self.retention = retention;
+        self
+    }
+
     async fn retention_authority(&self) -> Result<(Vec<u8>, Bytes, u64), CtError> {
         let key = catalog_key(self.tree_id, b"authority", 0);
         let (value, revision) = self
@@ -101,7 +148,7 @@ impl KvRootCatalogStore {
     }
 
     pub(super) async fn reclaim_generations_async(&self, tree_id: u64, generation: u64) -> u64 {
-        if tree_id != self.tree_id || generation <= 2 {
+        if tree_id != self.tree_id || generation <= 1 {
             return 0;
         }
         self.reclaim_generations_inner(generation).await.unwrap_or(0)
@@ -140,7 +187,7 @@ impl KvRootCatalogStore {
             for (_, value) in pins.items {
                 generation = generation.min(decode_u64(&value).ok_or(CtError::Corruption)?);
             }
-            if generation <= 2 {
+            if generation <= 1 {
                 return Ok(0);
             }
             let floor_key = catalog_key(self.tree_id, b"reclaim-floor", 0);
@@ -148,13 +195,32 @@ impl KvRootCatalogStore {
                 Some((value, _)) => decode_u64(&value).ok_or(CtError::Corruption)?,
                 None => 1,
             };
-            let limit = generation.saturating_sub(1).min(floor.saturating_add(128));
+            // Generations `old..=current_generation` stay retained after
+            // reclaiming below `old`; keep at least the configured count.
+            let retirable = current_generation
+                .saturating_add(1)
+                .saturating_sub(self.retention.min_retained_roots.max(1));
+            let limit = generation.min(floor.saturating_add(128)).min(retirable);
             if floor >= limit {
                 return Ok(0);
             }
+            let now_ms = wall_clock_ms();
             let mut end = floor;
             let mut ops = Vec::with_capacity(super::protection::MAX_METADATA_MUTATIONS);
             for old in floor..limit {
+                if self.retention.duration_ms != 0 {
+                    let manifest = self
+                        .get(&catalog_key(self.tree_id, b"manifest", old))
+                        .await
+                        .map_err(|_| CtError::Unavailable)?;
+                    // Reclamation is a prefix: stop at the first root that stays.
+                    if !self
+                        .retention
+                        .expired(manifest.as_ref().map(|(bytes, _)| bytes.as_ref()), now_ms)
+                    {
+                        break;
+                    }
+                }
                 let candidate = self.reclaim_candidate_ops(old).await?;
                 // Reserve the floor and authority keys; never split one
                 // generation's manifest and candidate mutation.
@@ -166,6 +232,9 @@ impl KvRootCatalogStore {
                 });
                 ops.extend(candidate);
                 end = old + 1;
+            }
+            if end == floor {
+                return Ok(0);
             }
             ops.push(BatchOp::Put {
                 key: Bytes::from(floor_key),

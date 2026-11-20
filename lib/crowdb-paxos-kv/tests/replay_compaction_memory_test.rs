@@ -31,14 +31,7 @@ async fn replay_releases_superseded_accepts_while_scanning_half_a_gibibyte() {
     let directory = temp.path().join("group1");
     std::fs::create_dir(&directory).unwrap();
     let mut file = std::io::BufWriter::new(std::fs::File::create(directory.join("seg-0000001.ck")).unwrap());
-    for bytes in [
-        &0x5345_474D_u32.to_le_bytes()[..],
-        &1_u16.to_le_bytes(),
-        &1_u64.to_le_bytes(),
-        &1_u64.to_le_bytes(),
-    ] {
-        file.write_all(bytes).unwrap();
-    }
+    let mut offset = 0_u64;
     for sequence in 1_u64..=8192 {
         let round = (sequence - 1) / 32 + 1;
         let entry = PxLogEntry {
@@ -47,8 +40,13 @@ async fn replay_releases_superseded_accepts_while_scanning_half_a_gibibyte() {
             term: round,
             payload: Bytes::from(vec![u8::try_from(sequence % 251).unwrap(); 65536]).into(),
         };
-        file.write_all(&WALRecord::from_accepted(1, &entry).encode())
-            .unwrap();
+        // 65536 bytes exceed one frame: every record is a two-frame group.
+        let encoded = WALRecord::from_accepted(1, &entry).encode_at(
+            crowdb_paxos_kv::wal::record::SegmentEpoch::from_bits(1).unwrap(),
+            offset,
+        );
+        offset += encoded.len() as u64;
+        file.write_all(&encoded).unwrap();
     }
     file.flush().unwrap();
     drop(file);

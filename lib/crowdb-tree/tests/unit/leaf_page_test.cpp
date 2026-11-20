@@ -30,11 +30,11 @@ template <class... Es> std::vector<leaf_entry> entries(Es &&...es)
     return v;
 }
 
-std::unique_ptr<LeafBase> build_leaf(std::vector<leaf_entry> entries, uint64_t right = kInvalidPageId)
+std::unique_ptr<LeafBase> build_leaf(std::vector<leaf_entry> entries)
 {
     // LeafBase::build requires key-sorted entries; sort here for test convenience.
     std::ranges::sort(entries, [](const leaf_entry &a, const leaf_entry &b) { return a.key < b.key; });
-    return std::unique_ptr<LeafBase>(LeafBase::build(std::move(entries), right)); // NOLINT(performance-move-const-arg)
+    return std::unique_ptr<LeafBase>(LeafBase::build(std::move(entries))); // NOLINT(performance-move-const-arg)
 }
 
 } // namespace
@@ -96,14 +96,6 @@ TEST(LeafPage, lower_bound)
     EXPECT_EQ(leaf->lower_bound("c"), 1U);
     EXPECT_EQ(leaf->lower_bound("d"), 1U);
     EXPECT_EQ(leaf->lower_bound("g"), 3U); // past end
-}
-
-TEST(LeafPage, RightSibling)
-{
-    auto leaf = build_leaf(entries(make_entry("a", 1, "x")), 7);
-    EXPECT_EQ(leaf->right_sibling(), 7U);
-    leaf->set_right_sibling(9);
-    EXPECT_EQ(leaf->right_sibling(), 9U);
 }
 
 TEST(LeafPage, BloomTrueNegativeAndFpRate)

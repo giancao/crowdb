@@ -12,7 +12,7 @@ TEST(FrameSummary, ReadsExistingVersionOneCapacityWithoutExactFlagByte)
 {
     std::array<uint8_t, 4096> frame{};
     LeafFrameBuilder          builder(frame.data(), frame.size());
-    builder.finish(7, kInvalidPageId);
+    builder.finish(7);
     // These are the bytes produced by the original version-one writer:
     // the last byte of the capacity word is overwritten with the exact flag.
     frame_put_u64(frame.data(), 64, 3);
@@ -30,7 +30,7 @@ TEST(FrameSummary, CapacityRoundTripsThroughEveryRepresentableByte)
 {
     std::array<uint8_t, 4096> frame{};
     LeafFrameBuilder          builder(frame.data(), frame.size());
-    builder.finish(7, kInvalidPageId);
+    builder.finish(7);
     for (const uint64_t capacity :
          {uint64_t{0}, uint64_t{4096}, uint64_t{0x00f1e2d3c4b5a697}, uint64_t{0x00ffffffffffffff}}) {
         const PageSummary input{.live_kv                       = 2,
@@ -61,7 +61,7 @@ TEST(FrameSummary, UnrepresentableCapacityAndUnknownFlagsCannotClaimExactCounts)
 {
     std::array<uint8_t, 4096> frame{};
     LeafFrameBuilder          builder(frame.data(), frame.size());
-    builder.finish(7, kInvalidPageId);
+    builder.finish(7);
     for (const uint64_t capacity : {uint64_t{1} << 56, UINT64_MAX}) {
         frame_set_summary(frame.data(), frame.size(),
                           {.live_kv = 5, .reachable_page_capacity_bytes = capacity, .exact = true});

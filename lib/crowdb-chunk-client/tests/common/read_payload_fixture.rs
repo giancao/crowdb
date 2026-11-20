@@ -5,14 +5,17 @@ use crate::storage::TestPayloadStorage;
 use crowdb_protocol::chunkdb::rpc::{Chunk, ChunkState, ChunkStrip, Location, MirrorStrip, Strip};
 use crowdb_protocol::common::{ChunkId, DiskId};
 use crowdb_protocol::diskdb::rpc::Segment;
-use crowdb_protocol::frame::{encode_frame, FrameMagic};
+use crowdb_protocol::frame::{encode_frame, FrameType};
 use crowdb_rpc_ffi::OwnedPayload;
 use std::sync::Arc;
 
 pub fn storage() -> (Arc<TestPayloadStorage>, Location) {
-    let id = ChunkId { high: 13, low: 37 };
+    let id = ChunkId {
+        high: (6 << 56) + 13,
+        low: 37,
+    };
     let mut data = Vec::with_capacity(4096);
-    data.extend_from_slice(&encode_frame(FrameMagic::RepoSmallV2, id, b"payload", 1).unwrap());
+    data.extend_from_slice(&encode_frame(FrameType::S3Shared, id, b"payload", 1).unwrap());
     let frame_length = data.len();
     let original = OwnedPayload::from(data);
     let segment = Segment {
@@ -45,6 +48,7 @@ pub fn storage() -> (Arc<TestPayloadStorage>, Location) {
         chunk_id: Some(id),
         length: frame_length as u64,
         logical_length: 7,
+        padding_length: 0,
         ..Location::default()
     };
     (storage, location)

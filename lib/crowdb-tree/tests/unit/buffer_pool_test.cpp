@@ -3,9 +3,9 @@
 
 // PT6b: buffer pool manager tests.
 #include "buffer_pool_test_support.h"
-#include "crowdb-tree/backend/page_store.h"
 #include "crowdb-tree/btree/cell.h"
 #include "crowdb-tree/maptable/frame_page.h"
+#include "crowdb-tree/page_store/page_store.h"
 
 #include <gtest/gtest.h>
 
@@ -37,7 +37,7 @@ void build_leaf(TestBufferPool *pool, TestPoolFrameRef *ref, uint64_t page_id, i
     LeafFrameBuilder b(ref->bytes(), kPb);
     std::string      cell = encode_cell(static_cast<uint64_t>(k), OpKind::kPut, Slice("v"));
     ASSERT_TRUE(b.try_append_sorted(Slice(key(k)), Slice(cell)));
-    b.finish(page_id, kInvalidPageId);
+    b.finish(page_id);
     pool->mark_dirty(page_id);
 }
 
@@ -99,7 +99,7 @@ class BlockingReadStore final : public PageStore
     }
 
   private:
-    mutable MemPageStore            inner_{1};
+    mutable PageMemStore            inner_{1};
     mutable std::mutex              mu_;
     mutable std::condition_variable cv_;
     PageAddr                        blocked_addr_ = kNoAddr;
@@ -110,7 +110,7 @@ class BlockingReadStore final : public PageStore
 
 TEST(BufferPool, MissLoadsFromStoreAfterEviction)
 {
-    MemPageStore   store(1);
+    PageMemStore   store(1);
     TestBufferPool pool(static_cast<size_t>(2) * kPb, kPb, &store); // 2 frames
 
     // Write 4 pages through the pool; with 2 frames, evictions write dirty pages
@@ -140,7 +140,7 @@ TEST(BufferPool, MissLoadsFromStoreAfterEviction)
 
 TEST(BufferPool, HitDoesNotMiss)
 {
-    MemPageStore   store(1);
+    PageMemStore   store(1);
     TestBufferPool pool(static_cast<size_t>(4) * kPb, kPb, &store);
     {
         TestPoolFrameRef r;
@@ -169,7 +169,7 @@ TEST(BufferPool, UnrelatedHitContinuesWhileMissReadIsBlocked)
     LeafFrameBuilder     builder(durable.data(), kPb);
     std::string          cell = encode_cell(2, OpKind::kPut, Slice("v"));
     ASSERT_TRUE(builder.try_append_sorted(Slice(key(2)), Slice(cell)));
-    builder.finish(2, kInvalidPageId);
+    builder.finish(2);
     ASSERT_TRUE(store.write_at(addr(2), durable.data(), durable.size()).ok());
 
     store.block(addr(2));
@@ -192,7 +192,7 @@ TEST(BufferPool, UnrelatedHitContinuesWhileMissReadIsBlocked)
 
 TEST(BufferPool, PinnedFramesAreNotEvicted)
 {
-    MemPageStore     store(1);
+    PageMemStore     store(1);
     TestBufferPool   pool(static_cast<size_t>(2) * kPb, kPb, &store); // 2 frames
     TestPoolFrameRef a;
     ASSERT_TRUE(pool.pin_new(0, addr(0), &a).ok());
@@ -209,7 +209,7 @@ TEST(BufferPool, PinnedFramesAreNotEvicted)
 
 TEST(BufferPool, DirtyFlushWritesBack)
 {
-    MemPageStore   store(1);
+    PageMemStore   store(1);
     TestBufferPool pool(static_cast<size_t>(4) * kPb, kPb, &store);
     {
         TestPoolFrameRef r;
@@ -225,7 +225,7 @@ TEST(BufferPool, DirtyFlushWritesBack)
 
 TEST(BufferPool, CorruptPageRejectedOnLoad)
 {
-    MemPageStore   store(1);
+    PageMemStore   store(1);
     TestBufferPool pool(static_cast<size_t>(2) * kPb, kPb, &store);
     for (int i = 0; i < 4; ++i) {
         TestPoolFrameRef r;
@@ -253,7 +253,7 @@ TEST(BufferPool, AcquireFrameIsAnonymousDirtyAndResident)
     LeafFrameBuilder b(bytes, kPb);
     std::string      cell = encode_cell(7, OpKind::kPut, Slice("v"));
     ASSERT_TRUE(b.try_append_sorted(Slice(key(7)), Slice(cell)));
-    b.finish(99, kInvalidPageId);
+    b.finish(99);
     EXPECT_EQ(LeafFrameView(bytes, kPb).key(0).to_string(), key(7));
 
     auto s = pool.stats();
@@ -282,7 +282,7 @@ TEST(BufferPool, AcquireFrameFailsWhenFull)
 
 TEST(BufferPool, ManyPagesThroughSmallPool)
 {
-    MemPageStore   store(1);
+    PageMemStore   store(1);
     TestBufferPool pool(static_cast<size_t>(3) * kPb, kPb,
                         &store); // 3 frames, many pages
     const int      N = 200;

@@ -110,13 +110,16 @@ async fn verify_deleted_notification(client: &ChunkdbClient, deleted: &Chunk) {
 }
 
 async fn verify_range_notification(client: &ChunkdbClient) {
+    // Range retirement clears bitmap units, so it needs a bitmap chunk.
+    let unit = ChunkType::S3Shared.bitmap_unit_bytes();
     let allocated = client
         .allocate_chunk(AllocateChunkRequest {
             write_granularity: 1,
             strip_count: 1,
             strip_type: StripType::Mirror as i32,
             copy_count: 3,
-            chunk_type: ChunkType::S3 as i32,
+            chunk_type: ChunkType::S3Shared as i32,
+            bitmap_unit_bytes: unit,
             writer_epoch: 17,
             writer_lease_ms: 60_000,
             ..Default::default()
@@ -129,18 +132,40 @@ async fn verify_range_notification(client: &ChunkdbClient) {
     let sealed = client
         .seal_chunk(SealChunkRequest {
             chunk_id: Some(id),
-            seal_bytes: 8192,
+            seal_bytes: 2 * u64::from(unit),
         })
         .await
         .unwrap()
         .chunk
         .unwrap();
+    let query = || async {
+        client
+            .query_chunk(QueryChunkRequest { chunk_id: Some(id) })
+            .await
+            .unwrap()
+            .chunk
+            .unwrap()
+    };
+    // A range that does not start on a unit boundary is rejected and changes nothing.
+    assert!(matches!(
+        client
+            .delete_chunk_range(DeleteChunkRangeRequest {
+                chunk_id: Some(id),
+                chunk_offset: 134,
+                chunk_size: 234,
+                expected_modify_ts: sealed.modify_ts,
+            })
+            .await,
+        Err(ChunkdbClientError::InvalidArgument(_))
+    ));
+    assert_eq!(query().await, sealed);
     let request = DeleteChunkRangeRequest {
         chunk_id: Some(id),
-        chunk_offset: 134,
+        chunk_offset: unit,
         chunk_size: 234,
         expected_modify_ts: sealed.modify_ts,
     };
+    // Other units of the chunk stay valid: the strip is not reclaimed.
     assert!(
         !client
             .delete_chunk_range(request.clone())
@@ -148,16 +173,12 @@ async fn verify_range_notification(client: &ChunkdbClient) {
             .unwrap()
             .reclaimed
     );
+    let retired_range = query().await;
+    assert_eq!(retired_range.modify_ts, sealed.modify_ts + 1);
+    assert_ne!(retired_range, sealed);
+    // Repeating the notification finds the units already clear and is a no-op.
     assert!(!client.delete_chunk_range(request).await.unwrap().reclaimed);
-    assert_eq!(
-        client
-            .query_chunk(QueryChunkRequest { chunk_id: Some(id) })
-            .await
-            .unwrap()
-            .chunk
-            .unwrap(),
-        sealed
-    );
+    assert_eq!(query().await, retired_range);
     let retired = client
         .delete_chunk(DeleteChunkRequest { chunk_id: Some(id) })
         .await
@@ -194,7 +215,7 @@ pub(super) async fn allocate_protected(client: &ChunkdbClient) -> crowdb_protoco
             strip_count: 3,
             strip_type: StripType::Mirror as i32,
             copy_count: 3,
-            chunk_type: ChunkType::S3 as i32,
+            chunk_type: ChunkType::S3Dedicated as i32,
             ..Default::default()
         })
         .await

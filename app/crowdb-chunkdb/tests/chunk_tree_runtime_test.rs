@@ -27,12 +27,23 @@ async fn storage(
     io: &ChunkIoClient,
     process: &Arc<StreamProcessAuthority>,
 ) -> ChunkKvStorage {
-    let storage = ChunkKvStorage::from_parts_parallel_for_tests(
+    storage_retaining_roots(cluster, io, process, 1).await
+}
+
+async fn storage_retaining_roots(
+    cluster: &KvCluster,
+    io: &ChunkIoClient,
+    process: &Arc<StreamProcessAuthority>,
+    min_retained_roots: u32,
+) -> ChunkKvStorage {
+    let storage = ChunkKvStorage::from_parts_with_root_retention_for_tests(
         cluster.make_crowdb_client(),
         io.clone(),
         0,
         300_000,
         2,
+        min_retained_roots,
+        0,
     )
     .await
     .unwrap();
@@ -132,13 +143,16 @@ impl Drop for TestRuntimeStack {
     }
 }
 
+/// Writes `rounds` values of one key, each filled with its round number, and
+/// checkpoints after every write.
 async fn checkpoint_values(
     host: &ChunkKvStorage,
     bootstrap: &BootstrapPartitionConfig,
+    rounds: u64,
 ) -> (
     Partition,
     Arc<crowdb_tree_ffi::PageStore>,
-    crowdb_chunk_kv::Checkpoint,
+    Vec<crowdb_chunk_kv::Checkpoint>,
 ) {
     host.streams()
         .registry()
@@ -201,8 +215,8 @@ async fn checkpoint_values(
     .await
     .unwrap()
     .unwrap();
-    let mut checkpoint = None;
-    for sequence in 1..=4_u64 {
+    let mut checkpoints = Vec::new();
+    for sequence in 1..=rounds {
         partition
             .mutate(
                 1,
@@ -218,10 +232,9 @@ async fn checkpoint_values(
             )
             .await
             .unwrap();
-        checkpoint = Some(partition.checkpoint(1).await.unwrap());
+        checkpoints.push(partition.checkpoint(1).await.unwrap());
     }
-    let checkpoint = checkpoint.unwrap();
-    (partition, pages, checkpoint)
+    (partition, pages, checkpoints)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -235,7 +248,8 @@ async fn runtime_host_recovers_root_wal_pair_and_collects_real_allocations() {
         owner_epoch: 1,
         metadata_group_id: 1,
     };
-    let (partition, pages, checkpoint) = checkpoint_values(&host, &bootstrap).await;
+    let (partition, pages, checkpoints) = checkpoint_values(&host, &bootstrap, 4).await;
+    let checkpoint = checkpoints.last().unwrap();
     let service = Arc::new(crowdb_chunk_kv_server::ChunkKvService::new(stack.process.clone(), 8).unwrap());
     service.install_partition(&partition).unwrap();
     let mut sampler =
@@ -310,6 +324,137 @@ async fn runtime_host_recovers_root_wal_pair_and_collects_real_allocations() {
         .await
         .unwrap();
     reopened_host.drain_pin_releases().await;
+}
+
+/// Opens the root stored as `generation` on a host of its own and reads the
+/// test key from it, returning the value's length and its fill byte. The host
+/// is drained before returning, so the next writer of the tree finds this one
+/// closed.
+async fn root_value(
+    stack: &TestRuntimeStack,
+    min_retained_roots: u32,
+    generation: u64,
+) -> Result<(usize, u8), String> {
+    use crowdb_chunk_kv::{CrowdbPartitionTree, PartitionTree};
+    let host = storage_retaining_roots(&stack.cluster, &stack.io, &stack.process, min_retained_roots).await;
+    let pages = host
+        .open_durable_tree_page_store(
+            ChunkRuntimeOptions {
+                tree_id: 42,
+                owner_epoch: 1,
+                open_generation: generation,
+                iu_size: 0,
+                max_chunk_bytes: 0,
+                mirror_copies: 0,
+            },
+            1,
+        )
+        .await
+        .unwrap();
+    let config = Config {
+        page_store: Some(pages),
+        runtime: Some(host.tree_runtime().clone()),
+        ..Config::default()
+    };
+    let value = match tokio::task::spawn_blocking(move || CrowdbPartitionTree::open(42, &config))
+        .await
+        .unwrap()
+    {
+        Ok(tree) => {
+            let value = tree.get(b"key").await.map(|found| found.unwrap().value);
+            tokio::task::spawn_blocking(move || drop(tree)).await.unwrap();
+            value.map_err(|error| error.to_string())
+        }
+        Err(error) => Err(error.to_string()),
+    };
+    host.drain_pin_releases().await;
+    let value = value?;
+    assert!(value.iter().all(|byte| *byte == value[0]));
+    Ok((value.len(), value[0]))
+}
+
+/// Six checkpoints of one key, then reclamation at the last generation: the
+/// catalog keeps exactly the newest `min_retained_roots` roots, each still
+/// opens with its own value, and the newest one recovers after a restart.
+async fn assert_retained_root_history(min_retained_roots: u32) {
+    const ROUNDS: u64 = 6;
+    let stack = TestRuntimeStack::start().await;
+    let host = storage_retaining_roots(&stack.cluster, &stack.io, &stack.process, min_retained_roots).await;
+    let bootstrap = BootstrapPartitionConfig {
+        partition_id: Id128 { high: 17, low: 18 },
+        tree_id: 42,
+        stream_name: StreamName { high: 19, low: 20 },
+        owner_epoch: 1,
+        metadata_group_id: 1,
+    };
+    let (partition, pages, checkpoints) = checkpoint_values(&host, &bootstrap, ROUNDS).await;
+    let generations: Vec<u64> = checkpoints
+        .iter()
+        .map(|checkpoint| checkpoint.root_manifest_generation)
+        .collect();
+    assert_eq!(generations, (1..=ROUNDS).collect::<Vec<_>>());
+    let reclaimed = ROUNDS - u64::from(min_retained_roots);
+    assert_eq!(
+        pages
+            .reclaim_chunk_generations_before_async(42, ROUNDS)
+            .await
+            .unwrap(),
+        reclaimed
+    );
+    assert_eq!(
+        pages
+            .reclaim_chunk_generations_before_async(42, ROUNDS)
+            .await
+            .unwrap(),
+        0
+    );
+    partition.suspend_for_shutdown(1).await.unwrap();
+    tokio::task::spawn_blocking(move || drop((partition, pages)))
+        .await
+        .unwrap();
+    host.drain_pin_releases().await;
+    drop(host);
+
+    for generation in generations {
+        let value = root_value(&stack, min_retained_roots, generation).await;
+        if generation <= reclaimed {
+            assert_eq!(
+                value,
+                Err("internal partition invariant failed: tree read failed: NotFound".into()),
+                "generation {generation}"
+            );
+        } else {
+            assert_eq!(
+                value,
+                Ok((20_000, u8::try_from(generation).unwrap())),
+                "generation {generation}"
+            );
+        }
+    }
+
+    let reopened_host =
+        storage_retaining_roots(&stack.cluster, &stack.io, &stack.process, min_retained_roots).await;
+    let recovered = reopened_host.bootstrap_partition(&bootstrap).await.unwrap();
+    recovered.activate_recovered(1).unwrap();
+    assert_eq!(
+        recovered.get(1, b"key", None).await.unwrap().unwrap().value,
+        vec![u8::try_from(ROUNDS).unwrap(); 20_000]
+    );
+    recovered.suspend_for_shutdown(1).await.unwrap();
+    tokio::task::spawn_blocking(move || drop(recovered))
+        .await
+        .unwrap();
+    reopened_host.drain_pin_releases().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chunk_catalog_keeps_the_newest_three_roots_readable_by_generation() {
+    assert_retained_root_history(3).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chunk_catalog_keeps_a_single_root_when_one_is_configured() {
+    assert_retained_root_history(1).await;
 }
 
 async fn runtime_tree_config(host: &ChunkKvStorage, tree_id: u64) -> Config {

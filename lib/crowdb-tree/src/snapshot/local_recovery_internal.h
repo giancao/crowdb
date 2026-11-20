@@ -2,18 +2,23 @@
 // Licensed under the Apache License, Version 2.0.
 #pragma once
 
-#include "btree/overflow_backing.h"
+#include "btree/overflow_page_block.h"
 #include "crowdb-tree/maptable/mapping_geometry.h"
 #include "snapshot/local_recovery.h"
 #include "snapshot/metadata_decode.h"
+#include "snapshot/metadata_frame.h"
 
 namespace crowdb::tree
 {
 struct LocalRecoveryOperation::State : std::enable_shared_from_this<State>
 {
     enum class Stage : uint8_t {
-        NextAnchor,
-        AnchorRead,
+        NextRecord,
+        RecordRead,
+        CatalogProtected,
+        CatalogRead,
+        SummariesProtected,
+        SummariesRead,
         DirectoryProtected,
         DirectoryRead,
         Segment,
@@ -82,19 +87,36 @@ struct LocalRecoveryOperation::State : std::enable_shared_from_this<State>
     void        wake() noexcept;
     static void run(void *context) noexcept;
     void        pump();
-    void        next_anchor();
-    void        anchor_read();
-    void        read_directory();
-    void        directory_read();
-    void        segment();
-    void        segment_read();
-    void        page_extent();
-    void        page_protected();
-    bool        valid_extent(uint64_t address, uint64_t bytes) const noexcept;
-    void        protect(uint64_t address, uint64_t bytes, Stage next);
-    void        read(uint64_t address, size_t bytes, Stage next);
-    void        event(Status status) noexcept;
-    void        finish(Status status) noexcept;
+    void        next_record();
+    void        record_read();
+    void        begin_catalog();
+    void        read_catalog();
+    void        catalog_read();
+    void        catalog_failed();
+    void        next_root();
+    void        begin_root(const snapshot::RootRecord &record, bool open);
+    void        root_complete();
+    void        root_failed();
+    void        clear_root();
+    void        activate();
+    // Routes a validation failure to the catalog or root being recovered;
+    // any other status ends recovery.
+    void                                      reject(Status status);
+    [[nodiscard]] std::shared_ptr<const void> shared_segment(const DirEntry &entry) const;
+    void                                      read_summaries();
+    void                                      summaries_read();
+    void                                      protect_directory();
+    void                                      read_directory();
+    void                                      directory_read();
+    void                                      segment();
+    void                                      segment_read();
+    void                                      page_extent();
+    void                                      page_protected();
+    bool                                      valid_extent(uint64_t address, uint64_t bytes) const noexcept;
+    void                                      protect(uint64_t address, uint64_t bytes, Stage next);
+    void                                      read(uint64_t address, size_t bytes, Stage next);
+    void                                      event(Status status) noexcept;
+    void                                      finish(Status status) noexcept;
 
     // Frame/bootstrap implementation lives in local_recovery_frames.cpp.
     void   next_frame();
@@ -103,51 +125,80 @@ struct LocalRecoveryOperation::State : std::enable_shared_from_this<State>
     void   dependencies();
     void   image_complete();
 
-    PageLoadBudget                                            budget;
-    LocalRecoveryLimits                                       limits;
-    ExtentLedgerLimits                                        domain;
-    uint64_t                                                  readable_bytes = 0;
-    std::shared_ptr<AsyncPageStore>                           store;
-    std::shared_ptr<detail::FlushRuntime>                     runtime;
-    std::shared_ptr<detail::FlushRuntime::Lane>               lane;
-    std::shared_ptr<ExtentLedger>                             ledger;
-    std::shared_ptr<Window>                                   window;
-    std::array<std::shared_ptr<const ProtectedCheckpoint>, 2> anchors;
-    std::shared_ptr<ProtectedCheckpoint>                      image;
-    std::shared_ptr<CapturedDurablePages>                     pages;
-    detail::ReservedVector<DirEntry>                          directory;
-    std::optional<snapshot::DirectoryDecoder>                 decoder;
-    std::array<uint64_t, kMappingSegmentSize>                 words{};
-    ProtectedExtent                                           recovered;
-    size_t                                                    slot             = 0;
-    size_t                                                    directory_offset = 0;
-    size_t                                                    segment_index    = 0;
-    size_t                                                    word_index       = 0;
-    size_t                                                    read_bytes       = 0;
-    size_t                                                    metadata_window  = 0;
-    CapturedDurablePages::Frames::iterator                    frame_position;
-    detail::ReservedVector<LeafReference>                     references;
-    size_t                                                    reference_index  = 0;
-    uint64_t                                                  chain_pid        = kInvalidPageId;
-    uint64_t                                                  chain_bytes      = 0;
-    size_t                                                    dependency_steps = 0;
-    uint64_t                                                  protected_leaf   = kInvalidPageId;
-    std::shared_ptr<LeafProtection>                           protection;
-    std::shared_ptr<OverflowBackingSet>                       overflow_backing;
-    uint64_t                                                  leaf_count  = 0;
-    uint64_t                                                  inner_count = 0;
-    Stage                                                     stage       = Stage::NextAnchor;
-    bool                                                      waiting     = false;
-    Status                                                    event_status;
-    Status                                                    dispatch_failure;
-    std::atomic<bool>                                         event_ready{false};
-    std::atomic<bool>                                         stopped{false};
-    std::atomic<bool>                                         scheduled{false};
-    std::atomic<bool>                                         wake_requested{false};
-    std::atomic<uint8_t>                                      lifecycle{0};
-    std::shared_ptr<State>                                    queued_owner;
-    detail::CallbackComplete                                  complete = nullptr;
-    void                                                     *context  = nullptr;
-    std::shared_ptr<LocalRecoveryResult>                      report;
+    PageLoadBudget                                 budget;
+    LocalRecoveryLimits                            limits;
+    ExtentLedgerLimits                             domain;
+    uint64_t                                       readable_bytes   = 0;
+    uint64_t                                       summaries_offset = 0;
+    uint32_t                                       summaries_crc    = 0;
+    detail::ReservedVector<IndexSummaries::Change> summaries;
+    std::shared_ptr<AsyncPageStore>                store;
+    std::shared_ptr<detail::FlushRuntime>          runtime;
+    std::shared_ptr<detail::FlushRuntime::Lane>    lane;
+    std::shared_ptr<ExtentLedger>                  ledger;
+    std::shared_ptr<Window>                        window;
+    std::array<snapshot::CommitRecord, 2>          records{};
+    size_t                                         record_count = 0;
+    size_t                                         record_index = 0;
+    // The catalog being recovered: the newest valid one first, then the one
+    // the other commit record names.
+    std::shared_ptr<LocalRootSet>                set;
+    std::shared_ptr<LocalRootSet>                current_set;
+    std::shared_ptr<LocalRootSet>                previous_set;
+    detail::ReservedVector<uint8_t>              catalog_content;
+    detail::ReservedVector<snapshot::RootRecord> catalog_roots;
+    size_t                                       root_cursor    = 0;
+    uint64_t                                     catalog_offset = 0;
+    // Roots at or above this sequence belong to the current catalog.
+    uint64_t                                   previous_floor = 0;
+    std::shared_ptr<const ProtectedCheckpoint> opened;
+    // The newest recovered root with its own mapping segment list.
+    std::shared_ptr<const ProtectedCheckpoint>         reference;
+    std::shared_ptr<RetainedRootExtents>               retained;
+    std::shared_ptr<RetainedRootExtents::SegmentPages> segment_pages;
+    // Rejected catalogs and roots keep their extents until recovery ends, so
+    // an extent shared with a later root is never released in between.
+    detail::ReservedVector<std::shared_ptr<const void>> discarded;
+    bool                                                loading_catalog = false;
+    bool                                                opening         = false;
+    std::shared_ptr<ProtectedCheckpoint>                image;
+    std::shared_ptr<CapturedDurablePages>               pages;
+    detail::ReservedVector<DirEntry>                    directory;
+    std::optional<snapshot::DirectoryDecoder>           decoder;
+    std::optional<snapshot::MetadataFrameReader>        framer;
+    std::array<uint8_t, 32>                             summary_piece{};
+    size_t                                              summary_piece_size = 0;
+    std::array<uint64_t, kMappingSegmentSize>           words{};
+    ProtectedExtent                                     recovered;
+    size_t                                              slot             = 0;
+    size_t                                              directory_offset = 0;
+    size_t                                              segment_index    = 0;
+    size_t                                              word_index       = 0;
+    size_t                                              read_bytes       = 0;
+    size_t                                              metadata_window  = 0;
+    CapturedDurablePages::Frames::iterator              frame_position;
+    detail::ReservedVector<LeafReference>               references;
+    size_t                                              reference_index  = 0;
+    uint64_t                                            chain_pid        = kInvalidPageId;
+    uint64_t                                            chain_bytes      = 0;
+    size_t                                              dependency_steps = 0;
+    uint64_t                                            protected_leaf   = kInvalidPageId;
+    std::shared_ptr<LeafProtection>                     protection;
+    std::shared_ptr<OverflowPageBlockSet>               overflow_page_block;
+    uint64_t                                            leaf_count  = 0;
+    uint64_t                                            inner_count = 0;
+    Stage                                               stage       = Stage::NextRecord;
+    bool                                                waiting     = false;
+    Status                                              event_status;
+    Status                                              dispatch_failure;
+    std::atomic<bool>                                   event_ready{false};
+    std::atomic<bool>                                   stopped{false};
+    std::atomic<bool>                                   scheduled{false};
+    std::atomic<bool>                                   wake_requested{false};
+    std::atomic<uint8_t>                                lifecycle{0};
+    std::shared_ptr<State>                              queued_owner;
+    detail::CallbackComplete                            complete = nullptr;
+    void                                               *context  = nullptr;
+    std::shared_ptr<LocalRecoveryResult>                report;
 };
 } // namespace crowdb::tree

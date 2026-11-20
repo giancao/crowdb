@@ -91,7 +91,7 @@ async fn single_node_crash_restart_preserves_committed_state() {
             .expect("append vote");
 
         // Simulate a crash: drop the engine WITHOUT seal_all(), so the active
-        // segment has no footer — exactly the unclean-shutdown shape.
+        // segment is not sealed — exactly the unclean-shutdown shape.
         drop(wal);
     }
 

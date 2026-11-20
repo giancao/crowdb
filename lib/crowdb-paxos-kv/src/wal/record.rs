@@ -1,56 +1,142 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! WAL record codec — **FREEZE GATE** (P2 W2).
+//! WAL record codec: every record is one write frame.
 //!
-//! After this module lands the byte layout and `version` are frozen.
-//! Future format changes bump `version`; no field reorder / removal.
-//!
-//! ## On-disk byte layout (version 1)
+//! ## On-disk byte layout
 //!
 //! ```text
-//! [frame_len   : u32 LE]  — bytes from magic through crc32c (inclusive)
-//! [magic       : u32 LE]  — 0x4352_4F57 (ASCII "CROW", historical)
-//! [version     : u16 LE]  — 1
-//! [record_type : u8    ]  — RecordType discriminant
-//! [group_id    : u64 LE]
-//! [term        : u64 LE]
-//! [slot        : u64 LE]  — 0 sentinel for n/a (e.g. DedupCheckpoint)
-//! [ballot_round: u64 LE]
-//! [ballot_lid  : u64 LE]  — ballot leader_id
-//! [payload_len : u32 LE]
-//! [payload     : [u8; payload_len]]
-//! [crc32c      : u32 LE]  — CRC of [magic..end_of_payload]
+//! write frame header   type = Wal, codec none, clear_bytes = 33
+//! payload  clear part  kind u8 | term u64 | slot u64 | ballot round u64 | ballot leader u64
+//!          body        record payload
+//! write frame footer   crc32c | id = local {0xFF | segment epoch}
 //! ```
 //!
-//! `frame_len = HEADER_BODY_LEN + payload_len + 4(crc)`
-//! where `HEADER_BODY_LEN = 4+2+1+8+8+8+8+8+4 = 51`.
+//! A record whose clear part and payload exceed one frame is a group of
+//! frames that all carry a frame extension. The first frame holds the total
+//! length, the frame count and the clear part; each continuation holds the
+//! segment offset of the first frame and its ordinal. The record exists only
+//! when the whole group is present.
 
-use bytes::Bytes;
-use std::fmt::Write;
+use bytes::{Bytes, BytesMut};
+use crowdb_common::ec_isal::{crc32c_combine, crc32c_update};
+use crowdb_protocol::common::ChunkId;
+use crowdb_protocol::frame::{
+    frame_length_from_prefix, parse_frame, parse_header, write_frame_header, FrameCodec, FrameError,
+    FrameExtension, FrameHeader, FrameLayout, FrameType, ParsedFrame, FRAME_EXTENDED_HEADER_BYTES,
+    FRAME_FOOTER_BYTES, FRAME_HEADER_BYTES, FRAME_HEADER_PREFIX_BYTES, LOCAL_FRAME_ID_TYPE,
+    MAX_FRAME_EXTENDED_PAYLOAD_BYTES, MAX_FRAME_PAYLOAD_BYTES,
+};
 
 use crate::paxos::roles::{ProposalPayload, PxBallot, PxLogEntry, SlotIndex};
 use crate::paxos::{PxGroupId, PxTerm};
 
-/// Magic number: ASCII "CROW" in little-endian (historical — value kept
-/// stable across the crow → crowdb rename to preserve on-disk identity).
-pub const WAL_MAGIC: u32 = 0x4352_4F57;
+/// Record fields stored as the frame's clear part.
+pub const RECORD_CLEAR_BYTES: usize = 1 + 8 + 8 + 8 + 8;
 
-/// Current frozen record version.
-pub const WAL_VERSION: u16 = 1;
+/// Smallest encoded record: one frame with an empty payload.
+pub const MIN_RECORD_SIZE: usize = FRAME_HEADER_BYTES + RECORD_CLEAR_BYTES + FRAME_FOOTER_BYTES;
 
-/// Size of the header body (magic through `payload_len`), excluding `frame_len` prefix.
-pub const HEADER_BODY_LEN: usize = 4 + 2 + 1 + 8 + 8 + 8 + 8 + 8 + 4; // 51
+/// Largest payload a record can carry in one frame.
+pub const MAX_SINGLE_FRAME_PAYLOAD: usize = MAX_FRAME_PAYLOAD_BYTES - RECORD_CLEAR_BYTES;
 
-/// Minimum encoded record size: `frame_len(4)` + `header_body(51)` + crc(4) = 59.
-pub const MIN_RECORD_SIZE: usize = 4 + HEADER_BODY_LEN + 4;
+const SINGLE_PREFIX_BYTES: usize = FRAME_HEADER_BYTES + RECORD_CLEAR_BYTES;
+const GROUP_HEAD_BYTES: usize = FRAME_EXTENDED_HEADER_BYTES + RECORD_CLEAR_BYTES;
 
-/// Encoding format used for WAL records inside a segment.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-pub enum WalRecordFormat {
-    Auto,
-    Binary,
-    TextLine,
+const EPOCH_BITS: u32 = 120;
+
+/// Random identity of one segment. Every frame of the segment carries it in
+/// its footer id, so bytes that only look like a frame of this group and
+/// segment number are not read as its records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SegmentEpoch(u128);
+
+// The halves of an epoch are taken apart and put together on purpose.
+#[allow(clippy::cast_possible_truncation)]
+impl SegmentEpoch {
+    /// An epoch from its 120 bits. Zero stands for "no epoch", and the low
+    /// 64 bits `u64::MAX` belong to the id of segment metadata entries.
+    #[must_use]
+    pub const fn from_bits(bits: u128) -> Option<Self> {
+        if bits == 0 || bits >> EPOCH_BITS != 0 || bits as u64 == u64::MAX {
+            return None;
+        }
+        Some(Self(bits))
+    }
+
+    /// A new random epoch.
+    ///
+    /// # Errors
+    /// Returns an error when the system has no entropy to give.
+    pub fn generate() -> std::io::Result<Self> {
+        loop {
+            let mut bytes = [0; 16];
+            getrandom::getrandom(&mut bytes[..15])
+                .map_err(|error| std::io::Error::other(format!("no entropy for a segment epoch: {error}")))?;
+            if let Some(epoch) = Self::from_bits(u128::from_le_bytes(bytes)) {
+                return Ok(epoch);
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn bits(self) -> u128 {
+        self.0
+    }
+
+    /// Footer id of every frame in the segment.
+    #[must_use]
+    pub const fn frame_id(self) -> ChunkId {
+        ChunkId {
+            high: ((LOCAL_FRAME_ID_TYPE as u64) << 56) | (self.0 >> 64) as u64,
+            low: self.0 as u64,
+        }
+    }
+
+    /// The epoch a footer id names; `None` when it is not a segment frame id.
+    #[must_use]
+    pub const fn from_frame_id(id: ChunkId) -> Option<Self> {
+        if (id.high >> 56) as u8 != LOCAL_FRAME_ID_TYPE {
+            return None;
+        }
+        Self::from_bits((((id.high & ((1 << 56) - 1)) as u128) << 64) | id.low as u128)
+    }
+}
+
+/// Footer id of every frame in the segment of `epoch`.
+#[must_use]
+pub const fn segment_frame_id(epoch: SegmentEpoch) -> ChunkId {
+    epoch.frame_id()
+}
+
+/// Validate the frame that starts `data` as a frame of a segment: its
+/// header, CRC and id. With `epoch` the id must be that epoch; without it
+/// any segment epoch is taken, and returned.
+///
+/// # Errors
+/// Returns `RecordError` when the bytes are not such a frame.
+///
+/// # Panics
+/// Never: the footer is checked to be present before its id is read.
+pub fn parse_segment_frame(
+    data: &[u8],
+    epoch: Option<SegmentEpoch>,
+) -> Result<(ParsedFrame<'_>, SegmentEpoch), RecordError> {
+    let length = frame_length_from_prefix(data)?;
+    let footer = data
+        .get(length - FRAME_FOOTER_BYTES..length)
+        .ok_or(RecordError::Truncated)?;
+    let found = SegmentEpoch::from_frame_id(ChunkId {
+        high: u64::from_be_bytes(footer[4..12].try_into().expect("eight bytes")),
+        low: u64::from_be_bytes(footer[12..20].try_into().expect("eight bytes")),
+    })
+    .filter(|found| epoch.map_or(true, |expected| expected == *found))
+    .ok_or(RecordError::Frame(FrameError::ChunkIdMismatch))?;
+    let frame = parse_frame(data, found.frame_id())?;
+    if !is_record_frame(&frame) {
+        return Err(RecordError::BadLayout);
+    }
+    Ok((frame, found))
 }
 
 /// Discriminant for [`RecordType`]. Stable; append-only.
@@ -71,52 +157,44 @@ impl RecordType {
             _ => None,
         }
     }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Promised => "Promised",
-            Self::Accepted => "Accepted",
-            Self::VoteGranted => "VoteGranted",
-        }
-    }
-
-    fn from_name(value: &str) -> Result<Self, RecordError> {
-        match value {
-            "Promised" => Ok(Self::Promised),
-            "Accepted" => Ok(Self::Accepted),
-            "VoteGranted" => Ok(Self::VoteGranted),
-            _ => Err(RecordError::BadText(format!("unknown record type: {value}"))),
-        }
-    }
 }
 
 /// Typed decode error.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RecordError {
+    /// The bytes end before the record does.
     Truncated,
-    BadCrc { expected: u32, got: u32 },
-    BadMagic(u32),
-    BadVersion(u16),
+    /// A frame of the record fails write frame validation, including its CRC and id.
+    Frame(FrameError),
+    /// The frames are valid but do not form one WAL record.
+    BadLayout,
     BadRecordType(u8),
-    BadText(String),
+    /// The bytes could not be read. This says nothing about where records end.
+    Io(std::io::ErrorKind),
 }
 
 impl std::fmt::Display for RecordError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Truncated => write!(f, "truncated record"),
-            Self::BadCrc { expected, got } => {
-                write!(f, "CRC mismatch: expected {expected:#x}, got {got:#x}")
-            }
-            Self::BadMagic(m) => write!(f, "bad magic: {m:#x}"),
-            Self::BadVersion(v) => write!(f, "bad version: {v}"),
+            Self::Frame(error) => write!(f, "invalid record frame: {error}"),
+            Self::BadLayout => write!(f, "frames do not form a WAL record"),
             Self::BadRecordType(t) => write!(f, "bad record type: {t}"),
-            Self::BadText(msg) => write!(f, "bad text record: {msg}"),
+            Self::Io(kind) => write!(f, "read failed: {kind}"),
         }
     }
 }
 
 impl std::error::Error for RecordError {}
+
+impl From<FrameError> for RecordError {
+    fn from(error: FrameError) -> Self {
+        match error {
+            FrameError::Incomplete { .. } => Self::Truncated,
+            other => Self::Frame(other),
+        }
+    }
+}
 
 /// One WAL record (in-memory representation).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,284 +207,358 @@ pub struct WALRecord {
     pub payload: ProposalPayload,
 }
 
-/// Zero-copy binary frame for a single WAL record.
+/// One frame of a record that spans several frames.
+#[derive(Clone, Debug)]
+struct GroupFrame {
+    head: [u8; GROUP_HEAD_BYTES],
+    head_len: usize,
+    payload_len: usize,
+    /// CRC of this frame's payload bytes alone; the header of a continuation
+    /// changes when the record is placed.
+    payload_crc: u32,
+    footer: [u8; FRAME_FOOTER_BYTES],
+}
+
+#[derive(Clone, Debug)]
+enum Frames {
+    Single {
+        prefix: [u8; SINGLE_PREFIX_BYTES],
+        footer: [u8; FRAME_FOOTER_BYTES],
+    },
+    Group(Vec<GroupFrame>),
+}
+
+/// Zero-copy write frames for a single WAL record.
 ///
 /// The fixed-size header pieces are stored inline; the payload retains its immutable owners
-/// without copying.
+/// without copying. [`Self::place`] must run before the frames are written.
 #[derive(Clone, Debug)]
 pub struct RecordFrame {
-    prefix: [u8; 4 + HEADER_BODY_LEN],
+    frames: Frames,
     payload: ProposalPayload,
-    crc: [u8; 4],
 }
 
 impl RecordFrame {
+    /// Upper bound of the slices [`Self::append_io_slices`] adds.
     pub(crate) fn io_slice_count(&self) -> usize {
-        2 + self.payload.part_count()
+        match &self.frames {
+            Frames::Single { .. } => 2 + self.payload.part_count(),
+            Frames::Group(frames) => 3 * frames.len() + self.payload.part_count(),
+        }
     }
 
-    /// Total on-disk size of the framed record (`frame_len` + header + payload + crc).
+    /// Total on-disk size of the record: every frame's header, payload and footer.
     #[must_use]
     pub fn total_len(&self) -> usize {
-        self.prefix.len() + self.payload.len() + self.crc.len()
+        match &self.frames {
+            Frames::Single { prefix, footer } => prefix.len() + self.payload.len() + footer.len(),
+            Frames::Group(frames) => frames
+                .iter()
+                .map(|frame| frame.head_len + frame.payload_len + FRAME_FOOTER_BYTES)
+                .sum(),
+        }
+    }
+
+    /// Bind the record to the segment and offset it is written at. The CRC
+    /// does not cover the id; only a continuation header names the offset.
+    pub fn place(&mut self, epoch: SegmentEpoch, offset: u64) {
+        let id = segment_frame_id(epoch);
+        match &mut self.frames {
+            Frames::Single { footer, .. } => set_id(footer, id),
+            Frames::Group(frames) => {
+                for (ordinal, frame) in frames.iter_mut().enumerate() {
+                    if ordinal != 0 {
+                        frame.head[FRAME_HEADER_BYTES..FRAME_HEADER_BYTES + 8]
+                            .copy_from_slice(&offset.to_le_bytes());
+                        let crc = crc32c_combine(
+                            crc32c_update(0, &frame.head[..frame.head_len]),
+                            frame.payload_crc,
+                            frame.payload_len as u64,
+                        );
+                        frame.footer[..4].copy_from_slice(&crc.to_le_bytes());
+                    }
+                    set_id(&mut frame.footer, id);
+                }
+            }
+        }
     }
 
     /// Append this record's slices to `slices` so the whole batch can be written
     /// with a single vectored write.
+    ///
+    /// # Panics
+    /// Panics if the payload is shorter than the frames encoded from it.
     pub fn append_io_slices<'a>(&'a self, slices: &mut Vec<std::io::IoSlice<'a>>) {
-        slices.push(std::io::IoSlice::new(&self.prefix));
-        slices.extend(self.payload.parts().map(std::io::IoSlice::new));
-        slices.push(std::io::IoSlice::new(&self.crc));
+        match &self.frames {
+            Frames::Single { prefix, footer } => {
+                slices.push(std::io::IoSlice::new(prefix));
+                slices.extend(self.payload.parts().map(std::io::IoSlice::new));
+                slices.push(std::io::IoSlice::new(footer));
+            }
+            Frames::Group(frames) => {
+                let mut parts = self.payload.parts();
+                let mut part: &'a [u8] = &[];
+                for frame in frames {
+                    slices.push(std::io::IoSlice::new(&frame.head[..frame.head_len]));
+                    let mut remaining = frame.payload_len;
+                    while remaining != 0 {
+                        if part.is_empty() {
+                            part = parts.next().expect("record payload covers its frames");
+                            continue;
+                        }
+                        let (now, later) = part.split_at(remaining.min(part.len()));
+                        slices.push(std::io::IoSlice::new(now));
+                        remaining -= now.len();
+                        part = later;
+                    }
+                    slices.push(std::io::IoSlice::new(&frame.footer));
+                }
+            }
+        }
     }
 }
 
-/// Write the fixed-size header body (everything after `frame_len` and before
-/// the payload) into `buf`.
-fn write_header_body(buf: &mut [u8], record: &WALRecord, payload_len: usize) {
-    let mut off = 0;
-    buf[off..off + 4].copy_from_slice(&WAL_MAGIC.to_le_bytes());
-    off += 4;
-    buf[off..off + 2].copy_from_slice(&WAL_VERSION.to_le_bytes());
-    off += 2;
-    buf[off] = record.record_type as u8;
-    off += 1;
-    buf[off..off + 8].copy_from_slice(&record.group_id.to_le_bytes());
-    off += 8;
-    buf[off..off + 8].copy_from_slice(&record.term.to_le_bytes());
-    off += 8;
-    buf[off..off + 8].copy_from_slice(&record.slot.to_le_bytes());
-    off += 8;
-    buf[off..off + 8].copy_from_slice(&record.ballot.round.to_le_bytes());
-    off += 8;
-    buf[off..off + 8].copy_from_slice(&record.ballot.leader_id.to_le_bytes());
-    off += 8;
-    buf[off..off + 4].copy_from_slice(
-        &u32::try_from(payload_len)
-            .expect("payload_len exceeds u32")
-            .to_le_bytes(),
-    );
-    off += 4;
-    debug_assert_eq!(off, HEADER_BODY_LEN);
+fn set_id(footer: &mut [u8; FRAME_FOOTER_BYTES], id: ChunkId) {
+    footer[4..12].copy_from_slice(&id.high.to_be_bytes());
+    footer[12..20].copy_from_slice(&id.low.to_be_bytes());
+}
+
+pub(super) fn write_time_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 impl WALRecord {
-    pub const TEXT_PREFIX: &'static str = "CROWDB_WAL_TEXT";
+    fn clear_part(&self) -> [u8; RECORD_CLEAR_BYTES] {
+        let mut clear = [0; RECORD_CLEAR_BYTES];
+        clear[0] = self.record_type as u8;
+        clear[1..9].copy_from_slice(&self.term.to_le_bytes());
+        clear[9..17].copy_from_slice(&self.slot.to_le_bytes());
+        clear[17..25].copy_from_slice(&self.ballot.round.to_le_bytes());
+        clear[25..33].copy_from_slice(&self.ballot.leader_id.to_le_bytes());
+        clear
+    }
 
-    /// Zero-copy binary frame. Holds the fixed-size pieces and borrows the
+    /// Zero-copy write frames. Holds the fixed-size pieces and borrows the
     /// payload via `Bytes`. The payload is not copied; cloning the frame only
     /// bumps the ref-count.
     ///
     /// # Panics
-    /// Panics if `frame_len` or `payload_len` exceeds `u32::MAX`.
+    /// Panics if the payload needs more than `u32::MAX` frames.
     #[must_use]
     pub fn encode_frame(&self) -> RecordFrame {
         let payload_len = self.payload.len();
-        let frame_len_value = HEADER_BODY_LEN + payload_len + 4; // +4 for crc
-        let mut prefix = [0u8; 4 + HEADER_BODY_LEN];
-        let (frame_len, header) = prefix.split_at_mut(4);
-        frame_len.copy_from_slice(
-            &u32::try_from(frame_len_value)
-                .expect("frame_len exceeds u32")
-                .to_le_bytes(),
-        );
+        let clear = self.clear_part();
+        let time = write_time_ms();
+        let header = |extension, stored: usize, clear_bytes: usize| FrameHeader {
+            frame_type: FrameType::Wal,
+            extension,
+            codec: FrameCodec::None,
+            stored_bytes: u16::try_from(stored).expect("frame payload fits one frame"),
+            clear_bytes: u16::try_from(clear_bytes).expect("clear part fits one frame"),
+            raw_bytes: u16::try_from(stored - clear_bytes).expect("frame payload fits one frame"),
+            write_time_ms: time & ((1 << 48) - 1),
+        };
+        if payload_len <= MAX_SINGLE_FRAME_PAYLOAD {
+            let mut prefix = [0; SINGLE_PREFIX_BYTES];
+            write_frame_header(
+                &header(
+                    FrameExtension::None,
+                    RECORD_CLEAR_BYTES + payload_len,
+                    RECORD_CLEAR_BYTES,
+                ),
+                &mut prefix[..FRAME_HEADER_BYTES],
+            )
+            .expect("record header is a valid write frame header");
+            prefix[FRAME_HEADER_BYTES..].copy_from_slice(&clear);
+            let crc = self
+                .payload
+                .parts()
+                .fold(crc32c_update(0, &prefix), crc32c_update);
+            let mut footer = [0; FRAME_FOOTER_BYTES];
+            footer[..4].copy_from_slice(&crc.to_le_bytes());
+            return RecordFrame {
+                frames: Frames::Single { prefix, footer },
+                payload: self.payload.clone(),
+            };
+        }
 
-        write_header_body(header, self, payload_len);
-
-        let crc = self
-            .payload
-            .parts()
-            .fold(crowdb_tree_ffi::crc32c(header), crowdb_tree_ffi::crc32c_update);
-
+        let total = RECORD_CLEAR_BYTES + payload_len;
+        let count = total.div_ceil(MAX_FRAME_EXTENDED_PAYLOAD_BYTES);
+        let mut frames = Vec::with_capacity(count);
+        let mut parts = self.payload.parts();
+        let mut part: &[u8] = &[];
+        for ordinal in 0..count {
+            let stored =
+                MAX_FRAME_EXTENDED_PAYLOAD_BYTES.min(total - ordinal * MAX_FRAME_EXTENDED_PAYLOAD_BYTES);
+            let clear_bytes = if ordinal == 0 { RECORD_CLEAR_BYTES } else { 0 };
+            let extension = if ordinal == 0 {
+                FrameExtension::First {
+                    total_bytes: total as u64,
+                    frame_count: u32::try_from(count).expect("record frame count fits u32"),
+                }
+            } else {
+                FrameExtension::Continuation {
+                    first_offset: 0,
+                    ordinal: u32::try_from(ordinal).expect("record frame count fits u32"),
+                }
+            };
+            let mut head = [0; GROUP_HEAD_BYTES];
+            let head_len = FRAME_EXTENDED_HEADER_BYTES + clear_bytes;
+            write_frame_header(
+                &header(extension, stored, clear_bytes),
+                &mut head[..FRAME_EXTENDED_HEADER_BYTES],
+            )
+            .expect("record header is a valid write frame header");
+            head[FRAME_EXTENDED_HEADER_BYTES..head_len].copy_from_slice(&clear[..clear_bytes]);
+            let payload_len = stored - clear_bytes;
+            let mut payload_crc = 0;
+            let mut remaining = payload_len;
+            while remaining != 0 {
+                if part.is_empty() {
+                    part = parts.next().expect("record payload covers its frames");
+                    continue;
+                }
+                let (now, later) = part.split_at(remaining.min(part.len()));
+                payload_crc = crc32c_update(payload_crc, now);
+                remaining -= now.len();
+                part = later;
+            }
+            let crc = crc32c_combine(
+                crc32c_update(0, &head[..head_len]),
+                payload_crc,
+                payload_len as u64,
+            );
+            let mut footer = [0; FRAME_FOOTER_BYTES];
+            footer[..4].copy_from_slice(&crc.to_le_bytes());
+            frames.push(GroupFrame {
+                head,
+                head_len,
+                payload_len,
+                payload_crc,
+                footer,
+            });
+        }
         RecordFrame {
-            prefix,
+            frames: Frames::Group(frames),
             payload: self.payload.clone(),
-            crc: crc.to_le_bytes(),
         }
     }
 
-    /// Encode to the on-disk byte layout. Returns the complete framed record.
+    /// Encode to the on-disk bytes of a record written at `offset` of the
+    /// segment of `epoch`.
     ///
-    /// This is kept for tests and legacy callers. The hot path uses
+    /// This is kept for tests and cold callers. The hot path uses
     /// [`Self::encode_frame`] to avoid copying the payload.
-    ///
-    /// # Panics
-    /// Panics if `frame_len` or `payload_len` exceeds `u32::MAX`.
     #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
-        let frame = self.encode_frame();
+    pub fn encode_at(&self, epoch: SegmentEpoch, offset: u64) -> Vec<u8> {
+        let mut frame = self.encode_frame();
+        frame.place(epoch, offset);
+        let mut slices = Vec::with_capacity(frame.io_slice_count());
+        frame.append_io_slices(&mut slices);
         let mut buf = Vec::with_capacity(frame.total_len());
-        buf.extend_from_slice(&frame.prefix);
-        for part in frame.payload.parts() {
-            buf.extend_from_slice(part);
+        for slice in &slices {
+            buf.extend_from_slice(slice);
         }
-        buf.extend_from_slice(&frame.crc);
         buf
     }
 
-    /// Decode one record from `data`. Returns `(record, bytes_consumed)`.
-    ///
-    /// `data` must start at a `frame_len` prefix. On success, `bytes_consumed`
-    /// is the total record size including the `frame_len` prefix.
+    /// Bytes of the record that starts with `data`, from its first header.
+    /// `data` needs the first frame's header: 29 bytes cover every case.
     ///
     /// # Errors
-    /// Returns `RecordError` if the data is truncated, has bad CRC, bad magic,
-    /// bad version, or bad record type.
-    pub fn decode(data: &[u8]) -> Result<(Self, usize), RecordError> {
-        if data.len() < MIN_RECORD_SIZE {
-            return Err(RecordError::Truncated);
+    /// Returns `RecordError` if the bytes cannot start a record.
+    pub fn encoded_len(data: &[u8]) -> Result<u64, RecordError> {
+        let first = frame_length_from_prefix(data)?;
+        if data[3] == 0 {
+            return Ok(first as u64);
         }
-        let frame_len = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
-        if frame_len < HEADER_BODY_LEN + 4 {
-            return Err(RecordError::Truncated);
+        match parse_header(data)?.extension {
+            FrameExtension::First { total_bytes, .. } => {
+                Ok(FrameLayout::Extended.physical_length(total_bytes)?)
+            }
+            _ => Err(RecordError::BadLayout),
         }
-        let total = 4 + frame_len;
-        if data.len() < total {
-            return Err(RecordError::Truncated);
-        }
-        let body = &data[4..total];
+    }
 
-        // Verify CRC (covers everything except the last 4 bytes which are the CRC itself).
-        let crc_stored = u32::from_le_bytes([
-            body[frame_len - 4],
-            body[frame_len - 3],
-            body[frame_len - 2],
-            body[frame_len - 1],
-        ]);
-        let crc_computed = crowdb_tree_ffi::crc32c(&body[..frame_len - 4]);
-        if crc_stored != crc_computed {
-            return Err(RecordError::BadCrc {
-                expected: crc_computed,
-                got: crc_stored,
-            });
+    /// Decode one record of `group_id` from `data`, which was read at
+    /// `offset` of the segment of `epoch`. Returns `(record, bytes_consumed)`.
+    ///
+    /// # Errors
+    /// Returns `RecordError` if the data is truncated, a frame fails its
+    /// header, CRC or id check, or the frames do not form one record.
+    ///
+    /// # Panics
+    /// Never: the clear part is checked to hold every fixed field first.
+    pub fn decode(
+        data: &[u8],
+        group_id: PxGroupId,
+        epoch: SegmentEpoch,
+        offset: u64,
+    ) -> Result<(Self, usize), RecordError> {
+        let id = segment_frame_id(epoch);
+        let first = parse_frame(data, id)?;
+        if !is_record_frame(&first) || usize::from(first.header.clear_bytes) != RECORD_CLEAR_BYTES {
+            return Err(RecordError::BadLayout);
         }
-
-        let mut off = 0usize;
-        let magic = read_u32(body, &mut off);
-        if magic != WAL_MAGIC {
-            return Err(RecordError::BadMagic(magic));
-        }
-        let version = read_u16(body, &mut off);
-        if version != WAL_VERSION {
-            return Err(RecordError::BadVersion(version));
-        }
-        let rt_raw = body[off];
-        off += 1;
-        let record_type = RecordType::from_u8(rt_raw).ok_or(RecordError::BadRecordType(rt_raw))?;
-        let group_id = read_u64(body, &mut off);
-        let term = read_u64(body, &mut off);
-        let slot = read_u64(body, &mut off);
-        let ballot_round = read_u64(body, &mut off);
-        let ballot_leader = read_u64(body, &mut off);
-        let payload_len = read_u32(body, &mut off) as usize;
-
-        if off + payload_len + 4 > body.len() {
-            return Err(RecordError::Truncated);
-        }
-        let payload = Bytes::copy_from_slice(&body[off..off + payload_len]);
+        let clear = first.clear_part();
+        let record_type = RecordType::from_u8(clear[0]).ok_or(RecordError::BadRecordType(clear[0]))?;
+        let field =
+            |start: usize| u64::from_le_bytes(clear[start..start + 8].try_into().expect("eight bytes"));
+        let (payload, consumed) = match first.header.extension {
+            FrameExtension::None => (Bytes::copy_from_slice(first.stored_body()), first.physical_length),
+            FrameExtension::First {
+                total_bytes,
+                frame_count,
+            } => {
+                // A record that fits one frame is never written as a group.
+                let total = usize::try_from(total_bytes).map_err(|_| RecordError::BadLayout)?;
+                if total <= MAX_FRAME_PAYLOAD_BYTES
+                    || frame_count as usize != total.div_ceil(MAX_FRAME_EXTENDED_PAYLOAD_BYTES)
+                    || first.payload.len() != MAX_FRAME_EXTENDED_PAYLOAD_BYTES
+                {
+                    return Err(RecordError::BadLayout);
+                }
+                let mut payload = BytesMut::with_capacity(total - RECORD_CLEAR_BYTES);
+                payload.extend_from_slice(first.stored_body());
+                let mut cursor = first.physical_length;
+                for ordinal in 1..frame_count {
+                    let frame = parse_frame(data.get(cursor..).ok_or(RecordError::Truncated)?, id)?;
+                    let expected = MAX_FRAME_EXTENDED_PAYLOAD_BYTES
+                        .min(total - ordinal as usize * MAX_FRAME_EXTENDED_PAYLOAD_BYTES);
+                    if !is_record_frame(&frame)
+                        || frame.header.clear_bytes != 0
+                        || frame.payload.len() != expected
+                        || frame.header.extension
+                            != (FrameExtension::Continuation {
+                                first_offset: offset,
+                                ordinal,
+                            })
+                    {
+                        return Err(RecordError::BadLayout);
+                    }
+                    payload.extend_from_slice(frame.payload);
+                    cursor += frame.physical_length;
+                }
+                (payload.freeze(), cursor)
+            }
+            FrameExtension::Continuation { .. } => return Err(RecordError::BadLayout),
+        };
 
         Ok((
             Self {
                 record_type,
                 group_id,
-                term,
-                slot,
-                ballot: PxBallot::new(ballot_round, ballot_leader),
+                term: field(1),
+                slot: field(9),
+                ballot: PxBallot::new(field(17), field(25)),
                 payload: payload.into(),
             },
-            total,
+            consumed,
         ))
-    }
-
-    /// Encode to a self-checking UTF-8 line format.
-    #[must_use]
-    pub fn encode_text_line(&self) -> String {
-        let mut line = format!(
-            "{} v={} type={} group_id={} term={} slot={} ballot_round={} ballot_leader_id={} payload_hex={}",
-            Self::TEXT_PREFIX,
-            WAL_VERSION,
-            self.record_type.as_str(),
-            self.group_id,
-            self.term,
-            self.slot,
-            self.ballot.round,
-            self.ballot.leader_id,
-            encode_hex(&self.payload)
-        );
-        let crc = crowdb_tree_ffi::crc32c(line.as_bytes());
-        let _ = writeln!(line, " crc32c={crc:08x}");
-        line
-    }
-
-    /// Decode one UTF-8 text WAL record line.
-    ///
-    /// # Errors
-    /// Returns `RecordError` if the line is malformed, has a bad CRC, uses an
-    /// unsupported version, or contains an unknown record type.
-    pub fn decode_text_line(line: &str) -> Result<Self, RecordError> {
-        let line = line.trim_end_matches(['\r', '\n']);
-        let (body, crc_hex) = line
-            .rsplit_once(" crc32c=")
-            .ok_or_else(|| RecordError::BadText("missing crc32c field".to_string()))?;
-        let got = parse_hex_u32(crc_hex)?;
-        let expected = crowdb_tree_ffi::crc32c(body.as_bytes());
-        if got != expected {
-            return Err(RecordError::BadCrc { expected, got });
-        }
-
-        let mut fields = body.split(' ');
-        let prefix = fields
-            .next()
-            .ok_or_else(|| RecordError::BadText("missing prefix".to_string()))?;
-        if prefix != Self::TEXT_PREFIX {
-            return Err(RecordError::BadText(format!("bad prefix: {prefix}")));
-        }
-
-        let mut version = None;
-        let mut record_type = None;
-        let mut group_id = None;
-        let mut term = None;
-        let mut slot = None;
-        let mut ballot_round = None;
-        let mut ballot_leader_id = None;
-        let mut payload = None;
-
-        for field in fields {
-            let (key, value) = field
-                .split_once('=')
-                .ok_or_else(|| RecordError::BadText(format!("malformed field: {field}")))?;
-            match key {
-                "v" => version = Some(parse_u16(value, key)?),
-                "type" => record_type = Some(RecordType::from_name(value)?),
-                "group_id" => group_id = Some(parse_u64(value, key)?),
-                "term" => term = Some(parse_u64(value, key)?),
-                "slot" => slot = Some(parse_u64(value, key)?),
-                "ballot_round" => ballot_round = Some(parse_u64(value, key)?),
-                "ballot_leader_id" => ballot_leader_id = Some(parse_u64(value, key)?),
-                "payload_hex" => payload = Some(decode_hex(value)?),
-                _ => return Err(RecordError::BadText(format!("unknown field: {key}"))),
-            }
-        }
-
-        let version = version.ok_or_else(|| RecordError::BadText("missing v field".to_string()))?;
-        if version != WAL_VERSION {
-            return Err(RecordError::BadVersion(version));
-        }
-
-        Ok(Self {
-            record_type: record_type.ok_or_else(|| RecordError::BadText("missing type field".to_string()))?,
-            group_id: group_id.ok_or_else(|| RecordError::BadText("missing group_id field".to_string()))?,
-            term: term.ok_or_else(|| RecordError::BadText("missing term field".to_string()))?,
-            slot: slot.ok_or_else(|| RecordError::BadText("missing slot field".to_string()))?,
-            ballot: PxBallot::new(
-                ballot_round.ok_or_else(|| RecordError::BadText("missing ballot_round field".to_string()))?,
-                ballot_leader_id
-                    .ok_or_else(|| RecordError::BadText("missing ballot_leader_id field".to_string()))?,
-            ),
-            payload: Bytes::from(
-                payload.ok_or_else(|| RecordError::BadText("missing payload_hex field".to_string()))?,
-            )
-            .into(),
-        })
     }
 
     // ── Accepted payload helpers ───────────────────────────
@@ -478,88 +630,10 @@ impl WALRecord {
     }
 }
 
-fn parse_u16(value: &str, field: &str) -> Result<u16, RecordError> {
-    value
-        .parse::<u16>()
-        .map_err(|e| RecordError::BadText(format!("invalid {field}: {e}")))
+fn is_record_frame(frame: &ParsedFrame<'_>) -> bool {
+    frame.header.frame_type == FrameType::Wal && frame.header.codec == FrameCodec::None
 }
 
-fn parse_u64(value: &str, field: &str) -> Result<u64, RecordError> {
-    value
-        .parse::<u64>()
-        .map_err(|e| RecordError::BadText(format!("invalid {field}: {e}")))
-}
-
-pub(super) fn parse_hex_u32(value: &str) -> Result<u32, RecordError> {
-    u32::from_str_radix(value, 16).map_err(|e| RecordError::BadText(format!("invalid crc32c: {e}")))
-}
-
-fn encode_hex(payload: &ProposalPayload) -> String {
-    let mut out = String::with_capacity(payload.len() * 2);
-    for byte in payload.parts().flatten() {
-        out.push(nibble_to_hex(byte >> 4));
-        out.push(nibble_to_hex(byte & 0x0f));
-    }
-    out
-}
-
-fn decode_hex(value: &str) -> Result<Vec<u8>, RecordError> {
-    let bytes = value.as_bytes();
-    if bytes.len() % 2 != 0 {
-        return Err(RecordError::BadText("payload_hex has odd length".to_string()));
-    }
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for chunk in bytes.chunks_exact(2) {
-        let high = hex_to_nibble(chunk[0])?;
-        let low = hex_to_nibble(chunk[1])?;
-        out.push((high << 4) | low);
-    }
-    Ok(out)
-}
-
-fn nibble_to_hex(value: u8) -> char {
-    match value {
-        0..=9 => char::from(b'0' + value),
-        10..=15 => char::from(b'a' + (value - 10)),
-        _ => unreachable!("nibble out of range"),
-    }
-}
-
-fn hex_to_nibble(value: u8) -> Result<u8, RecordError> {
-    match value {
-        b'0'..=b'9' => Ok(value - b'0'),
-        b'a'..=b'f' => Ok(value - b'a' + 10),
-        b'A'..=b'F' => Ok(value - b'A' + 10),
-        _ => Err(RecordError::BadText(format!(
-            "invalid hex digit: {}",
-            char::from(value)
-        ))),
-    }
-}
-
-fn read_u16(buf: &[u8], off: &mut usize) -> u16 {
-    let v = u16::from_le_bytes([buf[*off], buf[*off + 1]]);
-    *off += 2;
-    v
-}
-
-fn read_u32(buf: &[u8], off: &mut usize) -> u32 {
-    let v = u32::from_le_bytes([buf[*off], buf[*off + 1], buf[*off + 2], buf[*off + 3]]);
-    *off += 4;
-    v
-}
-
-fn read_u64(buf: &[u8], off: &mut usize) -> u64 {
-    let v = u64::from_le_bytes([
-        buf[*off],
-        buf[*off + 1],
-        buf[*off + 2],
-        buf[*off + 3],
-        buf[*off + 4],
-        buf[*off + 5],
-        buf[*off + 6],
-        buf[*off + 7],
-    ]);
-    *off += 8;
-    v
-}
+/// Bytes needed to learn a record's encoded length.
+pub(super) const RECORD_LENGTH_PREFIX_BYTES: usize = FRAME_EXTENDED_HEADER_BYTES;
+const _: () = assert!(FRAME_HEADER_PREFIX_BYTES <= RECORD_LENGTH_PREFIX_BYTES);

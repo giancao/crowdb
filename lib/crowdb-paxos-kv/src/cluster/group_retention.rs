@@ -57,7 +57,10 @@ impl PxGroup {
         safe
     }
 
-    pub(crate) fn local_reclamation_slot(&self) -> u64 {
+    /// Exclusive boundary below which no learner needs this replica's
+    /// acceptor history: every configured learner has applied those slots
+    /// and the local engine holds them durably.
+    pub(crate) fn acceptor_trim_slot(&self) -> u64 {
         let local = self.local_replica();
         let certificate = if local.role() == PxLocalReplicaRole::Leader {
             self.reclamation_certificate()
@@ -80,6 +83,18 @@ impl PxGroup {
         certificate
             .min(local.contiguous_applied())
             .min(local.wal().map_or(0, |wal| wal.snapshot_slot()))
+    }
+
+    /// Exclusive boundary of WAL reclamation. The engine may reopen on an
+    /// older retained root and replay the WAL from that root's coverage on,
+    /// so the WAL is kept from there even where the acceptor is trimmed.
+    pub(crate) fn local_reclamation_slot(&self) -> u64 {
+        let reclaim = self.acceptor_trim_slot();
+        self.local_replica()
+            .learner
+            .engine()
+            .oldest_retained_coverage()
+            .map_or(reclaim, |floor| reclaim.min(floor))
     }
 
     pub(crate) fn record_reclamation_heartbeat(&self, request: &HeartbeatRequestPayload) {

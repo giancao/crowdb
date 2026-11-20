@@ -31,12 +31,10 @@ PublicationResult publish_maintenance(PublicationCoordinator &publisher, Publica
     return result.get();
 }
 
-std::shared_ptr<PublishedPage> maintenance_leaf(std::vector<std::string> keys, size_t value_bytes,
-                                                PageKeyRange range = {}, uint64_t sibling = kInvalidPageId)
+std::shared_ptr<PageEntry> maintenance_leaf(std::vector<std::string> keys, size_t value_bytes, PageKeyRange range = {})
 {
     auto logical               = std::make_shared<PageState>();
     logical->range             = std::move(range);
-    logical->right_sibling     = sibling;
     logical->route_generation  = 1;
     logical->content_id        = 7;
     logical->representation_id = 4;
@@ -49,7 +47,7 @@ std::shared_ptr<PublishedPage> maintenance_leaf(std::vector<std::string> keys, s
     std::shared_ptr<const OverlayBatch> run;
     EXPECT_TRUE(builder.finish(1, &run).ok());
     logical->overlays.push_back(std::move(run));
-    auto page                     = std::make_shared<PublishedPage>();
+    auto page                     = std::make_shared<PageEntry>();
     page->revision                = 1;
     page->leaf                    = std::move(logical);
     page->metrics.dirty           = true;
@@ -58,13 +56,13 @@ std::shared_ptr<PublishedPage> maintenance_leaf(std::vector<std::string> keys, s
     return page;
 }
 
-std::shared_ptr<PublishedPage> maintenance_inner(std::vector<uint64_t> children, std::vector<std::string> separators,
-                                                 uint32_t level = 1)
+std::shared_ptr<PageEntry> maintenance_inner(std::vector<uint64_t> children, std::vector<std::string> separators,
+                                             uint32_t level = 1)
 {
     auto inner = std::make_shared<InnerPageState>();
     inner->children.assign(children.begin(), children.end());
     inner->separators.assign(separators.begin(), separators.end());
-    auto page          = std::make_shared<PublishedPage>();
+    auto page          = std::make_shared<PageEntry>();
     page->revision     = 1;
     page->level        = level;
     page->inner        = std::move(inner);
@@ -84,7 +82,7 @@ MaintenancePublicationOptions maintenance_limits()
     return options;
 }
 
-std::shared_ptr<const PublishedPage> route(const PublishedTreeState &view, const std::string &key)
+std::shared_ptr<const PageEntry> route(const TreeRoot &view, const std::string &key)
 {
     auto page = view.mapping.get(view.root_page_id);
     for (size_t depth = 0; depth < 64 && page && page->inner; ++depth) {
@@ -103,7 +101,7 @@ std::shared_ptr<const PublishedPage> route(const PublishedTreeState &view, const
     return page;
 }
 
-void seed_leaf(PublicationCoordinator &publisher, const std::shared_ptr<PublishedPage> &page)
+void seed_leaf(PublicationCoordinator &publisher, const std::shared_ptr<PageEntry> &page)
 {
     EXPECT_TRUE(publish_maintenance(publisher, {.record       = maintenance_record(0),
                                                 .pages        = {{.page_id = 0, .expected = {}, .replacement = page}},
@@ -138,7 +136,6 @@ TEST(MaintenancePublication, MultiwayRootSplitPublishesAllLevelsAndKeepsOldView)
         const auto        leaf = route(*after, key);
         ASSERT_TRUE(leaf && leaf->leaf);
         EXPECT_EQ(leaf->leaf->lookup(Slice(key)).cell.owner, original->leaf->lookup(Slice(key)).cell.owner);
-        EXPECT_EQ(after->mapping.get(i)->leaf->right_sibling, i == 3 ? kInvalidPageId : i + 1);
     }
     publisher.reclaim();
     EXPECT_EQ(before->mapping.get(0), original);
@@ -149,7 +146,7 @@ TEST(MaintenancePublication, MultiwayRootSplitPublishesAllLevelsAndKeepsOldView)
 TEST(MaintenancePublication, SplittingExistingChildRecursivelySplitsParentAndPreservesRightNeighbor)
 {
     PublicationCoordinator publisher;
-    auto                   left   = maintenance_leaf({"a", "b", "c", "d"}, 30, {.upper = "m"}, 1);
+    auto                   left   = maintenance_leaf({"a", "b", "c", "d"}, 30, {.upper = "m"});
     auto                   right  = maintenance_leaf({"m", "n"}, 30, {.lower = "m"});
     auto                   parent = maintenance_inner({0, 1}, {"m"});
     ASSERT_TRUE(publish_maintenance(publisher,
@@ -164,12 +161,10 @@ TEST(MaintenancePublication, SplittingExistingChildRecursivelySplitsParentAndPre
     const auto before = publisher.capture();
     auto       plan   = build_split_publication(before, 0, maintenance_record(1), maintenance_limits());
     ASSERT_TRUE(plan.status.ok()) << plan.status.message();
-    const auto last = plan.output_leaf_pids.back();
     ASSERT_TRUE(publish_maintenance(publisher, std::move(plan.transaction)).status.ok());
     const auto after = publisher.capture();
     EXPECT_EQ(after->stats.leaf_pages, 5U);
     EXPECT_EQ(after->stats.height, 4U);
-    EXPECT_EQ(after->mapping.get(last)->leaf->right_sibling, 1U);
     EXPECT_EQ(after->mapping.get(1), right);
     for (const auto *key : {"a", "b", "c", "d", "m", "n"}) {
         auto page = route(*after, key);
@@ -182,7 +177,7 @@ TEST(MaintenancePublication, SplittingExistingChildRecursivelySplitsParentAndPre
 TEST(MaintenancePublication, SameParentMergeRemovesRightAndContractsRootAtomically)
 {
     PublicationCoordinator publisher;
-    auto                   left   = maintenance_leaf({"a"}, 1, {.upper = "b"}, 1);
+    auto                   left   = maintenance_leaf({"a"}, 1, {.upper = "b"});
     auto                   right  = maintenance_leaf({"b"}, 1, {.lower = "b"});
     auto                   parent = maintenance_inner({0, 1}, {"b"});
     ASSERT_TRUE(publish_maintenance(publisher,
@@ -212,10 +207,95 @@ TEST(MaintenancePublication, SameParentMergeRemovesRightAndContractsRootAtomical
     EXPECT_EQ(after->stats.kv_known_bytes, 4U);
     EXPECT_EQ(after->mapping.get(1), nullptr);
     EXPECT_EQ(after->mapping.get(2), nullptr);
-    EXPECT_EQ(after->mapping.get(0)->leaf->right_sibling, kInvalidPageId);
     EXPECT_EQ(route(*after, "b")->leaf->lookup("b").cell.owner, right->leaf->lookup("b").cell.owner);
     EXPECT_EQ(before->mapping.get(2), parent);
     EXPECT_EQ(before->mapping.get(1), right);
+}
+
+TEST(MaintenancePublication, MiddleLeafSplitAndMergeLeaveOuterLeavesUntouched)
+{
+    auto options               = maintenance_limits();
+    options.max_inner_children = 8;
+    {
+        PublicationCoordinator publisher;
+        auto                   left   = maintenance_leaf({"a"}, 30, {.upper = "f"});
+        auto                   middle = maintenance_leaf({"f", "g", "h", "i"}, 30, {.lower = "f", .upper = "m"});
+        auto                   right  = maintenance_leaf({"m", "n"}, 30, {.lower = "m"});
+        ASSERT_TRUE(
+            publish_maintenance(
+                publisher,
+                {
+                    .record = maintenance_record(0),
+                    .pages  = {{.page_id = 0, .expected = {}, .replacement = left},
+                               {.page_id = 1, .expected = {}, .replacement = middle},
+                               {.page_id = 2, .expected = {}, .replacement = right},
+                               {.page_id = 3, .expected = {}, .replacement = maintenance_inner({0, 1, 2}, {"f", "m"})}},
+                    .root_page_id = 3
+        })
+                .status.ok());
+        auto plan = build_split_publication(publisher.capture(), 1, maintenance_record(1), options);
+        ASSERT_TRUE(plan.status.ok()) << plan.status.message();
+        ASSERT_GT(plan.output_leaf_pids.size(), 1U);
+        for (const auto &change : plan.transaction.pages) {
+            EXPECT_NE(change.page_id, 0U);
+            EXPECT_NE(change.page_id, 2U);
+        }
+        const auto outputs = plan.output_leaf_pids;
+        ASSERT_TRUE(publish_maintenance(publisher, std::move(plan.transaction)).status.ok());
+        const auto after = publisher.capture();
+        EXPECT_EQ(after->mapping.get(0), left);
+        EXPECT_EQ(after->mapping.get(2), right);
+        InnerPageState::Children expected{0};
+        expected.insert(expected.end(), outputs.begin(), outputs.end());
+        expected.push_back(2);
+        EXPECT_EQ(after->mapping.get(after->root_page_id)->inner->children, expected);
+        for (const auto *key : {"a", "f", "g", "h", "i", "m", "n"}) {
+            auto page = route(*after, key);
+            ASSERT_TRUE(page && page->leaf);
+            EXPECT_EQ(page->leaf->lookup(key).state, LogicalLookupState::kValue);
+        }
+    }
+    {
+        PublicationCoordinator publisher;
+        auto                   first = maintenance_leaf({"a"}, 1, {.upper = "b"});
+        auto                   last  = maintenance_leaf({"d"}, 1, {.lower = "d"});
+        ASSERT_TRUE(
+            publish_maintenance(publisher,
+                                {
+                                    .record = maintenance_record(0),
+                                    .pages = {{.page_id = 0, .expected = {}, .replacement = first},
+                                              {.page_id     = 1,
+                                               .expected    = {},
+                                               .replacement = maintenance_leaf({"b"}, 1, {.lower = "b", .upper = "c"})},
+                                              {.page_id     = 2,
+                                               .expected    = {},
+                                               .replacement = maintenance_leaf({"c"}, 1, {.lower = "c", .upper = "d"})},
+                                              {.page_id = 3, .expected = {}, .replacement = last},
+                                              {.page_id     = 4,
+                                               .expected    = {},
+                                               .replacement = maintenance_inner({0, 1, 2, 3}, {"b", "c", "d"})}},
+                                    .root_page_id = 4
+        })
+                .status.ok());
+        auto plan = build_merge_publication(publisher.capture(), 1, 2, maintenance_record(1), 100, options);
+        ASSERT_TRUE(plan.status.ok()) << plan.status.message();
+        ASSERT_TRUE(plan.changed());
+        for (const auto &change : plan.transaction.pages) {
+            EXPECT_NE(change.page_id, 0U);
+            EXPECT_NE(change.page_id, 3U);
+        }
+        ASSERT_TRUE(publish_maintenance(publisher, std::move(plan.transaction)).status.ok());
+        const auto after = publisher.capture();
+        EXPECT_EQ(after->mapping.get(0), first);
+        EXPECT_EQ(after->mapping.get(3), last);
+        EXPECT_EQ(after->mapping.get(2), nullptr);
+        EXPECT_EQ(after->mapping.get(4)->inner->children, (InnerPageState::Children{0, 1, 3}));
+        for (const auto *key : {"a", "b", "c", "d"}) {
+            auto page = route(*after, key);
+            ASSERT_TRUE(page && page->leaf);
+            EXPECT_EQ(page->leaf->lookup(key).state, LogicalLookupState::kValue);
+        }
+    }
 }
 
 TEST(MaintenancePublication, CoalesceUpdatesExactPrimarySizeWhenItRemovesAnEligibleTombstone)
@@ -291,7 +371,7 @@ TEST(MaintenancePublication, StaleLeafPlanCannotPublishAnyOfItsStructuralChanges
     seed_leaf(publisher, original);
     auto plan = build_split_publication(publisher.capture(), 0, maintenance_record(1), maintenance_limits());
     ASSERT_TRUE(plan.status.ok());
-    auto newer = std::make_shared<PublishedPage>(*original);
+    auto newer = std::make_shared<PageEntry>(*original);
     ++newer->revision;
     ASSERT_TRUE(publish_maintenance(publisher, {.record = maintenance_record(2),
                                                 .pages  = {{.page_id = 0, .expected = original, .replacement = newer}}})

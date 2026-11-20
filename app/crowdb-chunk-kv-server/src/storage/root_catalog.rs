@@ -17,6 +17,7 @@ use crowdb_tree_ffi::{RootCatalogObject, RootCatalogStore};
 mod prepared;
 mod protection;
 mod retention;
+pub(super) use retention::RootRetention;
 mod staging;
 mod transaction;
 
@@ -36,6 +37,7 @@ pub(super) struct KvRootCatalogStore {
     recovered: ArcSwapOption<protection::RecoveryReceipt>,
     publication_authorized: AtomicBool,
     prepared_assignment: Option<ChunkKvRangeCatalogEntry>,
+    retention: retention::RootRetention,
 }
 
 impl KvRootCatalogStore {
@@ -102,6 +104,7 @@ impl KvRootCatalogStore {
             recovered: ArcSwapOption::empty(),
             publication_authorized: AtomicBool::new(true),
             prepared_assignment: None,
+            retention: retention::RootRetention::default(),
         })
     }
 
@@ -146,6 +149,7 @@ impl KvRootCatalogStore {
             recovered: ArcSwapOption::empty(),
             publication_authorized: AtomicBool::new(false),
             prepared_assignment: Some(entry.clone()),
+            retention: retention::RootRetention::default(),
         })
     }
 

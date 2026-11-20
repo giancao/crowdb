@@ -21,8 +21,8 @@ use atomic_waker::AtomicWaker;
 use crowdb_common::metrics::{Bandwidth, MetricName};
 use crowdb_protocol::common::ChunkId;
 use crowdb_protocol::frame::{
-    prepare_frame_regions, FrameMagic, FRAME_FOOTER_BYTES, FRAME_V2_HEADER_BYTES, MAX_FRAME_BYTES,
-    MAX_FRAME_V2_PAYLOAD_BYTES,
+    prepare_frame_regions, FrameType, FRAME_FOOTER_BYTES, FRAME_HEADER_BYTES, MAX_FRAME_BYTES,
+    MAX_FRAME_PAYLOAD_BYTES,
 };
 use crowdb_rpc_ffi::{ProducerBufferAllocator, WritableBuffer};
 use hyper::body::{Bytes, Http1BodyReceiveBuffer, Http1BodyReceiveProvider};
@@ -49,7 +49,7 @@ pub struct NativeFramedOwner {
     physical_len: usize,
     prepared_slots: usize,
     prepared: bool,
-    magic: FrameMagic,
+    magic: FrameType,
     finalized_chunks: Box<[Option<ChunkId>]>,
 }
 
@@ -68,7 +68,7 @@ struct ReceiverState {
     append_slot: Option<usize>,
     credit_wait_started: Option<Instant>,
     native_retry: Option<Pin<Box<tokio::time::Sleep>>>,
-    magic: FrameMagic,
+    magic: FrameType,
     owner_bytes: usize,
 }
 
@@ -137,7 +137,7 @@ impl NativeBodyReceiver {
             ));
         }
         let frame_offset = slot * MAX_FRAME_BYTES;
-        let payload_offset = frame_offset + FRAME_V2_HEADER_BYTES;
+        let payload_offset = frame_offset + FRAME_HEADER_BYTES;
         let write_time_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| {
@@ -146,19 +146,17 @@ impl NativeBodyReceiver {
         // SAFETY: a full receive slot is initialized and its reserved header
         // and footer do not overlap the payload or any other slot.
         unsafe {
-            let header = std::slice::from_raw_parts_mut(
-                owner.pointer.as_ptr().add(frame_offset),
-                FRAME_V2_HEADER_BYTES,
-            );
+            let header =
+                std::slice::from_raw_parts_mut(owner.pointer.as_ptr().add(frame_offset), FRAME_HEADER_BYTES);
             let payload = std::slice::from_raw_parts(
                 owner.pointer.as_ptr().add(payload_offset),
-                MAX_FRAME_V2_PAYLOAD_BYTES,
+                MAX_FRAME_PAYLOAD_BYTES,
             );
             let footer = std::slice::from_raw_parts_mut(
                 owner
                     .pointer
                     .as_ptr()
-                    .add(payload_offset + MAX_FRAME_V2_PAYLOAD_BYTES),
+                    .add(payload_offset + MAX_FRAME_PAYLOAD_BYTES),
                 FRAME_FOOTER_BYTES,
             );
             prepare_frame_regions(state.magic, payload, write_time_ms, header, footer)
@@ -229,8 +227,8 @@ impl NativeBodyReceiver {
         owner: Arc<NativeOwner>,
         data: &Bytes,
     ) -> io::Result<()> {
-        for (slot, payload) in data.chunks(MAX_FRAME_V2_PAYLOAD_BYTES).enumerate() {
-            let payload_offset = slot * MAX_FRAME_BYTES + FRAME_V2_HEADER_BYTES;
+        for (slot, payload) in data.chunks(MAX_FRAME_PAYLOAD_BYTES).enumerate() {
+            let payload_offset = slot * MAX_FRAME_BYTES + FRAME_HEADER_BYTES;
             // SAFETY: the reserved owner is exclusively initialized here and
             // every destination payload slot is disjoint and large enough.
             unsafe {
@@ -244,13 +242,13 @@ impl NativeBodyReceiver {
                 io::Error::new(io::ErrorKind::InvalidData, "native payload length exceeds u16")
             })?;
             state.completed_slots += 1;
-            if payload.len() == MAX_FRAME_V2_PAYLOAD_BYTES {
+            if payload.len() == MAX_FRAME_PAYLOAD_BYTES {
                 Self::prepare_full_slot(state, &owner, slot)?;
             }
         }
         state.next_slot = state.completed_slots;
         if let Some(last) = state.completed_slots.checked_sub(1) {
-            if usize::from(state.payload_lengths[last]) < MAX_FRAME_V2_PAYLOAD_BYTES {
+            if usize::from(state.payload_lengths[last]) < MAX_FRAME_PAYLOAD_BYTES {
                 state.append_slot = Some(last);
             }
         }
@@ -297,8 +295,8 @@ impl NativeBodyReceiver {
     /// Select frame identity before socket reception and hand off whole owners.
     /// # Errors
     /// Returns an error for incompatible framing or concurrent receive-state use.
-    pub fn enable_owner_handoff_with_magic(&self, magic: FrameMagic) -> io::Result<()> {
-        if !matches!(magic, FrameMagic::RepoSmallV2 | FrameMagic::RepoLargeV2) {
+    pub fn enable_owner_handoff_with_magic(&self, magic: FrameType) -> io::Result<()> {
+        if !crowdb_protocol::frame::is_repo_frame_type(magic) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "native receive requires ordinary object revision 2",
@@ -419,7 +417,7 @@ fn completed_owner(state: &mut ReceiverState, owner: Arc<NativeOwner>) -> io::Re
         .copied()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "native owner has no completed slots"))?;
     let physical_len = (lengths.len() - 1) * MAX_FRAME_BYTES
-        + FRAME_V2_HEADER_BYTES
+        + FRAME_HEADER_BYTES
         + usize::from(last_payload)
         + FRAME_FOOTER_BYTES;
     state.completed_slots = 0;
@@ -519,8 +517,8 @@ impl Http1BodyReceiveProvider for NativeBodyReceiver {
             },
             |slot| (slot, usize::from(state.payload_lengths[slot])),
         );
-        let payload_offset = slot * MAX_FRAME_BYTES + FRAME_V2_HEADER_BYTES + initial_len;
-        let capacity = requested.min(MAX_FRAME_V2_PAYLOAD_BYTES - initial_len).min(
+        let payload_offset = slot * MAX_FRAME_BYTES + FRAME_HEADER_BYTES + initial_len;
+        let capacity = requested.min(MAX_FRAME_PAYLOAD_BYTES - initial_len).min(
             state
                 .owner_bytes
                 .saturating_sub(payload_offset + FRAME_FOOTER_BYTES),
@@ -542,7 +540,7 @@ impl Http1BodyReceiveProvider for NativeBodyReceiver {
             state.owner = None;
         }
         debug_assert_eq!(
-            FRAME_V2_HEADER_BYTES + MAX_FRAME_V2_PAYLOAD_BYTES + FRAME_FOOTER_BYTES,
+            FRAME_HEADER_BYTES + MAX_FRAME_PAYLOAD_BYTES + FRAME_FOOTER_BYTES,
             MAX_FRAME_BYTES
         );
         Poll::Ready(Ok(Box::new(NativeReceiveRegion {
@@ -595,7 +593,7 @@ impl Http1BodyReceiveProvider for NativeBodyReceiver {
             if issued.initial_len == 0 {
                 state.completed_slots += 1;
             }
-            if payload_len < MAX_FRAME_V2_PAYLOAD_BYTES {
+            if payload_len < MAX_FRAME_PAYLOAD_BYTES {
                 state.append_slot = Some(issued.slot);
             } else {
                 Self::prepare_full_slot(state, &owner, issued.slot)?;
@@ -638,7 +636,7 @@ impl Http1BodyReceiveProvider for NativeBodyReceiver {
         }
         let owner_bytes = state.owner_bytes;
         let logical_capacity =
-            owner_bytes - state.payload_lengths.len() * (FRAME_V2_HEADER_BYTES + FRAME_FOOTER_BYTES);
+            owner_bytes - state.payload_lengths.len() * (FRAME_HEADER_BYTES + FRAME_FOOTER_BYTES);
         if data.len() > logical_capacity {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

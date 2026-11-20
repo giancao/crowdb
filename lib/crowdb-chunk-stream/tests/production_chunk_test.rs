@@ -619,7 +619,7 @@ async fn production_store_writes_reads_advances_and_releases_one_mirror_chunk() 
         store
             .read(
                 active.chunk_id,
-                crowdb_protocol::frame::FRAME_GROUP_HEADER_BYTES as u64,
+                crowdb_protocol::frame::FRAME_EXTENDED_HEADER_BYTES as u64,
                 6
             )
             .await
@@ -788,8 +788,8 @@ async fn chunk_stream_runs_end_to_end_over_the_production_chunk_adapter() {
     assert_eq!(
         stream.metrics().physical_append_bytes,
         2 * (5
-            + (crowdb_protocol::frame::FRAME_GROUP_HEADER_BYTES + crowdb_protocol::frame::FRAME_FOOTER_BYTES)
-                as u64)
+            + (crowdb_protocol::frame::FRAME_EXTENDED_HEADER_BYTES
+                + crowdb_protocol::frame::FRAME_FOOTER_BYTES) as u64)
     );
 }
 
@@ -896,7 +896,8 @@ async fn stream_repair_preserves_a_batch_crossing_mirror_strips() {
     .unwrap();
     let prefix = Bytes::from(vec![
         b'a';
-        16 * crowdb_protocol::frame::MAX_FRAME_GROUP_PAYLOAD_BYTES - 7
+        16 * crowdb_protocol::frame::MAX_FRAME_EXTENDED_PAYLOAD_BYTES
+            - 7
     ]);
     stream.append(std::slice::from_ref(&prefix)).await.unwrap();
     disks.fail_disk_once.store(11, Ordering::Release);

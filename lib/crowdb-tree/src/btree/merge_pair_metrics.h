@@ -14,7 +14,7 @@
 
 namespace crowdb::tree
 {
-// The left-to-right sibling relation gives every adjacent pair one identity.
+// Adjacent children of one parent form a pair identified by its left page.
 // The proof contains logical versions only; a representation rebase preserves it.
 struct MergePairProof
 {

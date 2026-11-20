@@ -7,6 +7,8 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <latch>
 #include <thread>
 #include <vector>
@@ -313,23 +315,27 @@ TEST_F(TreeCoreAdmitted, ReadyQueueBacklogDoesNotRejectAcceptedApply)
 
     struct Gate
     {
-        std::latch started{2};
-        std::latch release{1};
+        std::atomic<size_t> started{0};
+        std::latch          release{1};
     } gate;
 
-    for (size_t index = 0; index < 2; ++index) {
-        EXPECT_TRUE(runtime
-                        ->try_submit(
-                            lane,
-                            +[](void *raw) noexcept {
-                                auto &gate = *static_cast<Gate *>(raw);
-                                gate.started.count_down();
-                                gate.release.wait();
-                            },
-                            &gate)
-                        .ok());
+    // Occupy both workers. A job waits in the queue of the worker it was
+    // assigned to, so a blocker assigned to an already blocked worker does
+    // not start; keep submitting until two of them run.
+    const auto blocker = +[](void *raw) noexcept {
+        auto &gate = *static_cast<Gate *>(raw);
+        gate.started.fetch_add(1, std::memory_order_release);
+        gate.release.wait();
+    };
+    for (size_t submitted = 0; gate.started.load(std::memory_order_acquire) < 2; ++submitted) {
+        ASSERT_LT(submitted, 16U) << "two blockers never ran together";
+        const auto before = gate.started.load(std::memory_order_acquire);
+        ASSERT_TRUE(runtime->try_submit(lane, blocker, &gate).ok());
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+        while (gate.started.load(std::memory_order_acquire) == before && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
     }
-    gate.started.wait();
     for (size_t index = 0; index <= runtime->queue_target(); ++index) {
         EXPECT_TRUE(runtime->try_submit(lane, +[](void *) noexcept {}, nullptr).ok());
     }

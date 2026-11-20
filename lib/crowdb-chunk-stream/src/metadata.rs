@@ -2,7 +2,7 @@
 // Licensed under the Apache License, Version 2.0.
 
 use crowdb_protocol::common::ChunkId;
-use crowdb_protocol::frame::{FrameLayout, FRAME_FOOTER_BYTES, FRAME_GROUP_HEADER_BYTES, MAX_FRAME_BYTES};
+use crowdb_protocol::frame::{FrameLayout, FRAME_EXTENDED_HEADER_BYTES, FRAME_FOOTER_BYTES, MAX_FRAME_BYTES};
 
 use crate::{Result, StreamError};
 
@@ -31,7 +31,7 @@ pub(crate) fn resolve_group(
         ));
     }
     let delta = logical_offset - logical_start;
-    let capacity = FrameLayout::StreamGroupV2.payload_capacity();
+    let capacity = FrameLayout::Extended.payload_capacity();
     let ordinal = delta / capacity;
     let frame_logical_start = ordinal * capacity;
     let payload_length = (logical_end - logical_start - frame_logical_start).min(capacity);
@@ -39,13 +39,15 @@ pub(crate) fn resolve_group(
     let frame_offset = group_offset
         .checked_add(ordinal * MAX_FRAME_BYTES as u64)
         .ok_or_else(|| StreamError::Corruption("stream frame offset overflows".into()))?;
-    let payload_offset = u32::try_from(FRAME_GROUP_HEADER_BYTES as u64 + within)
+    let payload_offset = u32::try_from(FRAME_EXTENDED_HEADER_BYTES as u64 + within)
         .map_err(|_| StreamError::Corruption("physical extent payload offset overflows".into()))?;
     Ok(ExtentLocation {
         chunk_id,
         frame_offset,
-        frame_length: u32::try_from(payload_length + (FRAME_GROUP_HEADER_BYTES + FRAME_FOOTER_BYTES) as u64)
-            .map_err(|_| StreamError::Corruption("stream frame length exceeds u32".into()))?,
+        frame_length: u32::try_from(
+            payload_length + (FRAME_EXTENDED_HEADER_BYTES + FRAME_FOOTER_BYTES) as u64,
+        )
+        .map_err(|_| StreamError::Corruption("stream frame length exceeds u32".into()))?,
         payload_offset,
         available: payload_length - within,
         group_offset,

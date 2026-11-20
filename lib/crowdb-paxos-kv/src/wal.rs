@@ -33,13 +33,15 @@ pub mod pipeline_backend;
 pub mod pipeline_writer;
 pub mod record;
 pub mod replay;
+pub mod scan;
 pub mod segment;
+pub mod segment_meta;
 pub mod wal_engine;
 
 pub use crate::common::config::WalConfig;
 pub use block_backend::{BlockDevice, BlockDeviceController, MemBlockDevice};
 pub use io_backend::{IoBackend, OpenOptions};
-pub use record::{RecordType, WALRecord, WalRecordFormat};
+pub use record::{RecordType, WALRecord};
 pub use wal_engine::{BatchStats, BlockDeviceCounterHandles, BlockDeviceSnapshot, WalEngine};
 pub use wal_file::WalFile;
 pub(crate) use wal_file::WalFileInner;

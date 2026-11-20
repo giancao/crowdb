@@ -54,15 +54,17 @@ async fn native_head_and_ranged_get_retain_original_storage_without_http_or_cred
     assert_eq!(lease.metadata().sequence, 0);
     assert_eq!(lease.metadata().allocation_capacity, 4096);
     let frame = &fixture.backend.data[0];
-    let payload_offset =
-        crowdb_protocol::frame::parse_frame(frame, crowdb_protocol::common::ChunkId { high: 1, low: 1 })
-            .unwrap()
-            .header
-            .payload_offset;
-    assert_eq!(
-        lease.as_slice().as_ptr(),
-        frame[usize::from(payload_offset) + 2..].as_ptr()
-    );
+    let payload_offset = crowdb_protocol::frame::parse_frame(
+        frame,
+        crowdb_protocol::common::ChunkId {
+            high: (6 << 56) + 1,
+            low: 1,
+        },
+    )
+    .unwrap()
+    .header
+    .header_bytes();
+    assert_eq!(lease.as_slice().as_ptr(), frame[payload_offset + 2..].as_ptr());
     assert!(read.body.next().await.unwrap().is_none());
     assert!(read.body.is_complete());
     assert_eq!(fixture.runtime.resources().status().requests, 0);

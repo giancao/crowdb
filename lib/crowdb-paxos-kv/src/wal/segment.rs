@@ -1,64 +1,39 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! WAL segment file: header, record append, seal/footer, reader.
+//! WAL segment file: record append, seal, reader.
 //!
 //! ## On-disk layout
 //!
 //! ```text
-//! [SEGMENT HEADER]
-//!   magic       : u32 LE  — 0x5345_474D ("SEGM")
-//!   version     : u16 LE  — 1
-//!   segment_id  : u64 LE
-//!   group_id    : u64 LE
-//! [RECORDS...]
-//!   WALRecord frames (see record.rs)
-//! [FOOTER — written by seal()]
-//!   footer_magic : u32 LE — 0x464F_4F54 ("FOOT")
-//!   min_slot     : u64 LE
-//!   max_slot     : u64 LE
-//!   record_count : u32 LE
-//!   crc32c       : u32 LE — over footer fields before crc
+//! record frame | record frame | ... | bytes that are never read
 //! ```
 //!
-//! ## Text-line footer layout (`TextLine` format)
-//!
-//! ```text
-//! CROWDB_WAL_FOOTER min_slot=N max_slot=N record_count=N crc32c=HHHHHHHH\n
-//! ```
-//!
-//! `crc32c` covers the text before ` crc32c=` (same scheme as text records).
+//! A segment has no header or footer of its own. Every record is a write
+//! frame whose footer id is the segment's random epoch (see record.rs); the
+//! segment id comes from the file name and the group from the directory.
+//! A sealed segment's length and epoch are its entry in the segment metadata
+//! file (see `segment_meta.rs`); a segment is never written after its seal.
+//! Without an entry both are found by scanning the segment (see `scan.rs`).
 
-use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::paxos::roles::SlotIndex;
 use crate::paxos::PxGroupId;
 
-use super::record::{parse_hex_u32, RecordError, WALRecord, WalRecordFormat};
+use super::record::{
+    parse_segment_frame, RecordError, SegmentEpoch, WALRecord, MIN_RECORD_SIZE, RECORD_LENGTH_PREFIX_BYTES,
+};
+use crowdb_protocol::frame::{
+    frame_length_from_prefix, FrameExtension, FRAME_FOOTER_BYTES, FRAME_HEADER_BYTES,
+    FRAME_HEADER_PREFIX_BYTES, FRAME_MAGIC,
+};
+
+use super::segment_meta::SealedEntry;
 use super::{IoBackend, OpenOptions, WalFile};
 
 mod read_buffer;
-
-const SEG_MAGIC: u32 = 0x5345_474D;
-const SEG_VERSION: u16 = 1;
-pub const SEG_HEADER_LEN: usize = 4 + 2 + 8 + 8; // 22
-const FOOTER_MAGIC: u32 = 0x464F_4F54;
-const FOOTER_LEN: usize = 4 + 8 + 8 + 4 + 4; // 28
-                                             // Also covers the text footer with maximal decimal slot and record count fields.
-pub(super) const MAX_FOOTER_LEN: usize = 128;
-
-/// Text prefix for text-format segment headers (mirrors `WALRecord::TEXT_PREFIX`).
-const SEG_TEXT_PREFIX: &str = "CROWDB_WAL_SEG";
-
-/// Text prefix for text-format segment footers.
-const FOOTER_TEXT_PREFIX: &str = "CROWDB_WAL_FOOTER";
-
-/// Bytes scanned from the file tail when locating a sealed footer past
-/// block-alignment padding (B1). Trailing padding never exceeds one I/O unit,
-/// so 64 KiB comfortably covers any practical alignment plus the footer.
-const FOOTER_TAIL_SCAN_BYTES: u64 = 64 * 1024;
 
 /// Write-side handle to one WAL segment file.
 pub struct WalSegment {
@@ -67,6 +42,7 @@ pub struct WalSegment {
     pub segment_id: u64,
     #[allow(dead_code)]
     pub group_id: PxGroupId,
+    epoch: SegmentEpoch,
     /// Current write offset (bytes from file start).
     write_offset: u64,
     pub min_slot: SlotIndex,
@@ -74,69 +50,75 @@ pub struct WalSegment {
     pub record_count: u32,
     pub(super) max_term: u64,
     pub(super) vote_term: Option<u64>,
+    /// Node of the latest vote for `vote_term`.
+    pub(super) voted_for: u64,
     sealed: bool,
-    record_format: WalRecordFormat,
 }
 
 impl WalSegment {
-    /// Create a new segment file and write its header.
+    /// Create a new, empty segment file with a new random epoch.
     ///
     /// # Errors
-    /// Returns IO error if the file cannot be created or written.
+    /// Returns IO error if the file cannot be created or no entropy is available.
     pub async fn create(
         backend: &IoBackend,
         dir: &Path,
         segment_id: u64,
         group_id: PxGroupId,
     ) -> io::Result<Self> {
-        Self::create_with_format(backend, dir, segment_id, group_id, WalRecordFormat::Binary).await
-    }
-
-    /// Create a new segment file and write its header using the selected record format.
-    ///
-    /// # Errors
-    /// Returns IO error if the file cannot be created or written.
-    pub async fn create_with_format(
-        backend: &IoBackend,
-        dir: &Path,
-        segment_id: u64,
-        group_id: PxGroupId,
-        record_format: WalRecordFormat,
-    ) -> io::Result<Self> {
+        let epoch = SegmentEpoch::generate()?;
         let filename = format!("seg-{segment_id:07}.ck");
         let path = dir.join(filename);
         backend.create_dir_all(dir).await?;
-        let mut file = backend.open(&path, OpenOptions::create_rw()).await?;
-
-        let (header_bytes, header_len) = match record_format {
-            WalRecordFormat::TextLine => {
-                let text = format!(
-                    "{SEG_TEXT_PREFIX} v={SEG_VERSION} segment_id={segment_id} group_id={group_id}\n"
-                );
-                let len = text.len();
-                (text.into_bytes(), len)
-            }
-            WalRecordFormat::Auto | WalRecordFormat::Binary => {
-                let hdr = encode_seg_header(segment_id, group_id);
-                (hdr.to_vec(), SEG_HEADER_LEN)
-            }
-        };
-        file.write_at(&header_bytes, 0).await?;
+        let file = backend.open(&path, OpenOptions::create_rw()).await?;
+        // The file's directory entry must survive a power loss before any
+        // record in it is acknowledged.
+        backend.sync_dir(dir).await?;
 
         Ok(Self {
             file,
             path,
             segment_id,
             group_id,
-            write_offset: header_len as u64,
+            epoch,
+            write_offset: 0,
             min_slot: u64::MAX,
             max_slot: 0,
             record_count: 0,
             max_term: 0,
             vote_term: None,
+            voted_for: 0,
             sealed: false,
-            record_format,
         })
+    }
+
+    /// Epoch carried by every frame of this segment.
+    #[must_use]
+    pub fn epoch(&self) -> SegmentEpoch {
+        self.epoch
+    }
+
+    /// Count a vote record: the latest vote for the highest vote term wins.
+    pub(super) fn note_vote(&mut self, term: u64, voted_for: u64) {
+        if self.vote_term.map_or(true, |current| term >= current) {
+            self.vote_term = Some(term);
+            self.voted_for = voted_for;
+        }
+    }
+
+    /// What the segment metadata file records when this segment is sealed.
+    #[must_use]
+    pub(super) fn sealed_entry(&self) -> SealedEntry {
+        SealedEntry {
+            segment_id: self.segment_id,
+            seal_length: self.write_offset,
+            min_slot: if self.max_slot == 0 { 0 } else { self.min_slot },
+            max_slot: self.max_slot,
+            record_count: self.record_count,
+            max_term: self.max_term,
+            vote: self.vote_term.map(|term| (term, self.voted_for)),
+            epoch: Some(self.epoch),
+        }
     }
 
     /// Append a record to this segment. Returns the file offset of the record.
@@ -150,11 +132,8 @@ impl WalSegment {
     /// Returns IO error if the write fails.
     pub async fn append(&mut self, record: &WALRecord) -> io::Result<u64> {
         assert!(!self.sealed, "append to sealed segment");
-        let encoded = match self.record_format {
-            WalRecordFormat::Auto | WalRecordFormat::Binary => record.encode(),
-            WalRecordFormat::TextLine => record.encode_text_line().into_bytes(),
-        };
         let offset = self.write_offset;
+        let encoded = record.encode_at(self.epoch, offset);
         self.file.write_at(&encoded, offset).await?;
         self.write_offset += encoded.len() as u64;
 
@@ -169,29 +148,21 @@ impl WalSegment {
         self.record_count += 1;
         self.max_term = self.max_term.max(record.term);
         if record.record_type == super::record::RecordType::VoteGranted {
-            self.vote_term = Some(self.vote_term.map_or(record.term, |term| term.max(record.term)));
+            self.note_vote(record.term, record.voted_for_id().unwrap_or(0));
         }
         Ok(offset)
     }
 
-    /// Seal the segment: write footer, mark immutable.
+    /// Seal the segment: make its records durable and mark it immutable.
+    /// Nothing is written to the segment; the caller records its seal length
+    /// in the segment metadata file.
     ///
     /// # Errors
-    /// Returns IO error if the write or durable flush fails.
+    /// Returns IO error if the durable flush fails.
     pub async fn seal(&mut self) -> io::Result<()> {
         if self.sealed {
             return Ok(());
         }
-        let footer: Vec<u8> = match self.record_format {
-            WalRecordFormat::TextLine => {
-                encode_text_footer(self.min_slot, self.max_slot, self.record_count).into_bytes()
-            }
-            WalRecordFormat::Auto | WalRecordFormat::Binary => {
-                encode_footer(self.min_slot, self.max_slot, self.record_count)
-            }
-        };
-        self.file.write_at(&footer, self.write_offset).await?;
-        self.write_offset += footer.len() as u64;
         self.file.fdatasync().await?;
         self.sealed = true;
         Ok(())
@@ -283,115 +254,119 @@ impl WalSegment {
     }
 }
 
-/// Metadata from reading a segment header.
-#[derive(Clone, Debug)]
-pub struct SegmentHeader {
-    pub segment_id: u64,
-    pub group_id: PxGroupId,
+/// The frames found at a position that does not start a record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FramesAt {
+    /// No valid frame of this segment starts there.
+    None,
+    /// The leading frames of a record whose later frames are absent, ending
+    /// at the given offset. A write that was cut short leaves this.
+    IncompleteGroup(u64),
+    /// Valid frames of this segment that are not a record, ending at the
+    /// given offset.
+    NotRecord(u64),
 }
 
-/// Metadata from reading a segment footer.
-#[derive(Clone, Debug)]
-pub struct SegmentFooter {
-    pub min_slot: SlotIndex,
-    pub max_slot: SlotIndex,
-    pub record_count: u32,
-}
-
-/// Open an existing segment for replay: read header, then iterate records.
+/// Open an existing segment and read its records and frames.
 pub struct SegmentReader {
     file: WalFile,
     path: PathBuf,
-    pub header: SegmentHeader,
+    pub segment_id: u64,
+    pub group_id: PxGroupId,
+    /// Epoch its frames must carry; taken from the first valid frame when
+    /// the caller did not give one.
+    epoch: Option<SegmentEpoch>,
     /// Read cursor within the file.
     offset: u64,
-    /// File size (to detect truncation).
+    /// End of the bytes that may hold records: the file size, or the seal
+    /// length once [`limit`](Self::limit) is set.
     file_len: u64,
     buffer: read_buffer::SegmentReadBuffer,
 }
 
 impl SegmentReader {
-    /// Open an existing segment file for replay.
+    /// Open an existing segment file of `group_id`. The segment id comes
+    /// from the file name.
     ///
     /// # Errors
-    /// Returns IO error if the file cannot be opened or is too small.
-    pub async fn open(backend: &IoBackend, path: &Path) -> io::Result<Self> {
-        let mut file = backend.open(path, OpenOptions::read_only()).await?;
-        let file_len = file.len().await?;
-        if file_len < SEG_HEADER_LEN as u64 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("segment too small: {}", path.display()),
-            ));
-        }
-
-        // Peek the first bytes to detect text vs binary header.
-        let prefix = SEG_TEXT_PREFIX.as_bytes();
-        let mut peek = vec![0u8; prefix.len()];
-        file.read_exact_at(&mut peek, 0).await?;
-
-        if peek == prefix {
-            // Text-format header: read until newline.
-            let mut buf = vec![
-                0u8;
-                usize::try_from(file_len).map_err(|e| {
-                    io::Error::new(io::ErrorKind::InvalidData, format!("file too large: {e}"))
-                })?
-            ];
-            file.read_exact_at(&mut buf, 0).await?;
-            let newline_idx = buf.iter().position(|b| *b == b'\n').ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "text segment header missing newline")
-            })?;
-            let header_line = std::str::from_utf8(&buf[..newline_idx]).map_err(|e| {
+    /// Returns IO error if the file cannot be opened or is not named as a segment.
+    pub async fn open(backend: &IoBackend, path: &Path, group_id: PxGroupId) -> io::Result<Self> {
+        let segment_id = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(parse_segment_filename)
+            .ok_or_else(|| {
                 io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid UTF-8 in segment header: {e}"),
+                    io::ErrorKind::InvalidInput,
+                    format!("not a segment file: {}", path.display()),
                 )
             })?;
-            let header = decode_text_seg_header(header_line)?;
-            let data_offset = (newline_idx + 1) as u64;
-            Ok(Self {
-                file,
-                path: path.to_path_buf(),
-                header,
-                offset: data_offset,
-                file_len,
-                buffer: read_buffer::SegmentReadBuffer::default(),
-            })
-        } else {
-            // Binary-format header.
-            let mut hdr_buf = [0u8; SEG_HEADER_LEN];
-            file.read_exact_at(&mut hdr_buf, 0).await?;
-            let header = decode_seg_header(&hdr_buf)?;
-            Ok(Self {
-                file,
-                path: path.to_path_buf(),
-                header,
-                offset: SEG_HEADER_LEN as u64,
-                file_len,
-                buffer: read_buffer::SegmentReadBuffer::default(),
-            })
-        }
+        let mut file = backend.open(path, OpenOptions::read_only()).await?;
+        let file_len = file.len().await?;
+        Ok(Self {
+            file,
+            path: path.to_path_buf(),
+            segment_id,
+            group_id,
+            epoch: None,
+            offset: 0,
+            file_len,
+            buffer: read_buffer::SegmentReadBuffer::default(),
+        })
     }
 
-    /// Read the next record. Returns `None` at EOF, footer, or block-alignment
-    /// padding. Returns `Err` with `RecordError` details on corruption.
+    /// Read cursor: the end of the last record read, or where
+    /// [`seek`](Self::seek) put it.
+    #[must_use]
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    /// End of the bytes this reader reads.
+    #[must_use]
+    pub fn end(&self) -> u64 {
+        self.file_len
+    }
+
+    /// Epoch of the segment's frames, once known.
+    #[must_use]
+    pub fn epoch(&self) -> Option<SegmentEpoch> {
+        self.epoch
+    }
+
+    /// Accept only frames of `epoch`.
+    pub fn expect_epoch(&mut self, epoch: SegmentEpoch) {
+        self.epoch = Some(epoch);
+    }
+
+    /// Continue reading at `offset`.
+    pub fn seek(&mut self, offset: u64) {
+        self.offset = offset;
+    }
+
+    /// Read records only below `seal_length`. Bytes after it are never read.
     ///
-    /// ## Padding tolerance (B1)
-    ///
-    /// On a block-aligned backend (e.g. `BlockDevice::ssd`), every physical
-    /// write is widened to the enclosing I/O unit, so the final write in a
-    /// segment (the footer when sealed, or the last record when not) leaves
-    /// trailing zero padding out to the block boundary. The reader therefore
-    /// cannot assume the footer or last record sits at the physical end of the
-    /// file. We stop cleanly when the next frame marker is either:
-    ///   * `FOOTER_MAGIC` — the segment was sealed; records are done, and
-    ///     [`read_footer`](Self::read_footer) recovers the footer past padding;
-    ///   * `0` — a zero `frame_len`, i.e. trailing block-alignment padding
-    ///     after the last record of an unsealed segment.
-    ///
-    /// A real record always carries a non-zero `frame_len`, so neither marker
-    /// can be confused with live data.
+    /// # Errors
+    /// Returns an error when the file is shorter than its seal length.
+    pub fn limit(&mut self, seal_length: u64) -> io::Result<()> {
+        if seal_length > self.file_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "segment {} is {} bytes, shorter than its seal length {seal_length}",
+                    self.path.display(),
+                    self.file_len
+                ),
+            ));
+        }
+        self.file_len = seal_length;
+        Ok(())
+    }
+
+    /// Read the next record. Returns `None` at the end of the readable bytes.
+    /// Returns `Err` with `RecordError` details at a position that is not a
+    /// valid record of this segment; what the bytes there are, zero or not,
+    /// makes no difference. The cursor stays at that position.
     ///
     /// # Panics
     /// Panics if the record size exceeds `usize`.
@@ -403,47 +378,19 @@ impl SegmentReader {
             return Ok(None);
         }
         let remaining = self.file_len - self.offset;
-        // Fewer than 4 bytes left can only be block-alignment padding tail.
-        if remaining < 4 {
-            return Ok(None);
-        }
-
         let record_offset = self.offset;
-        if self.next_record_is_text().await? {
-            return self.next_text_record(record_offset).await;
-        }
-
-        // Text footer end marker (text-format sealed segment).
-        if self.next_is_text_footer().await? {
-            return Ok(None);
-        }
-
-        // Peek the next frame marker (the `frame_len` of a record, the
-        // `FOOTER_MAGIC` of a seal footer, or `0` for trailing padding).
-        let frame_hdr = self
+        let prefix_len =
+            usize::try_from(remaining.min(RECORD_LENGTH_PREFIX_BYTES as u64)).expect("bounded prefix");
+        let prefix = self
             .buffer
-            .read(&mut self.file, self.file_len, self.offset, 4)
+            .read(&mut self.file, self.file_len, self.offset, prefix_len)
             .await
-            .map_err(|_| (RecordError::Truncated, self.offset))?;
-        let marker = u32::from_le_bytes(frame_hdr.as_ref().try_into().expect("four-byte frame prefix"));
-
-        // Footer reached → records are done (sealed segment).
-        if marker == FOOTER_MAGIC {
-            return Ok(None);
-        }
-        // Zero frame_len → trailing block-alignment padding (unsealed segment).
-        if marker == 0 {
-            return Ok(None);
-        }
-
-        if remaining < super::record::MIN_RECORD_SIZE as u64 {
-            // Non-zero marker but not enough bytes for a record; truncation.
+            .map_err(|error| (RecordError::Io(error.kind()), self.offset))?;
+        if remaining < MIN_RECORD_SIZE as u64 {
             return Err((RecordError::Truncated, self.offset));
         }
-
-        let frame_len = u64::from(marker);
-        let total = 4 + frame_len;
-        if self.offset + total > self.file_len {
+        let total = WALRecord::encoded_len(&prefix).map_err(|error| (error, self.offset))?;
+        if total > remaining {
             return Err((RecordError::Truncated, self.offset));
         }
 
@@ -456,9 +403,16 @@ impl SegmentReader {
                 usize::try_from(total).expect("record size exceeds usize"),
             )
             .await
-            .map_err(|_| (RecordError::Truncated, self.offset))?;
+            .map_err(|error| (RecordError::Io(error.kind()), self.offset))?;
 
-        match WALRecord::decode(&buf) {
+        let epoch = if let Some(epoch) = self.epoch {
+            epoch
+        } else {
+            let (_, epoch) = parse_segment_frame(&buf, None).map_err(|error| (error, self.offset))?;
+            self.epoch = Some(epoch);
+            epoch
+        };
+        match WALRecord::decode(&buf, self.group_id, epoch, record_offset) {
             Ok((record, consumed)) => {
                 self.offset += consumed as u64;
                 Ok(Some((record, record_offset)))
@@ -467,122 +421,95 @@ impl SegmentReader {
         }
     }
 
-    async fn next_record_is_text(&mut self) -> Result<bool, (RecordError, u64)> {
-        let prefix = WALRecord::TEXT_PREFIX.as_bytes();
-        if self.file_len - self.offset < prefix.len() as u64 {
-            return Ok(false);
-        }
-        let buf = self
-            .buffer
-            .read(&mut self.file, self.file_len, self.offset, prefix.len())
-            .await
-            .map_err(|_| (RecordError::Truncated, self.offset))?;
-        Ok(buf.as_ref() == prefix)
-    }
-
-    async fn next_is_text_footer(&mut self) -> Result<bool, (RecordError, u64)> {
-        let prefix = FOOTER_TEXT_PREFIX.as_bytes();
-        if self.file_len - self.offset < prefix.len() as u64 {
-            return Ok(false);
-        }
-        let buf = self
-            .buffer
-            .read(&mut self.file, self.file_len, self.offset, prefix.len())
-            .await
-            .map_err(|_| (RecordError::Truncated, self.offset))?;
-        Ok(buf.as_ref() == prefix)
-    }
-
-    async fn next_text_record(
-        &mut self,
-        record_offset: u64,
-    ) -> Result<Option<(WALRecord, u64)>, (RecordError, u64)> {
-        let max_len = usize::try_from(self.file_len - self.offset).expect("record tail exceeds usize");
-        let mut buf = vec![0u8; max_len];
-        self.file
-            .read_exact_at(&mut buf, self.offset)
-            .await
-            .map_err(|_| (RecordError::Truncated, self.offset))?;
-        let newline_idx = buf
-            .iter()
-            .position(|b| *b == b'\n')
-            .ok_or((RecordError::Truncated, self.offset))?;
-        let line = std::str::from_utf8(&buf[..=newline_idx])
-            .map_err(|e| (RecordError::BadText(format!("invalid UTF-8: {e}")), self.offset))?;
-        match WALRecord::decode_text_line(line) {
-            Ok(record) => {
-                self.offset += (newline_idx + 1) as u64;
-                Ok(Some((record, record_offset)))
-            }
-            Err(e) => Err((e, self.offset)),
-        }
-    }
-
-    /// Try to read the seal footer.
-    ///
-    /// ## Padding tolerance (B1)
-    ///
-    /// On a byte-addressable backend the footer is the last thing in the file,
-    /// so we read it directly at `file_len - FOOTER_LEN`. On a block-aligned
-    /// backend `seal()` pads the footer write out to the block boundary, so the
-    /// footer no longer sits at the physical end. We then scan the file tail
-    /// backwards over the trailing zero padding and validate footer candidates
-    /// (magic + CRC) just past the last non-zero byte. A small candidate window
-    /// covers a footer whose trailing CRC bytes happen to be zero. Returns
-    /// `None` for an unsealed segment (no valid footer found).
-    ///
-    /// # Errors
-    /// Returns IO error if the file cannot be read.
-    ///
-    /// # Panics
-    /// Panics if the scanned tail length exceeds `usize`.
-    pub async fn read_footer(&mut self) -> io::Result<Option<SegmentFooter>> {
-        if self.file_len < (SEG_HEADER_LEN + FOOTER_LEN) as u64 {
-            return Ok(None);
-        }
-
-        // Fast path: binary footer at the physical end (unaligned backends, or
-        // an aligned segment that happens to end on a block boundary).
-        let footer_off = self.file_len - FOOTER_LEN as u64;
-        let mut buf = [0u8; FOOTER_LEN];
-        self.file.read_exact_at(&mut buf, footer_off).await?;
-        if let Some(footer) = decode_footer(&buf) {
-            return Ok(Some(footer));
-        }
-
-        // Read a bounded tail for both text footer search and binary slow path.
-        let min_off = SEG_HEADER_LEN as u64;
-        let tail_start = self.file_len.saturating_sub(FOOTER_TAIL_SCAN_BYTES).max(min_off);
-        let tail_len = usize::try_from(self.file_len - tail_start).expect("footer tail length exceeds usize");
-        let mut tail = vec![0u8; tail_len];
-        self.file.read_exact_at(&mut tail, tail_start).await?;
-
-        // Try text footer: search for FOOTER_TEXT_PREFIX in the tail.
-        if let Some(footer) = try_decode_text_footer_from_tail(&tail) {
-            return Ok(Some(footer));
-        }
-
-        // Binary slow path: the footer may be buried under block-alignment
-        // padding. Locate it just past the last non-zero byte.
-        let Some(last_nonzero) = tail.iter().rposition(|&b| b != 0) else {
+    /// The valid frame of this segment that starts at `offset`: its
+    /// extension and length. `None` when the bytes there are not one.
+    async fn frame_at(&mut self, offset: u64) -> io::Result<Option<(FrameExtension, u64)>> {
+        let Some(remaining) = self.file_len.checked_sub(offset) else {
             return Ok(None);
         };
+        if remaining < (FRAME_HEADER_BYTES + FRAME_FOOTER_BYTES) as u64 {
+            return Ok(None);
+        }
+        let prefix = self
+            .buffer
+            .read(&mut self.file, self.file_len, offset, FRAME_HEADER_PREFIX_BYTES)
+            .await?;
+        let Ok(length) = frame_length_from_prefix(&prefix) else {
+            return Ok(None);
+        };
+        if length as u64 > remaining {
+            return Ok(None);
+        }
+        let bytes = self
+            .buffer
+            .read(&mut self.file, self.file_len, offset, length)
+            .await?;
+        let Ok((frame, epoch)) = parse_segment_frame(&bytes, self.epoch) else {
+            return Ok(None);
+        };
+        self.epoch = Some(epoch);
+        Ok(Some((frame.header.extension, length as u64)))
+    }
 
-        // Try footer ends from just past the last non-zero byte, widening by a
-        // few bytes so a footer whose CRC tail is zero is still recovered.
-        let first_end = last_nonzero + 1;
-        let max_end = (first_end + 4).min(tail.len());
-        for end in first_end..=max_end {
-            if end < FOOTER_LEN {
-                continue;
+    /// What the frames at `offset` are, given that no record starts there.
+    ///
+    /// # Errors
+    /// Returns IO error if the segment cannot be read.
+    pub(super) async fn frames_at(&mut self, offset: u64) -> io::Result<FramesAt> {
+        let Some((extension, length)) = self.frame_at(offset).await? else {
+            return Ok(FramesAt::None);
+        };
+        let mut end = offset + length;
+        let FrameExtension::First { frame_count, .. } = extension else {
+            return Ok(FramesAt::NotRecord(end));
+        };
+        for ordinal in 1..frame_count {
+            let expected = FrameExtension::Continuation {
+                first_offset: offset,
+                ordinal,
+            };
+            match self.frame_at(end).await? {
+                Some((extension, length)) if extension == expected => end += length,
+                _ => return Ok(FramesAt::IncompleteGroup(end)),
             }
-            let start = end - FOOTER_LEN;
-            let candidate: [u8; FOOTER_LEN] = tail[start..end]
-                .try_into()
-                .expect("footer candidate slice is FOOTER_LEN");
-            if let Some(footer) = decode_footer(&candidate) {
-                return Ok(Some(footer));
+        }
+        Ok(FramesAt::NotRecord(end))
+    }
+
+    /// Offset of the first valid frame of this segment at or after `from`.
+    /// Every byte position is tried: a frame after damaged bytes does not
+    /// start where the bytes before it say it should.
+    ///
+    /// # Errors
+    /// Returns IO error if the segment cannot be read.
+    ///
+    /// # Panics
+    /// Panics if a read window does not fit `usize`.
+    pub(super) async fn find_frame(&mut self, from: u64) -> io::Result<Option<u64>> {
+        let mut position = from;
+        while position < self.file_len {
+            let length = usize::try_from((self.file_len - position).min(read_buffer::READ_AHEAD as u64))
+                .expect("bounded window");
+            let window = self
+                .buffer
+                .read(&mut self.file, self.file_len, position, length)
+                .await?;
+            let mut searched = 0;
+            while let Some(found) = window[searched..]
+                .windows(FRAME_MAGIC.len())
+                .position(|bytes| bytes == FRAME_MAGIC)
+            {
+                let offset = position + (searched + found) as u64;
+                if self.frame_at(offset).await?.is_some() {
+                    return Ok(Some(offset));
+                }
+                searched += found + 1;
             }
+            if length as u64 == self.file_len - position {
+                break;
+            }
+            // The last byte of this window may start a magic.
+            position += (length - 1) as u64;
         }
         Ok(None)
     }
@@ -591,189 +518,6 @@ impl SegmentReader {
     pub fn path(&self) -> &Path {
         &self.path
     }
-}
-
-// ── Encoding helpers ────────────────────────────────────────
-
-fn encode_seg_header(segment_id: u64, group_id: PxGroupId) -> [u8; SEG_HEADER_LEN] {
-    let mut buf = [0u8; SEG_HEADER_LEN];
-    buf[0..4].copy_from_slice(&SEG_MAGIC.to_le_bytes());
-    buf[4..6].copy_from_slice(&SEG_VERSION.to_le_bytes());
-    buf[6..14].copy_from_slice(&segment_id.to_le_bytes());
-    buf[14..22].copy_from_slice(&group_id.to_le_bytes());
-    buf
-}
-
-fn decode_seg_header(buf: &[u8; SEG_HEADER_LEN]) -> io::Result<SegmentHeader> {
-    let magic = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
-    if magic != SEG_MAGIC {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("bad segment magic: {magic:#x}"),
-        ));
-    }
-    let _version = u16::from_le_bytes([buf[4], buf[5]]);
-    let segment_id = u64::from_le_bytes(buf[6..14].try_into().unwrap());
-    let group_id = u64::from_le_bytes(buf[14..22].try_into().unwrap());
-    Ok(SegmentHeader { segment_id, group_id })
-}
-
-/// Decode a text-format segment header line (e.g. `CROWDB_WAL_SEG v=1 segment_id=1 group_id=1`).
-fn decode_text_seg_header(line: &str) -> io::Result<SegmentHeader> {
-    let mut fields = line.split(' ');
-    let prefix = fields
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "text segment header missing prefix"))?;
-    if prefix != SEG_TEXT_PREFIX {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("bad text segment header prefix: {prefix}"),
-        ));
-    }
-    let mut segment_id = None;
-    let mut group_id = None;
-    for field in fields {
-        let (key, value) = field.split_once('=').ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("malformed segment header field: {field}"),
-            )
-        })?;
-        match key {
-            "v" => {} // version, validated implicitly by format
-            "segment_id" => {
-                segment_id = Some(value.parse::<u64>().map_err(|e| {
-                    io::Error::new(io::ErrorKind::InvalidData, format!("bad segment_id: {e}"))
-                })?);
-            }
-            "group_id" => {
-                group_id =
-                    Some(value.parse::<u64>().map_err(|e| {
-                        io::Error::new(io::ErrorKind::InvalidData, format!("bad group_id: {e}"))
-                    })?);
-            }
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unknown segment header field: {key}"),
-                ))
-            }
-        }
-    }
-    Ok(SegmentHeader {
-        segment_id: segment_id
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing segment_id"))?,
-        group_id: group_id.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing group_id"))?,
-    })
-}
-
-fn encode_footer(min_slot: SlotIndex, max_slot: SlotIndex, record_count: u32) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(FOOTER_LEN);
-    buf.extend_from_slice(&FOOTER_MAGIC.to_le_bytes());
-    buf.extend_from_slice(&min_slot.to_le_bytes());
-    buf.extend_from_slice(&max_slot.to_le_bytes());
-    buf.extend_from_slice(&record_count.to_le_bytes());
-    let crc = crowdb_tree_ffi::crc32c(&buf);
-    buf.extend_from_slice(&crc.to_le_bytes());
-    buf
-}
-
-fn decode_footer(buf: &[u8; FOOTER_LEN]) -> Option<SegmentFooter> {
-    let magic = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
-    if magic != FOOTER_MAGIC {
-        return None;
-    }
-    let min_slot = u64::from_le_bytes(buf[4..12].try_into().unwrap());
-    let max_slot = u64::from_le_bytes(buf[12..20].try_into().unwrap());
-    let record_count = u32::from_le_bytes(buf[20..24].try_into().unwrap());
-    let crc_stored = u32::from_le_bytes(buf[24..28].try_into().unwrap());
-    let crc_computed = crowdb_tree_ffi::crc32c(&buf[..24]);
-    if crc_stored != crc_computed {
-        return None;
-    }
-    Some(SegmentFooter {
-        min_slot,
-        max_slot,
-        record_count,
-    })
-}
-
-fn encode_text_footer(min_slot: SlotIndex, max_slot: SlotIndex, record_count: u32) -> String {
-    let mut line =
-        format!("{FOOTER_TEXT_PREFIX} min_slot={min_slot} max_slot={max_slot} record_count={record_count}");
-    let crc = crowdb_tree_ffi::crc32c(line.as_bytes());
-    let _ = writeln!(line, " crc32c={crc:08x}");
-    line
-}
-
-fn decode_text_footer(line: &str) -> Result<SegmentFooter, RecordError> {
-    let line = line.trim_end_matches(['\r', '\n']);
-    let (body, crc_hex) = line
-        .rsplit_once(" crc32c=")
-        .ok_or_else(|| RecordError::BadText("missing crc32c field".to_string()))?;
-    let got = parse_hex_u32(crc_hex)?;
-    let expected = crowdb_tree_ffi::crc32c(body.as_bytes());
-    if got != expected {
-        return Err(RecordError::BadCrc { expected, got });
-    }
-
-    let mut fields = body.split(' ');
-    let prefix = fields
-        .next()
-        .ok_or_else(|| RecordError::BadText("missing prefix".to_string()))?;
-    if prefix != FOOTER_TEXT_PREFIX {
-        return Err(RecordError::BadText(format!("bad prefix: {prefix}")));
-    }
-
-    let mut min_slot = None;
-    let mut max_slot = None;
-    let mut record_count = None;
-    for field in fields {
-        let (key, value) = field
-            .split_once('=')
-            .ok_or_else(|| RecordError::BadText(format!("malformed field: {field}")))?;
-        match key {
-            "min_slot" => {
-                min_slot = Some(
-                    value
-                        .parse::<u64>()
-                        .map_err(|e| RecordError::BadText(format!("bad min_slot: {e}")))?,
-                );
-            }
-            "max_slot" => {
-                max_slot = Some(
-                    value
-                        .parse::<u64>()
-                        .map_err(|e| RecordError::BadText(format!("bad max_slot: {e}")))?,
-                );
-            }
-            "record_count" => {
-                record_count = Some(
-                    value
-                        .parse::<u32>()
-                        .map_err(|e| RecordError::BadText(format!("bad record_count: {e}")))?,
-                );
-            }
-            _ => return Err(RecordError::BadText(format!("unknown field: {key}"))),
-        }
-    }
-
-    Ok(SegmentFooter {
-        min_slot: min_slot.ok_or_else(|| RecordError::BadText("missing min_slot".to_string()))?,
-        max_slot: max_slot.ok_or_else(|| RecordError::BadText("missing max_slot".to_string()))?,
-        record_count: record_count.ok_or_else(|| RecordError::BadText("missing record_count".to_string()))?,
-    })
-}
-
-fn try_decode_text_footer_from_tail(tail: &[u8]) -> Option<SegmentFooter> {
-    let end = tail.iter().rposition(|&b| b != 0)? + 1;
-    let data = &tail[..end];
-
-    let prefix = FOOTER_TEXT_PREFIX.as_bytes();
-    let pos = data.windows(prefix.len()).rposition(|w| w == prefix)?;
-    let newline_rel = data[pos..].iter().position(|&b| b == b'\n')?;
-    let line = std::str::from_utf8(&data[pos..pos + newline_rel]).ok()?;
-    decode_text_footer(line).ok()
 }
 
 /// Parse a segment filename to extract the `segment_id`.

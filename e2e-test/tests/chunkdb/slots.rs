@@ -95,8 +95,8 @@ async fn allocate_owner(
         ChunkType::BtreePage,
         ChunkType::PageIndex,
         ChunkType::Stream,
-        ChunkType::S3,
-        ChunkType::IcebergTable,
+        ChunkType::S3Dedicated,
+        ChunkType::IcebergTableDedicated,
     ] {
         let owner_key = if matches!(purpose, ChunkType::Wal | ChunkType::Stream) {
             StreamName {
@@ -116,6 +116,7 @@ async fn allocate_owner(
                     strip_type: StripType::Mirror as i32,
                     copy_count: 2,
                     chunk_type: purpose as i32,
+                    bitmap_unit_bytes: purpose.bitmap_unit_bytes(),
                     writer_epoch: 17,
                     writer_lease_ms: 60_000,
                     owner_key,

@@ -103,7 +103,7 @@ impl TestWriteStorage {
                 chunks: Arc::new(ChunkIoClient::from_parts(
                     self.clone(),
                     self.clone(),
-                    ChunkType::S3,
+                    ChunkType::S3Shared,
                 )),
             },
             RuntimeLimits::default(),
@@ -141,7 +141,7 @@ impl ChunkAllocator for TestWriteStorage {
     async fn allocate_chunk(&self, request: AllocateChunkRequest) -> Result<AllocateChunkResponse> {
         assert_eq!(request.strip_type, StripType::Mirror as i32);
         let id = request.chunk_id.unwrap_or_else(|| ChunkId {
-            high: 91,
+            high: (u64::try_from(request.chunk_type).unwrap() << 56) + 91,
             low: self.allocations.fetch_add(1, Ordering::Relaxed) as u64 + 1,
         });
         let chunk = Chunk {

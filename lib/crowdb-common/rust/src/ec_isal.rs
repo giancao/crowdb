@@ -36,6 +36,53 @@ extern "C" {
     );
 }
 
+/// CRC of `A || B` from `crc(A)`, `crc(B)` and the length of `B`. This CRC has
+/// no pre- or post-inversion, so appending `B` multiplies `crc(A)` by `x^(8 * len_b)`.
+#[must_use]
+pub fn crc32c_combine(mut crc_a: u32, crc_b: u32, mut len_b: u64) -> u32 {
+    fn times(matrix: &[u32; 32], mut vector: u32) -> u32 {
+        let mut sum = 0;
+        let mut bit = 0;
+        while vector != 0 {
+            if vector & 1 != 0 {
+                sum ^= matrix[bit];
+            }
+            vector >>= 1;
+            bit += 1;
+        }
+        sum
+    }
+    fn square(matrix: &[u32; 32]) -> [u32; 32] {
+        std::array::from_fn(|bit| times(matrix, matrix[bit]))
+    }
+    if len_b == 0 {
+        return crc_a;
+    }
+    // Operator for one zero bit, then two and four.
+    let mut odd: [u32; 32] = std::array::from_fn(|bit| if bit == 0 { 0x82F6_3B78 } else { 1 << (bit - 1) });
+    let mut even = square(&odd);
+    odd = square(&even);
+    loop {
+        even = square(&odd);
+        if len_b & 1 != 0 {
+            crc_a = times(&even, crc_a);
+        }
+        len_b >>= 1;
+        if len_b == 0 {
+            break;
+        }
+        odd = square(&even);
+        if len_b & 1 != 0 {
+            crc_a = times(&odd, crc_a);
+        }
+        len_b >>= 1;
+        if len_b == 0 {
+            break;
+        }
+    }
+    crc_a ^ crc_b
+}
+
 /// Continue the raw seed-zero CRC32C used by chunk frames and durable pages.
 #[must_use]
 pub fn crc32c_update(mut crc: u32, mut data: &[u8]) -> u32 {

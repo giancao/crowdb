@@ -15,7 +15,7 @@ use crowdb_protocol::chunkdb::rpc::{
 };
 use crowdb_protocol::common::{ChunkId, DiskId};
 use crowdb_protocol::diskdb::rpc::Segment;
-use crowdb_protocol::frame::{FRAME_FOOTER_BYTES, FRAME_V2_HEADER_BYTES};
+use crowdb_protocol::frame::{FRAME_FOOTER_BYTES, FRAME_HEADER_BYTES};
 use crowdb_rpc_ffi::OwnedPayload;
 use tokio::sync::Semaphore;
 
@@ -86,7 +86,7 @@ async fn interrupted_ec_recovery_does_not_fetch_additional_candidates() {
 #[tokio::test]
 async fn interrupted_framed_stream_preserves_type_without_layout_retry() {
     let id = ChunkId { high: 1, low: 1 };
-    let frame_length = (FRAME_V2_HEADER_BYTES + FRAME_FOOTER_BYTES + 8) as u64;
+    let frame_length = (FRAME_HEADER_BYTES + FRAME_FOOTER_BYTES + 8) as u64;
     let allocator = Arc::new(storage::TestPayloadStorage {
         chunk: Chunk {
             id: Some(id),
@@ -109,6 +109,7 @@ async fn interrupted_framed_stream_preserves_type_without_layout_retry() {
             chunk_id: Some(id),
             length: frame_length,
             logical_length: 8,
+            padding_length: 0,
             ..Location::default()
         }])
         .unwrap();

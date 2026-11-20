@@ -6,9 +6,8 @@
 use bytes::Bytes;
 use crowdb_paxos_kv::paxos::roles::{PxBallot, PxLogEntry};
 use crowdb_paxos_kv::wal::pipeline_backend::{WalBlockAlignment, WalPipelineBackend};
-use crowdb_paxos_kv::wal::record::{WALRecord, WalRecordFormat, WAL_MAGIC};
+use crowdb_paxos_kv::wal::record::WALRecord;
 use crowdb_paxos_kv::wal::replay::replay_group;
-use crowdb_paxos_kv::wal::segment::SEG_HEADER_LEN;
 use crowdb_paxos_kv::wal::wal_engine::WalEngine;
 use crowdb_paxos_kv::wal::{IoBackend, MemBlockDevice, OpenOptions, WalConfig};
 use std::path::PathBuf;
@@ -42,7 +41,6 @@ fn wal_config_defaults_use_flush_names_and_wake_drain_flush() {
     let config = WalConfig::default();
     assert_eq!(config.wal_flush_batch_bytes, 64 * 1024);
     assert_eq!(config.wal_flush_watchdog_ms, 100);
-    assert_eq!(config.wal_record_format, WalRecordFormat::Auto);
 }
 
 /// W3: wake-drain-flush issues exactly one durable flush for a single record
@@ -206,7 +204,6 @@ async fn large_binary_batch_splits_across_iov_max_and_replays() {
         wal_disks: vec![PathBuf::from("/wal-vec-chunk")],
         wal_segment_size: 64 * 1024 * 1024,
         wal_flush_batch_bytes: 64 * 1024 * 1024,
-        wal_record_format: WalRecordFormat::Binary,
         ..Default::default()
     };
     let wal = WalEngine::create(backend.clone(), config, 1).await.unwrap();
@@ -223,11 +220,11 @@ async fn large_binary_batch_splits_across_iov_max_and_replays() {
         t.await.unwrap();
     }
 
-    // Total write_count = 1 (segment header) + 2 (batch writev) = 3.
+    // A segment has no header write: the two batch writev calls are all.
     assert_eq!(
         device.write_count(),
-        3,
-        "batch must be split into two vectored writes (plus 1 header write)"
+        2,
+        "batch must be split into two vectored writes"
     );
     assert_eq!(
         device.fdatasync_count(),
@@ -321,8 +318,7 @@ async fn auto_format_unaligned_engine_replays_binary_records() {
     wal.append(&record).await.unwrap();
     wal.seal_all().await.unwrap();
 
-    // Auto now resolves to Binary on all backends. Verify the segment
-    // contains binary framing (magic bytes), not text-line encoding.
+    // The segment starts with the record's write frame: no segment header precedes it.
     let segment_path = disk.join(format!("group{group_id}")).join("seg-0000001.ck");
 
     let replay = replay_group(&backend, &[disk], group_id).await.unwrap();
@@ -331,12 +327,10 @@ async fn auto_format_unaligned_engine_replays_binary_records() {
         .open(&segment_path, OpenOptions::read_only())
         .await
         .unwrap();
-    // Binary record: [frame_len:4][magic:4]...
-    let mut magic_buf = [0u8; 4];
-    file.read_exact_at(&mut magic_buf, SEG_HEADER_LEN as u64 + 4)
-        .await
-        .unwrap();
-    assert_eq!(u32::from_le_bytes(magic_buf), WAL_MAGIC);
+    let mut start = [0u8; 3];
+    file.read_exact_at(&mut start, 0).await.unwrap();
+    assert_eq!(start[..2], crowdb_protocol::frame::FRAME_MAGIC);
+    assert_eq!(start[2], crowdb_protocol::frame::FrameType::Wal as u8);
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -435,10 +429,9 @@ async fn memblock_rotates_before_the_batch_and_replays_oversized_records() {
     let backend = sim_backend();
     let disks = vec![PathBuf::from("/wal-rollover")];
     let mut config = test_config(disks.clone());
-    config.wal_record_format = WalRecordFormat::Binary;
     let records = [write_entry(1, 1), write_entry(1, 2), write_entry(1, 3)];
     let record_len = records[0].encode_frame().total_len() as u64;
-    config.wal_segment_size = SEG_HEADER_LEN as u64 + 2 * record_len;
+    config.wal_segment_size = 2 * record_len;
     let wal = WalEngine::create(backend.clone(), config, 1).await.unwrap();
 
     let first = wal.append(&records[0]).await.unwrap();
@@ -447,7 +440,7 @@ async fn memblock_rotates_before_the_batch_and_replays_oversized_records() {
     let third = third.unwrap();
     assert!(second.segment_id > first.segment_id);
     assert_eq!(second.segment_id, third.segment_id);
-    assert_eq!(second.file_offset, SEG_HEADER_LEN as u64);
+    assert_eq!(second.file_offset, 0);
     assert_eq!(third.file_offset, second.file_offset + record_len);
 
     let mut oversized = write_entry(1, 4);
@@ -456,7 +449,7 @@ async fn memblock_rotates_before_the_batch_and_replays_oversized_records() {
     let last = wal.append(&write_entry(1, 5)).await.unwrap();
     assert!(large.segment_id > third.segment_id);
     assert!(last.segment_id > large.segment_id);
-    assert_eq!(large.file_offset, SEG_HEADER_LEN as u64);
+    assert_eq!(large.file_offset, 0);
     wal.seal_all().await.unwrap();
 
     let recovered = replay_group(&backend, &disks, 1).await.unwrap();
@@ -608,7 +601,7 @@ async fn aligned_engine_append_rotate_seal_replays_all_records() {
     for slot in 1..=count {
         wal.append(&write_entry(group_id, slot)).await.unwrap();
     }
-    // Seal all active segments so the tail segment is footered + padded too.
+    // Seal all active segments so the tail segment is padded too.
     wal.seal_all().await.unwrap();
 
     // Aligned device must show write amplification: physical writes are widened

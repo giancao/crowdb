@@ -46,7 +46,7 @@ async fn a_small_waiting_append_uses_a_smaller_growth_window() {
         .unwrap();
     let payload = Bytes::from(vec![
         0x71;
-        15 * crowdb_protocol::frame::MAX_FRAME_GROUP_PAYLOAD_BYTES
+        15 * crowdb_protocol::frame::MAX_FRAME_EXTENDED_PAYLOAD_BYTES
     ]);
     let data = Bytes::from(
         crowdb_protocol::frame::encode_append_group_views(active.chunk_id, 0, &payload, 1)

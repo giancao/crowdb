@@ -2,7 +2,7 @@
 // Licensed under the Apache License, Version 2.0.
 
 use super::*;
-use crowdb_protocol::frame::{encode_frame, FrameError, FrameMagic};
+use crowdb_protocol::frame::{encode_stored_frame, FrameError, FrameExtension, FrameHeader, FrameType};
 
 #[test]
 fn corrupt_or_wrong_identity_frames_are_errors_instead_of_shorter_candidates() {
@@ -15,7 +15,7 @@ fn corrupt_or_wrong_identity_frames_are_errors_instead_of_shorter_candidates() {
         let mut scanner = FramePrefixScanner::new(Test::config(bytes.len())).unwrap();
         assert!(matches!(
             Test::feed(&mut scanner, &bytes, 1024, 16),
-            Err(FrameScanError::Frame { offset: 48, .. })
+            Err(FrameScanError::Frame { offset, .. }) if offset == first.len() as u64
         ));
         assert_eq!(scanner.stop(), FrameScanStop::Failed);
         assert!(matches!(scanner.finish(), Err(FrameScanError::FailedObservation)));
@@ -25,8 +25,15 @@ fn corrupt_or_wrong_identity_frames_are_errors_instead_of_shorter_candidates() {
 #[test]
 fn wrong_roles_and_unsupported_revisions_are_rejected() {
     let mut unsupported = Test::group(0, 1);
-    unsupported[..2].copy_from_slice(&0x0301_u16.to_le_bytes());
-    let ordinary = encode_frame(FrameMagic::RepoSmallV2, Test::CHUNK, b"data", 1).unwrap();
+    unsupported[..2].copy_from_slice(&0x0302_u16.to_le_bytes());
+    // A Stream frame without a frame extension is not part of any append.
+    let ordinary = encode_stored_frame(
+        FrameHeader::plain(FrameType::Stream, FrameExtension::None, 4, 1).unwrap(),
+        Test::CHUNK,
+        &[],
+        b"data",
+    )
+    .unwrap();
     for bytes in [unsupported, ordinary] {
         let mut scanner = FramePrefixScanner::new(Test::config(bytes.len())).unwrap();
         assert!(Test::feed(&mut scanner, &bytes, 1024, 16).is_err());
@@ -41,7 +48,7 @@ fn wrong_roles_and_unsupported_revisions_are_rejected() {
 #[test]
 fn a_full_header_exceeding_allocated_capacity_is_not_a_healthy_short_candidate() {
     let mut bytes = Test::group(0, 1);
-    bytes[4..6].copy_from_slice(&100_u16.to_le_bytes());
+    bytes[5..7].copy_from_slice(&100_u16.to_le_bytes());
     let mut scanner = FramePrefixScanner::new(Test::config(bytes.len())).unwrap();
     assert!(matches!(
         Test::feed(&mut scanner, &bytes, 1024, 16),
@@ -54,9 +61,10 @@ fn a_full_header_exceeding_allocated_capacity_is_not_a_healthy_short_candidate()
 
 #[test]
 fn grouped_checkpoints_must_be_covered_exact_append_boundaries() {
-    let bytes = [Test::group(0, 1), Test::group(48, 1)].concat();
+    let first = Test::group(0, 1);
+    let bytes = [first.clone(), Test::group(first.len(), 1)].concat();
     let mut config = Test::config(bytes.len());
-    config.required_end = 49;
+    config.required_end = first.len() as u64 + 1;
     let mut scanner = FramePrefixScanner::new(config).unwrap();
     assert!(matches!(
         Test::feed(&mut scanner, &bytes, 1024, 16),
@@ -74,7 +82,7 @@ fn grouped_checkpoints_must_be_covered_exact_append_boundaries() {
 
 #[test]
 fn declared_group_limits_and_arithmetic_overflow_fail_without_allocating_group_payloads() {
-    let bytes = Test::group(0, MAX_FRAME_GROUP_PAYLOAD_BYTES + 1);
+    let bytes = Test::group(0, MAX_FRAME_EXTENDED_PAYLOAD_BYTES + 1);
     let mut config = Test::config(bytes.len());
     config.max_append_bytes = 1;
     let mut scanner = FramePrefixScanner::new(config).unwrap();

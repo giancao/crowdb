@@ -18,15 +18,15 @@ struct TestRecoveredGraph
     std::shared_ptr<CapturedDurablePages>       pages =
         detail::reserved_shared<CapturedDurablePages>(credits.credits.reservation(), credits.credits.reservation());
     std::shared_ptr<AsyncStorePageLoader> loader = std::make_shared<AsyncStorePageLoader>(
-        store, runtime, lane, PageLoadLimits{}, OverflowBackingResolver{}, credits.credits);
+        store, runtime, lane, PageLoadLimits{}, OverflowPageBlockResolver{}, credits.credits);
     std::shared_ptr<RecoveredStateOperation> operation;
 
     TestRecoveredGraph()
     {
-        pages->root_page_id = 0;
-        pages->coverage     = 10;
-        pages->generation   = 3;
-        pages->backend_id   = 9;
+        pages->root_page_id  = 0;
+        pages->coverage      = 10;
+        pages->generation    = 3;
+        pages->page_store_id = 9;
     }
 
     void add(uint64_t pid, const std::vector<uint8_t> &raw)
@@ -34,15 +34,15 @@ struct TestRecoveredGraph
         ASSERT_TRUE(frame_validate(raw.data(), raw.size()));
         auto &blob = store->blobs[pid];
         encode_durable_page(raw.data(), raw.size(), compress_algo::kNone, &blob);
-        auto backing        = std::make_shared<BackingRef>();
-        backing->backend_id = 9;
-        backing->address    = pid;
-        backing->length     = blob.size();
-        backing->owner      = std::make_shared<int>(1);
+        auto page_block           = std::make_shared<PageBlockRef>();
+        page_block->page_store_id = 9;
+        page_block->address       = pid;
+        page_block->length        = blob.size();
+        page_block->owner         = std::make_shared<int>(1);
         DurableCapturedFrame frame{.page_id     = pid,
                                    .type        = frame_page_type(raw.data()),
                                    .frame_bytes = static_cast<uint32_t>(raw.size()),
-                                   .backing     = backing};
+                                   .page_block  = page_block};
         if (frame.type == page_type::kLeafBase) {
             ASSERT_TRUE(capture_stored_overflow(LeafFrameView(raw.data(), raw.size()), 4096,
                                                 credits.credits.reservation(), &frame.stored_overflow)
@@ -57,7 +57,7 @@ struct TestRecoveredGraph
         pages->next_page_id = std::max(pages->next_page_id, pid + 1);
     }
 
-    void leaf(uint64_t pid, std::initializer_list<Record> records, uint64_t sibling = kInvalidPageId)
+    void leaf(uint64_t pid, std::initializer_list<Record> records)
     {
         std::vector<uint8_t> raw(4096);
         LeafFrameBuilder     builder(raw.data(), raw.size());
@@ -66,7 +66,7 @@ struct TestRecoveredGraph
                 encode_cell_buf(record.slot, record.tombstone ? OpKind::kDelete : OpKind::kPut, Slice(record.value));
             ASSERT_TRUE(builder.try_append_sorted(record.key, Slice(cell)));
         }
-        builder.finish(pid, sibling);
+        builder.finish(pid);
         add(pid, raw);
     }
 
@@ -84,12 +84,10 @@ struct TestRecoveredGraph
     void balanced()
     {
         index(0, {1, 2}, {"m"}, std::pair{1, 2});
-        leaf(1,
-             {
-                 {.key = "a", .slot = 2, .value = "one"},
-                 {.key = "d", .slot = 3, .value = {}, .tombstone = true}
-        },
-             2);
+        leaf(1, {
+                    {.key = "a", .slot = 2, .value = "one"},
+                    {.key = "d", .slot = 3, .value = {}, .tombstone = true}
+        });
         leaf(2, {
                     {.key = "z", .slot = 4, .value = "two"}
         });

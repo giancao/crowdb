@@ -49,7 +49,12 @@ impl ChunkKvStorage {
                 .load_full()
                 .ok_or_else(|| StorageRuntimeError::Tree("tree process authority is not bound".into()))?,
         );
+        let tuning = &self.tree_options.tuning;
         catalog
+            .with_retention(super::root_catalog::RootRetention {
+                min_retained_roots: u64::from(tuning.min_retained_roots),
+                duration_ms: tuning.root_retention_duration_ms,
+            })
             .with_process(process)
             .map(Arc::new)
             .map_err(|error| StorageRuntimeError::Tree(error.to_string()))
@@ -156,6 +161,8 @@ impl ChunkKvStorage {
 #[cfg(feature = "test-util")]
 impl ChunkKvStorage {
     /// Assemble the production runtime backend with already connected test services.
+    /// Root history is kept only as far as the caller's reclamation watermark
+    /// and pins require, without a retention count or duration.
     /// # Errors
     /// Returns native route, shared host budget, or storage initialization errors.
     pub async fn from_parts_parallel_for_tests(
@@ -165,6 +172,33 @@ impl ChunkKvStorage {
         writer_lease_ms: u64,
         mirrors: u32,
     ) -> Result<Self, StorageRuntimeError> {
+        Self::from_parts_with_root_retention_for_tests(
+            kv,
+            chunk_io,
+            metadata_store_id,
+            writer_lease_ms,
+            mirrors,
+            1,
+            0,
+        )
+        .await
+    }
+
+    /// Like `from_parts_parallel_for_tests`, with an explicit root retention policy.
+    /// # Errors
+    /// Returns native route, shared host budget, or storage initialization errors.
+    pub async fn from_parts_with_root_retention_for_tests(
+        kv: Arc<crowdb_paxos_kv_client::PaxosKvClient>,
+        chunk_io: crowdb_chunk_client::ChunkIoClient,
+        metadata_store_id: u64,
+        writer_lease_ms: u64,
+        mirrors: u32,
+        min_retained_roots: u32,
+        root_retention_duration_ms: u64,
+    ) -> Result<Self, StorageRuntimeError> {
+        let mut native = crowdb_tree_ffi::Config::default();
+        native.tuning.min_retained_roots = min_retained_roots;
+        native.tuning.root_retention_duration_ms = root_retention_duration_ms;
         Self::from_parts_with_options(
             kv,
             chunk_io,
@@ -174,6 +208,7 @@ impl ChunkKvStorage {
                 mirror_copies: mirrors,
                 chunk_capacity_bytes: 256 * 1024 * 1024,
                 strip_capacity_bytes: 0,
+                native,
                 ..super::TreeStorageOptions::default()
             },
             crowdb_chunk_stream::StreamConfig::default(),

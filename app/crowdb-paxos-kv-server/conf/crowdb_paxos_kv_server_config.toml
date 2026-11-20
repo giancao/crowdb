@@ -95,7 +95,7 @@ max_inline_value = 0
 compression_lz4 = false
 # Local block allocation/reclamation unit; ignored by file/mem-block and injected Chunk storage.
 block_size = 67_108_864
-# 0 = backend default: block 4 KiB, mem-block 1 byte, Chunk 64 KiB. A nonzero value
+# 0 = backend default: block 4 KiB, mem-block 1 byte, Chunk 4 KiB. A nonzero value
 # must be a power of two that divides frame_bytes.
 iu_size = 0
 
@@ -139,6 +139,14 @@ maintenance_max_steps = 1_024
 maintenance_metadata_bytes = 1_048_576
 # Decoded-cache page limit. Check this together with buffer_pool_bytes.
 cache_max_pages = 256
+# Persistent root retention of a Local page store. A commit retires a root
+# beyond the newest min_retained_roots once it is older than
+# root_retention_duration_ms; the count is a lower bound, and a duration of 0
+# leaves the count as the only condition. Retained roots keep their pages, and
+# the WAL is kept from the lowest coverage among them, so a longer duration
+# holds more Tree space and more WAL.
+min_retained_roots = 3
+root_retention_duration_ms = 3_600_000
 # Split/merge thresholds for the physical primary record region, not logical leaf limits.
 # Split is capped by frame/format capacity. Merge=0 disables merging; merged
 # output must also fit the hysteresis target of about 75% of the split threshold.

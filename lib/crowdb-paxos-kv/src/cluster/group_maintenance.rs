@@ -400,12 +400,18 @@ pub(crate) async fn run_pass(group: &PxGroup, do_flush: bool) {
     if engine_snapshot_at > 0 && engine_snapshot_at > wal.snapshot_slot() {
         wal.set_snapshot_slot(engine_snapshot_at);
     }
+    // The acceptor's history lives in memory; the WAL may be kept further
+    // back for the engine's older retained roots.
+    let trim_slot = group.acceptor_trim_slot();
+    if trim_slot == 0 {
+        return;
+    }
+    group.local_replica().acceptor.trim(trim_slot);
+    group.local_replica().acceptor.reclaim();
     let gc_slot = group.local_reclamation_slot();
     if gc_slot == 0 {
         return;
     }
-    group.local_replica().acceptor.trim(gc_slot);
-    group.local_replica().acceptor.reclaim();
     if let Err(e) = run_gc_with_watermark(wal, gc_slot).await {
         warn!(
             error = %e,

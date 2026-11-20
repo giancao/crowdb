@@ -18,7 +18,7 @@ impl AsyncCrowdbtree {
         drive_completion(future, &self.inner, poll_flush).await
     }
 
-    /// Materialize reloadable local pages without committing a durable anchor.
+    /// Materialize reloadable local pages without committing a durable root.
     pub async fn writeback_report(&self) -> Result<CheckpointReport, CtError> {
         self.checkpoint_with(sys::ct_writeback_async).await
     }

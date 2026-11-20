@@ -82,7 +82,7 @@ void LocalCheckpointOperation::State::pump()
             return;
         }
     }
-    if (!anchor_touched && stopped.load(std::memory_order_acquire)) {
+    if (!record_touched && stopped.load(std::memory_order_acquire)) {
         finish(Status::unavailable());
         return;
     }
@@ -105,8 +105,8 @@ void LocalCheckpointOperation::State::pump()
         break;
     case Stage::DirectoryReserved:
         image->metadata->extents.push_back(reserved);
-        directory_address         = reserved.address;
-        image->anchor.segdir_addr = reserved.address;
+        directory_address       = reserved.address;
+        image->root.segdir_addr = reserved.address;
         directory_window();
         break;
     case Stage::DirectoryWrite:
@@ -117,19 +117,44 @@ void LocalCheckpointOperation::State::pump()
             finish(Status::internal_error());
             break;
         }
-        if (encoder->complete()) {
-            image->anchor.segdir_crc = encoder->crc();
-            io(true, 0, 0, Stage::BeforeAnchor);
+        if (framer && framer->complete()) {
+            image->root.segdir_crc = encoder->crc();
+            prepare_summaries();
         }
         else {
             stage = Stage::DirectoryWrite;
             wake();
         }
         break;
-    case Stage::BeforeAnchor:
-        anchor();
+    case Stage::CatalogReserved:
+        roots->catalog = reserved;
+        catalog_window();
         break;
-    case Stage::AnchorWritten:
+    case Stage::CatalogWritten:
+        if (framer && framer->complete()) {
+            io(true, 0, 0, Stage::BeforeCommitRecord);
+        }
+        else {
+            catalog_window();
+        }
+        break;
+    case Stage::BeforeCommitRecord:
+        commit_record();
+        break;
+    case Stage::SummariesReserved:
+        image->summaries           = reserved;
+        image->root.summaries_addr = reserved.address;
+        summaries_window();
+        break;
+    case Stage::SummariesWritten:
+        if (framer && framer->complete()) {
+            begin_catalog();
+        }
+        else {
+            summaries_window();
+        }
+        break;
+    case Stage::CommitRecordWritten:
         io(true, 0, 0, Stage::Commit);
         break;
     case Stage::Commit:

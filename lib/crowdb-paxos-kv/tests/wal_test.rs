@@ -50,3 +50,9 @@ mod file_backend_test;
 
 #[path = "wal_test/pipeline_writer_test.rs"]
 mod pipeline_writer_test;
+
+#[path = "wal_test/segment_meta_test.rs"]
+mod segment_meta_test;
+
+#[path = "wal_test/scan_test.rs"]
+mod scan_test;

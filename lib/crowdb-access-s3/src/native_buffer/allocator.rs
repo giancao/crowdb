@@ -2,7 +2,7 @@
 // Licensed under the Apache License, Version 2.0.
 
 use super::{
-    AllocatorState, Arc, ArcSwap, AtomicBool, AtomicPtr, AtomicUsize, AtomicWaker, Bandwidth, FrameMagic,
+    AllocatorState, Arc, ArcSwap, AtomicBool, AtomicPtr, AtomicUsize, AtomicWaker, Bandwidth, FrameType,
     MetricName, NativeBodyAllocator, NativeBodyReceiver, NativeBufferConfigError,
     NativeBufferMetricsSnapshot, Ordering, ReceiverState, UnsafeCell, MAX_FRAME_BYTES,
 };
@@ -88,7 +88,7 @@ impl NativeBodyAllocator {
         &self,
         payload_bytes: usize,
     ) -> Result<NativeBodyReceiver, NativeBufferConfigError> {
-        let physical = crowdb_protocol::frame::FrameLayout::OrdinaryV2
+        let physical = crowdb_protocol::frame::FrameLayout::Ordinary
             .physical_length(payload_bytes as u64)
             .ok()
             .and_then(|bytes| usize::try_from(bytes).ok())
@@ -96,11 +96,10 @@ impl NativeBodyAllocator {
                 *bytes <= self.state.budget_bytes && (self.state.producer.is_none() || *bytes <= 1 << 20)
             })
             .ok_or(NativeBufferConfigError::InvalidOwnerSize)?;
-        Ok(self.receiver_with_owner_bytes(
-            physical.max(
-                crowdb_protocol::frame::FRAME_V2_HEADER_BYTES + crowdb_protocol::frame::FRAME_FOOTER_BYTES,
-            ),
-        ))
+        Ok(self
+            .receiver_with_owner_bytes(physical.max(
+                crowdb_protocol::frame::FRAME_HEADER_BYTES + crowdb_protocol::frame::FRAME_FOOTER_BYTES,
+            )))
     }
 
     /// Attach the process bandwidth series before sharing this allocator.
@@ -160,7 +159,7 @@ impl NativeBodyAllocator {
                 append_slot: None,
                 credit_wait_started: None,
                 native_retry: None,
-                magic: FrameMagic::RepoLargeV2,
+                magic: FrameType::S3Dedicated,
                 owner_bytes,
             }),
             state_in_use: AtomicBool::new(false),

@@ -4,6 +4,7 @@
 
 #include "native_import.h"
 #include "owned_key.h"
+#include "tree_core_geometry.h"
 
 namespace crowdb::tree
 {
@@ -31,7 +32,7 @@ class PortableImportBuilder
 
     Status               append_impl(Slice key, Slice encoded);
     [[nodiscard]] Status validate(Slice key, Slice encoded) const;
-    Status               save_leaf(uint64_t right);
+    Status               save_leaf();
     Status               spill_value(const CellView &cell, std::array<uint8_t, kOverflowCellSize> *encoded);
     Status               build_index();
     Status               build_parent(std::span<const Node> nodes, Node *out);

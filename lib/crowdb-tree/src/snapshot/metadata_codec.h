@@ -3,17 +3,16 @@
 #pragma once
 
 #include "crowdb-tree/maptable/mapping_persist.h"
-#include "snapshot/commit_anchor.h"
+#include "snapshot/root_catalog.h"
 
 #include <span>
 
 namespace crowdb::tree::snapshot
 {
-// Bounded encoders for the existing segment v1/v2, directory v1 and anchor v3
-// formats. Output ownership/alignment and IU padding belong to the caller.
-Status encode_segment_into(const SegmentImageHeader &header, std::span<const uint64_t> words, std::span<uint8_t> output,
-                           uint32_t *body_crc);
-Status encode_anchor_into(const CommitAnchor &anchor, std::span<uint8_t> output);
+// Bounded encoders for the mapping segment and directory contents.
+// Output ownership/alignment and IU padding belong to the caller.
+Status encode_segment_into(const MappingSegmentImageHeader &header, std::span<const uint64_t> words,
+                           std::span<uint8_t> output, uint32_t *body_crc);
 
 class DirectoryEncoder
 {

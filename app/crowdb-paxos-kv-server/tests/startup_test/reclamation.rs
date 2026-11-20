@@ -5,6 +5,18 @@ use super::*;
 use crowdb_paxos_kv::kv::CrowdbTreeEngine;
 use crowdb_paxos_kv::wal::gc::run_gc_pass;
 
+/// Segments that hold records, and indexed slots.
+fn retained(wal: &WalEngine) -> (usize, usize) {
+    let segments = wal.index().segments_snapshot();
+    (
+        segments
+            .iter()
+            .filter(|segment| segment.record_count != 0)
+            .count(),
+        wal.index().slot_count(),
+    )
+}
+
 #[tokio::test]
 async fn restored_wal_keeps_old_segments_visible_to_safe_reclamation() {
     let temp = crowdb_test_harness::test_dirs::tempdir_in_test_data("startup-wal-reclamation");
@@ -36,7 +48,7 @@ async fn restored_wal_keeps_old_segments_visible_to_safe_reclamation() {
         PxLocalReplicaRole::Leader,
         &config,
         backend.clone(),
-        CrowdbTreeBackend::Block,
+        CrowdbTreeStoreKind::Disk,
     )
     .await
     .unwrap();
@@ -63,7 +75,7 @@ async fn restored_wal_keeps_old_segments_visible_to_safe_reclamation() {
         .unwrap()
         .handle();
     let close = tree.close_result().unwrap();
-    let release = tree.backend_release_service().unwrap();
+    let release = tree.page_store_release_service().unwrap();
     drop(tree);
     drop(group);
     close.wait().await.unwrap();
@@ -75,7 +87,7 @@ async fn restored_wal_keeps_old_segments_visible_to_safe_reclamation() {
         PxLocalReplicaRole::Leader,
         &config,
         backend.clone(),
-        CrowdbTreeBackend::Block,
+        CrowdbTreeStoreKind::Disk,
     )
     .await
     .unwrap();
@@ -85,11 +97,11 @@ async fn restored_wal_keeps_old_segments_visible_to_safe_reclamation() {
         20,
         "restored durable floor must be immediately available"
     );
-    assert_eq!(
-        run_gc_pass(restarted_wal, 1).await.unwrap(),
-        0,
-        "lagging learner still blocks GC"
-    );
+    // A lagging learner blocks GC of every segment that holds records. The
+    // empty segments earlier starts left behind hold nothing to retain.
+    let before = retained(restarted_wal);
+    run_gc_pass(restarted_wal, 1).await.unwrap();
+    assert_eq!(retained(restarted_wal), before);
     assert!(
         run_gc_pass(restarted_wal, 20).await.unwrap() > 0,
         "safe old segments must be reclaimable after restart"

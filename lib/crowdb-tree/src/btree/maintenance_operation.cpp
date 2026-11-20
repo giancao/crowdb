@@ -166,7 +166,7 @@ void MaintenanceOperation::initialize()
         return;
     }
     if (!view->mapping.get(view->root_page_id) || view->next_page_id == 0 ||
-        view->next_page_id > MappingView::kPageLimit) {
+        view->next_page_id > MappingTable::kPageLimit) {
         finish(Status::corruption("maintenance root is missing"));
         return;
     }
@@ -190,14 +190,14 @@ void MaintenanceOperation::initialize()
     schedule();
 }
 
-std::shared_ptr<const PublishedTreeState> MaintenanceOperation::capture_l1()
+std::shared_ptr<const TreeRoot> MaintenanceOperation::capture_l1()
 {
     if (target_view) {
         return target_view;
     }
     auto current = factory->publisher.capture();
     dirty        = current->stats.dirty_pages;
-    auto view    = reserved_shared<PublishedTreeState>(publication.metadata, *current);
+    auto view    = reserved_shared<TreeRoot>(publication.metadata, *current);
     view->sources.reset();
     return view;
 }
@@ -225,22 +225,16 @@ void MaintenanceOperation::collect()
             (page->level != 0 &&
              (page->leaf || (page->inner ? page->inner->children.empty() ||
                                                page->inner->separators.size() + 1 != page->inner->children.size()
-                                         : !page->inner_backing || !page->inner_backing->readable())))) {
+                                         : !page->inner_page_block || !page->inner_page_block->readable())))) {
             finish(Status::corruption("maintenance found an invalid page shape"));
             return;
         }
-        const auto right = page->leaf ? view->mapping.get(page->leaf->right_sibling) : nullptr;
-        // The right leaf can become small during this operation's later
-        // analyze/coalesce phases. Retain its left pair before that happens.
-        const bool shrinking_right =
-            right && right->leaf &&
-            (!right->metrics.page_size_known || !right->metrics.kv_known || right->metrics.consolidate_candidate ||
-             maintenance_needs_coalesce(*right->leaf, publication.pages.max_sources) ||
-             right->metrics.page_size_bytes < publication.pages.merge_trigger_bytes);
+        // A page that is or becomes small nominates its left neighbor when
+        // its merge pair is classified; collection needs no adjacency.
         if (page->level == 0 &&
             ((publication.inner_merge_keys != 0 && view->mapping.get(view->root_page_id)->level > 1) ||
-             shrinking_right || !page->metrics.page_size_known || !page->metrics.kv_known ||
-             page->metrics.split_candidate || page->metrics.page_size_bytes > publication.pages.primary_page_bytes ||
+             !page->metrics.page_size_known || !page->metrics.kv_known || page->metrics.split_candidate ||
+             page->metrics.page_size_bytes > publication.pages.primary_page_bytes ||
              page->metrics.consolidate_candidate || page->metrics.merge_candidate ||
              page->metrics.page_size_bytes < publication.pages.merge_trigger_bytes ||
              maintenance_needs_coalesce(*page->leaf, publication.pages.max_sources))) {

@@ -55,56 +55,60 @@ TreeOutcome outcome(const Status &status, bool ready = true, bool publication = 
 }
 } // namespace
 
-Status MaintenanceOperation::merge_pair(const std::shared_ptr<const PublishedTreeState> &view,
-                                        const std::shared_ptr<const PublishedPage> &left, bool *eligible) const
+Status MaintenanceOperation::merge_pair(const std::shared_ptr<const TreeRoot>  &view,
+                                        const std::shared_ptr<const PageEntry> &left, uint64_t *right) const
 {
     MergePairPublication classification;
-    auto                 status = classify_merge(view, left, &classification);
-    *eligible                   = status.ok() && classification.candidate && classification.candidate->ready;
+    auto                 status = classify_merge(view, left, &classification, nullptr);
+    *right                      = status.ok() && classification.candidate && classification.candidate->ready
+                                    ? classification.candidate->right
+                                    : kInvalidPageId;
     return status;
 }
 
-Status MaintenanceOperation::classify_merge(const std::shared_ptr<const PublishedTreeState> &view,
-                                            const std::shared_ptr<const PublishedPage>      &left,
-                                            MergePairPublication                            *classification) const
+Status MaintenanceOperation::classify_merge(const std::shared_ptr<const TreeRoot>  &view,
+                                            const std::shared_ptr<const PageEntry> &left,
+                                            MergePairPublication *classification, uint64_t *left_neighbor) const
 {
     classification->left          = (*candidates)[index].pid;
     classification->expected_left = left;
-    if (left->metrics.split_candidate || left->leaf->right_sibling == kInvalidPageId) {
+    if (left->metrics.split_candidate) {
         return Status::Ok();
     }
-    const auto right = view->mapping.get(left->leaf->right_sibling);
+    // The parent's child order is the only adjacency between leaves.
+    MaintenanceBuilder builder(view, {}, publication);
+    MaintenancePath    path{ReservationAllocator<MaintenancePathEntry>(publication.metadata)};
+    auto               status = builder.path_to(classification->left, &path);
+    if (!status.ok() || path.empty()) {
+        return status;
+    }
+    const auto &parent    = path.back();
+    const auto &children  = parent.page->inner->children;
+    const auto &limits    = publication.pages;
+    const bool left_small = left->metrics.page_size_known && left->metrics.page_size_bytes < limits.merge_trigger_bytes;
+    if (left_neighbor != nullptr && left_small && parent.child != 0) {
+        *left_neighbor = children[parent.child - 1];
+    }
+    if (parent.child + 1 == children.size()) {
+        return Status::Ok();
+    }
+    const auto right_pid = children[parent.child + 1];
+    const auto right     = view->mapping.get(right_pid);
     if (!right || !right->leaf || right->metrics.split_candidate) {
         return Status::Ok();
     }
-    const auto      &limits   = publication.pages;
-    constexpr size_t overhead = kFrameHeaderSize + kFrameTrailerSize;
-    const bool left_small = left->metrics.page_size_known && left->metrics.page_size_bytes < limits.merge_trigger_bytes;
     const bool right_small =
         right->metrics.page_size_known && right->metrics.page_size_bytes < limits.merge_trigger_bytes;
     if (!left_small && !right_small) {
         return Status::Ok();
     }
-    MaintenanceBuilder builder(view, {}, publication);
-    MaintenancePath    path{ReservationAllocator<MaintenancePathEntry>(publication.metadata)};
-    auto               status = builder.path_to((*candidates)[index].pid, &path);
-    if (!status.ok() || path.empty()) {
-        return status;
-    }
-    const auto &parent = path.back();
-    if (parent.child + 1 == parent.page->inner->children.size() ||
-        parent.page->inner->children[parent.child + 1] != left->leaf->right_sibling) {
-        return Status::Ok();
-    }
     classification->expected_right  = right;
     classification->expected_parent = parent.page;
-    const bool ready =
-        left->metrics.page_size_known && left->metrics.kv_known && right->metrics.page_size_known &&
-        right->metrics.kv_known && left->metrics.page_size_bytes <= limits.merge_target_bytes &&
-        right->metrics.page_size_bytes >= overhead &&
-        right->metrics.page_size_bytes - overhead <= limits.merge_target_bytes - left->metrics.page_size_bytes;
+    const bool ready = left->metrics.page_size_known && left->metrics.kv_known && right->metrics.page_size_known &&
+                       right->metrics.kv_known &&
+                       leaf_merge_fits(left->metrics.page_size_bytes, right->metrics.page_size_bytes, limits);
     classification->candidate = MergePairProof{.left          = classification->left,
-                                               .right         = left->leaf->right_sibling,
+                                               .right         = right_pid,
                                                .parent        = parent.pid,
                                                .left_content  = left->leaf->content_id,
                                                .right_content = right->leaf->content_id,
@@ -114,8 +118,8 @@ Status MaintenanceOperation::classify_merge(const std::shared_ptr<const Publishe
     return Status::Ok();
 }
 
-MaintenancePublicationResult MaintenanceOperation::plan(const std::shared_ptr<const PublishedTreeState> &view,
-                                                        const std::shared_ptr<const PublishedPage>      &page)
+MaintenancePublicationResult MaintenanceOperation::plan(const std::shared_ptr<const TreeRoot>  &view,
+                                                        const std::shared_ptr<const PageEntry> &page)
 {
     const auto pid    = (*candidates)[index].pid;
     auto       record = reserved_shared<InstallRecord>(
@@ -131,7 +135,15 @@ MaintenancePublicationResult MaintenanceOperation::plan(const std::shared_ptr<co
     if (phase == Phase::ClassifyMerge) {
         MaintenancePublicationResult result(publication.metadata);
         MergePairPublication         classification;
-        result.status = classify_merge(view, page, &classification);
+        uint64_t                     left_neighbor = kInvalidPageId;
+        result.status                              = classify_merge(view, page, &classification, &left_neighbor);
+        // A pair is identified by its left page, so a small page also needs
+        // its left neighbor classified and merged as a candidate.
+        if (result.status.ok() && left_neighbor != kInvalidPageId &&
+            candidates->size() < factory->options.max_candidates &&
+            std::ranges::none_of(*candidates, [&](const auto &other) { return other.pid == left_neighbor; })) {
+            candidates->push_back({.pid = left_neighbor});
+        }
         if (result.status.ok() && classification.candidate != page->merge_outgoing) {
             result.transaction.record     = std::move(record);
             result.transaction.merge_pair = std::move(classification);
@@ -152,10 +164,10 @@ MaintenancePublicationResult MaintenanceOperation::plan(const std::shared_ptr<co
     if (phase == Phase::Coalesce && !maintenance_needs_coalesce(*page->leaf, publication.pages.max_sources)) {
         return {};
     }
+    uint64_t right = kInvalidPageId;
     if (phase == Phase::Merge) {
-        bool eligible = false;
-        auto status   = merge_pair(view, page, &eligible);
-        if (!status.ok() || !eligible) {
+        auto status = merge_pair(view, page, &right);
+        if (!status.ok() || right == kInvalidPageId) {
             MaintenancePublicationResult result;
             result.status = std::move(status);
             return result;
@@ -164,8 +176,7 @@ MaintenancePublicationResult MaintenanceOperation::plan(const std::shared_ptr<co
     uint64_t first_run = 1;
     auto     status    = next_run(*page->leaf, publication.pages.max_sources, &first_run);
     if (status.ok() && phase == Phase::Merge) {
-        status =
-            next_run(*view->mapping.get(page->leaf->right_sibling)->leaf, publication.pages.max_sources, &first_run);
+        status = next_run(*view->mapping.get(right)->leaf, publication.pages.max_sources, &first_run);
     }
     if (!status.ok()) {
         MaintenancePublicationResult result;
@@ -177,7 +188,7 @@ MaintenancePublicationResult MaintenanceOperation::plan(const std::shared_ptr<co
                            tree_metrics_now_ns());
     return phase == Phase::Coalesce
              ? build_coalesce_publication(view, pid, std::move(record), first_run, publication)
-             : build_merge_publication(view, pid, page->leaf->right_sibling, std::move(record), first_run, publication);
+             : build_merge_publication(view, pid, right, std::move(record), first_run, publication);
 }
 
 void MaintenanceOperation::process()
@@ -207,13 +218,13 @@ void MaintenanceOperation::process()
         return;
     }
     if (phase == Phase::Merge) {
-        bool eligible = false;
-        auto status   = merge_pair(view, page, &eligible);
+        uint64_t right  = kInvalidPageId;
+        auto     status = merge_pair(view, page, &right);
         if (!status.ok() && !deferred(status)) {
             finish(std::move(status));
             return;
         }
-        if (!eligible) {
+        if (right == kInvalidPageId) {
             record_work(factory->publisher.work_metrics(), TreeWorkCounter::CandidateSkips, 1, cause);
             advance();
             return;

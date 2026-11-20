@@ -20,7 +20,8 @@ TEST(LocalRecovery, CompletedIoCallbackDoesNotRetainRecoveredCheckpointMetadata)
     ASSERT_TRUE(ledger);
     ASSERT_TRUE(pages);
     ASSERT_TRUE(test.store->retained_completion.owner);
-    EXPECT_EQ(ledger->stats().protected_ranges, pages->frames.size() + 2);
+    // Mapping segment, directory and root catalog besides the pages.
+    EXPECT_EQ(ledger->stats().protected_ranges, pages->frames.size() + 3);
     test.operation.reset();
     EXPECT_EQ(ledger->stats().protected_ranges, pages->frames.size());
     pages.reset();

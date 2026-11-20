@@ -10,6 +10,19 @@ uint64_t ct_durable_coverage(ct_tree *tree)
     return tree == nullptr ? 0 : c_api_tree(tree)->durable_coverage();
 }
 
+int ct_oldest_retained_coverage(ct_tree *tree, uint64_t *out_coverage)
+{
+    if (tree == nullptr || out_coverage == nullptr) {
+        return 0;
+    }
+    const auto coverage = c_api_tree(tree)->oldest_retained_coverage();
+    if (!coverage) {
+        return 0;
+    }
+    *out_coverage = *coverage;
+    return 1;
+}
+
 uint64_t ct_flushes_since_persistent(ct_tree *tree)
 {
     return tree == nullptr ? 0 : c_api_tree(tree)->flushes_since_persistent();

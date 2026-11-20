@@ -32,18 +32,19 @@ void LocalCheckpointOperation::State::IoStep::publish() noexcept
     owner->event(submission_status.ok() ? completion_status.without_message() : submission_status.without_message());
 }
 
-void LocalCheckpointOperation::State::io(bool barrier, uint64_t address, size_t bytes, Stage next, bool anchor)
+void LocalCheckpointOperation::State::io(bool barrier, uint64_t address, size_t bytes, Stage next, bool commit)
 {
     auto step        = detail::reserved_shared<IoStep>(budget.bytes);
     step->owner      = shared_from_this();
     step->window     = window;
     step->checkpoint = image;
+    step->roots      = roots;
     stage            = next;
     waiting          = true;
     event_ready.store(false, std::memory_order_release);
-    if (anchor) {
-        registry->touched(image);
-        anchor_touched = true;
+    if (commit) {
+        registry->touched(roots);
+        record_touched = true;
     }
     AsyncCompletion callback{.context     = step.get(),
                              .complete_fn = &IoStep::completed,
@@ -52,7 +53,7 @@ void LocalCheckpointOperation::State::io(bool barrier, uint64_t address, size_t 
                              .cause       = budget.cause};
     Status          status;
     // A callback may finish the operation on another worker after submit
-    // returns; keep the backend itself alive across the entire call.
+    // returns; keep the page store itself alive across the entire call.
     auto backend = store;
     try {
         if (barrier) {

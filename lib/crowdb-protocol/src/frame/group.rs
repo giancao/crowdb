@@ -3,10 +3,11 @@
 
 use bytes::Bytes;
 
-use super::encoding::{crc32c_parts, write_header_region};
+use super::encoding::{check_id_type, crc32c_parts, write_header_region};
 use super::{
-    parse_frame, set_frame_chunk_id, ChunkId, FrameError, FrameHeaderPrefix, FrameLayout, FrameMagic,
-    FrameRole, ParsedFrame, FRAME_FOOTER_BYTES, FRAME_GROUP_HEADER_BYTES, MAX_FRAME_GROUP_PAYLOAD_BYTES,
+    parse_frame, set_frame_chunk_id, ChunkId, FrameCodec, FrameError, FrameExtension, FrameHeader,
+    FrameLayout, FrameType, ParsedFrame, FRAME_EXTENDED_HEADER_BYTES, FRAME_FOOTER_BYTES,
+    MAX_FRAME_EXTENDED_PAYLOAD_BYTES,
 };
 
 /// A whole append validated from a head and all its bounded followers.
@@ -17,7 +18,7 @@ pub struct ParsedAppendGroup {
     pub frame_count: u32,
 }
 
-/// Encode a Stream append without copying payload bytes. Each group remains a
+/// Encode an append to a Stream or Wal chunk without copying payload bytes. Each group remains a
 /// single validity unit even when a `DiskIO` request fragments these ordered views.
 /// # Errors
 /// Returns an error for empty appends, excessive frame counts, or offset overflow.
@@ -27,43 +28,59 @@ pub fn encode_append_group_views(
     payload: &Bytes,
     write_time_ms: u64,
 ) -> Result<Vec<Bytes>, FrameError> {
+    let frame_type = super::chunk_frame_type(chunk_id)?;
+    if !super::is_stream_frame_type(frame_type) {
+        return Err(FrameError::InvalidExtension);
+    }
+    encode_frame_group_views(frame_type, chunk_id, head_offset, payload, write_time_ms)
+}
+
+/// Encode one record as consecutive frames that all carry a frame extension.
+/// The record exists only when the whole group is present and consistent.
+/// # Errors
+/// Returns an error for an empty record, excessive frame counts, or offset overflow.
+pub fn encode_frame_group_views(
+    frame_type: FrameType,
+    chunk_id: ChunkId,
+    head_offset: u64,
+    payload: &Bytes,
+    write_time_ms: u64,
+) -> Result<Vec<Bytes>, FrameError> {
+    check_id_type(frame_type, chunk_id)?;
     let logical_length = u64::try_from(payload.len()).map_err(|_| FrameError::LengthOverflow)?;
-    let count = payload.len().div_ceil(MAX_FRAME_GROUP_PAYLOAD_BYTES);
+    let count = payload.len().div_ceil(MAX_FRAME_EXTENDED_PAYLOAD_BYTES);
     let frame_count = u32::try_from(count).map_err(|_| FrameError::LengthOverflow)?;
     if count == 0 {
         return Err(FrameError::InvalidGroup);
     }
     head_offset
-        .checked_add(FrameLayout::StreamGroupV2.physical_length(logical_length)?)
+        .checked_add(FrameLayout::Extended.physical_length(logical_length)?)
         .ok_or(FrameError::LengthOverflow)?;
     let mut views = Vec::with_capacity(count.checked_mul(3).ok_or(FrameError::LengthOverflow)?);
     for (ordinal, start) in (0..payload.len())
-        .step_by(MAX_FRAME_GROUP_PAYLOAD_BYTES)
+        .step_by(MAX_FRAME_EXTENDED_PAYLOAD_BYTES)
         .enumerate()
     {
         let end = start
-            .saturating_add(MAX_FRAME_GROUP_PAYLOAD_BYTES)
+            .saturating_add(MAX_FRAME_EXTENDED_PAYLOAD_BYTES)
             .min(payload.len());
         let part = payload.slice(start..end);
-        let mut header = [0; FRAME_GROUP_HEADER_BYTES];
+        let extension = if ordinal == 0 {
+            FrameExtension::First {
+                total_bytes: logical_length,
+                frame_count,
+            }
+        } else {
+            FrameExtension::Continuation {
+                first_offset: head_offset,
+                ordinal: u32::try_from(ordinal).map_err(|_| FrameError::LengthOverflow)?,
+            }
+        };
+        let mut header = [0; FRAME_EXTENDED_HEADER_BYTES];
         write_header_region(
             &mut header,
-            FrameHeaderPrefix {
-                magic: FrameMagic::StreamV2,
-                payload_offset: 27,
-                payload_size: u16::try_from(part.len()).map_err(|_| FrameError::PayloadTooLarge)?,
-                write_time_ms,
-            },
+            &FrameHeader::plain(frame_type, extension, part.len(), write_time_ms)?,
         );
-        header[14] = if ordinal == 0 { 1 } else { 2 };
-        let value = if ordinal == 0 { logical_length } else { head_offset };
-        let number = if ordinal == 0 {
-            frame_count
-        } else {
-            u32::try_from(ordinal).map_err(|_| FrameError::LengthOverflow)?
-        };
-        header[15..23].copy_from_slice(&value.to_le_bytes());
-        header[23..27].copy_from_slice(&number.to_le_bytes());
         let mut footer = [0; FRAME_FOOTER_BYTES];
         footer[..4].copy_from_slice(&crc32c_parts([header.as_slice(), part.as_ref()]).to_le_bytes());
         set_frame_chunk_id(chunk_id, &mut footer)?;
@@ -86,26 +103,25 @@ pub struct AppendGroupValidator {
     observed: u32,
     write_time_ms: u64,
     chunk_id: ChunkId,
+    frame_type: FrameType,
 }
 
 impl AppendGroupValidator {
     /// # Errors
-    /// Returns an error unless the first frame is a canonical Stream group head.
+    /// Returns an error unless the first frame is the canonical first frame of a group.
     pub fn new(head_offset: u64, head: &ParsedFrame<'_>) -> Result<Self, FrameError> {
-        let FrameRole::Head {
-            logical_length,
+        let FrameExtension::First {
+            total_bytes: logical_length,
             frame_count,
-        } = head.role
+        } = head.header.extension
         else {
             return Err(FrameError::InvalidGroup);
         };
-        if head.header.magic != FrameMagic::StreamV2
-            || u64::from(frame_count) != logical_length.div_ceil(MAX_FRAME_GROUP_PAYLOAD_BYTES as u64)
-        {
+        if u64::from(frame_count) != logical_length.div_ceil(MAX_FRAME_EXTENDED_PAYLOAD_BYTES as u64) {
             return Err(FrameError::InvalidGroup);
         }
         head_offset
-            .checked_add(FrameLayout::StreamGroupV2.physical_length(logical_length)?)
+            .checked_add(FrameLayout::Extended.physical_length(logical_length)?)
             .ok_or(FrameError::LengthOverflow)?;
         let mut validator = Self {
             head_offset,
@@ -115,6 +131,7 @@ impl AppendGroupValidator {
             observed: 0,
             write_time_ms: head.header.write_time_ms,
             chunk_id: head.chunk_id,
+            frame_type: head.header.frame_type,
         };
         validator.push(head_offset, head)?;
         Ok(validator)
@@ -125,27 +142,28 @@ impl AppendGroupValidator {
     pub fn push(&mut self, offset: u64, frame: &ParsedFrame<'_>) -> Result<(), FrameError> {
         let remaining = self
             .logical_length
-            .saturating_sub(u64::from(self.observed) * MAX_FRAME_GROUP_PAYLOAD_BYTES as u64);
-        let expected_role = if self.observed == 0 {
-            FrameRole::Head {
-                logical_length: self.logical_length,
+            .saturating_sub(u64::from(self.observed) * MAX_FRAME_EXTENDED_PAYLOAD_BYTES as u64);
+        let expected = if self.observed == 0 {
+            FrameExtension::First {
+                total_bytes: self.logical_length,
                 frame_count: self.frame_count,
             }
         } else {
-            FrameRole::Follower {
-                head_offset: self.head_offset,
+            FrameExtension::Continuation {
+                first_offset: self.head_offset,
                 ordinal: self.observed,
             }
         };
         if self.observed >= self.frame_count
             || offset != self.next_offset
-            || frame.header.magic != FrameMagic::StreamV2
-            || frame.role != expected_role
+            || frame.header.frame_type != self.frame_type
+            || frame.header.extension != expected
+            || frame.header.codec != FrameCodec::None
+            || frame.header.clear_bytes != 0
             || frame.chunk_id != self.chunk_id
-            || frame.header.payload_offset as usize != FRAME_GROUP_HEADER_BYTES
-            || frame.physical_length != FRAME_GROUP_HEADER_BYTES + frame.payload.len() + FRAME_FOOTER_BYTES
+            || frame.physical_length != FRAME_EXTENDED_HEADER_BYTES + frame.payload.len() + FRAME_FOOTER_BYTES
             || frame.header.write_time_ms != self.write_time_ms
-            || frame.payload.len() as u64 != remaining.min(MAX_FRAME_GROUP_PAYLOAD_BYTES as u64)
+            || frame.payload.len() as u64 != remaining.min(MAX_FRAME_EXTENDED_PAYLOAD_BYTES as u64)
         {
             return Err(FrameError::InvalidGroup);
         }

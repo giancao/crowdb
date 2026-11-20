@@ -58,7 +58,7 @@ async fn a_mid_scan_failure_and_a_corrupt_replica_never_force_a_shorter_prefix()
     let mut failed = TestWindowReader::new(Test::backing(&prefix, capacity));
     failed.fail_at = Some(8192);
     let mut corrupt = prefix.clone();
-    corrupt[first.len() + 27] ^= 1;
+    corrupt[first.len() + crowdb_protocol::frame::FRAME_EXTENDED_HEADER_BYTES] ^= 1;
     let readers: Vec<Arc<dyn FrameWindowReader>> = vec![
         good,
         Arc::new(failed),

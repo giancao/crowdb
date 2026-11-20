@@ -1,5 +1,6 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
+#include "btree/maintenance_split_layout.h"
 #include "btree/page_maintenance.h"
 
 #include <gtest/gtest.h>
@@ -26,12 +27,12 @@ run(uint64_t id, std::initializer_list<std::pair<std::string, std::shared_ptr<co
     return output;
 }
 
-std::shared_ptr<const BackingRef> cold_backing()
+std::shared_ptr<const PageBlockRef> cold_page_block()
 {
-    auto backing    = std::make_shared<BackingRef>();
-    backing->length = 4096;
-    backing->owner  = std::make_shared<int>(1);
-    return backing;
+    auto page_block    = std::make_shared<PageBlockRef>();
+    page_block->length = 4096;
+    page_block->owner  = std::make_shared<int>(1);
+    return page_block;
 }
 
 PageMaintenanceLimits small_layout()
@@ -50,7 +51,6 @@ std::shared_ptr<PageState> dense_page()
     auto page              = std::make_shared<PageState>();
     page->route_generation = 1;
     page->content_id       = 1;
-    page->right_sibling    = 99;
     page->overlays.push_back(run(1, {
                                         {"a", cell(1, std::string(30, 'a'))},
                                         {"b", cell(2, std::string(30, 'b'))},
@@ -65,7 +65,7 @@ TEST(PageMaintenance, ColdOverlayCoalescePreservesTombstoneAndDoesNotLoadBase)
 {
     auto page        = std::make_shared<PageState>();
     page->content_id = 9;
-    page->bases.push_back({.identity = 1, .max_slot = 2, .backing = cold_backing()});
+    page->bases.push_back({.identity = 1, .max_slot = 2, .page_block = cold_page_block()});
     page->overlays.push_back(run(1, {
                                         {"key", cell(2, "old")}
     }));
@@ -83,7 +83,7 @@ TEST(PageMaintenance, ColdOverlayCoalescePreservesTombstoneAndDoesNotLoadBase)
     ASSERT_EQ(result.page->overlays.size(), 1U);
     EXPECT_EQ(result.page->overlays[0]->find("key")->owner, tombstone);
     EXPECT_EQ(result.page->lookup("key").state, LogicalLookupState::kTombstone);
-    EXPECT_EQ(result.page->bases[0].backing, page->bases[0].backing);
+    EXPECT_EQ(result.page->bases[0].page_block, page->bases[0].page_block);
     EXPECT_EQ(result.page->content_id, 9U);
     EXPECT_EQ(result.page->representation_id, 7U);
     EXPECT_EQ(page->overlays.size(), 2U);
@@ -151,8 +151,8 @@ TEST(PageMaintenance, CoalesceBudgetFailureDoesNotPublishPartialOutput)
 TEST(PageMaintenance, ColdLayoutRequestsOneBaseWithoutInventingPageSize)
 {
     auto page = dense_page();
-    page->bases.push_back({.identity = 1, .backing = cold_backing()});
-    page->bases.push_back({.identity = 2, .backing = cold_backing()});
+    page->bases.push_back({.identity = 1, .page_block = cold_page_block()});
+    page->bases.push_back({.identity = 2, .page_block = cold_page_block()});
     auto layout = plan_leaf_layout(page, small_layout());
     EXPECT_TRUE(layout.status.ok());
     EXPECT_EQ(layout.readiness, MaintenanceReadiness::kNeedsBase);
@@ -189,14 +189,12 @@ TEST(PageMaintenance, ByteLayoutSplitsManyWaysWithoutCopyingValues)
         auto              after  = split.pages[i]->lookup(Slice(key));
         EXPECT_EQ(before.cell.owner, after.cell.owner);
         EXPECT_EQ(before.cell.value.data(), after.cell.value.data());
-        EXPECT_EQ(split.pages[i]->right_sibling, i == 3 ? 99U : 11 + i);
         for (size_t j = 0; j < split.pages.size(); ++j) {
             if (j != i) {
                 EXPECT_EQ(split.pages[j]->lookup(Slice(key)).state, LogicalLookupState::kMissing);
             }
         }
     }
-    EXPECT_EQ(page->right_sibling, 99U);
     EXPECT_EQ(page->overlays[0]->entries().size(), 4U);
 }
 
@@ -278,13 +276,11 @@ TEST(PageMaintenance, SplitTargetBudgetDoesNotRejectOnePageThatAlreadyFits)
 
 TEST(PageMaintenance, MergeRequiresSameParentAdjacentRangesAndHysteresis)
 {
-    auto left            = std::make_shared<PageState>();
-    auto right           = std::make_shared<PageState>();
-    left->range          = {.upper = "b"};
-    right->range         = {.lower = "b"};
-    left->right_sibling  = 2;
-    right->right_sibling = 8;
-    left->overlays       = {
+    auto left      = std::make_shared<PageState>();
+    auto right     = std::make_shared<PageState>();
+    left->range    = {.upper = "b"};
+    right->range   = {.lower = "b"};
+    left->overlays = {
         run(1, {{"a", cell(1, "x")}}
          )
     };
@@ -300,12 +296,51 @@ TEST(PageMaintenance, MergeRequiresSameParentAdjacentRangesAndHysteresis)
     ASSERT_NE(merged.page, nullptr);
     EXPECT_EQ(merged.page->lookup("a").cell.value.to_string(), "x");
     EXPECT_EQ(merged.page->lookup("b").cell.value.to_string(), "y");
-    EXPECT_EQ(merged.page->right_sibling, 8U);
     input.right_parent = 6;
     EXPECT_EQ(plan_leaf_merge(input, small_layout(), {1, 3, 3}, 100).status.code(), Code::kInvalidArgument);
-    input.right_parent  = 5;
-    left->right_sibling = 3;
+    input.right_parent = 5;
+    right->range.lower = "c";
     EXPECT_EQ(plan_leaf_merge(input, small_layout(), {1, 3, 3}, 100).status.code(), Code::kInvalidArgument);
+}
+
+TEST(PageMaintenance, LeafWithoutRecordsMergesAboveTheMergeTarget)
+{
+    const auto       limits   = small_layout();
+    constexpr size_t overhead = kFrameHeaderSize + kFrameTrailerSize;
+    EXPECT_TRUE(leaf_merge_fits(150, 180, limits));
+    EXPECT_FALSE(leaf_merge_fits(200, 200, limits));
+    EXPECT_FALSE(leaf_merge_fits(250, 180, limits));
+    EXPECT_FALSE(leaf_merge_fits(150, 220, limits));
+    EXPECT_TRUE(leaf_merge_fits(250, overhead, limits));
+    EXPECT_TRUE(leaf_merge_fits(overhead, 250, limits));
+    EXPECT_FALSE(leaf_merge_fits(overhead - 1, 250, limits));
+}
+
+TEST(PageMaintenance, FinalPageLayoutLeavesOutTombstonesThatEncodingDrops)
+{
+    auto page = std::make_shared<PageState>();
+    page->overlays.push_back(
+        run(1, {
+                   {"a", cell(1, "x")},
+                   {"b", cell(3, "", OpKind::kDelete)},
+                   {"c", cell(9, "", OpKind::kDelete)}
+    }));
+    auto limits     = small_layout();
+    limits.gc_floor = 5;
+    const auto size = [&](bool final_pages) {
+        detail::SplitWindowCursor cursor(page, limits, final_pages);
+        EXPECT_TRUE(cursor.advance_complete().ok());
+        EXPECT_TRUE(cursor.done());
+        EXPECT_EQ(cursor.layout().primary_bytes.size(), 1U);
+        EXPECT_EQ(cursor.layout().statistics.front().kv_count, 1U);
+        return cursor.layout().primary_bytes.front();
+    };
+    constexpr size_t tombstone = 1 + kCellHeaderSize + kLeafSlotSize;
+    const auto       logical   = size(false);
+    EXPECT_EQ(size(true), logical - tombstone);
+    limits.gc_floor = 9;
+    EXPECT_EQ(size(false), logical);
+    EXPECT_EQ(size(true), logical - (2 * tombstone));
 }
 
 TEST(PageMaintenance, MergeClipsHiddenBaseKeysBeforeCombiningRanges)
@@ -313,10 +348,9 @@ TEST(PageMaintenance, MergeClipsHiddenBaseKeysBeforeCombiningRanges)
     std::vector<leaf_entry> entries;
     entries.push_back({.key = "a", .cell = encode_cell_buf(1, OpKind::kPut, "left")});
     entries.push_back({.key = "b", .cell = encode_cell_buf(99, OpKind::kPut, "hidden")});
-    auto base           = std::shared_ptr<const LeafBase>(LeafBase::build(entries));
-    auto left           = std::make_shared<PageState>();
-    left->range         = {.upper = "b"};
-    left->right_sibling = 2;
+    auto base   = std::shared_ptr<const LeafBase>(LeafBase::build(entries));
+    auto left   = std::make_shared<PageState>();
+    left->range = {.upper = "b"};
     left->bases.push_back({.identity = 1, .resident = base});
     auto right   = std::make_shared<PageState>();
     right->range = {.lower = "b"};

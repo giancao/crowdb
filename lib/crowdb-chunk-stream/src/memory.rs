@@ -105,7 +105,7 @@ impl MemoryStreamStore {
         assert!(chunk_capacity > 0);
         Self {
             state: Arc::new(Mutex::new(MemoryState::default())),
-            chunk_capacity: FrameLayout::StreamGroupV2
+            chunk_capacity: FrameLayout::Extended
                 .physical_length(chunk_capacity)
                 .and_then(|length| {
                     length
@@ -468,11 +468,14 @@ impl StreamChunkStore for MemoryStreamStore {
             .images
             .iter()
             .flat_map(|image| image.data.iter().copied())
-            .take(15)
+            .take(crowdb_protocol::frame::FRAME_HEADER_PREFIX_BYTES)
             .collect();
-        let grouped = crowdb_protocol::frame::parse_header(&prefix)
-            .is_ok_and(|header| header.magic == crowdb_protocol::frame::FrameMagic::StreamV2)
-            && prefix.get(14) == Some(&1);
+        let grouped = crowdb_protocol::frame::frame_length_from_prefix(&prefix).is_ok()
+            && matches!(
+                crowdb_protocol::frame::FrameType::try_from(i32::from(prefix[2])),
+                Ok(frame_type) if crowdb_protocol::frame::is_stream_frame_type(frame_type)
+            )
+            && prefix[3] == crowdb_protocol::frame::FRAME_FLAG_EXTENDED;
         if crate::storage::validate_write_bounds(write, chunk.capacity)? != end as u64 {
             return Err(StreamError::InvalidRequest(
                 "image bytes differ from complete append end".into(),

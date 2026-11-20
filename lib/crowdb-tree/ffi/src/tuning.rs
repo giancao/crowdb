@@ -31,6 +31,11 @@ pub struct TreeTuningOptions {
     pub maintenance_metadata_bytes: usize,
     pub cache_max_pages: usize,
     pub memtable_flush_count: u32,
+    /// Lower bound on the persistent roots a Local page store keeps.
+    pub min_retained_roots: u32,
+    /// A root beyond that bound is retired by a commit once it is older than
+    /// this; `0` leaves the count as the only condition.
+    pub root_retention_duration_ms: u64,
 }
 
 impl Default for TreeTuningOptions {
@@ -63,6 +68,8 @@ impl Default for TreeTuningOptions {
             maintenance_metadata_bytes: raw.maintenance_metadata_bytes,
             cache_max_pages: raw.cache_max_pages,
             memtable_flush_count: raw.memtable_flush_count,
+            min_retained_roots: raw.min_retained_roots,
+            root_retention_duration_ms: raw.root_retention_duration_ms,
         }
     }
 }
@@ -96,6 +103,8 @@ impl TreeTuningOptions {
             maintenance_metadata_bytes: self.maintenance_metadata_bytes,
             cache_max_pages: self.cache_max_pages,
             memtable_flush_count: self.memtable_flush_count,
+            min_retained_roots: self.min_retained_roots,
+            root_retention_duration_ms: self.root_retention_duration_ms,
         }
     }
 }

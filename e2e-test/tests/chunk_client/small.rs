@@ -5,8 +5,8 @@ use super::stack::TestStack as E2eStack;
 use bytes::Bytes;
 use crowdb_chunk_client::{ChunkIoClient, ChunkIoWriter, SmallWritePolicy};
 use crowdb_protocol::chunkdb::rpc::{Chunk, ChunkState, ChunkType, Location, Strip};
-use crowdb_protocol::frame::MAX_FRAME_V2_PAYLOAD_BYTES;
-use crowdb_protocol::frame::{parse_frame, FrameMagic};
+use crowdb_protocol::frame::parse_frame;
+use crowdb_protocol::frame::MAX_FRAME_PAYLOAD_BYTES;
 use std::time::Duration;
 const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
@@ -23,9 +23,9 @@ fn policy() -> SmallWritePolicy {
         control_interval: Duration::from_millis(1),
         cooldown: Duration::from_millis(1),
         chunk_capacity: 2 * MIB as u64,
-        object_limit: MAX_FRAME_V2_PAYLOAD_BYTES,
+        object_limit: MAX_FRAME_PAYLOAD_BYTES,
         mirror_copies: 2,
-        ..SmallWritePolicy::new(crowdb_protocol::chunkdb::rpc::ChunkType::S3)
+        ..SmallWritePolicy::new(crowdb_protocol::chunkdb::rpc::ChunkType::S3Shared)
     }
 }
 
@@ -110,7 +110,7 @@ async fn cancelled_shared_object_keeps_pipeline_available() {
 #[ignore = "requires the owned release storage containers"]
 async fn small_write_rotates_strips_and_chunks_without_splitting_objects() {
     let mut configured = policy();
-    configured.chunk_type = ChunkType::IcebergTable;
+    configured.chunk_type = ChunkType::IcebergTableShared;
     let stack = E2eStack::start(configured).await;
     let first_group = write_full_small_strip(&stack.client, 3).await;
     let second_group = write_full_small_strip(&stack.client, 5).await;
@@ -125,8 +125,11 @@ async fn small_write_rotates_strips_and_chunks_without_splitting_objects() {
     assert_ne!(second.chunk_id, third.chunk_id);
     assert_eq!(third.offset, 0);
     let first_chunk = stack.query_chunk(&first).await;
-    assert_eq!(first_chunk.chunk_type, ChunkType::IcebergTable as i32);
-    assert_eq!(first_chunk.id.unwrap().high >> 56, ChunkType::IcebergTable as u64);
+    assert_eq!(first_chunk.chunk_type, ChunkType::IcebergTableShared as i32);
+    assert_eq!(
+        first_chunk.id.unwrap().high >> 56,
+        ChunkType::IcebergTableShared as u64
+    );
     assert_eq!(first_chunk.state, ChunkState::Sealed as i32);
     assert_eq!(first_chunk.strips.len(), 2);
     assert_eq!(first_chunk.acknowledged_cursor, 2 * MIB as u64);
@@ -138,8 +141,11 @@ async fn small_write_rotates_strips_and_chunks_without_splitting_objects() {
         assert_mirror_data(&stack, &first_chunk, location, data).await;
     }
     let third_chunk = stack.query_chunk(&third).await;
-    assert_eq!(third_chunk.chunk_type, ChunkType::IcebergTable as i32);
-    assert_eq!(third_chunk.id.unwrap().high >> 56, ChunkType::IcebergTable as u64);
+    assert_eq!(third_chunk.chunk_type, ChunkType::IcebergTableShared as i32);
+    assert_eq!(
+        third_chunk.id.unwrap().high >> 56,
+        ChunkType::IcebergTableShared as u64
+    );
     for (data, location) in &third_group {
         assert_mirror_data(&stack, &third_chunk, location, data).await;
     }
@@ -152,7 +158,7 @@ async fn small_write_rotates_strips_and_chunks_without_splitting_objects() {
 async fn write_full_small_strip(client: &ChunkIoClient, value: u8) -> Vec<(Bytes, Location)> {
     let mut frames = Vec::with_capacity(FRAMES_PER_MIB_STRIP);
     for _ in 0..FRAMES_PER_MIB_STRIP {
-        let payload = Bytes::from(vec![value; MAX_FRAME_V2_PAYLOAD_BYTES]);
+        let payload = Bytes::from(vec![value; MAX_FRAME_PAYLOAD_BYTES]);
         let location = write_object(client, payload.clone()).await;
         frames.push((payload, location));
     }
@@ -184,9 +190,13 @@ async fn assert_mirror_data(stack: &E2eStack, chunk: &Chunk, location: &Location
                 u32::try_from(location.length).unwrap(),
             )
             .await;
-        let frame = parse_frame(&actual, location.chunk_id.expect("location chunk"))
-            .expect("durable RepoSmall frame");
-        assert_eq!(frame.header.magic, FrameMagic::RepoSmallV2);
+        let chunk_id = location.chunk_id.expect("location chunk");
+        let frame = parse_frame(&actual, chunk_id).expect("durable shared-chunk frame");
+        // A frame carries the type of the chunk it is written to.
+        assert_eq!(
+            frame.header.frame_type,
+            crowdb_protocol::frame::chunk_frame_type(chunk_id).unwrap()
+        );
         assert_eq!(frame.payload, expected);
     }
 }

@@ -35,7 +35,9 @@ void ct_tree_tuning_default(ct_tree_tuning *out)
             .maintenance_max_steps       = defaults.execution.maintenance_max_steps,
             .maintenance_metadata_bytes  = defaults.execution.maintenance_metadata_bytes,
             .cache_max_pages             = defaults.execution.cache_max_pages,
-            .memtable_flush_count        = defaults.memtable_flush_count};
+            .memtable_flush_count        = defaults.memtable_flush_count,
+            .min_retained_roots          = defaults.min_retained_roots,
+            .root_retention_duration_ms  = defaults.root_retention_duration_ms};
 }
 
 Status crowdb::tree::validate_tree_execution(const TreeExecutionOptions &options) noexcept
@@ -67,6 +69,8 @@ Status crowdb::tree::configure_tree_tuning(const ct_tree_tuning *options, Config
     out->memtable_flush_entries                = options->memtable_flush_entries;
     out->max_memtable_count                    = options->max_memtable_count;
     out->memtable_flush_count                  = options->memtable_flush_count;
+    out->min_retained_roots                    = options->min_retained_roots;
+    out->root_retention_duration_ms            = options->root_retention_duration_ms;
     out->leaf_split_bytes                      = options->leaf_split_bytes;
     out->leaf_merge_bytes                      = options->leaf_merge_bytes;
     out->inner_max_keys                        = options->inner_max_keys;

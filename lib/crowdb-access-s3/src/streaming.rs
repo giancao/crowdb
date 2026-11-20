@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crowdb_protocol::chunkdb::rpc::Location;
 use crowdb_protocol::common::ChunkId;
-use crowdb_protocol::frame::FrameMagic;
+use crowdb_protocol::frame::FrameType;
 
 use crowdb_chunk_client::{ChunkIoWriter, FramedWriteBuffer};
 use crowdb_chunk_kv_client::ClientError;
@@ -366,7 +366,7 @@ fn prepare_native_owner(owner: &mut NativeFramedOwner) -> Result<(), PutOutcome>
             u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
         });
     owner
-        .prepare_frames(FrameMagic::RepoLargeV2, write_time_ms)
+        .prepare_frames(FrameType::S3Dedicated, write_time_ms)
         .map_err(|error| put_error(PutErrorCode::ChunkWrite, error))
 }
 

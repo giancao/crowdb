@@ -8,8 +8,8 @@ use crate::metrics::ReadFlowMetrics;
 use crate::{ReadError, ReadResult};
 use crowdb_protocol::chunkdb::rpc::Location;
 use crowdb_protocol::frame::{
-    parse_frame, parse_frame_views, ChunkLocation, FrameLayout, FrameMagic, FRAME_FOOTER_BYTES,
-    MAX_FRAME_BYTES,
+    is_repo_frame_type, parse_frame, parse_frame_views, ChunkLocation, FrameCodec, FrameLayout,
+    FRAME_FOOTER_BYTES, MAX_FRAME_BYTES,
 };
 use crowdb_rpc_ffi::OwnedPayload;
 use std::ops::Range;
@@ -22,12 +22,12 @@ struct FramedLocation {
 }
 
 pub(super) fn object_layout(location: &Location) -> ReadResult<FrameLayout> {
-    if FrameLayout::OrdinaryV2
+    if FrameLayout::Ordinary
         .physical_length(location.logical_length)
         .ok()
         == Some(location.length)
     {
-        return Ok(FrameLayout::OrdinaryV2);
+        return Ok(FrameLayout::Ordinary);
     }
     Err(ReadError::InvalidLocations(
         "framed location length is inconsistent".into(),
@@ -208,21 +208,24 @@ fn decode_framed_partial(
             .inc_by(u64::try_from(parse_started.elapsed().as_nanos()).unwrap_or(u64::MAX));
         let (header, physical_length) =
             parsed.map_err(|error| ReadError::DataLoss(format!("invalid chunk frame: {error}")))?;
-        if !matches!(header.magic, FrameMagic::RepoSmallV2 | FrameMagic::RepoLargeV2) {
+        if !is_repo_frame_type(header.frame_type)
+            || header.codec != FrameCodec::None
+            || header.clear_bytes != 0
+        {
             return Err(ReadError::DataLoss(
                 "framed location has unsupported frame kind".into(),
             ));
         }
-        if usize::from(header.payload_offset) != framed.geometry.header_bytes() {
+        if header.header_bytes() != framed.geometry.header_bytes() {
             return Err(ReadError::DataLoss(
                 "frame revision disagrees with location geometry".into(),
             ));
         }
         match magic {
-            Some(previous) if previous != header.magic => {
+            Some(previous) if previous != header.frame_type => {
                 return Err(ReadError::DataLoss("framed location mixes frame kinds".into()));
             }
-            None => magic = Some(header.magic),
+            None => magic = Some(header.frame_type),
             Some(_) => {}
         }
         if physical_length as u64 != frame_end - frame_start {
@@ -232,8 +235,8 @@ fn decode_framed_partial(
             .map_err(|_| ReadError::InvalidLocations("frame payload range overflows".into()))?;
         let payload_end = usize::try_from(wanted_end - frame_logical_start)
             .map_err(|_| ReadError::InvalidLocations("frame payload range overflows".into()))?;
-        let physical_payload_start = usize::from(header.payload_offset) + payload_start;
-        let physical_payload_end = usize::from(header.payload_offset) + payload_end;
+        let physical_payload_start = header.header_bytes() + payload_start;
+        let physical_payload_end = header.header_bytes() + payload_end;
         let mut logical_cursor = output_start;
         for view in slice_views(&views, physical_payload_start..physical_payload_end)? {
             let view_end = logical_cursor + view.len() as u64;

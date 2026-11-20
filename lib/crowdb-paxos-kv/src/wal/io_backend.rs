@@ -197,6 +197,23 @@ impl IoBackend {
         }
     }
 
+    /// Make a directory's entries durable: a created file, a rename or an
+    /// unlink is not durable until its directory is synced.
+    ///
+    /// # Errors
+    /// Returns IO error if the directory cannot be opened or synced.
+    pub async fn sync_dir(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        match self {
+            Self::MemBlock(_) => Ok(()),
+            Self::File | Self::Uring(_) | Self::BlockDevice(_) => {
+                let path = path.as_ref().to_path_buf();
+                tokio::task::spawn_blocking(move || std::fs::File::open(path)?.sync_all())
+                    .await
+                    .map_err(io::Error::other)?
+            }
+        }
+    }
+
     /// Remove a file.
     ///
     /// # Errors

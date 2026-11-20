@@ -6,9 +6,9 @@ namespace crowdb::tree
 {
 using namespace test_write;
 
-TEST(LocalCheckpoint, CancellationDrainsMetadataButFinishesAnAttemptedAnchor)
+TEST(LocalCheckpoint, CancellationDrainsMetadataButFinishesAnAttemptedCommitRecord)
 {
-    for (const size_t pause : {1U, 4U}) {
+    for (const size_t pause : {1U, 5U}) {
         TestCheckpoint test;
         ASSERT_TRUE(test.prepare().ok());
         test.store->defer_at = pause;
@@ -25,8 +25,8 @@ TEST(LocalCheckpoint, CancellationDrainsMetadataButFinishesAnAttemptedAnchor)
         test.store->finish();
         test.source.runtime->drain();
         EXPECT_EQ(done.stopped.load(), pause == 1 ? 1U : 0U);
-        EXPECT_EQ(done.values.load(), pause == 4 ? 1U : 0U);
-        EXPECT_EQ(test.registry->durable_coverage(), pause == 4 ? 10U : 0U);
+        EXPECT_EQ(done.values.load(), pause == 5 ? 1U : 0U);
+        EXPECT_EQ(test.registry->durable_coverage(), pause == 5 ? 10U : 0U);
         EXPECT_FALSE(test.registry->needs_recovery());
         EXPECT_EQ(test.source.credits.budget.snapshot().allocated[LoadCredits::kIo], 0U);
     }
@@ -34,7 +34,7 @@ TEST(LocalCheckpoint, CancellationDrainsMetadataButFinishesAnAttemptedAnchor)
 
 TEST(LocalCheckpoint, UnknownSubmissionRetainsBufferAndExtentsUntilLateCallback)
 {
-    for (const size_t unknown : {1U, 4U}) {
+    for (const size_t unknown : {1U, 5U}) {
         TestCheckpoint test;
         ASSERT_TRUE(test.prepare().ok());
         test.store->throw_at = unknown;
@@ -44,10 +44,10 @@ TEST(LocalCheckpoint, UnknownSubmissionRetainsBufferAndExtentsUntilLateCallback)
         test.source.runtime->drain();
         ASSERT_EQ(done.errors.load(), 1U);
         EXPECT_EQ(test.registry->durable_coverage(), 0U);
-        EXPECT_EQ(test.registry->needs_recovery(), unknown == 4);
+        EXPECT_EQ(test.registry->needs_recovery(), unknown == 5);
         test.operation.reset();
         test.source.operation.reset();
-        EXPECT_EQ(test.source.ledger->stats().protected_ranges, unknown == 1 ? 2U : 3U);
+        EXPECT_EQ(test.source.ledger->stats().protected_ranges, unknown == 1 ? 2U : 4U);
         EXPECT_EQ(test.source.credits.budget.snapshot().allocated[LoadCredits::kIo], 0U);
         auto duplicate = test.store->pending;
         test.store->finish();
@@ -57,7 +57,7 @@ TEST(LocalCheckpoint, UnknownSubmissionRetainsBufferAndExtentsUntilLateCallback)
         EXPECT_EQ(done.errors.load(), 1U);
         EXPECT_EQ(test.store->events.size(), unknown);
         EXPECT_EQ(test.source.credits.budget.snapshot().allocated[LoadCredits::kIo], 0U);
-        EXPECT_EQ(test.source.ledger->stats().protected_ranges, unknown == 1 ? 0U : 3U);
+        EXPECT_EQ(test.source.ledger->stats().protected_ranges, unknown == 1 ? 0U : 4U);
         test.registry.reset();
         test.source.ledger.reset();
         test.source.credits.seal();
@@ -104,14 +104,14 @@ TEST(LocalCheckpoint, ConcurrentCommitAndCoverageRegressionAreRejected)
     test.run(&regressed);
     EXPECT_EQ(regressed.errors.load(), 1U);
     EXPECT_EQ(test.registry->durable_coverage(), 10U);
-    EXPECT_EQ(test.store->events.size(), 5U);
+    EXPECT_EQ(test.store->events.size(), 6U);
 }
 
-TEST(LocalCheckpoint, AllocationFailureAfterAnchorKeepsRecoveryProtection)
+TEST(LocalCheckpoint, AllocationFailureAfterCommitRecordKeepsRecoveryProtection)
 {
     TestCheckpoint test;
     ASSERT_TRUE(test.prepare().ok());
-    test.store->defer_at = 4;
+    test.store->defer_at = 5;
     Completion done;
     auto       connected = stdexec::connect(test.operation->sender(), Receiver{.done = &done});
     stdexec::start(connected);
@@ -126,7 +126,7 @@ TEST(LocalCheckpoint, AllocationFailureAfterAnchorKeepsRecoveryProtection)
     EXPECT_EQ(done.status.code(), Code::kResourceExhausted);
     EXPECT_TRUE(test.registry->needs_recovery());
     EXPECT_EQ(test.registry->snapshot_sequence(), 0U);
-    EXPECT_EQ(test.source.ledger->stats().protected_ranges, 3U);
+    EXPECT_EQ(test.source.ledger->stats().protected_ranges, 4U);
     EXPECT_EQ(test.source.credits.budget.snapshot().allocated[LoadCredits::kIo], 0U);
     EXPECT_TRUE(retained_callback);
 }

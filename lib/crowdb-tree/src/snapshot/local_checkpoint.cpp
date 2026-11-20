@@ -69,10 +69,11 @@ std::optional<size_t> LocalCheckpointOperation::allocation_bound(size_t segments
     if (iu == 0 || segments > kMaxMappingSegments) {
         return {};
     }
-    const auto bytes = round_up_to_iu(segment_image_encoded_size(kMappingSegmentSize), iu);
+    const auto bytes =
+        round_up_to_iu(snapshot::metadata_framed_bytes(segment_image_encoded_size(kMappingSegmentSize)), iu);
     return AllocationBound(shared_allocation_bound<State>() + shared_allocation_bound<LocalCheckpointOperation>() +
                            ProtectedCheckpoint::allocation_bound() + shared_allocation_bound<State::Window>() +
-                           shared_allocation_bound<State::IoStep>())
+                           shared_allocation_bound<State::IoStep>() + shared_allocation_bound<LocalRootSet>())
         .add(std::max<uint64_t>(bytes, snapshot::superblock_slot_bytes(iu)))
         .add(std::bit_ceil(std::max<size_t>(4096, iu)) - 1)
         .add_product(3 * (segments + 1), sizeof(DirEntry) + sizeof(CheckpointMetadata::Segment))
@@ -119,33 +120,32 @@ void LocalCheckpointOperation::State::begin()
     const auto    &pages      = *image->pages;
     constexpr auto page_limit = kMappingSegmentSize * kMaxMappingSegments;
     if (pages.next_page_id > page_limit ||
-        (pages.backend_id != registry->ledger_->limits().backend_id && !pages.frames.empty()) ||
+        (pages.page_store_id != registry->ledger_->limits().page_store_id && !pages.frames.empty()) ||
         (pages.frames.empty() ? pages.root_page_id != kInvalidPageId : !pages.frames.contains(pages.root_page_id))) {
         finish(Status::invalid_argument());
         return;
     }
-    auto status = registry->begin(pages.coverage, pages.generation, &image->anchor.snapshot_seq);
+    auto status = registry->begin(pages.coverage, pages.generation, &commit_seq);
     if (!status.ok()) {
         finish(std::move(status));
         return;
     }
-    admitted            = true;
-    const auto sequence = registry->sequence_.load(std::memory_order_relaxed);
-    previous            = sequence == 0 ? nullptr : registry->anchors_[sequence % 2 == 0 ? 1 : 0];
-    iu                  = registry->ledger_->limits().iu_size;
-    segment_bytes       = round_up_to_iu(segment_image_encoded_size(kMappingSegmentSize), iu);
-    window = detail::reserved_shared<Window>(budget.bytes,
-                                             std::max<uint64_t>(segment_bytes, snapshot::superblock_slot_bytes(iu)),
-                                             std::bit_ceil(std::max<size_t>(4096, iu)), budget.bytes);
-    auto &anchor             = image->anchor;
-    anchor.magic             = snapshot::kAnchorMagic;
-    anchor.format_version    = snapshot::kFormatVersion;
-    anchor.root_page_id      = pages.root_page_id;
-    anchor.last_applied_slot = pages.coverage;
-    anchor.next_page_id      = pages.next_page_id;
-    anchor.segment_slots     = kMappingSegmentSize;
-    position                 = pages.frames.begin();
-    stage                    = Stage::Segment;
+    admitted = true;
+    previous = registry->latest();
+    iu       = registry->ledger_->limits().iu_size;
+    segment_bytes =
+        round_up_to_iu(snapshot::metadata_framed_bytes(segment_image_encoded_size(kMappingSegmentSize)), iu);
+    window     = detail::reserved_shared<Window>(budget.bytes,
+                                                 std::max<uint64_t>(segment_bytes, snapshot::superblock_slot_bytes(iu)),
+                                                 std::bit_ceil(std::max<size_t>(4096, iu)), budget.bytes);
+    auto &root = image->root;
+    root.snapshot_seq      = commit_seq;
+    root.root_page_id      = pages.root_page_id;
+    root.last_applied_slot = pages.coverage;
+    root.next_page_id      = pages.next_page_id;
+    root.segment_slots     = kMappingSegmentSize;
+    position               = pages.frames.begin();
+    stage                  = Stage::Segment;
     wake();
 }
 
@@ -154,16 +154,17 @@ void LocalCheckpointOperation::State::finish(Status status) noexcept
     if (lifecycle.exchange(3, std::memory_order_acq_rel) == 3) {
         return;
     }
-    const bool cancelled = !anchor_touched && stopped.load(std::memory_order_acquire);
+    const bool cancelled = !record_touched && stopped.load(std::memory_order_acquire);
     report.status        = cancelled ? Status::unavailable() : std::move(status);
     if (admitted) {
-        registry->finish(image, report.status.ok() && !unchanged);
+        registry->finish(roots, report.status.ok() && roots);
     }
     if (report.status.ok()) {
         report.checkpoint = unchanged ? std::move(previous) : std::move(image);
     }
     image.reset();
     previous.reset();
+    roots.reset();
     window.reset();
     reserved.owner.reset();
     store.reset();

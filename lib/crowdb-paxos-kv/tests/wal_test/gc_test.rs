@@ -111,6 +111,7 @@ async fn multi_disk_restart_preserves_index_and_election_state_across_gc() {
             1,
             replay.max_segment_id,
             std::mem::take(&mut replay.index),
+            &replay.pending_entries,
         )
         .await
         .unwrap();

@@ -18,7 +18,6 @@ use std::path::{Path, PathBuf};
 use crowdb_common::config::BaseConfig;
 
 use crate::wal::pipeline_backend::WalBlockAlignment;
-use crate::wal::record::WalRecordFormat;
 
 /// Paxos retry configuration (all fields static — bind at group
 /// creation).
@@ -70,7 +69,7 @@ impl Default for PaxosConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct ServerConfig {
-    /// static: number of crowdb-rpc I/O worker threads serving this process.
+    /// static: number of socket I/O workers per client or peer transport.
     #[serde(default = "default_rpc_workers")]
     pub rpc_workers: u32,
     /// static: per-layer graceful-shutdown timeout in milliseconds.
@@ -183,9 +182,6 @@ pub struct WalConfig {
     /// 4096 (default 4 KiB), 8192, 16384, 65536. Must be a power of
     /// two.
     pub wal_io_unit_bytes: usize,
-    /// static: record encoding format. `Auto` selects binary frames
-    /// (zero-copy) on all backends.
-    pub wal_record_format: WalRecordFormat,
     /// static: skip the durable `fdatasync` on every write batch.
     /// Records are still written to the segment file, but the flush is
     /// not durable. Unsafe for production — only for benchmark
@@ -233,7 +229,6 @@ impl Default for WalConfig {
             gc_tick_secs: 30,
             wal_aligned: false,
             wal_io_unit_bytes: WalBlockAlignment::DEFAULT_IO_UNIT_BYTES,
-            wal_record_format: WalRecordFormat::Auto,
             wal_skip_fsync: false,
         }
     }
@@ -466,10 +461,10 @@ pub struct PaxosKvConfig {
     /// `--wal-backend`.
     #[serde(skip)]
     pub wal_backend: String,
-    /// static: crowtree storage backend label. `#[serde(skip)]` — set
+    /// static: crowtree page store label. `#[serde(skip)]` — set
     /// from `--kv-backend`.
     #[serde(skip)]
-    pub crowtree_backend: String,
+    pub crowtree_store_kind: String,
     /// static: skip durable fdatasync. `#[serde(skip)]` — set from
     /// `--no-fsync`.
     #[serde(skip)]
@@ -540,8 +535,8 @@ impl BaseConfig for PaxosKvConfig {
         if self.wal_backend.is_empty() {
             self.wal_backend = "block-device".to_string();
         }
-        if self.crowtree_backend.is_empty() {
-            self.crowtree_backend = "block".to_string();
+        if self.crowtree_store_kind.is_empty() {
+            self.crowtree_store_kind = "block".to_string();
         }
         if self.log_dir.is_empty() {
             self.log_dir = "log".to_string();
@@ -570,7 +565,7 @@ impl Default for PaxosKvConfig {
             config_root: PathBuf::from("conf"),
             data_root: PathBuf::from("ctdata"),
             wal_backend: "block-device".to_string(),
-            crowtree_backend: "block".to_string(),
+            crowtree_store_kind: "block".to_string(),
             wal_skip_fsync: false,
             log_dir: "log".to_string(),
             node_root: None,

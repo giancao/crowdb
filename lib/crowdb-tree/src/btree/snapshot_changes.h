@@ -43,16 +43,15 @@ class SnapshotChangeEffects
     return SnapshotChangeEffects(left) | SnapshotChangeEffects(right);
 }
 
-// Compact logical identities never own a PublishedPage, source or value buffer.
+// Compact logical identities never own a PageEntry, source or value buffer.
 struct SnapshotPageIdentity
 {
     PageKeyRange range{};
-    uint64_t     content       = 0;
-    uint64_t     route         = 0;
-    uint64_t     revision      = 0;
-    uint64_t     right_sibling = UINT64_MAX;
-    uint32_t     level         = 0;
-    bool         present       = false;
+    uint64_t     content  = 0;
+    uint64_t     route    = 0;
+    uint64_t     revision = 0;
+    uint32_t     level    = 0;
+    bool         present  = false;
 };
 
 struct SnapshotPageChange

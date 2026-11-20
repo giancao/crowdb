@@ -447,7 +447,11 @@ async fn trim_hides_prefix_before_reclaiming_complete_chunks() {
     let first = stream.append(&[Bytes::from_static(b"abcd")]).await.unwrap();
     stream.append(&[Bytes::from_static(b"ef")]).await.unwrap();
 
-    assert_eq!(stream.trim_prefix(4).await.unwrap(), 51);
+    assert_eq!(
+        stream.trim_prefix(4).await.unwrap(),
+        4 + (crowdb_protocol::frame::FRAME_EXTENDED_HEADER_BYTES + crowdb_protocol::frame::FRAME_FOOTER_BYTES)
+            as u64
+    );
     assert!(store.is_released(first.chunk_id.unwrap()).await);
     assert!(matches!(
         stream.read_at(0, 1).await,

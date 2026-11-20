@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 use super::{ct_future, ct_tree};
-use std::ffi::c_void;
+use std::ffi::{c_int, c_void};
 
 #[repr(C)]
 #[derive(Default)]
@@ -42,6 +42,7 @@ pub struct ct_checkpoint_result_v1 {
 
 extern "C" {
     pub fn ct_durable_coverage(tree: *mut ct_tree) -> u64;
+    pub fn ct_oldest_retained_coverage(tree: *mut ct_tree, out_coverage: *mut u64) -> c_int;
     pub fn ct_flushes_since_persistent(tree: *mut ct_tree) -> u64;
     pub fn ct_bind_flush_threshold(
         tree: *mut ct_tree,

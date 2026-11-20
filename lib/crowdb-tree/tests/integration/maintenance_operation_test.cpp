@@ -76,7 +76,7 @@ std::shared_ptr<InstallRecord> record()
     return std::make_shared<InstallRecord>(InstallToken{.generation = 1, .batch = 0, .range = 0, .sequence = 0});
 }
 
-std::shared_ptr<PublishedPage> leaf(size_t count, size_t start = 0)
+std::shared_ptr<PageEntry> leaf(size_t count, size_t start = 0)
 {
     OverlayBuilder builder({});
     for (size_t i = start; i < start + count; ++i) {
@@ -87,7 +87,7 @@ std::shared_ptr<PublishedPage> leaf(size_t count, size_t start = 0)
     EXPECT_TRUE(builder.finish(1, &run).ok());
     auto logical = std::make_shared<PageState>();
     logical->overlays.push_back(std::move(run));
-    auto page                     = std::make_shared<PublishedPage>();
+    auto page                     = std::make_shared<PageEntry>();
     page->leaf                    = std::move(logical);
     page->metrics.dirty           = true;
     page->metrics.overlay_runs    = 1;
@@ -104,7 +104,7 @@ std::pair<Status, uint64_t> maintain(FlushBatch::Maintenance &callback, Publicat
     return terminal.get();
 }
 
-std::shared_ptr<const PublishedPage> route(const PublishedTreeState &view, const std::string &key)
+std::shared_ptr<const PageEntry> route(const TreeRoot &view, const std::string &key)
 {
     auto page = view.mapping.get(view.root_page_id);
     for (size_t depth = 0; depth < 64 && page && page->inner; ++depth) {
@@ -124,14 +124,13 @@ TEST(PageMaintenanceOperation, FreshFactoriesContinuePastThePreviousBoundedWindo
     auto                   left_state  = std::make_shared<PageState>(*left->leaf);
     auto                   right_state = std::make_shared<PageState>(*right->leaf);
     left_state->range.upper            = OwnedKey("1001");
-    left_state->right_sibling          = 1;
     right_state->range.lower           = OwnedKey("1001");
     left->leaf                         = left_state;
     right->leaf                        = right_state;
     auto inner                         = std::make_shared<InnerPageState>();
     inner->children                    = {0, 1};
     inner->separators.emplace_back("1001");
-    auto root          = std::make_shared<PublishedPage>();
+    auto root          = std::make_shared<PageEntry>();
     root->level        = 1;
     root->inner        = inner;
     root->metrics.leaf = false;
@@ -335,7 +334,7 @@ TEST(PageMaintenanceOperation, SingleWorkerFlushSplitsClipsRunsAndPreservesOldVi
 {
     SourceAdmission        sources;
     PublicationCoordinator publisher;
-    auto                   initial = std::make_shared<PublishedPage>();
+    auto                   initial = std::make_shared<PageEntry>();
     initial->leaf                  = std::make_shared<PageState>();
     auto       catalog             = std::make_shared<PublishedSources>();
     const auto source_view         = sources.catalog();
@@ -396,7 +395,6 @@ TEST(PageMaintenanceOperation, IdleMaintenanceMergesExactSiblingsAndKeepsOldRoot
     auto                   right        = leaf(1, 1);
     auto                   left_logical = std::make_shared<PageState>(*left->leaf);
     left_logical->range.upper           = "1001";
-    left_logical->right_sibling         = 1;
     left->leaf                          = left_logical;
     auto right_logical                  = std::make_shared<PageState>(*right->leaf);
     right_logical->range.lower          = "1001";
@@ -404,7 +402,7 @@ TEST(PageMaintenanceOperation, IdleMaintenanceMergesExactSiblingsAndKeepsOldRoot
     auto inner                          = std::make_shared<InnerPageState>();
     inner->children                     = {0, 1};
     inner->separators                   = {"1001"};
-    auto parent                         = std::make_shared<PublishedPage>();
+    auto parent                         = std::make_shared<PageEntry>();
     parent->level                       = 1;
     parent->inner                       = inner;
     parent->metrics.leaf                = false;
@@ -438,6 +436,68 @@ TEST(PageMaintenanceOperation, IdleMaintenanceMergesExactSiblingsAndKeepsOldRoot
     EXPECT_EQ(counters[static_cast<size_t>(TreeWorkCounter::MergeOperations)], 1U);
     EXPECT_EQ(counters[static_cast<size_t>(TreeWorkCounter::MergeInputPages)], 2U);
     EXPECT_EQ(counters[static_cast<size_t>(TreeWorkCounter::MergeOutputPages)], 1U);
+}
+
+TEST(PageMaintenanceOperation, SmallLastChildMergesIntoItsLeftNeighborAndLeavesTheOtherLeafUntouched)
+{
+    PublicationCoordinator publisher;
+    const auto             sized = [](size_t index, size_t bytes, PageKeyRange range) {
+        auto page                              = leaf(1, index);
+        auto logical                           = std::make_shared<PageState>(*page->leaf);
+        logical->range                         = std::move(range);
+        logical->route_generation              = 1;
+        logical->content_id                    = 1;
+        page->leaf                             = std::move(logical);
+        page->metrics.page_size_known          = true;
+        page->metrics.page_size_bytes          = bytes;
+        page->metrics.page_size_estimate_bytes = bytes;
+        page->metrics.kv_known                 = true;
+        page->metrics.kv_count                 = 1;
+        page->metrics.kv_bytes                 = 20;
+        page->metrics.key_bytes                = 4;
+        return page;
+    };
+    // Only the last child is small. Its pair belongs to the middle leaf,
+    // which no collection condition selects on its own.
+    auto first           = sized(0, 300, {.upper = "1001"});
+    auto middle          = sized(1, 260, {.lower = "1001", .upper = "1002"});
+    auto small           = sized(2, 150, {.lower = "1002"});
+    auto inner           = std::make_shared<InnerPageState>();
+    inner->children      = {0, 1, 2};
+    inner->separators    = {"1001", "1002"};
+    auto parent          = std::make_shared<PageEntry>();
+    parent->level        = 1;
+    parent->inner        = inner;
+    parent->metrics.leaf = false;
+    ASSERT_TRUE(publish(publisher,
+                        {
+                            .record       = record(),
+                            .pages        = {{.page_id = 0, .expected = {}, .replacement = first},
+                                             {.page_id = 1, .expected = {}, .replacement = middle},
+                                             {.page_id = 2, .expected = {}, .replacement = small},
+                                             {.page_id = 3, .expected = {}, .replacement = parent}},
+                            .root_page_id = 3
+    })
+                    .ok());
+    detail::FlushRuntime runtime(1, 8);
+    auto                 lane = std::make_shared<detail::FlushRuntime::Lane>(8);
+    MaintenanceCredits   credits;
+    auto                 options                  = credits.options();
+    options.publication.pages.target_page_bytes   = 400;
+    options.publication.pages.merge_trigger_bytes = 256;
+    options.publication.pages.merge_target_bytes  = 350;
+    auto callback                                 = make_page_maintenance(publisher, runtime, lane, options);
+    EXPECT_TRUE(maintain(callback, publisher).first.ok());
+    runtime.drain();
+    const auto after = publisher.capture();
+    EXPECT_EQ(after->stats.leaf_pages, 2U);
+    EXPECT_EQ(after->mapping.get(0), first);
+    EXPECT_EQ(after->mapping.get(2), nullptr);
+    EXPECT_EQ(after->mapping.get(3)->inner->children, (InnerPageState::Children{0, 1}));
+    EXPECT_EQ(route(*after, "1002"), after->mapping.get(1));
+    EXPECT_EQ(after->mapping.get(1)->leaf->lookup("1002").cell.owner, small->leaf->lookup("1002").cell.owner);
+    const auto counters = publisher.work_metrics()->counters.snapshot()[static_cast<size_t>(TreeWorkCause::Flush)];
+    EXPECT_EQ(counters[static_cast<size_t>(TreeWorkCounter::MergeOperations)], 1U);
 }
 
 TEST(PageMaintenanceOperation, CommittedCoalesceCountsInputOutputWhileOldReadersKeepPayload)
@@ -512,12 +572,12 @@ TEST(PageMaintenanceOperation, SmallStepBudgetMakesProgressAcrossIdleInvocations
 TEST(PageMaintenanceOperation, ColdBaseDefersWithoutChangingTheLogicalPage)
 {
     PublicationCoordinator publisher;
-    auto                   page    = leaf(1);
-    auto                   logical = std::make_shared<PageState>(*page->leaf);
-    auto                   backing = std::make_shared<BackingRef>();
-    backing->length                = 4096;
-    backing->owner                 = std::make_shared<int>(1);
-    logical->bases.push_back({.identity = 1, .backing = backing});
+    auto                   page       = leaf(1);
+    auto                   logical    = std::make_shared<PageState>(*page->leaf);
+    auto                   page_block = std::make_shared<PageBlockRef>();
+    page_block->length                = 4096;
+    page_block->owner                 = std::make_shared<int>(1);
+    logical->bases.push_back({.identity = 1, .page_block = page_block});
     page->leaf = logical;
     ASSERT_TRUE(
         publish(publisher,
@@ -544,7 +604,7 @@ TEST(PageMaintenanceOperation, EmptyTreeAndCorruptRoutingReturnErrors)
     MaintenanceCredits     credits;
     auto                   callback = make_page_maintenance(publisher, runtime, lane, credits.options());
     EXPECT_EQ(maintain(callback, publisher).first.code(), Code::kInvalidArgument);
-    auto invalid          = std::make_shared<PublishedPage>();
+    auto invalid          = std::make_shared<PageEntry>();
     invalid->level        = 1;
     invalid->inner        = std::make_shared<InnerPageState>();
     invalid->metrics.leaf = false;

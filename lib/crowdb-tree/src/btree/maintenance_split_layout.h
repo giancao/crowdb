@@ -26,7 +26,10 @@ struct SplitWindowLayout
 class SplitWindowCursor
 {
   public:
-    SplitWindowCursor(std::shared_ptr<const PageState> page, const PageMaintenanceLimits &limits);
+    // final_pages: every output is encoded in this round with limits.gc_floor,
+    // so tombstones that encoding drops are left out of sizes and boundaries.
+    SplitWindowCursor(std::shared_ptr<const PageState> page, const PageMaintenanceLimits &limits,
+                      bool final_pages = false);
     Status advance();
     // A work/output window yields without ending the complete flush layout.
     Status advance_complete();
@@ -59,12 +62,13 @@ class SplitWindowCursor
     size_t                           separator_bytes_ = 0;
     size_t                           entries_         = 0;
     bool                             done_            = false;
+    bool                             final_pages_     = false;
 };
 
 Status plan_split_window(const std::shared_ptr<const PageState> &page, const PageMaintenanceLimits &limits,
                          SplitWindowLayout *layout, MaintenancePublicationResult *result);
-MaintenancePublicationResult build_split_layout_publication(std::shared_ptr<const PublishedTreeState> view,
-                                                            uint64_t leaf_pid, std::shared_ptr<InstallRecord> record,
+MaintenancePublicationResult build_split_layout_publication(std::shared_ptr<const TreeRoot> view, uint64_t leaf_pid,
+                                                            std::shared_ptr<InstallRecord>       record,
                                                             const MaintenancePublicationOptions &options,
                                                             const SplitWindowLayout             &layout);
 } // namespace crowdb::tree::detail

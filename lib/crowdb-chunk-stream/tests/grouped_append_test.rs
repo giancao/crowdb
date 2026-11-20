@@ -8,7 +8,7 @@ use crowdb_chunk_stream::{
     memory::MemoryStreamStore, ChunkStream, StreamConfig, StreamName, StreamPurpose, StreamRecord,
     StreamRecordState,
 };
-use crowdb_protocol::frame::{FrameLayout, MAX_FRAME_GROUP_PAYLOAD_BYTES};
+use crowdb_protocol::frame::{FrameLayout, MAX_FRAME_EXTENDED_PAYLOAD_BYTES};
 
 #[tokio::test]
 async fn every_append_has_one_location_and_subranges_read_only_intersecting_frames() {
@@ -35,8 +35,8 @@ async fn every_append_has_one_location_and_subranges_read_only_intersecting_fram
     .unwrap();
     let sizes = [
         1,
-        MAX_FRAME_GROUP_PAYLOAD_BYTES,
-        MAX_FRAME_GROUP_PAYLOAD_BYTES + 1,
+        MAX_FRAME_EXTENDED_PAYLOAD_BYTES,
+        MAX_FRAME_EXTENDED_PAYLOAD_BYTES + 1,
         1024 * 1024,
         4 * 1024 * 1024,
     ];
@@ -50,7 +50,7 @@ async fn every_append_has_one_location_and_subranges_read_only_intersecting_fram
         let range = stream.append(std::slice::from_ref(&payload)).await.unwrap();
         stream.checkpoint().await.unwrap();
         let snapshot = store.load_tail_for_tests(name).await.unwrap().unwrap();
-        physical += FrameLayout::StreamGroupV2.physical_length(size as u64).unwrap();
+        physical += FrameLayout::Extended.physical_length(size as u64).unwrap();
         assert_eq!(snapshot.index().physical_end(), physical);
         assert_eq!(stream.metrics().physical_append_bytes, physical);
         for offset in [0, size / 2, size - 1] {
@@ -60,13 +60,13 @@ async fn every_append_has_one_location_and_subranges_read_only_intersecting_fram
                 stream.read_at(range.begin + offset as u64, count).await.unwrap(),
                 payload.slice(offset..offset + count)
             );
-            let frames = (offset + count - 1) / MAX_FRAME_GROUP_PAYLOAD_BYTES
-                - offset / MAX_FRAME_GROUP_PAYLOAD_BYTES
+            let frames = (offset + count - 1) / MAX_FRAME_EXTENDED_PAYLOAD_BYTES
+                - offset / MAX_FRAME_EXTENDED_PAYLOAD_BYTES
                 + 1;
             assert_eq!(stream.metrics().physical_read_requests - before, frames as u64);
         }
-        if size > MAX_FRAME_GROUP_PAYLOAD_BYTES {
-            let offset = MAX_FRAME_GROUP_PAYLOAD_BYTES - 3;
+        if size > MAX_FRAME_EXTENDED_PAYLOAD_BYTES {
+            let offset = MAX_FRAME_EXTENDED_PAYLOAD_BYTES - 3;
             let count = (size - offset).min(13);
             assert_eq!(
                 stream.read_at(range.begin + offset as u64, count).await.unwrap(),

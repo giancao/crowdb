@@ -3,9 +3,30 @@
 #include "logical_page.h"
 #include "tree_state_reconcile.h"
 
+#include <algorithm>
+
 namespace crowdb::tree
 {
-Status TreeStateReconciliation::step_ledger(size_t max_slots, const PublishedTreeState &current,
+namespace
+{
+// A cold parent keeps its pair through the ledger's parent invalidation.
+bool adjacent_children(const PageEntry &parent, const PageState &left, uint64_t left_pid, uint64_t right_pid)
+{
+    if (!parent.inner) {
+        return true;
+    }
+    const auto  &inner = *parent.inner;
+    const size_t child = left.range.lower.has_value()
+                           ? static_cast<size_t>(
+                                 std::upper_bound(inner.separators.begin(), inner.separators.end(), *left.range.lower) -
+                                 inner.separators.begin())
+                           : 0;
+    return child + 1 < inner.children.size() && inner.children[child] == left_pid &&
+           inner.children[child + 1] == right_pid;
+}
+} // namespace
+
+Status TreeStateReconciliation::step_ledger(size_t max_slots, const TreeRoot &current,
                                             const CheckpointPendingMetrics &pending, const MergePairMetrics &merge)
 {
     if (view_.get() != &current) {
@@ -31,7 +52,7 @@ Status TreeStateReconciliation::step_ledger(size_t max_slots, const PublishedTre
     return result;
 }
 
-void TreeStateReconciliation::inspect_membership(uint64_t pid, const PublishedPage &page)
+void TreeStateReconciliation::inspect_membership(uint64_t pid, const PageEntry &page)
 {
     pending_pages_ += static_cast<uint64_t>(pending_->contains(pid));
     if (page.metrics.merge_candidate != merge_->contains_page(pid) || page.merge_outgoing != merge_->pair(pid)) {
@@ -45,7 +66,7 @@ void TreeStateReconciliation::inspect_membership(uint64_t pid, const PublishedPa
     const auto  right  = view_->mapping.get(pair.right);
     const auto  parent = view_->mapping.get(pair.parent);
     if (pair.left != pid || !page.leaf || !right || !right->leaf || !parent || parent->level == 0 ||
-        page.leaf->right_sibling != pair.right || page.leaf->content_id != pair.left_content ||
+        !adjacent_children(*parent, *page.leaf, pid, pair.right) || page.leaf->content_id != pair.left_content ||
         right->leaf->content_id != pair.right_content || page.leaf->route_generation != pair.left_route ||
         right->leaf->route_generation != pair.right_route || page.metrics.split_candidate ||
         right->metrics.split_candidate) {

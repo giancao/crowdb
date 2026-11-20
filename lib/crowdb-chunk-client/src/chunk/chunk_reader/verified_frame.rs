@@ -11,7 +11,7 @@ use bytes::Bytes;
 use crowdb_protocol::chunkdb::rpc::ChunkState;
 use crowdb_protocol::diskdb::rpc::Segment;
 use crowdb_protocol::frame::{
-    parse_frame, FrameMagic, FRAME_FOOTER_BYTES, FRAME_HEADER_PREFIX_BYTES, MAX_FRAME_BYTES,
+    parse_frame, FrameType, FRAME_FOOTER_BYTES, FRAME_HEADER_PREFIX_BYTES, MAX_FRAME_BYTES,
 };
 use std::time::Instant;
 
@@ -24,7 +24,7 @@ impl ChunkReader {
         chunk_id: ChunkId,
         offset: u64,
         length: u64,
-        magic: FrameMagic,
+        magic: FrameType,
     ) -> ReadResult<Bytes> {
         self.read_verified_frame_bounded(chunk_id, offset, length, magic, None)
             .await
@@ -52,7 +52,8 @@ impl ChunkReader {
             chunk_id,
             offset,
             length,
-            FrameMagic::StreamV2,
+            crowdb_protocol::frame::chunk_frame_type(chunk_id)
+                .map_err(|error| ReadError::InvalidLocations(error.to_string()))?,
             Some(synchronized_end),
         )
         .await
@@ -67,7 +68,7 @@ impl ChunkReader {
         chunk_id: ChunkId,
         frame_offset: u64,
         frame_length: u64,
-        expected_magic: FrameMagic,
+        expected_magic: FrameType,
         synchronized_end: Option<u64>,
     ) -> ReadResult<Bytes> {
         if frame_length < (FRAME_HEADER_PREFIX_BYTES + FRAME_FOOTER_BYTES) as u64
@@ -184,7 +185,7 @@ impl ChunkReader {
             self.flow_metrics.frame_decode_wait_ns.inc_by(parse_ns);
             self.flow_metrics.frame_parse_wait_ns.inc_by(parse_ns);
             match parsed_frame {
-                Ok(frame) if frame.header.magic == expected_magic => {
+                Ok(frame) if frame.header.frame_type == expected_magic => {
                     if !layout.usable() {
                         layout.invalidate();
                         tracing::warn!(
@@ -214,7 +215,7 @@ impl ChunkReader {
                         frame_length,
                         attempt,
                         expected_magic = ?expected_magic,
-                        actual_magic = ?frame.header.magic,
+                        actual_magic = ?frame.header.frame_type,
                         "verified frame kind disagrees with its location"
                     );
                     return Err(ReadError::DataLoss(

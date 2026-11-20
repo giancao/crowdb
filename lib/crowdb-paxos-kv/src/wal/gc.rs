@@ -110,7 +110,8 @@ pub async fn run_gc_with_watermark(wal: &WalEngine, gc_slot: u64) -> io::Result<
         .map(|(_, id)| id);
     let eligible: Vec<(u64, usize, std::path::PathBuf)> = segments
         .iter()
-        .filter(|meta| meta.max_slot > 0 && meta.max_slot < gc_slot)
+        // A sealed segment without records holds nothing to retain.
+        .filter(|meta| meta.record_count == 0 || (meta.max_slot > 0 && meta.max_slot < gc_slot))
         .filter(|meta| Some(meta.segment_id) != term_segment && Some(meta.segment_id) != vote_segment)
         .map(|meta| {
             let dir = &disk_paths[meta.disk_idx];
@@ -123,26 +124,50 @@ pub async fn run_gc_with_watermark(wal: &WalEngine, gc_slot: u64) -> io::Result<
     // Check min_retention.
     // For V1, skip retention check (it requires file mtime which SimDisk doesn't have).
 
-    for (seg_id, disk_idx, path) in &eligible {
-        match backend.unlink(path).await {
-            Ok(()) => {
-                wal.index().remove_segment(*disk_idx, *seg_id);
-                unlinked += 1;
-                debug!(g = wal.group_id(), segment_id = seg_id, "gc: unlinked segment");
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                // Already gone — clean up index.
-                wal.index().remove_segment(*disk_idx, *seg_id);
-            }
-            Err(e) => {
-                warn!(
-                    g = wal.group_id(),
-                    segment_id = seg_id,
-                    error = %e,
-                    "gc: failed to unlink segment"
-                );
+    // Record the removal in each disk's segment metadata before any file
+    // goes away: a sealed segment whose file is missing without that record
+    // is a lost segment at the next replay.
+    for disk in 0..disk_paths.len() {
+        let ids: Vec<u64> = eligible
+            .iter()
+            .filter(|(_, disk_idx, _)| *disk_idx == disk)
+            .map(|(seg_id, _, _)| *seg_id)
+            .collect();
+        if ids.is_empty() {
+            continue;
+        }
+        if let Err(e) = wal.record_removed(disk, ids.clone()).await {
+            warn!(g = wal.group_id(), disk, error = %e, "gc: failed to record segment removal");
+            continue;
+        }
+        let mut gone = Vec::with_capacity(ids.len());
+        for (seg_id, disk_idx, path) in eligible.iter().filter(|(_, disk_idx, _)| *disk_idx == disk) {
+            match backend.unlink(path).await {
+                Ok(()) => {
+                    wal.index().remove_segment(*disk_idx, *seg_id);
+                    unlinked += 1;
+                    gone.push(*seg_id);
+                    debug!(g = wal.group_id(), segment_id = seg_id, "gc: unlinked segment");
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    // Already gone — clean up index.
+                    wal.index().remove_segment(*disk_idx, *seg_id);
+                    gone.push(*seg_id);
+                }
+                Err(e) => {
+                    // The removal is recorded: the segment is no longer
+                    // replayed and the next start finishes the unlink.
+                    wal.index().remove_segment(*disk_idx, *seg_id);
+                    warn!(
+                        g = wal.group_id(),
+                        segment_id = seg_id,
+                        error = %e,
+                        "gc: failed to unlink segment"
+                    );
+                }
             }
         }
+        wal.notify_unlinked(disk, gone);
     }
 
     if unlinked > 0 {

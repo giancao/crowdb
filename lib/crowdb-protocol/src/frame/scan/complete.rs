@@ -6,7 +6,7 @@ use sha2::Digest;
 use super::{
     frame_error, FramePrefixScanner, FrameScanError, FrameScanMode, PendingGroup, ScannedFrameExtent,
 };
-use crate::frame::{parse_frame, AppendGroupValidator, FrameError, FrameLayout, FrameMagic, FrameRole};
+use crate::frame::{parse_frame, AppendGroupValidator, FrameError, FrameExtension, FrameLayout, FrameType};
 
 impl FramePrefixScanner {
     pub(super) fn accept_scan_frame(
@@ -17,16 +17,21 @@ impl FramePrefixScanner {
         let frame = parse_frame(bytes, self.config.chunk_id).map_err(|error| frame_error(offset, error))?;
         self.frames_parsed += 1;
         if self.config.mode == FrameScanMode::Ordinary {
-            if frame.role != FrameRole::Ordinary || frame.header.magic == FrameMagic::StreamV2 {
-                return Err(frame_error(offset, FrameError::InvalidRole));
+            if frame.header.extension != FrameExtension::None || frame.header.frame_type == FrameType::Stream
+            {
+                return Err(frame_error(offset, FrameError::InvalidExtension));
             }
             self.hash.update(bytes);
             return self
-                .complete_scan_extent(offset, frame.physical_length as u64, frame.payload.len() as u64)
+                .complete_scan_extent(
+                    offset,
+                    frame.physical_length as u64,
+                    frame.header.decoded_bytes() as u64,
+                )
                 .map(Some);
         }
-        if frame.header.magic != FrameMagic::StreamV2 {
-            return Err(frame_error(offset, FrameError::InvalidRole));
+        if !crate::frame::is_stream_frame_type(frame.header.frame_type) {
+            return Err(frame_error(offset, FrameError::InvalidExtension));
         }
         if let Some(group) = &mut self.group {
             group
@@ -35,10 +40,14 @@ impl FramePrefixScanner {
                 .map_err(|error| frame_error(offset, error))?;
             group.hash.update(bytes);
         } else {
-            let FrameRole::Head { logical_length, .. } = frame.role else {
+            let FrameExtension::First {
+                total_bytes: logical_length,
+                ..
+            } = frame.header.extension
+            else {
                 return Err(frame_error(offset, FrameError::InvalidGroup));
             };
-            let physical_length = FrameLayout::StreamGroupV2
+            let physical_length = FrameLayout::Extended
                 .physical_length(logical_length)
                 .map_err(|error| frame_error(offset, error))?;
             if logical_length > self.config.max_append_bytes

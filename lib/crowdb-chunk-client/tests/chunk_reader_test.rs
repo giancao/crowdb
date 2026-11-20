@@ -22,7 +22,7 @@ use crowdb_protocol::chunkdb::rpc::{
 };
 use crowdb_protocol::common::{ChunkId, DiskId};
 use crowdb_protocol::diskdb::rpc::Segment;
-use crowdb_protocol::frame::{encode_frame, FrameMagic, MAX_FRAME_BYTES, MAX_FRAME_V2_PAYLOAD_BYTES};
+use crowdb_protocol::frame::{encode_frame, FrameType, MAX_FRAME_BYTES, MAX_FRAME_PAYLOAD_BYTES};
 use tokio::sync::{Notify, Semaphore};
 
 const KIB: usize = 1024;
@@ -436,6 +436,7 @@ async fn object_reader_discards_bytes_from_an_expired_layout() {
         chunk_id: Some(id),
         length: 4,
         logical_length: 4,
+        padding_length: 0,
         ..Location::default()
     };
     assert_eq!(
@@ -448,10 +449,13 @@ async fn object_reader_discards_bytes_from_an_expired_layout() {
 
 #[tokio::test]
 async fn framed_read_stream_keeps_whole_frame_under_small_window_setting() {
-    let id = ChunkId { high: 13, low: 37 };
+    let id = ChunkId {
+        high: (5 << 56) + 13,
+        low: 37,
+    };
     let segment = segment(1);
     let payload = b"abcdefghij";
-    let frame = Bytes::from(encode_frame(FrameMagic::RepoLargeV2, id, payload, 1).unwrap());
+    let frame = Bytes::from(encode_frame(FrameType::S3Dedicated, id, payload, 1).unwrap());
     let chunk = Chunk {
         id: Some(id),
         state: ChunkState::Sealed as i32,
@@ -496,6 +500,7 @@ async fn framed_read_stream_keeps_whole_frame_under_small_window_setting() {
         chunk_id: Some(id),
         length: frame.len() as u64,
         logical_length: payload.len() as u64,
+        padding_length: 0,
         ..Location::default()
     };
     let mut stream = reader.read_stream(&[location]).unwrap();
@@ -512,18 +517,22 @@ async fn framed_read_stream_keeps_whole_frame_under_small_window_setting() {
 
 #[tokio::test]
 async fn read_stream_selects_only_locations_overlapping_each_window() {
-    let id = ChunkId { high: 19, low: 41 };
+    let id = ChunkId {
+        high: (5 << 56) + 19,
+        low: 41,
+    };
     let segment = segment(1);
     let mut physical = Vec::new();
     let mut locations = Vec::new();
     for (index, payload) in [b"abcd", b"efgh", b"ijkl"].into_iter().enumerate() {
-        let frame = encode_frame(FrameMagic::RepoLargeV2, id, payload, 1).unwrap();
+        let frame = encode_frame(FrameType::S3Dedicated, id, payload, 1).unwrap();
         locations.push(Location {
             chunk_id: Some(id),
             offset: physical.len() as u64,
             length: frame.len() as u64,
             logical_offset: (index * 4) as u64,
             logical_length: 4,
+            padding_length: 0,
         });
         physical.extend_from_slice(&frame);
     }
@@ -582,18 +591,22 @@ async fn read_stream_selects_only_locations_overlapping_each_window() {
 
 #[tokio::test]
 async fn stream_waits_for_first_result_and_retains_three_slots_until_consumer_releases_buffers() {
-    let id = ChunkId { high: 23, low: 51 };
+    let id = ChunkId {
+        high: (5 << 56) + 23,
+        low: 51,
+    };
     let segment = segment(1);
     let mut physical = Vec::new();
     let mut locations = Vec::new();
     for (index, payload) in [b"aaaa", b"bbbb", b"cccc", b"dddd"].into_iter().enumerate() {
-        let frame = encode_frame(FrameMagic::RepoLargeV2, id, payload, 1).unwrap();
+        let frame = encode_frame(FrameType::S3Dedicated, id, payload, 1).unwrap();
         locations.push(Location {
             chunk_id: Some(id),
             offset: physical.len() as u64,
             length: frame.len() as u64,
             logical_offset: (index * 4) as u64,
             logical_length: 4,
+            padding_length: 0,
         });
         physical.extend_from_slice(&frame);
     }
@@ -678,11 +691,14 @@ async fn stream_waits_for_first_result_and_retains_three_slots_until_consumer_re
 
 #[tokio::test]
 async fn global_read_budget_remains_charged_while_http_keeps_frame_views() {
-    let id = ChunkId { high: 29, low: 57 };
+    let id = ChunkId {
+        high: (5 << 56) + 29,
+        low: 57,
+    };
     let mut segment = segment(1);
     segment.unit_count = 2;
-    let payload = vec![0x5a; MAX_FRAME_V2_PAYLOAD_BYTES];
-    let frame = encode_frame(FrameMagic::RepoLargeV2, id, &payload, 1).unwrap();
+    let payload = vec![0x5a; MAX_FRAME_PAYLOAD_BYTES];
+    let frame = encode_frame(FrameType::S3Dedicated, id, &payload, 1).unwrap();
     assert_eq!(frame.len(), MAX_FRAME_BYTES);
     let physical = Bytes::from(frame.repeat(32));
     let chunk = Chunk {
@@ -731,7 +747,8 @@ async fn global_read_budget_remains_charged_while_http_keeps_frame_views() {
     let location = Location {
         chunk_id: Some(id),
         length: 32 * MAX_FRAME_BYTES as u64,
-        logical_length: 32 * MAX_FRAME_V2_PAYLOAD_BYTES as u64,
+        logical_length: 32 * MAX_FRAME_PAYLOAD_BYTES as u64,
+        padding_length: 0,
         ..Location::default()
     };
     let mut stream = reader.read_stream(&[location]).unwrap();
@@ -752,11 +769,14 @@ async fn global_read_budget_remains_charged_while_http_keeps_frame_views() {
 
 #[tokio::test]
 async fn frame_crossing_physical_parts_returns_two_original_payload_views() {
-    let id = ChunkId { high: 31, low: 59 };
+    let id = ChunkId {
+        high: (6 << 56) + 31,
+        low: 59,
+    };
     let first_segment = segment(1);
     let second_segment = segment(2);
     let payload = b"abcdefghijklmnopqrst";
-    let frame = encode_frame(FrameMagic::RepoSmallV2, id, payload, 1).unwrap();
+    let frame = encode_frame(FrameType::S3Shared, id, payload, 1).unwrap();
     let frame_offset = 1000_usize;
     let first_length = 1024 - frame_offset;
     let mut first_data = vec![0; 1024];
@@ -818,6 +838,7 @@ async fn frame_crossing_physical_parts_returns_two_original_payload_views() {
         offset: frame_offset as u64,
         length: frame.len() as u64,
         logical_length: payload.len() as u64,
+        padding_length: 0,
         ..Location::default()
     };
     let views = reader
@@ -829,7 +850,7 @@ async fn frame_crossing_physical_parts_returns_two_original_payload_views() {
     assert_eq!(
         views[0].as_ptr(),
         first_data
-            .slice(frame_offset + crowdb_protocol::frame::FRAME_V2_HEADER_BYTES..)
+            .slice(frame_offset + crowdb_protocol::frame::FRAME_HEADER_BYTES..)
             .as_ptr()
     );
     assert_eq!(views[1].as_ptr(), second_data.as_ptr());
@@ -837,13 +858,16 @@ async fn frame_crossing_physical_parts_returns_two_original_payload_views() {
 
 #[tokio::test]
 async fn framed_mirror_crc_failure_uses_a_verified_fallback() {
-    let id = ChunkId { high: 17, low: 23 };
+    let id = ChunkId {
+        high: (6 << 56) + 17,
+        low: 23,
+    };
     let first = segment(1);
     let second = segment(2);
     let payload = b"verified mirror payload";
-    let valid = Bytes::from(encode_frame(FrameMagic::RepoSmallV2, id, payload, 1).unwrap());
+    let valid = Bytes::from(encode_frame(FrameType::S3Shared, id, payload, 1).unwrap());
     let mut corrupt = valid.to_vec();
-    corrupt[14] ^= 0x80;
+    corrupt[crowdb_protocol::frame::FRAME_HEADER_BYTES] ^= 0x80;
     let chunk = Chunk {
         id: Some(id),
         state: ChunkState::Sealed as i32,
@@ -883,6 +907,7 @@ async fn framed_mirror_crc_failure_uses_a_verified_fallback() {
         chunk_id: Some(id),
         length: valid.len() as u64,
         logical_length: payload.len() as u64,
+        padding_length: 0,
         ..Location::default()
     };
     assert_eq!(
@@ -957,6 +982,7 @@ async fn marked_ec_fragment_shares_one_full_recovery_future() {
         chunk_id: Some(id),
         length: SHARD as u64,
         logical_length: SHARD as u64,
+        padding_length: 0,
         ..Location::default()
     };
     let (first, second) = tokio::join!(

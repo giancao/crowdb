@@ -14,22 +14,31 @@ struct LocalRecoveryLimits
     size_t max_frame_bytes         = 1024 * 1024;
     size_t max_overflow_references = 1024 * 1024;
     size_t max_dependency_steps    = 1024 * 1024;
+    // Applied by the commits of the recovered domain.
+    RootRetentionPolicy retention{};
 };
 
 struct LocalRecoveryResult
 {
-    Status                                                    status;
-    std::shared_ptr<ExtentLedger>                             ledger;
-    std::shared_ptr<LocalCheckpointRegistry>                  registry;
-    std::array<std::shared_ptr<const ProtectedCheckpoint>, 2> anchors;
-    std::shared_ptr<const CapturedDurablePages>               latest;
+    Status                                   status;
+    std::shared_ptr<ExtentLedger>            ledger;
+    std::shared_ptr<LocalCheckpointRegistry> registry;
+    // The roots of the recovered root catalog, oldest first.
+    std::shared_ptr<const LocalRootSet> roots;
+    // Pages of the newest root that validated; this is the root to open.
+    std::shared_ptr<const CapturedDurablePages> latest;
 };
 
-// Startup-only bootstrap of an exclusive local allocation domain. Every
-// retained anchor's metadata and page/overflow extents are protected before
-// enabling allocation. Frames are checked through bounded windows to rebuild
-// precise overflow dependencies; raw payloads are not retained. Routing/live
-// publication construction is a separate consumer of the recovered mapping.
+// Startup-only bootstrap of an exclusive local allocation domain. It reads
+// the newest commit record whose root catalog verifies and protects the
+// metadata and page/overflow extents of every root the catalog lists before
+// enabling allocation. Only the newest root is opened: its frames are checked
+// through bounded windows to rebuild precise overflow dependencies, and a
+// root that fails this check is dropped in favour of the next older one. The
+// other commit record's catalog and the roots only it lists stay protected
+// until the next commit overwrites that record. Raw payloads are not
+// retained. Routing/live publication construction is a separate consumer of
+// the recovered mapping.
 class LocalRecoveryOperation
 {
     struct State;

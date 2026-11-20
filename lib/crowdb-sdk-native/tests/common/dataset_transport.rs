@@ -45,11 +45,15 @@ impl PayloadStorage for TestExistingFrame {
     ) -> Result<Vec<Location>, UploadError> {
         assert_eq!(data.as_ref(), b"original");
         let location = Location {
-            chunk_id: Some(ChunkId { high: 1, low: 1 }),
+            chunk_id: Some(ChunkId {
+                high: (6 << 56) + 1,
+                low: 1,
+            }),
             offset: 0,
             length: self.0 as u64,
             logical_offset: 0,
             logical_length: 8,
+            padding_length: 0,
         };
         intent
             .before_write(&location)
@@ -98,7 +102,7 @@ impl TestDatasetTransport {
                 chunks: Arc::new(ChunkIoClient::from_parts(
                     backend.clone(),
                     Arc::new(RoutedDiskWriter::from_client(disk)),
-                    ChunkType::Dataset,
+                    ChunkType::DatasetShared,
                 )),
             },
             RuntimeLimits {
