@@ -107,6 +107,7 @@ table FBPromiseResponse {
     term_stale:bool;
     membership_epoch:uint64;
     epoch_mismatch:bool;
+    decided:bool;
 }
 
 // ── Accept / Accepted (Paxos Phase 2) ────────────────────────────
@@ -142,6 +143,7 @@ table FBAcceptedResponse {
     term_stale:bool;
     membership_epoch:uint64;
     epoch_mismatch:bool;
+    decided:bool;
 }
 
 // ── Leader election (P1 M3) ──────────────────────────────────────
@@ -157,6 +159,7 @@ table FBPreVoteRequest {
     candidate_id:uint64;
     accepted_log_tip_slot:uint64;
     accepted_log_tip_term:uint64;
+    membership_epoch:uint64;
 }
 
 table FBPreVoteResponse {
@@ -184,6 +187,7 @@ table FBRequestVoteRequest {
     candidate_id:uint64;
     accepted_log_tip_slot:uint64;
     accepted_log_tip_term:uint64;
+    membership_epoch:uint64;
 }
 
 table FBRequestVoteResponse {
@@ -234,6 +238,9 @@ table FBHeartbeatResponse {
     contiguous_applied:uint64;
     highest_seen_slot:uint64;
     durable_snapshot_slot:uint64;
+    // Coverage of the oldest persistent root the member retains: it may
+    // reopen on that root and need every slot after it from the others.
+    retained_coverage:uint64;
 }
 
 // ── StepDown (admin) ─────────────────────────────────────────────
@@ -291,32 +298,71 @@ table FBBatchChosenNotification {
     ballot_round:uint64;
 }
 
-// ── FetchGap (R65: follower-driven catch-up) ─────────────────────
+// ── Resolve (read-only: which proposal a slot was given) ─────────
 
-table FBFetchGapRequest {
+// One accepted proposal, named by its number.
+// `durable` is false while the Accepted record is not in the journal.
+struct FBResolveSlot {
+    slot:uint64;
+    term:uint64;
+    round:uint64;
+    leader_id:uint64;
+    durable:bool;
+}
+
+table FBResolveQueryRequest {
     id:uint64;
     rpc_create_nano:uint64;
     group_id:uint64;
     target_replica_id:uint64;
     target_cluster_id:string;
     version:uint32;
-    slot:uint64;
-    term:uint64;
-    leader_id:uint64;
+    membership_epoch:uint64;
+    start_slot:uint64;
+    end_slot:uint64;
 }
 
-table FBFetchGapResponse {
+// `slots` lists, in slot order, the slots of the requested range that hold
+// an accepted proposal. A slot from `trim_slot` on that is not listed holds
+// none; a slot below `trim_slot` is not answered.
+table FBResolveQueryResponse {
     id:uint64;
     rpc_create_nano:uint64;
     ret_code:FBKvRetCode;
     error_msg:string;
     version:uint32;
     group_id:uint64;
-    slot:uint64;
-    term:uint64;
-    ballot_round:uint64;
-    leader_id:uint64;
-    payload:[ubyte];
+    membership_epoch:uint64;
+    epoch_mismatch:bool;
+    contiguous_applied:uint64;
+    trim_slot:uint64;
+    highest_accepted_slot:uint64;
+    slots:[FBResolveSlot];
+}
+
+table FBResolveFetchRequest {
+    id:uint64;
+    rpc_create_nano:uint64;
+    group_id:uint64;
+    target_replica_id:uint64;
+    target_cluster_id:string;
+    version:uint32;
+    membership_epoch:uint64;
+    slots:[FBResolveSlot];
+}
+
+// `entries` holds the requested proposals the responder has in its journal,
+// in request order, up to a size limit; the rest must be asked for again.
+table FBResolveFetchResponse {
+    id:uint64;
+    rpc_create_nano:uint64;
+    ret_code:FBKvRetCode;
+    error_msg:string;
+    version:uint32;
+    group_id:uint64;
+    membership_epoch:uint64;
+    epoch_mismatch:bool;
+    entries:[FBAcceptedValue];
 }
 
 // ── Bounded new-member snapshot transfer ────────────────────────

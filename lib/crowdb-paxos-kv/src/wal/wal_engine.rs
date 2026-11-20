@@ -24,11 +24,10 @@ use crate::paxos::PxGroupId;
 use super::index::{SegmentIndex, ShardedSegmentIndex, SlotLocation};
 use super::pipeline::WalPipeline;
 use super::pipeline_backend::{WalBlockAlignment, WalPipelineBackend};
-use super::pipeline_writer::{
-    spawn_pipeline_writer, EncodedRecord, PendingWrite, WriteCompletion, WriteRequest, WriterCommand,
-};
+use super::pipeline_writer::{spawn_pipeline_writer, EncodedRecord, PendingWrite, WriterCommand};
 use super::record::WALRecord;
 use super::replay::PendingSealedEntry;
+use super::scan::{read_slot_range_with_active, ActiveTail, SlotRangeRead};
 use super::segment_meta::SealedEntry;
 use super::IoBackend;
 
@@ -251,6 +250,7 @@ impl WalEngine {
             // expensive. The shutdown flush (flush_all) remains durable.
             let skip_runtime_fsync = config.wal_skip_fsync || cfg!(target_os = "macos");
 
+            let active_tail = Arc::new(arc_swap::ArcSwapOption::empty());
             let (writer_tx, task) = spawn_pipeline_writer(
                 idx,
                 backend.clone(),
@@ -272,6 +272,7 @@ impl WalEngine {
                     .get_mut(idx)
                     .map(std::mem::take)
                     .unwrap_or_default(),
+                Arc::clone(&active_tail),
             );
             writer_tasks.push(task);
 
@@ -279,6 +280,7 @@ impl WalEngine {
                 pipeline_path: group_dir,
                 backend: pipeline_backend,
                 writer_tx,
+                active_tail,
             });
         }
 
@@ -347,12 +349,12 @@ impl WalEngine {
             term: record.term,
             vote: (record.record_type == super::record::RecordType::VoteGranted)
                 .then(|| record.voted_for_id().unwrap_or(0)),
-            completion: WriteCompletion::Ack(ack_tx),
+            ack: ack_tx,
         };
 
         pipeline
             .writer_tx
-            .send(WriterCommand::Write(WriteRequest::Encoded(pending)))
+            .send(WriterCommand::Write(pending))
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "WAL writer stopped"))?;
 
         // Ack contract (W3/W6): resolve only after durable flush.
@@ -376,27 +378,6 @@ impl WalEngine {
         Ok(loc)
     }
 
-    /// Enqueue the leader's local Accepted record after the early-ack decision.
-    /// The pipeline owns encoding, persistence, and reporting write failures.
-    pub(crate) fn enqueue_accepted(&self, record: WALRecord) -> io::Result<()> {
-        debug_assert_eq!(record.record_type, super::record::RecordType::Accepted);
-        if self.failed.load(Ordering::Acquire) {
-            return Err(io::Error::other("WAL disk failed"));
-        }
-        let pipeline = &self.pipelines[self.select_pipeline(&record)];
-        let timing = self
-            .append_summary
-            .get()
-            .map(|summary| (Instant::now(), Arc::clone(summary)));
-        pipeline
-            .writer_tx
-            .send(WriterCommand::Write(WriteRequest::EarlyAccepted {
-                record,
-                completion: WriteCompletion::Early(timing),
-            }))
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "WAL writer stopped"))
-    }
-
     /// Select pipeline via deterministic slot affinity.
     fn select_pipeline(&self, record: &WALRecord) -> usize {
         if self.pipeline_count <= 1 {
@@ -405,6 +386,30 @@ impl WalEngine {
         let lane_slot = if record.slot == 0 { 0 } else { record.slot };
         let hash = lane_slot.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ record.group_id;
         usize::try_from(hash % self.pipeline_count as u64).expect("pipeline_count exceeds usize")
+    }
+
+    /// What the journal holds for the slots `first..=last`: the sealed
+    /// segments whose slot range meets it, and the written part of each
+    /// disk's active segment. Every record acknowledged before the call is
+    /// read; nothing read is kept.
+    ///
+    /// # Errors
+    /// Returns IO error if metadata or a segment cannot be read, and
+    /// `InvalidData` if a segment that must be read is damaged.
+    pub async fn read_slot_range(&self, first: SlotIndex, last: SlotIndex) -> io::Result<SlotRangeRead> {
+        // Taken before the segment metadata is read: a segment sealed in
+        // between is then found sealed, with its seal length.
+        let active: Vec<ActiveTail> = self
+            .pipelines
+            .iter()
+            .filter_map(|pipeline| pipeline.active_tail.load_full().map(|tail| *tail))
+            .collect();
+        let disks: Vec<std::path::PathBuf> = self
+            .pipelines
+            .iter()
+            .filter_map(|pipeline| pipeline.pipeline_path.parent().map(std::path::Path::to_path_buf))
+            .collect();
+        read_slot_range_with_active(&self.backend, &disks, self.group_id, first, last, &active).await
     }
 
     /// Seal all active segments (used during shutdown or forced rotation).

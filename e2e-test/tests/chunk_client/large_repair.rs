@@ -62,7 +62,7 @@ impl FramedWriteBuffer for FullFramedOwner {
         index: usize,
         magic: FrameType,
         chunk_id: crowdb_protocol::common::ChunkId,
-        write_time_ms: u64,
+        write_time_debug_ms: u64,
     ) -> std::result::Result<Range<usize>, FrameError> {
         let start = index * MAX_FRAME_BYTES;
         let end = start + MAX_FRAME_BYTES;
@@ -70,7 +70,7 @@ impl FramedWriteBuffer for FullFramedOwner {
         let (header, remainder) = frame.split_at_mut(FRAME_HEADER_BYTES);
         let (payload, footer) = remainder.split_at_mut(MAX_FRAME_PAYLOAD_BYTES);
         debug_assert_eq!(footer.len(), FRAME_FOOTER_BYTES);
-        encode_frame_regions(magic, chunk_id, payload, write_time_ms, header, footer)?;
+        encode_frame_regions(magic, chunk_id, payload, write_time_debug_ms, header, footer)?;
         Ok(start..end)
     }
 

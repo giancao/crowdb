@@ -16,8 +16,6 @@ use crate::common::time::{anchor_ms_to_instant, instant_to_anchor_ms};
 use crate::metrics::{Counter, Gauge, MetricsRegistry};
 use crate::paxos::acceptor::PxAcceptor;
 use crate::paxos::learner::PxLearner;
-#[cfg(feature = "test-util")]
-use crate::paxos::roles::RequestIdentity;
 use crate::paxos::roles::{PxAcceptReply, PxBallot, PxLogEntry, PxPrepareReply, SlotIndex};
 use crate::paxos::{PxNodeId, PxTerm};
 use crate::wal::WalEngine;
@@ -238,13 +236,9 @@ pub struct PxLocalReplica {
     /// metrics log file. Set via [`Self::set_metrics_registry`] when
     /// a registry is wired. `None` in tests / no-registry mode.
     pub(super) election_handles: OnceLock<ElectionRegistryHandles>,
-    /// R65: replication flow counters + gauges. Set via
+    /// Replication flow counters + gauges. Set via
     /// [`Self::set_metrics_registry`] when a registry is wired.
     pub(crate) replication_handles: OnceLock<ReplicationRegistryHandles>,
-    /// Test-only gate that delays enqueueing the local Accepted record,
-    /// so a crash test can stop the replica between CAS and persistence.
-    #[cfg(feature = "test-util")]
-    pub(super) persist_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// R63: latest commit point from heartbeat / batch-chosen / accept.
     /// Advanced via `fetch_max` by `handle_heartbeat` and
     /// `handle_accept_inner`. The background apply loop reads this to know
@@ -261,14 +255,16 @@ pub struct PxLocalReplica {
     /// R63: join handle for the background apply loop. `None` until the
     /// loop is lazily spawned by `ensure_apply_loop`.
     pub(super) apply_loop_handle: Arc<parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>>,
-    /// R65: set of slots that need `FetchGap` (missing or stale value).
-    /// Populated by the `ChosenNotice` handler and the apply loop;
-    /// consumed by the `FetchGap` driver. `Arc`-wrapped so the spawned
-    /// `FetchGap` driver task can hold a `'static` clone.
+    /// Slots a notice named chosen for which this replica has no proven
+    /// value: they are decided, and resolve finds their value. Populated by
+    /// the `ChosenNotice` handlers, emptied by resolve.
     pub(crate) gap_slots: Arc<Mutex<BTreeSet<SlotIndex>>>,
-    /// R65: count of in-flight `FetchGap` requests. Bounded by
-    /// `MAX_INFLIGHT_FETCHGAP` to prevent flooding the leader.
-    pub(crate) fetchgap_inflight: Arc<AtomicU64>,
+    /// Wakes the resolve driver: a decided slot has no proven value here.
+    pub(crate) resolve_notify: Arc<tokio::sync::Notify>,
+    /// Highest slot the journal held an accepted entry for at restart. The
+    /// restarted replica resolves up to it without waiting for a leader's
+    /// commit prefix.
+    pub(crate) resolve_tip: Arc<AtomicU64>,
 }
 
 /// Registry-based metric handles for election counters and gauges.
@@ -288,12 +284,11 @@ pub(crate) struct ElectionRegistryHandles {
 pub(crate) struct ReplicationRegistryHandles {
     pub(crate) chosen_notice_stale_ballot: Arc<Counter>,
     pub(crate) chosen_notice_missing_value: Arc<Counter>,
-    pub(crate) fetchgap_sent: Arc<Counter>,
-    pub(crate) fetchgap_received: Arc<Counter>,
-    pub(crate) fetchgap_failed: Arc<Counter>,
+    pub(crate) resolve_rounds: Arc<Counter>,
+    pub(crate) resolve_proven: Arc<Counter>,
+    pub(crate) resolve_fetched: Arc<Counter>,
     pub(crate) apply_loop_skip: Arc<Counter>,
     pub(crate) gap_count: Arc<Gauge>,
-    pub(crate) fetchgap_inflight: Arc<Gauge>,
     pub(crate) known_commit_slot: Arc<Gauge>,
 }
 
@@ -332,11 +327,11 @@ impl ReplicaHandler for PxLocalReplica {
         term: PxTerm,
         _group_id: u64,
     ) -> Result<PxPrepareReply, PxReplicaError> {
-        Ok(self.on_prepare(slot, ballot, term).await)
+        self.handle_prepare(slot, ballot, term).await
     }
 
     async fn on_accept(&self, entry: &PxLogEntry, _group_id: u64) -> Result<PxAcceptReply, PxReplicaError> {
-        Ok(self.on_accept(entry).await)
+        self.handle_accept(entry).await
     }
 
     #[allow(clippy::unused_async_trait_impl, reason = "trait defines async fn")]
@@ -407,14 +402,13 @@ impl PxLocalReplica {
             last_heartbeat_at: Mutex::new(None),
             election_handles: OnceLock::new(),
             replication_handles: OnceLock::new(),
-            #[cfg(feature = "test-util")]
-            persist_gate: Mutex::new(None),
             known_commit_slot: Arc::new(AtomicU64::new(0)),
             apply_notify: Arc::new(tokio::sync::Notify::new()),
             apply_loop_cancel: tokio_util::sync::CancellationToken::new(),
             apply_loop_handle: Arc::new(parking_lot::Mutex::new(None)),
             gap_slots: Arc::new(Mutex::new(BTreeSet::new())),
-            fetchgap_inflight: Arc::new(AtomicU64::new(0)),
+            resolve_notify: Arc::new(tokio::sync::Notify::new()),
+            resolve_tip: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -464,14 +458,13 @@ impl PxLocalReplica {
             last_heartbeat_at: Mutex::new(None),
             election_handles: OnceLock::new(),
             replication_handles: OnceLock::new(),
-            #[cfg(feature = "test-util")]
-            persist_gate: Mutex::new(None),
             known_commit_slot: Arc::clone(&prior.known_commit_slot),
             apply_notify: Arc::clone(&prior.apply_notify),
             apply_loop_cancel: prior.apply_loop_cancel.clone(),
             apply_loop_handle: Arc::clone(&prior.apply_loop_handle),
             gap_slots: Arc::clone(&prior.gap_slots),
-            fetchgap_inflight: Arc::clone(&prior.fetchgap_inflight),
+            resolve_notify: Arc::clone(&prior.resolve_notify),
+            resolve_tip: Arc::clone(&prior.resolve_tip),
         }
     }
 
@@ -487,24 +480,6 @@ impl PxLocalReplica {
     /// will persist `voted_for` changes.
     pub fn set_wal(&mut self, wal: Arc<WalEngine>) {
         self.wal = Some(wal);
-    }
-
-    /// Delay the early-ack Accepted enqueue until the test calls `notify_one()`.
-    #[cfg(feature = "test-util")]
-    pub fn set_persist_gate_for_tests(&self, notify: Arc<tokio::sync::Notify>) {
-        *self.persist_gate.lock() = Some(notify);
-    }
-
-    /// R63 test-only: simulate the `handle_accept_inner` deferred-apply path
-    /// (advance chosen frontier + request-result cache + `known_commit_slot` + wake apply
-    /// loop) without going through the RPC handler. Used by the
-    /// follower-wins-election deadlock regression test.
-    #[cfg(feature = "test-util")]
-    pub fn simulate_accept_deferred_apply(&self, entry: &PxLogEntry, identities: &[RequestIdentity]) {
-        self.learner.update_chosen_frontier(entry.slot, entry.term);
-        self.learner.record_request_results(identities, entry.slot);
-        self.advance_known_commit_slot(entry.slot);
-        self.wake_apply_loop();
     }
 
     /// Set this replica's listen endpoint (called by the store when the
@@ -573,8 +548,21 @@ impl PxLocalReplica {
         // Mirror after the closure runs so observers never see a term that the
         // mutex itself hasn't committed to yet.
         self.current_term_atomic
-            .store(guard.current_term, Ordering::Release);
+            .fetch_max(guard.current_term, Ordering::SeqCst);
+        // Under the lock: a later transition's role must not be overwritten
+        // by an earlier one publishing late.
+        self.role_atomic.store(guard.role.as_u8(), Ordering::Release);
         out
+    }
+
+    /// Publish a term adopted under the election-state lock to the lock-free
+    /// mirror, after the lock is released. `fetch_max`: two handlers may get
+    /// here in the opposite order of their locks. `SeqCst`: a vote publishes
+    /// its term before it reads the acceptor's highest slot for the reply,
+    /// and an Accept raises that slot before it reads the term again, so one
+    /// of the two sees the other.
+    pub(super) fn publish_term(&self, term: PxTerm) {
+        self.current_term_atomic.fetch_max(term, Ordering::SeqCst);
     }
 
     /// Snapshot of the entire election state (cheap clone of small POD).
@@ -804,12 +792,11 @@ impl PxLocalReplica {
                 .register_counter(format!("{prefix}.paxos.chosen_notice.stale_ballot.c")),
             chosen_notice_missing_value: r
                 .register_counter(format!("{prefix}.paxos.chosen_notice.missing_value.c")),
-            fetchgap_sent: r.register_counter(format!("{prefix}.paxos.fetchgap.sent.c")),
-            fetchgap_received: r.register_counter(format!("{prefix}.paxos.fetchgap.received.c")),
-            fetchgap_failed: r.register_counter(format!("{prefix}.paxos.fetchgap.failed.c")),
+            resolve_rounds: r.register_counter(format!("{prefix}.paxos.resolve.rounds.c")),
+            resolve_proven: r.register_counter(format!("{prefix}.paxos.resolve.proven.c")),
+            resolve_fetched: r.register_counter(format!("{prefix}.paxos.resolve.fetched.c")),
             apply_loop_skip: r.register_counter(format!("{prefix}.paxos.apply_loop.skip.c")),
             gap_count: r.register_gauge(format!("{prefix}.paxos.gap_count.g")),
-            fetchgap_inflight: r.register_gauge(format!("{prefix}.paxos.fetchgap.inflight.g")),
             known_commit_slot: r.register_gauge(format!("{prefix}.paxos.known_commit_slot.g")),
         };
         let _ = self.replication_handles.set(repl_handles);

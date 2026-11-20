@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-use crate::paxos::PxNodeId;
+use crate::paxos::{PxNodeId, PxTerm};
 mod payload;
 pub use payload::ProposalPayload;
 pub(crate) use payload::MIN_PAYLOAD_VIEW_BYTES;
@@ -15,10 +15,10 @@ pub trait Acceptor {
     #[allow(clippy::unused_async)]
     async fn accept(&self, entry: &PxLogEntry) -> PxAcceptReply;
     #[allow(clippy::unused_async)]
-    async fn prepare(&self, slot: SlotIndex, ballot: PxBallot) -> PxPrepareReply;
+    async fn prepare(&self, slot: SlotIndex, term: PxTerm, ballot: PxBallot) -> PxPrepareReply;
 
     fn accepted_at(&self, slot: SlotIndex) -> Option<PxLogEntry>;
-    fn promised_at(&self, slot: SlotIndex) -> Option<PxBallot>;
+    fn promised_at(&self, slot: SlotIndex) -> Option<PxProposalNumber>;
 
     fn reclaim(&self) -> usize;
     fn trim(&self, before_slot: SlotIndex);
@@ -67,6 +67,26 @@ impl PxBallot {
     }
 }
 
+/// Number of a proposal at one slot: the election term first, the ballot
+/// within a term.
+///
+/// A ballot alone does not order the proposals of two terms. Steady-state
+/// proposals skip Phase 1 and every term's leader uses ballot
+/// `(0, leader_id)`, so an earlier term's leader with a larger id holds the
+/// larger ballot, and one leader uses the same ballot in each of its terms.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
+pub struct PxProposalNumber {
+    pub term: PxTerm,
+    pub ballot: PxBallot,
+}
+
+impl PxProposalNumber {
+    #[must_use]
+    pub const fn new(term: PxTerm, ballot: PxBallot) -> Self {
+        Self { term, ballot }
+    }
+}
+
 pub type SlotIndex = u64;
 
 /// One durable consensus log record.
@@ -83,6 +103,13 @@ pub struct PxLogEntry {
     pub payload: ProposalPayload,
 }
 
+impl PxLogEntry {
+    #[must_use]
+    pub const fn number(&self) -> PxProposalNumber {
+        PxProposalNumber::new(self.term, self.ballot)
+    }
+}
+
 /// Reply to a Phase-1 `Prepare`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PxPrepareReply {
@@ -92,22 +119,26 @@ pub enum PxPrepareReply {
         slot: SlotIndex,
         accepted: Option<PxLogEntry>,
     },
-    /// Promise rejected because the slot already promised at a higher-or-equal ballot.
-    /// The proposer should retry with a strictly higher ballot.
+    /// Promise rejected because the slot already promised a higher-or-equal
+    /// ballot in the request's term. The proposer should retry with a
+    /// strictly higher ballot.
     Rejected {
         slot: SlotIndex,
         current_promised: PxBallot,
     },
     /// The request's election term is lower than the responder's
-    /// `current_term`. The proposer (a stale leader) must step down and
-    /// adopt `new_term`. Two-fence rule: term fencing on both election
-    /// and Paxos ballot.
+    /// `current_term`, or than the term of the slot's promise. The proposer
+    /// (a stale leader) must step down and adopt `new_term`. Two-fence rule:
+    /// term fencing on both election and Paxos ballot.
     TermStale { slot: SlotIndex, new_term: u64 },
     /// The proposer's `membership_epoch` does not exactly match the
     /// responder's own. Distinct from `Rejected`: this is not a ballot
-    /// conflict, so the proposer must not bump its ballot/round in
-    /// response, only refresh its view of the group's membership.
+    /// conflict. The proposer stops; neither side takes the other's epoch.
     EpochMismatch { responder_epoch: u64 },
+    /// The responder has applied the slot: it is decided, and nothing can
+    /// be proposed for it. The proposer finds its value by resolve and does
+    /// not raise its ballot.
+    Decided { slot: SlotIndex },
 }
 
 /// Reply to a Phase-2 `Accept`.
@@ -115,7 +146,7 @@ pub enum PxPrepareReply {
 pub enum PxAcceptReply {
     /// Value accepted at the entry's `(slot, ballot)`.
     Accepted { slot: SlotIndex, ballot: PxBallot },
-    /// Rejected because the slot promised a higher ballot.
+    /// Rejected because the slot promised a higher ballot in the entry's term.
     Rejected {
         slot: SlotIndex,
         current_promised: PxBallot,
@@ -124,4 +155,6 @@ pub enum PxAcceptReply {
     TermStale { slot: SlotIndex, new_term: u64 },
     /// Epoch-fence rejection. See [`PxPrepareReply::EpochMismatch`].
     EpochMismatch { responder_epoch: u64 },
+    /// The slot is decided. See [`PxPrepareReply::Decided`].
+    Decided { slot: SlotIndex },
 }

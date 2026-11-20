@@ -11,8 +11,7 @@
 # --election-profile replaces the entire [election] table below. Omit that flag
 # when tuning maintenance intervals in this file.
 
-# Preserve the default ACK/apply modes when introducing a configuration file.
-wal_early_ack = true
+# Preserve the default apply mode when introducing a configuration file.
 async_engine_apply = true
 
 # Keep Tree field additions, removals, renames and explanations in sync with:

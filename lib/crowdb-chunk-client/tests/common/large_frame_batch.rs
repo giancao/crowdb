@@ -105,7 +105,7 @@ impl TestFrameBatch {
                     frame.header.frame_type,
                     chunk,
                     frame.payload,
-                    frame.header.write_time_ms,
+                    frame.write_time_debug_ms,
                 )
                 .unwrap();
                 assert_eq!(&physical[cursor..cursor + frame.physical_length], canonical);

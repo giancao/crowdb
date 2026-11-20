@@ -69,6 +69,7 @@ impl PxRpcTransport {
             contiguous_applied: r.contiguous_applied(),
             highest_seen_slot: r.highest_seen_slot(),
             durable_snapshot_slot: r.durable_snapshot_slot(),
+            retained_coverage: r.retained_coverage(),
         })
     }
 }

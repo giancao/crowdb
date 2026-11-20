@@ -411,7 +411,8 @@ TEST(PageLoad, CorruptionAndProvenSlotBoundsRejectLoadedFrames)
         auto store      = std::make_shared<TestAsyncStore>();
         auto page_block = test_page_block(store);
         if (corrupt_bytes) {
-            store->blob.back() ^= 1;
+            // The last byte of the owner id; the writer's time follows it.
+            store->blob[store->blob.size() - 7] ^= 1;
         }
         else {
             page_block.max_slot = 4;

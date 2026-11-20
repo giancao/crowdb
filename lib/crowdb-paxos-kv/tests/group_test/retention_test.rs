@@ -45,38 +45,55 @@ fn remote(id: u64, voting: bool) -> PxRemoteReplica {
     PxRemoteReplica::new(id, format!("127.0.0.1:{id}")).with_voting(voting)
 }
 
+/// The boundary is the lowest of what every member, learners included, has
+/// applied and holds in its durable snapshot: a member that restarts starts
+/// from its snapshot and needs every later slot from the others.
 #[tokio::test]
-async fn retention_waits_for_every_learner_and_a_durable_voter() {
+async fn retention_waits_for_every_member_to_apply_and_persist() {
     let mut group = PxGroup::new(1, local(1, PxLocalReplicaRole::Leader, 10, 8).await);
     group.set_remote_replicas(vec![remote(2, true), remote(3, true), remote(4, false)]);
-    group.note_peer_applied_for_tests(2, 9);
-    group.note_peer_applied_for_tests(3, 7);
-    group.note_peer_durable_for_tests(2, 9);
-    assert_eq!(group.reclamation_certificate_for_tests(), 0, "unheard learner");
-    group.note_peer_applied_for_tests(4, 3);
-    assert_eq!(group.reclamation_certificate_for_tests(), 3, "slow learner");
-    group.note_peer_applied_for_tests(4, 10);
-    assert_eq!(group.reclamation_certificate_for_tests(), 7, "slow voter");
-    group.note_peer_applied_for_tests(3, 10);
-    assert_eq!(group.reclamation_certificate_for_tests(), 8, "local snapshot");
-
-    group.reset_safe_slot_tracking_for_tests();
     for peer in 2..=4 {
         group.note_peer_applied_for_tests(peer, 10);
     }
-    group.note_peer_durable_for_tests(4, 10);
+    group.note_peer_retained_for_tests(2, 9);
+    group.note_peer_retained_for_tests(3, 9);
     assert_eq!(
         group.reclamation_certificate_for_tests(),
         0,
-        "learner is no durable voter"
+        "a learner whose snapshot is unknown"
     );
-    group.note_peer_durable_for_tests(3, 6);
-    assert_eq!(group.reclamation_certificate_for_tests(), 6);
+    group.note_peer_retained_for_tests(4, 3);
+    assert_eq!(
+        group.reclamation_certificate_for_tests(),
+        3,
+        "slow learner snapshot"
+    );
+    group.note_peer_retained_for_tests(4, 10);
+    group.note_peer_retained_for_tests(3, 7);
+    assert_eq!(
+        group.reclamation_certificate_for_tests(),
+        7,
+        "slow voter snapshot"
+    );
+    group.note_peer_retained_for_tests(3, 10);
+    assert_eq!(group.reclamation_certificate_for_tests(), 8, "local snapshot");
+    group.note_peer_applied_for_tests(4, 6);
+    assert_eq!(group.reclamation_certificate_for_tests(), 6, "slow learner");
+
+    group.reset_safe_slot_tracking_for_tests();
+    for peer in 2..=4 {
+        group.note_peer_retained_for_tests(peer, 10);
+    }
+    group.note_peer_applied_for_tests(2, 10);
+    group.note_peer_applied_for_tests(3, 10);
+    assert_eq!(group.reclamation_certificate_for_tests(), 0, "unheard learner");
+    group.note_peer_applied_for_tests(4, 10);
+    assert_eq!(group.reclamation_certificate_for_tests(), 8);
     group.add_remote_replica(remote(5, false));
     assert_eq!(
         group.reclamation_certificate_for_tests(),
         0,
-        "membership replacement resets evidence"
+        "a new member holds the boundary until it reports"
     );
 }
 
@@ -87,6 +104,12 @@ async fn singleton_retention_requires_local_durability_and_learner_progress() {
     group.add_remote_replica(remote(2, false));
     assert_eq!(group.reclamation_certificate_for_tests(), 0);
     group.note_peer_applied_for_tests(2, 6);
+    assert_eq!(
+        group.reclamation_certificate_for_tests(),
+        0,
+        "the learner's snapshot is unknown"
+    );
+    group.note_peer_retained_for_tests(2, 6);
     assert_eq!(group.reclamation_certificate_for_tests(), 5);
     group.run_maintenance_pass_for_tests().await;
     assert_eq!(group.local_replica().acceptor.trim_slot(), 5);
@@ -142,7 +165,7 @@ async fn follower_retention_fences_epoch_term_leader_and_local_snapshot() {
     assert_eq!(group.local_replica().acceptor.trim_slot(), 6);
     assert_eq!(group.local_replica().acceptor.retained_slots(), 5);
 
-    group.adopt_membership_epoch(8);
+    group.set_membership_epoch(8);
     assert_eq!(
         group.local_reclamation_slot_for_tests(),
         0,
@@ -190,7 +213,8 @@ async fn heartbeat_wire_carries_certificate_and_drains_non_quorum_progress() {
     assert_eq!(lg.reclamation_certificate_for_tests(), 0);
     assert!(lg.heartbeat_round_for_tests().await);
     let progress = tokio::time::timeout(Duration::from_secs(1), async {
-        while lg.reclamation_certificate_for_tests() != 8 {
+        // The learner's snapshot covers 7, the leader's 8.
+        while lg.reclamation_certificate_for_tests() != 7 {
             tokio::task::yield_now().await;
         }
     })

@@ -269,6 +269,12 @@ impl TestPxClient {
                 term: new_term,
                 ..PromiseResponse::default()
             },
+            PxPrepareReply::Decided { slot } => PromiseResponse {
+                slot,
+                rejected: true,
+                decided: true,
+                ..PromiseResponse::default()
+            },
         };
         Ok(TestResponse(resp))
     }

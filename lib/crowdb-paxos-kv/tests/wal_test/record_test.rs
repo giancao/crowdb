@@ -105,7 +105,7 @@ fn a_record_is_one_wal_write_frame_with_a_clear_header() {
 
     // The payload is written from its owner without a copy.
     let mut zero_copy = record.encode_frame();
-    zero_copy.place(EPOCH, 0);
+    zero_copy.place(EPOCH, 0, 42);
     let mut slices = Vec::new();
     zero_copy.append_io_slices(&mut slices);
     let [prefix, payload, footer] = slices.as_slice() else {
@@ -152,6 +152,46 @@ fn encode_decode_roundtrip_vote_granted() {
     assert_eq!(decoded.voted_for_id(), Some(42));
 }
 
+/// Replicas that journal the same proposal write the same header, payload
+/// and CRC: the segment's id and the time of the write, which differ from
+/// one replica to the next, are in the footer and outside the CRC.
+#[test]
+fn a_record_placed_twice_differs_only_in_its_id_and_write_time() {
+    let other_epoch = SegmentEpoch::from_bits(77).unwrap();
+    for length in [100, MAX_FRAME_EXTENDED_PAYLOAD_BYTES + 5] {
+        let record = accepted(vec![7; length]);
+        let bytes = |epoch, time| {
+            let mut frame = record.encode_frame();
+            frame.place(epoch, OFFSET, time);
+            let mut slices = Vec::new();
+            frame.append_io_slices(&mut slices);
+            slices
+                .iter()
+                .flat_map(|slice| slice.to_vec())
+                .collect::<Vec<u8>>()
+        };
+        let (here, there) = (bytes(EPOCH, 1_000), bytes(other_epoch, 2_000_000));
+        assert_eq!(here.len(), there.len());
+        let mut start = 0;
+        while start < here.len() {
+            let frame = parse_frame(&here[start..], segment_frame_id(EPOCH)).unwrap();
+            let other = parse_frame(&there[start..], segment_frame_id(other_epoch)).unwrap();
+            assert_eq!(
+                (frame.write_time_debug_ms, other.write_time_debug_ms),
+                (1_000, 2_000_000)
+            );
+            // Header, payload and CRC.
+            let covered = start + frame.physical_length - FRAME_FOOTER_BYTES + 4;
+            assert_eq!(here[start..covered], there[start..covered], "{length} at {start}");
+            start += frame.physical_length;
+        }
+        assert_eq!(
+            WALRecord::decode(&there, GROUP, other_epoch, OFFSET).unwrap().0,
+            record
+        );
+    }
+}
+
 #[test]
 fn decode_truncated_returns_error() {
     let encoded = WALRecord::from_promised(GROUP, 1, 1, PxBallot::new(0, 0)).encode_at(EPOCH, 0);
@@ -169,7 +209,7 @@ fn corruption_wrong_segment_and_wrong_layout_are_rejected() {
     for offset in [
         FRAME_HEADER_BYTES,
         FRAME_HEADER_BYTES + RECORD_CLEAR_BYTES + 3,
-        encoded.len() - 20,
+        encoded.len() - FRAME_FOOTER_BYTES,
     ] {
         let mut corrupt = encoded.clone();
         corrupt[offset] ^= 0xFF;
@@ -258,7 +298,7 @@ fn a_payload_beyond_one_frame_is_a_group_that_exists_only_when_complete() {
 
         // Every frame is written from the payload's owner.
         let mut zero_copy = record.encode_frame();
-        zero_copy.place(EPOCH, OFFSET);
+        zero_copy.place(EPOCH, OFFSET, 42);
         let mut slices = Vec::new();
         zero_copy.append_io_slices(&mut slices);
         assert_eq!(slices.len(), 3 * frames);

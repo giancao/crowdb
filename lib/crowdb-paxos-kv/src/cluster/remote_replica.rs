@@ -9,18 +9,19 @@
 //!
 //! Key work: Prepare/Accept/PreVote/RequestVote/Heartbeat/StepDown RPC
 //! bridges over crowdb-rpc, fire-and-forget `ChosenNotification` /
-//! `BatchChosenNotification`, `FetchGap`, cached status snapshots for the
+//! `BatchChosenNotification`, resolve queries, cached status snapshots for the
 //! management API.
 
 use crate::cluster::replica::{
-    FetchGapReply, HeartbeatReply, HeartbeatRequestPayload, PxReplicaError, Replica, ReplicaClient,
-    StepDownReply, StepDownRequestPayload, VoteReply, VoteRequestPayload,
+    HeartbeatReply, HeartbeatRequestPayload, PxReplicaError, Replica, ReplicaClient, StepDownReply,
+    StepDownRequestPayload, VoteReply, VoteRequestPayload,
 };
 use crate::cluster::status::{RemoteStatus, StatusLevel};
 use crate::common::config::PxElectionConfig;
 use crate::common::report::OperationReport;
 use crate::metrics::{Counter, LatencySummary, MetricPoint, MetricsRegistry};
-use crate::paxos::roles::{PxAcceptReply, PxBallot, PxLogEntry, PxPrepareReply};
+use crate::paxos::resolve::{PxResolveAnswer, PxResolveQueryReply};
+use crate::paxos::roles::{PxAcceptReply, PxBallot, PxLogEntry, PxPrepareReply, PxProposalNumber};
 use crate::paxos::PxNodeId;
 use crate::rpc::{PxRpcTransport, ReplicaDestination};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,7 +35,7 @@ pub struct PxRemoteReplica {
     pub(crate) endpoint: String,
     rpc_endpoint: arc_swap::ArcSwap<String>,
     /// Per-RPC deadline for the crowdb-rpc unary calls (`Prepare`, `Accept`,
-    /// `PreVote`, `RequestVote`, `Heartbeat`, `StepDown`, `FetchGap`). Snapshot of
+    /// `PreVote`, `RequestVote`, `Heartbeat`, `StepDown`, resolve). Snapshot of
     /// `PxElectionConfig::peer_rpc_timeout_ms`.
     rpc_timeout: Duration,
     pub(crate) voting: bool,
@@ -47,7 +48,7 @@ pub struct PxRemoteReplica {
     /// [`Self::with_rpc_transport`] or [`Self::set_rpc_transport`] when
     /// the store wires the shared transport. All Prepare/Accept/PreVote/
     /// RequestVote/Heartbeat/`StepDown`/`ChosenNotification`/
-    /// `BatchChosenNotification`/`FetchGap` calls route through it.
+    /// `BatchChosenNotification`/resolve calls route through it.
     rpc_transport: OnceLock<Arc<PxRpcTransport>>,
 }
 
@@ -274,10 +275,8 @@ impl PxRemoteReplica {
     pub fn send_chosen_notice(
         &self,
         slot: u64,
-        term: crate::paxos::PxTerm,
-        leader_id: PxNodeId,
+        chosen: PxProposalNumber,
         group_id: u64,
-        ballot_round: u64,
     ) -> Result<(), PxReplicaError> {
         let transport = self.transport_or_err_sync()?;
         let endpoint = self.rpc_endpoint.load();
@@ -288,16 +287,12 @@ impl PxRemoteReplica {
             },
             group_id,
             slot,
-            term,
-            leader_id,
-            ballot_round,
+            chosen,
         )
     }
 
-    /// R63: fire-and-forget batch chosen notice covering `[start_slot,
-    /// end_slot]`. Sent via crowdb-rpc before the full-accept catch-up loop
-    /// so the follower's chosen frontier advances for present slots
-    /// without waiting for the full-accept round-trip.
+    /// Fire-and-forget batch chosen notice: the proposals of number
+    /// `chosen` at `start_slot..=end_slot`.
     ///
     /// # Errors
     /// Returns [`PxReplicaError::Internal`] if the transport is not set
@@ -307,10 +302,8 @@ impl PxRemoteReplica {
         &self,
         start_slot: u64,
         end_slot: u64,
-        term: crate::paxos::PxTerm,
-        leader_id: PxNodeId,
+        chosen: PxProposalNumber,
         group_id: u64,
-        ballot_round: u64,
     ) -> Result<(), PxReplicaError> {
         let transport = self.transport_or_err_sync()?;
         let endpoint = self.rpc_endpoint.load();
@@ -322,47 +315,70 @@ impl PxRemoteReplica {
             group_id,
             start_slot,
             end_slot,
-            term,
-            leader_id,
-            ballot_round,
+            chosen,
         )
     }
 
-    /// R65: Send a `FetchGapRequest` to the leader for a missing or stale
-    /// slot. The leader replies with the chosen value + ballot. This is
-    /// the follower-driven catch-up path — the follower detects a gap
-    /// (`ChosenNotice` for a slot it doesn't have, or apply loop finds a
-    /// missing slot in the committed range) and proactively fetches the
-    /// value from the leader.
+    /// Ask this replica which proposals it accepted at
+    /// `start_slot..=end_slot`. Read-only on the replica.
     ///
     /// # Errors
     /// Returns [`PxReplicaError`] on transport failure or timeout.
-    #[allow(dead_code)]
-    pub async fn send_fetch_gap(
+    pub async fn send_resolve_query(
         &self,
-        slot: u64,
-        term: crate::paxos::PxTerm,
-        leader_id: PxNodeId,
         group_id: u64,
-    ) -> Result<FetchGapReply, PxReplicaError> {
+        membership_epoch: u64,
+        start_slot: u64,
+        end_slot: u64,
+    ) -> Result<PxResolveAnswer<PxResolveQueryReply>, PxReplicaError> {
         let transport = self.transport_or_err()?;
         let endpoint = self.rpc_endpoint.load();
         let started = Instant::now();
         let result = tokio::time::timeout(
             self.rpc_timeout,
-            transport.send_fetch_gap(
+            transport.send_resolve_query(
                 ReplicaDestination {
                     endpoint: &endpoint,
                     replica_id: self.node_id,
                 },
                 group_id,
-                slot,
-                term,
-                leader_id,
+                membership_epoch,
+                start_slot,
+                end_slot,
             ),
         )
         .await;
-        self.finish_rpc(started, "fetch_gap", result)
+        self.finish_rpc(started, "resolve_query", result)
+    }
+
+    /// Fetch the entries this replica holds with the given identities. It
+    /// may return fewer than asked for.
+    ///
+    /// # Errors
+    /// Returns [`PxReplicaError`] on transport failure or timeout.
+    pub async fn send_resolve_fetch(
+        &self,
+        group_id: u64,
+        membership_epoch: u64,
+        wanted: &[(u64, PxProposalNumber)],
+    ) -> Result<PxResolveAnswer<Vec<PxLogEntry>>, PxReplicaError> {
+        let transport = self.transport_or_err()?;
+        let endpoint = self.rpc_endpoint.load();
+        let started = Instant::now();
+        let result = tokio::time::timeout(
+            self.rpc_timeout,
+            transport.send_resolve_fetch(
+                ReplicaDestination {
+                    endpoint: &endpoint,
+                    replica_id: self.node_id,
+                },
+                group_id,
+                membership_epoch,
+                wanted,
+            ),
+        )
+        .await;
+        self.finish_rpc(started, "resolve_fetch", result)
     }
 
     /// Get the crowdb-rpc transport, cloning the `Arc` for use in an async
@@ -443,8 +459,7 @@ impl PxRemoteReplica {
         }
     }
 
-    /// Get the crowdb-rpc transport if set. Used by `group_fetchgap.rs`
-    /// to route `FetchGap` through the transport when available.
+    /// Get the crowdb-rpc transport if set.
     pub fn rpc_transport(&self) -> Option<&Arc<PxRpcTransport>> {
         self.rpc_transport.get()
     }

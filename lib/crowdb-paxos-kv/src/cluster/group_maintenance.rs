@@ -406,8 +406,10 @@ pub(crate) async fn run_pass(group: &PxGroup, do_flush: bool) {
     if trim_slot == 0 {
         return;
     }
+    group.local_replica().clear_applied_history();
     group.local_replica().acceptor.trim(trim_slot);
     group.local_replica().acceptor.reclaim();
+    group.local_replica().learner.forget_fetched_below(trim_slot);
     let gc_slot = group.local_reclamation_slot();
     if gc_slot == 0 {
         return;

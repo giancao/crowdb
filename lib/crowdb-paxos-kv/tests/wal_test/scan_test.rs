@@ -5,11 +5,12 @@
 //! classification of segments, and the check and repair entries.
 
 use bytes::Bytes;
-use crowdb_paxos_kv::paxos::roles::{PxBallot, PxLogEntry};
+use crowdb_paxos_kv::paxos::roles::{PxBallot, PxLogEntry, PxProposalNumber};
 use crowdb_paxos_kv::wal::record::{SegmentEpoch, WALRecord};
 use crowdb_paxos_kv::wal::replay::replay_group;
 use crowdb_paxos_kv::wal::scan::{
-    repair_group, scan_group, Damage, GroupScan, MetadataUse, RepairMode, SegmentScan, SegmentState,
+    read_slot_range, repair_group, scan_group, Damage, GroupScan, MetadataUse, RepairMode, SegmentScan,
+    SegmentState,
 };
 use crowdb_paxos_kv::wal::segment_meta::{load_segment_meta, SealedEntry, SEGMENT_META_FILE};
 use crowdb_paxos_kv::wal::wal_engine::WalEngine;
@@ -408,8 +409,10 @@ async fn a_sealed_segment_is_held_to_its_entry() {
     assert_eq!(slots, [2]);
 
     // Invalid bytes below the seal length are damage even when nothing follows.
+    // The last byte of the last frame's id: its write time follows, which
+    // no CRC covers.
     let mut cut = original.clone();
-    let last = cut.len() - 1;
+    let last = cut.len() - 7;
     cut[last] ^= 1;
     std::fs::write(&file, &cut).unwrap();
     let (scanned, _) = scan(root.path(), MetadataUse::Read).await;
@@ -557,4 +560,422 @@ async fn startup_appends_the_entries_the_scan_calls_for() {
     assert_eq!(slots, [1, 2]);
     assert_eq!(scanned.segments[0].state, SegmentState::Consistent);
     assert_eq!(scanned.segments[0].entry, Some(entries[0]));
+}
+
+fn accepted_record(slot: u64, term: u64, ballot: PxBallot, value: &str) -> WALRecord {
+    WALRecord::from_accepted(
+        1,
+        &PxLogEntry {
+            slot,
+            ballot,
+            term,
+            payload: Bytes::from(value.to_owned()).into(),
+        },
+    )
+}
+
+/// Segment 1: slots 1..=3. Segment 2: slots 4..=6. Segment 3: a re-accept of
+/// slot 2 in a later term under a lower ballot, a promise of slot 5, and
+/// slot 7. Segment 4: a vote only. Segment 5 stays the unsealed active
+/// segment with slot 8.
+async fn slot_range_segments(root: &Path) {
+    let accepted = accepted_record;
+    let segments = [
+        vec![
+            accepted(1, 1, PxBallot::new(0, 1), "a1"),
+            accepted(2, 1, PxBallot::new(0, 9), "a2"),
+            accepted(3, 1, PxBallot::new(0, 1), "a3"),
+        ],
+        vec![
+            accepted(4, 1, PxBallot::new(0, 1), "a4"),
+            accepted(5, 1, PxBallot::new(0, 1), "a5"),
+            accepted(6, 1, PxBallot::new(0, 1), "a6"),
+        ],
+        vec![
+            accepted(2, 2, PxBallot::new(0, 2), "b2"),
+            WALRecord::from_promised(1, 2, 5, PxBallot::new(1, 2)),
+            accepted(7, 2, PxBallot::new(0, 2), "b7"),
+        ],
+        vec![WALRecord::from_vote_granted(1, 3, 2)],
+    ];
+    let wal = WalEngine::create(Arc::new(IoBackend::File), config(root), 1)
+        .await
+        .unwrap();
+    for records in &segments {
+        for record in records {
+            wal.append(record).await.unwrap();
+        }
+        wal.seal_all().await.unwrap();
+    }
+    wal.append(&accepted(8, 3, PxBallot::new(0, 2), "c8"))
+        .await
+        .unwrap();
+    wal.flush_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_slot_range_is_read_from_the_sealed_segments_that_hold_it() {
+    let number = PxProposalNumber::new;
+    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("wal-scan-range");
+    let backend = Arc::new(IoBackend::File);
+    let disks = [root.path().to_path_buf()];
+    slot_range_segments(root.path()).await;
+    let before = files(root.path());
+
+    let read = read_slot_range(&backend, &disks, 1, 2, 5).await.unwrap();
+    // Segment 4 holds no slot and is not read; neither is the active one.
+    assert_eq!(read.segments_read, [1, 2, 3]);
+    assert_eq!(read.unsealed_segments, [5]);
+    let found: Vec<_> = read
+        .slots
+        .iter()
+        .map(|(slot, journal)| {
+            let accepted = journal.accepted.as_ref().unwrap();
+            (
+                *slot,
+                journal.promised.unwrap(),
+                accepted.term,
+                String::from_utf8(accepted.payload.to_bytes().to_vec()).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            // The later term's proposal is the newer one although its
+            // ballot is lower.
+            (2, number(2, PxBallot::new(0, 2)), 2, "b2".to_owned()),
+            (3, number(1, PxBallot::new(0, 1)), 1, "a3".to_owned()),
+            (4, number(1, PxBallot::new(0, 1)), 1, "a4".to_owned()),
+            // The later promise raised the slot's number; its value stays.
+            (5, number(2, PxBallot::new(1, 2)), 1, "a5".to_owned()),
+        ]
+    );
+
+    // Segment 3 spans slots 2..=7, so it is read for slot 6 although it
+    // holds no record of it: an entry gives a segment's slot range only.
+    let read = read_slot_range(&backend, &disks, 1, 6, 6).await.unwrap();
+    assert_eq!(read.segments_read, [2, 3]);
+    assert_eq!(read.slots.keys().copied().collect::<Vec<_>>(), [6]);
+    // A range one segment spans reads that segment only.
+    let read = read_slot_range(&backend, &disks, 1, 1, 1).await.unwrap();
+    assert_eq!(read.segments_read, [1]);
+    assert_eq!(read.slots.keys().copied().collect::<Vec<_>>(), [1]);
+    // Slots no sealed segment holds: nothing is read.
+    let read = read_slot_range(&backend, &disks, 1, 8, 20).await.unwrap();
+    assert!(read.segments_read.is_empty() && read.slots.is_empty());
+    assert_eq!(files(root.path()), before);
+
+    // The sealed part of the range is what a full replay restores.
+    let replay = replay_group(&backend, &disks, 1).await.unwrap();
+    let read = read_slot_range(&backend, &disks, 1, 1, 7).await.unwrap();
+    for record in replay
+        .records
+        .iter()
+        .filter(|record| (1..=7).contains(&record.slot))
+    {
+        let journal = &read.slots[&record.slot];
+        match record.to_log_entry() {
+            Some(entry) => assert_eq!(journal.accepted.as_ref(), Some(&entry)),
+            None => assert!(journal.promised.unwrap() >= number(record.term, record.ballot)),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_damaged_segment_fails_the_slot_ranges_it_spans() {
+    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("wal-scan-range-damage");
+    let backend = Arc::new(IoBackend::File);
+    let disks = [root.path().to_path_buf()];
+    slot_range_segments(root.path()).await;
+    let file = segment_file(root.path(), 2);
+    let mut bytes = std::fs::read(&file).unwrap();
+    bytes[20] ^= 1;
+    std::fs::write(&file, bytes).unwrap();
+    let error = read_slot_range(&backend, &disks, 1, 2, 5).await.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(
+        read_slot_range(&backend, &disks, 1, 1, 3)
+            .await
+            .unwrap()
+            .segments_read,
+        [1, 3]
+    );
+}
+
+/// The writer's active segment is read up to what it has written: a record
+/// is found by a range read as soon as its append is acknowledged, with no
+/// seal in between.
+#[tokio::test]
+async fn a_slot_range_is_read_from_the_written_part_of_the_active_segment() {
+    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("wal-scan-active");
+    active_segment_is_read(Arc::new(IoBackend::File), config(root.path())).await;
+}
+
+/// The same over the block backend, whose writer rewrites the last unit of
+/// the segment as it appends.
+#[tokio::test]
+async fn a_slot_range_is_read_from_the_written_part_of_an_active_block_segment() {
+    let backend = Arc::new(IoBackend::MemBlock(crowdb_paxos_kv::wal::MemBlockDevice::new()));
+    active_segment_is_read(backend, config(Path::new("/wal-scan-active"))).await;
+}
+
+async fn active_segment_is_read(backend: Arc<IoBackend>, wal_config: WalConfig) {
+    let wal = WalEngine::create(backend, wal_config, 1).await.unwrap();
+    let value = |read: &crowdb_paxos_kv::wal::scan::SlotRangeRead, slot: u64| {
+        read.slots.get(&slot).and_then(|journal| {
+            journal
+                .accepted
+                .as_ref()
+                .map(|entry| String::from_utf8(entry.payload.to_bytes().to_vec()).unwrap())
+        })
+    };
+
+    // Nothing written yet: nothing to read, and no segment is named.
+    let read = wal.read_slot_range(1, 10).await.unwrap();
+    assert!(read.slots.is_empty() && read.segments_read.is_empty());
+
+    wal.append(&accepted_record(1, 1, PxBallot::new(0, 1), "a1"))
+        .await
+        .unwrap();
+    wal.append(&accepted_record(2, 1, PxBallot::new(0, 1), "a2"))
+        .await
+        .unwrap();
+    let read = wal.read_slot_range(1, 10).await.unwrap();
+    assert_eq!(read.segments_read, [1]);
+    assert!(read.unsealed_segments.is_empty());
+    assert_eq!(value(&read, 1).as_deref(), Some("a1"));
+    assert_eq!(value(&read, 2).as_deref(), Some("a2"));
+
+    // A later record of the same segment, and a re-accept of slot 1 in a
+    // later term.
+    wal.append(&accepted_record(3, 1, PxBallot::new(0, 1), "a3"))
+        .await
+        .unwrap();
+    wal.append(&accepted_record(1, 2, PxBallot::new(0, 2), "b1"))
+        .await
+        .unwrap();
+    let read = wal.read_slot_range(1, 3).await.unwrap();
+    assert_eq!(value(&read, 1).as_deref(), Some("b1"));
+    assert_eq!(value(&read, 3).as_deref(), Some("a3"));
+    // The active segment holds slots 1..=3 only.
+    let read = wal.read_slot_range(4, 9).await.unwrap();
+    assert!(read.slots.is_empty() && read.segments_read.is_empty());
+
+    // After a seal the same records are read from the sealed segment, and
+    // new ones from the next active segment.
+    wal.seal_all().await.unwrap();
+    wal.append(&accepted_record(4, 2, PxBallot::new(0, 2), "b4"))
+        .await
+        .unwrap();
+    let read = wal.read_slot_range(1, 4).await.unwrap();
+    assert_eq!(read.segments_read, [1, 2]);
+    assert_eq!(value(&read, 1).as_deref(), Some("b1"));
+    assert_eq!(value(&read, 2).as_deref(), Some("a2"));
+    assert_eq!(value(&read, 4).as_deref(), Some("b4"));
+}
+
+/// Readers run against a writer that appends and seals: every record
+/// acknowledged before a read began is in what the read returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_range_read_finds_every_acknowledged_record_while_the_writer_runs() {
+    const SLOTS: u64 = 400;
+    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("wal-scan-active-race");
+    let mut wal_config = config(root.path());
+    // Small segments: the writer rotates many times under the readers.
+    wal_config.wal_segment_size = 2048;
+    let wal = WalEngine::create(Arc::new(IoBackend::File), wal_config, 1)
+        .await
+        .unwrap();
+    let acknowledged = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let writer = tokio::spawn({
+        let (wal, acknowledged) = (wal.clone(), acknowledged.clone());
+        async move {
+            for slot in 1..=SLOTS {
+                wal.append(&accepted_record(
+                    slot,
+                    1,
+                    PxBallot::new(0, 1),
+                    &format!("v{slot}"),
+                ))
+                .await
+                .unwrap();
+                acknowledged.store(slot, std::sync::atomic::Ordering::Release);
+            }
+        }
+    });
+    let mut reads = 0;
+    loop {
+        let through = acknowledged.load(std::sync::atomic::Ordering::Acquire);
+        if through != 0 {
+            let read = wal.read_slot_range(1, through).await.unwrap();
+            for slot in 1..=through {
+                let accepted = read
+                    .slots
+                    .get(&slot)
+                    .and_then(|journal| journal.accepted.as_ref())
+                    .unwrap_or_else(|| panic!("slot {slot} of 1..={through} was acknowledged and not read"));
+                assert_eq!(
+                    accepted.payload.to_bytes().as_ref(),
+                    format!("v{slot}").as_bytes()
+                );
+            }
+            reads += 1;
+        }
+        if through == SLOTS {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    writer.await.unwrap();
+    assert!(reads > 1, "the reads did not overlap the writer");
+}
+
+/// Segment 1: slots 1..=3 of term 1 and a vote of term 2. Segment 2: slots
+/// 4..=6 of term 2. Segment 3: slots 7 and 8 of term 3. All sealed; segment
+/// 4 is the empty active one.
+async fn covered_segments(root: &Path) {
+    let accepted = accepted_record;
+    let wal = WalEngine::create(Arc::new(IoBackend::File), config(root), 1)
+        .await
+        .unwrap();
+    let segments = [
+        vec![
+            accepted(1, 1, PxBallot::new(0, 1), "a1"),
+            accepted(2, 1, PxBallot::new(0, 1), "a2"),
+            accepted(3, 1, PxBallot::new(0, 1), "a3"),
+            WALRecord::from_vote_granted(1, 2, 7),
+        ],
+        vec![
+            accepted(4, 2, PxBallot::new(0, 7), "b4"),
+            accepted(5, 2, PxBallot::new(0, 7), "b5"),
+            accepted(6, 2, PxBallot::new(0, 7), "b6"),
+        ],
+        vec![
+            accepted(7, 3, PxBallot::new(0, 2), "c7"),
+            accepted(8, 3, PxBallot::new(0, 2), "c8"),
+        ],
+    ];
+    for records in segments {
+        for record in records {
+            wal.append(&record).await.unwrap();
+        }
+        wal.seal_all().await.unwrap();
+    }
+}
+
+fn damage(root: &Path, segment: u64) {
+    let file = segment_file(root, segment);
+    let mut bytes = std::fs::read(&file).unwrap();
+    bytes[40] ^= 1;
+    std::fs::write(&file, bytes).unwrap();
+}
+
+/// A replica whose engine holds every slot through C does not read the
+/// sealed segments at or below C: their entries give the term and the vote.
+/// The segments here are damaged after they were sealed, so reading one
+/// would fail the replay.
+#[tokio::test]
+async fn a_replay_after_the_engines_coverage_does_not_read_the_segments_behind_it() {
+    use crowdb_paxos_kv::wal::replay::replay_group_after;
+    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("wal-replay-after");
+    let backend = Arc::new(IoBackend::File);
+    let disks = [root.path().to_path_buf()];
+    covered_segments(root.path()).await;
+    let slots = |replay: &crowdb_paxos_kv::wal::replay::ReplayResult| {
+        replay
+            .records
+            .iter()
+            .filter(|record| record.slot != 0)
+            .map(|record| record.slot)
+            .collect::<Vec<_>>()
+    };
+
+    let full = replay_group(&backend, &disks, 1).await.unwrap();
+    assert_eq!(slots(&full), [1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!((full.current_term, full.voted_for), (3, None));
+    assert!(full.unread_segments.is_empty());
+
+    // A coverage inside segment 1 reads every segment and returns the slots
+    // after it.
+    let partial = replay_group_after(&backend, &disks, 1, 2).await.unwrap();
+    assert!(partial.unread_segments.is_empty());
+    assert_eq!(slots(&partial), [3, 4, 5, 6, 7, 8]);
+
+    damage(root.path(), 1);
+    damage(root.path(), 2);
+    let before = files(root.path());
+    assert_eq!(
+        replay_group(&backend, &disks, 1).await.unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+
+    let replay = replay_group_after(&backend, &disks, 1, 6).await.unwrap();
+    assert_eq!(replay.unread_segments, [1, 2]);
+    assert_eq!(slots(&replay), [7, 8]);
+    assert_eq!(
+        (replay.current_term, replay.voted_for),
+        (full.current_term, full.voted_for)
+    );
+    assert_eq!(replay.max_segment_id, full.max_segment_id);
+
+    // Every slot is covered: the log tip is still read, from the segment
+    // that can hold the highest accepted slot, and nothing else is.
+    let replay = replay_group_after(&backend, &disks, 1, 8).await.unwrap();
+    assert_eq!(replay.unread_segments, [1, 2]);
+    let tip = replay.records.iter().find(|record| record.slot != 0).unwrap();
+    assert_eq!(slots(&replay), [8]);
+    assert_eq!((tip.term, tip.to_log_entry().unwrap().slot), (3, 8));
+    assert_eq!(replay.current_term, 3);
+    assert_eq!(files(root.path()), before);
+
+    // A coverage that falls back below a damaged segment reads it again.
+    assert_eq!(
+        replay_group_after(&backend, &disks, 1, 5)
+            .await
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    // An unread segment must still be as long as its seal length.
+    let file = segment_file(root.path(), 1);
+    let bytes = std::fs::read(&file).unwrap();
+    std::fs::write(&file, &bytes[..bytes.len() - 1]).unwrap();
+    assert_eq!(
+        replay_group_after(&backend, &disks, 1, 6)
+            .await
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+}
+
+/// The vote of the highest term may be in a segment that is not read: its
+/// entry carries it.
+#[tokio::test]
+async fn the_vote_of_an_unread_segment_is_taken_from_its_entry() {
+    use crowdb_paxos_kv::wal::replay::replay_group_after;
+    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("wal-replay-after-vote");
+    let backend = Arc::new(IoBackend::File);
+    let disks = [root.path().to_path_buf()];
+    let wal = WalEngine::create(backend.clone(), config(root.path()), 1)
+        .await
+        .unwrap();
+    // Segment 1: slot 1 and the vote of term 5. Segment 2: slot 2.
+    wal.append(&accepted_record(1, 1, PxBallot::new(0, 1), "a1"))
+        .await
+        .unwrap();
+    wal.append(&WALRecord::from_vote_granted(1, 5, 9)).await.unwrap();
+    wal.seal_all().await.unwrap();
+    wal.append(&accepted_record(2, 1, PxBallot::new(0, 1), "a2"))
+        .await
+        .unwrap();
+    wal.seal_all().await.unwrap();
+    drop(wal);
+
+    let full = replay_group(&backend, &disks, 1).await.unwrap();
+    assert_eq!((full.current_term, full.voted_for), (5, Some(9)));
+    let replay = replay_group_after(&backend, &disks, 1, 1).await.unwrap();
+    assert_eq!(replay.unread_segments, [1]);
+    assert_eq!((replay.current_term, replay.voted_for), (5, Some(9)));
 }

@@ -29,14 +29,13 @@ use std::sync::Arc;
 use crowdb_protocol::fb::FBMsgType;
 use crowdb_protocol::kv_consensus_fb::{
     FBAcceptRequest, FBAcceptedResponse, FBAcceptedResponseArgs, FBAcceptedValue, FBAcceptedValueArgs,
-    FBBatchChosenNotification, FBChosenNotification, FBFetchGapRequest, FBFetchGapResponse,
-    FBFetchGapResponseArgs, FBHeartbeatResponse, FBHeartbeatResponseArgs, FBKvRetCode, FBPreVoteRequest,
-    FBPreVoteResponse, FBPreVoteResponseArgs, FBPrepareRequest, FBPromiseResponse, FBPromiseResponseArgs,
-    FBRequestVoteRequest, FBRequestVoteResponse, FBRequestVoteResponseArgs, FBSnapshotAbortRequest,
-    FBSnapshotAbortResponse, FBSnapshotAbortResponseArgs, FBSnapshotBeginRequest, FBSnapshotBeginResponse,
-    FBSnapshotBeginResponseArgs, FBSnapshotFinishRequest, FBSnapshotFinishResponse,
-    FBSnapshotFinishResponseArgs, FBSnapshotReadRequest, FBSnapshotReadResponse, FBSnapshotReadResponseArgs,
-    FBStepDownRequest, FBStepDownResponse, FBStepDownResponseArgs,
+    FBBatchChosenNotification, FBChosenNotification, FBHeartbeatResponse, FBHeartbeatResponseArgs,
+    FBKvRetCode, FBPreVoteRequest, FBPreVoteResponse, FBPreVoteResponseArgs, FBPrepareRequest,
+    FBPromiseResponse, FBPromiseResponseArgs, FBRequestVoteRequest, FBRequestVoteResponse,
+    FBRequestVoteResponseArgs, FBSnapshotAbortRequest, FBSnapshotAbortResponse, FBSnapshotAbortResponseArgs,
+    FBSnapshotBeginRequest, FBSnapshotBeginResponse, FBSnapshotBeginResponseArgs, FBSnapshotFinishRequest,
+    FBSnapshotFinishResponse, FBSnapshotFinishResponseArgs, FBSnapshotReadRequest, FBSnapshotReadResponse,
+    FBSnapshotReadResponseArgs, FBStepDownRequest, FBStepDownResponse, FBStepDownResponseArgs,
 };
 use crowdb_rpc_ffi::{Buffer, RpcServer, ServerRequest};
 use flatbuffers::FlatBufferBuilder;
@@ -45,7 +44,9 @@ use tracing::{debug, field, info_span, warn, Instrument, Span};
 
 use crate::cluster::local_replica::PxLocalReplica;
 use crate::cluster::px_kv_store::PxKvStore;
-use crate::cluster::replica::{PxReplicaError, ReplicaHandler, StepDownRequestPayload, VoteRequestPayload};
+use crate::cluster::replica::{
+    PxReplicaError, ReplicaHandler, StepDownRequestPayload, VoteReply, VoteRequestPayload,
+};
 use crate::paxos::roles::{PxAcceptReply, PxBallot, PxLogEntry, PxPrepareReply};
 use crate::rpc::snapshot_registry::{
     SnapshotRegistration, SnapshotRegistry, SnapshotSessionError, SnapshotSessionId, SnapshotSourceMetrics,
@@ -169,8 +170,12 @@ impl PxRpcService {
             Self::make_handler(Arc::clone(self), Arc::clone(server), Self::handle_batch_chosen),
         );
         server.register_handler(
-            FBMsgType::EFetchGapRequest.0 as u16,
-            Self::make_handler(Arc::clone(self), Arc::clone(server), Self::handle_fetch_gap),
+            FBMsgType::EResolveQueryRequest.0 as u16,
+            Self::make_handler(Arc::clone(self), Arc::clone(server), Self::handle_resolve_query),
+        );
+        server.register_handler(
+            FBMsgType::EResolveFetchRequest.0 as u16,
+            Self::make_handler(Arc::clone(self), Arc::clone(server), Self::handle_resolve_fetch),
         );
         server.register_handler(
             FBMsgType::ESnapshotBeginRequest.0 as u16,
@@ -213,7 +218,8 @@ impl PxRpcService {
             FBMsgType::EStepDownRequest,
             FBMsgType::EChosenNotification,
             FBMsgType::EBatchChosenNotification,
-            FBMsgType::EFetchGapRequest,
+            FBMsgType::EResolveQueryRequest,
+            FBMsgType::EResolveFetchRequest,
         ];
         if !consensus
             .iter()
@@ -250,11 +256,12 @@ mod heartbeat;
 mod notifications;
 #[allow(clippy::too_many_arguments)]
 mod prepare;
+mod resolve;
 mod responses;
 mod snapshots;
 use responses::{
-    build_accepted_response, build_fetch_gap_response, build_heartbeat_response, build_pre_vote_response,
-    build_promise_response, build_request_vote_response, build_step_down_response, finish_promise_response,
-    px_error_to_ret_code, snapshot_error, submit_error, submit_fb_response, submit_snapshot_begin,
-    submit_snapshot_close, submit_snapshot_read,
+    build_accepted_response, build_heartbeat_response, build_pre_vote_response, build_promise_response,
+    build_request_vote_response, build_step_down_response, finish_promise_response, px_error_to_ret_code,
+    snapshot_error, submit_error, submit_fb_response, submit_snapshot_begin, submit_snapshot_close,
+    submit_snapshot_read, Refusal,
 };

@@ -8,7 +8,8 @@ use crowdb_protocol::frame::{encode_stored_frame, FrameError, FrameExtension, Fr
 fn corrupt_or_wrong_identity_frames_are_errors_instead_of_shorter_candidates() {
     let first = Test::group(0, 1);
     let second = Test::group(first.len(), 1);
-    for offset in [27, second.len() - 1] {
+    // A payload byte, and the last byte of the id: the write time follows it.
+    for offset in [27, second.len() - 7] {
         let mut bad = second.clone();
         bad[offset] ^= 1;
         let bytes = [first.as_slice(), bad.as_slice()].concat();
@@ -28,10 +29,11 @@ fn wrong_roles_and_unsupported_revisions_are_rejected() {
     unsupported[..2].copy_from_slice(&0x0302_u16.to_le_bytes());
     // A Stream frame without a frame extension is not part of any append.
     let ordinary = encode_stored_frame(
-        FrameHeader::plain(FrameType::Stream, FrameExtension::None, 4, 1).unwrap(),
+        FrameHeader::plain(FrameType::Stream, FrameExtension::None, 4).unwrap(),
         Test::CHUNK,
         &[],
         b"data",
+        1,
     )
     .unwrap();
     for bytes in [unsupported, ordinary] {

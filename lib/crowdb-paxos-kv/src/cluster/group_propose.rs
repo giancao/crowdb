@@ -76,16 +76,13 @@ impl PxGroup {
         //     proposing tenure having stamped the new term yet.
         // Either miss surfaces as `NotLeader { hint: leader_endpoint }`
         // before slot allocation, draining in-flight client proposals.
-        let role_is_leader = replica.role() == crate::cluster::local_replica::PxLocalReplicaRole::Leader;
         let current_term = replica.current_term_snapshot();
-        let proposing_term = self.proposing_term.load(Ordering::Acquire);
         // Pinned-leader testkit groups construct the local replica with
         // role == Leader and never advance the term, so they pass the
         // gate with current_term == 0 == proposing_term. Production
         // leaders pass once `stamp_proposing_term` has run on tenure entry.
-        let gate_pass = role_is_leader
-            && current_term == proposing_term
-            && required_term.map_or(true, |term| term == current_term);
+        let gate_pass =
+            self.leads_term(current_term) && required_term.map_or(true, |term| term == current_term);
         if !gate_pass {
             return ProposeResult::NotLeader {
                 leader_hint: self.leader_endpoint().unwrap_or_default(),
@@ -192,13 +189,8 @@ impl PxGroup {
         let replica = &self.local_replica;
 
         // Re-check the leadership gate (see `propose`).
-        let role_is_leader = replica.role() == crate::cluster::local_replica::PxLocalReplicaRole::Leader;
         let current_term = replica.current_term_snapshot();
-        let proposing_term = self.proposing_term.load(Ordering::Acquire);
-        if !(role_is_leader
-            && current_term == proposing_term
-            && required_term.map_or(true, |term| term == current_term))
-        {
+        if !(self.leads_term(current_term) && required_term.map_or(true, |term| term == current_term)) {
             return ProposeResult::NotLeader {
                 leader_hint: self.leader_endpoint().unwrap_or_default(),
             };
@@ -227,10 +219,7 @@ impl PxGroup {
             Err(ApplyAdmissionError::Rejected(error)) => return ProposeResult::Rejected(error),
         };
         // Admission may suspend. Do not allocate a slot after a tenure change.
-        if replica.role() != crate::cluster::local_replica::PxLocalReplicaRole::Leader
-            || replica.current_term_snapshot() != current_term
-            || self.proposing_term.load(Ordering::Acquire) != current_term
-        {
+        if !self.leads_term(current_term) {
             return ProposeResult::NotLeader {
                 leader_hint: self.leader_endpoint().unwrap_or_default(),
             };
@@ -256,7 +245,7 @@ impl PxGroup {
         );
 
         'slot_retry: for _slot_attempt in 0..PaxosConfig::DEFAULT.max_slot_retries {
-            let base_entry = self.base_entry(slot, payload.clone());
+            let base_entry = self.base_entry(current_term, slot, payload.clone());
             let mut force_prepare = self.config.force_classic; // Classic: always prepare; Leader: Phase-2 only
             let mut min_round = 0u64;
 
@@ -270,7 +259,7 @@ impl PxGroup {
 
                 if force_prepare {
                     match self
-                        .run_prepare_phase(replica, slot, payload.clone(), quorum, min_round)
+                        .run_prepare_phase(replica, current_term, slot, payload.clone(), quorum, min_round)
                         .await
                     {
                         PrepareAttempt::Proceed {
@@ -310,20 +299,24 @@ impl PxGroup {
                                     leader_hint: self.leader_endpoint().unwrap_or_default(),
                                 };
                             }
+                            // The voters are in another configuration. This
+                            // group proposes again once it is replaced by one
+                            // of their membership epoch and elected in it.
                             if let PxPaxosError::MembershipEpochMismatch { responder_epoch } = &error {
-                                let adopted = self.adopt_membership_epoch(*responder_epoch);
                                 warn!(
                                     group_id,
                                     slot,
-                                    attempt,
+                                    proposer_epoch = self.membership_epoch(),
                                     responder_epoch,
-                                    adopted_epoch = adopted,
-                                    "prepare epoch mismatch; adopted responder epoch, retrying same slot"
+                                    "prepare stopped: a voter is in another membership epoch"
                                 );
-                                last_error = error.keyword().to_string();
-                                sleep(Self::retry_backoff(attempt)).await;
-                                continue;
+                                return ProposeResult::NotLeader {
+                                    leader_hint: self.leader_endpoint().unwrap_or_default(),
+                                };
                             }
+                            // A decided slot keeps the value resolve finds;
+                            // this proposal takes the next slot.
+                            self.resolve_if_decided(slot, &error).await;
                             last_error = error.keyword().to_string();
                             break;
                         }
@@ -400,6 +393,11 @@ impl PxGroup {
                                     Err(error) => return ProposeResult::Err(error),
                                 }
                             }
+                            if !self.leads_term(current_term) {
+                                return ProposeResult::NotLeader {
+                                    leader_hint: self.leader_endpoint().unwrap_or_default(),
+                                };
+                            }
                             slot = self.next_slot.fetch_add(1, Ordering::Relaxed);
                             continue 'slot_retry;
                         }
@@ -437,19 +435,18 @@ impl PxGroup {
                             };
                         }
                         if let PxPaxosError::MembershipEpochMismatch { responder_epoch } = &error {
-                            let adopted = self.adopt_membership_epoch(*responder_epoch);
                             warn!(
                                 group_id,
                                 slot,
-                                attempt,
+                                proposer_epoch = self.membership_epoch(),
                                 responder_epoch,
-                                adopted_epoch = adopted,
-                                "accept epoch mismatch; adopted responder epoch, retrying same slot"
+                                "accept stopped: a voter is in another membership epoch"
                             );
-                            last_error = error.keyword().to_string();
-                            sleep(Self::retry_backoff(attempt)).await;
-                            continue;
+                            return ProposeResult::NotLeader {
+                                leader_hint: self.leader_endpoint().unwrap_or_default(),
+                            };
                         }
+                        self.resolve_if_decided(slot, &error).await;
                         last_error = error.keyword().to_string();
                         break;
                     }
@@ -458,7 +455,7 @@ impl PxGroup {
 
             warn!(slot, last_error, "slot proposal failed; retrying on next slot");
             if let Some((key, expected_revision)) = condition {
-                let Some(resolved) = self.resolve_conditional_slot(slot, quorum).await else {
+                let Some(resolved) = self.resolve_conditional_slot(current_term, slot, quorum).await else {
                     return ProposeResult::OutcomeUnknown;
                 };
                 replica.await_apply_fence(slot).await;
@@ -483,6 +480,11 @@ impl PxGroup {
                     }
                     Err(error) => return ProposeResult::Err(error),
                 }
+            }
+            if !self.leads_term(current_term) {
+                return ProposeResult::NotLeader {
+                    leader_hint: self.leader_endpoint().unwrap_or_default(),
+                };
             }
             slot = self.next_slot.fetch_add(1, Ordering::Relaxed);
         }
@@ -509,12 +511,12 @@ impl PxGroup {
     /// key guard. Phase 1 adopts any value already accepted there; otherwise
     /// the empty payload is a `NoOp`. A failed repair leaves CAS admission to be
     /// closed by the caller.
-    async fn resolve_conditional_slot(&self, slot: u64, quorum: usize) -> Option<PxLogEntry> {
+    async fn resolve_conditional_slot(&self, term: u64, slot: u64, quorum: usize) -> Option<PxLogEntry> {
         let replica = &self.local_replica;
         let mut min_round = 0_u64;
         for attempt in 0..PaxosConfig::DEFAULT.max_paxos_retries {
             let entry = match self
-                .run_prepare_phase(replica, slot, bytes::Bytes::new().into(), quorum, min_round)
+                .run_prepare_phase(replica, term, slot, bytes::Bytes::new().into(), quorum, min_round)
                 .await
             {
                 PrepareAttempt::Proceed { entry, .. } => entry,
@@ -523,7 +525,10 @@ impl PxGroup {
                     sleep(Self::retry_backoff(attempt)).await;
                     continue;
                 }
-                PrepareAttempt::Fail { .. } => return None,
+                PrepareAttempt::Fail { error } => {
+                    self.resolve_if_decided(slot, &error).await;
+                    return None;
+                }
             };
             match self.run_accept_phase(replica, &entry, quorum).await {
                 AcceptAttempt::Chosen => {
@@ -535,10 +540,21 @@ impl PxGroup {
                     min_round = next_min_round;
                     sleep(Self::retry_backoff(attempt)).await;
                 }
-                AcceptAttempt::Fail { .. } => return None,
+                AcceptAttempt::Fail { error } => {
+                    self.resolve_if_decided(slot, &error).await;
+                    return None;
+                }
             }
         }
         None
+    }
+
+    /// A member answered that it has applied `slot`: nothing can be
+    /// proposed there, and resolve finds the value it was given.
+    async fn resolve_if_decided(&self, slot: u64, error: &PxPaxosError) {
+        if matches!(error, PxPaxosError::SlotDecided { .. }) {
+            self.resolve_decided_slot(slot).await;
+        }
     }
 
     pub(super) fn retry_backoff(attempt: usize) -> Duration {

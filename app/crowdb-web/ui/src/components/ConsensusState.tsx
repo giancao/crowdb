@@ -2,11 +2,12 @@
 // Licensed under the Apache License, Version 2.0.
 
 import type { ElectionState, ReadState } from '../types';
+import { formatTerm } from '../utils/term';
 
 /** Election state region. */
 export function ElectionStateRegion({ state }: { state: ElectionState }) {
   const rows: { label: string; value: string }[] = [
-    { label: 'Term', value: String(state.current_term) },
+    { label: 'Term', value: formatTerm(state.current_term) },
     ...(state.election_count != null
       ? [{ label: 'Elections', value: String(state.election_count) }]
       : []),

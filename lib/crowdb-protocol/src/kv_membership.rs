@@ -29,6 +29,13 @@ pub struct GroupMembership {
     pub epoch: u64,
     pub members: Vec<GroupMember>,
     pub installation: GroupMembershipState,
+    /// Once ready: the highest slot the configuration before this epoch may
+    /// have decided, fixed when enough of its members installed this epoch.
+    /// The next change begins only once every member of the next
+    /// configuration holds the slots up to it. While installing: the
+    /// boundary of the change before, which this epoch is installed with.
+    #[serde(default)]
+    pub boundary_slot: Option<u64>,
 }
 
 impl GroupMembership {
@@ -49,6 +56,29 @@ impl GroupMembership {
         }
         Ok(())
     }
+}
+
+/// A change moves at most one voting member in or out: only then does every
+/// majority of the one configuration meet every majority of the other.
+///
+/// # Errors
+/// Names the voting replicas that differ when there is more than one.
+pub fn validate_single_voter_change(previous: &[GroupMember], next: &[GroupMember]) -> Result<(), String> {
+    let voters = |members: &[GroupMember]| -> BTreeSet<u64> {
+        members
+            .iter()
+            .filter(|member| member.voting)
+            .map(|member| member.replica_id)
+            .collect()
+    };
+    let (previous, next) = (voters(previous), voters(next));
+    let changed: Vec<u64> = previous.symmetric_difference(&next).copied().collect();
+    if changed.len() > 1 {
+        return Err(format!(
+            "a membership change moves one voting replica, not {changed:?}"
+        ));
+    }
+    Ok(())
 }
 
 /// Sort members into canonical identity order and validate them.

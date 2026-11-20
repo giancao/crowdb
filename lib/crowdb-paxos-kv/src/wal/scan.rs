@@ -12,18 +12,19 @@
 //!
 //! The scan only reads. [`repair_group`] writes the entries a scan calls for.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::paxos::roles::{PxLogEntry, PxProposalNumber, SlotIndex};
 use crate::paxos::PxGroupId;
 
-use super::record::{RecordError, RecordType, WALRecord};
+use super::record::{RecordError, RecordType, SegmentEpoch, WALRecord};
 use super::segment::{parse_segment_filename, FramesAt, SegmentReader};
 use super::segment_meta::{
-    load_segment_meta, rebuild_segment_meta, SealedEntry, SegmentMetaEntries, SegmentMetaWriter,
+    load_segment_meta, rebuild_segment_meta, segment_path, SealedEntry, SegmentMetaEntries, SegmentMetaWriter,
 };
 use super::IoBackend;
 
@@ -49,6 +50,10 @@ pub enum SegmentState {
     /// Its records are valid up to the seal length, but the entry counts
     /// them differently.
     EntryMismatch,
+    /// Its entry says that every record is at or below the slot the caller
+    /// starts from. The file is at least as long as the seal length and was
+    /// not read: the entry stands for its records.
+    NotRead,
     Damaged(Damage),
 }
 
@@ -76,7 +81,7 @@ impl SegmentScan {
     pub fn repair_entry(&self) -> Option<SealedEntry> {
         match self.state {
             SegmentState::Unsealed | SegmentState::EntryMismatch => self.found,
-            SegmentState::Consistent | SegmentState::Damaged(_) => None,
+            SegmentState::Consistent | SegmentState::NotRead | SegmentState::Damaged(_) => None,
         }
     }
 }
@@ -270,6 +275,24 @@ pub async fn scan_group(
     disk_paths: &[PathBuf],
     group_id: PxGroupId,
     metadata: MetadataUse,
+    visit: impl FnMut(usize, u64, u64, WALRecord),
+) -> io::Result<GroupScan> {
+    scan_group_after(backend, disk_paths, group_id, metadata, None, visit).await
+}
+
+/// [`scan_group`] that does not read the sealed segments whose records are
+/// all at or below `covered`: a caller that starts from that slot needs
+/// their entries only. Such a segment is checked to be as long as its seal
+/// length and reported as [`SegmentState::NotRead`].
+///
+/// # Errors
+/// As [`scan_group`].
+pub async fn scan_group_after(
+    backend: &Arc<IoBackend>,
+    disk_paths: &[PathBuf],
+    group_id: PxGroupId,
+    metadata: MetadataUse,
+    covered: Option<SlotIndex>,
     mut visit: impl FnMut(usize, u64, u64, WALRecord),
 ) -> io::Result<GroupScan> {
     let mut files: Vec<(u64, usize, PathBuf)> = Vec::new();
@@ -318,6 +341,14 @@ pub async fn scan_group(
     files.sort_by_key(|&(segment_id, ..)| segment_id);
     for (segment_id, disk_idx, path) in files {
         let entry = metas[disk_idx].sealed(segment_id).copied();
+        if let (Some(entry), Some(covered)) = (entry, covered) {
+            if entry.max_slot <= covered {
+                group
+                    .segments
+                    .push(unread_segment(backend, &path, group_id, disk_idx, entry).await?);
+                continue;
+            }
+        }
         let scan = scan_segment(
             backend,
             &path,
@@ -332,6 +363,61 @@ pub async fn scan_group(
     }
     group.segments.sort_by_key(|segment| segment.segment_id);
     Ok(group)
+}
+
+/// A sealed segment that is not read: only its length is checked.
+async fn unread_segment(
+    backend: &IoBackend,
+    path: &std::path::Path,
+    group_id: PxGroupId,
+    disk_idx: usize,
+    entry: SealedEntry,
+) -> io::Result<SegmentScan> {
+    let mut reader = SegmentReader::open(backend, path, group_id).await?;
+    let state = if reader.limit(entry.seal_length).is_err() {
+        SegmentState::Damaged(Damage::ShorterThanSeal {
+            file_len: reader.end(),
+        })
+    } else {
+        SegmentState::NotRead
+    };
+    Ok(SegmentScan {
+        disk_idx,
+        segment_id: entry.segment_id,
+        entry: Some(entry),
+        found: None,
+        invalid: Vec::new(),
+        records_after_invalid: 0,
+        state,
+    })
+}
+
+/// Read a segment that [`scan_group_after`] left unread.
+///
+/// # Errors
+/// Returns IO error if the segment cannot be read. A segment that is read
+/// but damaged is reported in the result.
+pub async fn scan_unread_segment(
+    backend: &Arc<IoBackend>,
+    disk_paths: &[PathBuf],
+    group_id: PxGroupId,
+    segment: &SegmentScan,
+    mut visit: impl FnMut(u64, WALRecord),
+) -> io::Result<SegmentScan> {
+    let path = segment_path(
+        &disk_paths[segment.disk_idx].join(format!("group{group_id}")),
+        segment.segment_id,
+    );
+    scan_segment(
+        backend,
+        &path,
+        group_id,
+        segment.disk_idx,
+        segment.segment_id,
+        segment.entry,
+        &mut visit,
+    )
+    .await
 }
 
 /// How much a repair writes.
@@ -406,4 +492,176 @@ pub async fn repair_group(
         scan,
         entries_written,
     })
+}
+
+/// What the journal holds for one slot: the state an acceptor has after
+/// replaying the slot's records.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SlotJournal {
+    /// Highest number the slot was promised to or accepted at.
+    pub promised: Option<PxProposalNumber>,
+    /// Accepted proposal with the highest number; of equal ones, the one
+    /// written last.
+    pub accepted: Option<PxLogEntry>,
+}
+
+/// The written part of the segment a disk's writer is appending to. The
+/// writer publishes it before it acknowledges the records of a batch, so a
+/// reader that takes it finds every acknowledged record of that segment
+/// below `written_len`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActiveTail {
+    pub disk_idx: usize,
+    pub segment_id: u64,
+    pub epoch: SegmentEpoch,
+    /// Bytes from the start of the file that hold complete records.
+    pub written_len: u64,
+    /// Lowest and highest slot of its records; both 0 without slot records.
+    pub min_slot: SlotIndex,
+    pub max_slot: SlotIndex,
+}
+
+/// Result of [`read_slot_range`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SlotRangeRead {
+    /// Every slot of the range that has a record in a segment that was read.
+    pub slots: BTreeMap<SlotIndex, SlotJournal>,
+    /// Segments that were read, in the order they were read: sealed ones,
+    /// and the written part of an active one the caller named.
+    pub segments_read: Vec<u64>,
+    /// Segments without a seal entry that the caller did not name as
+    /// active. Their records are not in `slots`.
+    pub unsealed_segments: Vec<u64>,
+}
+
+/// Read what the sealed segments of a group hold for the slots `first..=last`.
+/// Only segments whose slot range meets the requested one are read, each
+/// once and in segment order; nothing read is kept after the call returns.
+///
+/// # Errors
+/// Returns IO error if metadata or a segment cannot be read, and
+/// `InvalidData` if a segment that must be read is damaged: a damaged
+/// journal does not say what a slot holds.
+pub async fn read_slot_range(
+    backend: &Arc<IoBackend>,
+    disk_paths: &[PathBuf],
+    group_id: PxGroupId,
+    first: SlotIndex,
+    last: SlotIndex,
+) -> io::Result<SlotRangeRead> {
+    read_slot_range_with_active(backend, disk_paths, group_id, first, last, &[]).await
+}
+
+/// [`read_slot_range`] that also reads the written part of the segments in
+/// `active`. The caller takes `active` from the writers before this reads
+/// the segment metadata: a segment sealed in between is then found sealed.
+///
+/// # Errors
+/// As [`read_slot_range`].
+pub async fn read_slot_range_with_active(
+    backend: &Arc<IoBackend>,
+    disk_paths: &[PathBuf],
+    group_id: PxGroupId,
+    first: SlotIndex,
+    last: SlotIndex,
+    active: &[ActiveTail],
+) -> io::Result<SlotRangeRead> {
+    let mut read = SlotRangeRead::default();
+    let mut sealed: Vec<(usize, PathBuf, SealedEntry)> = Vec::new();
+    for (disk_idx, disk_path) in disk_paths.iter().enumerate() {
+        let group_dir = disk_path.join(format!("group{group_id}"));
+        if !backend.exists(&group_dir).await {
+            continue;
+        }
+        let meta = load_segment_meta(backend, &group_dir, group_id).await?;
+        for entry_path in backend.read_dir(&group_dir).await? {
+            let Some(segment_id) = entry_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(parse_segment_filename)
+            else {
+                continue;
+            };
+            if meta.is_removed(segment_id) {
+                continue;
+            }
+            match meta.sealed(segment_id) {
+                // Slot 0 belongs to votes; a segment without slot records has
+                // `max_slot` 0.
+                Some(entry) if entry.max_slot >= first.max(1) && entry.min_slot <= last => {
+                    sealed.push((disk_idx, entry_path, *entry));
+                }
+                Some(_) => {}
+                None => match active
+                    .iter()
+                    .find(|tail| tail.disk_idx == disk_idx && tail.segment_id == segment_id)
+                {
+                    // Read like a sealed segment, up to what was written
+                    // when the tail was taken.
+                    Some(tail) if tail.max_slot >= first.max(1) && tail.min_slot <= last => {
+                        sealed.push((
+                            disk_idx,
+                            entry_path,
+                            SealedEntry {
+                                segment_id,
+                                seal_length: tail.written_len,
+                                min_slot: tail.min_slot,
+                                max_slot: tail.max_slot,
+                                record_count: 0,
+                                max_term: 0,
+                                vote: None,
+                                epoch: Some(tail.epoch),
+                            },
+                        ));
+                    }
+                    Some(_) => {}
+                    None => read.unsealed_segments.push(segment_id),
+                },
+            }
+        }
+    }
+    sealed.sort_by_key(|(_, _, entry)| entry.segment_id);
+    read.unsealed_segments.sort_unstable();
+    for (disk_idx, path, entry) in sealed {
+        let slots = &mut read.slots;
+        let scan = scan_segment(
+            backend,
+            &path,
+            group_id,
+            disk_idx,
+            entry.segment_id,
+            Some(entry),
+            &mut |_, record| {
+                if record.slot < first || record.slot > last {
+                    return;
+                }
+                let slot = slots.entry(record.slot).or_default();
+                let number = PxProposalNumber::new(record.term, record.ballot);
+                if slot.promised.map_or(true, |promised| number > promised) {
+                    slot.promised = Some(number);
+                }
+                if let Some(accepted) = record.to_log_entry() {
+                    let newer = slot
+                        .accepted
+                        .as_ref()
+                        .map_or(true, |current| number >= current.number());
+                    if newer {
+                        slot.accepted = Some(accepted);
+                    }
+                }
+            },
+        )
+        .await?;
+        if let SegmentState::Damaged(damage) = scan.state {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "WAL segment {} of group {group_id} is damaged ({damage:?}, invalid regions {:?})",
+                    entry.segment_id, scan.invalid
+                ),
+            ));
+        }
+        read.segments_read.push(entry.segment_id);
+    }
+    Ok(read)
 }

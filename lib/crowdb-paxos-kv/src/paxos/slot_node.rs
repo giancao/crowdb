@@ -3,176 +3,162 @@
 
 #![allow(unsafe_code)]
 
-use crate::paxos::roles::{PxBallot, PxLogEntry, SlotIndex};
+use crate::paxos::roles::{PxLogEntry, PxProposalNumber, SlotIndex};
 use crate::paxos::slot_list::PxSlotList;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 // ------------------------------------------------------------------
 // Slot node
 // ------------------------------------------------------------------
 
+/// What an acceptor holds for one slot: the highest proposal number it
+/// promised, and the proposal it accepted last.
+///
+/// A published state never changes, except that its accepted proposal
+/// becomes durable. Prepare and Accept replace the whole state with one CAS,
+/// so the accepted value a promise reports and the promise an Accept is
+/// checked against belong to the same instant.
+pub struct PxSlotState {
+    promised: PxProposalNumber,
+    accepted: Option<PxLogEntry>,
+    /// The journal holds the Accepted record of `accepted`. Memory only: the
+    /// entry enters the acceptor before its record is written, and what a
+    /// restart replays from the journal is durable by being there.
+    durable: AtomicBool,
+    /// Next older state in the node's list of replaced states.
+    retired_next: AtomicPtr<PxSlotState>,
+}
+
+impl PxSlotState {
+    #[must_use]
+    pub fn new(promised: PxProposalNumber, accepted: Option<PxLogEntry>) -> Self {
+        Self {
+            promised,
+            accepted,
+            durable: AtomicBool::new(false),
+            retired_next: AtomicPtr::new(null_mut()),
+        }
+    }
+
+    /// Highest proposal number promised or accepted.
+    #[must_use]
+    pub fn promised(&self) -> PxProposalNumber {
+        self.promised
+    }
+
+    #[must_use]
+    pub fn accepted(&self) -> Option<&PxLogEntry> {
+        self.accepted.as_ref()
+    }
+
+    /// Whether the journal holds the Accepted record of [`Self::accepted`].
+    #[must_use]
+    pub fn accepted_is_durable(&self) -> bool {
+        self.durable.load(Ordering::SeqCst)
+    }
+
+    fn accepted_number(&self) -> Option<PxProposalNumber> {
+        self.accepted.as_ref().map(PxLogEntry::number)
+    }
+}
+
+// The node shares its states between threads through raw pointers, which
+// the compiler does not check.
+const _: () = {
+    const fn shared_between_threads<T: Send + Sync>() {}
+    shared_between_threads::<PxSlotState>();
+};
+
 /// Per-slot state stored inside a `SlotList`.
 ///
 /// The node pointer itself is installed once via `SlotList::insert` or a CAS on
-/// the slot pointer; after that only the *fields* inside the node mutate, keeping
-/// the outer pointer stable.
+/// the slot pointer; after that only the state inside the node is replaced,
+/// keeping the outer pointer stable.
 #[derive(Default)]
 pub struct PxSlotNode {
-    /// Highest ballot promised. Null until first `prepare`.
-    pub(crate) promised: AtomicPtr<PxBallot>,
-    /// Accepted entry. Null until first `accept`.
-    pub(crate) accepted: AtomicPtr<PxLogEntry>,
-
-    // ---------- deferred reclamation state (correctness-critical) ----------
-    // Replaced field pointers are pushed here and reclaimed when node drops.
-    pub(crate) retired_promised: AtomicPtr<RetiredPtr<PxBallot>>,
-    pub(crate) retired_accepted: AtomicPtr<RetiredPtr<PxLogEntry>>,
+    /// Null until the first Prepare or Accept.
+    state: AtomicPtr<PxSlotState>,
+    /// Replaced states, reclaimed when the node drops: a reader keeps using
+    /// the state it loaded for as long as it holds the node.
+    retired: AtomicPtr<PxSlotState>,
 }
 
 impl Drop for PxSlotNode {
     fn drop(&mut self) {
-        let promised = self.promised.load(Ordering::Acquire);
-        if !promised.is_null() {
-            unsafe {
-                drop(Box::from_raw(promised));
+        for head in [&self.state, &self.retired] {
+            let mut state = head.load(Ordering::Acquire);
+            while !state.is_null() {
+                let state_box = unsafe { Box::from_raw(state) };
+                state = state_box.retired_next.load(Ordering::Acquire);
             }
         }
-
-        let accepted = self.accepted.load(Ordering::Acquire);
-        if !accepted.is_null() {
-            unsafe {
-                drop(Box::from_raw(accepted));
-            }
-        }
-
-        Self::drain_retired(&self.retired_promised);
-        Self::drain_retired(&self.retired_accepted);
     }
 }
 
 impl PxSlotNode {
-    fn push_retired<U>(head: &AtomicPtr<RetiredPtr<U>>, ptr: *mut U) {
-        if ptr.is_null() {
-            return;
-        }
-        let node = Box::into_raw(Box::new(RetiredPtr {
-            ptr,
-            next: null_mut(),
-        }));
-        loop {
-            let old = head.load(Ordering::Acquire);
+    /// The slot's current state, `None` before the first Prepare or Accept.
+    pub fn state(&self) -> Option<&PxSlotState> {
+        unsafe { self.state.load(Ordering::Acquire).as_ref() }
+    }
+
+    /// Publish `next` if `current` is still the slot's state. Returns `false`
+    /// if another writer replaced it first; the caller decides again on the
+    /// state it finds then.
+    pub fn replace(&self, current: Option<&PxSlotState>, next: PxSlotState) -> bool {
+        let current = current.map_or(null_mut(), |state| std::ptr::addr_of!(*state).cast_mut());
+        let next = Box::into_raw(Box::new(next));
+        if self
+            .state
+            .compare_exchange(current, next, Ordering::SeqCst, Ordering::Acquire)
+            .is_err()
+        {
             unsafe {
-                (*node).next = old;
+                drop(Box::from_raw(next));
             }
-            if head
-                .compare_exchange(old, node, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
+            return false;
+        }
+        if let Some(replaced) = unsafe { current.as_ref() } {
+            // A journal record covers a proposal, not a state: a promise
+            // copies the accepted entry, and an Accept may repeat it. The
+            // mark may be set on `replaced` while it is being replaced, so
+            // read it after the CAS; `mark_durable` reads the state after
+            // setting the mark, and one of the two sees the other.
+            let next = unsafe { &*next };
+            if replaced.accepted_number().is_some()
+                && replaced.accepted_number() == next.accepted_number()
+                && replaced.accepted_is_durable()
             {
-                break;
+                next.durable.store(true, Ordering::SeqCst);
             }
-        }
-    }
-
-    fn drain_retired<U>(head: &AtomicPtr<RetiredPtr<U>>) {
-        let mut node = head.load(Ordering::Acquire);
-        while !node.is_null() {
-            let next = unsafe { (*node).next };
-            let ptr = unsafe { (*node).ptr };
-            if !ptr.is_null() {
-                unsafe {
-                    drop(Box::from_raw(ptr));
+            // Only the writer that replaced a state links it, and links it once.
+            let mut head = self.retired.load(Ordering::Acquire);
+            loop {
+                replaced.retired_next.store(head, Ordering::Release);
+                match self
+                    .retired
+                    .compare_exchange(head, current, Ordering::AcqRel, Ordering::Acquire)
+                {
+                    Ok(_) => break,
+                    Err(actual) => head = actual,
                 }
             }
-            unsafe {
-                drop(Box::from_raw(node));
-            }
-            node = next;
         }
+        true
     }
 
-    /// Load the current promised ballot (may be null).
-    pub fn promised(&self) -> Option<&PxBallot> {
-        let p = self.promised.load(Ordering::Acquire);
-        if p.is_null() {
-            None
-        } else {
-            Some(unsafe { &*p })
-        }
-    }
-
-    pub fn promised_cloned(&self) -> Option<PxBallot> {
-        self.promised().copied()
-    }
-
-    /// CAS the promised ballot from `expected` to `new`.
-    ///
-    /// Returns `Ok(_)` on success, `Err(actual)` on failure.
-    ///
-    /// # Errors
-    /// Returns `Err(actual)` if the current value does not match `expected`.
-    pub fn cas_promised(
-        &self,
-        expected: *mut PxBallot,
-        new: PxBallot,
-    ) -> Result<*mut PxBallot, *mut PxBallot> {
-        let new_ptr = Box::into_raw(Box::new(new));
-        match self
-            .promised
-            .compare_exchange(expected, new_ptr, Ordering::AcqRel, Ordering::Acquire)
-        {
-            Ok(old) => {
-                Self::push_retired(&self.retired_promised, old);
-                Ok(new_ptr)
+    /// Record that the journal holds the Accepted record of the proposal
+    /// `number`. Does nothing if the slot holds another proposal by now.
+    pub fn mark_durable(&self, number: PxProposalNumber) {
+        loop {
+            let Some(state) = self.state() else { return };
+            if state.accepted_number() != Some(number) {
+                return;
             }
-            Err(actual) => {
-                unsafe {
-                    drop(Box::from_raw(new_ptr));
-                }
-                Err(actual)
-            }
-        }
-    }
-
-    /// Load the current accepted entry (may be null).
-    pub fn accepted(&self) -> Option<&PxLogEntry> {
-        let p = self.accepted.load(Ordering::Acquire);
-        if p.is_null() {
-            None
-        } else {
-            Some(unsafe { &*p })
-        }
-    }
-
-    pub fn accepted_cloned(&self) -> Option<PxLogEntry> {
-        self.accepted().cloned()
-    }
-
-    /// CAS the accepted entry from `expected` to `new`.
-    ///
-    /// Returns `Ok(_)` on success, `Err(actual)` on failure.
-    ///
-    /// # Errors
-    /// Returns `Err(actual)` if the current value does not match `expected`.
-    pub fn cas_accepted(
-        &self,
-        expected: *mut PxLogEntry,
-        new: PxLogEntry,
-    ) -> Result<*mut PxLogEntry, *mut PxLogEntry> {
-        let new_ptr = Box::into_raw(Box::new(new));
-        match self
-            .accepted
-            .compare_exchange(expected, new_ptr, Ordering::AcqRel, Ordering::Acquire)
-        {
-            Ok(old) => {
-                Self::push_retired(&self.retired_accepted, old);
-                Ok(new_ptr)
-            }
-            Err(actual) => {
-                unsafe {
-                    drop(Box::from_raw(new_ptr));
-                }
-                Err(actual)
+            state.durable.store(true, Ordering::SeqCst);
+            // See `replace` for a state that was replaced meanwhile.
+            if std::ptr::eq(self.state.load(Ordering::SeqCst), state) {
+                return;
             }
         }
     }
@@ -207,9 +193,4 @@ pub fn get_or_prepare_slot(list: &PxSlotList<PxSlotNode>, slot: SlotIndex) -> Op
     // guard is dropped here (chunk pin released), but the node itself
     // remains valid because SlotList::insert never replaces a slot pointer.
     Some(unsafe { &*ptr })
-}
-
-pub(crate) struct RetiredPtr<T> {
-    ptr: *mut T,
-    next: *mut RetiredPtr<T>,
 }

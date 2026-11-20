@@ -275,13 +275,13 @@ impl LargeObjectWriter {
                 .as_ref()
                 .and_then(ChunkWriter::current_chunk_id)
                 .ok_or_else(|| IoError::Internal("large writer has no chunk ID".into()))?;
-            let write_time_ms = SystemTime::now()
+            let write_time_debug_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |duration| {
                     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
                 });
             let frame = chunk_frame_type(chunk_id)
-                .and_then(|frame_type| encode_frame(frame_type, chunk_id, &payload, write_time_ms))
+                .and_then(|frame_type| encode_frame(frame_type, chunk_id, &payload, write_time_debug_ms))
                 .map_err(|error| IoError::WriteFailed(error.to_string()))?;
             let remaining = self
                 .chunk_writer

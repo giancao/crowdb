@@ -262,10 +262,6 @@ pub struct PxElectionConfig {
     pub max_clock_skew_ms: u64,
     /// Maximum concurrent slots in new-leader open-prefix recovery.
     pub bulk_prepare_window: u64,
-    /// Gap count at which snapshot catch-up would be useful. Atomic snapshot
-    /// replacement for running replicas is not implemented, so bounded
-    /// `FetchGap` continues above this diagnostic threshold. Default: 1024.
-    pub catchup_snapshot_threshold: u64,
     /// Test-only override: when `true`, the election driver task is not
     /// spawned. Used by `testkit::cluster::start_cluster` to keep legacy M1/M2
     /// tests deterministic (pinned leader via `set_leader_id`).
@@ -323,7 +319,6 @@ impl PxElectionConfig {
         lease_duration_ms: 3000,
         max_clock_skew_ms: 500,
         bulk_prepare_window: 1024,
-        catchup_snapshot_threshold: 1024,
         election_driver_disabled: false,
         // Maintenance loop tick: pure watchdog now that flush and snapshot
         // are event-driven (auto-trigger on freeze / dirty-page count). Only
@@ -353,7 +348,6 @@ impl PxElectionConfig {
             lease_duration_ms: 25,
             max_clock_skew_ms: 1,
             bulk_prepare_window: 1024,
-            catchup_snapshot_threshold: 1024,
             election_driver_disabled: false,
             maintenance_tick_ms: 500,
             snapshot_slot_threshold: 1000,
@@ -386,7 +380,6 @@ impl PxElectionConfig {
             lease_duration_ms: 800,
             max_clock_skew_ms: 100,
             bulk_prepare_window: 1024,
-            catchup_snapshot_threshold: 1024,
             election_driver_disabled: false,
             maintenance_tick_ms: 3_000,
             snapshot_slot_threshold: 1_000_000,
@@ -409,7 +402,7 @@ impl Default for PxElectionConfig {
 ///
 /// Merges all sub-configs (`ServerConfig`, `PaxosConfig`,
 /// `PxElectionConfig`, `WalConfig`) and the former `PxGroup` internal
-/// flags (`force_classic`, `wal_early_ack`, `async_engine_apply`) into
+/// flags (`force_classic`, `async_engine_apply`) into
 /// one struct with `serde` derives for TOML file loading. Runtime
 /// paths and backends are `#[serde(skip)]` — set from CLI args after
 /// loading.
@@ -439,9 +432,6 @@ pub struct PaxosKvConfig {
     /// static: force classic paxos path (no pipelining).
     #[serde(default)]
     pub force_classic: bool,
-    /// static: early WAL ack timing.
-    #[serde(default = "default_true")]
-    pub wal_early_ack: bool,
     /// static: async engine apply (R35).
     #[serde(default = "default_true")]
     pub async_engine_apply: bool,
@@ -554,7 +544,6 @@ impl Default for PaxosKvConfig {
             election: PxElectionConfig::DEFAULT,
             wal: WalConfig::default(),
             force_classic: false,
-            wal_early_ack: true,
             // R35: async engine apply on by default — the Linearizable
             // read path's apply fence (`PxLearner::await_applied`) preserves
             // read-your-writes, so moving `learn_chosen` off the write
@@ -604,7 +593,7 @@ impl PaxosKvConfig {
         crowdb_common::config::load_from_file::<Self>(path)
     }
 
-    /// Test profile — fast election timings, `wal_early_ack` off.
+    /// Test profile — fast election timings.
     #[must_use]
     pub fn for_tests() -> Self {
         Self {
@@ -664,15 +653,15 @@ mod tests {
         let toml_str = toml::to_string(&config).unwrap();
         let restored: PaxosKvConfig = toml::from_str(&toml_str).unwrap();
         assert_eq!(restored.max_inflight(), config.max_inflight());
-        assert_eq!(restored.wal_early_ack, config.wal_early_ack);
+        assert_eq!(restored.async_engine_apply, config.async_engine_apply);
         assert_eq!(restored.election.election_min_ms, config.election.election_min_ms);
     }
 
     #[test]
     fn crowdb_paxos_kv_config_partial_toml_uses_defaults() {
-        let toml_str = "wal_early_ack = true";
+        let toml_str = "async_engine_apply = false";
         let config: PaxosKvConfig = toml::from_str(toml_str).unwrap();
-        assert!(config.wal_early_ack);
+        assert!(!config.async_engine_apply);
         assert_eq!(
             config.paxos.max_inflight_proposals,
             PaxosConfig::DEFAULT.max_inflight_proposals
@@ -744,7 +733,6 @@ mod tests {
         let config = PaxosKvConfig::load_from_file(&config_path).expect("load tracked config");
         assert_eq!(config.server.shutdown_timeout_ms, 10_000);
         assert_eq!(config.server.rpc_workers, 2);
-        assert!(config.wal_early_ack);
         assert!(config.async_engine_apply);
     }
 }

@@ -5,12 +5,11 @@
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use crossbeam_skiplist::SkipMap;
-use crowdb_paxos_kv::paxos::roles::{PxBallot, PxLogEntry};
+use crowdb_paxos_kv::paxos::roles::{PxBallot, PxLogEntry, PxProposalNumber};
 use crowdb_paxos_kv::paxos::slot_list::PxSlotList;
-use crowdb_paxos_kv::paxos::slot_node::PxSlotNode;
+use crowdb_paxos_kv::paxos::slot_node::{PxSlotNode, PxSlotState};
 use dashmap::DashMap;
 use std::collections::BTreeMap;
-use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
@@ -40,11 +39,11 @@ macro_rules! define_slot_node_churn_bench {
                             let guard = list.insert_if_empty(7, PxSlotNode::default());
                             let node: &PxSlotNode = &guard;
 
-                            let mut promised_ptr = null_mut();
-                            let mut accepted_ptr = null_mut();
                             for i in 0..replacements {
                                 let ballot = PxBallot::new(i + 1, 1);
-                                promised_ptr = node.cas_promised(promised_ptr, ballot).unwrap();
+                                let number = PxProposalNumber::new(ballot.round, ballot);
+                                let promised = PxSlotState::new(number, None);
+                                assert!(node.replace(node.state(), promised));
 
                                 let entry = PxLogEntry {
                                     slot: 7,
@@ -52,11 +51,11 @@ macro_rules! define_slot_node_churn_bench {
                                     term: ballot.round,
                                     payload: bytes::Bytes::from_static(&[1, 2, 3]).into(),
                                 };
-                                accepted_ptr = node.cas_accepted(accepted_ptr, entry).unwrap();
+                                let accepted = PxSlotState::new(number, Some(entry));
+                                assert!(node.replace(node.state(), accepted));
                             }
 
-                            std::hint::black_box(promised_ptr);
-                            std::hint::black_box(accepted_ptr);
+                            std::hint::black_box(node.state().map(PxSlotState::promised));
                         });
                     },
                 );

@@ -298,7 +298,9 @@ async fn wal_reclamation_stops_at_the_oldest_retained_tree_root() {
         Some(10)
     );
     assert_eq!(group.local_reclamation_slot_for_tests(), 10);
-    assert_eq!(group.local_replica().acceptor.trim_slot(), 20);
+    // The slots after the oldest retained root stay answerable: a member
+    // that reopens on such a root asks the others for them.
+    assert_eq!(group.local_replica().acceptor.trim_slot(), 10);
     let result = replay_group(&backend, &disks, 1).await.unwrap();
     for slot in 11..=20u64 {
         assert!(

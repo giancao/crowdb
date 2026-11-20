@@ -83,7 +83,7 @@ async fn store_keeps_consensus_server_live_until_remote_quorum_repairs_the_gap()
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn timed_out_store_keeps_rpc_and_fetch_gap_alive_until_retry() {
+async fn timed_out_store_keeps_rpc_and_resolve_alive_until_retry() {
     let peer = peer(PxLocalReplicaRole::Leader).await;
     let peer_group = peer.get_group(1).unwrap();
     accept(peer_group.local_replica(), 2).await;
@@ -96,7 +96,7 @@ async fn timed_out_store_keeps_rpc_and_fetch_gap_alive_until_retry() {
     ));
     let group = store.get_group(1).unwrap();
     group.local_replica().set_believed_leader(2);
-    group.start_fetchgap_driver().await;
+    group.start_resolve_driver().await;
     let endpoint = store.listen_addr().unwrap().to_string();
     let transport = peer.rpc_transport().unwrap();
     let destination = ReplicaDestination {
@@ -149,10 +149,9 @@ async fn timed_out_store_keeps_rpc_and_fetch_gap_alive_until_retry() {
     .expect("timed-out shutdown closed the shared consensus server")
     .unwrap();
     assert!(matches!(reply, PxAcceptReply::Accepted { .. }));
-    // The original FetchGap driver now obtains slot one over RPC and wakes
+    // The original resolve driver now obtains slot one over RPC and wakes
     // the retained contiguous apply loop, without replacing either owner.
     accept(peer_group.local_replica(), 1).await;
-    // FetchGap serves the leader's proven chosen prefix, not accepted values.
     peer_group.local_replica().learn_chosen(&entry(1), &[]).await;
     peer_group.local_replica().learn_chosen(&entry(2), &[]).await;
     tokio::time::timeout(DEADLINE, group.local_replica().await_apply_fence(2))

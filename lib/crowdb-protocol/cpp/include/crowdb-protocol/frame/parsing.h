@@ -51,26 +51,21 @@ namespace crowdb::protocol
     if (bytes[4] > static_cast<uint8_t>(FrameCodec::Lz4)) {
         return FrameError::UnsupportedTransform;
     }
-    uint64_t write_time = 0;
-    for (uint32_t index = 0; index != 6; ++index) {
-        write_time |= static_cast<uint64_t>(bytes[11 + index]) << (index * 8U);
-    }
     const auto type = frame_type(bytes[2]);
     if (!type.has_value()) {
         return FrameError::UnknownType;
     }
-    FrameHeader header{.type          = *type,
-                       .extension     = {},
-                       .codec         = static_cast<FrameCodec>(bytes[4]),
-                       .stored_bytes  = read_u16_le(bytes.data() + 5),
-                       .clear_bytes   = read_u16_le(bytes.data() + 7),
-                       .raw_bytes     = read_u16_le(bytes.data() + 9),
-                       .write_time_ms = write_time};
+    FrameHeader header{.type         = *type,
+                       .extension    = {},
+                       .codec        = static_cast<FrameCodec>(bytes[4]),
+                       .stored_bytes = read_u16_le(bytes.data() + 5),
+                       .clear_bytes  = read_u16_le(bytes.data() + 7),
+                       .raw_bytes    = read_u16_le(bytes.data() + 9)};
     if ((flags & kFrameFlagExtended) != 0) {
         header.extension = {.kind  = (flags & kFrameFlagContinuation) == 0 ? FrameExtensionKind::First
                                                                            : FrameExtensionKind::Continuation,
-                            .value = read_u64_le(bytes.data() + 17),
-                            .count = read_u32_le(bytes.data() + 25)};
+                            .value = read_u64_le(bytes.data() + 11),
+                            .count = read_u32_le(bytes.data() + 19)};
     }
     if (const auto error = validate_frame_header(header); error != FrameError::Ok) {
         return error;
@@ -112,11 +107,17 @@ namespace crowdb::protocol
         return FrameError::TypeMismatch;
     }
     if (out != nullptr) {
+        // Nothing checks the writer's time.
+        uint64_t write_time = 0;
+        for (uint32_t index = 0; index != 6; ++index) {
+            write_time |= static_cast<uint64_t>(bytes[footer_start + 20 + index]) << (index * 8U);
+        }
         *out = ParsedFrame{
-            .header          = header,
-            .payload         = bytes.subspan(header.header_bytes(), header.stored_bytes),
-            .chunk_id        = chunk_id,
-            .physical_length = physical_length,
+            .header              = header,
+            .payload             = bytes.subspan(header.header_bytes(), header.stored_bytes),
+            .chunk_id            = chunk_id,
+            .write_time_debug_ms = write_time,
+            .physical_length     = physical_length,
         };
     }
     return FrameError::Ok;

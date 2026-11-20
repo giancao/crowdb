@@ -24,10 +24,10 @@ inline void fill_member(std::span<uint8_t> out, uint8_t fill)
         const size_t physical = std::min(out.size(), kMaxFrameBytes);
         const size_t payload  = physical - kFrameHeaderBytes - kFrameFooterBytes;
         auto         frame    = out.first(physical);
-        write_frame_header(frame.first(kFrameHeaderBytes), plain_frame_header(FrameType::BtreePage, {}, payload, 0));
+        write_frame_header(frame.first(kFrameHeaderBytes), plain_frame_header(FrameType::BtreePage, {}, payload));
         std::fill_n(frame.begin() + kFrameHeaderBytes, payload, fill);
         write_frame_footer(frame.subspan(kFrameHeaderBytes + payload),
-                           crowdb::common::crc32c(frame.data(), kFrameHeaderBytes + payload), local_frame_id(0, 1));
+                           crowdb::common::crc32c(frame.data(), kFrameHeaderBytes + payload), local_frame_id(0, 1), 0);
         out = out.subspan(physical);
     }
 }

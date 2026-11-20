@@ -149,6 +149,18 @@ pub async fn start_cluster_no_leader_relaxed(ids: &[u64]) -> TestCluster {
     start_cluster_no_leader_inner(ids, cfg).await
 }
 
+/// A cluster in which nothing happens unless the test makes it happen: no
+/// leader, no election driver, and with it no maintenance loop and no
+/// `FetchGap` driver. The test drives terms, roles and requests itself.
+#[allow(dead_code)]
+pub async fn start_cluster_without_drivers(ids: &[u64]) -> TestCluster {
+    let cfg = PxElectionConfig {
+        election_driver_disabled: true,
+        ..PxElectionConfig::for_tests()
+    };
+    start_cluster_no_leader_inner(ids, cfg).await
+}
+
 async fn start_cluster_no_leader_inner(ids: &[u64], cfg: PxElectionConfig) -> TestCluster {
     let net = lock().await;
     init_test_subscriber();

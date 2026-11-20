@@ -9,14 +9,17 @@
 //! crash by dropping the engine *without* a clean `seal_all`. A fresh backend
 //! then `replay_group`s the on-disk segments and `PxLocalReplica`
 //! `restore_from_replay` rebuilds a replica; every accepted value, the term,
-//! `voted_for`, the promise, and the dedup cache must survive intact.
+//! `voted_for` and the promise must survive intact. The accepted values are
+//! not applied by the restore: they reach the engine once the replica,
+//! alone in its group, is elected and recovers them.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use crowdb_paxos_kv::cluster::group::PxGroup;
 use crowdb_paxos_kv::cluster::local_replica::{PxLocalReplica, PxLocalReplicaRole};
-use crowdb_paxos_kv::paxos::roles::{PxBallot, PxLogEntry};
+use crowdb_paxos_kv::paxos::roles::{PxBallot, PxLogEntry, PxProposalNumber};
 use crowdb_paxos_kv::wal::record::WALRecord;
 use crowdb_paxos_kv::wal::replay::replay_group;
 use crowdb_paxos_kv::wal::wal_engine::WalEngine;
@@ -111,8 +114,8 @@ async fn single_node_crash_restart_preserves_committed_state() {
     // The outstanding promise survived.
     assert_eq!(
         restored.promised_at(promise_slot).await,
-        Some(promise_ballot),
-        "promise ballot survives crash"
+        Some(PxProposalNumber::new(4, promise_ballot)),
+        "promise survives crash"
     );
 
     assert_eq!(
@@ -120,28 +123,32 @@ async fn single_node_crash_restart_preserves_committed_state() {
         6,
         "highest seen slot survives crash"
     );
-    assert_eq!(
-        restored.last_chosen_slot(),
-        5,
-        "replay replays all accepted entries into the learner"
-    );
-    assert_eq!(
-        restored.contiguous_chosen(),
-        5,
-        "replay advances chosen frontier for contiguous accepted slots"
-    );
-    for (entry, key, value) in &entries {
+    // Accepted is not chosen: the restore applies nothing.
+    assert_eq!(restored.last_chosen_slot(), 0);
+    assert_eq!(restored.contiguous_chosen(), 0);
+    for (entry, key, _) in &entries {
         assert_eq!(
             restored.accepted_at(entry.slot).await,
             Some(entry.clone()),
             "accepted entry for slot {} survives",
             entry.slot
         );
+        assert!(restored.learner.engine_get(key).await.is_none());
+    }
+
+    let group = PxGroup::recover_single_for_tests(GROUP, restored).await;
+    let restored = group.local_replica();
+    assert_eq!(
+        restored.contiguous_applied(),
+        6,
+        "the promised slot is decided too"
+    );
+    for (_, key, value) in &entries {
         let got = restored.learner.engine_get(key).await;
         assert_eq!(
             got.map(|(_, v)| v),
             Some(value.clone()),
-            "engine should have value after replay for {:?}",
+            "engine should have value after recovery for {:?}",
             String::from_utf8_lossy(key)
         );
     }

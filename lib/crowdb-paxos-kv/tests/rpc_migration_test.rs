@@ -243,6 +243,45 @@ async fn crowdb_rpc_rdma_accept_batches_follow_encoded_bytes() {
     cluster.shutdown().await;
 }
 
+/// Resend a chosen entry to the follower that has applied its slot, then
+/// send it for a slot that is still open.
+async fn resend_to_follower(
+    group: &crowdb_paxos_kv::cluster::group::PxGroup,
+    follower: &crowdb_paxos_kv::cluster::group::PxGroup,
+    second: &crowdb_paxos_kv::paxos::roles::PxLogEntry,
+) {
+    let follower_remote = group.get_remote_replica(2).unwrap();
+    // The follower has applied the slot: it answers that the slot is
+    // decided, to an Accept and to a Prepare alike.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        follower.local_replica().await_apply_fence(second.slot),
+    )
+    .await
+    .expect("the follower applies the chosen slot");
+    let epoch = group.membership_epoch();
+    assert_eq!(
+        follower_remote.send_accept(second, 1, epoch).await.unwrap(),
+        crowdb_paxos_kv::paxos::roles::PxAcceptReply::Decided { slot: second.slot }
+    );
+    assert_eq!(
+        follower_remote
+            .send_prepare(second.slot, second.ballot, second.term, 1, epoch)
+            .await
+            .unwrap(),
+        PxPrepareReply::Decided { slot: second.slot }
+    );
+    // The segmented payload goes over the wire for a slot that is open.
+    let open = crowdb_paxos_kv::paxos::roles::PxLogEntry {
+        slot: second.slot + 1,
+        ..second.clone()
+    };
+    assert!(matches!(
+        follower_remote.send_accept(&open, 1, epoch).await.unwrap(),
+        crowdb_paxos_kv::paxos::roles::PxAcceptReply::Accepted { slot, .. } if slot == open.slot
+    ));
+}
+
 async fn verify_coalesced_put(cluster: CrowdbRpcCluster, coalesced_value_len: usize) {
     let group = cluster.leader.get_group(1).unwrap();
     group.set_coalesce_max_keys_for_tests(16);
@@ -338,11 +377,7 @@ async fn verify_coalesced_put(cluster: CrowdbRpcCluster, coalesced_value_len: us
     let mut slices = Vec::new();
     frame.append_io_slices(&mut slices);
     assert_eq!(slices.len(), 5, "WAL retains both original record slices");
-    let follower_remote = group.get_remote_replica(2).unwrap();
-    assert!(matches!(
-        follower_remote.send_accept(&second, 1, group.membership_epoch()).await.unwrap(),
-        crowdb_paxos_kv::paxos::roles::PxAcceptReply::Accepted { slot, .. } if slot == second.slot
-    ));
+    resend_to_follower(&group, &follower, &second).await;
     cluster.shutdown().await;
 }
 
@@ -751,7 +786,7 @@ async fn crowdb_rpc_chosen_notification_fire_and_forget() {
     assert_eq!(follower_replica.learner.contiguous_applied(), 0);
 
     // Send a fire-and-forget ChosenNotification.
-    let result = follower_remote.send_chosen_notice(1, 0, 1, 1, ballot.round);
+    let result = follower_remote.send_chosen_notice(1, entry.number(), 1);
     assert!(
         result.is_ok(),
         "chosen notification should succeed: {:?}",
@@ -801,66 +836,4 @@ fn crowdb_rpc_errors_preserve_pressure_and_connection_health() {
         PxRpcTransport::classify_error_for_tests(RpcError::Timeout),
         PxReplicaError::Timeout(_)
     ));
-}
-
-#[tokio::test]
-async fn crowdb_rpc_fetch_gap() {
-    let cluster = start_crowdb_rpc_cluster().await;
-
-    // Prepare + Accept slot 1 on both leader (locally) and follower (via RPC).
-    let ballot = PxBallot::new(1, 1);
-    let entry = crowdb_paxos_kv::paxos::roles::PxLogEntry {
-        slot: 1,
-        ballot,
-        term: 0,
-        payload: bytes::Bytes::from_static(b"gap-test").into(),
-    };
-
-    // Leader accepts locally.
-    let leader_group = cluster.leader.get_group(1).expect("leader group");
-    let leader_replica = leader_group.local_replica();
-    let prepare_reply = leader_replica.on_prepare(1, ballot, 0).await;
-    assert!(
-        matches!(prepare_reply, PxPrepareReply::Promised { .. }),
-        "leader prepare should succeed: {prepare_reply:?}"
-    );
-    let accept_reply = leader_replica.on_accept(&entry).await;
-    assert!(
-        matches!(
-            accept_reply,
-            crowdb_paxos_kv::paxos::roles::PxAcceptReply::Accepted { .. }
-        ),
-        "leader accept should succeed: {accept_reply:?}"
-    );
-
-    // Follower accepts via crowdb-rpc.
-    let follower_remote = leader_group.get_remote_replica(2).expect("follower remote");
-    follower_remote
-        .send_prepare(1, ballot, 0, 1, 0)
-        .await
-        .expect("follower prepare");
-    let accepted = follower_remote
-        .send_accept(&entry, 1, 0)
-        .await
-        .expect("follower accept");
-    assert!(matches!(
-        accepted,
-        crowdb_paxos_kv::paxos::roles::PxAcceptReply::Accepted { .. }
-    ));
-    // Both voters have accepted. Publish that quorum decision before serving
-    // the chosen value; an Accepted response alone is not a learner proof.
-    leader_replica.learn_chosen(&entry, &[]).await;
-
-    // Use the follower's remote (points at leader) to fetch gap.
-    let follower_group = cluster.follower.get_group(1).expect("follower group");
-    let leader_remote = follower_group.get_remote_replica(1).expect("leader remote");
-
-    // FetchGap from the leader for slot 1.
-    let result = leader_remote.send_fetch_gap(1, 0, 1, 1).await;
-    assert!(result.is_ok(), "fetch_gap should succeed: {:?}", result.err());
-    let reply = result.unwrap();
-    assert_eq!(reply.slot, 1, "fetch_gap reply slot");
-    assert_eq!(reply.payload.as_ref(), b"gap-test", "fetch_gap reply payload");
-
-    cluster.shutdown().await;
 }

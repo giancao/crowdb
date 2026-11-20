@@ -182,8 +182,10 @@ TEST(ChunkFixedPack, PageMemberIsItsOwnWriteFramesAndIndexMemberIsWrapped)
         const auto expected = test_page::on_chunk(page, fixed);
         return std::vector<uint8_t>(expected.begin(), expected.end());
     }());
-    // Everything before the owner id is the page's own frame, CRC included.
-    EXPECT_TRUE(std::equal(page.begin(), page.end() - 16, stored.begin()));
+    // Everything but the owner id is the page's own frame: the header, the
+    // payload and the CRC before it, the writer's time after it.
+    EXPECT_TRUE(std::equal(page.begin(), page.end() - 22, stored.begin()));
+    EXPECT_TRUE(std::equal(page.end() - 6, page.end(), stored.end() - 6));
     ChunkFixedPackRef    ref{.stage    = operation,
                              .chunk    = fixed,
                              .offset   = 0,

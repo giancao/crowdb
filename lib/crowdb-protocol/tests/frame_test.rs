@@ -45,19 +45,22 @@ fn restamp(frame: &mut [u8]) {
 fn layout_constants_match_the_format() {
     assert_eq!(FRAME_MAGIC, [0xC3, 0xCA]);
     assert!(std::str::from_utf8(&FRAME_MAGIC).is_err());
-    assert_eq!(FRAME_HEADER_BYTES, 17);
-    assert_eq!(FRAME_EXTENDED_HEADER_BYTES, 29);
-    assert_eq!(FRAME_FOOTER_BYTES, 20);
+    assert_eq!(FRAME_HEADER_BYTES, 11);
+    assert_eq!(FRAME_EXTENDED_HEADER_BYTES, 23);
+    assert_eq!(FRAME_FOOTER_BYTES, 26);
     assert_eq!(MAX_FRAME_PAYLOAD_BYTES, 65499);
     assert_eq!(MAX_FRAME_EXTENDED_PAYLOAD_BYTES, 65487);
     let frame = encode_frame(FrameType::S3Shared, CHUNK, &[1, 2, 3], 42).unwrap();
     assert_eq!(
         frame[..FRAME_HEADER_BYTES],
-        [0xC3, 0xCA, 6, 0, 0, 3, 0, 0, 0, 3, 0, 42, 0, 0, 0, 0, 0]
+        [0xC3, 0xCA, 6, 0, 0, 3, 0, 0, 0, 3, 0]
     );
     assert_eq!(frame[FRAME_HEADER_BYTES..FRAME_HEADER_BYTES + 3], [1, 2, 3]);
-    assert_eq!(frame[frame.len() - 16..frame.len() - 8], CHUNK.high.to_be_bytes());
-    assert_eq!(frame[frame.len() - 8..], CHUNK.low.to_be_bytes());
+    // The footer: CRC, id, then the writer's time.
+    let footer = &frame[frame.len() - FRAME_FOOTER_BYTES..];
+    assert_eq!(footer[4..12], CHUNK.high.to_be_bytes());
+    assert_eq!(footer[12..20], CHUNK.low.to_be_bytes());
+    assert_eq!(footer[20..], [42, 0, 0, 0, 0, 0]);
 }
 
 #[test]
@@ -80,7 +83,8 @@ fn every_type_round_trips_on_its_chunk_and_on_a_local_id() {
             assert_eq!(parsed.header.frame_type, frame_type);
             assert_eq!(parsed.header.extension, FrameExtension::None);
             assert_eq!(parsed.header.codec, FrameCodec::None);
-            assert_eq!(parsed.header.write_time_ms, 42);
+            // Only the low 48 bits of the time are stored.
+            assert_eq!(parsed.write_time_debug_ms, 42);
             assert_eq!(parsed.payload, b"payload");
             assert_eq!(parsed.chunk_id, id);
             assert_eq!(parsed.physical_length, frame.len());
@@ -448,6 +452,65 @@ impl CloneForTest for FrameError {
     }
 }
 
+/// The CRC covers the header and the payload only. Writers of the same
+/// content, each with its own id and time, produce the same header, payload
+/// and CRC; and a damaged time does not invalidate a frame.
+#[test]
+fn the_crc_covers_neither_the_id_nor_the_write_time() {
+    let other = ChunkId {
+        high: CHUNK.high + 1,
+        low: 99,
+    };
+    let first = encode_frame(FrameType::S3Shared, CHUNK, b"payload", 1_000).unwrap();
+    let second = encode_frame(FrameType::S3Shared, other, b"payload", 2_000_000).unwrap();
+    let covered = first.len() - FRAME_FOOTER_BYTES + 4;
+    assert_eq!(first[..covered], second[..covered]);
+    assert_ne!(first[covered..], second[covered..]);
+    assert_eq!(parse_frame(&first, CHUNK).unwrap().write_time_debug_ms, 1_000);
+    assert_eq!(
+        parse_frame(&second, other).unwrap().write_time_debug_ms,
+        2_000_000
+    );
+
+    let mut edited = first.clone();
+    let time = edited.len() - 6;
+    edited[time..].copy_from_slice(&[0xFF; 6]);
+    let parsed = parse_frame(&edited, CHUNK).unwrap();
+    assert_eq!(parsed.payload, b"payload");
+    assert_eq!(parsed.write_time_debug_ms, (1 << 48) - 1);
+    assert_eq!(
+        parse_frame_views(&[&edited], CHUNK).unwrap().write_time_debug_ms,
+        (1 << 48) - 1
+    );
+}
+
+/// Revision 3 kept the time in the header, under the CRC. Its frames have
+/// the same magic and the same length. The CRC rejects an ordinary one; an
+/// extended one already fails on the extension its shifted bytes spell.
+#[test]
+fn revision_three_frames_are_rejected() {
+    for (hex, id, error) in [
+        (
+            "c3ca0600000300000003002a000000000001020347b25e9a0600000000000007000000000000000b",
+            CHUNK,
+            FrameError::ChecksumMismatch,
+        ),
+        (
+            "c3ca0401000300000003002a00000000000300000000000000010000000102037afa420b0400000000000007000000000000000b",
+            chunk(FrameType::Stream),
+            FrameError::InvalidGroup,
+        ),
+    ] {
+        let bytes: Vec<u8> = hex
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect();
+        assert_eq!(parse_frame(&bytes, id).err().as_ref(), Some(&error));
+        assert_eq!(parse_frame_views(&[&bytes], id).err().as_ref(), Some(&error));
+    }
+}
+
 #[test]
 fn revision_two_frames_are_rejected() {
     // Ordinary and grouped revision 2 frames with payload 010203.
@@ -476,11 +539,12 @@ fn stored_frames_require_a_consistent_header() {
         stored_bytes: 12,
         clear_bytes: 4,
         raw_bytes: 100,
-        write_time_ms: 42,
     };
-    let frame = encode_stored_frame(header, id, &[1; 4], &[2; 8]).unwrap();
-    assert_eq!(parse_frame(&frame, id).unwrap().header, header);
-    assert!(encode_stored_frame(header, id, &[1; 5], &[2; 8]).is_err());
+    let frame = encode_stored_frame(header, id, &[1; 4], &[2; 8], 42).unwrap();
+    let parsed = parse_frame(&frame, id).unwrap();
+    assert_eq!(parsed.header, header);
+    assert_eq!(parsed.write_time_debug_ms, 42);
+    assert!(encode_stored_frame(header, id, &[1; 5], &[2; 8], 42).is_err());
     assert!(encode_stored_frame(
         FrameHeader {
             raw_bytes: 8,
@@ -488,10 +552,11 @@ fn stored_frames_require_a_consistent_header() {
         },
         id,
         &[1; 4],
-        &[2; 8]
+        &[2; 8],
+        42
     )
     .is_err());
-    assert!(encode_stored_frame(header, chunk(FrameType::PageIndex), &[1; 4], &[2; 8]).is_err());
+    assert!(encode_stored_frame(header, chunk(FrameType::PageIndex), &[1; 4], &[2; 8], 42).is_err());
 }
 
 #[test]

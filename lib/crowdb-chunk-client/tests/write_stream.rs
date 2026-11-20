@@ -126,7 +126,7 @@ impl FramedWriteBuffer for TestFramedOwner {
         index: usize,
         magic: FrameType,
         chunk_id: ChunkId,
-        write_time_ms: u64,
+        write_time_debug_ms: u64,
     ) -> std::result::Result<Range<usize>, FrameError> {
         let frame_start = index * MAX_FRAME_BYTES;
         let payload_len = self.payload_lengths[index];
@@ -134,7 +134,7 @@ impl FramedWriteBuffer for TestFramedOwner {
         let frame = &mut self.bytes[frame_start..frame_end];
         let (header, remainder) = frame.split_at_mut(FRAME_HEADER_BYTES);
         let (payload, footer) = remainder.split_at_mut(payload_len);
-        encode_frame_regions(magic, chunk_id, payload, write_time_ms, header, footer)?;
+        encode_frame_regions(magic, chunk_id, payload, write_time_debug_ms, header, footer)?;
         self.finalized_chunks.lock().unwrap().push(chunk_id);
         Ok(frame_start..frame_end)
     }

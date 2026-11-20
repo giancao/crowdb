@@ -34,7 +34,7 @@ use crowdb_protocol::frame::{
 
 use crate::paxos::PxGroupId;
 
-use super::record::{write_time_ms, SegmentEpoch};
+use super::record::{write_time_debug_ms, SegmentEpoch};
 use super::{IoBackend, OpenOptions, WalFile};
 
 pub const SEGMENT_META_FILE: &str = "segments.meta";
@@ -51,7 +51,7 @@ const fn meta_frame_id(group_id: PxGroupId) -> ChunkId {
     local_frame_id(group_id, u64::MAX)
 }
 
-fn segment_path(dir: &Path, segment_id: u64) -> PathBuf {
+pub(super) fn segment_path(dir: &Path, segment_id: u64) -> PathBuf {
     dir.join(format!("seg-{segment_id:07}.ck"))
 }
 
@@ -121,8 +121,13 @@ fn encode_entry(group_id: PxGroupId, entry: Entry, out: &mut Vec<u8>) {
             payload.extend_from_slice(&sealed.epoch.map_or(0, SegmentEpoch::bits).to_le_bytes());
         }
     }
-    let frame = encode_frame(FrameType::Wal, meta_frame_id(group_id), &payload, write_time_ms())
-        .expect("a segment metadata entry fits one frame");
+    let frame = encode_frame(
+        FrameType::Wal,
+        meta_frame_id(group_id),
+        &payload,
+        write_time_debug_ms(),
+    )
+    .expect("a segment metadata entry fits one frame");
     out.extend_from_slice(&frame);
 }
 

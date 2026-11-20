@@ -14,7 +14,7 @@ use crowdb_paxos_kv::cluster::local_replica::{PxLocalReplica, PxLocalReplicaRole
 use crowdb_paxos_kv::cluster::node_config::NodeConfigStore;
 use crowdb_paxos_kv::common::config::PaxosKvConfig;
 use crowdb_paxos_kv::kv::{CrowdbTreeConfig, CrowdbTreeEngine, CrowdbTreeStoreKind, KVEngine};
-use crowdb_paxos_kv::wal::replay::replay_group;
+use crowdb_paxos_kv::wal::replay::replay_group_after;
 use crowdb_paxos_kv::wal::{IoBackend, WalEngine};
 
 /// Load persisted group config and apply it to the group.
@@ -240,7 +240,23 @@ pub async fn create_group_with_wal_on_runtime(
     let mut wal_config = config.wal.clone();
     wal_config.set_root(store_wal_root(&config.wal_root, store_id));
     wal_config.wal_skip_fsync = config.wal_skip_fsync;
-    let mut replay = replay_group(&wal_backend, &wal_config.wal_disks, group_id).await?;
+    // The Tree holds the current data and the WAL the journal behind it.
+    // Open the Tree first: the slot its durable root covers is where the
+    // journal's part in recovery begins. A group whose Tree does not open
+    // gets no WAL directory and is not found by a later restore scan.
+    let engine = open_crowdb_tree_engine(
+        &config.data_root,
+        store_id,
+        group_id,
+        crowtree_store_kind,
+        config,
+        runtime,
+    )
+    .await?;
+    let tree_coverage = engine.resume_from_slot();
+    // The journal behind the Tree's coverage is history: its sealed
+    // segments are not read, other members ask for it by slot range.
+    let mut replay = replay_group_after(&wal_backend, &wal_config.wal_disks, group_id, tree_coverage).await?;
     let wal = WalEngine::create_from_replay(
         wal_backend,
         wal_config,
@@ -250,20 +266,9 @@ pub async fn create_group_with_wal_on_runtime(
         &replay.pending_entries,
     )
     .await?;
-
-    let mut local_replica = {
-        let engine = open_crowdb_tree_engine(
-            &config.data_root,
-            store_id,
-            group_id,
-            crowtree_store_kind,
-            config,
-            runtime,
-        )
-        .await?;
-        wal.set_snapshot_slot(engine.resume_from_slot());
-        PxLocalReplica::restore_from_replay_with_engine(replica_id, initial_role, &replay, engine).await?
-    };
+    wal.set_snapshot_slot(tree_coverage);
+    let mut local_replica =
+        PxLocalReplica::restore_from_replay_with_engine(replica_id, initial_role, &replay, engine).await?;
     local_replica.set_wal(wal);
 
     let mut group = PxGroup::new(group_id, local_replica);
@@ -285,7 +290,6 @@ pub async fn create_group_with_wal_on_runtime(
         reject_on_window_full = config.reject_on_inflight_window_full(),
         coalesce_max_keys = config.paxos.coalesce_max_keys,
         skip_fsync = config.wal_skip_fsync,
-        wal_early_ack = config.wal_early_ack,
         "group created with config"
     );
     let next_slot = group

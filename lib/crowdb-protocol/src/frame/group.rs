@@ -5,7 +5,7 @@ use bytes::Bytes;
 
 use super::encoding::{check_id_type, crc32c_parts, write_header_region};
 use super::{
-    parse_frame, set_frame_chunk_id, ChunkId, FrameCodec, FrameError, FrameExtension, FrameHeader,
+    parse_frame, write_frame_footer, ChunkId, FrameCodec, FrameError, FrameExtension, FrameHeader,
     FrameLayout, FrameType, ParsedFrame, FRAME_EXTENDED_HEADER_BYTES, FRAME_FOOTER_BYTES,
     MAX_FRAME_EXTENDED_PAYLOAD_BYTES,
 };
@@ -26,13 +26,13 @@ pub fn encode_append_group_views(
     chunk_id: ChunkId,
     head_offset: u64,
     payload: &Bytes,
-    write_time_ms: u64,
+    write_time_debug_ms: u64,
 ) -> Result<Vec<Bytes>, FrameError> {
     let frame_type = super::chunk_frame_type(chunk_id)?;
     if !super::is_stream_frame_type(frame_type) {
         return Err(FrameError::InvalidExtension);
     }
-    encode_frame_group_views(frame_type, chunk_id, head_offset, payload, write_time_ms)
+    encode_frame_group_views(frame_type, chunk_id, head_offset, payload, write_time_debug_ms)
 }
 
 /// Encode one record as consecutive frames that all carry a frame extension.
@@ -44,7 +44,7 @@ pub fn encode_frame_group_views(
     chunk_id: ChunkId,
     head_offset: u64,
     payload: &Bytes,
-    write_time_ms: u64,
+    write_time_debug_ms: u64,
 ) -> Result<Vec<Bytes>, FrameError> {
     check_id_type(frame_type, chunk_id)?;
     let logical_length = u64::try_from(payload.len()).map_err(|_| FrameError::LengthOverflow)?;
@@ -79,11 +79,15 @@ pub fn encode_frame_group_views(
         let mut header = [0; FRAME_EXTENDED_HEADER_BYTES];
         write_header_region(
             &mut header,
-            &FrameHeader::plain(frame_type, extension, part.len(), write_time_ms)?,
+            &FrameHeader::plain(frame_type, extension, part.len())?,
         );
         let mut footer = [0; FRAME_FOOTER_BYTES];
-        footer[..4].copy_from_slice(&crc32c_parts([header.as_slice(), part.as_ref()]).to_le_bytes());
-        set_frame_chunk_id(chunk_id, &mut footer)?;
+        write_frame_footer(
+            crc32c_parts([header.as_slice(), part.as_ref()]),
+            chunk_id,
+            write_time_debug_ms,
+            &mut footer,
+        )?;
         views.extend([
             Bytes::copy_from_slice(&header),
             part,
@@ -101,7 +105,6 @@ pub struct AppendGroupValidator {
     logical_length: u64,
     frame_count: u32,
     observed: u32,
-    write_time_ms: u64,
     chunk_id: ChunkId,
     frame_type: FrameType,
 }
@@ -129,7 +132,6 @@ impl AppendGroupValidator {
             logical_length,
             frame_count,
             observed: 0,
-            write_time_ms: head.header.write_time_ms,
             chunk_id: head.chunk_id,
             frame_type: head.header.frame_type,
         };
@@ -162,7 +164,6 @@ impl AppendGroupValidator {
             || frame.header.clear_bytes != 0
             || frame.chunk_id != self.chunk_id
             || frame.physical_length != FRAME_EXTENDED_HEADER_BYTES + frame.payload.len() + FRAME_FOOTER_BYTES
-            || frame.header.write_time_ms != self.write_time_ms
             || frame.payload.len() as u64 != remaining.min(MAX_FRAME_EXTENDED_PAYLOAD_BYTES as u64)
         {
             return Err(FrameError::InvalidGroup);

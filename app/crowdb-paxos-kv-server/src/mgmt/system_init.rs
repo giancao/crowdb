@@ -12,6 +12,7 @@ use crowdb_paxos_kv::cluster::group_election::LeaderElection;
 use crowdb_paxos_kv::cluster::local_replica::PxLocalReplicaRole;
 use crowdb_paxos_kv::cluster::paxos_kv_server::PaxosKvServer;
 use crowdb_paxos_kv::cluster::status::{StatusLevel, StoreStatus};
+use crowdb_paxos_kv::paxos::membership_epoch_floor;
 use crowdb_protocol::mgmt::{HealthResponse, SystemInitRequest, SystemInitResponse};
 
 use super::{err_json, ErrorResponse, RegistryArc};
@@ -154,9 +155,16 @@ async fn init_owned(
 
     if req.start_election && group.quorum() == 1 {
         let current_term = group.local_replica().current_term_snapshot();
-        if current_term == 0 {
-            group.local_replica().become_candidate(1);
-            group.local_replica().persist_current_vote().await;
+        // A replica that has not voted in its membership epoch yet.
+        if current_term == membership_epoch_floor(group.membership_epoch())
+            && group.local_replica().become_candidate(current_term + 1)
+        {
+            group.local_replica().persist_current_vote().await.map_err(|e| {
+                err_json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to persist the leader's vote: {e}"),
+                )
+            })?;
             group.local_replica().become_leader();
         }
         group.stamp_proposing_term(group.local_replica().current_term_snapshot());

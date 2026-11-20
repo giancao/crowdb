@@ -4,9 +4,10 @@
 //! Replay engine tests (W10-W13) — `SimDisk` backend.
 
 use bytes::Bytes;
+use crowdb_paxos_kv::cluster::group::PxGroup;
 use crowdb_paxos_kv::cluster::local_replica::{PxLocalReplica, PxLocalReplicaRole};
 use crowdb_paxos_kv::kv::{Batch, CrowdbTreeConfig, CrowdbTreeEngine, KVEngine};
-use crowdb_paxos_kv::paxos::roles::{PxBallot, PxLogEntry};
+use crowdb_paxos_kv::paxos::roles::{PxBallot, PxLogEntry, PxProposalNumber};
 use crowdb_paxos_kv::wal::record::WALRecord;
 use crowdb_paxos_kv::wal::replay::replay_group;
 use crowdb_paxos_kv::wal::wal_engine::WalEngine;
@@ -147,8 +148,8 @@ async fn replica_persists_self_vote_for_replay() {
 
     let mut replica = PxLocalReplica::new(7, PxLocalReplicaRole::Follower);
     replica.set_wal(wal.clone());
-    replica.become_candidate(11);
-    replica.persist_current_vote().await;
+    assert!(replica.become_candidate(11));
+    replica.persist_current_vote().await.unwrap();
     wal.seal_all().await.unwrap();
 
     let result = replay_group(&backend, &disks, 1).await.unwrap();
@@ -183,10 +184,10 @@ async fn replay_1000_records_deterministic() {
     assert_eq!(result.index.slot_count(), 1000);
 }
 
-/// WAL replay now fully restores the learner: every accepted entry is
-/// replayed into the state machine. Both accepted slots are applied.
+/// The journal holds accepted values, not chosen ones: the restore puts them
+/// into the acceptor and applies none.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn restore_without_snapshot_applies_contiguous_slots() {
+async fn restore_without_snapshot_applies_no_accepted_slot() {
     let backend = sim_backend();
     let disks = vec![PathBuf::from("/wal")];
     let config = test_config(&disks);
@@ -210,16 +211,10 @@ async fn restore_without_snapshot_applies_contiguous_slots() {
         .await
         .unwrap();
 
-    // WAL replay applies all accepted entries to the learner.
-    assert_eq!(
-        restored.learner.engine_get(b"k1").await.map(|(_, v)| v),
-        Some(b"v1".to_vec())
-    );
-    assert_eq!(
-        restored.learner.engine_get(b"k2").await.map(|(_, v)| v),
-        Some(b"v2".to_vec())
-    );
-    assert_eq!(restored.contiguous_chosen(), 2);
+    assert!(restored.learner.engine_get(b"k1").await.is_none());
+    assert!(restored.learner.engine_get(b"k2").await.is_none());
+    assert_eq!(restored.contiguous_chosen(), 0);
+    assert_eq!(restored.contiguous_applied(), 0);
     // Both values remain durable in the acceptor.
     assert!(restored.accepted_at(1).await.is_some());
     assert!(restored.accepted_at(2).await.is_some());
@@ -256,7 +251,10 @@ async fn restore_from_replay_rebuilds_live_replica_state() {
     assert_eq!(restored.current_term(), 5);
     assert_eq!(restored.voted_for(), Some(99));
     assert_eq!(restored.role(), PxLocalReplicaRole::Follower);
-    assert_eq!(restored.promised_at(1).await, Some(PxBallot::new(2, 7)));
+    assert_eq!(
+        restored.promised_at(1).await,
+        Some(PxProposalNumber::new(2, PxBallot::new(2, 7)))
+    );
     assert_eq!(restored.accepted_at(2).await, Some(accepted_entry.clone()));
     assert_eq!(restored.contiguous_chosen(), 0);
     assert_eq!(restored.last_chosen_slot(), 0);
@@ -286,9 +284,9 @@ async fn restore_from_replay_rebuilds_live_replica_state() {
 /// caller-supplied engine (here an in-memory `CrowdbTreeEngine`, standing in
 /// for the durable file-backed one `crowdb-paxos-kv-server` uses). Otherwise
 /// identical restore semantics to
-/// `restore_from_replay` (same term/voted-for/acceptor state, same
-/// contiguous-chosen advance) -- the only difference is which `KVEngine`
-/// ends up behind `learner.engine_get`.
+/// `restore_from_replay` (same term/voted-for/acceptor state) -- the only
+/// difference is which `KVEngine` ends up behind `learner.engine_get` once
+/// the accepted slots are proven and applied.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn restore_from_replay_with_engine_uses_injected_engine() {
     let backend = sim_backend();
@@ -321,6 +319,11 @@ async fn restore_from_replay_with_engine_uses_injected_engine() {
     )
     .await
     .unwrap();
+    assert!(restored.accepted_at(1).await.is_some());
+    assert!(restored.accepted_at(2).await.is_some());
+    assert_eq!(restored.contiguous_chosen(), 0);
+    let group = PxGroup::recover_single_for_tests(1, restored).await;
+    let restored = group.local_replica();
 
     assert_eq!(
         restored.learner.engine_get(b"k1").await.map(|(_, v)| v),
@@ -331,16 +334,14 @@ async fn restore_from_replay_with_engine_uses_injected_engine() {
         Some(b"v2".to_vec())
     );
     assert_eq!(restored.contiguous_chosen(), 2);
-    assert!(restored.accepted_at(1).await.is_some());
-    assert!(restored.accepted_at(2).await.is_some());
 }
 
 /// `resume_from_slot() > 0`: an engine that already durably reflects a
 /// prefix of the WAL (here, slot 1 checkpointed before reopening the engine)
-/// skips re-`learn()`ing
-/// that prefix, but must land at the exact same `contiguous_chosen` /
-/// `contiguous_applied` / `last_chosen_slot` / `last_chosen_term` state (and
-/// the same final KV contents) a full sequential replay would have produced.
+/// starts the learner at that prefix: `contiguous_chosen`,
+/// `contiguous_applied` and `last_chosen_slot` are its coverage, with the
+/// term of the accepted entry there. The accepted slots above it wait for a
+/// proof.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn restore_from_replay_with_engine_resumes_from_last_applied_slot() {
     let backend = sim_backend();
@@ -387,12 +388,25 @@ async fn restore_from_replay_with_engine_resumes_from_last_applied_slot() {
     .await
     .unwrap();
 
-    // Full KV state is correct regardless of which path (pre-seeded vs.
-    // replayed) applied each key.
+    // The durable prefix is there; the accepted slots above it are not
+    // applied.
     assert_eq!(
         restored.learner.engine_get(b"k1").await.map(|(_, v)| v),
         Some(b"v1".to_vec())
     );
+    assert!(restored.learner.engine_get(b"k2").await.is_none());
+    assert!(restored.learner.engine_get(b"k3").await.is_none());
+    assert_eq!(restored.contiguous_chosen(), 1);
+    assert_eq!(restored.contiguous_applied(), 1);
+    assert_eq!(restored.last_chosen_slot(), 1);
+    assert_eq!(restored.last_chosen_term(), 1);
+    assert!(restored.accepted_at(1).await.is_some());
+    assert!(restored.accepted_at(2).await.is_some());
+    assert!(restored.accepted_at(3).await.is_some());
+
+    // Proven by the recovery of the replica elected alone in its group.
+    let group = PxGroup::recover_single_for_tests(1, restored).await;
+    let restored = group.local_replica();
     assert_eq!(
         restored.learner.engine_get(b"k2").await.map(|(_, v)| v),
         Some(b"v2".to_vec())
@@ -401,14 +415,9 @@ async fn restore_from_replay_with_engine_resumes_from_last_applied_slot() {
         restored.learner.engine_get(b"k3").await.map(|(_, v)| v),
         Some(b"v3".to_vec())
     );
-    // Frontier state matches what a full learn()-every-slot replay produces.
     assert_eq!(restored.contiguous_chosen(), 3);
     assert_eq!(restored.contiguous_applied(), 3);
     assert_eq!(restored.last_chosen_slot(), 3);
-    assert_eq!(restored.last_chosen_term(), 2);
-    assert!(restored.accepted_at(1).await.is_some());
-    assert!(restored.accepted_at(2).await.is_some());
-    assert!(restored.accepted_at(3).await.is_some());
 }
 
 #[tokio::test]
@@ -515,8 +524,8 @@ async fn restore_from_replay_with_engine_keeps_prefix_when_resume_slot_has_no_ac
     .await
     .unwrap();
 
-    // Slots 1 and 2 retain the engine's complete prefix. Slot 3 extends it
-    // normally without needing the reclaimed boundary record.
+    // Slots 1 and 2 retain the engine's complete prefix without needing the
+    // reclaimed boundary record; its term is unknown.
     assert_eq!(
         restored.learner.engine_get(b"k1").await.map(|(_, v)| v),
         Some(b"v1".to_vec())
@@ -525,6 +534,15 @@ async fn restore_from_replay_with_engine_keeps_prefix_when_resume_slot_has_no_ac
         restored.learner.engine_get(b"k2").await.map(|(_, v)| v),
         Some(b"v2".to_vec())
     );
+    assert!(restored.learner.engine_get(b"k3").await.is_none());
+    assert_eq!(restored.contiguous_chosen(), 2);
+    assert_eq!(restored.contiguous_applied(), 2);
+    assert_eq!(restored.last_chosen_slot(), 2);
+    assert_eq!(restored.last_chosen_term(), 0);
+
+    // Slot 3 extends the prefix once it is proven.
+    let group = PxGroup::recover_single_for_tests(1, restored).await;
+    let restored = group.local_replica();
     assert_eq!(
         restored.learner.engine_get(b"k3").await.map(|(_, v)| v),
         Some(b"v3".to_vec())
@@ -532,5 +550,4 @@ async fn restore_from_replay_with_engine_keeps_prefix_when_resume_slot_has_no_ac
     assert_eq!(restored.contiguous_chosen(), 3);
     assert_eq!(restored.contiguous_applied(), 3);
     assert_eq!(restored.last_chosen_slot(), 3);
-    assert_eq!(restored.last_chosen_term(), 1);
 }

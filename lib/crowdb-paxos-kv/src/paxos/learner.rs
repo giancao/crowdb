@@ -139,6 +139,19 @@ pub struct PxLearner {
     /// only under spawn reordering.
     applied_out_of_order: SkipMap<SlotIndex, ()>,
     applied_drain_owner: AtomicBool,
+    /// Chosen entries this replica's acceptor does not hold, kept until the
+    /// apply loop reaches their slot. Resolve takes them from other members;
+    /// they are neither journaled nor put into the acceptor. A chosen slot
+    /// without an entry here is chosen with the value the acceptor holds.
+    staged: SkipMap<SlotIndex, PxLogEntry>,
+    /// Slots at or below this were applied by an earlier incarnation or came
+    /// with a snapshot: nothing here proves that the acceptor's entries for
+    /// them are the chosen ones.
+    seeded_through: AtomicU64,
+    /// Runs of slots above it that were applied from a staged entry, start
+    /// to inclusive end: the acceptor holds another proposal there, or
+    /// nothing. Written by the owner of the applied-frontier drain only.
+    fetched_applied: SkipMap<SlotIndex, AtomicU64>,
     /// Test-only one-shot pause after the chosen frontier read and before
     /// insertion, used to reproduce a delayed duplicate deterministically.
     #[cfg(feature = "test-util")]
@@ -208,6 +221,9 @@ impl Default for PxLearner {
             chosen_drain_owner: AtomicBool::new(false),
             applied_out_of_order: SkipMap::new(),
             applied_drain_owner: AtomicBool::new(false),
+            staged: SkipMap::new(),
+            seeded_through: AtomicU64::new(0),
+            fetched_applied: SkipMap::new(),
             #[cfg(feature = "test-util")]
             chosen_insert_barrier: Mutex::new(None),
             #[cfg(feature = "test-util")]
@@ -245,6 +261,9 @@ impl PxLearner {
             chosen_drain_owner: AtomicBool::new(false),
             applied_out_of_order: SkipMap::new(),
             applied_drain_owner: AtomicBool::new(false),
+            staged: SkipMap::new(),
+            seeded_through: AtomicU64::new(0),
+            fetched_applied: SkipMap::new(),
             #[cfg(feature = "test-util")]
             chosen_insert_barrier: Mutex::new(None),
             #[cfg(feature = "test-util")]
@@ -588,9 +607,112 @@ impl PxLearner {
                 continue;
             };
             entry.remove();
+            // Noted before the frontier covers the slot: a reader of the
+            // applied prefix must not take the acceptor's entry there.
+            let fetched = !self.staged.is_empty() && self.staged.contains_key(&next);
+            if fetched {
+                self.note_fetched_applied(next);
+            }
             self.contiguous_applied.store(next, Ordering::Release);
+            if fetched {
+                self.staged.remove(&next);
+            }
             advanced = true;
         }
+    }
+
+    /// Take a chosen entry that the acceptor does not hold. The apply loop
+    /// applies it when its slot is next, and it is dropped then.
+    pub(crate) fn stage_chosen(&self, entry: PxLogEntry) {
+        let (slot, term) = (entry.slot, entry.term);
+        if slot <= self.contiguous_applied() {
+            return;
+        }
+        self.staged.get_or_insert(slot, entry);
+        // After the entry is in place: whoever sees the slot chosen looks
+        // here before it takes the acceptor's value.
+        self.update_chosen_frontier(slot, term);
+        if slot <= self.contiguous_applied() {
+            self.staged.remove(&slot);
+        }
+    }
+
+    /// `slot` is applied from a staged entry. Called by the owner of the
+    /// applied-frontier drain, in slot order.
+    fn note_fetched_applied(&self, slot: SlotIndex) {
+        if let Some(run) = self.fetched_applied.back() {
+            if run.value().load(Ordering::Acquire).checked_add(1) == Some(slot) {
+                run.value().store(slot, Ordering::Release);
+                return;
+            }
+        }
+        self.fetched_applied.insert(slot, AtomicU64::new(slot));
+    }
+
+    /// The parts of the applied slots `start..=end`, in slot order, for
+    /// which nothing here proves that the acceptor holds the chosen entry:
+    /// what a restart or a snapshot covered, and what was applied from
+    /// another member's entry. A reader of history resolves these.
+    pub(crate) fn unheld_ranges(&self, start: SlotIndex, end: SlotIndex) -> Vec<(SlotIndex, SlotIndex)> {
+        let mut ranges = Vec::new();
+        if end < start {
+            return ranges;
+        }
+        let seeded = self.seeded_through.load(Ordering::Acquire);
+        let mut from = start;
+        if start <= seeded {
+            ranges.push((start, end.min(seeded)));
+            from = seeded.saturating_add(1);
+        }
+        // The run that begins at or before `from` may reach into the range.
+        let first = self
+            .fetched_applied
+            .upper_bound(std::ops::Bound::Included(&from))
+            .map_or(from, |run| *run.key());
+        let mut cursor = self
+            .fetched_applied
+            .lower_bound(std::ops::Bound::Included(&first));
+        while let Some(run) = cursor {
+            let (run_start, run_end) = (*run.key(), run.value().load(Ordering::Acquire));
+            if run_start > end {
+                break;
+            }
+            if run_end >= from {
+                ranges.push((run_start.max(from), run_end.min(end)));
+            }
+            cursor = run.next();
+        }
+        ranges
+    }
+
+    /// The acceptor no longer holds slots below `trim_slot`: neither does
+    /// this record of what it did not hold.
+    pub(crate) fn forget_fetched_below(&self, trim_slot: SlotIndex) {
+        while let Some(run) = self.fetched_applied.front() {
+            if run.value().load(Ordering::Acquire) >= trim_slot {
+                break;
+            }
+            run.remove();
+        }
+    }
+
+    /// The staged chosen entry of `slot`.
+    pub(crate) fn staged(&self, slot: SlotIndex) -> Option<PxLogEntry> {
+        self.staged.get(&slot).map(|entry| entry.value().clone())
+    }
+
+    /// Payload bytes held for slots that are not applied yet. Entries left
+    /// below the applied frontier, by a frontier that moved without
+    /// applying them, are dropped.
+    pub(crate) fn staged_bytes(&self) -> usize {
+        let applied = self.contiguous_applied();
+        while let Some(entry) = self.staged.front() {
+            if *entry.key() > applied {
+                break;
+            }
+            entry.remove();
+        }
+        self.staged.iter().map(|entry| entry.value().payload.len()).sum()
     }
 
     #[cfg(feature = "test-util")]
@@ -661,6 +783,7 @@ impl PxLearner {
     /// `last_chosen_slot`/`last_chosen_term` state a full sequential replay
     /// through `learn` up to `slot` would have produced.
     pub(crate) fn seed_resume_frontier(&self, slot: SlotIndex, term: PxTerm) {
+        self.seeded_through.fetch_max(slot, Ordering::AcqRel);
         self.contiguous_chosen.store(slot, Ordering::Release);
         self.contiguous_applied.store(slot, Ordering::Release);
         self.last_chosen_slot.store(slot, Ordering::Release);

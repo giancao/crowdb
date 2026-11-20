@@ -433,9 +433,9 @@ impl PxKvStore {
                 async move { arc_for_maintenance.start_engine_maintenance_loop().await }
                     .instrument(span.clone()),
             );
-            // R65: follower-side FetchGap catch-up driver.
-            let arc_for_fetchgap = arc.clone();
-            tokio::spawn(async move { arc_for_fetchgap.start_fetchgap_driver().await }.instrument(span));
+            // Follower-side catch-up: resolve what is decided and unproven here.
+            let arc_for_resolve = arc.clone();
+            tokio::spawn(async move { arc_for_resolve.start_resolve_driver().await }.instrument(span));
         }
         // Atomically replace any prior group entry with the new arc and
         // cancel the prior group's driver synchronously. Without the

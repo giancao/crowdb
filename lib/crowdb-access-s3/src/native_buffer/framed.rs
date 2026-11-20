@@ -27,7 +27,7 @@ impl FramedWriteBuffer for NativeFramedOwner {
         self.payload_lengths.get(index).copied().map(usize::from)
     }
 
-    fn prepare_frames(&mut self, magic: FrameType, write_time_ms: u64) -> Result<(), FrameError> {
+    fn prepare_frames(&mut self, magic: FrameType, write_time_debug_ms: u64) -> Result<(), FrameError> {
         if !is_repo_frame_type(magic) {
             return Err(FrameError::InvalidExtension);
         }
@@ -64,7 +64,7 @@ impl FramedWriteBuffer for NativeFramedOwner {
                     self.owner.pointer.as_ptr().add(payload_offset + payload_len),
                     FRAME_FOOTER_BYTES,
                 );
-                prepare_frame_regions(magic, payload, write_time_ms, header, footer)?;
+                prepare_frame_regions(magic, payload, write_time_debug_ms, header, footer)?;
             }
         }
         self.prepared = true;
@@ -76,7 +76,7 @@ impl FramedWriteBuffer for NativeFramedOwner {
         index: usize,
         magic: FrameType,
         chunk_id: ChunkId,
-        write_time_ms: u64,
+        write_time_debug_ms: u64,
     ) -> Result<Range<usize>, FrameError> {
         if !is_repo_frame_type(magic) {
             return Err(FrameError::InvalidExtension);
@@ -96,7 +96,7 @@ impl FramedWriteBuffer for NativeFramedOwner {
             return Err(FrameError::InvalidLocationRange);
         }
         if self.magic != magic {
-            self.prepare_frames(magic, write_time_ms)?;
+            self.prepare_frames(magic, write_time_debug_ms)?;
         }
         // SAFETY: the provider never exposes the reserved header/footer bytes.
         // This consumed slot is their only writer; payload views alias only
@@ -115,7 +115,7 @@ impl FramedWriteBuffer for NativeFramedOwner {
             if self.prepared {
                 set_frame_chunk_id(chunk_id, footer)?;
             } else {
-                encode_frame_regions(magic, chunk_id, payload, write_time_ms, header, footer)?;
+                encode_frame_regions(magic, chunk_id, payload, write_time_debug_ms, header, footer)?;
             }
         }
         self.finalized_chunks[index] = Some(chunk_id);

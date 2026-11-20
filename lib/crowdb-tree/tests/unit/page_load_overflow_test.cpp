@@ -156,7 +156,9 @@ TEST(OverflowLoad, BoundsValueBytesAndPagesAndValidatesChecksum)
         limits.max_value_bytes    = scenario == 0 ? 9 : 10;
         limits.max_overflow_pages = scenario == 1 ? 1 : 2;
         if (scenario == 2) {
-            store->blobs[2].back() ^= 1;
+            // The last byte of the owner id; the writer's time follows it.
+            auto &blob = store->blobs[2];
+            blob[blob.size() - 7] ^= 1;
         }
         AsyncStorePageLoader loader(store, runtime, lane, limits, resolver(captured));
         std::atomic<size_t>  errors{0};

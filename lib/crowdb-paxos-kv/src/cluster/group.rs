@@ -15,20 +15,21 @@ use dashmap::DashMap;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info_span, Instrument};
+use tracing::{debug, info_span, warn, Instrument};
 
 use crate::cluster::group_config::GroupConfigStore;
 use crate::cluster::group_config::{PxGroupConfig, PxGroupMember};
 use crate::cluster::group_election::{LeaderElection, PendingLeaderHandoff, ReadBarrierOutcome};
-use crate::cluster::group_fetchgap::run_fetchgap_driver;
+use crate::cluster::group_resolve::run_resolve_driver;
 use crate::cluster::local_replica::PxLocalReplica;
 use crate::cluster::node_config::NodeConfigStore;
 use crate::cluster::remote_replica::PxRemoteReplica;
 use crate::cluster::replica::Replica;
 use crate::common::config::{PaxosConfig, PaxosKvConfig};
 use crate::metrics::{Counter, Gauge, LatencySummary};
-use crate::paxos::roles::{Acceptor, ProposalPayload, PxBallot, PxLogEntry, RequestIdentity, SlotIndex};
-use crate::paxos::{PxGroupId, PxNodeId};
+use crate::paxos::error::PxPaxosError;
+use crate::paxos::roles::{ProposalPayload, PxBallot, PxLogEntry, RequestIdentity, SlotIndex};
+use crate::paxos::{PxGroupId, PxNodeId, PxTerm};
 
 pub(crate) use crate::cluster::group_accept::AcceptAttempt;
 pub(crate) use crate::cluster::group_inflight::{
@@ -121,8 +122,7 @@ pub struct PxGroup {
     pub(crate) valid_replica_count: usize,
     pub(crate) next_slot: AtomicU64,
     /// Unified cluster configuration held by this group. Replaces the
-    /// former individual `force_classic` / `wal_early_ack` /
-    /// `async_engine_apply` bool fields and `election_cfg`. Set wholesale
+    /// former individual `force_classic` / `async_engine_apply` bool fields and `election_cfg`. Set wholesale
     /// via [`Self::set_from_config`]; individual setters delegate into
     /// `self.config.*` so the held config stays the source of truth.
     pub(crate) config: PaxosKvConfig,
@@ -142,9 +142,9 @@ pub struct PxGroup {
     /// its cancellation source, so cancelling that (shutdown, or group
     /// replacement in `PxKvStore`) stops both tasks together.
     pub(crate) maintenance_handle: AsyncMutex<Option<JoinHandle<()>>>,
-    /// R65: `JoinHandle` of the spawned `FetchGap` driver (follower-side
+    /// `JoinHandle` of the spawned resolve driver (follower-side
     /// catch-up). `None` until started. Cancelled via `tenure_cancel`.
-    pub(crate) fetchgap_handle: AsyncMutex<Option<JoinHandle<()>>>,
+    pub(crate) resolve_handle: AsyncMutex<Option<JoinHandle<()>>>,
     /// Handoff from a freshly elected candidate to the upcoming
     /// `run_leader_state` invocation. Holds `(term, peer_floor,
     /// peer_ceiling)` for bulk Phase 1. Consumed once on Leader-state
@@ -181,11 +181,16 @@ pub struct PxGroup {
     /// no follower can contradict. Recomputed at the end of each quorum
     /// heartbeat round. `0` means "not yet established".
     pub(crate) group_safe_slot: AtomicU64,
-    /// Last-known `durable_snapshot_slot` per voting peer, refreshed from
-    /// heartbeat replies alongside `peer_applied`. Peers never heard from
-    /// are absent (treated as `0`). Only meaningful while this replica is
-    /// leader.
+    /// Last-known `durable_snapshot_slot` per member, learners included,
+    /// refreshed from heartbeat replies alongside `peer_applied`. Peers
+    /// never heard from are absent (treated as `0`). Only meaningful while
+    /// this replica is leader.
     pub(crate) peer_durable: parking_lot::Mutex<HashMap<PxNodeId, SlotIndex>>,
+    /// Last-known coverage of the oldest persistent root each member
+    /// retains, from heartbeat replies. A member never heard from is absent
+    /// (treated as `0`): nothing is reclaimed that it may still need. Only
+    /// meaningful while this replica is leader.
+    pub(crate) peer_retained: parking_lot::Mutex<HashMap<PxNodeId, SlotIndex>>,
     /// Group durable-snapshot watermark: `min(local durable_snapshot_slot,
     /// max(peer durable_snapshot_slot))` -- the real "durable on leader
     /// plus at least one peer" watermark (`snapshot_slot`,
@@ -228,6 +233,10 @@ pub struct PxGroup {
     /// configs separated by more than one change, so "close enough"
     /// epoch matching is not safe -- only exact match is.
     pub(crate) membership_epoch: AtomicU64,
+    /// Highest slot an earlier configuration may have decided; see
+    /// [`PxGroupConfig::membership_boundary_slot`]. Set with the epoch,
+    /// before the group is published.
+    pub(crate) membership_boundary_slot: AtomicU64,
     /// Slot covered by the last `persist_snapshot()` call. Used by
     /// `run_pass` to gate expensive disk snapshots on a slot-advance
     /// threshold (`snapshot_slot_threshold`).
@@ -277,6 +286,11 @@ pub struct PxGroup {
     /// under the `test-util` feature; `None` in production.
     #[cfg(feature = "test-util")]
     pub(crate) readindex_round_gate: parking_lot::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    /// Test-only gate that holds an election attempt at one point until the
+    /// test releases it, so the test can change the replica's term or vote
+    /// in between. Set via `set_election_gate_for_tests`.
+    #[cfg(feature = "test-util")]
+    pub(crate) election_gate: parking_lot::Mutex<Option<super::group_tests::ElectionGate>>,
     /// Test-only gate that holds the next coalescer round open until the
     /// test releases it, so concurrent ops deterministically join the
     /// pending batch. Consumed by the first round that runs after this call.
@@ -375,6 +389,9 @@ impl PxGroup {
         // per-replica snapshot jitter below.
         let replica_id = local_replica.id;
         local_replica.log_group_id.store(group_id, Ordering::Release);
+        // A replica restored with accepted slots that nothing proves chosen
+        // serves no read before a recovery has decided them.
+        let read_ready = local_replica.highest_seen_slot() <= local_replica.contiguous_chosen();
         let mut group = Self {
             group_id,
             log_store_id: AtomicU64::new(0),
@@ -383,27 +400,27 @@ impl PxGroup {
             remote_replicas: Vec::new(),
             valid_replica_count: 0,
             next_slot: AtomicU64::new(1),
-            // Test path: wal_early_ack / async_engine_apply default false
+            // Test path: async_engine_apply defaults to false
             // for deterministic synchronous apply; production overwrites via
             // set_from_config.
             config: PaxosKvConfig {
-                wal_early_ack: false,
                 async_engine_apply: false,
                 ..PaxosKvConfig::default()
             },
             tenure_cancel: CancellationToken::new(),
             driver_handle: AsyncMutex::new(None),
             maintenance_handle: AsyncMutex::new(None),
-            fetchgap_handle: AsyncMutex::new(None),
+            resolve_handle: AsyncMutex::new(None),
             pending_leader_handoff: parking_lot::Mutex::new(None),
             proposing_term: AtomicU64::new(0),
-            leader_read_ready: AtomicBool::new(true),
+            leader_read_ready: AtomicBool::new(read_ready),
             cas_transient_map: Arc::new(SkipMap::new()),
             owner_admission: Arc::new(SkipMap::new()),
             cas_request_nonce: Arc::new(AtomicU64::new(1)),
             peer_applied: parking_lot::Mutex::new(HashMap::new()),
             group_safe_slot: AtomicU64::new(0),
             peer_durable: parking_lot::Mutex::new(HashMap::new()),
+            peer_retained: parking_lot::Mutex::new(HashMap::new()),
             group_snapshot_slot: AtomicU64::new(0),
             leader_gc_certificate: arc_swap::ArcSwapOption::empty(),
             inflight: InflightAdmission::new(
@@ -413,6 +430,7 @@ impl PxGroup {
             config_store: None,
             node_config_store: None,
             membership_epoch: AtomicU64::new(0),
+            membership_boundary_slot: AtomicU64::new(0),
             last_snapshot_slot: AtomicU64::new(0),
             // O6: per-replica jitter to stagger snapshot timing. Offset the
             // initial last_snapshot_time backward by replica_id * 200ms so
@@ -437,6 +455,8 @@ impl PxGroup {
             pending_read_barrier: parking_lot::Mutex::new(None),
             #[cfg(feature = "test-util")]
             readindex_round_gate: parking_lot::Mutex::new(None),
+            #[cfg(feature = "test-util")]
+            election_gate: parking_lot::Mutex::new(None),
             #[cfg(feature = "test-util")]
             coalesce_round_gate: parking_lot::Mutex::new(None),
             #[cfg(feature = "test-util")]
@@ -484,12 +504,6 @@ impl PxGroup {
     /// entry within the file.
     pub fn set_node_config_store(&mut self, store: NodeConfigStore, store_id: u64, group_id: u64) {
         self.node_config_store = Some((store, store_id, group_id));
-    }
-
-    /// Enable or disable R16b early-ack (declare chosen on remote quorum
-    /// without waiting for local WAL persist). Default off.
-    pub fn set_wal_early_ack(&mut self, enabled: bool) {
-        self.config.wal_early_ack = enabled;
     }
 
     /// Enable or disable R17 async engine apply (return Chosen before
@@ -590,6 +604,7 @@ impl PxGroup {
             term,
             members,
             membership_epoch: self.membership_epoch(),
+            membership_boundary_slot: self.membership_boundary_slot(),
         };
         if let Some((store, sid, _)) = &self.node_config_store {
             store.save_group(*sid, &config, local_id).await
@@ -612,16 +627,14 @@ impl PxGroup {
         crate::cluster::group_maintenance::start(self).await;
     }
 
-    /// R65: Start the follower-side `FetchGap` driver. Periodically checks
-    /// `gap_slots` and sends `FetchGap` to the leader for missing/stale
-    /// slots. Only runs on followers (leader has no gaps — it's the
-    /// source of truth). No-op when `election_driver_disabled` or already
-    /// started.
-    pub async fn start_fetchgap_driver(self: &Arc<Self>) {
+    /// Start the follower-side resolve driver: it proves and fetches the
+    /// decided slots this replica has no proven value for. No-op when
+    /// `election_driver_disabled` or already started.
+    pub async fn start_resolve_driver(self: &Arc<Self>) {
         if self.config.election.election_driver_disabled {
             return;
         }
-        let mut guard = self.fetchgap_handle.lock().await;
+        let mut guard = self.resolve_handle.lock().await;
         if guard.is_some() {
             return;
         }
@@ -629,10 +642,10 @@ impl PxGroup {
         let cancel = self.tenure_cancel.clone();
         let group_id = self.group_id;
         let replica = self.local_replica.id;
-        let task = async move { run_fetchgap_driver(weak, group_id, cancel).await };
+        let task = async move { run_resolve_driver(weak, cancel).await };
         let span = self.log_store_id().map_or_else(
-            || info_span!("fetchgap_driver", g = group_id, replica),
-            |s| info_span!("fetchgap_driver", s, g = group_id, replica),
+            || info_span!("resolve_driver", g = group_id, replica),
+            |s| info_span!("resolve_driver", s, g = group_id, replica),
         );
         let handle = tokio::spawn(task.instrument(span));
         *guard = Some(handle);
@@ -748,12 +761,6 @@ impl PxGroup {
         self.config.force_classic
     }
 
-    /// Whether R16b early-ack is enabled (deferred local WAL persist).
-    #[must_use]
-    pub fn wal_early_ack(&self) -> bool {
-        self.config.wal_early_ack
-    }
-
     /// Whether R17 async engine apply is enabled (deferred engine apply).
     #[must_use]
     pub fn async_engine_apply(&self) -> bool {
@@ -774,12 +781,40 @@ impl PxGroup {
         self.cached_quorum
     }
 
+    /// Whether the acceptor holds slots above the proven prefix. At the
+    /// start of a tenure these are slots a recovery has to decide.
+    pub(crate) fn has_open_prefix(&self) -> bool {
+        self.local_replica.highest_seen_slot() > self.local_replica.contiguous_chosen()
+    }
+
     /// Current membership-epoch fence value. Stamped on outgoing
     /// `Prepare`/`Accept` and checked for an exact match on the receiving
     /// side (`rpc::px_service`).
     #[must_use]
     pub fn membership_epoch(&self) -> u64 {
         self.membership_epoch.load(Ordering::Acquire)
+    }
+
+    /// Highest slot an earlier configuration may have decided. This
+    /// configuration proposes, recovers and repairs only above it.
+    #[must_use]
+    pub fn membership_boundary_slot(&self) -> u64 {
+        self.membership_boundary_slot.load(Ordering::Acquire)
+    }
+
+    /// Set the boundary that comes with this group's membership epoch.
+    pub fn set_membership_boundary_slot(&self, slot: u64) {
+        self.membership_boundary_slot.store(slot, Ordering::Release);
+    }
+
+    /// What this replica reports when a boundary is fixed: every slot it
+    /// accepted, promised or applied is at or below it.
+    #[must_use]
+    pub fn membership_boundary_report(&self) -> u64 {
+        self.local_replica
+            .highest_seen_slot()
+            .max(self.local_replica.contiguous_applied())
+            .max(self.membership_boundary_slot())
     }
 
     /// Group safe-slot snapshot: the highest slot known to be applied on the
@@ -823,7 +858,8 @@ impl PxGroup {
     /// [`RepairOutcome::NoGap`] without any RPCs, so it is cheap to poll.
     pub(crate) async fn repair_once(&self) -> RepairOutcome {
         let replica = &self.local_replica;
-        if replica.role() != crate::cluster::local_replica::PxLocalReplicaRole::Leader {
+        let term = replica.current_term_snapshot();
+        if !self.leads_term(term) {
             return RepairOutcome::NotLeader;
         }
         let contiguous = replica.contiguous_chosen();
@@ -834,6 +870,15 @@ impl PxGroup {
         // The first slot above the contiguous frontier is, by definition, not
         // yet chosen locally — the lowest hole to fill.
         let gap_slot = contiguous + 1;
+        if gap_slot <= self.membership_boundary_slot() {
+            warn!(
+                g = self.group_id,
+                gap_slot,
+                boundary = self.membership_boundary_slot(),
+                "repair refused: the slot belongs to an earlier configuration"
+            );
+            return RepairOutcome::Failed;
+        }
         #[cfg(feature = "test-util")]
         if self
             .repair_gate
@@ -852,13 +897,24 @@ impl PxGroup {
             gap_slot, contiguous, highest, "background repair: filling gap"
         );
 
+        // The slot may be decided already, by a proposal of this leader
+        // whose replies it did not collect: then it keeps that proposal.
+        self.resolve_range(gap_slot, gap_slot, 0, true, 0).await;
+        if replica.learner.is_chosen(gap_slot) {
+            replica.wake_apply_loop();
+            return RepairOutcome::Filled { slot: gap_slot };
+        }
+
         // Always run Phase 1 (classic) so an already-accepted value is
         // adopted rather than overwritten.
         let entry = match self
-            .run_prepare_phase(replica, gap_slot, bytes::Bytes::new().into(), quorum, 0)
+            .run_prepare_phase(replica, term, gap_slot, bytes::Bytes::new().into(), quorum, 0)
             .await
         {
             PrepareAttempt::Proceed { entry, .. } => entry,
+            PrepareAttempt::Fail {
+                error: PxPaxosError::SlotDecided { .. },
+            } => return self.repair_decided_slot(gap_slot).await,
             PrepareAttempt::Retry { error, .. } | PrepareAttempt::Fail { error } => {
                 debug!(
                     group_id,
@@ -877,6 +933,9 @@ impl PxGroup {
                 debug!(slot = gap_slot, "background repair filled gap");
                 RepairOutcome::Filled { slot: gap_slot }
             }
+            AcceptAttempt::Fail {
+                error: PxPaxosError::SlotDecided { .. },
+            } => self.repair_decided_slot(gap_slot).await,
             AcceptAttempt::Retry { error, .. } | AcceptAttempt::Fail { error } => {
                 debug!(
                     group_id,
@@ -889,19 +948,43 @@ impl PxGroup {
         }
     }
 
-    pub(crate) fn base_entry(&self, slot: u64, payload: ProposalPayload) -> PxLogEntry {
+    /// A member has applied the gap slot: its value is found by resolve.
+    async fn repair_decided_slot(&self, slot: SlotIndex) -> RepairOutcome {
+        if self.resolve_decided_slot(slot).await {
+            self.local_replica.wake_apply_loop();
+            RepairOutcome::Filled { slot }
+        } else {
+            RepairOutcome::Failed
+        }
+    }
+
+    /// A proposal of the tenure of `term`. The term is the one the caller
+    /// was admitted in, not the replica's current one: a proposer that has
+    /// since become a follower of a later term must be refused, not pass for
+    /// that term's leader.
+    pub(crate) fn base_entry(&self, term: PxTerm, slot: u64, payload: ProposalPayload) -> PxLogEntry {
         PxLogEntry {
             slot,
             ballot: PxBallot::new(0, self.local_replica.id),
-            term: self.local_replica.current_term_snapshot(),
+            term,
             payload,
         }
     }
 
+    /// The local replica leads `term` and proposes in it.
+    pub(crate) fn leads_term(&self, term: PxTerm) -> bool {
+        let replica = &self.local_replica;
+        replica.role() == crate::cluster::local_replica::PxLocalReplicaRole::Leader
+            && replica.current_term_snapshot() == term
+            && self.proposing_term.load(Ordering::Acquire) == term
+    }
+
+    /// Keep the accepted proposal with the highest number among Phase 1
+    /// replies.
     pub(crate) fn consider_accepted(adopted: &mut Option<PxLogEntry>, candidate: PxLogEntry) {
         let should_replace = adopted
             .as_ref()
-            .map_or(true, |current| candidate.ballot > current.ballot);
+            .map_or(true, |current| candidate.number() > current.number());
         if should_replace {
             *adopted = Some(candidate);
         }
@@ -921,49 +1004,17 @@ impl PxGroup {
     pub(crate) fn fan_out_chosen_notice(&self, entry: &PxLogEntry, group_id: u64) {
         let slot = entry.slot;
         let term = entry.term;
-        let leader_id = entry.ballot.leader_id;
-        let ballot_round = entry.ballot.round;
         for remote in &self.remote_replicas {
             let RemoteReplicaKind::Real(remote) = remote else {
                 continue;
             };
             let remote_id = remote.node_id;
-            if let Err(err) = remote.send_chosen_notice(slot, term, leader_id, group_id, ballot_round) {
+            // The notice names the proposal by its number: a follower
+            // confirms its own entry only if it has that number.
+            if let Err(err) = remote.send_chosen_notice(slot, entry.number(), group_id) {
                 debug!(slot, term, peer = remote_id, endpoint = %remote.endpoint, error = %err, "fan_out_chosen_notice: peer notice failed (best-effort)");
             }
         }
-    }
-
-    /// R65: Leader-side `FetchGap` handler. Looks up the requested slot
-    /// in the local acceptor, restricted to the recovered leader's proven
-    /// contiguous chosen prefix. An accepted value alone is insufficient
-    /// evidence for a follower to learn it.
-    pub(crate) fn handle_fetch_gap(&self, slot: SlotIndex) -> Option<crate::rpc::FetchGapResponse> {
-        let replica = &self.local_replica;
-        if !replica.is_leader() || !self.leader_read_ready() || slot > replica.contiguous_chosen() {
-            debug!(slot, role = ?replica.role(), leader = ?replica.believed_leader_id(), "handle_fetch_gap: recovered chosen proof unavailable");
-            return None;
-        }
-        let entry = replica.acceptor.accepted_at(slot)?;
-        let group_id = self.group_id;
-        debug!(
-            slot,
-            round = entry.ballot.round,
-            leader = entry.ballot.leader_id,
-            role = "leader",
-            term = entry.term,
-            payload_len = entry.payload.len(),
-            "handle_fetch_gap: replying with accepted value"
-        );
-        Some(crate::rpc::FetchGapResponse {
-            version: 1,
-            group_id,
-            slot: entry.slot,
-            term: entry.term,
-            ballot_round: entry.ballot.round,
-            leader_id: entry.ballot.leader_id,
-            payload: entry.payload.to_bytes().into(),
-        })
     }
 
     pub(crate) fn recompute_quorum(&mut self) {
@@ -1036,6 +1087,18 @@ pub enum ProposeResult {
     /// Rejected before any slot or proposal was submitted.
     Rejected(String),
     Err(String),
+}
+
+/// Where [`PxGroup::decide_through`] stands.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DecideThrough {
+    /// Every slot up to the boundary is chosen on this leader.
+    Done,
+    /// A slot at or above the boundary is chosen; the leader's repair is
+    /// still filling the slots below it. Ask again.
+    Pending,
+    /// This replica does not lead, or has not finished its recovery.
+    NotLeader,
 }
 
 /// Result of one [`PxGroup::repair_once`] background-repair step.

@@ -32,7 +32,6 @@ fn coalesce_group(max_keys: usize) -> Arc<PxGroup> {
     let local = PxLocalReplica::new(1, PxLocalReplicaRole::Leader);
     let mut group = PxGroup::new(1, local);
     let config = PaxosKvConfig {
-        wal_early_ack: false,
         async_engine_apply: false,
         paxos: crowdb_paxos_kv::common::config::PaxosConfig {
             coalesce_max_keys: max_keys,

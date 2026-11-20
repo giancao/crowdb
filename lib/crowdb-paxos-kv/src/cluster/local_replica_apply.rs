@@ -10,7 +10,7 @@ use crate::kv::AdmittedApply;
 use crate::metrics::Counter;
 use crate::paxos::acceptor::PxAcceptor;
 use crate::paxos::learner::PxLearner;
-use crate::paxos::roles::{Acceptor, PxBallot, PxLogEntry, RequestIdentity, SlotIndex};
+use crate::paxos::roles::{Acceptor, PxLogEntry, PxProposalNumber, RequestIdentity, SlotIndex};
 use crate::paxos::PxTerm;
 use parking_lot::Mutex;
 use std::collections::BTreeSet;
@@ -23,10 +23,6 @@ use tracing::{info_span, trace, Instrument};
 /// of entries processed in one iteration before re-checking cancellation and
 /// `known_commit_slot` advances.
 const MAX_APPLY_PER_BATCH: u64 = 64;
-
-/// R65: maximum in-flight `FetchGap` requests per follower. Prevents
-/// flooding the leader when the follower has a large gap backlog.
-const MAX_INFLIGHT_FETCHGAP: u64 = 16;
 
 impl PxLocalReplica {
     /// Learn a chosen entry (apply to state machine) and record each
@@ -60,6 +56,7 @@ impl PxLocalReplica {
                 .learn_admitted(entry, request_identities, admission)
                 .await;
         }
+        self.clear_applied_history();
     }
 
     /// R17: defer the engine apply (`apply_entry` + applied-frontier
@@ -98,6 +95,7 @@ impl PxLocalReplica {
     ) -> tokio::task::JoinHandle<()> {
         let slot = entry.slot;
         let learner = Arc::clone(&self.learner);
+        let clearing = self.wal.is_some().then(|| Arc::clone(&self.acceptor));
         let accepted = learner.track_apply_task();
         // Sync: chosen frontier + request result (cheap atomics; must precede
         // `propose` returning `Chosen` for read-your-writes).
@@ -125,6 +123,9 @@ impl PxLocalReplica {
                     .is_ok()
                 {
                     learner.advance_applied_frontier(entry.slot);
+                    if let Some(acceptor) = &clearing {
+                        acceptor.clear_applied(learner.contiguous_applied());
+                    }
                 }
             }
             .instrument(span),
@@ -138,6 +139,12 @@ impl PxLocalReplica {
     /// apply.
     pub(crate) fn advance_known_commit_slot(&self, slot: SlotIndex) {
         self.known_commit_slot.fetch_max(slot, Ordering::AcqRel);
+    }
+
+    /// The prefix of slots this replica knows to be decided: a leader's
+    /// commit prefix, or what another member reported applied.
+    pub(crate) fn known_commit_slot(&self) -> SlotIndex {
+        self.known_commit_slot.load(Ordering::Acquire)
     }
 
     /// R63: wake the background apply loop. Also ensures the loop is running
@@ -160,104 +167,96 @@ impl PxLocalReplica {
         if apply_loop.is_some() || self.apply_loop_cancel.is_cancelled() {
             return;
         }
-        let known = Arc::clone(&self.known_commit_slot);
-        let learner = Arc::clone(&self.learner);
-        let acceptor = Arc::clone(&self.acceptor);
-        let notify = Arc::clone(&self.apply_notify);
-        let gap_slots = Arc::clone(&self.gap_slots);
-        let apply_loop_skip = self.replication_handles.get().map(|h| h.apply_loop_skip.clone());
-        let cancel = self.apply_loop_cancel.clone();
+        let task = ApplyLoop {
+            known: Arc::clone(&self.known_commit_slot),
+            learner: Arc::clone(&self.learner),
+            acceptor: Arc::clone(&self.acceptor),
+            notify: Arc::clone(&self.apply_notify),
+            gap_slots: Arc::clone(&self.gap_slots),
+            resolve_notify: Arc::clone(&self.resolve_notify),
+            clears: self.wal.is_some(),
+            unproven_slots: self.replication_handles.get().map(|h| h.apply_loop_skip.clone()),
+            cancel: self.apply_loop_cancel.clone(),
+        };
         let span = info_span!(
             "replica_apply",
             s = self.log_store_id.load(Ordering::Acquire),
             g = self.log_group_id.load(Ordering::Acquire),
             replica = self.id
         );
-        *apply_loop = Some(tokio::spawn(
-            async move {
-                apply_loop_task(
-                    known,
-                    learner,
-                    acceptor,
-                    notify,
-                    gap_slots,
-                    apply_loop_skip,
-                    cancel,
-                )
-                .await;
-            }
-            .instrument(span),
-        ));
+        *apply_loop = Some(tokio::spawn(task.run().instrument(span)));
     }
 
-    /// R65: record a gap slot that needs `FetchGap`. Called by the
-    /// `ChosenNotice` handler (missing/stale value) and the apply loop
-    /// (missing slot in committed range). Idempotent.
+    /// A leader's notice that proposal `chosen` was chosen at `slot`. The
+    /// entry this replica accepted is applied if it has that number;
+    /// otherwise the slot is decided without a proven value here and is left
+    /// to resolve. A notice for a slot this
+    /// replica has applied tells it nothing. Returns whether the value at
+    /// hand was proven by this notice.
+    pub fn on_chosen_notice(&self, slot: SlotIndex, chosen: PxProposalNumber) -> bool {
+        if slot <= self.contiguous_applied() {
+            return false;
+        }
+        let accepted = self.acceptor.accepted_at(slot);
+        if accepted.as_ref().is_some_and(|entry| entry.number() == chosen) {
+            self.learner.update_chosen_frontier(slot, chosen.term);
+            self.wake_apply_loop();
+            return true;
+        }
+        self.note_chosen(slot, chosen.term);
+        self.record_gap(slot);
+        if accepted.is_some() {
+            self.incr_chosen_notice_stale();
+        } else {
+            self.incr_chosen_notice_missing();
+        }
+        false
+    }
+
+    /// How many slots are noted as decided without a proven value here.
+    #[cfg(feature = "test-util")]
+    pub fn noted_gap_count(&self) -> usize {
+        self.gap_slots.lock().len()
+    }
+
+    /// Record a slot a notice named chosen for which this replica has no
+    /// proven value, and wake resolve. Idempotent.
     pub(crate) fn record_gap(&self, slot: SlotIndex) {
         self.gap_slots.lock().insert(slot);
+        self.resolve_notify.notify_one();
     }
 
-    /// R65: increment the `chosen_notice.stale_ballot` counter.
-    pub(crate) fn incr_chosen_notice_stale(&self) {
+    /// Count a notice for a slot where this replica holds another proposal.
+    fn incr_chosen_notice_stale(&self) {
         if let Some(h) = self.replication_handles.get() {
             h.chosen_notice_stale_ballot.inc();
         }
     }
 
-    /// R65: increment the `chosen_notice.missing_value` counter.
-    pub(crate) fn incr_chosen_notice_missing(&self) {
+    /// Count a notice for a slot where this replica holds nothing.
+    fn incr_chosen_notice_missing(&self) {
         if let Some(h) = self.replication_handles.get() {
             h.chosen_notice_missing_value.inc();
         }
     }
 
-    /// R65: increment the `fetchgap.sent` counter by `n`.
-    pub(crate) fn incr_fetchgap_sent(&self, n: u64) {
+    /// Count one resolve round and what it proved and fetched.
+    pub(crate) fn count_resolve_round(&self, proven: u64, fetched: u64) {
         if let Some(h) = self.replication_handles.get() {
-            for _ in 0..n {
-                h.fetchgap_sent.inc();
-            }
+            h.resolve_rounds.inc();
+            h.resolve_proven.inc_by(proven);
+            h.resolve_fetched.inc_by(fetched);
         }
     }
 
-    /// R65: update replication gauges from current state. Called
-    /// periodically by the `FetchGap` driver.
+    /// Update replication gauges from current state. Called by the resolve
+    /// driver.
     pub(crate) fn update_replication_gauges(&self) {
         if let Some(h) = self.replication_handles.get() {
             h.gap_count.set(self.gap_slots.lock().len() as u64);
-            h.fetchgap_inflight
-                .set(self.fetchgap_inflight.load(Ordering::Acquire));
             h.known_commit_slot
                 .set(self.known_commit_slot.load(Ordering::Acquire));
         }
-    }
-
-    /// R65: drain up to `MAX_INFLIGHT_FETCHGAP` gap slots for `FetchGap`
-    /// sending. Returns the slots that were drained (removed from the
-    /// set). The caller is responsible for sending `FetchGap` for each
-    /// and decrementing `fetchgap_inflight` on completion.
-    pub(crate) fn drain_gaps_for_fetchgap(&self) -> Vec<SlotIndex> {
-        let max = MAX_INFLIGHT_FETCHGAP.saturating_sub(self.fetchgap_inflight.load(Ordering::Acquire));
-        if max == 0 {
-            return Vec::new();
-        }
-        #[allow(clippy::cast_possible_truncation)]
-        let max_usize = max as usize;
-        let mut gaps = self.gap_slots.lock();
-        let mut result = Vec::with_capacity(max_usize);
-        while result.len() < max_usize {
-            if let Some(&slot) = gaps.first() {
-                gaps.remove(&slot);
-                result.push(slot);
-            } else {
-                break;
-            }
-        }
-        if !result.is_empty() {
-            self.fetchgap_inflight
-                .fetch_add(u64::try_from(result.len()).unwrap_or(u64::MAX), Ordering::AcqRel);
-        }
-        result
     }
 
     /// R63: stop and join the background apply loop. Called in
@@ -327,15 +326,19 @@ impl PxLocalReplica {
         advanced
     }
 
-    /// Read the currently accepted value at a slot (for verification).
-    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
+    /// The value this replica accepted at a slot: from the acceptor's
+    /// memory, or from the journal once the slot is applied and cleared.
     pub async fn accepted_at(&self, slot: u64) -> Option<PxLogEntry> {
-        self.acceptor.accepted_at(slot)
+        self.accepted_history(slot, slot)
+            .await
+            .ok()?
+            .pop()
+            .map(|(entry, _)| entry)
     }
 
-    /// Read the currently promised ballot at a slot (for verification).
+    /// Read the currently promised proposal number at a slot (for verification).
     #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
-    pub async fn promised_at(&self, slot: u64) -> Option<PxBallot> {
+    pub async fn promised_at(&self, slot: u64) -> Option<PxProposalNumber> {
         self.acceptor.promised_at(slot)
     }
 
@@ -383,7 +386,7 @@ impl PxLocalReplica {
     }
 
     #[must_use]
-    pub fn accepted_log_tip(&self) -> (SlotIndex, PxTerm) {
+    pub fn accepted_log_tip(&self) -> (PxTerm, SlotIndex) {
         self.acceptor.accepted_log_tip().unwrap_or((0, 0))
     }
 
@@ -400,81 +403,110 @@ impl PxLocalReplica {
     }
 }
 
-/// R63: background apply loop task. Reads `known_commit_slot`, collects
-/// entries from the acceptor for the contiguous range, and applies them via
-/// the learner. Engines with contiguous admission pause at the first missing
-/// or unapplied slot, allowing the same loop to consume its repair notification.
-/// Other engines may apply higher slots while their contiguous frontier waits.
-async fn apply_loop_task(
+/// What the background apply loop works on.
+struct ApplyLoop {
     known: Arc<AtomicU64>,
     learner: Arc<PxLearner>,
     acceptor: Arc<PxAcceptor>,
     notify: Arc<tokio::sync::Notify>,
     gap_slots: Arc<Mutex<BTreeSet<SlotIndex>>>,
-    apply_loop_skip: Option<Arc<Counter>>,
+    resolve_notify: Arc<tokio::sync::Notify>,
+    /// The replica keeps a journal: applied slots leave the acceptor.
+    clears: bool,
+    unproven_slots: Option<Arc<Counter>>,
     cancel: tokio_util::sync::CancellationToken,
-) {
-    let requires_contiguous = learner.engine().requires_contiguous_apply();
-    loop {
-        if cancel.is_cancelled() {
-            return;
-        }
-        // R65: target is max(known_commit_slot, last_chosen_slot).
-        // `known_commit_slot` covers the continuous prefix (from
-        // heartbeat), `last_chosen_slot` covers out-of-order chosen
-        // slots (from ChosenNotice with ballot match).
-        let target = known.load(Ordering::Acquire).max(learner.last_chosen_slot());
-        let current = learner.contiguous_applied();
-        if current >= target {
-            tokio::select! {
-                () = notify.notified() => {}
-                () = cancel.cancelled() => return,
-            }
-            continue;
-        }
-        let mut next = current.saturating_add(1);
-        let end = target.min(next.saturating_add(MAX_APPLY_PER_BATCH).saturating_sub(1));
-        let before = current;
-        while next <= end {
+}
+
+impl ApplyLoop {
+    /// Applies, in slot order, the slots whose chosen value this replica
+    /// has: a staged entry that resolve took from another member, or the
+    /// acceptor's entry once it is proven to be the chosen proposal. A
+    /// decided slot without a proven value is left to resolve: the commit
+    /// prefix says that a slot is decided, not that the value accepted here
+    /// is the one chosen. Engines with contiguous admission pause at the
+    /// first slot they cannot apply; other engines may apply higher slots
+    /// while their contiguous frontier waits.
+    async fn run(self) {
+        let Self {
+            known,
+            learner,
+            acceptor,
+            notify,
+            gap_slots,
+            resolve_notify,
+            clears,
+            unproven_slots,
+            cancel,
+        } = self;
+        let requires_contiguous = learner.engine().requires_contiguous_apply();
+        loop {
             if cancel.is_cancelled() {
                 return;
             }
-            // R65: chosen-ness check — only apply slots that are genuinely
-            // chosen. A slot is chosen if any of:
-            // - ≤ known_commit_slot (heartbeat's committed_safe_slot =
-            //   Raft commit_index: continuous chosen prefix)
-            // - ≤ contiguous_chosen (from ChosenNotice/learn)
-            // - in the out-of-order chosen set (individual ChosenNotice)
-            // Accepted-but-not-chosen slots are skipped. This prevents
-            // applying values the leader hasn't confirmed.
-            let known_val = known.load(Ordering::Acquire);
-            if next <= known_val || learner.is_chosen(next) {
-                if let Some(entry) = acceptor.accepted_at(next) {
-                    // Gap 2: only advance `contiguous_applied` if the apply succeeded.
+            // The commit prefix and the highest slot a notice named.
+            let target = known.load(Ordering::Acquire).max(learner.last_chosen_slot());
+            let current = learner.contiguous_applied();
+            if current >= target {
+                tokio::select! {
+                    () = notify.notified() => {}
+                    () = cancel.cancelled() => return,
+                }
+                continue;
+            }
+            let mut next = current.saturating_add(1);
+            let end = target.min(next.saturating_add(MAX_APPLY_PER_BATCH).saturating_sub(1));
+            let before = current;
+            let mut unproven = false;
+            while next <= end {
+                if cancel.is_cancelled() {
+                    return;
+                }
+                // A chosen entry taken from another member comes first: the
+                // acceptor may hold another proposal of the slot.
+                let entry = learner.staged(next).or_else(|| {
+                    learner
+                        .is_chosen(next)
+                        .then(|| acceptor.accepted_at(next))
+                        .flatten()
+                });
+                if let Some(entry) = entry {
+                    // Only advance `contiguous_applied` if the apply succeeded.
                     if learner.apply_entry(entry.slot, &entry.payload).await.is_ok() {
                         learner.advance_applied_frontier(entry.slot);
                     }
                 } else {
-                    // R65: chosen (≤ known_commit_slot or in chosen set)
-                    // but acceptor has no value — record gap for FetchGap.
-                    gap_slots.lock().insert(next);
-                    if let Some(c) = &apply_loop_skip {
-                        c.inc();
+                    // Chosen with a value that is neither staged nor in the
+                    // acceptor, or decided without a proven value: resolve.
+                    let chosen = learner.is_chosen(next);
+                    if chosen {
+                        gap_slots.lock().insert(next);
+                    }
+                    if chosen || next <= known.load(Ordering::Acquire) || gap_slots.lock().contains(&next) {
+                        unproven = true;
+                        if let Some(c) = &unproven_slots {
+                            c.inc();
+                        }
                     }
                 }
+                if requires_contiguous && learner.contiguous_applied() < next {
+                    break;
+                }
+                next += 1;
             }
-            if requires_contiguous && learner.contiguous_applied() < next {
-                break;
+            if unproven {
+                resolve_notify.notify_one();
             }
-            next += 1;
-        }
-        // If contiguous_applied didn't advance (stuck at a gap with only
-        // out-of-order applies), wait for a wake-up before retrying —
-        // avoids busy-looping on gaps that haven't been filled yet.
-        if learner.contiguous_applied() == before {
-            tokio::select! {
-                () = notify.notified() => {}
-                () = cancel.cancelled() => return,
+            if clears && learner.contiguous_applied() != before {
+                acceptor.clear_applied(learner.contiguous_applied());
+            }
+            // If contiguous_applied didn't advance (stuck at a gap with only
+            // out-of-order applies), wait for a wake-up before retrying —
+            // avoids busy-looping on gaps that haven't been filled yet.
+            if learner.contiguous_applied() == before {
+                tokio::select! {
+                    () = notify.notified() => {}
+                    () = cancel.cancelled() => return,
+                }
             }
         }
     }

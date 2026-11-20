@@ -52,6 +52,12 @@ pub struct PxGroupConfig {
     /// voting-set change.
     #[serde(default)]
     pub membership_epoch: u64,
+    /// Highest slot an earlier configuration may have decided, fixed when
+    /// the change before this membership epoch was installed. This
+    /// configuration decides nothing at or below it: its majorities need
+    /// not meet those of the configuration two changes back.
+    #[serde(default)]
+    pub membership_boundary_slot: u64,
 }
 
 impl PxGroupConfig {

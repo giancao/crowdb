@@ -59,6 +59,9 @@ mod kv_forward;
 #[path = "group_test/election_test.rs"]
 mod election;
 
+#[path = "group_test/election_interleaving_test.rs"]
+mod election_interleaving;
+
 #[path = "group_test/learner_heartbeat_test.rs"]
 mod learner_heartbeat;
 
@@ -89,8 +92,15 @@ mod g5_recovery;
 #[path = "group_test/recovery_backlog_test.rs"]
 mod recovery_backlog;
 
-#[path = "group_test/fetch_gap_durability_test.rs"]
-mod fetch_gap_durability;
+#[path = "group_test/proposal_term_test.rs"]
+mod proposal_term;
+
+#[cfg(feature = "test-util")]
+#[path = "group_test/resolve_rpc_test.rs"]
+mod resolve_rpc;
+
+#[path = "group_test/resolve_catch_up_test.rs"]
+mod resolve_catch_up;
 
 #[path = "group_test/g6_reconfig_test.rs"]
 mod g6_reconfig;
@@ -112,6 +122,24 @@ mod snapshot_join;
 
 #[path = "group_test/membership_epoch_fence_test.rs"]
 mod membership_epoch_fence;
+
+#[path = "group_test/membership_term_test.rs"]
+mod membership_term;
+
+#[path = "group_test/resolve_range_test.rs"]
+mod resolve_range;
+
+#[path = "group_test/journal_scan_resolve_test.rs"]
+mod journal_scan_resolve;
+
+#[path = "group_test/leader_restart_test.rs"]
+mod leader_restart;
+
+#[path = "group_test/journal_failure_test.rs"]
+mod journal_failure;
+
+#[path = "group_test/journal_history_test.rs"]
+mod journal_history;
 
 // These suites drive crate-internal mechanisms via the `test-util` feature
 // hooks on `PxGroup`; they compile only when that feature is enabled (the
@@ -135,10 +163,6 @@ mod retention;
 #[cfg(feature = "test-util")]
 #[path = "group_test/maintenance_test.rs"]
 mod maintenance;
-
-#[cfg(feature = "test-util")]
-#[path = "group_test/t1_early_ack_crash_test.rs"]
-mod t1_early_ack_crash;
 
 #[path = "group_test/coalesce_test.rs"]
 mod coalesce;

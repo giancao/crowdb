@@ -148,7 +148,7 @@ pub(super) async fn complete_initial(
             id: format!("{}/{}", snapshot.record().store_id, snapshot.record().group_id),
         });
     }
-    authority.complete(snapshot).await?;
+    authority.complete(snapshot, None).await?;
     Ok(())
 }
 

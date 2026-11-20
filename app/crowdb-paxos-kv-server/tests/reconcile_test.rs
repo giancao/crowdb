@@ -185,6 +185,7 @@ fn installing_membership_keeps_previous_participants_in_recovery_scope() {
                 voting: true,
             }],
         },
+        boundary_slot: None,
     };
     let records = expand_membership_records(membership);
     assert_eq!(

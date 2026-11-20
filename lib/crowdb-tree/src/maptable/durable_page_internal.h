@@ -22,7 +22,7 @@ Status durable_page_shape(std::span<const uint8_t> blob, DurablePageShape *out);
 
 // Untransformed frames of one page. The first frame may already hold the
 // page at its payload offset, in which case the bytes are not copied.
-void write_raw_page_frames(const uint8_t *frame, uint32_t page_bytes, uint64_t write_time_ms, uint8_t *output);
+void write_raw_page_frames(const uint8_t *frame, uint32_t page_bytes, uint64_t write_time_debug_ms, uint8_t *output);
 
 [[nodiscard]] uint64_t durable_write_time_ms() noexcept;
 } // namespace crowdb::tree::detail

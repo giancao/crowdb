@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use crowdb_paxos_kv::cluster::group::PxGroup;
 use crowdb_paxos_kv::cluster::local_replica::{PxLocalReplica, PxLocalReplicaRole};
 use crowdb_paxos_kv::common::config::WalConfig;
 use crowdb_paxos_kv::paxos::roles::{PxBallot, PxLogEntry};
@@ -151,9 +152,11 @@ async fn wal_backed_replica_reloads_committed_kv_after_restart() {
     let restored = PxLocalReplica::restore_from_replay(REPLICA_ID, PxLocalReplicaRole::Leader, &replay)
         .await
         .expect("restore replica");
+    // The journal holds accepted values; they reach the engine once the
+    // restarted replica, alone in its group, is elected and recovers them.
+    let group = PxGroup::recover_single_for_tests(GROUP, restored).await;
+    let restored = group.local_replica();
 
-    // WAL replay now fully restores the learner: every accepted entry is
-    // replayed into the state machine.
     assert_eq!(
         restored.learner.engine_get(b"alpha").await.map(|(_, v)| v),
         Some(b"3".to_vec()),
@@ -204,6 +207,10 @@ async fn delete_survives_wal_restart() {
     let restored = PxLocalReplica::restore_from_replay(REPLICA_ID, PxLocalReplicaRole::Leader, &replay)
         .await
         .expect("restore");
+    // The journal holds accepted values; they reach the engine once the
+    // restarted replica, alone in its group, is elected and recovers them.
+    let group = PxGroup::recover_single_for_tests(GROUP, restored).await;
+    let restored = group.local_replica();
 
     // Slot 2 deleted k1 — replay applies both slots, k1 stays deleted.
     assert_eq!(
@@ -250,6 +257,10 @@ async fn put_then_delete_same_key_survives_restart() {
     let restored = PxLocalReplica::restore_from_replay(REPLICA_ID, PxLocalReplicaRole::Leader, &replay)
         .await
         .expect("restore");
+    // The journal holds accepted values; they reach the engine once the
+    // restarted replica, alone in its group, is elected and recovers them.
+    let group = PxGroup::recover_single_for_tests(GROUP, restored).await;
+    let restored = group.local_replica();
 
     // Slot 3 deleted k — replay applies all 3 slots, k stays deleted.
     assert_eq!(
@@ -312,6 +323,10 @@ async fn batch_with_put_and_delete_survives_restart() {
     let restored = PxLocalReplica::restore_from_replay(REPLICA_ID, PxLocalReplicaRole::Leader, &replay)
         .await
         .expect("restore");
+    // The journal holds accepted values; they reach the engine once the
+    // restarted replica, alone in its group, is elected and recovers them.
+    let group = PxGroup::recover_single_for_tests(GROUP, restored).await;
+    let restored = group.local_replica();
 
     // Replay applies both slots. k1 was deleted in the batch (last-wins),
     // k2 and k3 survive.
@@ -410,6 +425,10 @@ async fn mixed_put_delete_batch_survives_restart() {
     let restored = PxLocalReplica::restore_from_replay(REPLICA_ID, PxLocalReplicaRole::Leader, &replay)
         .await
         .expect("restore");
+    // The journal holds accepted values; they reach the engine once the
+    // restarted replica, alone in its group, is elected and recovers them.
+    let group = PxGroup::recover_single_for_tests(GROUP, restored).await;
+    let restored = group.local_replica();
 
     // Replay applies all 3 slots. k1 and k2 are deleted, k3/k4/k5 survive.
     assert_eq!(
@@ -438,4 +457,47 @@ async fn mixed_put_delete_batch_survives_restart() {
         "k5 put in batch slot 3"
     );
     assert_eq!(restored.contiguous_applied(), 3, "all 3 slots applied");
+}
+
+/// A replica marks an accepted entry durable when its Accepted record is in
+/// the journal: before `on_accept` returns, and for everything a restart
+/// replays. A replica without a journal has nothing to wait for.
+#[tokio::test]
+async fn accepted_entries_are_marked_durable_with_their_records() {
+    let tmp = crowdb_test_harness::test_dirs::tempdir_in_test_data("persistence-durable-mark");
+    let wal_dir = tmp.path().join("wal");
+    let entry = write_entry(1, b"alpha", b"1");
+    {
+        let wal = create_file_wal(wal_dir.clone()).await;
+        let mut replica = PxLocalReplica::new(REPLICA_ID, PxLocalReplicaRole::Follower);
+        replica.set_wal(Arc::clone(&wal));
+        // The acceptor alone holds the entry in memory only.
+        replica.on_accept_inner(&entry).await;
+        assert_eq!(
+            replica.acceptor.accepted_with_durability(1),
+            Some((entry.clone(), false))
+        );
+        replica.on_accept(&entry).await;
+        assert_eq!(
+            replica.acceptor.accepted_with_durability(1),
+            Some((entry.clone(), true))
+        );
+        wal.seal_all().await.expect("seal");
+    }
+    let backend = Arc::new(IoBackend::File);
+    let replay = replay_group(&backend, &[wal_dir], GROUP).await.expect("replay");
+    let restored = PxLocalReplica::restore_from_replay(REPLICA_ID, PxLocalReplicaRole::Follower, &replay)
+        .await
+        .expect("restore");
+    assert_eq!(
+        restored.acceptor.accepted_with_durability(1),
+        Some((entry.clone(), true))
+    );
+
+    let without_journal = PxLocalReplica::new(REPLICA_ID, PxLocalReplicaRole::Follower);
+    without_journal.on_accept(&entry).await;
+    assert_eq!(
+        without_journal.acceptor.accepted_with_durability(1),
+        Some((entry, true))
+    );
 }

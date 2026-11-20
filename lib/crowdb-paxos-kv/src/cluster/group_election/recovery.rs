@@ -6,6 +6,7 @@
 use crate::{
     cluster::group::{AcceptAttempt, PrepareAttempt, PxGroup},
     common::config::PxElectionConfig,
+    paxos::{error::PxPaxosError, resolve::MAX_RESOLVE_QUERY_SLOTS},
 };
 use futures::{stream, StreamExt};
 use std::sync::atomic::Ordering;
@@ -31,7 +32,34 @@ impl PxGroup {
             .max(self.next_slot.load(Ordering::Acquire).saturating_sub(1))
             .max(peer_ceiling);
         debug!(term, floor, ceiling, peer_floor, "bulk phase 1 start");
+        // Slots up to the boundary were decided by earlier configurations,
+        // whose majorities this one need not meet. A replica that does not
+        // hold them takes a snapshot; it does not decide them again.
+        let boundary = self.membership_boundary_slot();
+        if floor < boundary {
+            warn!(
+                term,
+                floor,
+                boundary,
+                "leader recovery refused: slots of an earlier configuration are missing locally"
+            );
+            return;
+        }
         if ceiling > floor {
+            // Find what is already decided before proposing anything: a
+            // slot a quorum accepted one proposal for, or one a voter
+            // reported chosen, keeps its proposal and its journal records.
+            // Phase 1 and 2 run for the slots this leaves unproven.
+            let mut start = floor + 1;
+            while start <= ceiling {
+                let end = ceiling.min(start.saturating_add(MAX_RESOLVE_QUERY_SLOTS - 1));
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return,
+                    _ = self.resolve_range(start, end, peer_floor, true, 0) => {}
+                }
+                start = end + 1;
+            }
             let window = usize::try_from(cfg.bulk_prepare_window.max(1)).unwrap_or(usize::MAX);
             let mut slots = stream::iter((floor + 1)..=ceiling)
                 .map(|slot| self.recover_prefix_slot(term, slot, &cancel))
@@ -56,6 +84,9 @@ impl PxGroup {
                 );
                 return;
             }
+            // The apply loop applies the resolved slots in slot order and
+            // stops at one that was still being proposed.
+            replica.wake_apply_loop();
         }
         tokio::select! {
             biased;
@@ -76,11 +107,17 @@ impl PxGroup {
         if cancel.is_cancelled() || replica.current_term_snapshot() != term || !replica.is_leader() {
             return false;
         }
-        let mut entry = match self
-            .run_prepare_phase(replica, slot, bytes::Bytes::new().into(), self.quorum(), 0)
+        if replica.learner.is_chosen(slot) {
+            return true;
+        }
+        let entry = match self
+            .run_prepare_phase(replica, term, slot, bytes::Bytes::new().into(), self.quorum(), 0)
             .await
         {
             PrepareAttempt::Proceed { entry, .. } => entry,
+            PrepareAttempt::Fail {
+                error: PxPaxosError::SlotDecided { .. },
+            } => return self.resolve_decided_slot(slot).await,
             PrepareAttempt::Retry { error, .. } | PrepareAttempt::Fail { error } => {
                 warn!(
                     slot,
@@ -93,13 +130,15 @@ impl PxGroup {
         if cancel.is_cancelled() || replica.current_term_snapshot() != term || !replica.is_leader() {
             return false;
         }
-        entry.term = term;
         match self.run_accept_phase(replica, &entry, self.quorum()).await {
             AcceptAttempt::Chosen => {
                 replica.learn_chosen(&entry, &[]).await;
                 self.fan_out_chosen_notice(&entry, self.group_id);
                 true
             }
+            AcceptAttempt::Fail {
+                error: PxPaxosError::SlotDecided { .. },
+            } => self.resolve_decided_slot(slot).await,
             AcceptAttempt::Retry { error, .. } | AcceptAttempt::Fail { error } => {
                 warn!(
                     slot,

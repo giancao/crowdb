@@ -75,7 +75,9 @@ TEST(InnerLoad, ValidatesChecksumChildIdsAndMetadataBounds)
         auto state      = inner({"m"}, {1, scenario == 1 ? kInvalidPageId : 2});
         auto page_block = inner_page_block(store, 0, *state);
         if (scenario == 0) {
-            store->blobs[0].back() ^= 1;
+            // The last byte of the owner id; the writer's time follows it.
+            auto &blob = store->blobs[0];
+            blob[blob.size() - 7] ^= 1;
         }
         PageLoadLimits limits;
         limits.max_inner_children  = scenario == 2 ? 1 : 2;

@@ -163,4 +163,6 @@ async fn accept(group: &PxGroup, slot: u64) {
         group.local_replica().on_accept(&entry).await,
         PxAcceptReply::Accepted { .. }
     ));
+    // The leader names the proposal chosen: accepted alone is not applied.
+    assert!(group.local_replica().on_chosen_notice(slot, entry.number()));
 }

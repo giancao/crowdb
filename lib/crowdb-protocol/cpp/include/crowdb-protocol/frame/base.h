@@ -19,11 +19,13 @@ namespace crowdb::protocol
 // Fixed signature of every frame; a format change replaces the value.
 inline constexpr std::array<uint8_t, 2> kFrameMagic{0xC3, 0xCA};
 // Bytes that determine a frame's physical length.
-inline constexpr size_t  kFrameHeaderPrefixBytes       = 7;
-inline constexpr size_t  kFrameHeaderBytes             = 17;
-inline constexpr size_t  kFrameExtensionBytes          = 12;
-inline constexpr size_t  kFrameExtendedHeaderBytes     = kFrameHeaderBytes + kFrameExtensionBytes;
-inline constexpr size_t  kFrameFooterBytes             = 20;
+inline constexpr size_t kFrameHeaderPrefixBytes   = 7;
+inline constexpr size_t kFrameHeaderBytes         = 11;
+inline constexpr size_t kFrameExtensionBytes      = 12;
+inline constexpr size_t kFrameExtendedHeaderBytes = kFrameHeaderBytes + kFrameExtensionBytes;
+// CRC32C, owner id, then the writer's time. The CRC covers neither the id nor
+// the time: a writer fills both when it places the frame.
+inline constexpr size_t  kFrameFooterBytes             = 26;
 inline constexpr size_t  kMaxFrameBytes                = 64 * 1024;
 inline constexpr size_t  kMaxFramePayloadBytes         = kMaxFrameBytes - kFrameHeaderBytes - kFrameFooterBytes;
 inline constexpr size_t  kMaxFrameExtendedPayloadBytes = kMaxFrameBytes - kFrameExtendedHeaderBytes - kFrameFooterBytes;
@@ -81,8 +83,6 @@ struct FrameHeader
     uint16_t clear_bytes = 0;
     // Length of the remaining payload before its transformation.
     uint16_t raw_bytes = 0;
-    // Low 48 bits of the writer's Unix time in milliseconds; diagnostic only.
-    uint64_t write_time_ms = 0;
 
     [[nodiscard]] size_t header_bytes() const
     {
@@ -115,7 +115,10 @@ struct ParsedFrame
     // Stored payload: the clear part followed by the transformed part.
     std::span<const uint8_t> payload;
     FrameChunkId             chunk_id;
-    size_t                   physical_length = 0;
+    // Low 48 bits of the writer's Unix time in milliseconds. Debug information
+    // only: no CRC covers it and nothing may depend on it.
+    uint64_t write_time_debug_ms = 0;
+    size_t   physical_length     = 0;
 
     [[nodiscard]] std::span<const uint8_t> clear_part() const
     {
@@ -160,7 +163,7 @@ struct ParsedFrame
     if (stored > capacity) {
         return FrameError::FrameTooLarge;
     }
-    if ((header.write_time_ms >> 48U) != 0 || clear > stored) {
+    if (clear > stored) {
         return FrameError::InvalidPayloadLengths;
     }
     if (header.codec == FrameCodec::None ? raw != stored - clear : (raw <= stored - clear || clear + raw > capacity)) {

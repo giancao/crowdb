@@ -63,7 +63,7 @@ async fn publication_replay_rejects_other_members_and_superseded_epochs() {
     let mut foreign = members.clone();
     foreign[0].replica_id = 99;
     assert!(initial_membership_for_tests(&authority, foreign).await.is_err());
-    authority.complete(&installing).await.unwrap();
+    authority.complete(&installing, None).await.unwrap();
     authority.begin_change(0, 1, 1, members.clone()).await.unwrap();
     assert!(initial_membership_for_tests(&authority, members).await.is_err());
     assert!(complete_initial_membership_for_tests(&authority, &installing)

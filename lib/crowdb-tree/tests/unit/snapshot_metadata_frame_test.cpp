@@ -150,13 +150,21 @@ TEST(SnapshotMetadataFrame, ReaderRejectsDamageWrongOwnerWrongLengthAndMissingTa
         return !read_in_windows(input, 4096, &reader, &decoded).ok() || !reader.complete();
     };
     EXPECT_FALSE(fails(stored, bytes, id));
-    // Header, payload, CRC and owner id of either frame.
+    // Header, payload, CRC and owner id of either frame. The id ends six
+    // bytes before the frame does: the writer's time follows it.
     for (const size_t offset :
-         {size_t{0}, size_t{2}, size_t{5}, kFrameHeaderBytes + 100, kMaxFrameBytes - 20, kMaxFrameBytes - 1,
-          kMaxFrameBytes + 4, kMaxFrameBytes + kFrameHeaderBytes + 9, stored.size() - 20, stored.size() - 1}) {
+         {size_t{0}, size_t{2}, size_t{5}, kFrameHeaderBytes + 100, kMaxFrameBytes - kFrameFooterBytes,
+          kMaxFrameBytes - 7, kMaxFrameBytes + 4, kMaxFrameBytes + kFrameHeaderBytes + 9,
+          stored.size() - kFrameFooterBytes, stored.size() - 7}) {
         auto corrupt = stored;
         corrupt[offset] ^= 1;
         EXPECT_TRUE(fails(corrupt, bytes, id)) << offset;
+    }
+    // No CRC covers the writer's time, and nothing checks it.
+    for (const size_t offset : {kMaxFrameBytes - 1, stored.size() - 6}) {
+        auto edited = stored;
+        edited[offset] ^= 1;
+        EXPECT_FALSE(fails(edited, bytes, id)) << offset;
     }
     EXPECT_TRUE(fails(stored, bytes, metadata_frame_id(MetadataKind::kDirectory, 0)));
     EXPECT_TRUE(fails(stored, bytes, metadata_frame_id(MetadataKind::kSummaries, 1)));

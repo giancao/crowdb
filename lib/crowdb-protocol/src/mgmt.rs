@@ -189,6 +189,27 @@ pub struct StepDownResult {
     pub current_leader_id: u64,
 }
 
+/// `POST /stores/{sid}/groups/{gid}/decide-through` body.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
+pub struct DecideThroughRequest {
+    /// Every slot up to this one is to be decided before the next
+    /// membership change.
+    pub boundary_slot: u64,
+}
+
+/// `POST /stores/{sid}/groups/{gid}/decide-through` response.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
+pub struct DecideThroughResult {
+    /// `false` when this replica does not lead or is still recovering.
+    pub leader: bool,
+    /// Every slot up to the boundary is chosen on the leader. `false` while
+    /// its repair is still filling slots: ask again.
+    pub done: bool,
+    pub contiguous_chosen: u64,
+}
+
 // ── Wipe user data ──────────────────────────────────────────────
 
 /// `POST /stores/{sid}/groups/{gid}/wipe-user-data` response.
@@ -355,6 +376,24 @@ pub struct GroupStatus {
     /// slot). `None` until the group's read-registry handles are wired.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_state: Option<ReadStateView>,
+    /// Membership epoch this replica has installed.
+    #[serde(default)]
+    pub membership_epoch: u64,
+    /// Boundary the installed epoch came with: this configuration decides
+    /// nothing at or below it.
+    #[serde(default)]
+    pub membership_boundary_slot: u64,
+    /// Highest slot this replica accepted, promised or applied. The next
+    /// boundary is the highest report of the members that installed.
+    #[serde(default)]
+    pub membership_boundary_report: u64,
+    /// Slot up to which this replica's Tree is durable.
+    #[serde(default)]
+    pub durable_slot: u64,
+    /// How long a leader lease of this group can outlive its last renewal:
+    /// the next membership change starts no sooner after a boundary is fixed.
+    #[serde(default)]
+    pub membership_change_wait_ms: u64,
 }
 
 /// Inflight admission status snapshot.

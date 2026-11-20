@@ -630,6 +630,7 @@ pub async fn add_replica(
     });
     let installing = begin_membership_change(ctx, store_id, group_id, &existing, requested_members).await?;
     let expected_epoch = installing.record().epoch;
+    let boundary = installing.record().boundary_slot;
     for (existing_replica, (peer_client, _)) in existing.iter().zip(&peers) {
         // A lost response may still have applied the remote on this peer.
         rollback.wired_peers.push(existing_replica.node_id);
@@ -660,7 +661,7 @@ pub async fn add_replica(
         .collect();
     if !existing_remotes.is_empty() {
         if let Err(e) = client
-            .add_remote_replicas_at_epoch(store_id, group_id, &existing_remotes, expected_epoch)
+            .add_remote_replicas_at_epoch(store_id, group_id, &existing_remotes, expected_epoch, boundary)
             .await
         {
             return Err(rollback
@@ -672,18 +673,15 @@ pub async fn add_replica(
         }
     }
 
-    if let Err(error) = replica_join::catch_up(&client, &peers, store_id, group_id).await {
+    if let Err(error) = replica_join::catch_up(&client, &peers, store_id, group_id, boundary).await {
         return Err(rollback.fail(error).await);
     }
     // Once promotion starts, a lost response may already have changed quorum.
     // Preserve the caught-up replica and retry; deleting it would break voters.
-    replica_join::promote(&peers, store_id, group_id, &new_remote, expected_epoch).await?;
+    replica_join::promote(&peers, store_id, group_id, &new_remote, expected_epoch, boundary).await?;
     // Record only after snapshot/WAL catch-up and voting promotion.
     record_replica(ctx, store_id, group_id, new_rid, node_id).await?;
-    ctx.membership()
-        .complete(&installing)
-        .await
-        .map_err(Error::from)?;
+    replica_join::finish_change(ctx, &installing).await?;
     Ok(new_rid)
 }
 
@@ -757,6 +755,7 @@ pub async fn remove_replica(ctx: &OpContext, store_id: u64, group_id: u64, repli
 
     let installing = begin_membership_change(ctx, store_id, group_id, &replicas, requested_members).await?;
     let expected_epoch = installing.record().epoch;
+    let boundary = installing.record().boundary_slot;
 
     // Step 1: Deregister from every peer.
     for peer in &replicas {
@@ -765,7 +764,7 @@ pub async fn remove_replica(ctx: &OpContext, store_id: u64, group_id: u64, repli
         }
         let client = server_client(ctx, peer.node_id).await?;
         if let Err(error) = client
-            .remove_remote_replica_at_epoch(store_id, group_id, replica_id, expected_epoch)
+            .remove_remote_replica_at_epoch(store_id, group_id, replica_id, expected_epoch, boundary)
             .await
         {
             if !already_absent(&error) {
@@ -793,10 +792,7 @@ pub async fn remove_replica(ctx: &OpContext, store_id: u64, group_id: u64, repli
         },
     )
     .await?;
-    ctx.membership()
-        .complete(&installing)
-        .await
-        .map_err(Error::from)?;
+    replica_join::finish_change(ctx, &installing).await?;
     Ok(())
 }
 
@@ -853,7 +849,7 @@ async fn begin_membership_change(
             .create(store_id, group_id, members)
             .await
             .map_err(Error::from)?;
-        authority.complete(&created).await.map_err(Error::from)?
+        authority.complete(&created, None).await.map_err(Error::from)?
     };
     let requested = canonical_members(requested).map_err(|reason| Error::Validation {
         field: "members".into(),
@@ -874,6 +870,7 @@ async fn begin_membership_change(
             id: format!("{store_id}/{group_id}"),
         });
     }
+    replica_join::ready_for_next_change(ctx, current.record(), &requested).await?;
     authority
         .begin_change(store_id, group_id, current.record().epoch, requested)
         .await

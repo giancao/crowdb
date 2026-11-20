@@ -41,7 +41,6 @@ class AppendGroupValidator
         length_      = extension.value;
         count_       = extension.count;
         observed_    = 0;
-        write_time_  = head.header.write_time_ms;
         chunk_       = head.chunk_id;
         type_        = head.header.type;
         return push(offset, head);
@@ -50,8 +49,7 @@ class AppendGroupValidator
     [[nodiscard]] FrameError push(uint64_t offset, const ParsedFrame &frame)
     {
         if (observed_ >= count_ || offset != next_offset_ || frame.header.type != type_ || frame.chunk_id != chunk_ ||
-            frame.header.write_time_ms != write_time_ || frame.header.codec != FrameCodec::None ||
-            frame.header.clear_bytes != 0 ||
+            frame.header.codec != FrameCodec::None || frame.header.clear_bytes != 0 ||
             frame.physical_length != kFrameExtendedHeaderBytes + frame.payload.size() + kFrameFooterBytes) {
             return FrameError::InvalidGroup;
         }
@@ -92,7 +90,6 @@ class AppendGroupValidator
     uint64_t     head_offset_ = 0;
     uint64_t     next_offset_ = 0;
     uint64_t     length_      = 0;
-    uint64_t     write_time_  = 0;
     uint32_t     count_       = 0;
     uint32_t     observed_    = 0;
     FrameChunkId chunk_;
@@ -107,7 +104,7 @@ class AppendGroupValidator
         extension.kind == FrameExtensionKind::None) {
         return FrameError::InvalidGroup;
     }
-    return encode_stored_frame(plain_frame_header(type, extension, payload.size(), write_time), chunk, {}, payload,
+    return encode_stored_frame(plain_frame_header(type, extension, payload.size()), chunk, {}, payload, write_time,
                                out);
 }
 

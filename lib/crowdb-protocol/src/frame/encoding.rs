@@ -18,7 +18,7 @@ pub fn encode_frame(
     frame_type: FrameType,
     chunk_id: ChunkId,
     payload: &[u8],
-    write_time_ms: u64,
+    write_time_debug_ms: u64,
 ) -> Result<Vec<u8>, FrameError> {
     let mut header = [0; FRAME_HEADER_BYTES];
     let mut footer = [0; FRAME_FOOTER_BYTES];
@@ -26,7 +26,7 @@ pub fn encode_frame(
         frame_type,
         chunk_id,
         payload,
-        write_time_ms,
+        write_time_debug_ms,
         &mut header,
         &mut footer,
     )?;
@@ -50,7 +50,7 @@ pub fn encode_frame_parts(
     clear: &[u8],
     body: &[u8],
     compress: bool,
-    write_time_ms: u64,
+    write_time_debug_ms: u64,
 ) -> Result<Vec<u8>, FrameError> {
     let capacity = super::MAX_FRAME_BYTES
         - FRAME_FOOTER_BYTES
@@ -83,9 +83,8 @@ pub fn encode_frame_parts(
         stored_bytes: u16::try_from(clear.len() + stored.len()).map_err(|_| FrameError::PayloadTooLarge)?,
         clear_bytes: u16::try_from(clear.len()).map_err(|_| FrameError::PayloadTooLarge)?,
         raw_bytes: u16::try_from(body.len()).map_err(|_| FrameError::PayloadTooLarge)?,
-        write_time_ms,
     };
-    encode_stored_frame(header, chunk_id, clear, stored)
+    encode_stored_frame(header, chunk_id, clear, stored, write_time_debug_ms)
 }
 
 /// Encode a frame from an already transformed body described by `header`.
@@ -97,6 +96,7 @@ pub fn encode_stored_frame(
     chunk_id: ChunkId,
     clear: &[u8],
     stored_body: &[u8],
+    write_time_debug_ms: u64,
 ) -> Result<Vec<u8>, FrameError> {
     if usize::from(header.clear_bytes) != clear.len()
         || usize::from(header.stored_bytes) != clear.len() + stored_body.len()
@@ -113,8 +113,7 @@ pub fn encode_stored_frame(
     frame.extend_from_slice(stored_body);
     let checksum = crc32c_parts([frame.as_slice()]);
     let mut footer = [0; FRAME_FOOTER_BYTES];
-    footer[..4].copy_from_slice(&checksum.to_le_bytes());
-    set_frame_chunk_id(chunk_id, &mut footer)?;
+    write_frame_footer(checksum, chunk_id, write_time_debug_ms, &mut footer)?;
     frame.extend_from_slice(&footer);
     Ok(frame)
 }
@@ -131,26 +130,32 @@ pub fn encode_frame_regions(
     frame_type: FrameType,
     chunk_id: ChunkId,
     payload: &[u8],
-    write_time_ms: u64,
+    write_time_debug_ms: u64,
     header_region: &mut [u8],
     footer_region: &mut [u8],
 ) -> Result<(), FrameError> {
     check_id_type(frame_type, chunk_id)?;
-    prepare_frame_regions(frame_type, payload, write_time_ms, header_region, footer_region)?;
+    prepare_frame_regions(
+        frame_type,
+        payload,
+        write_time_debug_ms,
+        header_region,
+        footer_region,
+    )?;
     set_frame_chunk_id(chunk_id, footer_region)
 }
 
-/// Prepare the frame header and CRC before its destination chunk is known.
-/// The CRC covers the header and payload; the id is checked separately
-/// against the expected location when the frame is read. The frame type must
-/// be the type of the chunk that finally receives the frame.
+/// Prepare the frame header, CRC and write time before its destination chunk
+/// is known. The CRC covers the header and payload; the id is checked
+/// separately against the expected location when the frame is read. The
+/// frame type must be the type of the chunk that finally receives the frame.
 ///
 /// # Errors
 /// Returns an error for an oversized payload or incorrectly sized regions.
 pub fn prepare_frame_regions(
     frame_type: FrameType,
     payload: &[u8],
-    write_time_ms: u64,
+    write_time_debug_ms: u64,
     header_region: &mut [u8],
     footer_region: &mut [u8],
 ) -> Result<(), FrameError> {
@@ -163,11 +168,11 @@ pub fn prepare_frame_regions(
     if payload.len() > MAX_FRAME_PAYLOAD_BYTES {
         return Err(FrameError::PayloadTooLarge);
     }
-    let header = FrameHeader::plain(frame_type, FrameExtension::None, payload.len(), write_time_ms)?;
+    let header = FrameHeader::plain(frame_type, FrameExtension::None, payload.len())?;
     write_header_region(header_region, &header);
     let checksum = crc32c_parts([&*header_region, payload]);
     footer_region[..4].copy_from_slice(&checksum.to_le_bytes());
-    Ok(())
+    set_frame_write_time(write_time_debug_ms, footer_region)
 }
 
 /// Frame payload views without copying their bytes into a contiguous allocation.
@@ -178,7 +183,7 @@ pub fn encode_frame_views(
     frame_type: FrameType,
     chunk_id: ChunkId,
     payload: Vec<bytes::Bytes>,
-    write_time_ms: u64,
+    write_time_debug_ms: u64,
 ) -> Result<Vec<bytes::Bytes>, FrameError> {
     if frame_type == FrameType::Stream {
         return Err(FrameError::InvalidExtension);
@@ -190,15 +195,14 @@ pub fn encode_frame_views(
     if length > MAX_FRAME_PAYLOAD_BYTES {
         return Err(FrameError::PayloadTooLarge);
     }
-    let header = FrameHeader::plain(frame_type, FrameExtension::None, length, write_time_ms)?;
+    let header = FrameHeader::plain(frame_type, FrameExtension::None, length)?;
     let mut header_region = [0; FRAME_HEADER_BYTES];
     let mut footer_region = [0; FRAME_FOOTER_BYTES];
     write_header_region(&mut header_region, &header);
     let checksum = crc32c_parts(
         std::iter::once(header_region.as_slice()).chain(payload.iter().map(bytes::Bytes::as_ref)),
     );
-    footer_region[..4].copy_from_slice(&checksum.to_le_bytes());
-    set_frame_chunk_id(chunk_id, &mut footer_region)?;
+    write_frame_footer(checksum, chunk_id, write_time_debug_ms, &mut footer_region)?;
     let mut views = Vec::with_capacity(payload.len() + 2);
     views.push(bytes::Bytes::copy_from_slice(&header_region));
     views.extend(payload);
@@ -219,6 +223,20 @@ pub fn set_frame_chunk_id(chunk_id: ChunkId, footer_region: &mut [u8]) -> Result
     Ok(())
 }
 
+/// Set the writer's time, the low 48 bits of its Unix time in milliseconds.
+/// No CRC covers it: each writer of the same header and payload fills its
+/// own when it places the frame.
+///
+/// # Errors
+/// Returns an error for an incorrectly sized footer region.
+pub fn set_frame_write_time(write_time_debug_ms: u64, footer_region: &mut [u8]) -> Result<(), FrameError> {
+    if footer_region.len() != FRAME_FOOTER_BYTES {
+        return Err(FrameError::InvalidRegionLength);
+    }
+    footer_region[20..26].copy_from_slice(&(write_time_debug_ms & super::WRITE_TIME_MASK).to_le_bytes()[..6]);
+    Ok(())
+}
+
 /// Encode an object as its consecutive frame sequence.
 ///
 /// Every interior frame has the maximum payload and the final frame is
@@ -232,11 +250,11 @@ pub fn encode_frames(
     frame_type: FrameType,
     chunk_id: ChunkId,
     payload: &[u8],
-    write_time_ms: u64,
+    write_time_debug_ms: u64,
 ) -> Result<Vec<Vec<u8>>, FrameError> {
     payload
         .chunks(MAX_FRAME_PAYLOAD_BYTES)
-        .map(|part| encode_frame(frame_type, chunk_id, part, write_time_ms))
+        .map(|part| encode_frame(frame_type, chunk_id, part, write_time_debug_ms))
         .collect()
 }
 
@@ -255,12 +273,19 @@ pub fn write_frame_header(header: &FrameHeader, region: &mut [u8]) -> Result<(),
     Ok(())
 }
 
-/// Write the CRC32C of the header and stored payload, then the owner id.
+/// Write the CRC32C of the header and stored payload, then the owner id and
+/// the writer's time.
 ///
 /// # Errors
 /// Returns an error for an incorrectly sized footer region.
-pub fn write_frame_footer(crc: u32, id: ChunkId, footer_region: &mut [u8]) -> Result<(), FrameError> {
+pub fn write_frame_footer(
+    crc: u32,
+    id: ChunkId,
+    write_time_debug_ms: u64,
+    footer_region: &mut [u8],
+) -> Result<(), FrameError> {
     set_frame_chunk_id(id, footer_region)?;
+    set_frame_write_time(write_time_debug_ms, footer_region)?;
     footer_region[..4].copy_from_slice(&crc.to_le_bytes());
     Ok(())
 }
@@ -287,7 +312,6 @@ pub(super) fn write_header_region(region: &mut [u8], header: &FrameHeader) {
     region[5..7].copy_from_slice(&header.stored_bytes.to_le_bytes());
     region[7..9].copy_from_slice(&header.clear_bytes.to_le_bytes());
     region[9..11].copy_from_slice(&header.raw_bytes.to_le_bytes());
-    region[11..17].copy_from_slice(&header.write_time_ms.to_le_bytes()[..6]);
     let (value, number) = match header.extension {
         FrameExtension::None => return,
         FrameExtension::First {
@@ -299,8 +323,8 @@ pub(super) fn write_header_region(region: &mut [u8], header: &FrameHeader) {
             ordinal,
         } => (first_offset, ordinal),
     };
-    region[17..25].copy_from_slice(&value.to_le_bytes());
-    region[25..29].copy_from_slice(&number.to_le_bytes());
+    region[11..19].copy_from_slice(&value.to_le_bytes());
+    region[19..23].copy_from_slice(&number.to_le_bytes());
 }
 
 pub(super) fn crc32c_parts<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> u32 {

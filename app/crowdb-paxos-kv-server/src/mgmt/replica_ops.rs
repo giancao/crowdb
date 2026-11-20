@@ -8,9 +8,9 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use tracing::{debug, info};
 
-use crowdb_paxos_kv::cluster::group_election::LeaderElection;
 use crowdb_paxos_kv::cluster::paxos_kv_server::PaxosKvServer;
 use crowdb_paxos_kv::cluster::remote_replica::PxRemoteReplica;
+use crowdb_paxos_kv::paxos::MAX_MEMBERSHIP_EPOCH;
 use crowdb_protocol::mgmt::{RemoteListResponse, RemoteReplicaInfo, TopologyResponse};
 
 use super::{err_json, ErrorResponse, RegistryArc};
@@ -92,6 +92,7 @@ pub(super) async fn add_remote_replicas(
         )
     })?;
     let expected_epoch = check_expected_epoch(&headers, group.membership_epoch())?;
+    let boundary = check_boundary_slot(&headers, group.membership_boundary_slot())?;
 
     let local_id = group.local_replica().id;
     for r in &remotes {
@@ -142,6 +143,9 @@ pub(super) async fn add_remote_replicas(
     let new_group = new_group;
     if let Some(epoch) = expected_epoch {
         new_group.set_membership_epoch(epoch);
+    }
+    if let Some(boundary) = boundary {
+        new_group.set_membership_boundary_slot(boundary);
     }
     new_group.local_replica().set_endpoint(
         store
@@ -199,6 +203,7 @@ pub(super) async fn remove_remote_replica(
         )
     })?;
     let expected_epoch = check_expected_epoch(&headers, group.membership_epoch())?;
+    let boundary = check_boundary_slot(&headers, group.membership_boundary_slot())?;
 
     let local_id = group.local_replica().id;
     if rid == local_id {
@@ -254,14 +259,8 @@ pub(super) async fn remove_remote_replica(
     if let Some(epoch) = expected_epoch {
         new_group.set_membership_epoch(epoch);
     }
-    let current_term = group.local_replica().current_term_snapshot();
-    if new_group.quorum() == 1 {
-        new_group.local_replica().become_leader();
-        new_group.local_replica().persist_current_vote().await;
-        new_group.stamp_proposing_term(current_term);
-    } else if group.leader_id() == rid {
-        new_group.local_replica().become_follower(current_term);
-        new_group.local_replica().clear_vote_lockout();
+    if let Some(boundary) = boundary {
+        new_group.set_membership_boundary_slot(boundary);
     }
     new_group.local_replica().set_endpoint(
         store
@@ -319,6 +318,7 @@ pub(super) async fn batch_add_remote_replicas(
         )
     })?;
     let expected_epoch = check_expected_epoch(&headers, group.membership_epoch())?;
+    let boundary = check_boundary_slot(&headers, group.membership_boundary_slot())?;
 
     let local_id = group.local_replica().id;
     let mut new_remotes = Vec::new();
@@ -381,6 +381,9 @@ pub(super) async fn batch_add_remote_replicas(
     if let Some(epoch) = expected_epoch {
         new_group.set_membership_epoch(epoch);
     }
+    if let Some(boundary) = boundary {
+        new_group.set_membership_boundary_slot(boundary);
+    }
     new_group.local_replica().set_endpoint(
         store
             .listen_addr()
@@ -419,6 +422,13 @@ pub(super) fn check_expected_epoch(
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
         .ok_or_else(|| err_json(StatusCode::BAD_REQUEST, "invalid membership epoch header"))?;
+    // The epoch is the high half of the election term.
+    if expected > MAX_MEMBERSHIP_EPOCH {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            format!("membership epoch {expected} exceeds {MAX_MEMBERSHIP_EPOCH}"),
+        ));
+    }
     // A freshly-created replacement replica has no persisted peers yet, so
     // it can legitimately join an already-advanced authority epoch. The
     // endpoint callers pass the complete successor from Group 0; retain a
@@ -435,6 +445,31 @@ pub(super) fn check_expected_epoch(
         ));
     }
     Ok(Some(expected))
+}
+
+const MEMBERSHIP_BOUNDARY_HEADER: &str = "x-crowdb-membership-boundary-slot";
+
+/// The boundary that comes with the epoch being installed: the highest slot
+/// an earlier configuration may have decided. It never moves back.
+fn check_boundary_slot(
+    headers: &HeaderMap,
+    current: u64,
+) -> Result<Option<u64>, (StatusCode, Json<ErrorResponse>)> {
+    let Some(value) = headers.get(MEMBERSHIP_BOUNDARY_HEADER) else {
+        return Ok(None);
+    };
+    let boundary = value
+        .to_str()
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| err_json(StatusCode::BAD_REQUEST, "invalid membership boundary header"))?;
+    if boundary < current {
+        return Err(err_json(
+            StatusCode::CONFLICT,
+            format!("membership boundary {boundary} is below the installed boundary {current}"),
+        ));
+    }
+    Ok(Some(boundary))
 }
 
 fn remotes_match_existing(

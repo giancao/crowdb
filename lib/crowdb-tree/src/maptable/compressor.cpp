@@ -60,13 +60,13 @@ size_t durable_exceptional_page_bytes(size_t required) noexcept
 
 namespace detail
 {
-void write_raw_page_frames(const uint8_t *frame, uint32_t page_bytes, uint64_t write_time_ms, uint8_t *output)
+void write_raw_page_frames(const uint8_t *frame, uint32_t page_bytes, uint64_t write_time_debug_ms, uint8_t *output)
 {
     const auto owner  = local_page_id(frame_u64(frame, fh::kSelfpage_id));
     size_t     offset = 0;
     while (offset < page_bytes) {
         const size_t length = std::min<size_t>(kDurablePagePayload, page_bytes - offset);
-        auto         header = plain_frame_header(FrameType::BtreePage, {}, length, write_time_ms);
+        auto         header = plain_frame_header(FrameType::BtreePage, {}, length);
         if (offset == 0) {
             header.clear_bytes = static_cast<uint16_t>(std::min(length, kFrameHeaderSize));
             header.raw_bytes   = static_cast<uint16_t>(length - header.clear_bytes);
@@ -77,7 +77,7 @@ void write_raw_page_frames(const uint8_t *frame, uint32_t page_bytes, uint64_t w
         }
         const size_t footer = kDurablePageHeader + length;
         write_frame_footer({output + footer, kDurablePageFooter}, crowdb::common::crc32c(output, footer),
-                           {.high = owner.high, .low = owner.low});
+                           {.high = owner.high, .low = owner.low}, write_time_debug_ms);
         output += footer + kDurablePageFooter;
         offset += length;
     }
@@ -102,8 +102,10 @@ Status durable_page_shape(std::span<const uint8_t> blob, DurablePageShape *out)
         if (physical > remaining.size() || parse_frame_header(remaining, &header) != FrameError::Ok) {
             return Status::corruption("durable page frame header");
         }
-        const DurablePageId id{.high = read_u64_be(remaining.data() + physical - 16),
-                               .low  = read_u64_be(remaining.data() + physical - 8)};
+        // The footer: CRC, the owner id, then the writer's time.
+        const size_t        owner = physical - kDurablePageFooter + 4;
+        const DurablePageId id{.high = read_u64_be(remaining.data() + owner),
+                               .low  = read_u64_be(remaining.data() + owner + 8)};
         const bool page = header.type == FrameType::BtreePage && header.extension.kind == FrameExtensionKind::None;
         if (shape.frames == 0) {
             if (!page) {
@@ -154,9 +156,10 @@ bool set_durable_page_id(std::span<uint8_t> blob, uint32_t logical_bytes, Durabl
             physical > logical_bytes - offset) {
             return false;
         }
+        const size_t owner = offset + physical - kDurablePageFooter + 4;
         for (size_t index = 0; index != 8; ++index) {
-            blob[offset + physical - 16 + index] = static_cast<uint8_t>(id.high >> ((7 - index) * 8U));
-            blob[offset + physical - 8 + index]  = static_cast<uint8_t>(id.low >> ((7 - index) * 8U));
+            blob[owner + index]     = static_cast<uint8_t>(id.high >> ((7 - index) * 8U));
+            blob[owner + 8 + index] = static_cast<uint8_t>(id.low >> ((7 - index) * 8U));
         }
         offset += physical;
     }

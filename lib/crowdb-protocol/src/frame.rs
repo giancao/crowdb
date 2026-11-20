@@ -19,10 +19,12 @@ pub type FrameType = crate::chunkdb::rpc::ChunkType;
 pub const FRAME_MAGIC: [u8; 2] = [0xC3, 0xCA];
 /// Bytes that determine a frame's physical length.
 pub const FRAME_HEADER_PREFIX_BYTES: usize = 7;
-pub const FRAME_HEADER_BYTES: usize = 17;
+pub const FRAME_HEADER_BYTES: usize = 11;
 pub const FRAME_EXTENSION_BYTES: usize = 12;
 pub const FRAME_EXTENDED_HEADER_BYTES: usize = FRAME_HEADER_BYTES + FRAME_EXTENSION_BYTES;
-pub const FRAME_FOOTER_BYTES: usize = 20;
+/// CRC32C, owner id, then the writer's time. The CRC covers neither the id
+/// nor the time: a writer fills both when it places the frame.
+pub const FRAME_FOOTER_BYTES: usize = 26;
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 pub const MAX_FRAME_PAYLOAD_BYTES: usize = MAX_FRAME_BYTES - FRAME_HEADER_BYTES - FRAME_FOOTER_BYTES;
 pub const MAX_FRAME_EXTENDED_PAYLOAD_BYTES: usize =
@@ -31,7 +33,7 @@ pub const FRAME_FLAG_EXTENDED: u8 = 1 << 0;
 pub const FRAME_FLAG_CONTINUATION: u8 = 1 << 1;
 /// Highest byte of a footer id that does not name a chunk. No chunk has this type.
 pub const LOCAL_FRAME_ID_TYPE: u8 = 0xFF;
-const WRITE_TIME_MASK: u64 = (1 << 48) - 1;
+pub(crate) const WRITE_TIME_MASK: u64 = (1 << 48) - 1;
 
 /// Transformation of the payload after its clear part.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -68,8 +70,6 @@ pub struct FrameHeader {
     pub clear_bytes: u16,
     /// Length of the remaining payload before its transformation.
     pub raw_bytes: u16,
-    /// Low 48 bits of the writer's Unix time in milliseconds; diagnostic only.
-    pub write_time_ms: u64,
 }
 
 impl FrameHeader {
@@ -81,7 +81,6 @@ impl FrameHeader {
         frame_type: FrameType,
         extension: FrameExtension,
         payload_bytes: usize,
-        write_time_ms: u64,
     ) -> Result<Self, FrameError> {
         let stored_bytes = u16::try_from(payload_bytes).map_err(|_| FrameError::PayloadTooLarge)?;
         Ok(Self {
@@ -91,7 +90,6 @@ impl FrameHeader {
             stored_bytes,
             clear_bytes: 0,
             raw_bytes: stored_bytes,
-            write_time_ms: write_time_ms & WRITE_TIME_MASK,
         })
     }
 
@@ -155,6 +153,9 @@ pub struct ParsedFrame<'a> {
     /// Stored payload: the clear part followed by the transformed part.
     pub payload: &'a [u8],
     pub chunk_id: ChunkId,
+    /// Low 48 bits of the writer's Unix time in milliseconds. Debug
+    /// information only: no CRC covers it and nothing may depend on it.
+    pub write_time_debug_ms: u64,
     pub physical_length: usize,
 }
 
@@ -162,6 +163,8 @@ pub struct ParsedFrame<'a> {
 pub struct ParsedFrameViews {
     pub header: FrameHeader,
     pub chunk_id: ChunkId,
+    /// See [`ParsedFrame::write_time_debug_ms`].
+    pub write_time_debug_ms: u64,
     pub physical_length: usize,
 }
 

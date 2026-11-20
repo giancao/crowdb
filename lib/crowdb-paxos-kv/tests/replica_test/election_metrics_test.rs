@@ -9,8 +9,8 @@ use crowdb_paxos_kv::cluster::local_replica::{PxLocalReplica, PxLocalReplicaRole
 fn election_count_bumps_on_become_candidate() {
     let replica = PxLocalReplica::new(1, PxLocalReplicaRole::Follower);
     let before = replica.election_metrics_snapshot(0).election_count;
-    replica.become_candidate(1);
-    replica.become_candidate(2);
+    assert!(replica.become_candidate(1));
+    assert!(replica.become_candidate(2));
     let after = replica.election_metrics_snapshot(0).election_count;
     assert_eq!(
         after - before,
@@ -22,7 +22,7 @@ fn election_count_bumps_on_become_candidate() {
 #[test]
 fn snapshot_reflects_current_term_and_role_state() {
     let replica = PxLocalReplica::new(7, PxLocalReplicaRole::Follower);
-    replica.become_candidate(5);
+    assert!(replica.become_candidate(5));
     let snap = replica.election_metrics_snapshot(3);
     assert_eq!(snap.current_term, 5);
     assert_eq!(snap.bulk_phase1_in_flight_slots, 3);

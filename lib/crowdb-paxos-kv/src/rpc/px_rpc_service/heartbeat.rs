@@ -84,6 +84,7 @@ impl PxRpcService {
                     r.contiguous_applied,
                     r.highest_seen_slot,
                     r.durable_snapshot_slot,
+                    r.retained_coverage,
                 ),
                 Err(e) => {
                     let (code, msg) = px_error_to_ret_code(&e);
@@ -96,6 +97,7 @@ impl PxRpcService {
                         group_id,
                         0,
                         false,
+                        0,
                         0,
                         0,
                         0,

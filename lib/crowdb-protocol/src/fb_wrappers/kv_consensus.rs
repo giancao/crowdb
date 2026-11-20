@@ -12,9 +12,9 @@
 //! intermediate struct.
 
 use crate::kv_consensus_fb::{
-    FBAcceptedResponse, FBFetchGapResponse, FBHeartbeatResponse, FBKvRetCode, FBPreVoteResponse,
-    FBPromiseResponse, FBRequestVoteResponse, FBSnapshotAbortResponse, FBSnapshotBeginResponse,
-    FBSnapshotFinishResponse, FBSnapshotReadResponse, FBStepDownResponse,
+    FBAcceptedResponse, FBHeartbeatResponse, FBKvRetCode, FBPreVoteResponse, FBPromiseResponse,
+    FBRequestVoteResponse, FBSnapshotAbortResponse, FBSnapshotBeginResponse, FBSnapshotFinishResponse,
+    FBSnapshotReadResponse, FBStepDownResponse,
 };
 use crate::types::kv_consensus::AcceptedValue;
 use bytes::Bytes;
@@ -80,6 +80,10 @@ impl<'a> FBPromiseResponseRef<'a> {
     }
     pub fn epoch_mismatch(&self) -> bool {
         self.root.is_some_and(|r| r.epoch_mismatch())
+    }
+    /// The responder has applied the slot: it is decided.
+    pub fn decided(&self) -> bool {
+        self.root.is_some_and(|r| r.decided())
     }
     /// Previously accepted value from the acceptor (nested table).
     /// Returns `None` if the acceptor has no prior accepted value for this slot.
@@ -157,6 +161,10 @@ impl<'a> FBAcceptedResponseRef<'a> {
     pub fn epoch_mismatch(&self) -> bool {
         self.root.is_some_and(|r| r.epoch_mismatch())
     }
+    /// The responder has applied the slot: it is decided.
+    pub fn decided(&self) -> bool {
+        self.root.is_some_and(|r| r.decided())
+    }
 }
 
 // ── FBHeartbeatResponseRef ───────────────────────────────────────
@@ -210,6 +218,9 @@ impl<'a> FBHeartbeatResponseRef<'a> {
     }
     pub fn durable_snapshot_slot(&self) -> u64 {
         self.root.map_or(0, |r| r.durable_snapshot_slot())
+    }
+    pub fn retained_coverage(&self) -> u64 {
+        self.root.map_or(0, |r| r.retained_coverage())
     }
 }
 
@@ -348,55 +359,6 @@ impl<'a> FBStepDownResponseRef<'a> {
     }
     pub fn current_leader_id(&self) -> u64 {
         self.root.map_or(0, |r| r.current_leader_id())
-    }
-}
-
-// ── FBFetchGapResponseRef ────────────────────────────────────────
-
-/// Zero-copy view over an `FBFetchGapResponse` control buffer.
-pub struct FBFetchGapResponseRef<'a> {
-    root: Option<FBFetchGapResponse<'a>>,
-}
-
-impl<'a> FBFetchGapResponseRef<'a> {
-    pub fn new(buf: &'a [u8]) -> Self {
-        Self {
-            root: parse_root::<FBFetchGapResponse>(buf),
-        }
-    }
-    pub fn valid(&self) -> bool {
-        self.root.is_some()
-    }
-    pub fn ret_code(&self) -> FBKvRetCode {
-        self.root.map_or(FBKvRetCode::Internal, |r| r.ret_code())
-    }
-    pub fn error_msg(&self) -> Option<&'a str> {
-        self.root.and_then(|r| r.error_msg())
-    }
-    pub fn request_id(&self) -> Option<u64> {
-        self.root.map(|r| r.id())
-    }
-    pub fn version(&self) -> u32 {
-        self.root.map_or(0, |r| r.version())
-    }
-    pub fn group_id(&self) -> u64 {
-        self.root.map_or(0, |r| r.group_id())
-    }
-    pub fn slot(&self) -> u64 {
-        self.root.map_or(0, |r| r.slot())
-    }
-    pub fn term(&self) -> u64 {
-        self.root.map_or(0, |r| r.term())
-    }
-    pub fn ballot_round(&self) -> u64 {
-        self.root.map_or(0, |r| r.ballot_round())
-    }
-    pub fn leader_id(&self) -> u64 {
-        self.root.map_or(0, |r| r.leader_id())
-    }
-    /// Returns the payload bytes (zero-copy — borrows from the buffer).
-    pub fn payload(&self) -> Option<&[u8]> {
-        self.root.and_then(|r| r.payload()).map(|v| v.bytes())
     }
 }
 

@@ -177,6 +177,10 @@ pub fn router(state: RegistryArc) -> Router {
         )
         .route("/stores/:sid/groups/:gid/flush", post(group_ops::flush_group))
         .route(
+            "/stores/:sid/groups/:gid/decide-through",
+            post(group_ops::decide_through),
+        )
+        .route(
             "/stores/:sid/groups/:gid/wipe-user-data",
             post(group_ops::wipe_user_data),
         )
@@ -205,6 +209,7 @@ pub fn router(state: RegistryArc) -> Router {
         group_ops::remove_group,
         group_ops::join_group_via_snapshot,
         group_ops::flush_group,
+        group_ops::decide_through,
         group_ops::wipe_user_data,
         group_ops::step_down,
         group_ops::group_readiness,

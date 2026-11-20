@@ -1,11 +1,11 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! Background apply loop and value-less catch-up tests.
+//! Background apply loop tests.
 //!
-//! Tests the background apply loop's contiguous replay behavior, the
-//! `BatchChosenNotification` frontier advance, and the heartbeat reply
-//! not being delayed by engine apply.
+//! The loop applies, in slot order, the accepted entries a leader's notice
+//! proved chosen. The heartbeat's commit prefix says how far slots are
+//! decided; it does not make the value accepted here the chosen one.
 
 use crowdb_paxos_kv::cluster::local_replica::{PxLocalReplica, PxLocalReplicaRole};
 use crowdb_paxos_kv::cluster::replica::{HeartbeatRequestPayload, ReplicaHandler};
@@ -46,8 +46,9 @@ fn write_entry(slot: u64, key: &[u8], value: &[u8]) -> PxLogEntry {
     }
 }
 
-/// The native engine requires contiguous replay. Preserve the accepted suffix
-/// while a slot is missing, then resume from the repair without a new heartbeat.
+/// The native engine requires contiguous replay. Preserve the proven suffix
+/// while a slot is missing, then resume once that slot is proven, without a
+/// new heartbeat.
 #[tokio::test]
 async fn apply_loop_preserves_missing_slot_and_resumes_after_repair() {
     let replica = PxLocalReplica::new(1, PxLocalReplicaRole::Follower);
@@ -71,7 +72,9 @@ async fn apply_loop_preserves_missing_slot_and_resumes_after_repair() {
         PxAcceptReply::Accepted { .. }
     ));
 
-    // Heartbeat with commit_slot=3 signals the apply loop.
+    // The leader names both chosen, and its commit prefix covers slot 2.
+    assert!(replica.on_chosen_notice(1, entry1.number()));
+    assert!(replica.on_chosen_notice(3, entry3.number()));
     let _ = <PxLocalReplica as ReplicaHandler>::on_heartbeat(&replica, heartbeat(1, 2, 3), 1)
         .await
         .expect("reply");
@@ -99,6 +102,10 @@ async fn apply_loop_preserves_missing_slot_and_resumes_after_repair() {
         replica.on_accept(&entry2).await,
         PxAcceptReply::Accepted { .. }
     ));
+    // Accepted and inside the commit prefix is not proven.
+    tokio::task::yield_now().await;
+    assert_eq!(replica.contiguous_applied(), 1);
+    assert!(replica.on_chosen_notice(2, entry2.number()));
     tokio::time::timeout(Duration::from_secs(2), replica.await_apply_fence(3))
         .await
         .expect("gap repair must wake the existing apply loop");
@@ -116,6 +123,7 @@ async fn shutdown_joins_the_apply_loop_started_before_membership_rebuild() {
         prior.on_accept(&entry).await,
         PxAcceptReply::Accepted { .. }
     ));
+    assert!(prior.on_chosen_notice(1, entry.number()));
     let reply = <PxLocalReplica as ReplicaHandler>::on_heartbeat(&prior, heartbeat(1, 2, 1), 1)
         .await
         .expect("reply");
@@ -145,10 +153,11 @@ async fn shutdown_joins_the_apply_loop_started_before_membership_rebuild() {
 async fn heartbeat_reply_not_delayed_by_apply() {
     let replica = PxLocalReplica::new(1, PxLocalReplicaRole::Follower);
 
-    // Accept entries at slots 1–3.
+    // Accept entries at slots 1–3, each named chosen by the leader.
     for slot in 1..=3u64 {
         let entry = write_entry(slot, b"k", &format!("v{slot}").into_bytes());
         let _ = replica.on_accept(&entry).await;
+        assert!(replica.on_chosen_notice(slot, entry.number()));
     }
 
     // Heartbeat with commit_slot=3 — the reply should return immediately
@@ -173,23 +182,18 @@ async fn heartbeat_reply_not_delayed_by_apply() {
     assert_eq!(replica.contiguous_applied(), 3, "all slots applied after fence");
 }
 
-/// A replica accepts slots as a follower, then wins an election. The
-/// background apply loop must apply the accepted slots even though the
-/// replica is now a leader (leaders don't receive heartbeats). This is the
-/// deadlock regression test from the design doc — the accept path must
-/// advance `known_commit_slot` (not just `contiguous_chosen`).
+/// A replica accepts slots as a follower and learns that they are chosen,
+/// then wins an election. The background apply loop must apply them even
+/// though the replica is now a leader (leaders don't receive heartbeats).
 #[tokio::test]
 async fn follower_accepts_then_wins_election_applies() {
     let replica = PxLocalReplica::new(1, PxLocalReplicaRole::Follower);
 
-    // Accept slots 1–2 as a follower. The accept path (handle_accept_inner)
-    // advances known_commit_slot + wakes the apply loop. We simulate that
-    // path via the test-only helper since on_accept (local) doesn't go
-    // through handle_accept_inner.
+    // Accept slots 1–2 as a follower; the leader names them chosen.
     for slot in 1..=2u64 {
         let entry = write_entry(slot, b"k", &format!("v{slot}").into_bytes());
         let _ = replica.on_accept(&entry).await;
-        replica.simulate_accept_deferred_apply(&entry, &[]);
+        assert!(replica.on_chosen_notice(slot, entry.number()));
     }
 
     // The replica wins an election and becomes leader.
@@ -219,10 +223,11 @@ async fn follower_accepts_then_wins_election_applies() {
 async fn apply_loop_processes_large_backlog_in_batches() {
     let replica = PxLocalReplica::new(1, PxLocalReplicaRole::Follower);
 
-    // Accept 70 slots (more than MAX_APPLY_PER_BATCH=64).
+    // Accept 70 slots (more than MAX_APPLY_PER_BATCH=64), all named chosen.
     for slot in 1..=70u64 {
         let entry = write_entry(slot, b"k", &format!("v{slot}").into_bytes());
         let _ = replica.on_accept(&entry).await;
+        assert!(replica.on_chosen_notice(slot, entry.number()));
     }
 
     // Heartbeat with commit_slot=70.

@@ -330,18 +330,26 @@ async fn assert_restarted_node_has_values(cluster: &WalCluster, node_id: u64, kv
         .find(|n| n.id == node_id)
         .expect("restarted node present");
     let restarted_group = restarted.store.get_group(GROUP).expect("restarted group");
+    // The restart applies nothing from the journal: the node proves what it
+    // accepted against the other members and catches up.
+    let start = Instant::now();
     for (key, value) in kvs {
-        let got = restarted_group.local_replica().learner.engine_get(key).await;
-        assert_eq!(
-            got.map(|(_, v)| v).as_deref(),
-            Some(value.as_slice()),
-            "restarted live node must recover committed value for {:?} from WAL",
-            String::from_utf8_lossy(key)
-        );
+        loop {
+            let got = restarted_group.local_replica().learner.engine_get(key).await;
+            if got.as_ref().map(|(_, v)| v.as_slice()) == Some(value.as_slice()) {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "restarted live node must recover committed value for {:?}, has {got:?}",
+                String::from_utf8_lossy(key)
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }
 
-async fn assert_offline_replay_has_values(node_id: u64, wal_dir: PathBuf, kvs: &[(Vec<u8>, Vec<u8>)]) {
+async fn assert_offline_replay_holds_accepted(node_id: u64, wal_dir: PathBuf, kvs: &[(Vec<u8>, Vec<u8>)]) {
     let backend = Arc::new(IoBackend::File);
     let disks = vec![wal_dir];
     let replay = replay_group(&backend, &disks, GROUP)
@@ -356,36 +364,19 @@ async fn assert_offline_replay_has_values(node_id: u64, wal_dir: PathBuf, kvs: &
         "restored replica recovered an election term"
     );
     let min_expected = u64::try_from(kvs.len()).expect("kvs length exceeds u64");
-    let tip = restored.accepted_log_tip().0;
+    let tip = restored.accepted_log_tip().1;
     assert!(
         tip >= min_expected,
         "offline replay should recover every accepted slot (tip={tip}, expected>={min_expected})"
     );
-    // WAL replay now fully restores the learner: every accepted entry is
-    // replayed into the state machine, so last_chosen_slot and
-    // contiguous_chosen reflect the accepted slots, and the engine has the
-    // values pre-applied.
-    assert!(
-        restored.last_chosen_slot() >= min_expected,
-        "replay replays all accepted entries into the learner (last_chosen={}, expected>={min_expected})",
-        restored.last_chosen_slot()
-    );
-    assert!(
-        restored.contiguous_chosen() >= min_expected,
-        "replay advances chosen frontier for contiguous accepted slots (contiguous={}, expected>={min_expected})",
-        restored.contiguous_chosen()
-    );
-    for (slot, (key, value)) in (1u64..).zip(kvs.iter()) {
-        let accepted = restored.accepted_at(slot).await;
-        let got = restored.learner.engine_get(key).await;
-        assert_eq!(
-            got.map(|(_, v)| v),
-            Some(value.clone()),
-            "engine should have value after replay for {:?}",
-            String::from_utf8_lossy(key)
-        );
+    // The journal holds what was accepted. Nothing in it says what was
+    // chosen, so the restore applies nothing.
+    assert_eq!(restored.last_chosen_slot(), 0);
+    assert_eq!(restored.contiguous_chosen(), 0);
+    for (slot, (key, _)) in (1u64..).zip(kvs.iter()) {
+        assert!(restored.learner.engine_get(key).await.is_none());
         assert!(
-            accepted.is_some(),
+            restored.accepted_at(slot).await.is_some(),
             "accepted slot {slot} should survive offline replay"
         );
     }
@@ -430,7 +421,7 @@ async fn cluster_survives_leader_kill_and_restart_with_no_data_loss() {
     )
     .await;
     assert_restarted_node_has_values(&cluster, leader_id, &kvs).await;
-    assert_offline_replay_has_values(leader_id, dead_wal_dir_for_offline_replay, &kvs).await;
+    assert_offline_replay_holds_accepted(leader_id, dead_wal_dir_for_offline_replay, &kvs).await;
 
     cluster.shutdown().await;
 }

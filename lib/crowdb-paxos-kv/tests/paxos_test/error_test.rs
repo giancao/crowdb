@@ -95,16 +95,10 @@ fn quorum_unavailable_maps_to_retry_same_slot_no_bump() {
 }
 
 #[test]
-fn membership_epoch_mismatch_maps_to_retry_same_slot_no_bump() {
+fn membership_epoch_mismatch_maps_to_fail_retryable() {
     let error = PxPaxosError::MembershipEpochMismatch { responder_epoch: 7 };
     assert_eq!(error.keyword(), "membership_epoch_mismatch");
-    assert_eq!(
-        error.retry_action(),
-        PxRetryAction::RetrySameSlot {
-            min_round: None,
-            force_prepare: false,
-        }
-    );
+    assert_eq!(error.retry_action(), PxRetryAction::FailRetryable);
 }
 
 #[test]

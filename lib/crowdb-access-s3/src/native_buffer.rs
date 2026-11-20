@@ -138,7 +138,7 @@ impl NativeBodyReceiver {
         }
         let frame_offset = slot * MAX_FRAME_BYTES;
         let payload_offset = frame_offset + FRAME_HEADER_BYTES;
-        let write_time_ms = SystemTime::now()
+        let write_time_debug_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| {
                 u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
@@ -159,7 +159,7 @@ impl NativeBodyReceiver {
                     .add(payload_offset + MAX_FRAME_PAYLOAD_BYTES),
                 FRAME_FOOTER_BYTES,
             );
-            prepare_frame_regions(state.magic, payload, write_time_ms, header, footer)
+            prepare_frame_regions(state.magic, payload, write_time_debug_ms, header, footer)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         }
         state.prepared_slots += 1;

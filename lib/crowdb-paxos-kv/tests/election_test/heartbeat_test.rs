@@ -5,13 +5,16 @@
 //!
 //! `handle_heartbeat` is the follower-side handler for leader heartbeats.
 //! It adopts a higher term, records the leader id, extends vote lockout,
-//! and signals the background apply loop to apply committed entries up to
-//! the leader's commit point (R63: apply is async, so tests await the
-//! apply fence before checking `contiguous_applied`).
+//! and records the leader's commit prefix: the slots that are decided. A
+//! value is applied once it is proven to be the chosen one (apply is async,
+//! so tests await the apply fence before checking `contiguous_applied`).
 
 use crowdb_paxos_kv::cluster::local_replica::{PxLocalReplica, PxLocalReplicaRole};
 use crowdb_paxos_kv::cluster::replica::{HeartbeatRequestPayload, ReplicaHandler};
-use crowdb_paxos_kv::paxos::roles::{PxBallot, PxLogEntry};
+use crowdb_paxos_kv::metrics::MetricsRegistry;
+use crowdb_paxos_kv::paxos::roles::{PxBallot, PxLogEntry, PxProposalNumber};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 fn heartbeat(term: u64, leader_id: u64, commit_slot: u64) -> HeartbeatRequestPayload {
     HeartbeatRequestPayload {
@@ -101,33 +104,100 @@ async fn heartbeat_accepts_equal_term() {
     assert_eq!(replica.believed_leader_id(), Some(2));
 }
 
+/// The commit prefix says that slots 1–3 are decided. The values this
+/// replica accepted there may be ones that were not chosen: they are applied
+/// only once the leader names the proposal it had chosen.
 #[tokio::test]
-async fn heartbeat_applies_committed_entries_up_to_commit_slot() {
+async fn heartbeat_commit_prefix_does_not_apply_an_accepted_value_without_proof() {
     let replica = PxLocalReplica::new(1, PxLocalReplicaRole::Follower);
-
-    // Accept entries at slots 1–3 but don't learn them (follower path).
-    for slot in 1..=3u64 {
-        let entry = write_entry(slot, b"k", &format!("v{slot}").into_bytes());
-        let _ = replica.on_accept(&entry).await;
+    let registry = Arc::new(Mutex::new(MetricsRegistry::new()));
+    replica.set_metrics_registry(&registry, 1, 1);
+    let unproven = registry
+        .lock()
+        .unwrap()
+        .register_counter("s.1.g.1.paxos.apply_loop.skip.c");
+    let entries: Vec<PxLogEntry> = (1..=3u64)
+        .map(|slot| write_entry(slot, b"k", &format!("v{slot}").into_bytes()))
+        .collect();
+    for entry in &entries {
+        let _ = replica.on_accept(entry).await;
     }
 
-    // Heartbeat with commit_slot=3 should apply slots 1–3.
     let _ = <PxLocalReplica as ReplicaHandler>::on_heartbeat(&replica, heartbeat(1, 2, 3), 1)
         .await
         .expect("reply");
-    // R63: apply is async — wait for the background loop to catch up.
-    replica.await_apply_fence(3).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while unproven.snapshot().total == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the apply loop sees the decided slot");
+    assert_eq!(replica.contiguous_applied(), 0);
+    assert!(replica.learner.engine_get(b"k").await.is_none());
 
-    assert_eq!(
-        replica.contiguous_applied(),
-        3,
-        "follower applies up to commit_slot"
-    );
+    for entry in &entries {
+        assert!(replica.on_chosen_notice(entry.slot, entry.number()));
+    }
+    replica.await_apply_fence(3).await;
     assert_eq!(
         replica.learner.engine_get(b"k").await.map(|(_, v)| v),
         Some(b"v3".to_vec()),
         "latest value applied"
     );
+}
+
+/// A notice that names another proposal than the one accepted here proves
+/// nothing about the value at hand.
+#[tokio::test]
+async fn a_notice_for_another_proposal_does_not_apply_the_accepted_value() {
+    let replica = PxLocalReplica::new(1, PxLocalReplicaRole::Follower);
+    let entry = write_entry(1, b"k", b"v1");
+    let _ = replica.on_accept(&entry).await;
+    let held = entry.number();
+    let another = PxProposalNumber::new(entry.term + 1, entry.ballot);
+
+    assert!(!replica.on_chosen_notice(1, another));
+    let _ = <PxLocalReplica as ReplicaHandler>::on_heartbeat(&replica, heartbeat(1, 2, 1), 1)
+        .await
+        .expect("reply");
+    tokio::task::yield_now().await;
+    assert_eq!(replica.contiguous_applied(), 0);
+    assert!(replica.learner.engine_get(b"k").await.is_none());
+
+    assert!(replica.on_chosen_notice(1, held));
+    replica.await_apply_fence(1).await;
+    assert_eq!(
+        replica.learner.engine_get(b"k").await.map(|(_, v)| v),
+        Some(b"v1".to_vec())
+    );
+}
+
+/// A notice for a slot this replica has applied is ignored: it records no
+/// gap, whatever proposal it names.
+#[tokio::test]
+async fn a_notice_for_an_applied_slot_is_ignored() {
+    let replica = PxLocalReplica::new(1, PxLocalReplicaRole::Follower);
+    let registry = Arc::new(Mutex::new(MetricsRegistry::new()));
+    replica.set_metrics_registry(&registry, 1, 1);
+    let counter = |name: &str| {
+        registry
+            .lock()
+            .unwrap()
+            .register_counter(format!("s.1.g.1.paxos.{name}"))
+    };
+    let entry = write_entry(1, b"k", b"v1");
+    let _ = replica.on_accept(&entry).await;
+    assert!(replica.on_chosen_notice(1, entry.number()));
+    replica.await_apply_fence(1).await;
+
+    let other = write_entry(1, b"k", b"v2").number();
+    assert!(!replica.on_chosen_notice(1, other));
+    assert!(!replica.on_chosen_notice(1, entry.number()));
+    assert_eq!(replica.noted_gap_count(), 0);
+    assert_eq!(counter("chosen_notice.stale_ballot.c").snapshot().total, 0);
+    assert_eq!(counter("chosen_notice.missing_value.c").snapshot().total, 0);
+    assert_eq!(replica.contiguous_applied(), 1);
 }
 
 #[tokio::test]
@@ -137,6 +207,7 @@ async fn heartbeat_does_not_apply_beyond_accepted_log() {
     // Accept only slot 1.
     let entry = write_entry(1, b"k", b"v1");
     let _ = replica.on_accept(&entry).await;
+    assert!(replica.on_chosen_notice(1, entry.number()));
 
     // Heartbeat claims commit_slot=5 but we only have slot 1.
     let _ = <PxLocalReplica as ReplicaHandler>::on_heartbeat(&replica, heartbeat(1, 2, 5), 1)
@@ -158,6 +229,7 @@ async fn heartbeat_idempotent_for_repeated_commit_slot() {
 
     let entry = write_entry(1, b"k", b"v1");
     let _ = replica.on_accept(&entry).await;
+    assert!(replica.on_chosen_notice(1, entry.number()));
 
     let _ = <PxLocalReplica as ReplicaHandler>::on_heartbeat(&replica, heartbeat(1, 2, 1), 1)
         .await

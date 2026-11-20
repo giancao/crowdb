@@ -78,6 +78,7 @@ pub(crate) fn rebuild_group_with_same_config(group: &PxGroup) -> PxGroup {
     new_group.set_from_config(group.config());
     new_group.stamp_proposing_term(group.proposing_term());
     new_group.set_membership_epoch(group.membership_epoch());
+    new_group.set_membership_boundary_slot(group.membership_boundary_slot());
     if let Some(store) = group.config_store() {
         new_group.set_config_store(store.clone());
     }

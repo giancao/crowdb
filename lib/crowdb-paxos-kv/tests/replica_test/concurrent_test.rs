@@ -39,7 +39,7 @@ fn make_entry(slot: u64, term: u64, value: &[u8]) -> PxLogEntry {
 // ── Sequential: learn then accept ─────────────────────────────
 
 #[tokio::test]
-async fn learn_then_accept_same_slot() {
+async fn an_accept_for_an_applied_slot_is_answered_decided() {
     let replica = PxLocalReplica::new(1, PxLocalReplicaRole::Follower);
 
     // Learn slots 1-5 sequentially so contiguous_applied reaches 5.
@@ -49,18 +49,13 @@ async fn learn_then_accept_same_slot() {
     }
     assert_eq!(replica.contiguous_applied(), 5);
 
-    // Now re-accept slot 5.
+    // An Accept for slot 5 arrives after the slot was applied: the slot is
+    // decided, and the acceptor takes nothing for it.
     let entry5 = make_entry(5, 1, b"5");
     let reply = replica.on_accept(&entry5).await;
 
-    assert!(
-        matches!(reply, PxAcceptReply::Accepted { .. }),
-        "accept after learn should still succeed"
-    );
-
-    // Acceptor holds the entry.
-    assert!(replica.accepted_at(5).await.is_some());
-    // Learner still has applied through slot 5.
+    assert_eq!(reply, PxAcceptReply::Decided { slot: 5 });
+    assert!(replica.accepted_at(5).await.is_none());
     assert_eq!(replica.contiguous_applied(), 5);
 }
 
@@ -138,10 +133,10 @@ async fn concurrent_learn_and_accept_adjacent_slots() {
     assert_eq!(replica.contiguous_applied(), 2, "both slots applied");
 }
 
-// ── Concurrent learn on same slot, accept with different value ─
+// ── Accept with another value for an applied slot ─────────────
 
 #[tokio::test]
-async fn concurrent_learn_then_accept_different_value_same_slot() {
+async fn an_accept_with_another_value_does_not_replace_an_applied_slot() {
     let replica = PxLocalReplica::new(1, PxLocalReplicaRole::Follower);
 
     // Learn slots 1-3 sequentially (establishes contiguous frontier).
@@ -152,17 +147,17 @@ async fn concurrent_learn_then_accept_different_value_same_slot() {
     }
     assert_eq!(replica.contiguous_applied(), 3);
 
-    // Now accept v2 at slot 3 (same term, same ballot — re-accept).
+    // An Accept with another value arrives for slot 3 after it was applied.
     let entry_v2 = make_entry(3, 1, b"v2");
     let reply = replica.on_accept(&entry_v2).await;
 
-    // Acceptor should accept the new value.
-    assert!(
-        matches!(reply, PxAcceptReply::Accepted { .. }),
-        "re-accept at same slot should succeed"
+    // The slot is decided: the acceptor keeps the value that was chosen.
+    assert_eq!(reply, PxAcceptReply::Decided { slot: 3 });
+    assert_eq!(
+        replica.accepted_at(3).await,
+        Some(make_entry(3, 1, b"3")),
+        "acceptor keeps the chosen entry"
     );
-    assert!(replica.accepted_at(3).await.is_some(), "acceptor has slot 3");
-    // Learner still has the original applied value.
     assert_eq!(replica.contiguous_applied(), 3);
 }
 

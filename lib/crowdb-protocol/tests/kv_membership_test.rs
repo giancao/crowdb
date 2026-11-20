@@ -39,6 +39,7 @@ fn installed_and_previous_members_are_canonical_epoch_qualified_configuration() 
         installation: GroupMembershipState::Installing {
             previous_members: vec![member(1, 1)],
         },
+        boundary_slot: None,
     };
     record.validate().unwrap();
     record.epoch = 0;
@@ -49,4 +50,24 @@ fn installed_and_previous_members_are_canonical_epoch_qualified_configuration() 
     };
     assert_eq!(key.to_path(), "/kv/members/4/5");
     assert_eq!(KvGroupMembersKey::from_path(&key.to_path()).unwrap(), key);
+}
+
+#[test]
+fn a_change_moves_at_most_one_voting_replica() {
+    use crowdb_protocol::kv_membership::validate_single_voter_change;
+    let three = vec![member(1, 1), member(2, 2), member(3, 3)];
+    let learner = GroupMember {
+        voting: false,
+        ..member(4, 4)
+    };
+    let with = |extra: &[GroupMember]| [three.as_slice(), extra].concat();
+    // One in, one out, or only a non-voting replica.
+    validate_single_voter_change(&three, &with(&[member(4, 4)])).unwrap();
+    validate_single_voter_change(&three, &three[..2]).unwrap();
+    validate_single_voter_change(&three, &with(std::slice::from_ref(&learner))).unwrap();
+    validate_single_voter_change(&with(&[learner]), &with(&[member(4, 4)])).unwrap();
+    // Two out, two in, or a replacement in one step.
+    assert!(validate_single_voter_change(&three, &three[..1]).is_err());
+    assert!(validate_single_voter_change(&three, &with(&[member(4, 4), member(5, 5)])).is_err());
+    assert!(validate_single_voter_change(&three, &[member(1, 1), member(2, 2), member(4, 4)]).is_err());
 }

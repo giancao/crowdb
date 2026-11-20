@@ -47,6 +47,8 @@ pub struct NodeGroupEntry {
     #[serde(default)]
     pub membership_epoch: u64,
     #[serde(default)]
+    pub membership_boundary_slot: u64,
+    #[serde(default)]
     pub term: u64,
 }
 
@@ -106,6 +108,7 @@ impl NodeConfig {
         {
             existing.members.clone_from(&config.members);
             existing.membership_epoch = config.membership_epoch;
+            existing.membership_boundary_slot = config.membership_boundary_slot;
             existing.term = config.term;
             existing.replica_id = replica_id;
         } else {
@@ -114,6 +117,7 @@ impl NodeConfig {
                 replica_id,
                 members: config.members.clone(),
                 membership_epoch: config.membership_epoch,
+                membership_boundary_slot: config.membership_boundary_slot,
                 term: config.term,
             });
         }
@@ -192,6 +196,7 @@ impl NodeConfigStore {
             term: g.term,
             members: g.members.clone(),
             membership_epoch: g.membership_epoch,
+            membership_boundary_slot: g.membership_boundary_slot,
         }))
     }
 

@@ -110,7 +110,7 @@ impl ServerClient {
     /// # Errors
     /// Returns an upstream error, including a conflict for a stale epoch.
     pub async fn remove_group_at_epoch(&self, sid: u64, gid: u64, epoch: u64) -> Result<()> {
-        self.delete_path_with_epoch(&format!("/stores/{sid}/groups/{gid}"), Some(epoch))
+        self.delete_path_with_epoch(&format!("/stores/{sid}/groups/{gid}"), Some((epoch, None)))
             .await
     }
 
@@ -144,8 +144,9 @@ impl ServerClient {
         gid: u64,
         remotes: &[RemoteReplicaInfo],
         epoch: u64,
+        boundary: Option<u64>,
     ) -> Result<()> {
-        self.add_remote_replicas_with_epoch(sid, gid, remotes, Some(epoch))
+        self.add_remote_replicas_with_epoch(sid, gid, remotes, Some((epoch, boundary)))
             .await
     }
 
@@ -154,9 +155,9 @@ impl ServerClient {
         sid: u64,
         gid: u64,
         remotes: &[RemoteReplicaInfo],
-        epoch: Option<u64>,
+        install: Option<(u64, Option<u64>)>,
     ) -> Result<()> {
-        self.post_empty_with_epoch(&format!("/stores/{sid}/groups/{gid}/remotes"), remotes, epoch)
+        self.post_empty_with_epoch(&format!("/stores/{sid}/groups/{gid}/remotes"), remotes, install)
             .await
     }
 
@@ -178,8 +179,9 @@ impl ServerClient {
         gid: u64,
         rid: u64,
         epoch: u64,
+        boundary: Option<u64>,
     ) -> Result<()> {
-        self.delete_remote_replica_with_epoch(sid, gid, rid, Some(epoch))
+        self.delete_remote_replica_with_epoch(sid, gid, rid, Some((epoch, boundary)))
             .await
     }
 
@@ -188,10 +190,28 @@ impl ServerClient {
         sid: u64,
         gid: u64,
         rid: u64,
-        epoch: Option<u64>,
+        install: Option<(u64, Option<u64>)>,
     ) -> Result<()> {
-        self.delete_path_with_epoch(&format!("/stores/{sid}/groups/{gid}/remotes/{rid}"), epoch)
+        self.delete_path_with_epoch(&format!("/stores/{sid}/groups/{gid}/remotes/{rid}"), install)
             .await
+    }
+
+    /// `POST /stores/{sid}/groups/{gid}/decide-through`. Asks the leader to
+    /// have every slot up to `boundary_slot` decided.
+    ///
+    /// # Errors
+    /// Transport / non-2xx status codes surface as `Error::UpstreamRpc`.
+    pub async fn decide_through(
+        &self,
+        sid: u64,
+        gid: u64,
+        boundary_slot: u64,
+    ) -> Result<DecideThroughResult> {
+        self.post_json(
+            &format!("/stores/{sid}/groups/{gid}/decide-through"),
+            &DecideThroughRequest { boundary_slot },
+        )
+        .await
     }
 
     /// `POST /stores/{sid}/groups/{gid}/step-down`. Asks the node hosting
@@ -291,17 +311,13 @@ impl ServerClient {
         &self,
         path: &str,
         body: &B,
-        epoch: Option<u64>,
+        install: Option<(u64, Option<u64>)>,
     ) -> Result<()> {
         let url = format!("{}{path}", self.base_url());
         let cid = crate::corr_id::current_or_new();
         let started = std::time::Instant::now();
         let request = self.inner().post(&url).header(crate::corr_id::HEADER, &cid);
-        let request = if let Some(value) = epoch {
-            request.header("x-crowdb-membership-epoch", value)
-        } else {
-            request
-        };
+        let request = install_headers(request, install);
         let resp = request.json(body).send().await.map_err(|e| {
             crate::clients::log_ops_http(
                 &cid,
@@ -333,16 +349,12 @@ impl ServerClient {
         self.delete_path_with_epoch(path, None).await
     }
 
-    async fn delete_path_with_epoch(&self, path: &str, epoch: Option<u64>) -> Result<()> {
+    async fn delete_path_with_epoch(&self, path: &str, install: Option<(u64, Option<u64>)>) -> Result<()> {
         let url = format!("{}{path}", self.base_url());
         let cid = crate::corr_id::current_or_new();
         let started = std::time::Instant::now();
         let request = self.inner().delete(&url).header(crate::corr_id::HEADER, &cid);
-        let request = if let Some(value) = epoch {
-            request.header("x-crowdb-membership-epoch", value)
-        } else {
-            request
-        };
+        let request = install_headers(request, install);
         let resp = request.send().await.map_err(|e| {
             crate::clients::log_ops_http(
                 &cid,
@@ -375,5 +387,21 @@ impl ServerClient {
             node_id: self.base_url().to_string(),
             status: status.into(),
         }
+    }
+}
+
+/// The membership epoch an install is fenced to, and the boundary that
+/// comes with that epoch.
+fn install_headers(
+    request: reqwest::RequestBuilder,
+    install: Option<(u64, Option<u64>)>,
+) -> reqwest::RequestBuilder {
+    let Some((epoch, boundary)) = install else {
+        return request;
+    };
+    let request = request.header("x-crowdb-membership-epoch", epoch);
+    match boundary {
+        Some(boundary) => request.header("x-crowdb-membership-boundary-slot", boundary),
+        None => request,
     }
 }

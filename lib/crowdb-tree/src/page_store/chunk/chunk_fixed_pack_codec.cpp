@@ -31,10 +31,10 @@ Status encode_fixed_pack(ChunkId id, PagePurpose purpose, std::span<const uint8_
         const auto physical = kFrameHeaderBytes + length + kFrameFooterBytes;
         auto       frame    = framed.first(physical);
         write_frame_header(frame.first(kFrameHeaderBytes),
-                           plain_frame_header(chunk_page_frame_type(purpose), {}, length, 0));
+                           plain_frame_header(chunk_page_frame_type(purpose), {}, length));
         std::copy_n(input.begin(), length, frame.begin() + kFrameHeaderBytes);
         const auto footer = kFrameHeaderBytes + length;
-        write_frame_footer(frame.subspan(footer), crowdb::common::crc32c(frame.data(), footer), chunk);
+        write_frame_footer(frame.subspan(footer), crowdb::common::crc32c(frame.data(), footer), chunk, 0);
         input  = input.subspan(length);
         framed = framed.subspan(physical);
     }

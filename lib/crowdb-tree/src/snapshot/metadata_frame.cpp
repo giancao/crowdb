@@ -28,7 +28,7 @@ void MetadataFrameWriter::begin_frame() noexcept
 {
     frame_ = std::min<uint64_t>(content_, kMaxFramePayloadBytes);
     write_frame_header(std::span(piece_).first(kFrameHeaderBytes),
-                       plain_frame_header(FrameType::PageIndex, {}, static_cast<size_t>(frame_), write_time_));
+                       plain_frame_header(FrameType::PageIndex, {}, static_cast<size_t>(frame_)));
     piece_size_   = kFrameHeaderBytes;
     piece_offset_ = 0;
     crc_          = crowdb::common::crc32c(piece_.data(), kFrameHeaderBytes);
@@ -36,7 +36,7 @@ void MetadataFrameWriter::begin_frame() noexcept
 
 void MetadataFrameWriter::end_frame() noexcept
 {
-    write_frame_footer(piece_, crc_, id_);
+    write_frame_footer(piece_, crc_, id_, write_time_);
     piece_size_   = kFrameFooterBytes;
     piece_offset_ = 0;
     phase_        = Phase::kFooter;
@@ -72,12 +72,12 @@ bool MetadataFrameReader::end_frame() noexcept
 size_t write_metadata_frame(std::span<const uint8_t> content, FrameChunkId id, std::span<uint8_t> output) noexcept
 {
     const size_t footer = kFrameHeaderBytes + content.size();
-    write_frame_header(output.first(kFrameHeaderBytes),
-                       plain_frame_header(FrameType::PageIndex, {}, content.size(), detail::durable_write_time_ms()));
+    write_frame_header(output.first(kFrameHeaderBytes), plain_frame_header(FrameType::PageIndex, {}, content.size()));
     if (output.data() + kFrameHeaderBytes != content.data()) {
         std::copy(content.begin(), content.end(), output.begin() + kFrameHeaderBytes);
     }
-    write_frame_footer(output.subspan(footer, kFrameFooterBytes), crowdb::common::crc32c(output.data(), footer), id);
+    write_frame_footer(output.subspan(footer, kFrameFooterBytes), crowdb::common::crc32c(output.data(), footer), id,
+                       detail::durable_write_time_ms());
     return footer + kFrameFooterBytes;
 }
 

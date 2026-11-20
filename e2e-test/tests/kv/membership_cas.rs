@@ -32,7 +32,7 @@ async fn independent_clients_cannot_submit_two_changes_or_skip_installation() {
         second.begin_change(4, 5, 1, vec![member(1), member(2)]).await,
         Err(Error::MembershipConflict { .. })
     ));
-    first.complete(&created).await.unwrap();
+    first.complete(&created, None).await.unwrap();
     let (a, b) = tokio::join!(
         first.begin_change(4, 5, 1, vec![member(1), member(2)]),
         second.begin_change(4, 5, 1, vec![member(1), member(3)])
@@ -55,12 +55,12 @@ async fn independent_clients_cannot_submit_two_changes_or_skip_installation() {
         Err(Error::MembershipConflict { .. })
     ));
     second.create(4, 6, vec![member(7)]).await.unwrap();
-    second.complete(&winner).await.unwrap();
-    let confirmed = first.complete(&winner).await.unwrap();
+    second.complete(&winner, None).await.unwrap();
+    let confirmed = first.complete(&winner, None).await.unwrap();
     assert_eq!(confirmed.record().epoch, 2);
     assert_eq!(confirmed.record().installation, GroupMembershipState::Ready);
     assert!(matches!(
-        first.complete(&created).await,
+        first.complete(&created, None).await,
         Err(Error::MembershipConflict { .. })
     ));
     let recovered = client().await.read(4, 5).await.unwrap().unwrap();

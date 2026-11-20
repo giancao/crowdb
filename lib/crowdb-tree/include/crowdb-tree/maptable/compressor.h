@@ -31,8 +31,8 @@ namespace crowdb::tree
 enum class compress_algo : uint8_t { kNone = 0, kLz4 = 1 };
 
 // Write frame bytes before and after the stored page.
-inline constexpr size_t kDurablePageHeader   = 17;
-inline constexpr size_t kDurablePageFooter   = 20;
+inline constexpr size_t kDurablePageHeader   = 11;
+inline constexpr size_t kDurablePageFooter   = 26;
 inline constexpr size_t kDurablePageOverhead = kDurablePageHeader + kDurablePageFooter;
 // Page bytes one write frame can hold.
 inline constexpr size_t kDurablePagePayload = (64 * 1024) - kDurablePageOverhead;

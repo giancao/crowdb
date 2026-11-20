@@ -14,11 +14,12 @@ use std::sync::Arc;
 
 use tracing::{debug, error, warn};
 
+use crate::paxos::roles::SlotIndex;
 use crate::paxos::{PxGroupId, PxNodeId, PxTerm};
 
 use super::index::{SegmentIndex, SegmentMeta, SlotLocation};
 use super::record::WALRecord;
-use super::scan::{scan_group, MetadataUse, SegmentState};
+use super::scan::{scan_group_after, scan_unread_segment, GroupScan, MetadataUse, SegmentState};
 use super::segment_meta::SealedEntry;
 use super::IoBackend;
 
@@ -40,6 +41,9 @@ pub struct ReplayResult {
     /// Sealed entries the scan calls for. The writer of each disk appends
     /// them before it writes again.
     pub pending_entries: Vec<PendingSealedEntry>,
+    /// Sealed segments whose data was not read, by segment id: their
+    /// records are all at or below the slot the replay starts after.
+    pub unread_segments: Vec<u64>,
 }
 
 /// A sealed entry to append: for a segment without one (the active segment
@@ -77,26 +81,124 @@ pub async fn replay_group(
     disk_paths: &[PathBuf],
     group_id: PxGroupId,
 ) -> io::Result<ReplayResult> {
-    let mut verified_records = records::ReplayRecords::default();
-    let mut index = SegmentIndex::new();
-    let scan = scan_group(
+    replay(backend, disk_paths, group_id, None).await
+}
+
+/// [`replay_group`] for a replica whose engine durably holds every slot
+/// through `covered`. The journal behind that slot is history: the sealed
+/// segments whose records are all at or below it are not read.
+///
+/// - `current_term` and `voted_for` take the highest term and the vote that
+///   the entries of the unread segments record.
+/// - Slot records at or below `covered` are not returned, except the
+///   accepted record of the highest slot: the log tip that votes compare.
+///   Unread segments are read, highest slot range first, while they may
+///   hold a higher accepted slot than the one found.
+///
+/// # Errors
+/// As [`replay_group`]; an unread segment shorter than its seal length is
+/// damaged.
+pub async fn replay_group_after(
+    backend: &Arc<IoBackend>,
+    disk_paths: &[PathBuf],
+    group_id: PxGroupId,
+    covered: SlotIndex,
+) -> io::Result<ReplayResult> {
+    replay(backend, disk_paths, group_id, Some(covered)).await
+}
+
+/// One verified record of a segment: its place in the index and its part
+/// in the acceptor and election state.
+fn take_record(
+    index: &mut SegmentIndex,
+    records: &mut records::ReplayRecords,
+    disk_idx: usize,
+    segment_id: u64,
+    file_offset: u64,
+    record: WALRecord,
+) {
+    if record.slot != 0 {
+        index.insert(
+            record.slot,
+            SlotLocation {
+                disk_idx,
+                segment_id,
+                file_offset,
+            },
+        );
+    }
+    records.push(record);
+}
+
+/// Scan the group's segments, leaving unread the sealed ones at or below
+/// `covered` unless the log tip may be in them.
+async fn scan_for_replay(
+    backend: &Arc<IoBackend>,
+    disk_paths: &[PathBuf],
+    group_id: PxGroupId,
+    covered: Option<SlotIndex>,
+    index: &mut SegmentIndex,
+    records: &mut records::ReplayRecords,
+) -> io::Result<GroupScan> {
+    let mut scan = scan_group_after(
         backend,
         disk_paths,
         group_id,
         MetadataUse::Read,
+        covered,
         |disk_idx, segment_id, file_offset, record| {
-            if record.slot != 0 {
-                index.insert(
-                    record.slot,
-                    SlotLocation {
-                        disk_idx,
-                        segment_id,
-                        file_offset,
-                    },
-                );
-            }
-            verified_records.push(record);
+            take_record(index, records, disk_idx, segment_id, file_offset, record);
         },
+    )
+    .await?;
+
+    // The log tip may be in a segment that was not read: read those that
+    // can hold an accepted slot at or above the one found, highest first.
+    loop {
+        let tip_slot = records.tip_slot();
+        let Some(position) = scan
+            .segments
+            .iter()
+            .enumerate()
+            .filter(|(_, segment)| segment.state == SegmentState::NotRead)
+            .filter_map(|(position, segment)| Some((position, segment.entry?.max_slot)))
+            .filter(|(_, max_slot)| *max_slot != 0 && *max_slot >= tip_slot)
+            .max_by_key(|(_, max_slot)| *max_slot)
+            .map(|(position, _)| position)
+        else {
+            break;
+        };
+        let (disk_idx, segment_id) = (
+            scan.segments[position].disk_idx,
+            scan.segments[position].segment_id,
+        );
+        scan.segments[position] = scan_unread_segment(
+            backend,
+            disk_paths,
+            group_id,
+            &scan.segments[position],
+            |file_offset, record| take_record(index, records, disk_idx, segment_id, file_offset, record),
+        )
+        .await?;
+    }
+    Ok(scan)
+}
+
+async fn replay(
+    backend: &Arc<IoBackend>,
+    disk_paths: &[PathBuf],
+    group_id: PxGroupId,
+    covered: Option<SlotIndex>,
+) -> io::Result<ReplayResult> {
+    let mut verified_records = records::ReplayRecords::after(covered.unwrap_or(0));
+    let mut index = SegmentIndex::new();
+    let scan = scan_for_replay(
+        backend,
+        disk_paths,
+        group_id,
+        covered,
+        &mut index,
+        &mut verified_records,
     )
     .await?;
 
@@ -114,7 +216,23 @@ pub async fn replay_group(
     }
 
     let mut pending_entries = Vec::new();
+    let mut unread_segments = Vec::new();
     for segment in &scan.segments {
+        if let (SegmentState::NotRead, Some(entry)) = (segment.state, segment.entry) {
+            // Its entry stands for its records.
+            verified_records.note_unread(entry.max_term, entry.vote);
+            unread_segments.push(segment.segment_id);
+            index.register_segment(SegmentMeta {
+                segment_id: segment.segment_id,
+                disk_idx: segment.disk_idx,
+                min_slot: entry.min_slot,
+                max_slot: entry.max_slot,
+                record_count: entry.record_count,
+                max_term: entry.max_term,
+                vote_term: entry.vote.map(|(term, _)| term),
+            });
+            continue;
+        }
         let Some(found) = segment.found else {
             continue;
         };
@@ -132,7 +250,7 @@ pub async fn replay_group(
                 scanned = ?found,
                 "replay: sealed entry does not match the segment's records"
             ),
-            SegmentState::Consistent | SegmentState::Damaged(_) => {}
+            SegmentState::Consistent | SegmentState::NotRead | SegmentState::Damaged(_) => {}
         }
         if let Some(entry) = segment.repair_entry() {
             pending_entries.push(PendingSealedEntry {
@@ -168,5 +286,6 @@ pub async fn replay_group(
         current_term,
         voted_for,
         pending_entries,
+        unread_segments,
     })
 }

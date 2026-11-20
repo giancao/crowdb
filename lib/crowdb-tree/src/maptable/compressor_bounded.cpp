@@ -34,7 +34,7 @@ void finish_raw_durable_page(std::span<uint8_t> output, uint32_t frame_bytes) no
            output.size() >= durable_page_bytes(frame_bytes));
     const auto *frame   = output.data() + kDurablePageHeader;
     const auto *trailer = frame + frame_bytes - kFrameTrailerSize;
-    auto        header  = plain_frame_header(FrameType::BtreePage, {}, frame_bytes, detail::durable_write_time_ms());
+    auto        header  = plain_frame_header(FrameType::BtreePage, {}, frame_bytes);
     header.clear_bytes  = static_cast<uint16_t>(kFrameHeaderSize);
     header.raw_bytes    = static_cast<uint16_t>(frame_bytes - kFrameHeaderSize);
     write_frame_header(output.first(kDurablePageHeader), header);
@@ -45,7 +45,7 @@ void finish_raw_durable_page(std::span<uint8_t> output, uint32_t frame_bytes) no
     crc                 = crowdb::common::crc32c_update(crc, trailer, kFrameTrailerSize);
     const auto owner    = local_page_id(frame_u64(frame, fh::kSelfpage_id));
     write_frame_footer(output.subspan(kDurablePageHeader + frame_bytes, kDurablePageFooter), crc,
-                       {.high = owner.high, .low = owner.low});
+                       {.high = owner.high, .low = owner.low}, detail::durable_write_time_ms());
     const auto padding = output.subspan(durable_page_bytes(frame_bytes));
     std::fill(padding.begin(), padding.end(), uint8_t{0});
 }
@@ -89,19 +89,19 @@ Status encode_durable_page_into(std::span<const uint8_t> frame, compress_algo pr
             static_cast<int>(body.size()), static_cast<int>(body.size() - 1), 1);
         if (compressed > 0) {
             const size_t      payload = kFrameHeaderSize + static_cast<size_t>(compressed);
-            const FrameHeader header{.type          = FrameType::BtreePage,
-                                     .extension     = {},
-                                     .codec         = FrameCodec::Lz4,
-                                     .stored_bytes  = static_cast<uint16_t>(payload),
-                                     .clear_bytes   = static_cast<uint16_t>(kFrameHeaderSize),
-                                     .raw_bytes     = static_cast<uint16_t>(body.size()),
-                                     .write_time_ms = write_time & ((uint64_t{1} << 48U) - 1)};
+            const FrameHeader header{.type         = FrameType::BtreePage,
+                                     .extension    = {},
+                                     .codec        = FrameCodec::Lz4,
+                                     .stored_bytes = static_cast<uint16_t>(payload),
+                                     .clear_bytes  = static_cast<uint16_t>(kFrameHeaderSize),
+                                     .raw_bytes    = static_cast<uint16_t>(body.size())};
             write_frame_header(output.first(kDurablePageHeader), header);
             std::memcpy(output.data() + kDurablePageHeader, frame.data(), kFrameHeaderSize);
             const size_t footer = kDurablePageHeader + payload;
             const auto   owner  = local_page_id(frame_u64(frame.data(), fh::kSelfpage_id));
             write_frame_footer(output.subspan(footer, kDurablePageFooter),
-                               crowdb::common::crc32c(output.data(), footer), {.high = owner.high, .low = owner.low});
+                               crowdb::common::crc32c(output.data(), footer), {.high = owner.high, .low = owner.low},
+                               write_time);
             *logical_bytes = static_cast<uint32_t>(footer + kDurablePageFooter);
             return Status::Ok();
         }

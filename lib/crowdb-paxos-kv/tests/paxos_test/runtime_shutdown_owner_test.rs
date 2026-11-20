@@ -8,7 +8,6 @@ use std::sync::Arc;
 async fn runtime_coalescer_does_not_keep_tree_host_owned_after_shutdown() {
     let mut group = group(PxLocalReplicaRole::Leader).await;
     group.set_from_config(&PaxosKvConfig {
-        wal_early_ack: false,
         async_engine_apply: false,
         paxos: PaxosConfig {
             coalesce_max_keys: 32,

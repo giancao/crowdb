@@ -81,7 +81,7 @@ TEST(FrameGroupTest, ReadsSharedVectorsAndEmitsTheSameBytes)
         ParsedFrame parsed;
         ASSERT_EQ(parse_frame(bytes, id, &parsed), FrameError::Ok) << name;
         EXPECT_EQ(parsed.header.type, type) << name;
-        EXPECT_EQ(parsed.header.write_time_ms, 42);
+        EXPECT_EQ(parsed.write_time_debug_ms, 42);
         const std::array<uint8_t, 3> payload{1, 2, 3};
         EXPECT_TRUE(std::ranges::equal(parsed.stored_body(), payload)) << name;
         std::vector<uint8_t> encoded;
@@ -92,10 +92,10 @@ TEST(FrameGroupTest, ReadsSharedVectorsAndEmitsTheSameBytes)
         }
         else if (name == "clear") {
             const std::array<uint8_t, 2> clear{9, 8};
-            auto                         header = plain_frame_header(type, {}, 5, 42);
+            auto                         header = plain_frame_header(type, {}, 5);
             header.clear_bytes                  = 2;
             header.raw_bytes                    = 3;
-            ASSERT_EQ(encode_stored_frame(header, id, clear, payload, &encoded), FrameError::Ok);
+            ASSERT_EQ(encode_stored_frame(header, id, clear, payload, 42, &encoded), FrameError::Ok);
         }
         else {
             ASSERT_EQ(encode_frame(type, id, payload, 42, &encoded), FrameError::Ok);
@@ -212,6 +212,26 @@ TEST(FrameGroupTest, BoundedValidatorRequiresExactOffsetsAndEveryFollower)
     EXPECT_EQ(group.physical_length, encoded.size());
 }
 
+// The writer's time is debug information: the frames of one append need not
+// carry the same one.
+TEST(FrameGroupTest, FramesOfOneAppendMayCarryDifferentWriteTimes)
+{
+    const std::vector<uint8_t> payload(kMaxFrameExtendedPayloadBytes + 1, 0x51);
+    std::vector<uint8_t>       encoded;
+    ASSERT_EQ(encode_append_group(kChunk, 4096, payload, 42, &encoded), FrameError::Ok);
+    encoded[encoded.size() - 6] = 7;
+    ParsedFrame head;
+    ASSERT_EQ(parse_frame(encoded, kChunk, &head), FrameError::Ok);
+    ParsedFrame tail;
+    ASSERT_EQ(parse_frame(std::span(encoded).subspan(head.physical_length), kChunk, &tail), FrameError::Ok);
+    EXPECT_EQ(head.write_time_debug_ms, 42U);
+    EXPECT_EQ(tail.write_time_debug_ms, 7U);
+    ParsedAppendGroup group;
+    ASSERT_EQ(parse_append_group(encoded, kChunk, 4096, &group), FrameError::Ok);
+    EXPECT_EQ(group.frame_count, 2U);
+    EXPECT_EQ(group.logical_length, payload.size());
+}
+
 TEST(FrameGroupTest, RejectsMalformedExtensionsAndAmbiguousCrc)
 {
     const auto restamp = [](std::vector<uint8_t> *frame) {
@@ -225,9 +245,9 @@ TEST(FrameGroupTest, RejectsMalformedExtensionsAndAmbiguousCrc)
     ASSERT_EQ(encode_append_group(kChunk, 4096, std::array<uint8_t, 3>{1, 2, 3}, 42, &group), FrameError::Ok);
     // A first frame without a total length or frame count, and a continuation with ordinal zero.
     for (const auto &[begin, end, flags] : {
-             std::tuple<size_t, size_t, uint8_t>{17, 25, 0x01},
-               std::tuple<size_t, size_t, uint8_t>{25, 29, 0x01},
-             std::tuple<size_t, size_t, uint8_t>{25, 29, 0x03}
+             std::tuple<size_t, size_t, uint8_t>{11, 19, 0x01},
+               std::tuple<size_t, size_t, uint8_t>{19, 23, 0x01},
+             std::tuple<size_t, size_t, uint8_t>{19, 23, 0x03}
     }) {
         auto bytes = group;
         bytes[3]   = flags;
@@ -245,7 +265,7 @@ TEST(FrameGroupTest, RejectsMalformedExtensionsAndAmbiguousCrc)
     ASSERT_EQ(encode_frame(FrameType::S3Shared, id, std::array<uint8_t, 3>{1, 2, 3}, 42, &encoded), FrameError::Ok);
     const size_t   footer               = encoded.size() - kFrameFooterBytes;
     const uint32_t prefix_crc           = crowdb::common::crc32c(encoded.data(), footer);
-    const uint32_t footer_inclusive_crc = crowdb::common::crc32c_update(prefix_crc, encoded.data() + footer + 4, 16);
+    const uint32_t footer_inclusive_crc = crowdb::common::crc32c_update(prefix_crc, encoded.data() + footer + 4, 22);
     for (size_t index = 0; index < 4; ++index) {
         encoded[footer + index] = static_cast<uint8_t>(footer_inclusive_crc >> (index * 8U));
     }

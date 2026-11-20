@@ -572,7 +572,7 @@ impl LargeAsyncObjectWriter {
                 .ok_or_else(|| IoError::Internal("large async writer has no chunk ID".into()))?;
             let frame_type =
                 chunk_frame_type(chunk_id).map_err(|error| IoError::WriteFailed(error.to_string()))?;
-            let write_time_ms = SystemTime::now()
+            let write_time_debug_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |duration| {
                     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
@@ -594,7 +594,7 @@ impl LargeAsyncObjectWriter {
                     break;
                 }
                 let range = buffer
-                    .finalize_frame(frame_index, frame_type, chunk_id, write_time_ms)
+                    .finalize_frame(frame_index, frame_type, chunk_id, write_time_debug_ms)
                     .map_err(|error| IoError::WriteFailed(error.to_string()))?;
                 if let Some(group) = &mut group_range {
                     if group.end != range.start {
@@ -681,7 +681,7 @@ impl LargeAsyncObjectWriter {
             let chunk_id = writer
                 .current_chunk_id()
                 .ok_or_else(|| IoError::Internal("large async writer has no chunk ID".into()))?;
-            let write_time_ms = SystemTime::now()
+            let write_time_debug_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |duration| {
                     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
@@ -690,7 +690,7 @@ impl LargeAsyncObjectWriter {
             for payload in
                 self.frame_tail[..frame_count * MAX_FRAME_PAYLOAD_BYTES].chunks_exact(MAX_FRAME_PAYLOAD_BYTES)
             {
-                append_payload_frame(&mut framed, chunk_id, payload, write_time_ms)?;
+                append_payload_frame(&mut framed, chunk_id, payload, write_time_debug_ms)?;
             }
             self.buffer_metrics
                 .payload_copy_operations
@@ -724,13 +724,13 @@ impl LargeAsyncObjectWriter {
                 .as_ref()
                 .and_then(ChunkWriter::current_chunk_id)
                 .ok_or_else(|| IoError::Internal("large async writer has no chunk ID".into()))?;
-            let write_time_ms = SystemTime::now()
+            let write_time_debug_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |duration| {
                     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
                 });
             let frame = chunk_frame_type(chunk_id)
-                .and_then(|frame_type| encode_frame(frame_type, chunk_id, &payload, write_time_ms))
+                .and_then(|frame_type| encode_frame(frame_type, chunk_id, &payload, write_time_debug_ms))
                 .map_err(|error| IoError::WriteFailed(error.to_string()))?;
             self.buffer_metrics.payload_copy_operations.inc();
             self.buffer_metrics
@@ -768,7 +768,7 @@ fn append_payload_frame(
     output: &mut Vec<u8>,
     chunk_id: crowdb_protocol::common::ChunkId,
     payload: &[u8],
-    write_time_ms: u64,
+    write_time_debug_ms: u64,
 ) -> Result<()> {
     let mut header = [0; FRAME_HEADER_BYTES];
     let mut footer = [0; FRAME_FOOTER_BYTES];
@@ -776,7 +776,7 @@ fn append_payload_frame(
         chunk_frame_type(chunk_id).map_err(|error| IoError::WriteFailed(error.to_string()))?,
         chunk_id,
         payload,
-        write_time_ms,
+        write_time_debug_ms,
         &mut header,
         &mut footer,
     )

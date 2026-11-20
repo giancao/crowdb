@@ -13,10 +13,13 @@ use std::time::Duration;
 use tracing::{debug, info, info_span, Instrument};
 use utoipa::ToSchema;
 
+use crowdb_paxos_kv::cluster::group::DecideThrough;
 use crowdb_paxos_kv::cluster::group_election::LeaderElection;
 use crowdb_paxos_kv::cluster::local_replica::PxLocalReplicaRole;
+use crowdb_paxos_kv::paxos::membership_epoch_floor;
 use crowdb_protocol::mgmt::{
-    AddGroupInitialRole, AddGroupRequest, GroupSummary, JoinGroupRequest, StepDownRequest, StepDownResult,
+    AddGroupInitialRole, AddGroupRequest, DecideThroughRequest, DecideThroughResult, GroupSummary,
+    JoinGroupRequest, StepDownRequest, StepDownResult,
 };
 
 use super::{err_json, ErrorResponse, RegistryArc};
@@ -274,9 +277,16 @@ async fn add_group_owned(
     let start_election = req.start_election.unwrap_or(true);
     if start_election && group.quorum() == 1 {
         let current_term = group.local_replica().current_term_snapshot();
-        if current_term == 0 {
-            group.local_replica().become_candidate(1);
-            group.local_replica().persist_current_vote().await;
+        // A replica that has not voted in its membership epoch yet.
+        if current_term == membership_epoch_floor(group.membership_epoch())
+            && group.local_replica().become_candidate(current_term + 1)
+        {
+            group.local_replica().persist_current_vote().await.map_err(|e| {
+                err_json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to persist the leader's vote: {e}"),
+                )
+            })?;
             group.local_replica().become_leader();
         }
         group.stamp_proposing_term(group.local_replica().current_term_snapshot());
@@ -760,6 +770,42 @@ pub(super) async fn flush_group(
     }))
 }
 
+#[utoipa::path(
+        post,
+        path = "/stores/{sid}/groups/{gid}/decide-through",
+        tag = "management",
+        params(
+            ("sid" = u64, Path, description = "Store id"),
+            ("gid" = u64, Path, description = "Group id")
+        ),
+        request_body = DecideThroughRequest,
+        responses(
+            (status = 200, description = "Where the leader stands on deciding every slot up to the boundary", body = DecideThroughResult),
+            (status = 404, description = "Store or group not found on this node", body = ErrorResponse)
+        )
+    )]
+pub(super) async fn decide_through(
+    State(state): State<RegistryArc>,
+    Path((sid, gid)): Path<(u64, u64)>,
+    Json(body): Json<DecideThroughRequest>,
+) -> Result<Json<DecideThroughResult>, (StatusCode, Json<ErrorResponse>)> {
+    let store = state
+        .get_store(sid)
+        .ok_or_else(|| err_json(StatusCode::NOT_FOUND, format!("store {sid} not found")))?;
+    let group = store.get_group(gid).ok_or_else(|| {
+        err_json(
+            StatusCode::NOT_FOUND,
+            format!("group {gid} not found in store {sid}"),
+        )
+    })?;
+    let outcome = group.decide_through(body.boundary_slot).await;
+    Ok(Json(DecideThroughResult {
+        leader: outcome != DecideThrough::NotLeader,
+        done: outcome == DecideThrough::Done,
+        contiguous_chosen: group.local_replica().contiguous_chosen(),
+    }))
+}
+
 /// Response for `POST /stores/:sid/groups/:gid/wipe-user-data`.
 /// Re-exported from `crowdb-protocol` so the client shares one type.
 pub(super) type WipeResult = crowdb_protocol::mgmt::WipeResult;
@@ -894,9 +940,20 @@ async fn recreate_wiped_group(
     // do it synchronously here.
     if new_group.quorum() == 1 {
         let current_term = new_group.local_replica().current_term_snapshot();
-        if current_term == 0 {
-            new_group.local_replica().become_candidate(1);
-            new_group.local_replica().persist_current_vote().await;
+        // A replica that has not voted in its membership epoch yet.
+        if current_term == membership_epoch_floor(new_group.membership_epoch())
+            && new_group.local_replica().become_candidate(current_term + 1)
+        {
+            new_group
+                .local_replica()
+                .persist_current_vote()
+                .await
+                .map_err(|e| {
+                    err_json(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("failed to persist the leader's vote: {e}"),
+                    )
+                })?;
             new_group.local_replica().become_leader();
         }
         new_group.stamp_proposing_term(new_group.local_replica().current_term_snapshot());

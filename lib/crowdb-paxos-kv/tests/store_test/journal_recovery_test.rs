@@ -56,6 +56,7 @@ async fn restored_journal_rejects_missing_durable_history_before_maintenance() {
         current_term: 1,
         voted_for: None,
         pending_entries: Vec::new(),
+        unread_segments: Vec::new(),
     };
     let replica = PxLocalReplica::restore_from_replay_with_engine(
         1,

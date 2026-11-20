@@ -9,8 +9,12 @@
 //! write frame header   type = Wal, codec none, clear_bytes = 33
 //! payload  clear part  kind u8 | term u64 | slot u64 | ballot round u64 | ballot leader u64
 //!          body        record payload
-//! write frame footer   crc32c | id = local {0xFF | segment epoch}
+//! write frame footer   crc32c | id = local {0xFF | segment epoch} | write time
 //! ```
+//!
+//! The CRC covers the header and the payload. The id and the write time are
+//! filled when the record is placed in a segment, so every replica that
+//! journals the same proposal writes the same header, payload and CRC.
 //!
 //! A record whose clear part and payload exceed one frame is a group of
 //! frames that all carry a frame extension. The first frame holds the total
@@ -22,10 +26,10 @@ use bytes::{Bytes, BytesMut};
 use crowdb_common::ec_isal::{crc32c_combine, crc32c_update};
 use crowdb_protocol::common::ChunkId;
 use crowdb_protocol::frame::{
-    frame_length_from_prefix, parse_frame, parse_header, write_frame_header, FrameCodec, FrameError,
-    FrameExtension, FrameHeader, FrameLayout, FrameType, ParsedFrame, FRAME_EXTENDED_HEADER_BYTES,
-    FRAME_FOOTER_BYTES, FRAME_HEADER_BYTES, FRAME_HEADER_PREFIX_BYTES, LOCAL_FRAME_ID_TYPE,
-    MAX_FRAME_EXTENDED_PAYLOAD_BYTES, MAX_FRAME_PAYLOAD_BYTES,
+    frame_length_from_prefix, parse_frame, parse_header, set_frame_write_time, write_frame_header,
+    FrameCodec, FrameError, FrameExtension, FrameHeader, FrameLayout, FrameType, ParsedFrame,
+    FRAME_EXTENDED_HEADER_BYTES, FRAME_FOOTER_BYTES, FRAME_HEADER_BYTES, FRAME_HEADER_PREFIX_BYTES,
+    LOCAL_FRAME_ID_TYPE, MAX_FRAME_EXTENDED_PAYLOAD_BYTES, MAX_FRAME_PAYLOAD_BYTES,
 };
 
 use crate::paxos::roles::{ProposalPayload, PxBallot, PxLogEntry, SlotIndex};
@@ -259,12 +263,13 @@ impl RecordFrame {
         }
     }
 
-    /// Bind the record to the segment and offset it is written at. The CRC
-    /// does not cover the id; only a continuation header names the offset.
-    pub fn place(&mut self, epoch: SegmentEpoch, offset: u64) {
+    /// Bind the record to the segment and offset it is written at, at the
+    /// writer's time. The CRC covers neither the id nor the time; only a
+    /// continuation header names the offset.
+    pub fn place(&mut self, epoch: SegmentEpoch, offset: u64, write_time_debug_ms: u64) {
         let id = segment_frame_id(epoch);
         match &mut self.frames {
-            Frames::Single { footer, .. } => set_id(footer, id),
+            Frames::Single { footer, .. } => set_footer(footer, id, write_time_debug_ms),
             Frames::Group(frames) => {
                 for (ordinal, frame) in frames.iter_mut().enumerate() {
                     if ordinal != 0 {
@@ -277,7 +282,7 @@ impl RecordFrame {
                         );
                         frame.footer[..4].copy_from_slice(&crc.to_le_bytes());
                     }
-                    set_id(&mut frame.footer, id);
+                    set_footer(&mut frame.footer, id, write_time_debug_ms);
                 }
             }
         }
@@ -318,12 +323,15 @@ impl RecordFrame {
     }
 }
 
-fn set_id(footer: &mut [u8; FRAME_FOOTER_BYTES], id: ChunkId) {
+/// The parts of a footer no CRC covers: the owner id and the writer's time.
+fn set_footer(footer: &mut [u8; FRAME_FOOTER_BYTES], id: ChunkId, write_time_debug_ms: u64) {
     footer[4..12].copy_from_slice(&id.high.to_be_bytes());
     footer[12..20].copy_from_slice(&id.low.to_be_bytes());
+    set_frame_write_time(write_time_debug_ms, footer).expect("a footer has the footer's length");
 }
 
-pub(super) fn write_time_ms() -> u64 {
+/// The wall clock a writer stamps its frames with; debug information only.
+pub(crate) fn write_time_debug_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| {
@@ -352,7 +360,6 @@ impl WALRecord {
     pub fn encode_frame(&self) -> RecordFrame {
         let payload_len = self.payload.len();
         let clear = self.clear_part();
-        let time = write_time_ms();
         let header = |extension, stored: usize, clear_bytes: usize| FrameHeader {
             frame_type: FrameType::Wal,
             extension,
@@ -360,7 +367,6 @@ impl WALRecord {
             stored_bytes: u16::try_from(stored).expect("frame payload fits one frame"),
             clear_bytes: u16::try_from(clear_bytes).expect("clear part fits one frame"),
             raw_bytes: u16::try_from(stored - clear_bytes).expect("frame payload fits one frame"),
-            write_time_ms: time & ((1 << 48) - 1),
         };
         if payload_len <= MAX_SINGLE_FRAME_PAYLOAD {
             let mut prefix = [0; SINGLE_PREFIX_BYTES];
@@ -456,7 +462,7 @@ impl WALRecord {
     #[must_use]
     pub fn encode_at(&self, epoch: SegmentEpoch, offset: u64) -> Vec<u8> {
         let mut frame = self.encode_frame();
-        frame.place(epoch, offset);
+        frame.place(epoch, offset, write_time_debug_ms());
         let mut slices = Vec::with_capacity(frame.io_slice_count());
         frame.append_io_slices(&mut slices);
         let mut buf = Vec::with_capacity(frame.total_len());
@@ -467,7 +473,7 @@ impl WALRecord {
     }
 
     /// Bytes of the record that starts with `data`, from its first header.
-    /// `data` needs the first frame's header: 29 bytes cover every case.
+    /// `data` needs the first frame's header: 23 bytes cover every case.
     ///
     /// # Errors
     /// Returns `RecordError` if the bytes cannot start a record.

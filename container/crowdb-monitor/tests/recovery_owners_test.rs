@@ -59,7 +59,7 @@ async fn installing_membership_authorizes_catchup_routes_before_replica_promotio
         .create(0, 0, vec![original.clone()])
         .await
         .unwrap();
-    ctx.membership().complete(&initial).await.unwrap();
+    ctx.membership().complete(&initial, None).await.unwrap();
     let joining = GroupMember {
         node_id: 4,
         replica_id: 601,
@@ -95,7 +95,7 @@ async fn installing_membership_authorizes_catchup_routes_before_replica_promotio
         "existing voters must be able to send catch-up records to the learner"
     );
 
-    ctx.membership().complete(&installing).await.unwrap();
+    ctx.membership().complete(&installing, None).await.unwrap();
     let removing = ctx
         .membership()
         .begin_change(0, 0, 2, vec![original])
@@ -107,7 +107,7 @@ async fn installing_membership_authorizes_catchup_routes_before_replica_promotio
         1,
         "retiring members remain known until installation completes"
     );
-    ctx.membership().complete(&removing).await.unwrap();
+    ctx.membership().complete(&removing, None).await.unwrap();
     let snapshot = captured(root.path(), &ctx, &authority.binding.bootstrap, 4).await;
     assert!(
         snapshot.groups.is_empty(),

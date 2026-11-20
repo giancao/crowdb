@@ -150,7 +150,7 @@ fn pack_batch(
     let mut views = Vec::new();
     let mut copied = 0usize;
     let mut locations = Vec::with_capacity(batch.len());
-    let write_time_ms = SystemTime::now()
+    let write_time_debug_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| {
             u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
@@ -166,7 +166,7 @@ fn pack_batch(
                     .frame_payload_len(index)
                     .ok_or_else(|| IoError::WriteFailed("missing frame payload".into()))?;
                 let range = owner
-                    .finalize_frame(index, frame_type, chunk_id, write_time_ms)
+                    .finalize_frame(index, frame_type, chunk_id, write_time_debug_ms)
                     .map_err(|error| IoError::WriteFailed(error.to_string()))?;
                 if range.start != end {
                     return Err(IoError::WriteFailed(
@@ -198,8 +198,13 @@ fn pack_batch(
                     ));
                 }
                 views.extend(
-                    crowdb_protocol::frame::encode_frame_views(frame_type, chunk_id, payload, write_time_ms)
-                        .map_err(|error| IoError::WriteFailed(error.to_string()))?,
+                    crowdb_protocol::frame::encode_frame_views(
+                        frame_type,
+                        chunk_id,
+                        payload,
+                        write_time_debug_ms,
+                    )
+                    .map_err(|error| IoError::WriteFailed(error.to_string()))?,
                 );
                 remaining -= length;
             }

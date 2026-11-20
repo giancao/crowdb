@@ -28,7 +28,7 @@ pub trait FramedWriteBuffer: Send {
     fn prepare_frames(
         &mut self,
         _magic: FrameType,
-        _write_time_ms: u64,
+        _write_time_debug_ms: u64,
     ) -> std::result::Result<(), FrameError> {
         Ok(())
     }
@@ -38,7 +38,7 @@ pub trait FramedWriteBuffer: Send {
         index: usize,
         magic: FrameType,
         chunk_id: ChunkId,
-        write_time_ms: u64,
+        write_time_debug_ms: u64,
     ) -> std::result::Result<Range<usize>, FrameError>;
     /// Map a finalized physical range to immutable zero-copy owner views.
     fn views(&self, range: Range<usize>) -> std::result::Result<Vec<Bytes>, FrameError>;

@@ -83,10 +83,11 @@ pub fn parse_frame_views(
             break;
         }
     }
-    let chunk_id = check_footer(&footer, crc, &header, expected_chunk_id)?;
+    let (chunk_id, write_time_debug_ms) = check_footer(&footer, crc, &header, expected_chunk_id)?;
     Ok(ParsedFrameViews {
         header,
         chunk_id,
+        write_time_debug_ms,
         physical_length: length,
     })
 }
@@ -111,13 +112,14 @@ fn copy_view_range(views: &[&[u8]], start: usize, target: &mut [u8]) -> Result<(
     Err(FrameError::Incomplete { required_bytes })
 }
 
-/// CRC first, then the id and the type it implies.
+/// CRC first, then the id and the type it implies. Returns the id and the
+/// writer's time, which nothing checks.
 fn check_footer(
     footer: &[u8],
     crc: u32,
     header: &FrameHeader,
     expected_chunk_id: ChunkId,
-) -> Result<ChunkId, FrameError> {
+) -> Result<(ChunkId, u64), FrameError> {
     if crc != u32::from_le_bytes([footer[0], footer[1], footer[2], footer[3]]) {
         return Err(FrameError::ChecksumMismatch);
     }
@@ -133,7 +135,9 @@ fn check_footer(
         return Err(FrameError::ChunkIdMismatch);
     }
     check_id_type(header.frame_type, chunk_id)?;
-    Ok(chunk_id)
+    let mut time = [0; 8];
+    time[..6].copy_from_slice(&footer[20..26]);
+    Ok((chunk_id, u64::from_le_bytes(time)))
 }
 
 /// Parse and verify one complete frame. The expected id is mandatory so
@@ -154,11 +158,13 @@ pub fn parse_frame(bytes: &[u8], expected_chunk_id: ChunkId) -> Result<ParsedFra
     }
     let footer_start = length - FRAME_FOOTER_BYTES;
     let crc = crc32c_parts([&bytes[..footer_start]]);
-    let chunk_id = check_footer(&bytes[footer_start..length], crc, &header, expected_chunk_id)?;
+    let (chunk_id, write_time_debug_ms) =
+        check_footer(&bytes[footer_start..length], crc, &header, expected_chunk_id)?;
     Ok(ParsedFrame {
         header,
         payload: &bytes[header.header_bytes()..footer_start],
         chunk_id,
+        write_time_debug_ms,
         physical_length: length,
     })
 }
@@ -217,15 +223,13 @@ pub fn parse_header(bytes: &[u8]) -> Result<FrameHeader, FrameError> {
         1 => FrameCodec::Lz4,
         other => return Err(FrameError::UnsupportedTransform(other)),
     };
-    let mut time = [0; 8];
-    time[..6].copy_from_slice(&bytes[11..17]);
     let extension = if flags & FRAME_FLAG_EXTENDED == 0 {
         FrameExtension::None
     } else {
         let mut value = [0; 8];
-        value.copy_from_slice(&bytes[17..25]);
+        value.copy_from_slice(&bytes[11..19]);
         let value = u64::from_le_bytes(value);
-        let number = u32::from_le_bytes([bytes[25], bytes[26], bytes[27], bytes[28]]);
+        let number = u32::from_le_bytes([bytes[19], bytes[20], bytes[21], bytes[22]]);
         if flags & FRAME_FLAG_CONTINUATION == 0 {
             FrameExtension::First {
                 total_bytes: value,
@@ -245,7 +249,6 @@ pub fn parse_header(bytes: &[u8]) -> Result<FrameHeader, FrameError> {
         stored_bytes: u16::from_le_bytes([bytes[5], bytes[6]]),
         clear_bytes: u16::from_le_bytes([bytes[7], bytes[8]]),
         raw_bytes: u16::from_le_bytes([bytes[9], bytes[10]]),
-        write_time_ms: u64::from_le_bytes(time),
     };
     validate_header(&header)?;
     Ok(header)
@@ -259,9 +262,6 @@ pub(super) fn validate_header(header: &FrameHeader) -> Result<(), FrameError> {
     let raw = usize::from(header.raw_bytes);
     if stored > capacity {
         return Err(FrameError::FrameTooLarge);
-    }
-    if header.write_time_ms >> 48 != 0 {
-        return Err(FrameError::InvalidPayloadLengths);
     }
     let consistent = clear <= stored
         && match header.codec {

@@ -31,15 +31,24 @@ inline void write_frame_header(std::span<uint8_t> out, const FrameHeader &header
     put(5, header.stored_bytes, 2);
     put(7, header.clear_bytes, 2);
     put(9, header.raw_bytes, 2);
-    put(11, header.write_time_ms, 6);
     if (header.extension.kind != FrameExtensionKind::None) {
-        put(17, header.extension.value, 8);
-        put(25, header.extension.count, 4);
+        put(11, header.extension.value, 8);
+        put(19, header.extension.count, 4);
     }
 }
 
-// CRC over the header and stored payload, then the id.
-inline void write_frame_footer(std::span<uint8_t> out, uint32_t crc, FrameChunkId id)
+// The writer's time, the low 48 bits of its Unix time in milliseconds. No CRC
+// covers it: each writer of the same header and payload fills its own when it
+// places the frame. `out` is the footer.
+inline void set_frame_write_time(std::span<uint8_t> out, uint64_t write_time_debug_ms)
+{
+    for (size_t index = 0; index != 6; ++index) {
+        out[20 + index] = static_cast<uint8_t>(write_time_debug_ms >> (index * 8U));
+    }
+}
+
+// CRC over the header and stored payload, then the id and the writer's time.
+inline void write_frame_footer(std::span<uint8_t> out, uint32_t crc, FrameChunkId id, uint64_t write_time_debug_ms)
 {
     for (size_t index = 0; index != 4; ++index) {
         out[index] = static_cast<uint8_t>(crc >> (index * 8U));
@@ -48,12 +57,14 @@ inline void write_frame_footer(std::span<uint8_t> out, uint32_t crc, FrameChunkI
         out[4 + index]  = static_cast<uint8_t>(id.high >> ((7 - index) * 8U));
         out[12 + index] = static_cast<uint8_t>(id.low >> ((7 - index) * 8U));
     }
+    set_frame_write_time(out, write_time_debug_ms);
 }
 
 // Encode a frame from an already transformed body described by `header`.
 [[nodiscard]] inline FrameError encode_stored_frame(const FrameHeader &header, FrameChunkId id,
                                                     std::span<const uint8_t> clear,
-                                                    std::span<const uint8_t> stored_body, std::vector<uint8_t> *out)
+                                                    std::span<const uint8_t> stored_body, uint64_t write_time_debug_ms,
+                                                    std::vector<uint8_t> *out)
 {
     if (out == nullptr || header.clear_bytes != clear.size() ||
         header.stored_bytes != clear.size() + stored_body.size()) {
@@ -71,26 +82,25 @@ inline void write_frame_footer(std::span<uint8_t> out, uint32_t crc, FrameChunkI
     std::copy(clear.begin(), clear.end(), out->begin() + static_cast<ptrdiff_t>(header.header_bytes()));
     std::copy(stored_body.begin(), stored_body.end(),
               out->begin() + static_cast<ptrdiff_t>(header.header_bytes() + clear.size()));
-    write_frame_footer(std::span(*out).subspan(prefix), crowdb::common::crc32c(out->data(), prefix), id);
+    write_frame_footer(std::span(*out).subspan(prefix), crowdb::common::crc32c(out->data(), prefix), id,
+                       write_time_debug_ms);
     return FrameError::Ok;
 }
 
 // An untransformed frame header without a clear part.
-[[nodiscard]] inline FrameHeader plain_frame_header(FrameType type, FrameExtension extension, size_t payload_bytes,
-                                                    uint64_t write_time_ms)
+[[nodiscard]] inline FrameHeader plain_frame_header(FrameType type, FrameExtension extension, size_t payload_bytes)
 {
-    return {.type          = type,
-            .extension     = extension,
-            .codec         = FrameCodec::None,
-            .stored_bytes  = static_cast<uint16_t>(payload_bytes),
-            .clear_bytes   = 0,
-            .raw_bytes     = static_cast<uint16_t>(payload_bytes),
-            .write_time_ms = write_time_ms & ((uint64_t{1} << 48U) - 1)};
+    return {.type         = type,
+            .extension    = extension,
+            .codec        = FrameCodec::None,
+            .stored_bytes = static_cast<uint16_t>(payload_bytes),
+            .clear_bytes  = 0,
+            .raw_bytes    = static_cast<uint16_t>(payload_bytes)};
 }
 
 // Encode one untransformed frame without a clear part or frame extension.
 [[nodiscard]] inline FrameError encode_frame(FrameType type, FrameChunkId chunk_id, std::span<const uint8_t> payload,
-                                             uint64_t write_time_ms, std::vector<uint8_t> *out)
+                                             uint64_t write_time_debug_ms, std::vector<uint8_t> *out)
 {
     if (type == FrameType::Stream) {
         return FrameError::InvalidExtension;
@@ -98,7 +108,8 @@ inline void write_frame_footer(std::span<uint8_t> out, uint32_t crc, FrameChunkI
     if (out == nullptr || payload.size() > kMaxFramePayloadBytes) {
         return FrameError::FrameTooLarge;
     }
-    return encode_stored_frame(plain_frame_header(type, {}, payload.size(), write_time_ms), chunk_id, {}, payload, out);
+    return encode_stored_frame(plain_frame_header(type, {}, payload.size()), chunk_id, {}, payload, write_time_debug_ms,
+                               out);
 }
 
 [[nodiscard]] inline size_t framed_physical_length(size_t payload_size, size_t header_bytes = kFrameHeaderBytes)
@@ -113,7 +124,7 @@ inline void write_frame_footer(std::span<uint8_t> out, uint32_t crc, FrameChunkI
 }
 
 [[nodiscard]] inline FrameError encode_frames(FrameType type, FrameChunkId chunk_id, std::span<const uint8_t> payload,
-                                              uint64_t write_time_ms, std::vector<uint8_t> *out)
+                                              uint64_t write_time_debug_ms, std::vector<uint8_t> *out)
 {
     const size_t capacity = kMaxFramePayloadBytes;
     if (out == nullptr || (framed_physical_length(payload.size()) == 0 && !payload.empty())) {
@@ -124,7 +135,8 @@ inline void write_frame_footer(std::span<uint8_t> out, uint32_t crc, FrameChunkI
     for (size_t offset = 0; offset < payload.size(); offset += capacity) {
         std::vector<uint8_t> frame;
         const size_t         length = std::min(capacity, payload.size() - offset);
-        const FrameError error = encode_frame(type, chunk_id, payload.subspan(offset, length), write_time_ms, &frame);
+        const FrameError     error =
+            encode_frame(type, chunk_id, payload.subspan(offset, length), write_time_debug_ms, &frame);
         if (error != FrameError::Ok) {
             return error;
         }

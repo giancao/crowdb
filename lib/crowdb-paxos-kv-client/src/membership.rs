@@ -6,7 +6,9 @@
 use std::sync::Arc;
 
 use crowdb_protocol::key::{KvGroupMembersKey, TextKey};
-use crowdb_protocol::kv_membership::{canonical_members, GroupMember, GroupMembership, GroupMembershipState};
+use crowdb_protocol::kv_membership::{
+    canonical_members, validate_single_voter_change, GroupMember, GroupMembership, GroupMembershipState,
+};
 
 use crate::{Error, GetOutcome, PaxosKvClient, ReadMode, Result};
 
@@ -89,6 +91,7 @@ impl GroupMembershipClient {
                 installation: GroupMembershipState::Installing {
                     previous_members: Vec::new(),
                 },
+                boundary_slot: None,
             },
             0,
             0,
@@ -120,10 +123,14 @@ impl GroupMembershipClient {
         let epoch = expected_epoch
             .checked_add(1)
             .ok_or_else(|| Error::Server("membership epoch exhausted".into()))?;
-        let members = canonical_members(members).map_err(|reason| Error::SysdataDecode {
-            key: KvGroupMembersKey { store_id, group_id }.to_path(),
-            reason,
-        })?;
+        let members = canonical_members(members)
+            .and_then(|members| {
+                validate_single_voter_change(&current.record.members, &members).map(|()| members)
+            })
+            .map_err(|reason| Error::SysdataDecode {
+                key: KvGroupMembersKey { store_id, group_id }.to_path(),
+                reason,
+            })?;
         self.publish(
             GroupMembership {
                 store_id,
@@ -133,6 +140,8 @@ impl GroupMembershipClient {
                 installation: GroupMembershipState::Installing {
                     previous_members: current.record.members,
                 },
+                // Installed with the boundary the change before fixed.
+                boundary_slot: current.record.boundary_slot,
             },
             current.revision,
             expected_epoch,
@@ -145,12 +154,17 @@ impl GroupMembershipClient {
     /// # Errors
     /// A changed authoritative record returns conflict. An unknown write is
     /// confirmed by rereading the exact Ready epoch, never by clearing blindly.
-    pub async fn complete(&self, installed: &GroupMembershipSnapshot) -> Result<GroupMembershipSnapshot> {
+    pub async fn complete(
+        &self,
+        installed: &GroupMembershipSnapshot,
+        boundary_slot: Option<u64>,
+    ) -> Result<GroupMembershipSnapshot> {
         let mut record = installed.record.clone();
         if record.installation == GroupMembershipState::Ready {
             return Err(conflict(record.store_id, record.group_id, record.epoch));
         }
         record.installation = GroupMembershipState::Ready;
+        record.boundary_slot = boundary_slot;
         let epoch = record.epoch;
         match self.publish(record.clone(), installed.revision, epoch).await {
             Ok(completed) => Ok(completed),

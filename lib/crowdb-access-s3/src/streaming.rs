@@ -360,13 +360,13 @@ where
 }
 
 fn prepare_native_owner(owner: &mut NativeFramedOwner) -> Result<(), PutOutcome> {
-    let write_time_ms = SystemTime::now()
+    let write_time_debug_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| {
             u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
         });
     owner
-        .prepare_frames(FrameType::S3Dedicated, write_time_ms)
+        .prepare_frames(FrameType::S3Dedicated, write_time_debug_ms)
         .map_err(|error| put_error(PutErrorCode::ChunkWrite, error))
 }
 

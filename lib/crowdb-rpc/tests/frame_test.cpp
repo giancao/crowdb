@@ -28,18 +28,21 @@ void restamp(std::vector<uint8_t> *frame)
 
 TEST(FrameTest, LayoutConstantsMatchTheFormat)
 {
-    EXPECT_EQ(kFrameHeaderBytes, 17U);
-    EXPECT_EQ(kFrameExtendedHeaderBytes, 29U);
-    EXPECT_EQ(kFrameFooterBytes, 20U);
+    EXPECT_EQ(kFrameHeaderBytes, 11U);
+    EXPECT_EQ(kFrameExtendedHeaderBytes, 23U);
+    EXPECT_EQ(kFrameFooterBytes, 26U);
     EXPECT_EQ(kMaxFramePayloadBytes, 65499U);
     EXPECT_EQ(kMaxFrameExtendedPayloadBytes, 65487U);
     const auto                   id = chunk(FrameType::S3Shared);
     const std::array<uint8_t, 3> payload{1, 2, 3};
     std::vector<uint8_t>         encoded;
     ASSERT_EQ(encode_frame(FrameType::S3Shared, id, payload, 42, &encoded), FrameError::Ok);
-    const std::array<uint8_t, 17> header{0xC3, 0xCA, 6, 0, 0, 3, 0, 0, 0, 3, 0, 42, 0, 0, 0, 0, 0};
+    const std::array<uint8_t, 11> header{0xC3, 0xCA, 6, 0, 0, 3, 0, 0, 0, 3, 0};
     EXPECT_TRUE(std::equal(header.begin(), header.end(), encoded.begin()));
     EXPECT_EQ(encoded.size(), kFrameHeaderBytes + payload.size() + kFrameFooterBytes);
+    // The footer ends with the writer's time.
+    const std::array<uint8_t, 6> time{42, 0, 0, 0, 0, 0};
+    EXPECT_TRUE(std::equal(time.begin(), time.end(), encoded.end() - 6));
 }
 
 TEST(FrameTest, RoundTripAndDetectsCorruption)
@@ -52,7 +55,8 @@ TEST(FrameTest, RoundTripAndDetectsCorruption)
     ParsedFrame decoded{};
     ASSERT_EQ(parse_frame(encoded, id, &decoded), FrameError::Ok);
     EXPECT_EQ(decoded.header.type, FrameType::S3Shared);
-    EXPECT_EQ(decoded.header.write_time_ms, 42);
+    // Only the low 48 bits of the time are stored.
+    EXPECT_EQ(decoded.write_time_debug_ms, 42);
     EXPECT_EQ(decoded.header.extension.kind, FrameExtensionKind::None);
     ASSERT_EQ(decoded.payload.size(), payload.size());
     EXPECT_TRUE(std::equal(decoded.payload.begin(), decoded.payload.end(), payload.begin()));
@@ -83,7 +87,8 @@ TEST(FrameTest, AFrameOnAChunkCarriesThatChunksTypeAndALocalIdDoesNot)
 
     // A frame prepared for one type and placed on a chunk of another is rejected on read.
     ASSERT_EQ(encode_frame(FrameType::S3Shared, chunk(FrameType::S3Shared), payload, 1, &encoded), FrameError::Ok);
-    encoded[encoded.size() - 16] = static_cast<uint8_t>(FrameType::S3Dedicated);
+    // The id's type byte: the first byte after the CRC.
+    encoded[encoded.size() - kFrameFooterBytes + 4] = static_cast<uint8_t>(FrameType::S3Dedicated);
     EXPECT_EQ(parse_frame(encoded, chunk(FrameType::S3Dedicated), nullptr), FrameError::TypeMismatch);
     const std::array<uint8_t, 64> zeros{};
     EXPECT_EQ(parse_frame(zeros, {}, nullptr), FrameError::UnknownMagic);
@@ -94,15 +99,14 @@ TEST(FrameTest, StoredFramesKeepTheClearPartAndRejectInconsistentHeaders)
     const auto                   id = chunk(FrameType::BtreePage);
     const std::array<uint8_t, 4> clear{9, 8, 7, 6};
     const std::array<uint8_t, 8> body{1, 2, 3, 4, 5, 6, 7, 8};
-    FrameHeader                  header{.type          = FrameType::BtreePage,
-                                        .extension     = {},
-                                        .codec         = FrameCodec::Lz4,
-                                        .stored_bytes  = 12,
-                                        .clear_bytes   = 4,
-                                        .raw_bytes     = 100,
-                                        .write_time_ms = 42};
+    FrameHeader                  header{.type         = FrameType::BtreePage,
+                                        .extension    = {},
+                                        .codec        = FrameCodec::Lz4,
+                                        .stored_bytes = 12,
+                                        .clear_bytes  = 4,
+                                        .raw_bytes    = 100};
     std::vector<uint8_t>         encoded;
-    ASSERT_EQ(encode_stored_frame(header, id, clear, body, &encoded), FrameError::Ok);
+    ASSERT_EQ(encode_stored_frame(header, id, clear, body, 42, &encoded), FrameError::Ok);
     FrameHeader only_header;
     ASSERT_EQ(parse_frame_header(std::span(encoded).first(kFrameHeaderBytes), &only_header), FrameError::Ok);
     EXPECT_EQ(only_header, header);
@@ -111,14 +115,39 @@ TEST(FrameTest, StoredFramesKeepTheClearPartAndRejectInconsistentHeaders)
     ASSERT_EQ(parse_frame(encoded, id, &decoded), FrameError::Ok);
     EXPECT_TRUE(std::ranges::equal(decoded.clear_part(), clear));
     EXPECT_TRUE(std::ranges::equal(decoded.stored_body(), body));
+    EXPECT_EQ(decoded.write_time_debug_ms, 42);
 
     header.raw_bytes = 8;
-    EXPECT_EQ(encode_stored_frame(header, id, clear, body, &encoded), FrameError::InvalidPayloadLengths);
+    EXPECT_EQ(encode_stored_frame(header, id, clear, body, 42, &encoded), FrameError::InvalidPayloadLengths);
     header.raw_bytes = 100;
-    EXPECT_EQ(encode_stored_frame(header, id, std::span(clear).first(3), body, &encoded),
+    EXPECT_EQ(encode_stored_frame(header, id, std::span(clear).first(3), body, 42, &encoded),
               FrameError::InvalidPayloadLengths);
-    EXPECT_EQ(encode_stored_frame(header, chunk(FrameType::PageIndex), clear, body, &encoded),
+    EXPECT_EQ(encode_stored_frame(header, chunk(FrameType::PageIndex), clear, body, 42, &encoded),
               FrameError::TypeMismatch);
+}
+
+// The CRC covers the header and the payload only. Writers of the same content,
+// each with its own id and time, produce the same header, payload and CRC; and
+// a damaged time does not invalidate a frame.
+TEST(FrameTest, TheCrcCoversNeitherTheIdNorTheWriteTime)
+{
+    const auto                   id    = chunk(FrameType::S3Shared);
+    const auto                   other = chunk(FrameType::S3Shared, 99);
+    const std::array<uint8_t, 3> payload{1, 2, 3};
+    std::vector<uint8_t>         first;
+    std::vector<uint8_t>         second;
+    ASSERT_EQ(encode_frame(FrameType::S3Shared, id, payload, 1000, &first), FrameError::Ok);
+    ASSERT_EQ(encode_frame(FrameType::S3Shared, other, payload, 2000000, &second), FrameError::Ok);
+    const size_t covered = first.size() - kFrameFooterBytes + 4;
+    EXPECT_TRUE(std::equal(first.begin(), first.begin() + static_cast<ptrdiff_t>(covered), second.begin()));
+
+    ParsedFrame decoded{};
+    ASSERT_EQ(parse_frame(second, other, &decoded), FrameError::Ok);
+    EXPECT_EQ(decoded.write_time_debug_ms, 2000000U);
+    std::fill(first.end() - 6, first.end(), 0xFF);
+    ASSERT_EQ(parse_frame(first, id, &decoded), FrameError::Ok);
+    EXPECT_EQ(decoded.write_time_debug_ms, (uint64_t{1} << 48U) - 1);
+    EXPECT_TRUE(std::ranges::equal(decoded.payload, payload));
 }
 
 TEST(FrameTest, EveryHeaderViolationIsRejected)

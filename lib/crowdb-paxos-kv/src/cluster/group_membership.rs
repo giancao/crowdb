@@ -21,7 +21,7 @@ fn counter_total(registry: Option<&MetricsRegistry>, name: &str) -> Option<u64> 
         })
 }
 
-use crate::cluster::group::{PxGroup, RemoteReplicaKind};
+use crate::cluster::group::{DecideThrough, ProposeResult, PxGroup, RemoteReplicaKind};
 use crate::cluster::group_config::{PxGroupConfig, PxGroupMember};
 use crate::cluster::local_replica::PxLocalReplica;
 use crate::cluster::remote_replica::PxRemoteReplica;
@@ -41,35 +41,36 @@ impl PxGroup {
         self.membership_epoch.store(epoch, Ordering::Release);
     }
 
-    /// Adopt `epoch` if it is higher than the current membership epoch,
-    /// using a compare-and-swap loop so concurrent callers don't clobber
-    /// each other. Returns the epoch now in effect.
+    /// Have every slot up to `boundary` decided, for the configuration that
+    /// follows this one: its members must hold them before it exists.
     ///
-    /// This is the "refresh its membership view" action the proto comment
-    /// on `epoch_mismatch` prescribes: when a peer reports a higher epoch
-    /// (because it observed a voting-set change we haven't seen yet), we
-    /// converge upward so the next Prepare/Accept matches. We never lower
-    /// the epoch — a stale proposer must not drag an acceptor backwards.
-    pub fn adopt_membership_epoch(&self, epoch: u64) -> u64 {
-        let mut current = self.membership_epoch.load(Ordering::Acquire);
-        while epoch > current {
-            match self
-                .membership_epoch
-                .compare_exchange(current, epoch, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => {
-                    info!(
-                        g = self.group_id,
-                        old_epoch = current,
-                        new_epoch = epoch,
-                        "membership epoch adopted from peer (converging upward)"
-                    );
-                    return epoch;
-                }
-                Err(actual) => current = actual,
+    /// A `NoOp` is proposed at or above the boundary, and the leader's
+    /// repair then fills what is open below it. A slot between the leader's
+    /// ceiling and the boundary was chosen by nobody: a majority that chose
+    /// it would share a voter with this leader's election, and the ceiling
+    /// would cover it.
+    pub async fn decide_through(&self, boundary: SlotIndex) -> DecideThrough {
+        let replica = &self.local_replica;
+        let term = replica.current_term_snapshot();
+        if !self.leads_term(term) || !self.leader_read_ready() {
+            return DecideThrough::NotLeader;
+        }
+        if replica.contiguous_chosen() >= boundary {
+            return DecideThrough::Done;
+        }
+        if replica.last_chosen_slot() < boundary {
+            self.next_slot.fetch_max(boundary, Ordering::AcqRel);
+            match self.propose_in_tenure(vec![0, 0], None, None, term).await {
+                ProposeResult::Chosen { .. } => {}
+                ProposeResult::NotLeader { .. } => return DecideThrough::NotLeader,
+                _ => return DecideThrough::Pending,
             }
         }
-        current
+        if replica.contiguous_chosen() >= boundary {
+            DecideThrough::Done
+        } else {
+            DecideThrough::Pending
+        }
     }
 
     /// Bump the membership epoch by exactly 1. Called from
@@ -156,6 +157,12 @@ impl PxGroup {
         self.group_snapshot_slot.fetch_max(snapshot, Ordering::AcqRel);
     }
 
+    /// Record the coverage of the oldest persistent root a member retains.
+    /// Called from the leader heartbeat round, alongside `note_peer_applied`.
+    pub(crate) fn note_peer_retained(&self, peer_id: PxNodeId, retained: SlotIndex) {
+        self.peer_retained.lock().insert(peer_id, retained);
+    }
+
     /// Clear all peer-applied/-durable tracking and reset the published
     /// group safe-slot and snapshot-slot to `0`. Called at the start of
     /// every leader tenure: both watermarks only ever advance (via
@@ -171,6 +178,7 @@ impl PxGroup {
         self.peer_applied.lock().clear();
         self.group_safe_slot.store(0, Ordering::Release);
         self.peer_durable.lock().clear();
+        self.peer_retained.lock().clear();
         self.group_snapshot_slot.store(0, Ordering::Release);
     }
 
@@ -222,6 +230,14 @@ impl PxGroup {
         self.owner_admission = Arc::clone(&prior.owner_admission);
         self.cas_transient_map = Arc::clone(&prior.cas_transient_map);
         self.cas_request_nonce = Arc::clone(&prior.cas_request_nonce);
+        // A later membership epoch ends the tenure. Raising the replaced
+        // replica first fences what is still in flight on it: its proposals
+        // reach the shared acceptor through its own term check.
+        let epoch = self.membership_epoch();
+        let entered_epoch = epoch > prior.membership_epoch();
+        if entered_epoch {
+            prior.local_replica().enter_membership_epoch(epoch);
+        }
         self.local_replica = PxLocalReplica::new_inheriting_election_state(prior.local_replica());
         // The inherited learner and its Tree already use this maintenance wake.
         self.flush_notify = Arc::clone(&prior.flush_notify);
@@ -239,7 +255,7 @@ impl PxGroup {
         self.proposing_term
             .store(prior.proposing_term.load(Ordering::Acquire), Ordering::Release);
         self.leader_read_ready
-            .store(prior.leader_read_ready(), Ordering::Release);
+            .store(prior.leader_read_ready() && !entered_epoch, Ordering::Release);
         self.group_safe_slot
             .store(prior.group_safe_slot(), Ordering::Release);
         // Re-wire the watch registry into the inherited learner. The
@@ -330,6 +346,9 @@ impl PxGroup {
             .collect();
         self.set_remote_replicas(remotes);
         self.set_membership_epoch(config.membership_epoch);
+        self.set_membership_boundary_slot(config.membership_boundary_slot);
+        self.local_replica
+            .restore_membership_epoch(config.membership_epoch);
         debug!(
             g = self.group_id,
             local_id,
@@ -367,6 +386,7 @@ impl PxGroup {
             term,
             members,
             membership_epoch: self.membership_epoch(),
+            membership_boundary_slot: self.membership_boundary_slot(),
         };
         if let Some((store, sid, _gid)) = &self.node_config_store {
             if let Err(e) = store.save_group(*sid, &config, local_id).await {
@@ -404,6 +424,33 @@ impl PxGroup {
     }
 
     // ── Status ────────────────────────────────────────────────────
+
+    /// Set when this replica lacks slots that an earlier configuration
+    /// decided: it does not decide them again, it needs a snapshot.
+    fn missing_boundary_slots(&self) -> Option<String> {
+        let boundary = self.membership_boundary_slot();
+        let held = self.local_replica.contiguous_chosen();
+        (held < boundary).then(|| {
+            format!(
+                "local#{}: holds slots up to {held} of an earlier configuration that ends at {boundary}; it needs a snapshot",
+                self.local_replica.id
+            )
+        })
+    }
+
+    /// What an orchestrator reads to fix a membership boundary and to see
+    /// whether the next change may begin.
+    fn membership_status(&self) -> GroupStatus {
+        GroupStatus {
+            membership_epoch: self.membership_epoch(),
+            membership_boundary_slot: self.membership_boundary_slot(),
+            membership_boundary_report: self.membership_boundary_report(),
+            durable_slot: self.local_replica.wal().map_or(0, |wal| wal.snapshot_slot()),
+            membership_change_wait_ms: self.config.election.lease_duration_ms
+                + self.config.election.max_clock_skew_ms,
+            ..GroupStatus::default()
+        }
+    }
 
     /// Point-in-time status of this group: local replica + each remote.
     /// Used by `/topology`.
@@ -453,6 +500,10 @@ impl PxGroup {
                 self.local_replica.shutdown_apply_target(),
                 self.local_replica.learner.applying_tasks()
             ));
+        }
+        if let Some(message) = self.missing_boundary_slots() {
+            status = StatusLevel::worst(status, StatusLevel::Degraded);
+            messages.push(message);
         }
         let mut ok_voting = u32::from(self.local_replica.voting() && local_status != StatusLevel::Unhealthy);
 
@@ -514,6 +565,7 @@ impl PxGroup {
                 total_wait_us: self.inflight.total_wait_us.load(Ordering::Relaxed),
             }),
             read_state,
+            ..self.membership_status()
         }
     }
 
@@ -613,11 +665,10 @@ impl PxGroup {
             )
             .await;
         }
-        // R65: stop the FetchGap driver.
-        if let Some(handle) = self.fetchgap_handle.lock().await.take() {
+        if let Some(handle) = self.resolve_handle.lock().await.take() {
             Self::join_owned_task(
                 self.group_id,
-                "FetchGap driver",
+                "resolve driver",
                 handle,
                 per_layer_timeout,
                 &mut report,
@@ -904,6 +955,8 @@ impl PxGroup {
                 .learner
                 .seed_resume_frontier(at_slot, begin.term_at_slot);
             self.set_membership_epoch(begin.membership_epoch);
+            self.local_replica
+                .restore_membership_epoch(begin.membership_epoch);
             if let Some(metrics) = self.snapshot_join_handles() {
                 metrics
                     .latency

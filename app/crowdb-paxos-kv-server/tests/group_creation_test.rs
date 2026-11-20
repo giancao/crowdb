@@ -231,3 +231,53 @@ async fn wiring_a_fresh_multireplica_group_requires_an_elected_leader() {
     );
     assert_ne!(group.local_replica().role(), PxLocalReplicaRole::Leader);
 }
+
+/// An install carries the boundary that comes with its membership epoch.
+/// The boundary is persisted with the epoch and never moves back, and a
+/// replica that does not lead reports so when asked to decide up to one.
+#[tokio::test]
+async fn an_install_carries_the_membership_boundary() {
+    let fixture = TestGroupCreation::start(false).await;
+    fixture.create(&request(), StatusCode::CREATED).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let install = |replica_id: u64, epoch: u64, boundary: u64| {
+        client
+            .post(format!("{}/stores/0/groups/1/remotes", fixture.origin))
+            .header("x-crowdb-membership-epoch", epoch)
+            .header("x-crowdb-membership-boundary-slot", boundary)
+            .json(&serde_json::json!([
+                {"replica_id":replica_id,"endpoint":format!("127.0.0.1:{replica_id}"),"voting":true}
+            ]))
+            .send()
+    };
+
+    assert_eq!(install(8, 1, 7).await.unwrap().status(), StatusCode::OK);
+    let group = fixture.store.get_group(1).unwrap();
+    assert_eq!(group.membership_epoch(), 1);
+    assert_eq!(group.membership_boundary_slot(), 7);
+    let persisted =
+        std::fs::read_to_string(fixture.registry.config.config_root.join("node-config.json")).unwrap();
+    assert!(
+        persisted.contains("\"membership_boundary_slot\": 7"),
+        "{persisted}"
+    );
+
+    assert_eq!(install(9, 2, 6).await.unwrap().status(), StatusCode::CONFLICT);
+    let group = fixture.store.get_group(1).unwrap();
+    assert_eq!(
+        (group.membership_epoch(), group.membership_boundary_slot()),
+        (1, 7)
+    );
+
+    let (status, bytes) = fixture
+        .request(
+            Method::POST,
+            "/stores/0/groups/1/decide-through",
+            Some(&serde_json::json!({"boundary_slot": 7})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+    let result: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(result["leader"], false);
+    assert_eq!(result["done"], false);
+}

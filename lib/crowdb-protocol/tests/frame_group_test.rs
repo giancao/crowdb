@@ -64,7 +64,7 @@ fn both_languages_read_all_shared_vectors_and_emit_the_same_bytes() {
         };
         let parsed = parse_frame(&bytes, id).unwrap();
         assert_eq!(parsed.header.frame_type, frame_type, "{name}");
-        assert_eq!(parsed.header.write_time_ms, 42);
+        assert_eq!(parsed.write_time_debug_ms, 42);
         let encoded = match name {
             "first" => encode_append_group_views(id, 4096, &Bytes::from_static(&[1, 2, 3]), 42)
                 .unwrap()
@@ -239,6 +239,24 @@ fn valid_crc_does_not_make_reordered_or_cross_group_followers_valid() {
     assert!(parse_append_group(&damaged, CHUNK, 4096).is_err());
 }
 
+/// The writer's time is debug information: the frames of one append need
+/// not carry the same one.
+#[test]
+fn frames_of_one_append_may_carry_different_write_times() {
+    let payload = Bytes::from(vec![0x51; MAX_FRAME_EXTENDED_PAYLOAD_BYTES + 1]);
+    let mut bytes = encode_append_group_views(CHUNK, 4096, &payload, 42)
+        .unwrap()
+        .concat();
+    let time = bytes.len() - 6;
+    bytes[time..].copy_from_slice(&[7, 0, 0, 0, 0, 0]);
+    let head = parse_frame(&bytes, CHUNK).unwrap();
+    let tail = parse_frame(&bytes[head.physical_length..], CHUNK).unwrap();
+    assert_eq!((head.write_time_debug_ms, tail.write_time_debug_ms), (42, 7));
+    let group = parse_append_group(&bytes, CHUNK, 4096).unwrap();
+    assert_eq!(group.frame_count, 2);
+    assert_eq!(group.logical_length, payload.len() as u64);
+}
+
 #[test]
 fn group_validator_keeps_previous_boundary_until_finish() {
     let bytes = encode_append_group_views(
@@ -314,7 +332,7 @@ fn malformed_extensions_fail_without_panics_and_the_crc_excludes_the_footer() {
         .unwrap()
         .concat();
     // A first frame without a total length or frame count, and a continuation with ordinal zero.
-    for (range, flags) in [(17..25, 0x01), (25..29, 0x01), (25..29, 0x03)] {
+    for (range, flags) in [(11..19, 0x01), (19..23, 0x01), (19..23, 0x03)] {
         let mut bytes = group.clone();
         bytes[3] = flags;
         bytes[range].fill(0);
@@ -416,5 +434,6 @@ fn print_shared_vectors() {
     frame.extend_from_slice(&crc.to_le_bytes());
     frame.extend_from_slice(&CHUNK.high.to_be_bytes());
     frame.extend_from_slice(&CHUNK.low.to_be_bytes());
+    frame.extend_from_slice(&[42, 0, 0, 0, 0, 0]);
     println!("continuation {}", hex(&frame));
 }
