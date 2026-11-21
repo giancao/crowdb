@@ -32,13 +32,14 @@ namespace crowdb::diskio
 struct Group0SyncConfig
 {
     std::vector<std::string>      kv_seeds;
-    uint64_t                      instance_id      = 0;
-    uint64_t                      rack_id          = 0;
-    uint64_t                      node_id          = 0;
-    uint64_t                      dg_id            = 0;
-    uint32_t                      sync_interval_ms = 5000;
+    uint64_t                      instance_id         = 0;
+    uint64_t                      rack_id             = 0;
+    uint64_t                      node_id             = 0;
+    uint64_t                      dg_id               = 0;
+    uint32_t                      sync_interval_ms    = 5000;
+    uint32_t                      registration_ttl_ms = 20000;
     std::string                   rpc_endpoint; // e.g. "127.0.0.1:50051"
-    bool                          auto_discover_disks = false;
+    bool                          auto_discover_disks = true;
     DummyDiskType                 dummy_disk_type     = DummyDiskType::Null;
     std::optional<DiskProperties> dummy_props;
 };

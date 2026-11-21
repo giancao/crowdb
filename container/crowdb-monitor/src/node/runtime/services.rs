@@ -25,6 +25,7 @@ pub(super) struct Execution {
 mod test_support;
 #[cfg(feature = "test-util")]
 pub use test_support::NodeServiceForTests;
+mod composition;
 mod dependencies;
 mod execution;
 pub(super) use dependencies::ready as dependencies_ready;

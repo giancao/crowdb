@@ -96,7 +96,7 @@ async fn start_storage(context: &TestNativeContext, hardware: &HardwareClient) {
             .api(
                 Method::POST,
                 &format!("/api/nodes/{node}/diskdb/deploy"),
-                json!({"rpc_port":7100,"keepalive_interval_secs":1}),
+                json!({"rpc_port":7100}),
                 201,
             )
             .await;

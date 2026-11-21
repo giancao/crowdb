@@ -177,6 +177,7 @@ async fn diskdb_operator_only_driver_observes_expired_instances_without_reassign
         instance_id: 8,
         rpc_endpoint: "127.0.0.1:17008".into(),
         last_heartbeat_ms: 1,
+        ttl_ms: 15_000,
         extra: Some(ServiceExtra::default()),
     };
     put_json(
@@ -336,6 +337,7 @@ async fn assert_ready_transfer_publication() -> (Group0ControlPlane, TransferTra
             instance_id: 1,
             rpc_endpoint: "127.0.0.1:17001".into(),
             last_heartbeat_ms: u64::MAX,
+            ttl_ms: 15_000,
             extra: Some(ServiceExtra {
                 chunk_kv: Some(ChunkKvExtra {
                     process_epoch: 1,
@@ -367,6 +369,7 @@ async fn assert_ready_transfer_publication() -> (Group0ControlPlane, TransferTra
         instance_id: 2,
         rpc_endpoint: target.rpc_endpoint,
         last_heartbeat_ms: u64::MAX,
+        ttl_ms: 15_000,
         extra: Some(ServiceExtra {
             chunk_kv: Some(ChunkKvExtra {
                 process_epoch: 1,
@@ -620,6 +623,7 @@ async fn assert_chunk_kv_split_plan(
             instance_id: 1,
             rpc_endpoint: "127.0.0.1:17001".into(),
             last_heartbeat_ms: u64::MAX,
+            ttl_ms: 15_000,
             extra: Some(ServiceExtra {
                 chunk_kv: Some(ChunkKvExtra {
                     process_epoch: 1,
@@ -901,6 +905,7 @@ async fn put_chunk_kv_instance(control: &Group0ControlPlane, instance_id: u64, c
             instance_id,
             rpc_endpoint: format!("127.0.0.1:{}", 17_000 + instance_id),
             last_heartbeat_ms: u64::MAX,
+            ttl_ms: 15_000,
             extra: Some(ServiceExtra {
                 chunk_kv: Some(chunk_kv),
                 ..ServiceExtra::default()

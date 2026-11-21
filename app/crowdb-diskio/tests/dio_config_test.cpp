@@ -98,6 +98,7 @@ instance_id = 10
 rack_id = 11
 disk_group_id = 12
 sync_interval_ms = 900
+registration_ttl_ms = 2700
 auto_discover_disks = true
 
 [metrics]
@@ -133,6 +134,7 @@ zone_capacity = 4096
     EXPECT_EQ(config.rack_id, 11U);
     EXPECT_EQ(config.dg_id, 12U);
     EXPECT_EQ(config.sync_interval_ms, 900U);
+    EXPECT_EQ(config.registration_ttl_ms, 2700U);
     EXPECT_TRUE(config.auto_discover_disks);
     EXPECT_EQ(config.metrics_log_dir, "/var/log/crowdb");
     EXPECT_EQ(config.metrics_interval_secs, 13U);
@@ -156,6 +158,41 @@ TEST(DioConfigTest, RejectsPoliciesBeyondSharedRecoveryBounds)
     EXPECT_FALSE(config.validate(error));
     config.max_write_request_age_ms = 100;
     config.max_clock_skew_ms        = 0;
+    EXPECT_TRUE(config.validate(error)) << error;
+}
+
+// A registration must outlive one heartbeat that was not written.
+TEST(DioConfigTest, RejectsRegistrationTtlWithinOneSyncInterval)
+{
+    DioConfig   config;
+    std::string error;
+    EXPECT_EQ(config.sync_interval_ms, 5000U);
+    EXPECT_EQ(config.registration_ttl_ms, 20000U);
+    EXPECT_TRUE(config.validate(error)) << error;
+    config.sync_interval_ms    = 2000;
+    config.registration_ttl_ms = 6000;
+    EXPECT_TRUE(config.validate(error)) << error;
+    config.registration_ttl_ms = 2000;
+    EXPECT_FALSE(config.validate(error));
+    EXPECT_EQ(error, "group0.registration_ttl_ms must exceed a positive group0.sync_interval_ms");
+    config.sync_interval_ms = 0;
+    EXPECT_FALSE(config.validate(error));
+}
+
+TEST(DioConfigTest, ParsesRegistrationTimingFromCommandLine)
+{
+    char        program[] = "crowdb-diskio";
+    char        sync[]    = "--sync-interval-ms";
+    char        sync_ms[] = "200";
+    char        ttl[]     = "--registration-ttl-ms";
+    char        ttl_ms[]  = "10000";
+    char       *argv[]    = {program, sync, sync_ms, ttl, ttl_ms};
+    DioConfig   config;
+    std::string error;
+
+    ASSERT_TRUE(DioConfig::parse_args(5, argv, config, error)) << error;
+    EXPECT_EQ(config.sync_interval_ms, 200U);
+    EXPECT_EQ(config.registration_ttl_ms, 10000U);
     EXPECT_TRUE(config.validate(error)) << error;
 }
 

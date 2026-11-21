@@ -547,6 +547,126 @@ async fn chunk_partition_snapshot_rebuilds_after_writer_close_without_reopening_
     host.drain_pin_releases().await;
 }
 
+/// A split of the bootstrap partition at `m`, entered into parent preparation.
+fn live_split_transition(bootstrap: &BootstrapPartitionConfig) -> crowdb_protocol::chunk_kv::SplitTransition {
+    use crowdb_protocol::chunk_kv::{
+        KeyRange, OwnerDescriptor, PartitionArtifact, SplitChildAssignment, SplitPhase, SplitTransition,
+    };
+    let owner = OwnerDescriptor {
+        instance_id: 71,
+        rpc_endpoint: "127.0.0.1:1".into(),
+    };
+    let parent_artifact = PartitionArtifact {
+        tree_id: bootstrap.tree_id,
+        stream_name: bootstrap.stream_name,
+        tail_overlay: None,
+    };
+    SplitTransition {
+        transition_id: Id128 { high: 5, low: 6 },
+        parent_id: bootstrap.partition_id,
+        parent_range: KeyRange {
+            start: Vec::new(),
+            end: None,
+        },
+        parent_owner: owner.clone(),
+        parent_epoch: 1,
+        parent_artifact: parent_artifact.clone(),
+        retained_parent_artifact: parent_artifact,
+        parent_next_epoch: 2,
+        split_key: b"m".to_vec(),
+        child: SplitChildAssignment {
+            partition_id: Id128 { high: 17, low: 19 },
+            range: KeyRange {
+                start: b"m".to_vec(),
+                end: None,
+            },
+            owner,
+            owner_epoch: 1,
+            artifact: PartitionArtifact {
+                tree_id: 43,
+                stream_name: StreamName { high: 19, low: 21 },
+                tail_overlay: None,
+            },
+        },
+        planned_at_ms: 0,
+        phase: SplitPhase::ParentPreparing,
+        handoff_proof: None,
+        readiness_proof: None,
+        failure: None,
+    }
+}
+
+/// A partition is split while it serves. The child is built by this process
+/// and gets no request afterwards: its Tree storage is still collected, which
+/// requires the child's writer to have recorded its completed recovery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn child_of_a_live_split_collects_its_tree_storage_without_a_restart() {
+    use crowdb_chunk_kv::TransitionId;
+    use crowdb_chunk_kv_server::Group0ControlStore;
+
+    let stack = TestRuntimeStack::start().await;
+    let host = storage(&stack.cluster, &stack.io, &stack.process).await;
+    let bootstrap = BootstrapPartitionConfig {
+        partition_id: Id128 { high: 17, low: 18 },
+        tree_id: 42,
+        stream_name: StreamName { high: 19, low: 20 },
+        owner_epoch: 1,
+        metadata_group_id: 1,
+    };
+    let parent = host.bootstrap_partition(&bootstrap).await.unwrap();
+    parent.activate_recovered(1).unwrap();
+    for (sequence, key) in [(1, b"a"), (2, b"z")] {
+        parent
+            .mutate(
+                1,
+                RequestId {
+                    client_high: 99,
+                    client_low: 1,
+                    client_sequence: sequence,
+                },
+                MutationOperation::Put {
+                    key: key.to_vec(),
+                    value: vec![b'v'; 20_000],
+                },
+            )
+            .await
+            .unwrap();
+    }
+    parent.checkpoint(1).await.unwrap();
+
+    let transition = live_split_transition(&bootstrap);
+    Group0ControlStore::from_client(stack.cluster.make_crowdb_client())
+        .persist_split_transition(&transition, 0)
+        .await
+        .unwrap();
+
+    let prepared = host.prepare_split(&parent, &transition, 8).await.unwrap();
+    let artifact = prepared.artifact.clone();
+    let child = prepared.child.open_warmed(PartitionConfig::default()).unwrap();
+    parent.complete_local_split_handoff(&artifact).await.unwrap();
+    let pin = TransitionId { high: 5, low: 6 };
+    parent.release_generation_pin(pin).await.unwrap();
+    child.release_generation_pin(pin).await.unwrap();
+    assert_eq!(
+        child.get(1, b"z", None).await.unwrap().unwrap().value,
+        vec![b'v'; 20_000]
+    );
+
+    for _ in 0..64 {
+        if !child.maintain_serving_metadata(1).await.unwrap() {
+            break;
+        }
+    }
+
+    let retained = parent.split_ingress().unwrap().retained_parent();
+    child.suspend_for_shutdown(1).await.unwrap();
+    retained.suspend_for_shutdown(2).await.unwrap();
+    tokio::task::spawn_blocking(move || drop((child, retained, parent)))
+        .await
+        .unwrap();
+    host.drain_pin_releases().await;
+}
+
 #[test]
 fn diskio_fixture_only_acknowledges_valid_fixed_read_ages() {
     use common::diskio_stub::checked_read_age;

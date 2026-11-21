@@ -132,6 +132,7 @@ impl TestDynamicOwners {
                     instance_id: owner,
                     rpc_endpoint: format!("127.0.0.1:{}", 17000 + owner),
                     last_heartbeat_ms: heartbeat,
+                    ttl_ms: 15_000,
                     extra: None,
                 },
             )])

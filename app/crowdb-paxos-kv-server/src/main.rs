@@ -144,6 +144,17 @@ async fn main() {
     args.apply_config_overrides(&mut config)
         .unwrap_or_else(|e| panic!("invalid config after CLI overrides: {e}"));
 
+    let keepalive_timing = (args.keepalive_interval > 0).then(|| {
+        crowdb_paxos_kv_server::background::keepalive::KeepAliveTiming::new(
+            std::time::Duration::from_secs(args.keepalive_interval),
+            std::time::Duration::from_secs(args.keepalive_retry_interval),
+            std::time::Duration::from_secs(args.keepalive_ttl),
+            std::time::Duration::from_millis(
+                config.election.lease_duration_ms + config.election.election_max_ms,
+            ),
+        )
+        .unwrap_or_else(|error| panic!("invalid keep-alive timing: {error}"))
+    });
     let service_identity = (args.keepalive_interval > 0).then(|| {
         crowdb_paxos_kv_server::background::identity::load_or_create(
             &config.config_root,
@@ -343,7 +354,7 @@ async fn main() {
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default(),
-                args.keepalive_interval,
+                keepalive_timing.expect("a registered server has keep-alive timing"),
             ),
         )
     } else {

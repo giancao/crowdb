@@ -93,7 +93,6 @@ impl TestSetup {
             kv_client_rpc_workers: self.kv_client_rpc_workers,
             free_batch_enabled: self.free_batch.then_some(true),
             free_flush_max_batch: self.free_flush_max_batch,
-            keepalive_interval_secs: None,
         }
     }
     pub fn chunk(&self) -> LocalChunkdbDeployConfig {

@@ -20,6 +20,53 @@ fn rpc_workers_defaults_and_validates() {
     );
 }
 
+/// A registration must outlive one heartbeat that was not written: its TTL
+/// exceeds the keep-alive interval plus the retry interval.
+#[test]
+fn keepalive_ttl_must_exceed_one_missed_heartbeat() {
+    let mut config = ChunkdbConfig::default();
+    assert_eq!(
+        (
+            config.server.keepalive_interval_secs,
+            config.server.keepalive_retry_interval_secs,
+            config.server.keepalive_ttl_secs
+        ),
+        (10, 1, 20)
+    );
+    config.server.keepalive_interval_secs = 2;
+    config.server.keepalive_ttl_secs = 10;
+    config
+        .validate()
+        .expect("a two-second keep-alive with a ten-second TTL is valid");
+    config.server.keepalive_ttl_secs = 3;
+    assert!(config.validate().is_err());
+    config.server.keepalive_ttl_secs = 10;
+    config.server.keepalive_retry_interval_secs = 0;
+    assert!(config.validate().is_err());
+    // A disabled keep-alive writes no registration and has no TTL to check.
+    config.server.keepalive_interval_secs = 0;
+    config.validate().expect("a disabled keep-alive needs no TTL");
+}
+
+/// The domain monitor ticks on its own key, apart from the keep-alive
+/// interval, and no slower than its suspect threshold.
+#[test]
+fn ownership_monitor_tick_is_bounded_by_the_suspect_threshold() {
+    let mut config = ChunkdbConfig::default();
+    assert_eq!(config.server.ownership_monitor_tick_ms, 1_000);
+    config.server.keepalive_interval_secs = 10;
+    config
+        .validate()
+        .expect("the tick does not follow the keep-alive interval");
+    assert_eq!(config.server.ownership_monitor_tick_ms, 1_000);
+    for tick in [0, 10_001] {
+        config.server.ownership_monitor_tick_ms = tick;
+        assert!(config.validate().is_err(), "{tick}");
+    }
+    config.server.ownership_monitor_tick_ms = 10_000;
+    config.validate().unwrap();
+}
+
 #[test]
 fn tracked_config_file_loads_and_validates() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

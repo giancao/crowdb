@@ -1,0 +1,8 @@
+# Test timing for a DiskIO started by a node monitor, merged into the
+# configuration the console generates. A heartbeat that was not written is
+# tried again after one sync interval: the TTL exceeds two intervals plus the
+# five seconds Group 0 takes to elect a leader with the default election
+# settings.
+[group0]
+sync_interval_ms = 1000
+registration_ttl_ms = 10000

@@ -7,7 +7,10 @@ use crowdb_paxos_kv::cluster::{
 };
 use crowdb_paxos_kv::common::config::PaxosKvConfig;
 use crowdb_paxos_kv_client::{ClientConfig, GetOutcome, PaxosKvClient, ReadMode};
-use crowdb_paxos_kv_server::{background::keepalive::KeepAliveLoop, store_registry::PaxosKvStoreRegistry};
+use crowdb_paxos_kv_server::{
+    background::keepalive::{KeepAliveLoop, KeepAliveTiming},
+    store_registry::PaxosKvStoreRegistry,
+};
 use crowdb_protocol::common::KvServerIdentity;
 use std::{sync::Arc, time::Duration};
 
@@ -24,6 +27,18 @@ async fn delayed_topology(State(state): State<Arc<TestDelayedTopology>>) -> Json
         state.release.notified().await;
     }
     Json(serde_json::json!({"stores": [state.store.status()]}))
+}
+
+/// A heartbeat every `interval_secs`, retried after a second, live for five
+/// seconds longer; the groups of these tests elect a leader within a second.
+fn timing(interval_secs: u64) -> KeepAliveTiming {
+    KeepAliveTiming::new(
+        Duration::from_secs(interval_secs),
+        Duration::from_secs(1),
+        Duration::from_secs(interval_secs + 5),
+        Duration::from_secs(1),
+    )
+    .unwrap()
 }
 
 #[tokio::test]
@@ -58,7 +73,7 @@ async fn slow_registration_does_not_add_its_latency_to_the_first_heartbeat_inter
         &store.listen_addr().unwrap().to_string(),
         vec![management],
         String::new(),
-        1,
+        timing(1),
     );
     tokio::time::timeout(Duration::from_secs(1), delay.entered.notified())
         .await
@@ -126,7 +141,7 @@ async fn a_recovered_singleton_registers_its_current_address_with_unreachable_re
         "192.0.2.1:10100",
         vec!["http://127.0.0.1:1".into()],
         String::new(),
-        1,
+        timing(1),
     );
     let client = PaxosKvClient::new(ClientConfig::new(vec![current.clone()]));
     client.seed_leader(0, 0, store.listen_addr().unwrap().to_string());
@@ -193,7 +208,7 @@ async fn a_heartbeat_missed_while_registered_is_retried_well_before_the_next_int
         &store.listen_addr().unwrap().to_string(),
         Vec::new(),
         String::new(),
-        INTERVAL_SECS,
+        timing(INTERVAL_SECS),
     );
     let client = PaxosKvClient::new(ClientConfig::new(Vec::new()));
     client.seed_leader(0, 0, store.listen_addr().unwrap().to_string());
@@ -237,4 +252,18 @@ async fn a_heartbeat_missed_while_registered_is_retried_well_before_the_next_int
     keepalive.stop().await;
     http.abort();
     store.shutdown(Duration::from_secs(1)).await;
+}
+
+#[test]
+fn a_ttl_that_a_heartbeat_missed_during_an_election_outlives_is_refused() {
+    let seconds = Duration::from_secs;
+    // The default election: a three-second lease and a timeout of up to two.
+    let election = seconds(5);
+    assert!(KeepAliveTiming::new(seconds(10), seconds(1), seconds(20), election).is_ok());
+    assert!(KeepAliveTiming::new(seconds(2), seconds(1), seconds(10), election).is_ok());
+    assert!(KeepAliveTiming::new(seconds(10), seconds(1), seconds(15), election).is_err());
+    assert!(KeepAliveTiming::new(seconds(2), seconds(1), seconds(6), election).is_err());
+    assert!(KeepAliveTiming::new(seconds(2), seconds(1), seconds(8), election).is_err());
+    assert!(KeepAliveTiming::new(seconds(10), seconds(1), seconds(11), seconds(0)).is_err());
+    assert!(KeepAliveTiming::new(seconds(0), seconds(1), seconds(20), election).is_err());
 }

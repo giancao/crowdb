@@ -3,7 +3,8 @@
 
 //! Production chunk-stream dependency assembly.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 
 use crowdb_chunk_client::{ChunkIoClient, ChunkIoClientConfig, ChunkReadPolicy, SmallWritePolicy};
 use crowdb_chunk_kv::{
@@ -64,6 +65,10 @@ pub struct ChunkKvStorage {
     tree_chunk_capacity_bytes: u64,
     metadata_store_id: u64,
     owner_process: arc_swap::ArcSwapOption<crowdb_paxos_kv_client::StreamProcessAuthority>,
+    /// Root catalog writers of the split children this process built, by
+    /// tree id. A child's page store keeps its writer alive; the entry of a
+    /// child that was dropped goes with the next registration.
+    split_child_catalogs: arc_swap::ArcSwap<HashMap<u64, Weak<KvRootCatalogStore>>>,
 }
 
 struct TreeStorageOptions {
@@ -244,6 +249,7 @@ impl ChunkKvStorage {
             tree_chunk_capacity_bytes: tree.chunk_capacity_bytes,
             metadata_store_id,
             owner_process: arc_swap::ArcSwapOption::empty(),
+            split_child_catalogs: arc_swap::ArcSwap::from_pointee(HashMap::new()),
         })
     }
 
@@ -663,7 +669,30 @@ impl ChunkKvStorage {
             .await
             .map_err(|error| storage_plan_error(&error.to_string()))?;
         validate_prepared_split(transition, &prepared.artifact)?;
+        self.complete_split_child(&prepared.artifact.child).await;
         Ok(prepared)
+    }
+
+    /// Records the completed recovery of a split child this process built,
+    /// so its Tree storage is collected before the process restarts. The
+    /// handoff is committed by now and a failure does not fail the split:
+    /// the writer keeps the receipt and records it with its next root.
+    async fn complete_split_child(&self, child: &crowdb_chunk_kv::PreparedSplitWriterArtifact) {
+        let Some(catalog) = self
+            .split_child_catalogs
+            .load()
+            .get(&child.tree_id)
+            .and_then(Weak::upgrade)
+        else {
+            tracing::warn!(
+                tree_id = child.tree_id,
+                "split child has no root catalog writer to record its recovery"
+            );
+            return;
+        };
+        if let Err(error) = catalog.complete_split_handoff(child).await {
+            tracing::warn!(tree_id = child.tree_id, %error, "split child recovery was not recorded");
+        }
     }
 
     /// Pins a live source checkpoint and registers the target WAL identity.
@@ -752,8 +781,8 @@ impl ChunkKvStorage {
         let stream = self
             .open_or_create_stream(artifact.stream_name, partition_id, owner_epoch, metadata_group_id)
             .await?;
-        let page_store = self
-            .open_durable_tree_page_store(
+        let (page_store, catalog) = self
+            .open_durable_tree(
                 ChunkRuntimeOptions {
                     tree_id: artifact.tree_id,
                     owner_epoch,
@@ -766,6 +795,15 @@ impl ChunkKvStorage {
             )
             .await
             .map_err(|error| storage_plan_error(&error.to_string()))?;
+        self.split_child_catalogs.rcu(|current| {
+            let mut next: HashMap<_, _> = current
+                .iter()
+                .filter(|(_, writer)| writer.strong_count() != 0)
+                .map(|(tree_id, writer)| (*tree_id, Weak::clone(writer)))
+                .collect();
+            next.insert(artifact.tree_id, Arc::downgrade(&catalog));
+            Arc::new(next)
+        });
         Ok(SplitWriterTarget {
             tree_id: artifact.tree_id,
             tree_config: crowdb_tree_ffi::Config {

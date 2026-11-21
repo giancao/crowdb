@@ -82,7 +82,7 @@ class DiskioDiscoveryCluster(DiskioCluster):
             "server", "diskio", "--port", "7200", "--bind", address,
             "--dummy-disk", self.backend, "--kv-seeds", self.origins[0],
             "--instance-id", "999", "--rack-id", "1", "--node-id", "10",
-            "--dg-id", "100", "--sync-interval-ms", "200", "--auto-discover-disks",
+            "--dg-id", "100", "--sync-interval-ms", "200", "--registration-ttl-ms", "10000", "--auto-discover-disks",
             "--log-dir", "/opt/crowdb/data/log/diskio",
             "--fault-error-rate", str(fault_rate),
             *(("--fault-latency", latency) if latency else ())), address, running=running)

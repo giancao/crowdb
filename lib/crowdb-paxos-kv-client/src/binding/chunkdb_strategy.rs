@@ -233,6 +233,7 @@ mod tests {
                 instance_id: id,
                 rpc_endpoint: endpoint.to_string(),
                 last_heartbeat_ms: 0,
+                ttl_ms: 15_000,
                 extra: None,
             },
         )

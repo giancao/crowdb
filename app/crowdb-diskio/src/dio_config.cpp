@@ -311,6 +311,9 @@ bool DioConfig::parse_args(int argc, char *argv[], DioConfig &out, std::string &
         else if (arg == "--sync-interval-ms" && i + 1 < argc) {
             out.sync_interval_ms = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         }
+        else if (arg == "--registration-ttl-ms" && i + 1 < argc) {
+            out.registration_ttl_ms = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        }
         else if (arg == "--auto-discover-disks") {
             out.auto_discover_disks = true;
         }
@@ -336,7 +339,7 @@ bool DioConfig::parse_args(int argc, char *argv[], DioConfig &out, std::string &
                         "  (hex_id = high:low or just low, both hex) "
                         "[--kv-seeds <url1>,<url2>...] "
                         "[--instance-id N] [--rack-id N] [--dg-id N] "
-                        "[--sync-interval-ms N] [--auto-discover-disks] "
+                        "[--sync-interval-ms N] [--registration-ttl-ms N] [--auto-discover-disks] "
                         "[--metrics-interval N] [--log-dir <dir>]\n"
                         "  Engine is auto-detected: uring if available, blocking otherwise.\n"
                         "  Empty path in --disk creates a dummy disk (null or mem).\n"
@@ -364,6 +367,10 @@ bool DioConfig::validate(std::string &err) const
     }
     if (rpc_workers == 0) {
         err = "rpc_workers must be > 0";
+        return false;
+    }
+    if (sync_interval_ms == 0 || registration_ttl_ms <= sync_interval_ms) {
+        err = "group0.registration_ttl_ms must exceed a positive group0.sync_interval_ms";
         return false;
     }
     if (sq_entries == 0) {

@@ -51,9 +51,7 @@ pub(super) fn deadlines(
                 continue;
             }
             let deadline = if extra.owned_dg_ids.contains(&group.dg_id) {
-                instance
-                    .last_heartbeat_ms
-                    .saturating_add(crowdb_paxos_kv_client::SERVICE_INSTANCE_TTL_MS)
+                instance.last_heartbeat_ms.saturating_add(instance.ttl_ms)
             } else {
                 0
             };

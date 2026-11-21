@@ -130,8 +130,20 @@ impl Default for StorageDefaults {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HeartbeatConfig {
-    /// dynamic: heartbeat interval in seconds (default: 10).
+    /// dynamic: heartbeat interval in seconds (default: 10). Capped at five
+    /// seconds, it is also the tick of the disk-group ownership monitor.
     pub interval_secs: u32,
+    /// dynamic: seconds until the next attempt after a heartbeat that was
+    /// not written (default: 1).
+    pub retry_interval_secs: u32,
+    /// static: seconds readers count this instance as live after a
+    /// heartbeat; written into its registration (default: 20). Must exceed
+    /// `interval_secs + retry_interval_secs`, so that one heartbeat that was
+    /// not written is retried before the registration expires. To stay live
+    /// across a Group 0 election it must also cover the election time of
+    /// Group 0, five seconds with the default lease and election timeout;
+    /// that part depends on the KV servers and is not checked here.
+    pub ttl_secs: u32,
     /// dynamic: missed heartbeats before entering degraded mode (default: 3).
     pub miss_threshold: u32,
     /// dynamic: duration in `TempFailure` before transitioning to
@@ -143,6 +155,8 @@ impl Default for HeartbeatConfig {
     fn default() -> Self {
         Self {
             interval_secs: 10,
+            retry_interval_secs: 1,
+            ttl_secs: 20,
             miss_threshold: 3,
             temp_failure_timeout_secs: 900,
         }
@@ -186,12 +200,18 @@ impl Default for ReportingConfig {
 /// Watch/notify configuration. When enabled, diskdb subscribes to
 /// group-0 prefixes and the keepalive timer serves as a safety-net
 /// poller at `sync.sync_interval_secs`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NotifyConfig {
-    /// static: enable watch/notify (default: false). When true,
+    /// static: enable watch/notify (default: true). When true,
     /// diskdb subscribes to group-0 prefixes and the keepalive timer
     /// serves as a safety-net poller at `sync.sync_interval_secs`.
     pub notify_enabled: bool,
+}
+
+impl Default for NotifyConfig {
+    fn default() -> Self {
+        Self { notify_enabled: true }
+    }
 }
 
 /// Free batch flush + snapshot compaction + recovery configuration.
@@ -475,6 +495,17 @@ pub fn validate(config: &DdbConfig) -> Result<(), String> {
     }
     if config.heartbeat.interval_secs == 0 {
         return Err("heartbeat.interval_secs must be > 0".to_string());
+    }
+    if config.heartbeat.retry_interval_secs == 0 {
+        return Err("heartbeat.retry_interval_secs must be > 0".to_string());
+    }
+    if u64::from(config.heartbeat.ttl_secs)
+        <= u64::from(config.heartbeat.interval_secs) + u64::from(config.heartbeat.retry_interval_secs)
+    {
+        return Err(
+            "heartbeat.ttl_secs must exceed heartbeat.interval_secs + heartbeat.retry_interval_secs"
+                .to_string(),
+        );
     }
     if config.heartbeat.miss_threshold == 0 {
         return Err("heartbeat.miss_threshold must be > 0".to_string());

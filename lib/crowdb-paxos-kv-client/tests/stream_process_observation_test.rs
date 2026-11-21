@@ -21,7 +21,7 @@ async fn replaced_boot_cannot_overwrite_or_withdraw_its_successor_observation() 
         ..ChunkKvExtra::default()
     };
     client
-        .publish_chunk_kv_observation(first.identity, "first", &observation, 1_001)
+        .publish_chunk_kv_observation(first.identity, "first", &observation, 1_001, 15_000)
         .await
         .unwrap();
     let second = client
@@ -30,7 +30,7 @@ async fn replaced_boot_cannot_overwrite_or_withdraw_its_successor_observation() 
         .unwrap();
     observation.process_epoch = second.identity.process_epoch;
     client
-        .publish_chunk_kv_observation(second.identity, "second", &observation, 1_003)
+        .publish_chunk_kv_observation(second.identity, "second", &observation, 1_003, 15_000)
         .await
         .unwrap();
     let path = InstanceKey {
@@ -46,7 +46,7 @@ async fn replaced_boot_cannot_overwrite_or_withdraw_its_successor_observation() 
     observation.process_epoch = 1;
     assert!(matches!(
         client
-            .publish_chunk_kv_observation(first.identity, "stale", &observation, 1_004)
+            .publish_chunk_kv_observation(first.identity, "stale", &observation, 1_004, 15_000)
             .await,
         Err(StreamProcessLeaseError::Replaced)
     ));
@@ -104,14 +104,14 @@ async fn expiry_and_wrong_observation_epoch_cannot_publish_discovery() {
     };
     assert!(matches!(
         client
-            .publish_chunk_kv_observation(lease.identity, "wrong", &observation, 1_001)
+            .publish_chunk_kv_observation(lease.identity, "wrong", &observation, 1_001, 15_000)
             .await,
         Err(StreamProcessLeaseError::Invalid(_))
     ));
     observation.process_epoch = 1;
     assert!(matches!(
         client
-            .publish_chunk_kv_observation(lease.identity, "expired", &observation, 1_100)
+            .publish_chunk_kv_observation(lease.identity, "expired", &observation, 1_100, 15_000)
             .await,
         Err(StreamProcessLeaseError::Expired)
     ));
@@ -163,7 +163,7 @@ async fn exercise_inflight_lease_update(renewal_first: bool) {
             updating.renew(lease.identity, 1_001, 10_000).await.map(|_| ())
         } else {
             updating
-                .publish_chunk_kv_observation(lease.identity, "live", &first_observation, 1_001)
+                .publish_chunk_kv_observation(lease.identity, "live", &first_observation, 1_001, 15_000)
                 .await
         }
     });
@@ -182,7 +182,7 @@ async fn exercise_inflight_lease_update(renewal_first: bool) {
     let second = async {
         if renewal_first {
             client
-                .publish_chunk_kv_observation(lease.identity, "live", &observation, 1_002)
+                .publish_chunk_kv_observation(lease.identity, "live", &observation, 1_002, 15_000)
                 .await
         } else {
             client.renew(lease.identity, 1_002, 10_000).await.map(|_| ())

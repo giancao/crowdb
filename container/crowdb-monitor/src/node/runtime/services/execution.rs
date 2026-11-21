@@ -51,7 +51,8 @@ async fn execute_with_readiness(
     wait_initial_ready: bool,
 ) -> Result<Value> {
     validate(&intent)?;
-    super::policy::validate(&profile.paths.data_root, &intent)?;
+    let configuration = super::composition::compose(profile, &intent)?;
+    super::policy::validate(&profile.paths.data_root, &intent, &configuration)?;
     let binding: NodeBinding =
         durable::read(&profile.paths.data_root.join("node-binding.json"))?.ok_or("node is unbound")?;
     if binding.node_id != intent.node_id || binding.bootstrap.cluster_id != intent.cluster_id {
@@ -115,8 +116,8 @@ async fn execute_with_readiness(
             processes,
             &binding,
             &intent,
+            &configuration,
             process_id,
-            &directory,
             wait_initial_ready,
         )
         .await
@@ -193,8 +194,8 @@ async fn apply(
     processes: &mut ProcessManager,
     binding: &NodeBinding,
     intent: &NodeServiceIntent,
+    configuration: &str,
     process_id: &str,
-    directory: &std::path::Path,
     wait_initial_ready: bool,
 ) -> Result<Option<u32>> {
     // Fence the admitted operation immediately before disrupting its service.
@@ -218,8 +219,13 @@ async fn apply(
             let mut service = service(profile, &intent.kind)?;
             let physical_host = service.env.get("CROWDB_PHYSICAL_HOST_ID").cloned();
             service.id.clone_from(&intent.service_id);
-            let config = directory.join("service.toml");
-            durable::write_bytes(&config, intent.configuration.as_bytes())?;
+            let config = profile
+                .paths
+                .data_root
+                .join("services")
+                .join(&intent.service_id)
+                .join("service.toml");
+            durable::write_bytes(&config, configuration.as_bytes())?;
             service.args = vec!["--config".into(), config.to_string_lossy().into_owned()];
             service.env = intent.environment.clone();
             if let Some(host) = physical_host {

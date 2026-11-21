@@ -392,7 +392,6 @@ pub struct LocalDiskdbDeployConfig {
     pub kv_client_rpc_workers: Option<u32>,
     pub free_batch_enabled: Option<bool>,
     pub free_flush_max_batch: Option<u32>,
-    pub keepalive_interval_secs: Option<u32>,
 }
 
 /// Summary of `ChunkDB` instances attached to a local deployment.
@@ -1080,7 +1079,6 @@ async fn deploy_diskdb_instances(
                 rpc_workers: config.rpc_workers,
                 kv_connections: config.kv_connections,
                 kv_client_rpc_workers: config.kv_client_rpc_workers,
-                keepalive_interval_secs: config.keepalive_interval_secs,
                 free_batch_enabled: config.free_batch_enabled,
                 free_flush_max_batch: config.free_flush_max_batch,
                 http_port: ports.http[index],

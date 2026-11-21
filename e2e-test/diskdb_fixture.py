@@ -43,6 +43,7 @@ group0_group_id = 0
 sync_interval_secs = 2
 [heartbeat]
 interval_secs = 2
+ttl_secs = 10
 miss_threshold = 3
 temp_failure_timeout_secs = 900
 [reporting]

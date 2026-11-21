@@ -132,6 +132,7 @@ impl ServiceRegistryClient {
             instance_id: instance,
             rpc_endpoint: endpoint.into(),
             last_heartbeat_ms: now_ms(),
+            ttl_ms: self.registration_ttl_ms,
             extra: Some(ServiceExtra {
                 diskdb: Some(DiskdbExtra {
                     diskio_scope: None,

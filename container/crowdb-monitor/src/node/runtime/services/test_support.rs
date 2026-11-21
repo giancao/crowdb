@@ -104,6 +104,14 @@ impl NodeServiceForTests {
         super::stop_unhealthy(&self.profile, &mut self.processes, intent).await
     }
 
+    /// The configuration `intent` would start its service with.
+    ///
+    /// # Errors
+    /// Rejects a malformed override and one that changes a committed key.
+    pub fn compose_for_tests(profile: &DeploymentProfile, intent: &NodeServiceIntent) -> Result<String> {
+        super::composition::compose(profile, intent)
+    }
+
     /// # Errors
     /// Propagates production authority, process and readiness errors.
     pub async fn execute_for_tests(&mut self, intent: NodeServiceIntent) -> Result<Value> {

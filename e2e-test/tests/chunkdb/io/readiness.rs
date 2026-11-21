@@ -55,6 +55,7 @@ fn observations(heartbeat_ms: u64) -> Vec<(u64, InstanceValue)> {
                     instance_id: id,
                     rpc_endpoint: format!("10.20.30.{}:7200", offset + 7),
                     last_heartbeat_ms: heartbeat_ms,
+                    ttl_ms: 15_000,
                     extra: Some(ServiceExtra {
                         diskdb: Some(DiskdbExtra {
                             owned_dg_ids: vec![1000 + offset],

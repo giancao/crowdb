@@ -67,6 +67,7 @@ async fn instance(control: &Group0ControlPlane, id: u64, heartbeat: u64) {
                     instance_id: id,
                     rpc_endpoint: format!("127.0.0.1:{}", 17000 + id),
                     last_heartbeat_ms: heartbeat,
+                    ttl_ms: 15_000,
                     extra: None,
                 })
                 .unwrap(),

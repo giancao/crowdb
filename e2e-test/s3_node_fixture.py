@@ -71,7 +71,8 @@ rpc_listen_addr = "{address}:7102"
 instance_id = "{10001 + logical}"
 kv_server_mgmt_seeds = {json.dumps(self.origins)}
 [heartbeat]
-interval_secs = 1
+interval_secs = 2
+ttl_secs = 10
 '''
         self.launch_service(index, ("server", "diskdb", "--config", "/opt/crowdb/etc/e2e-service.toml",
                                    "--log-dir", "/opt/crowdb/data/log/diskdb", "--log"), config,
@@ -92,10 +93,9 @@ rpc_listen_addr = "{address}:7302"
 instance_id = "{20000 + logical}"
 kv_server_mgmt_seeds = {json.dumps(self.origins)}
 keepalive_interval_secs = 1
+keepalive_ttl_secs = 10
 [topology]
 refresh_interval_secs = 1
-[range_guard]
-allow_all_when_empty = false
 [placement]
 mode = "protected"
 allow_unsafe_ec = false
@@ -121,7 +121,7 @@ allow_degraded_failure_domains = false
             "--disk", f"{logical + 1:x}:/opt/crowdb/data/disk.dat:{capacity}",
             "--kv-seeds", ",".join(self.origins), "--instance-id", str(11001 + logical),
             "--rack-id", str(logical + 1), "--node-id", str(logical + 1),
-            "--dg-id", str(logical + 1), "--sync-interval-ms", "200", "--auto-discover-disks",
+            "--dg-id", str(logical + 1), "--sync-interval-ms", "200", "--registration-ttl-ms", "10000", "--auto-discover-disks",
             "--log-dir", "/opt/crowdb/data/log/diskio"), preserve_network=True, data=data)
         wait(lambda: socket.create_connection((address, 7200), timeout=1).close() or True,
              bool, "three-node DiskIO endpoint", seconds=scaled_timeout(90))

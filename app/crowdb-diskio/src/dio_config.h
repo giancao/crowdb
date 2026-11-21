@@ -68,11 +68,18 @@ struct DioConfig
     // Group-0 sync (optional). When kv_seeds is non-empty, diskio
     // connects to group-0, fetches its disk list, and heartbeats.
     std::vector<std::string> kv_seeds;
-    uint64_t                 instance_id         = 0;
-    uint64_t                 rack_id             = 0;
-    uint64_t                 dg_id               = 0;
-    uint32_t                 sync_interval_ms    = 5000; // keepalive period
-    bool                     auto_discover_disks = false;
+    uint64_t                 instance_id      = 0;
+    uint64_t                 rack_id          = 0;
+    uint64_t                 dg_id            = 0;
+    uint32_t                 sync_interval_ms = 5000; // keepalive period
+    // How long readers count this instance as live after a heartbeat; written
+    // into its registration. Must exceed sync_interval_ms, the interval at
+    // which a heartbeat that was not written is tried again. To stay live
+    // across a Group 0 election it must also cover two intervals plus the
+    // election time of Group 0, five seconds with the default lease and
+    // election timeout; that part depends on the KV servers and is not checked.
+    uint32_t registration_ttl_ms = 20000;
+    bool     auto_discover_disks = true;
 
     // Metrics logging. When metrics_interval_secs > 0, system metrics
     // (CPU, RSS, TCP, DRAM BW) are flushed to a log file every interval.

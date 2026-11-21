@@ -12,6 +12,29 @@ fn config_validate_accepts_default() {
     validate(&config).expect("default config should be valid");
 }
 
+/// A registration must outlive one heartbeat that was not written: its TTL
+/// exceeds the heartbeat interval plus the retry interval.
+#[test]
+fn config_validate_requires_a_ttl_beyond_one_missed_heartbeat() {
+    let mut config = DdbConfig::default();
+    assert_eq!(
+        (
+            config.heartbeat.interval_secs,
+            config.heartbeat.retry_interval_secs,
+            config.heartbeat.ttl_secs
+        ),
+        (10, 1, 20)
+    );
+    config.heartbeat.interval_secs = 2;
+    config.heartbeat.ttl_secs = 10;
+    validate(&config).expect("a two-second heartbeat with a ten-second TTL is valid");
+    config.heartbeat.ttl_secs = 3;
+    assert!(validate(&config).is_err());
+    config.heartbeat.ttl_secs = 10;
+    config.heartbeat.retry_interval_secs = 0;
+    assert!(validate(&config).is_err());
+}
+
 #[test]
 fn config_validate_rejects_non_power_of_two_block_size() {
     let mut config = DdbConfig::default();

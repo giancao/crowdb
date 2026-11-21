@@ -114,6 +114,7 @@ async fn heartbeats_joins_and_absent_owners_never_reassign_slots() {
                     instance_id,
                     rpc_endpoint: format!("127.0.0.1:{}", 17000 + instance_id),
                     last_heartbeat_ms: heartbeat,
+                    ttl_ms: 15_000,
                     extra: None,
                 },
             )])

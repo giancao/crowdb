@@ -21,7 +21,7 @@ test('native capacity: disk-group CRUD and explicit owner binding use mounted st
       .replicas.filter((replica: { role: string }) => replica.role === 'leader').length,
     { timeout: 10_000, intervals: [100] }).toBe(1);
   }
-  const deployed = await request.post('/api/nodes/1/diskdb/deploy', { data: { rpc_port: 7100, keepalive_interval_secs: 1 } });
+  const deployed = await request.post('/api/nodes/1/diskdb/deploy', { data: { rpc_port: 7100 } });
   expect(deployed.ok(), await deployed.text()).toBe(true);
   let instance = '';
   await expect.poll(async () => {

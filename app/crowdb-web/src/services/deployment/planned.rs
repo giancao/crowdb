@@ -160,10 +160,6 @@ async fn build(
         }
         choices["kind"] = public_name;
         choices["instance_id"] = json!(node.id);
-        choices
-            .as_object_mut()
-            .expect("default service choices")
-            .remove("keepalive_interval_secs");
         if selected.kind != SetupServiceKind::Chunkdb {
             choices
                 .as_object_mut()

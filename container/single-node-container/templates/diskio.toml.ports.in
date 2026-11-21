@@ -16,6 +16,7 @@ instance_id = {{node.0.id}}
 rack_id = {{node.0.rack_id}}
 disk_group_id = 101
 sync_interval_ms = 5000
+registration_ttl_ms = 20000
 auto_discover_disks = false
 
 [metrics]

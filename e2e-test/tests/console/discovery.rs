@@ -89,7 +89,7 @@ async fn chunk_kv_raw_observation_preserves_load_and_partition_state() {
         .await
         .unwrap();
     lease_client
-        .publish_chunk_kv_observation(lease.identity, "127.0.0.1:15507", &payload, now)
+        .publish_chunk_kv_observation(lease.identity, "127.0.0.1:15507", &payload, now, 15_000)
         .await
         .expect("register chunk KV");
 
@@ -267,6 +267,7 @@ async fn expired_instance_filtered() {
         instance_id: 1,
         rpc_endpoint: "127.0.0.1:11001".into(),
         last_heartbeat_ms: 0,
+        ttl_ms: 15_000,
         extra: Some(ServiceExtra {
             diskdb: Some(DiskdbExtra {
                 rack_id: None,

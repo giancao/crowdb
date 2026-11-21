@@ -174,7 +174,8 @@ async fn main() {
     let refresh_hw = HardwareClient::from_shared(Arc::clone(&kv));
     let watch = WatchNotifyClient::from_shared(Arc::clone(&kv));
     let svc = ServiceRegistryClient::from_shared(Arc::clone(&kv));
-    let svc_keepalive = ServiceRegistryClient::from_shared(Arc::clone(&kv));
+    let svc_keepalive = ServiceRegistryClient::from_shared(Arc::clone(&kv))
+        .with_registration_ttl(Duration::from_secs(u64::from(config.server.keepalive_ttl_secs)));
 
     // Topology cache + refresh loop + notify handler.
     let cache = TopologyCache::new();
@@ -197,9 +198,7 @@ async fn main() {
             driver_version: if dynamic_ownership { 3 } else { 2 },
             capability_version: 1,
             heartbeat_interval_ms: if dynamic_ownership {
-                u64::from(config.server.keepalive_interval_secs)
-                    .saturating_mul(1_000)
-                    .max(1)
+                config.server.ownership_monitor_tick_ms
             } else {
                 5_000
             },
@@ -317,6 +316,7 @@ async fn main() {
         config.server.instance_id.as_deref(),
         &config.server.rpc_listen_addr,
         Duration::from_secs(u64::from(config.server.keepalive_interval_secs)),
+        Duration::from_secs(u64::from(config.server.keepalive_retry_interval_secs)),
         stop_rx.clone(),
         if dynamic_ownership {
             Some(Arc::clone(&prepared))
@@ -530,6 +530,7 @@ fn spawn_chunkdb_keepalive(
     instance_id_str: Option<&str>,
     listen_addr: &str,
     interval: Duration,
+    retry: Duration,
     mut stop: tokio::sync::watch::Receiver<bool>,
     prepared: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> Option<tokio::task::JoinHandle<()>> {
@@ -541,13 +542,16 @@ fn spawn_chunkdb_keepalive(
         } else {
             info!(instance_id, "chunkdb keep-alive: registered");
         }
-        let mut ticker = tokio::time::interval(interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // A heartbeat that was not written is tried again at the retry
+        // interval, before its registration expires.
+        let mut wait = interval;
         loop {
             tokio::select! {
-                _ = ticker.tick() => {
+                () = tokio::time::sleep(wait) => {
+                    wait = interval;
                     if let Err(e) = svc.heartbeat_chunkdb(instance_id, &rpc_endpoint).await {
                         warn!(error = %e, "chunkdb keep-alive: heartbeat failed");
+                        wait = retry;
                     }
                     if prepared.as_ref().is_some_and(|prepared| prepared.load(std::sync::atomic::Ordering::Acquire)) {
                         if let Err(error) = svc.register("chunkdb-epoch-v1",instance_id,&rpc_endpoint,&crowdb_protocol::common::ServiceExtra::default()).await {

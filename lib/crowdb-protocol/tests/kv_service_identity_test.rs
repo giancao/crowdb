@@ -10,6 +10,7 @@ fn kv_service_registration_keeps_node_identity_separate_from_instance_identity()
         instance_id: identity.instance_id,
         rpc_endpoint: "http://127.0.0.1:10000".into(),
         last_heartbeat_ms: 123,
+        ttl_ms: 15_000,
         extra: Some(ServiceExtra {
             kv_server: Some(KvServerExtra {
                 node_id: identity.node_id,

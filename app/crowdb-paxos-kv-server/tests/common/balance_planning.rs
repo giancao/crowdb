@@ -134,6 +134,7 @@ async fn put_chunk_kv_instance(control: &Group0ControlPlane, instance_id: u64, c
             instance_id,
             rpc_endpoint: format!("127.0.0.1:{}", 17_000 + instance_id),
             last_heartbeat_ms: u64::MAX,
+            ttl_ms: 15_000,
             extra: Some(ServiceExtra {
                 chunk_kv: Some(chunk_kv),
                 ..ServiceExtra::default()

@@ -44,6 +44,7 @@ rpc_listen_addr = "{address}:7302"
 instance_id = "{instance}"
 kv_server_mgmt_seeds = ["{self.origins[0]}"]
 keepalive_interval_secs = 1
+keepalive_ttl_secs = 10
 [topology]
 refresh_interval_secs = 1
 ''' + self.extra_config())
@@ -154,7 +155,7 @@ memory_bytes = {o["repair_memory_bytes"]}
                 "--fault-error-rate", str(self.fault_rate), "--kv-seeds", self.origins[0],
                 "--instance-id", str(8000 + offset), "--rack-id", str(100 + offset),
                 "--node-id", str(10 + offset), "--dg-id", str(1000 + offset),
-                "--sync-interval-ms", "200", "--auto-discover-disks",
+                "--sync-interval-ms", "200", "--registration-ttl-ms", "10000", "--auto-discover-disks",
                 "--log-dir", "/opt/crowdb/data/log/diskio"), address,
                 preserve_network=self.diskio_process_exit))
             endpoints.append({"node": index, "ip": address, "rpc_port": rpc_port,

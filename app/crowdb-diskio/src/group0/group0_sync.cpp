@@ -56,7 +56,7 @@ void Group0Sync::start()
         seeds.push_back(s.c_str());
     }
     hw_client_  = crowdb_hw_client_create(seeds.data(), seeds.size());
-    svc_client_ = crowdb_svc_client_create(seeds.data(), seeds.size());
+    svc_client_ = crowdb_svc_client_create(seeds.data(), seeds.size(), cfg_.registration_ttl_ms);
 
     if (hw_client_ == nullptr || svc_client_ == nullptr) {
         std::fprintf(stderr, "warning: failed to create group-0 clients, sync disabled\n");

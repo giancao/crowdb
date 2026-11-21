@@ -31,8 +31,6 @@ export function NodeSetupOptions({ choices, inventory, disabled, onChange }: Pro
         <fieldset disabled={!service.enabled} className="tw-space-y-2">{listeners(service).map(field => <Input key={field} label={`${serviceLabels[service.kind]} ${field.replace('_port', '').toUpperCase()} port`}
           inputMode="numeric" placeholder="Automatic" value={Number.isNaN(service.listeners[field]) ? '' : service.listeners[field] ?? ''}
           onChange={event => updateListener(index, field, event.target.value === '' ? undefined : Number(event.target.value))} />)}
-          {service.kind === 'diskdb' && <Input label="DiskDB heartbeat interval (seconds)" inputMode="numeric" placeholder="Service default"
-            value={service.listeners.keepalive_interval_secs ?? ''} onChange={event => updateListener(index, 'keepalive_interval_secs', event.target.value === '' ? undefined : Number(event.target.value))} />}
           {service.kind === 'chunkdb' && <Select label="ChunkDB ownership policy" value={service.listeners.dynamic_ownership == null ? 'default' : String(service.listeners.dynamic_ownership)}
             onChange={event => updateListener(index, 'dynamic_ownership', event.target.value === 'default' ? undefined : event.target.value === 'true')}>
             <option value="default">Cluster default</option><option value="false">Fixed</option><option value="true">Dynamic</option>

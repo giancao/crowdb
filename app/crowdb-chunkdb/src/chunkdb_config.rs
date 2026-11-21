@@ -171,6 +171,20 @@ impl BaseConfig for ChunkdbConfig {
         if self.topology.refresh_interval_secs == 0 {
             return Err("topology.refresh_interval_secs must be > 0".into());
         }
+        if self.server.keepalive_interval_secs != 0
+            && (self.server.keepalive_retry_interval_secs == 0
+                || u64::from(self.server.keepalive_ttl_secs)
+                    <= u64::from(self.server.keepalive_interval_secs)
+                        + u64::from(self.server.keepalive_retry_interval_secs))
+        {
+            return Err(
+                "server.keepalive_ttl_secs must exceed keepalive_interval_secs + a positive keepalive_retry_interval_secs"
+                    .into(),
+            );
+        }
+        if self.server.ownership_monitor_tick_ms == 0 || self.server.ownership_monitor_tick_ms > 10_000 {
+            return Err("server.ownership_monitor_tick_ms must be in 1..=10000".into());
+        }
         if self.server.kv_pool_size == 0
             || self.server.kv_rpc_workers == 0
             || self.server.diskdb_pool_size == 0
@@ -430,6 +444,27 @@ pub struct ServerConfig {
     /// Default: 10.
     #[serde(default = "default_keepalive_interval_secs")]
     pub keepalive_interval_secs: u32,
+    /// Seconds until the next attempt after a heartbeat that was not
+    /// written. Default: 1.
+    #[serde(default = "default_keepalive_retry_interval_secs")]
+    pub keepalive_retry_interval_secs: u32,
+    /// Seconds readers count this instance as live after a heartbeat;
+    /// written into its registration. Must exceed `keepalive_interval_secs +
+    /// keepalive_retry_interval_secs`, so that one heartbeat that was not
+    /// written is retried before the registration expires. To stay live
+    /// across a Group 0 election it must also cover the election time of
+    /// Group 0, five seconds with the default lease and election timeout;
+    /// that part depends on the KV servers and is not checked here.
+    /// Default: 20.
+    #[serde(default = "default_keepalive_ttl_secs")]
+    pub keepalive_ttl_secs: u32,
+    /// Tick of the `ChunkDB` domain monitor under dynamic service ownership,
+    /// in milliseconds. The monitor moves at most 64 slots a tick: the slots
+    /// of an owner that stopped move after its dead threshold plus one tick
+    /// for every 64 of them. Must not exceed the ten-second suspect
+    /// threshold of the monitor. Default: 1000.
+    #[serde(default = "default_ownership_monitor_tick_ms")]
+    pub ownership_monitor_tick_ms: u64,
 }
 
 const fn default_client_pool_size() -> usize {
@@ -446,6 +481,18 @@ const fn default_client_rpc_workers() -> u32 {
 
 fn default_keepalive_interval_secs() -> u32 {
     10
+}
+
+fn default_keepalive_retry_interval_secs() -> u32 {
+    1
+}
+
+fn default_keepalive_ttl_secs() -> u32 {
+    20
+}
+
+fn default_ownership_monitor_tick_ms() -> u64 {
+    1_000
 }
 
 fn default_rpc_listen_addr() -> String {
@@ -465,6 +512,9 @@ impl Default for ServerConfig {
             diskdb_pool_size: default_client_pool_size(),
             diskdb_rpc_workers: default_client_rpc_workers(),
             keepalive_interval_secs: default_keepalive_interval_secs(),
+            keepalive_retry_interval_secs: default_keepalive_retry_interval_secs(),
+            keepalive_ttl_secs: default_keepalive_ttl_secs(),
+            ownership_monitor_tick_ms: default_ownership_monitor_tick_ms(),
         }
     }
 }

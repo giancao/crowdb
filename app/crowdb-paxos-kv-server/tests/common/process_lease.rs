@@ -17,6 +17,7 @@ impl TestProcessLease {
             instance_id,
             rpc_endpoint: endpoint.into(),
             last_heartbeat_ms: u64::MAX,
+            ttl_ms: 15_000,
             extra: Some(ServiceExtra {
                 chunk_kv: Some(ChunkKvExtra {
                     process_epoch: 1,

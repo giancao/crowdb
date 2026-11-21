@@ -208,7 +208,9 @@ async fn main() {
         "kv-client built; system group leader will be discovered lazily"
     );
     let hw = HardwareClient::from_shared(Arc::clone(&kv_client));
-    let svc = ServiceRegistryClient::from_shared(Arc::clone(&kv_client));
+    let svc = ServiceRegistryClient::from_shared(Arc::clone(&kv_client)).with_registration_ttl(
+        std::time::Duration::from_secs(u64::from(config.load().heartbeat.ttl_secs)),
+    );
     let owner_client = Arc::new(
         ChunkdbClient::new(svc.clone(), Arc::new(ChunkdbRpcTransport::new()))
             .with_range_binding(KvRangeBindingClient::from_shared(Arc::clone(&kv_client))),

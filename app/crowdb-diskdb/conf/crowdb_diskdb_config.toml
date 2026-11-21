@@ -69,4 +69,4 @@ sync_interval_secs = 10
 interval_secs = 10
 
 [notify]
-notify_enabled = false
+notify_enabled = true

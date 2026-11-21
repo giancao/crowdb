@@ -166,6 +166,19 @@ pub struct Cli {
     #[arg(long, default_value_t = 10)]
     pub keepalive_interval: u64,
 
+    /// Seconds between attempts while a heartbeat is not written. Default: 1.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..))]
+    pub keepalive_retry_interval: u64,
+
+    /// Seconds readers count this server as live after a heartbeat; written
+    /// into its registration. Must exceed `--keepalive-interval` plus
+    /// `--keepalive-retry-interval` plus the election time of Group 0 (lease
+    /// duration plus upper election timeout, five seconds by default), so
+    /// that a heartbeat missed while Group 0 elects a leader is retried
+    /// before the registration expires. Default: 20.
+    #[arg(long, default_value_t = 20)]
+    pub keepalive_ttl: u64,
+
     /// HTTP management seeds for discovering Group 0 when this node does not host it.
     #[arg(long = "group0-management-seed")]
     pub group0_management_seeds: Vec<String>,

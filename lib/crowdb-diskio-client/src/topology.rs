@@ -47,6 +47,7 @@ pub fn validate_topology_for_tests(
         instance_id: instance.instance_id,
         rpc_endpoint: instance.endpoint,
         last_heartbeat_ms: 1,
+        ttl_ms: 0,
         extra: Some(ServiceExtra {
             diskdb: Some(DiskdbExtra {
                 diskio_scope: None,

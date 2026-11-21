@@ -66,8 +66,9 @@ void crowdb_hw_list_binds(crowdb_hw_client_t client, crowdb_kv_on_complete callb
 
 // ── ServiceRegistryClient ─────────────────────────────────────────
 
-// Create a ServiceRegistryClient from kv-server management seeds.
-crowdb_svc_client_t crowdb_svc_client_create(const char *const *seeds, size_t num_seeds);
+// Create a ServiceRegistryClient from kv-server management seeds. Its
+// registrations stay live for registration_ttl_ms after each heartbeat.
+crowdb_svc_client_t crowdb_svc_client_create(const char *const *seeds, size_t num_seeds, uint64_t registration_ttl_ms);
 
 // Destroy a ServiceRegistryClient handle.
 void crowdb_svc_client_destroy(crowdb_svc_client_t client);

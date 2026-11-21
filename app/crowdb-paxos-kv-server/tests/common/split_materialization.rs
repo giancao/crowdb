@@ -228,6 +228,7 @@ async fn observe_partition(
         instance_id: entry.owner.instance_id,
         rpc_endpoint: entry.owner.rpc_endpoint.clone(),
         last_heartbeat_ms: u64::MAX,
+        ttl_ms: 15_000,
         extra: Some(ServiceExtra {
             chunk_kv: Some(ChunkKvExtra {
                 process_epoch: 1,

@@ -21,9 +21,6 @@ pub struct DeployDiskdbBody {
     /// HTTP listener; omitted values use the protocol default.
     #[serde(default)]
     pub http_port: Option<u16>,
-    /// Normal `DiskDB` heartbeat cadence, retained across service restart.
-    #[serde(default)]
-    pub keepalive_interval_secs: Option<std::num::NonZeroU32>,
 }
 
 pub(super) fn validate_diskdb_ports(

@@ -35,7 +35,7 @@ async fn expired_physical_io_is_excluded_without_changing_hardware_and_returns_a
             .as_millis(),
     )
     .unwrap()
-        + crowdb_paxos_kv_client::SERVICE_INSTANCE_TTL_MS
+        + crowdb_paxos_kv_client::DEFAULT_REGISTRATION_TTL_MS
         + 1;
     assert!(before.healthy_disk_groups_at_for_tests(expired).is_empty());
     let stopped = &groups[0];

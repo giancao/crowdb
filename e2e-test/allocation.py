@@ -5,8 +5,13 @@
 import ipaddress
 import json
 import uuid
+from pathlib import Path
 
 LABEL = "org.crowdb.e2e.run"
+# Where a node monitor looks for the override of each service kind. The
+# tests provide theirs to every node container they start.
+OVERRIDES = Path(__file__).resolve().parent / "overrides"
+OVERRIDES_TARGET = "/opt/crowdb/etc/overrides"
 
 
 def create_network(cluster):
@@ -81,6 +86,7 @@ def start_node(cluster, index, data, arguments, address=None, environment=(), mo
                     ("--network", cluster.run_id, "--network-alias", f"node{index}",
                      *(("--ip", address) if address else ())))
     environment_args = tuple(item for value in environment for item in ("--env", value))
+    mounts = (*mounts, f"type=bind,source={OVERRIDES},target={OVERRIDES_TARGET},readonly")
     mount_args = tuple(item for value in mounts for item in ("--mount", value))
     data_mount = ("--mount", f"type=bind,source={data},target=/opt/crowdb/data") if data is not None else ()
     cpu_shares = str(round(float(getattr(cluster, "node_cpus", 1)) * 1024))

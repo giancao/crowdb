@@ -1,0 +1,7 @@
+# Test timing for a ChunkDB started by a node monitor, merged into the
+# configuration the console generates, which sets the keep-alive interval to
+# one second. The TTL exceeds that interval plus the one-second retry plus
+# the five seconds Group 0 takes to elect a leader with the default election
+# settings.
+[server]
+keepalive_ttl_secs = 10
