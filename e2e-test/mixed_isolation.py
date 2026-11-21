@@ -6,7 +6,7 @@ import concurrent.futures
 import json
 import threading
 
-from console_standalone_fixture import StandaloneWebCluster
+from console_node_web_fixture import NodeWebCluster
 from fixture import Cluster
 
 WEB_CASE = "console::web_isolation::survives_peer_fixture_retirement"
@@ -18,8 +18,8 @@ def run_mixed(image, artifacts, bundle, data_root=None, node_cpus=1.0):
 
     def scenario(web):
         try:
-            cls = StandaloneWebCluster if web else Cluster
-            cluster = cls(image, artifacts, data_root=data_root)
+            cluster = (NodeWebCluster(image, artifacts, voters=1, console=False, data_root=data_root) if web
+                       else Cluster(image, artifacts, data_root=data_root))
             cluster.node_cpus = node_cpus
             case = WEB_CASE if web else "e2e_three_node_cluster_kv_put_batch_delete"
             (cluster.artifacts / "case.json").write_text(json.dumps({

@@ -13,10 +13,10 @@ use crate::{
 };
 
 pub(crate) fn validate_metadata_only(
-    state: &AppState,
+    _state: &AppState,
     paths: impl IntoIterator<Item = impl AsRef<str>>,
 ) -> Result<(), (StatusCode, Json<ErrorBody>)> {
-    if state.node_monitor_url.is_some() && paths.into_iter().any(|path| !path.as_ref().is_empty()) {
+    if paths.into_iter().any(|path| !path.as_ref().is_empty()) {
         return Err(err_409(
             "Physical media require Create File Disk or Join Candidates and owner verification",
         ));

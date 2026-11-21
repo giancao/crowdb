@@ -281,6 +281,8 @@ async fn diskless_member_does_not_require_an_unused_storage_reservation() {
             cluster_id: authority.bootstrap.identity.cluster_id.clone(),
             nodes: vec![NodeRecord {
                 web_port: 9090,
+                kv_management_port: 10135,
+                kv_rpc_port: 11135,
                 discovery_id: node.discovery_id.clone(),
                 node_id: 2,
                 rack_id: 4,
@@ -314,9 +316,32 @@ async fn diskless_member_does_not_require_an_unused_storage_reservation() {
     );
 }
 
+fn confirmed_member(
+    node_id: u64,
+    discovery_id: String,
+    web_port: u16,
+) -> crowdb_console_shared::deployment::registry::NodeRecord {
+    crowdb_console_shared::deployment::registry::NodeRecord {
+        kv_management_port: 10135,
+        kv_rpc_port: 11135,
+        node_id,
+        discovery_id,
+        web_port,
+        rack_id: 4,
+        physical_host_id: "owned".into(),
+        host: "127.0.0.1".into(),
+        ssh_port: 2222,
+        ssh_user: "crowdb".into(),
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        confirmed: true,
+        host_key: None,
+        cancelled: false,
+    }
+}
+
 #[tokio::test]
 async fn kv_only_collection_uses_confirmed_web_ports_without_preparing_storage() {
-    use crowdb_console_shared::deployment::registry::{self, NodeRecord, NodeRegistry};
+    use crowdb_console_shared::deployment::registry::{self, NodeRegistry};
     use crowdb_protocol::mgmt::{
         cluster::{ClusterPhase, DependencyKind},
         node::{
@@ -372,20 +397,7 @@ async fn kv_only_collection_uses_confirmed_web_ports_without_preparing_storage()
         (7, remote.discovery_id.clone(), port),
     ]
     .into_iter()
-    .map(|(node_id, discovery_id, web_port)| NodeRecord {
-        node_id,
-        discovery_id,
-        web_port,
-        rack_id: 4,
-        physical_host_id: "owned".into(),
-        host: "127.0.0.1".into(),
-        ssh_port: 2222,
-        ssh_user: "crowdb".into(),
-        operation_id: uuid::Uuid::new_v4().to_string(),
-        confirmed: true,
-        host_key: None,
-        cancelled: false,
-    })
+    .map(|(node_id, discovery_id, web_port)| confirmed_member(node_id, discovery_id, web_port))
     .collect();
     registry::publish(
         authority.ctx.kv(),

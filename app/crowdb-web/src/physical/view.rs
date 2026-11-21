@@ -164,28 +164,17 @@ pub struct PhysicalBuilder<'a> {
     pub diskdb_pids: &'a HashMap<NodeId, u32>,
     truncation: Truncation,
     path: Vec<String>,
-    remote_nodes: bool,
 }
 
 impl<'a> PhysicalBuilder<'a> {
-    pub(crate) fn with_remote_nodes(mut self, remote: bool) -> Self {
-        self.remote_nodes = remote;
-        self
-    }
-
     fn build_server_process(
         entry: &ServerEntry,
         rec: Option<&NodeRecord>,
         pid: Option<u32>,
-        remote: bool,
     ) -> ServerProcess {
-        // Local processes need a tracked PID. Remote nodes are freshly
-        // observed before projection and never use the local PID namespace.
-        let health = if pid.is_some() || remote {
-            rec.map_or(NodeHealth::Unknown, |node| node.health)
-        } else {
-            NodeHealth::Down
-        };
+        // Nodes are freshly observed before projection and never use the
+        // local PID namespace.
+        let health = rec.map_or(NodeHealth::Unknown, |node| node.health);
         let state = match health {
             NodeHealth::Up => ProcState::Running,
             NodeHealth::Down => ProcState::Failed,
@@ -214,7 +203,6 @@ impl<'a> PhysicalBuilder<'a> {
             diskdb_pids: pids,
             truncation: Truncation::default(),
             path: Vec::new(),
-            remote_nodes: false,
         }
     }
 
@@ -232,7 +220,6 @@ impl<'a> PhysicalBuilder<'a> {
             diskdb_pids,
             truncation: Truncation::default(),
             path: Vec::new(),
-            remote_nodes: false,
         }
     }
 
@@ -280,9 +267,7 @@ impl<'a> PhysicalBuilder<'a> {
             .servers
             .iter()
             .find(|entry| entry.node_id == Some(node.id) && entry.service_type == ServiceType::PaxosKv)
-            .map(|entry| {
-                Self::build_server_process(entry, rec, self.pids.get(&node.id).copied(), self.remote_nodes)
-            });
+            .map(|entry| Self::build_server_process(entry, rec, self.pids.get(&node.id).copied()));
         let diskdb_server = self
             .cfg
             .servers

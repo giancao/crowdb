@@ -16,15 +16,3 @@ export async function createRack(baseURL: string, rack: { id: number; name: stri
     await api.dispose();
   }
 }
-
-export async function createNode(baseURL: string, node: { id: number; rack_id: number }) {
-  const api = await apiContext(baseURL);
-  try {
-    const response = await api.post(`/api/racks/${node.rack_id}/nodes`, {
-      data: { ...node, host: '127.0.0.1' },
-    });
-    expect(response.status(), await response.text()).toBe(201);
-  } finally {
-    await api.dispose();
-  }
-}

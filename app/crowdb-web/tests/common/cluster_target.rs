@@ -65,10 +65,9 @@ impl TestClusterTarget {
         )
         .unwrap();
         std::fs::create_dir(root.path().join("console")).unwrap();
-        let mut state = AppState::with_runtime_root(config, root.path().join("console"))
+        let state = AppState::with_runtime_root(config, root.path().join("console"))
             .with_node_monitor("http://127.0.0.1:1")
             .unwrap();
-        state.readonly = true;
         *state.kv_client.write().await = Some(Arc::clone(&kv));
         Self {
             state,

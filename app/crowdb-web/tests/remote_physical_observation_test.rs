@@ -20,21 +20,8 @@ async fn read(app: &axum::Router, path: &str) -> Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
-#[tokio::test]
-async fn remote_topology_supplies_store_and_process_observations_without_local_pid() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
-    let upstream = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            axum::Router::new().route(
-                "/topology",
-                get(|| async { Json(json!({"stores": [{"store_id": 7, "groups": []}]})) }),
-            ),
-        )
-        .await
-        .unwrap();
-    });
+/// One rack with node 1, whose KV management endpoint is `origin`.
+fn admitted_node(origin: &str) -> ConsoleConfig {
     let mut config = ConsoleConfig::default();
     config
         .add_rack(RackEntry {
@@ -54,10 +41,28 @@ async fn remote_topology_supplies_store_and_process_observations_without_local_p
             ssh_credential_ref: None,
         })
         .unwrap();
-    let mut server = ServerEntry::new("kv-1", &origin);
+    let mut server = ServerEntry::new("kv-1", origin);
     server.node_id = Some(1);
     config.add_server(server).unwrap();
-    let state = AppState::with_config(config, None)
+    config
+}
+
+#[tokio::test]
+async fn remote_topology_supplies_store_and_process_observations_without_local_pid() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            axum::Router::new().route(
+                "/topology",
+                get(|| async { Json(json!({"stores": [{"store_id": 7, "groups": []}]})) }),
+            ),
+        )
+        .await
+        .unwrap();
+    });
+    let state = AppState::with_config(admitted_node(&origin), None)
         .with_node_monitor(&origin)
         .unwrap();
     let app = router(state.clone());
@@ -77,4 +82,35 @@ async fn remote_topology_supplies_store_and_process_observations_without_local_p
     assert_eq!(node["kv_server"]["health"], "down");
     assert_eq!(node["kv_server"]["state"], "failed");
     assert!(state.kv_pid_snapshot().is_empty());
+}
+
+#[tokio::test]
+async fn an_admitted_node_reports_no_kv_failure_before_its_cluster_forms() {
+    // Nothing listens here: a monitor starts KV when its node is bound to a cluster.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("unbound-physical-observation");
+    let state = AppState::with_runtime_root(admitted_node(&origin), root.path().join("console"))
+        .with_node_monitor(&origin)
+        .unwrap();
+    let app = router(state);
+    // Reading the node's stores probes the same endpoint and must not record a failure either.
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/nodes/1/stores")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+    let node = read(&app, "/api/nodes/1").await;
+    assert_eq!(node["kv_server"]["health"], "unknown");
+    assert_eq!(node["kv_server"]["state"], "unknown");
+    let racks = read(&app, "/api/racks?recursive=1").await;
+    assert_eq!(racks["items"][0]["nodes"][0]["kv_server"]["health"], "unknown");
+    assert_eq!(racks["items"][0]["nodes"][0]["kv_server"]["state"], "unknown");
 }

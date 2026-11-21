@@ -613,6 +613,48 @@ async fn group_zero_loses_and_gains_a_member() {
     request(&http, &base, Method::POST, &path, group, 201).await;
 }
 
+/// The member of Group 0 that leads it is removed. It steps down first, and
+/// the members that stay elect the next leader only after its lease has run
+/// out: the removal waits for that election instead of failing on the first
+/// record it writes to Group 0.
+#[tokio::test]
+#[ignore = "requires four owned release KV nodes and writable Web"]
+async fn the_leader_of_group_zero_is_removed() {
+    let (_http, _base, ips) = setup(4).await;
+    let servers: Vec<ServerClient> = ips
+        .iter()
+        .map(|ip| ServerClient::new(format!("http://{ip}:7000")).unwrap())
+        .collect();
+    let leader = group_zero_leader(&servers[..4]).await;
+    let staying: Vec<u64> = (1..=4).filter(|node| *node != leader).collect();
+    let ctx = context_through(&ips, &staying);
+    let first = ctx.sysmd().list_replicas_in_group(0, 0).await.unwrap();
+    let removed = first
+        .iter()
+        .find(|member| member.node_id == leader)
+        .unwrap_or_else(|| panic!("node {leader} holds no replica of Group 0: {first:?}"))
+        .replica_id;
+
+    let started = Instant::now();
+    kv_logical::remove_replica(&ctx, 0, 0, removed).await.unwrap();
+    let shrunk = ready_of(&ctx, 0, 0).await;
+    eprintln!(
+        "reconfiguration: Group 0 lost its leader, replica {removed} on node {leader}, after {:.1} s, epoch {}",
+        started.elapsed().as_secs_f64(),
+        shrunk.epoch
+    );
+    assert_eq!(shrunk.members.len(), first.len() - 1, "{shrunk:?}");
+    assert!(shrunk.members.iter().all(|member| member.node_id != leader));
+    assert_group_zero_votes(&servers, &shrunk).await;
+    assert_eq!(group_zero_on(&servers[index_of(leader)]).await, None);
+    let next: Vec<ServerClient> = staying
+        .iter()
+        .map(|node| servers[index_of(*node)].clone())
+        .collect();
+    let elected = staying[index_of(group_zero_leader(&next).await)];
+    assert_ne!(elected, leader);
+}
+
 /// The node whose replica of Group 0 leads it, counted from 1.
 async fn group_zero_leader(servers: &[ServerClient]) -> u64 {
     let deadline = Instant::now() + Duration::from_secs(10);

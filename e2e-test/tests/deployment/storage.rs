@@ -1,7 +1,6 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-use crowdb_monitor::{verify_chunk_services, DeploymentProfile};
 use crowdb_paxos_kv_client::{ClientConfig, CrowdbSysmdClient, PaxosKvClient};
 use crowdb_protocol::port::ports::{ACCESS_SERVER_ICEBERG_HTTP_BASE, PAXOS_KV_SERVER_MGMT_BASE};
 use std::path::PathBuf;
@@ -19,36 +18,7 @@ fn seed() -> String {
 
 #[tokio::test]
 #[ignore = "requires the complete release storage container"]
-async fn chunk_services_validate_live_registration_and_logical_topology() {
-    let root = root();
-    let profile = DeploymentProfile::load(root.join("profile.toml")).unwrap();
-    let mut config_profile = profile.clone();
-    config_profile.paths.run_root = root.join("runtime-config");
-    verify_chunk_services(&seed(), &config_profile).await.unwrap();
-    for (file, from, to, expected) in [
-        (
-            "chunkdb.toml",
-            "instance_id = \"1\"",
-            "instance_id = \"2\"",
-            "ChunkDB registration conflicts",
-        ),
-        (
-            "chunk-kv.toml",
-            "instance_id = 1",
-            "instance_id = 2",
-            "Chunk-KV registration conflicts",
-        ),
-    ] {
-        let path = config_profile.paths.run_root.join("config").join(file);
-        let original = std::fs::read_to_string(&path).unwrap();
-        let changed = original.replace(from, to);
-        assert_ne!(original, changed, "identity field must be changed");
-        std::fs::write(&path, changed).unwrap();
-        let error = verify_chunk_services(&seed(), &config_profile).await.unwrap_err();
-        assert!(error.to_string().contains(expected), "{error}");
-        std::fs::write(path, original).unwrap();
-    }
-    verify_chunk_services(&seed(), &config_profile).await.unwrap();
+async fn chunk_services_keep_logical_topology_and_acknowledged_data() {
     verify_logical_topology().await;
     super::witness_with_write(true, std::env::var("CROWDB_E2E_PHASE").as_deref() == Ok("write")).await;
 }

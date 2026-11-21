@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 import subprocess
 
-from console_shell_fixture import ShellBrowserCluster
+from console_browser_client import BrowserClient
 
 
 class BrowserSelectionTest(unittest.TestCase):
@@ -18,7 +18,7 @@ class BrowserSelectionTest(unittest.TestCase):
         for scale, inner, outer in (("1", "600000", 660), ("2", "1200000", 1260)):
             with tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                cluster = ShellBrowserCluster.__new__(ShellBrowserCluster)
+                cluster = BrowserClient()
                 cluster.bundle = root / "bundle"
                 (cluster.bundle / "clients/console-ui").mkdir(parents=True)
                 cluster.artifacts = root / "artifacts"
@@ -36,12 +36,12 @@ class BrowserSelectionTest(unittest.TestCase):
 
     def test_failure_exception_retains_original_assertion_for_final_ci_summary(self):
         with tempfile.TemporaryDirectory() as directory:
-            cluster = ShellBrowserCluster.__new__(ShellBrowserCluster)
+            cluster = BrowserClient()
             cluster.artifacts = Path(directory)
             cluster.case_name = "six-node"
             failure = "Error: expected 201, received 500\nbackend refused deployment\n"
             result = subprocess.CompletedProcess(["browser"], 1, failure, "")
-            with patch("console_shell_fixture.subprocess.run", return_value=result):
+            with patch("console_browser_client.subprocess.run", return_value=result):
                 with self.assertRaises(RuntimeError) as raised:
                     cluster.invoke(["browser"], Path(directory), {}, "browser")
             self.assertIn(failure, str(raised.exception))
@@ -51,7 +51,7 @@ class BrowserSelectionTest(unittest.TestCase):
     def test_literal_titles_match_playwright_full_names_without_regex_expansion(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            cluster = ShellBrowserCluster.__new__(ShellBrowserCluster)
+            cluster = BrowserClient()
             cluster.bundle = root / "bundle"
             (cluster.bundle / "clients/console-ui").mkdir(parents=True)
             cluster.artifacts = root / "artifacts"

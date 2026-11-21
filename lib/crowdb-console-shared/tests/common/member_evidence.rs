@@ -26,6 +26,25 @@ pub struct TestMemberEvidence {
     pub node: NodeRuntimeObservation,
 }
 
+fn member() -> NodeRecord {
+    NodeRecord {
+        web_port: 9090,
+        kv_management_port: 10135,
+        kv_rpc_port: 11135,
+        discovery_id: uuid::Uuid::new_v4().to_string(),
+        node_id: 1,
+        physical_host_id: "test-host".into(),
+        rack_id: 1,
+        host: "node-one".into(),
+        ssh_port: 22,
+        ssh_user: "crowdb".into(),
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        confirmed: true,
+        host_key: None,
+        cancelled: false,
+    }
+}
+
 impl TestMemberEvidence {
     pub fn new() -> Self {
         let identity = SystemBootstrapIdentity {
@@ -33,20 +52,7 @@ impl TestMemberEvidence {
             operation_id: uuid::Uuid::new_v4().to_string(),
             configuration_digest: "accepted-digest".into(),
         };
-        let expected = NodeRecord {
-            web_port: 9090,
-            discovery_id: uuid::Uuid::new_v4().to_string(),
-            node_id: 1,
-            physical_host_id: "test-host".into(),
-            rack_id: 1,
-            host: "node-one".into(),
-            ssh_port: 22,
-            ssh_user: "crowdb".into(),
-            operation_id: uuid::Uuid::new_v4().to_string(),
-            confirmed: true,
-            host_key: None,
-            cancelled: false,
-        };
+        let expected = member();
         let config = Self::config();
         let bootstrap = PreparedBootstrap {
             identity: identity.clone(),

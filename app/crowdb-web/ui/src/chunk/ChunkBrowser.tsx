@@ -46,7 +46,7 @@ export function ChunkBrowser({ active, onPlacement, openRequest, racks, nodes, s
   const { checkpoint } = useDomain();
   const { selectionForDomain, selectEntity } = useSelection();
   const ownership = selectionForDomain(Domain.Chunk);
-  const hasOwnershipTarget = servers.some(server => server.service_type === 'chunkdb' && server.pid) || stores.some(store => store.groups.some(group => group.replicas.length > 0));
+  const hasOwnershipTarget = servers.some(server => server.service_type === 'chunkdb' && server.pid) || stores.some(store => store.groups.some(group => Number(group.group_id) !== 0 && group.replicas.length > 0));
   const ownershipTarget: SelectedEntity = ownership ?? { domain: Domain.Chunk, type: 'Datacenter', id: 'datacenter', name: DEFAULT_DC_NAME };
   const showOwnership = hasOwnershipTarget && (['Datacenter', 'Rack', 'Node', 'Store', 'Group'].includes(ownershipTarget.type) ||
     ownershipTarget.type === 'Server' && ['paxos-kv', 'chunkdb'].includes(ownershipTarget.serviceType ?? ''));

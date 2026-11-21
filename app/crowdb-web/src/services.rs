@@ -12,7 +12,6 @@ pub(crate) mod observation;
 mod operation;
 pub(crate) use operation::Operation;
 mod plans;
-mod publication;
 pub(crate) mod remote;
 pub(crate) mod rpc_health;
 
@@ -54,42 +53,6 @@ pub(crate) fn node_removal(
         ));
     }
     Ok(operation)
-}
-
-/// Stop and remove consumers before tearing down their KV metadata authority.
-pub(crate) async fn remove_for_reset(state: &crate::state::AppState) -> Result<(), Failure> {
-    use crowdb_console_shared::config::ServiceType;
-    let mut services: Vec<_> = state
-        .config
-        .read()
-        .unwrap()
-        .servers
-        .iter()
-        .filter_map(|entry| {
-            let order = match entry.service_type {
-                ServiceType::AccessServer => 0,
-                ServiceType::ChunkKv => 1,
-                ServiceType::Chunkdb => 2,
-                ServiceType::Diskio => 3,
-                _ => return None,
-            };
-            Some((order, entry.id.clone()))
-        })
-        .collect();
-    services.sort();
-    for order in 0..4 {
-        let results = futures::future::join_all(
-            services
-                .iter()
-                .filter(|(tier, _)| *tier == order)
-                .map(|(_, id)| lifecycle::delete_for_reset(state.clone(), id.clone())),
-        )
-        .await;
-        for result in results {
-            let _ = result?;
-        }
-    }
-    Ok(())
 }
 
 pub(crate) fn forget_plan(state: &crate::state::AppState, node: u64) -> Result<(), Failure> {

@@ -220,6 +220,73 @@ async fn system_cleanup_releases_the_store_under_its_existing_operation_guard() 
     assert_eq!(node.request("/system/cleanup", &cleanup).await, StatusCode::OK);
 }
 
+/// The replica id a node's system ownership records.
+fn owned_replica(node: &system_bootstrap::TestSystemBootstrap) -> u64 {
+    let owner: serde_json::Value = serde_json::from_slice(&std::fs::read(node.ownership()).unwrap()).unwrap();
+    owner["replica_id"].as_u64().unwrap()
+}
+
+/// Post a join of Group 0 whose source does not answer: what is under test is
+/// the ownership the node accepts before it contacts the source.
+async fn join_system(
+    node: &system_bootstrap::TestSystemBootstrap,
+    replica_id: u64,
+    bootstrap: &crowdb_protocol::mgmt::SystemBootstrapIdentity,
+) -> (reqwest::StatusCode, String) {
+    let body = serde_json::json!({
+        "replica_id": replica_id,
+        "peer_endpoint": "127.0.0.1:1",
+        "bootstrap": bootstrap,
+        "membership_boundary_slot": 0,
+    });
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .unwrap()
+        .post(format!("{}/system/join", node.origin))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    (response.status(), response.text().await.unwrap())
+}
+
+#[tokio::test]
+async fn a_node_whose_system_replica_left_joins_again_under_a_new_replica_id() {
+    use system_bootstrap::{identity, TestSystemBootstrap};
+    const RESERVED: &str = "reserved by a conflicting bootstrap operation";
+
+    // Prepared as replica 1, and no replica of Group 0 on the node: the
+    // state of a node whose replica was removed from Group 0.
+    let node = TestSystemBootstrap::start().await;
+    let bootstrap = identity();
+    assert_eq!(node.prepare(1, &bootstrap).await, StatusCode::OK);
+
+    // Another bootstrap does not take the node over.
+    let (status, answer) = join_system(&node, 5, &identity()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert!(answer.contains(RESERVED), "{answer}");
+    assert_eq!(owned_replica(&node), 1);
+
+    // The same bootstrap under a new replica id is accepted. The join then
+    // fails at its source, which this case does not provide.
+    let (_, answer) = join_system(&node, 5, &bootstrap).await;
+    assert!(!answer.contains(RESERVED), "{answer}");
+    assert_eq!(owned_replica(&node), 5);
+    assert_eq!(node.prepare(1, &bootstrap).await, StatusCode::CONFLICT);
+    assert_eq!(node.prepare(5, &bootstrap).await, StatusCode::OK);
+
+    // A node that still holds a replica of Group 0 keeps its ownership.
+    let member = TestSystemBootstrap::start().await;
+    let init = serde_json::json!({"replica_id":1,"start_election":false,"bootstrap":bootstrap});
+    assert_eq!(member.request("/system/init", &init).await, StatusCode::CREATED);
+    let (status, answer) = join_system(&member, 5, &bootstrap).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert!(answer.contains(RESERVED), "{answer}");
+    assert_eq!(owned_replica(&member), 1);
+}
+
 #[tokio::test]
 async fn wiring_a_fresh_multireplica_group_requires_an_elected_leader() {
     let fixture = TestGroupCreation::start(false).await;

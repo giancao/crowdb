@@ -11,24 +11,22 @@ use crate::{
 };
 
 pub(super) fn apply(state: &AppState, body: &mut Deploy) -> Result<(), Failure> {
-    if state.node_monitor_url.is_some() {
-        let root = state
-            .runtime_root
-            .parent()
-            .ok_or_else(|| err_409("Node deployment policy root is absent"))?;
-        if let Some(policy) =
-            crowdb_monitor::read_node_policy(root).map_err(|error| err_502(error.to_string()))?
-        {
-            let local = policy.mode == DeploymentMode::Local;
-            if body.local() && !local {
-                return Err(err_409(
-                    "Production deployment cannot use local service placement",
-                ));
-            }
-            body.local_deployment = Some(body.local_deployment.unwrap_or(local));
-            if body.local() && body.local_mirror_copies.is_none() {
-                body.local_mirror_copies = Some(if policy.initial_voters == 1 { 1 } else { 2 });
-            }
+    let root = state
+        .runtime_root
+        .parent()
+        .ok_or_else(|| err_409("Node deployment policy root is absent"))?;
+    if let Some(policy) =
+        crowdb_monitor::read_node_policy(root).map_err(|error| err_502(error.to_string()))?
+    {
+        let local = policy.mode == DeploymentMode::Local;
+        if body.local() && !local {
+            return Err(err_409(
+                "Production deployment cannot use local service placement",
+            ));
+        }
+        body.local_deployment = Some(body.local_deployment.unwrap_or(local));
+        if body.local() && body.local_mirror_copies.is_none() {
+            body.local_mirror_copies = Some(if policy.initial_voters == 1 { 1 } else { 2 });
         }
     }
     Ok(())

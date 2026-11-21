@@ -6,14 +6,12 @@ mod evidence;
 #[path = "common/service_inventory.rs"]
 mod fixture;
 
-use crowdb_console_shared::{config::ServerEntry, ConsoleConfig};
-use crowdb_web::AppState;
 use evidence::{
     start, wait, ABSENT, ARRAY_MAP, EXHAUSTED, FOREIGN_BOOTSTRAP, FOREIGN_CLUSTER, FOREIGN_EXHAUSTION,
     FOREIGN_NODE, FOREIGN_OPERATION, MISSING_MAP, NULL_MAP, READ_ERROR, RUNNING, STRING_PID, ZERO_PID,
 };
 use fixture::TestServiceInventory;
-use serde_json::{json, Value};
+use serde_json::json;
 use std::{sync::atomic::Ordering, time::Duration};
 
 #[tokio::test]
@@ -199,32 +197,4 @@ async fn changed_node_configuration_or_missing_binding_never_reuses_observed_pro
         assert_eq!(row["process_observed"], false);
         assert!(row["pid"].is_null());
     }
-}
-
-#[tokio::test]
-async fn local_inventory_omits_monitor_observation_validity_for_legacy_consumers() {
-    use axum::{
-        body::{to_bytes, Body},
-        http::Request,
-    };
-    use tower::ServiceExt;
-    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("local-process-observed");
-    let mut config = ConsoleConfig::default();
-    config
-        .servers
-        .push(ServerEntry::new("external", "http://127.0.0.1:1"));
-    let state = AppState::with_runtime_root(config, root.path().join("console"));
-    let response = crowdb_web::router(state)
-        .oneshot(
-            Request::builder()
-                .uri("/api/servers")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert!(response.status().is_success());
-    let rows: Value = serde_json::from_slice(&to_bytes(response.into_body(), 65_536).await.unwrap()).unwrap();
-    assert_eq!(rows.as_array().unwrap().len(), 1);
-    assert!(!rows[0].as_object().unwrap().contains_key("process_observed"));
 }

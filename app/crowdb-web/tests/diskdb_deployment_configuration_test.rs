@@ -1,11 +1,16 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
+#[path = "common/bound_node.rs"]
+mod bound_node;
+#[path = "common/memory_kv.rs"]
+mod memory_kv;
+
 use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
-use crowdb_web::{router, AppState};
+use crowdb_web::router;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -47,8 +52,10 @@ fn explicit_diskdb_ranges_keep_adjacent_host_instances_disjoint() {
 }
 
 async fn submit(body: Value) -> (StatusCode, String) {
-    let state = AppState::default();
-    let response = router(state)
+    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("diskdb-deployment");
+    let node =
+        bound_node::TestBoundNode::start(crowdb_console_shared::ConsoleConfig::default(), root.path()).await;
+    let response = router(node.state.clone())
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -72,17 +79,5 @@ async fn invalid_heartbeat_cadence_is_rejected_before_node_execution() {
     for interval in [json!(-1), json!(4_294_967_296u64), json!("1")] {
         let (status, _) = submit(json!({"rpc_port":7100,"keepalive_interval_secs":interval})).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    }
-}
-
-#[tokio::test]
-async fn default_and_explicit_cadence_require_group0_before_starting_service() {
-    for body in [
-        json!({"rpc_port":7100}),
-        json!({"rpc_port":7100,"keepalive_interval_secs":1}),
-    ] {
-        let (status, message) = submit(body).await;
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert!(message.contains("Group 0 is not ready"));
     }
 }

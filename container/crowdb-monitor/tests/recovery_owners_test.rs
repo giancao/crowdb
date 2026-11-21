@@ -115,6 +115,102 @@ async fn installing_membership_authorizes_catchup_routes_before_replica_promotio
     );
 }
 
+#[tokio::test]
+async fn a_replica_an_operation_adds_has_routes_while_it_catches_up() {
+    use crowdb_paxos_kv_client::GroupOperationClient;
+    use crowdb_protocol::kv_membership::{GroupOperationKind, GroupOperationState};
+
+    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("catching-up-recovery-routes");
+    let request = NodeSetupRequest {
+        version: 1,
+        discovery_id: uuid::Uuid::new_v4().to_string(),
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        choices: NodeSetupChoices::default(),
+    };
+    let authority = node_setup::TestAuthority::start(root.path(), &request).await;
+    authority.kv.refresh_topology().await.unwrap();
+    let kv = Arc::new(PaxosKvClient::new(ClientConfig::new(
+        authority.binding.management_seeds.clone(),
+    )));
+    let ctx = OpContext::with_shared_client_preserving_hint(
+        Arc::clone(&kv),
+        &authority.binding.management_seeds,
+        ConsoleConfig::default(),
+    );
+    let member = GroupMember {
+        node_id: 2,
+        replica_id: 1,
+        endpoint: "127.0.0.1:10100".into(),
+        voting: true,
+    };
+    ctx.sysmd()
+        .add_replica(&ReplicaValue {
+            store_id: 7,
+            group_id: 70,
+            node_id: member.node_id,
+            replica_id: member.replica_id,
+            voting: true,
+            endpoint: member.endpoint.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let created = ctx.membership().create(7, 70, vec![member]).await.unwrap();
+    ctx.membership().complete(&created, None).await.unwrap();
+    let members = |snapshot: &RecoveryGroups| {
+        snapshot
+            .groups
+            .iter()
+            .find(|group| (group.store_id, group.group_id) == (7, 70))
+            .map(|group| {
+                group
+                    .members
+                    .iter()
+                    .map(|member| (member.node_id, member.replica_id))
+                    .collect::<Vec<_>>()
+            })
+    };
+
+    // The addition is submitted: no replica id is taken, nothing is on node 4.
+    let operations = GroupOperationClient::from_shared(kv);
+    let submitted = operations
+        .submit(7, 70, GroupOperationKind::AddReplica { node_id: 4 })
+        .await
+        .unwrap();
+    let snapshot = captured(root.path(), &ctx, &authority.binding.bootstrap, 4).await;
+    assert_eq!(members(&snapshot), None);
+
+    // Its executor takes replica 601 for node 4. The membership record is
+    // not `Installing` and `/kv/replicas` does not hold the replica yet.
+    let mut running = submitted.record().clone();
+    running.state = GroupOperationState::Running;
+    running.replica_id = Some(601);
+    running.node_id = Some(4);
+    let running = operations.update(&submitted, running).await.unwrap();
+    assert_eq!(ctx.sysmd().list_all_replicas().await.unwrap().len(), 1);
+    let snapshot = captured(root.path(), &ctx, &authority.binding.bootstrap, 4).await;
+    assert_eq!(
+        members(&snapshot),
+        Some(vec![(2, 1), (4, 601)]),
+        "the replica that catches up needs routes to the members"
+    );
+    let snapshot = captured(root.path(), &ctx, &authority.binding.bootstrap, 2).await;
+    assert_eq!(
+        members(&snapshot),
+        Some(vec![(2, 1), (4, 601)]),
+        "the members need a route to the replica that catches up"
+    );
+
+    // The addition fails and is rolled back: the replica has no routes left.
+    let mut failed = running.record().clone();
+    failed.state = GroupOperationState::Failed;
+    operations.update(&running, failed).await.unwrap();
+    let snapshot = captured(root.path(), &ctx, &authority.binding.bootstrap, 4).await;
+    assert_eq!(members(&snapshot), None);
+    let snapshot = captured(root.path(), &ctx, &authority.binding.bootstrap, 2).await;
+    assert_eq!(members(&snapshot), Some(vec![(2, 1)]));
+}
+
 async fn captured(
     root: &std::path::Path,
     ctx: &OpContext,

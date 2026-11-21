@@ -21,9 +21,6 @@ use std::time::Duration;
 type Failure = (axum::http::StatusCode, Json<crate::error::ErrorBody>);
 
 pub(crate) async fn read(State(state): State<AppState>) -> Result<Json<NodeRuntimeObservation>, Failure> {
-    if state.node_monitor_url.is_none() {
-        return Err(err_409("Node observation requires an owning monitor"));
-    }
     let observed = state
         .node_observations
         .latest

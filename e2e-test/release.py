@@ -65,25 +65,10 @@ def check_startup(image, artifacts):
                     "invalid or oversized text field")
         check("iceberg-writer-" + case, ["iceberg", "serve"], expected,
               environment=environment, entrypoint="/opt/crowdb/bin/crowdb-access-server")
-    old_config = root / "old-web.toml"
-    old_config.write_text("[[rack]]\nid = 1\n")
-    check("web-old-mixed-config", ["server", "web", "--config", "/opt/crowdb/etc/old-web.toml"],
-          ("version", "unknown field"), mounts=(
-              f"type=bind,source={old_config.resolve()},target=/opt/crowdb/etc/old-web.toml,readonly",))
-    managed_config = root / "managed-web.toml"
-    managed_config.write_text("version = 1\nmode = 'docker'\nbind = '127.0.0.1'\nport = 6135\n"
-        "group0_management_seeds = ['http://127.0.0.1:10000']\nui_root = '/opt/crowdb/ui'\n"
-        "monitor_status = '/opt/crowdb/run/status/monitor.json'\nlog_dir = '/opt/crowdb/data/log/web'\n"
-        "log_max_file_mb = 30\nlog_max_files = 5\n")
-    registry = root / "registry.toml"
-    registry.write_text("version = 1\n")
-    check("web-managed-registry", ["server", "web", "--config", "/opt/crowdb/etc/managed-web.toml",
-          "--registry", "/opt/crowdb/etc/registry.toml"], "docker web does not accept --registry", mounts=(
-              f"type=bind,source={managed_config.resolve()},target=/opt/crowdb/etc/managed-web.toml,readonly",
-              f"type=bind,source={registry.resolve()},target=/opt/crowdb/etc/registry.toml,readonly"))
     check("chunk-kv-missing-config", ["server", "chunk-kv", "--config", "/opt/crowdb/etc/missing.toml",
           "--log-dir", "/opt/crowdb/data/log/chunk-kv", "--log"], "failed to load configuration")
     check("managed-root", ["server", "paxos-kv"], "requires a separate data root")
+    check("web-without-monitor", ["server", "web"], "--node-monitor")
     profile = root / "invalid-profile.toml"
     profile.write_text("version = [\n")
     check("invalid-profile", [], "failed to decode deployment profile", mounts=(

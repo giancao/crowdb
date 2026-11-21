@@ -60,12 +60,6 @@ fn incomplete_catalog_and_preset_or_partial_topology_are_rejected() {
         rack_id: 1,
     });
     assert!(partial.validate().is_err());
-    let fixture = DeploymentProfile::load(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../single-node-container/profile.toml"),
-    )
-    .unwrap();
-    fixture.validate().unwrap();
-    assert!(fixture.validate_node_catalog().is_err());
 }
 
 #[test]

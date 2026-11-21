@@ -1,16 +1,24 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
+#[path = "common/bound_node.rs"]
+mod bound_node;
+#[path = "common/memory_kv.rs"]
+mod memory_kv;
+
 use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
-use crowdb_web::{router, AppState};
+use crowdb_console_shared::ConsoleConfig;
+use crowdb_web::router;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
 async fn submit(body: Value) -> (StatusCode, String) {
-    let response = router(AppState::default())
+    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("chunk-kv-deployment");
+    let node = bound_node::TestBoundNode::start(ConsoleConfig::default(), root.path()).await;
+    let response = router(node.state.clone())
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -38,29 +46,5 @@ async fn invalid_stream_geometry_is_rejected_before_execution() {
         let (status, message) = submit(request).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(message.contains("Stream chunk capacity"));
-    }
-}
-
-#[tokio::test]
-async fn stream_geometry_is_scoped_to_chunk_kv_and_requires_authority() {
-    for bytes in [None, Some(1024 * 1024), Some(256 * 1024 * 1024)] {
-        let mut request = body();
-        if let Some(bytes) = bytes {
-            request["stream_chunk_capacity_bytes"] = json!(bytes);
-        }
-        let (status, message) = submit(request).await;
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert!(message.contains("Group 0 is not ready"));
-    }
-    for field in ["stream_chunk_capacity_bytes"] {
-        let mut request = json!({"kind":"chunkdb","instance_id":1,"http_port":7300,"rpc_port":7301});
-        request[field] = if field == "stream_chunk_capacity_bytes" {
-            json!(1024 * 1024)
-        } else {
-            json!(1)
-        };
-        let (status, message) = submit(request).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(message.contains("selected service type"));
     }
 }

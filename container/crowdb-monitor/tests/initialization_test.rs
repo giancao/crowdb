@@ -33,6 +33,8 @@ fn fixture(root: &Path) -> (DeploymentProfile, PreparedBootstrap, NodeServiceCre
     })).unwrap();
     let node = NodeRecord {
         web_port: 9090,
+        kv_management_port: 10135,
+        kv_rpc_port: 11135,
         discovery_id: identity.uuid().to_string(),
         node_id: 1,
         rack_id: 1,

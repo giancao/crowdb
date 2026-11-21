@@ -42,10 +42,10 @@ pub(crate) fn project(servers: &mut Vec<ServerEntry>, bootstrap: Vec<ServerEntry
         } else {
             let mut server = crowdb_console_shared::config::ServerEntry::new(
                 format!("kv-{}", node.node_id),
-                format!("http://{host}:{}", crowdb_protocol::PAXOS_KV_SERVER_MGMT_BASE),
+                format!("http://{host}:{}", node.kv_management_port),
             );
             server.node_id = Some(node.node_id);
-            server.rpc_url = Some(format!("{host}:{}", crowdb_protocol::PAXOS_KV_SERVER_RPC_BASE));
+            server.rpc_url = Some(format!("{host}:{}", node.kv_rpc_port));
             servers.push(server);
         }
     }

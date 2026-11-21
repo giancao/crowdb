@@ -5,17 +5,16 @@
 import json
 from allocation import LABEL, create_network, node_data, start_node
 from console_native_observation import owned
-from console_shell_fixture import ShellBrowserCluster
+from console_browser_client import BrowserClient
 from control import Control
 from fixture import Cluster, HTTP, wait
 
 
-class DiscoveryBrowserCluster(ShellBrowserCluster):
+class DiscoveryBrowserCluster(BrowserClient, Cluster):
     def __init__(self, image, artifacts, bundle, **kwargs):
         Cluster.__init__(self, image, artifacts, node_count=2,
                          wire_replicas=False, advertise=True, **kwargs)
         self.bundle = bundle
-        self.rejected = False
 
     def start(self):
         subnet = create_network(self)

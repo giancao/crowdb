@@ -50,7 +50,7 @@ class SelectionTest(unittest.TestCase):
 
     def test_console_operations_combines_host_client_scopes(self):
         cases = json.loads(self.invoke("--list", "--scope", "console.operations"))
-        self.assertEqual(len(cases), 170)
+        self.assertEqual(len(cases), 156)
         self.assertEqual(sum(case["scope"] == "console.managed" for case in cases), 2)
         exact = json.loads(self.invoke("--list", "--scope", "console.operations", "--case", cases[0]["case"]))
         self.assertEqual(exact, [cases[0]])
@@ -111,17 +111,19 @@ class SelectionTest(unittest.TestCase):
                           ["dataset.http", "dataset.http", "dataset.http", "dataset.sdk", "dataset.sdk"])
         self.assertTrue(all(case["nodes"] == 13 for case in dataset))
         console = json.loads(self.invoke("--list", "--layer", "console"))
-        self.assertEqual(len(console), 170)
+        self.assertEqual(len(console), 156)
         wal_nodes = {"remove_leader_from_five_node_group_elects_new_leader": 6,
                      "quorum_grows_and_shrinks_while_the_group_is_written": 6,
                      "group_zero_loses_and_gains_a_member": 5,
+                     "the_leader_of_group_zero_is_removed": 5,
                      "an_operation_goes_on_without_the_console_that_submitted_it": 4,
                      "an_addition_is_completed_when_the_leader_of_group_zero_stops": 6,
                      "an_addition_waits_for_group_zero_and_its_group_does_not": 6,
                      "a_member_whose_node_stopped_is_removed_and_the_group_gets_another": 5,
                      "a_change_that_waits_for_a_frozen_node_is_completed_without_it": 5,
                      "remove_unreachable_leader_retains_group0_membership": 6, "replica_add_remove_wires_peers_bidirectionally": 3, "damaged_replica_is_reported_and_replaced": 4, "damaged_replica_is_replaced_while_the_group_is_written": 4, "damaged_replica_is_deleted_and_a_replica_added_back": 4, "add_replica_finishes_a_replacement_stopped_after_its_first_step": 4, "add_replica_completes_while_the_group_is_written": 4, "a_replica_left_catching_up_is_deleted_and_its_node_gets_a_replica": 3, "an_addition_that_fails_after_it_started_is_reported_by_the_group": 4, "restart_3node_1group": 4, "restart_5node_1group": 6,
-                     "restart_5node_2group": 6, "restart_6node_2group_overlap": 7}
+                     "restart_5node_2group": 6, "restart_6node_2group_overlap": 7, "restart_1node_1group": 2,
+                     "a_node_admitted_after_bootstrap_is_reached_at_its_own_kv_ports": 2}
         for case in console:
             if case["case"] == "console::cli_container::pending_free_accounting":
                 self.assertEqual(case["nodes"], 1)
@@ -131,13 +133,13 @@ class SelectionTest(unittest.TestCase):
                 self.assertEqual(case["nodes"], 5)
             elif case["scope"] == "console.web.wal":
                 self.assertEqual(case["nodes"], wal_nodes[case["case"].rsplit("::", 1)[-1]])
+            elif case["case"] == "console::browser_inspector::activity":
+                self.assertEqual(case["nodes"], 2)
             else:
-                self.assertEqual(case["nodes"], 4 if case["scope"] in ("console.web.lifecycle", "console.web.recovery", "console.native.browser.shell")
-                                 else 1 if case["scope"] in ("console.web.disposable", "console.web.standalone", "console.web.registry")
-                                 else 2 if case["scope"] in ("console.web.bootstrap", "console.browser.discovery")
-                                 else 13 if case["scope"] == "console.web.access"
-                                 else 5 if case["scope"].startswith("console.web.")
-                                 else 1 if case["scope"] in ("console.managed", "console.browser.shell", "console.browser.registry", "console.browser.lifecycle", "console.browser.kv", "console.browser.canvas", "console.browser.inspector", "console.clients") else 3)
+                self.assertEqual(case["nodes"], 4 if case["scope"] in ("console.native.browser.shell", "console.web.catalog", "console.web.slots")
+                                 else 1 if case["scope"] == "console.web.node"
+                                 else 2 if case["scope"] == "console.browser.discovery"
+                                 else 1 if case["scope"] in ("console.managed", "console.browser.shell", "console.browser.registry", "console.browser.kv", "console.browser.canvas", "console.browser.inspector", "console.clients") else 3)
         iceberg = json.loads(self.invoke("--list", "--layer", "iceberg"))
         self.assertEqual(len(iceberg), 37)
         gc = [case for case in iceberg if case["scope"] == "iceberg.gc"]

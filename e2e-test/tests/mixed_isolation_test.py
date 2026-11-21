@@ -34,7 +34,7 @@ class MixedIsolationTest(unittest.TestCase):
             pass
 
         with tempfile.TemporaryDirectory() as directory:
-            with patch("mixed_isolation.Cluster", TestCluster), patch("mixed_isolation.StandaloneWebCluster", TestWeb):
+            with patch("mixed_isolation.Cluster", TestCluster), patch("mixed_isolation.NodeWebCluster", TestWeb):
                 with self.assertRaisesRegex(RuntimeError, "owned KV restart failed"):
                     run_mixed("release", directory, Path(directory))
         self.assertCountEqual(closed, ["TestCluster", "TestWeb"])

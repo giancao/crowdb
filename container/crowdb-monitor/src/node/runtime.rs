@@ -323,7 +323,6 @@ fn web_service(profile: &DeploymentProfile, monitor_port: u16) -> Result<Service
         root.join("console").to_string_lossy().into_owned(),
         "--node-monitor".into(),
         format!("http://127.0.0.1:{}", monitor_port),
-        "--skip-startup-restore".into(),
         "--ui-root".into(),
         profile
             .paths

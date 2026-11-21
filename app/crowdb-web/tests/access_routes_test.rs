@@ -1,6 +1,11 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
+#[path = "common/bound_node.rs"]
+mod bound_node;
+#[path = "common/memory_kv.rs"]
+mod memory_kv;
+
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::routing::any;
@@ -147,7 +152,7 @@ async fn native_deployment_resolves_cluster_origins_and_private_reader() {
     task.abort();
 }
 
-fn configured(origin: &str) -> axum::Router {
+async fn configured(origin: &str) -> (axum::Router, bound_node::TestBoundNode) {
     let mut config = ConsoleConfig::default();
     for protocol in ["s3", "iceberg"] {
         let mut entry = ServerEntry::new(format!("console-access-{protocol}"), origin.to_string());
@@ -155,7 +160,9 @@ fn configured(origin: &str) -> axum::Router {
         entry.auto_start = false;
         config.servers.push(entry);
     }
-    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("root-access").keep();
+    let workspace = crowdb_test_harness::test_dirs::tempdir_in_test_data("root-access").keep();
+    let root = workspace.join("console");
+    std::fs::create_dir_all(&root).unwrap();
     let credentials = crowdb_monitor::ServerCredentials::load_or_create(&root).unwrap();
     credentials
         .persist_client(&crowdb_monitor::ClientCredentials {
@@ -167,11 +174,9 @@ fn configured(origin: &str) -> axum::Router {
             secret_access_key: "server-secret".into(),
         })
         .unwrap();
-    router(
-        AppState::with_runtime_root(config, root)
-            .with_iceberg_reader("r".repeat(32))
-            .unwrap(),
-    )
+    let node = bound_node::TestBoundNode::start(config, &workspace).await;
+    let state = node.state.clone().with_iceberg_reader("r".repeat(32)).unwrap();
+    (router(state), node)
 }
 
 #[tokio::test]
@@ -197,7 +202,7 @@ async fn iceberg_proxy_preserves_client_retry_identity_and_duplicate_header_vali
     let task = tokio::spawn(async move {
         axum::serve(listener, upstream).await.unwrap();
     });
-    let app = configured(&origin);
+    let (app, _node) = configured(&origin).await;
     for duplicate in [false, true] {
         let mut builder = Request::builder()
             .method("POST")
@@ -309,7 +314,7 @@ async fn root_catalog_uses_server_held_read_and_write_credentials() {
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let app = configured(&format!("http://{}", listener.local_addr().unwrap()));
+    let (app, _node) = configured(&format!("http://{}", listener.local_addr().unwrap())).await;
     let task = tokio::spawn(async move {
         axum::serve(listener, upstream).await.unwrap();
     });
@@ -368,7 +373,8 @@ async fn s3_root_with_or_without_trailing_slash_reaches_native_service() {
         axum::serve(listener, upstream).await.unwrap();
     });
     for path in ["/api/access/s3", "/api/access/s3/"] {
-        let response = configured(&address)
+        let (app, _node) = configured(&address).await;
+        let response = app
             .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
             .await
             .unwrap();
@@ -406,7 +412,7 @@ async fn root_proxy_signs_with_server_credentials_and_preserves_ranges_and_statu
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let app = configured(&format!("http://{}", listener.local_addr().unwrap()));
+    let (app, _node) = configured(&format!("http://{}", listener.local_addr().unwrap())).await;
     let task = tokio::spawn(async move {
         axum::serve(listener, upstream).await.unwrap();
     });
@@ -435,7 +441,8 @@ async fn root_proxy_signs_with_server_credentials_and_preserves_ranges_and_statu
 #[tokio::test]
 async fn proxy_rejects_unknown_protocol_and_non_catalog_paths_before_network() {
     for path in ["/api/access/other/x", "/api/access/iceberg/admin"] {
-        let response = configured("http://127.0.0.1:1")
+        let (app, _node) = configured("http://127.0.0.1:1").await;
+        let response = app
             .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
             .await
             .unwrap();
@@ -450,7 +457,9 @@ async fn access_configuration_rejects_embedded_credentials_and_paths() {
         "http://user:secret@localhost",
         "http://localhost/admin",
     ] {
-        let response = router(AppState::new(vec![]))
+        let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("access-connections");
+        let node = bound_node::TestBoundNode::start(ConsoleConfig::default(), root.path()).await;
+        let response = router(node.state.clone())
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -470,7 +479,9 @@ async fn access_configuration_rejects_embedded_credentials_and_paths() {
 #[tokio::test]
 async fn group0_data_mutations_are_rejected_before_leader_resolution() {
     for operation in ["put", "delete"] {
-        let response = router(AppState::new(vec![]))
+        let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("group0-mutations");
+        let node = bound_node::TestBoundNode::start(ConsoleConfig::default(), root.path()).await;
+        let response = router(node.state.clone())
             .oneshot(
                 Request::builder()
                     .method("POST")

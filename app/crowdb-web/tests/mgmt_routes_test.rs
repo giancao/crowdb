@@ -3,6 +3,11 @@
 
 //! Cached topology must not substitute for confirmed Group-0 authority.
 
+#[path = "common/bound_node.rs"]
+mod bound_node;
+#[path = "common/memory_kv.rs"]
+mod memory_kv;
+
 use crowdb_console_shared::cluster::{NodeHealth, NodeStore};
 use crowdb_console_shared::monitor::NodeRecord;
 use crowdb_console_shared::ConsoleConfig;
@@ -63,14 +68,16 @@ async fn store_reads_reject_cached_topology_without_group0() {
 
 /// The id of a new replica comes from Group 0. A request that names one is
 /// refused as malformed, not given another id; without the field the same
-/// request gets as far as asking the cluster, which this test does not have.
+/// request gets as far as asking the cluster, which has no such group.
 #[tokio::test]
 async fn adding_a_replica_refuses_a_request_that_names_its_id() {
     let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
         .unwrap();
     let address = listener.local_addr().unwrap();
-    let state = AppState::with_config(ConsoleConfig::default(), None);
+    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("replica-request");
+    let node = bound_node::TestBoundNode::start(ConsoleConfig::default(), root.path()).await;
+    let state = node.state.clone();
     tokio::spawn(async move {
         axum::serve(listener, router(state)).await.unwrap();
     });
@@ -87,5 +94,5 @@ async fn adding_a_replica_refuses_a_request_that_names_its_id() {
         .unwrap();
     assert_eq!(named.status(), 422);
     let plain = add(serde_json::json!({"node_id": 2})).await.unwrap();
-    assert!(plain.status().is_server_error(), "{}", plain.status());
+    assert_eq!(plain.status(), 404);
 }

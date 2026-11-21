@@ -145,12 +145,28 @@ fn host_of(rpc_url: &str) -> String {
 ///
 /// Node-mode data groups discover their own quorum through confirmed endpoint
 /// hints. Their data authority remains independent of Group 0 availability.
+/// A group whose leader cannot be reached is an upstream failure.
+fn map_kv_err(error: crowdb_console_shared::error::Error) -> (StatusCode, Json<ErrorBody>) {
+    use crowdb_paxos_kv_client::Error as Kv;
+    match &error {
+        crowdb_console_shared::error::Error::KvClient(
+            Kv::NoLeader { .. }
+            | Kv::Transport { .. }
+            | Kv::RetriesExhausted { .. }
+            | Kv::Topology(_)
+            | Kv::NoSeeds
+            | Kv::DiscoveryUnreachable { .. },
+        ) => err_502(error.to_string()),
+        _ => map_config_err(error),
+    }
+}
+
 async fn kv_op_context(
     state: &AppState,
     sid: u64,
     gid: u64,
 ) -> Result<crowdb_console_shared::ops::OpContext, (StatusCode, Json<ErrorBody>)> {
-    if state.node_monitor_url.is_some() && (sid != 0 || gid != 0) {
+    if sid != 0 || gid != 0 {
         return state
             .op_context()
             .await
@@ -278,7 +294,7 @@ pub async fn http_kv_get(
     let t_get = std::time::Instant::now();
     let outcome = ops::kv_data::get(&ctx, sid, gid, &key)
         .await
-        .map_err(map_config_err)?;
+        .map_err(map_kv_err)?;
     tracing::debug!(
         "http_kv_get: store={sid} group={gid} key={} get in {}ms",
         String::from_utf8_lossy(&key),
@@ -362,7 +378,7 @@ pub async fn http_kv_scan(
     let ScanOutcome { items, truncated, .. } =
         ops::kv_data::scan(&ctx, sid, gid, &prefix, &start_after, limit)
             .await
-            .map_err(map_config_err)?;
+            .map_err(map_kv_err)?;
     let items = items
         .into_iter()
         .map(|(k, v)| KvScanItemView {
@@ -399,7 +415,7 @@ pub async fn http_kv_put(
     let t_put = std::time::Instant::now();
     let out = ops::kv_data::put(&ctx, sid, gid, &key, &value, Some((body.client_id, body.seq)))
         .await
-        .map_err(map_config_err)?;
+        .map_err(map_kv_err)?;
     tracing::debug!(
         "http_kv_put: store={sid} group={gid} key={} put in {}ms",
         String::from_utf8_lossy(&key),
@@ -427,7 +443,7 @@ pub async fn http_kv_delete(
     let ctx = kv_op_context(&state, sid, gid).await?;
     let out = ops::kv_data::delete(&ctx, sid, gid, &key, Some((body.client_id, body.seq)))
         .await
-        .map_err(map_config_err)?;
+        .map_err(map_kv_err)?;
     Ok(Json(KvWriteResponse {
         ok: true,
         revision: out.revision,

@@ -34,6 +34,10 @@ pub struct PxRemoteReplica {
     pub(crate) node_id: PxNodeId,
     pub(crate) endpoint: String,
     rpc_endpoint: arc_swap::ArcSwap<String>,
+    /// The management API gave this address in this run. It is used until
+    /// the monitor verifies an address of the member; from then on the
+    /// member is fenced like one restored from disk.
+    endpoint_supplied: AtomicBool,
     /// Per-RPC deadline for the crowdb-rpc unary calls (`Prepare`, `Accept`,
     /// `PreVote`, `RequestVote`, `Heartbeat`, `StepDown`, resolve). Snapshot of
     /// `PxElectionConfig::peer_rpc_timeout_ms`.
@@ -227,6 +231,7 @@ impl PxRemoteReplica {
         Self {
             node_id,
             rpc_endpoint: arc_swap::ArcSwap::from_pointee(endpoint.clone()),
+            endpoint_supplied: AtomicBool::new(false),
             endpoint,
             rpc_timeout: Duration::from_millis(PxElectionConfig::DEFAULT.peer_rpc_timeout_ms),
             voting: true,
@@ -470,7 +475,24 @@ impl PxRemoteReplica {
         self.rpc_endpoint.load()
     }
 
+    /// Mark the address as given by the management API in this run.
+    #[must_use]
+    pub fn with_supplied_endpoint(self) -> Self {
+        self.endpoint_supplied.store(true, Ordering::Release);
+        self
+    }
+
+    #[must_use]
+    pub fn endpoint_supplied(&self) -> bool {
+        self.endpoint_supplied.load(Ordering::Acquire)
+    }
+
     pub(crate) fn set_recovery_endpoint(&self, endpoint: Option<std::net::SocketAddr>) {
+        if endpoint.is_some() {
+            self.endpoint_supplied.store(false, Ordering::Release);
+        } else if self.endpoint_supplied() {
+            return;
+        }
         let endpoint = endpoint.map_or_else(String::new, |address| address.to_string());
         if self.rpc_endpoint.load().as_str() != endpoint {
             self.rpc_endpoint.store(Arc::new(endpoint));

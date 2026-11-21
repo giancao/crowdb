@@ -1,6 +1,11 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
+#[path = "common/bound_node.rs"]
+mod bound_node;
+#[path = "common/memory_kv.rs"]
+mod memory_kv;
+
 use axum::{
     body::Body,
     http::{Request, StatusCode},
@@ -9,7 +14,7 @@ use crowdb_console_shared::{
     config::{NodeEntry, RackEntry},
     ConsoleConfig,
 };
-use crowdb_web::{router, AppState};
+use crowdb_web::router;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -62,7 +67,8 @@ fn config() -> ConsoleConfig {
 #[tokio::test]
 async fn durable_plan_survives_state_recreation_and_rejects_competing_writers() {
     let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("service-plan");
-    let state = AppState::with_runtime_root(config(), root.path().to_owned());
+    let node = bound_node::TestBoundNode::start(config(), root.path()).await;
+    let state = node.state.clone();
     let app = router(state.clone());
     let kinds = [
         "paxos-kv",
@@ -93,7 +99,7 @@ async fn durable_plan_survives_state_recreation_and_rejects_competing_writers() 
     }
     let (status, _) = request(&app, "PUT", "/api/nodes/1/service-plan", body.clone()).await;
     assert_eq!(status, StatusCode::CONFLICT);
-    let recovered = router(AppState::with_runtime_root(config(), root.path().to_owned()));
+    let recovered = router(node.reopened(config()).await);
     let (status, plans) = request(&recovered, "GET", "/api/service-plans", Value::Null).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(plans["1"], saved);
@@ -117,7 +123,8 @@ async fn durable_plan_survives_state_recreation_and_rejects_competing_writers() 
 #[tokio::test]
 async fn plan_rejects_legacy_kinds_and_invalid_listener_configuration() {
     let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("service-plan-validation");
-    let app = router(AppState::with_runtime_root(config(), root.path().to_owned()));
+    let node = bound_node::TestBoundNode::start(config(), root.path()).await;
+    let app = router(node.state.clone());
     let steps: serde_json::Map<_, _> = [
         "access-server",
         "chunk-kv",

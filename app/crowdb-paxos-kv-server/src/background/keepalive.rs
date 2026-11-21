@@ -93,32 +93,31 @@ impl KeepAliveLoop {
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
             let mut stop_rx = stop_rx;
+            // A missed heartbeat is retried at the short interval: waiting a
+            // regular interval would let the registration outlive its TTL.
+            let mut on_schedule = registered;
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
-                        if bootstrap_local
+                        let sent = if bootstrap_local
                             && !refresh_discovery(&registry, &svc, &mgmt_seeds, &mut discovered_seeds).await
                         {
-                            continue;
-                        }
-                        let (stores, groups) = hosted_summary(&registry);
-                        let heartbeat_started = tokio::time::Instant::now();
-                        if let Err(e) = svc
-                            .heartbeat_kv_server(identity, &rpc_endpoint, &stores, &groups, "ok", &data_root)
-                            .await
-                        {
-                            if registered {
-                                warn!(error = %e, "keep-alive: heartbeat failed");
-                            } else {
-                                debug!(error = %e, "keep-alive: registration retry failed");
-                            }
-                        } else if !registered {
+                            None
+                        } else {
+                            heartbeat(&registry, &svc, identity, &rpc_endpoint, &data_root, registered).await
+                        };
+                        if sent.is_some() && !registered {
                             registered = true;
                             info!(instance_id, "keep-alive: registered");
-                            ticker = tokio::time::interval_at(
-                                heartbeat_started + regular_interval,
-                                regular_interval,
-                            );
+                        }
+                        if sent.is_some() != on_schedule {
+                            on_schedule = sent.is_some();
+                            ticker = match sent {
+                                Some(started) => tokio::time::interval_at(started + regular_interval, regular_interval),
+                                None => {
+                                    tokio::time::interval_at(tokio::time::Instant::now() + retry_interval, retry_interval)
+                                }
+                            };
                             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                         }
                     }
@@ -161,6 +160,33 @@ impl KeepAliveLoop {
         }
         if let Some(h) = self.handle.take() {
             let _ = h.await;
+        }
+    }
+}
+
+/// Send one heartbeat. Returns when it was stamped, or `None` when it failed.
+async fn heartbeat(
+    registry: &PaxosKvStoreRegistry,
+    service: &ServiceRegistryClient,
+    identity: crowdb_protocol::common::KvServerIdentity,
+    rpc_endpoint: &str,
+    data_root: &str,
+    registered: bool,
+) -> Option<tokio::time::Instant> {
+    let (stores, groups) = hosted_summary(registry);
+    let started = tokio::time::Instant::now();
+    match service
+        .heartbeat_kv_server(identity, rpc_endpoint, &stores, &groups, "ok", data_root)
+        .await
+    {
+        Ok(()) => Some(started),
+        Err(error) => {
+            if registered {
+                warn!(%error, "keep-alive: heartbeat failed");
+            } else {
+                debug!(%error, "keep-alive: registration retry failed");
+            }
+            None
         }
     }
 }

@@ -43,9 +43,6 @@ pub(super) fn failure(error: DiskError) -> Failure {
 
 /// Group 0 as the console of this node reaches it.
 pub(super) async fn hardware(state: &AppState) -> Result<HardwareClient, Failure> {
-    if state.node_monitor_url.is_none() {
-        return Err(err_404("Node monitor is not configured"));
-    }
     crate::mgmt::build_hardware_client(state)
         .await
         .ok_or_else(|| err_409("Storage operations are waiting for Group 0"))
@@ -55,9 +52,6 @@ pub(super) async fn hardware(state: &AppState) -> Result<HardwareClient, Failure
 /// node: Group 0, the cluster this node is bound to, and this node's own
 /// key. `waiting` is said while the node has no binding.
 pub(super) async fn access(state: &AppState, waiting: &str) -> Result<DiskAccess, Failure> {
-    if state.node_monitor_url.is_none() {
-        return Err(err_404("Node monitor is not configured"));
-    }
     let binding = crate::node::cluster_binding(state)?.ok_or_else(|| err_409(waiting))?;
     Ok(DiskAccess {
         hardware: hardware(state).await?,
@@ -84,10 +78,7 @@ pub(super) async fn disk_at(
     Ok((hardware, key))
 }
 
-pub(crate) async fn local(State(state): State<AppState>) -> Result<Json<DiskInventory>, Failure> {
-    if state.node_monitor_url.is_none() {
-        return Err(err_404("Node monitor is not configured"));
-    }
+pub(crate) async fn local(State(_state): State<AppState>) -> Result<Json<DiskInventory>, Failure> {
     let value = local_control(&super::control_socket(), &NodeControl::DiskInventory)
         .await
         .map_err(map_config_err)?;
@@ -113,9 +104,6 @@ pub(super) fn remote_node(
     state: &AppState,
     id: u64,
 ) -> Result<crowdb_console_shared::config::NodeEntry, Failure> {
-    if state.node_monitor_url.is_none() {
-        return Err(err_404("Node monitor is not configured"));
-    }
     let mut node = state
         .config
         .read()

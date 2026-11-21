@@ -51,6 +51,9 @@ pub(super) async fn restart_recovery(tag: &str, groups: &[GroupSpec]) {
     // Preserve the original bounded bootstrap readiness observation.
     let init_deadline = Instant::now() + Duration::from_secs(15);
     loop {
+        if cluster.initialized {
+            break;
+        }
         let (status, body) = json_post(
             &cluster.client,
             &format!("{}/api/cluster/init", cluster.base),
@@ -101,7 +104,7 @@ pub(super) async fn restart_recovery(tag: &str, groups: &[GroupSpec]) {
             g.store_id,
             g.group_id,
             g.nodes.len(),
-            Duration::from_secs(3),
+            crate::console::web_voters::ELECTION,
         )
         .await;
     }
@@ -218,7 +221,7 @@ pub(super) async fn restart_recovery(tag: &str, groups: &[GroupSpec]) {
                 &cluster.base,
                 g.store_id,
                 store_group_count[&g.store_id],
-                Duration::from_secs(3),
+                crate::console::web_voters::RECOVERY,
             )
             .await;
         }
@@ -228,7 +231,7 @@ pub(super) async fn restart_recovery(tag: &str, groups: &[GroupSpec]) {
             g.store_id,
             g.group_id,
             g.nodes.len(),
-            Duration::from_secs(3),
+            crate::console::web_voters::RECOVERY,
         )
         .await;
     }
@@ -241,7 +244,7 @@ pub(super) async fn restart_recovery(tag: &str, groups: &[GroupSpec]) {
             g.store_id,
             g.group_id,
             g.nodes.len(),
-            Duration::from_secs(3),
+            crate::console::web_voters::ELECTION,
         )
         .await;
     }

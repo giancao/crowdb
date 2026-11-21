@@ -9,7 +9,8 @@ use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
 async fn leader(http: &Client, base: &str) -> u64 {
-    for _ in 0..20 {
+    let deadline = Instant::now() + super::web_voters::ELECTION;
+    while Instant::now() < deadline {
         let group = request(
             http,
             base,
@@ -71,8 +72,12 @@ async fn assert_authoritative_voters(ips: &[String]) {
     let artifacts = std::path::PathBuf::from(std::env::var("CROWDB_E2E_ARTIFACTS").unwrap());
     let mounts: Value =
         serde_json::from_slice(&std::fs::read(artifacts.join("mounts.json")).unwrap()).unwrap();
-    for data in &mounts["host_data"].as_array().unwrap()[..ips.len()] {
-        let path = std::path::PathBuf::from(data.as_str().unwrap()).join("kv/conf/node-config.json");
+    for (index, data) in mounts["host_data"].as_array().unwrap()[..ips.len()]
+        .iter()
+        .enumerate()
+    {
+        let path =
+            super::web_voters::kv_root(data.as_str().unwrap(), index + 1).join("conf/node-config.json");
         let config: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         let store = config["stores"]
             .as_array()
@@ -453,7 +458,7 @@ async fn add_replica_finishes_a_replacement_stopped_after_its_first_step() {
     let mounts: Value =
         serde_json::from_slice(&std::fs::read(artifacts.join("mounts.json")).unwrap()).unwrap();
     let journals =
-        std::path::PathBuf::from(mounts["host_data"][2].as_str().unwrap()).join("kv/waldata/store7");
+        super::web_voters::kv_root(mounts["host_data"][2].as_str().unwrap(), 3).join("waldata/store7");
     let names: Vec<String> = std::fs::read_dir(&journals)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
@@ -505,7 +510,7 @@ async fn damaged_replica_is_deleted_and_a_replica_added_back() {
     let mounts: Value =
         serde_json::from_slice(&std::fs::read(artifacts.join("mounts.json")).unwrap()).unwrap();
     let journals =
-        std::path::PathBuf::from(mounts["host_data"][1].as_str().unwrap()).join("kv/waldata/store7");
+        super::web_voters::kv_root(mounts["host_data"][1].as_str().unwrap(), 2).join("waldata/store7");
     let names: Vec<String> = std::fs::read_dir(&journals)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
@@ -672,7 +677,7 @@ async fn damaged_replica_is_reported_and_replaced() {
     let mounts: Value =
         serde_json::from_slice(&std::fs::read(artifacts.join("mounts.json")).unwrap()).unwrap();
     let journals =
-        std::path::PathBuf::from(mounts["host_data"][1].as_str().unwrap()).join("kv/waldata/store7");
+        super::web_voters::kv_root(mounts["host_data"][1].as_str().unwrap(), 2).join("waldata/store7");
     let names: Vec<String> = std::fs::read_dir(&journals)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())

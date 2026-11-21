@@ -37,10 +37,11 @@ class RetainedNetworkTest(unittest.TestCase):
         cpu, memory = case_resources(Case("s3.nodes", "joint", s3_node_fault=True), 0.2)
         self.assertAlmostEqual(cpu, 1.5)
         self.assertEqual(memory, 7872)
+        # Five voters and a console node at 768 MiB each, the host client, and five retained networks.
         cpu, memory = case_resources(Case("console.web.wal", "unreachable",
                                          stores=(0,) * 5, preserve_network=True), 0.25)
         self.assertAlmostEqual(cpu, 1.5)
-        self.assertEqual(memory, 3664)
+        self.assertEqual(memory, 5200)
 
     def test_server_uses_retained_namespace_and_cleanup_removes_it_last(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -23,7 +23,7 @@ test('Managed native KV, Iceberg, S3, Dataset and Chunk operations retain hardwa
     const capabilities = await request.get('/api/mode');
     expect(capabilities.ok(), await capabilities.text()).toBeTruthy();
     const actual = await capabilities.json();
-    expect(actual).toEqual({ mode: 'node', readonly: false });
+    expect(actual).toEqual({ mode: 'node' });
     await expect(page.getByLabel('Management token')).toHaveCount(0);
   });
   await step('managed user KV read', async () => {

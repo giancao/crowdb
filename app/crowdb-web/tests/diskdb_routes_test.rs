@@ -10,19 +10,16 @@
 //!   - `PUT /api/disks/:disk_id/status` → 404 unknown disk, 400 invalid status
 //!   - `POST .../disks/batch` → 3 valid, 1 malformed, duplicate ids, missing dg
 
+#[path = "common/bound_node.rs"]
+mod bound_node;
+
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::time::Duration;
 
 #[path = "common/memory_kv.rs"]
 mod memory_kv;
 
-use crowdb_console_shared::{ConsoleConfig, DiskGroupEntry, NodeEntry, RackEntry, ServerEntry};
-use crowdb_paxos_kv_client::{ClientConfig, HardwareClient, PaxosKvClient};
-use crowdb_protocol::{
-    common::{NodeValue, RackValue},
-    diskdb::rpc::DiskGroupValue,
-};
+use crowdb_console_shared::{ConsoleConfig, DiskGroupEntry, NodeEntry, RackEntry};
 use crowdb_web::{router, AppState};
 use serde_json::{json, Value};
 
@@ -61,65 +58,7 @@ async fn spawn_web_with_disk_group(rack_id: u64, node_id: u64, dg_id: u64) -> So
     spawn_web_with_config(config, true).await
 }
 
-async fn spawn_web_with_config(mut cfg: ConsoleConfig, with_group0: bool) -> SocketAddr {
-    let cluster = if with_group0 {
-        Some(memory_kv::TestKvCluster::start().await)
-    } else {
-        None
-    };
-    let kv = if let Some(cluster) = &cluster {
-        cfg.servers
-            .push(ServerEntry::new("metadata", &cluster.mgmt_endpoints[0]));
-        let kv = Arc::new(PaxosKvClient::new(ClientConfig::new(
-            cluster.mgmt_endpoints.clone(),
-        )));
-        kv.seed_leader(0, 0, cluster.group0_leader_endpoint.clone());
-        let hardware = HardwareClient::from_shared(kv.clone());
-        for rack in &cfg.racks {
-            hardware
-                .add_rack(
-                    rack.id,
-                    &RackValue {
-                        node_ids: cfg
-                            .nodes
-                            .iter()
-                            .filter(|node| node.rack_id == rack.id)
-                            .map(|node| node.id)
-                            .collect(),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap();
-        }
-        for node in &cfg.nodes {
-            hardware
-                .add_node(
-                    node.rack_id,
-                    node.id,
-                    &NodeValue {
-                        disk_group_ids: cfg
-                            .disk_groups
-                            .iter()
-                            .filter(|group| group.node_id == node.id)
-                            .map(|group| group.id)
-                            .collect(),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap();
-        }
-        for group in &cfg.disk_groups {
-            hardware
-                .add_disk_group(group.rack_id, group.node_id, group.id, &DiskGroupValue::default())
-                .await
-                .unwrap();
-        }
-        Some(kv)
-    } else {
-        None
-    };
+async fn spawn_web_with_config(cfg: ConsoleConfig, with_group0: bool) -> SocketAddr {
     let addr_bind = SocketAddr::from(([127, 0, 0, 1], 0));
     let listener = tokio::net::TcpListener::bind(addr_bind).await.expect("bind");
     let addr = listener.local_addr().expect("local_addr");
@@ -132,11 +71,17 @@ async fn spawn_web_with_config(mut cfg: ConsoleConfig, with_group0: bool) -> Soc
             .as_nanos()
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    let cfg_path = dir.join("console.toml");
-    let state = AppState::with_config(cfg, Some(cfg_path));
-    *state.kv_client.write().await = kv;
+    let node = if with_group0 {
+        Some(bound_node::TestBoundNode::start(cfg.clone(), &dir).await)
+    } else {
+        None
+    };
+    let state = node.as_ref().map_or_else(
+        || AppState::with_config(cfg, Some(dir.join("console.toml"))),
+        |node| node.state.clone(),
+    );
     tokio::spawn(async move {
-        let _cluster = cluster;
+        let _node = node;
         axum::serve(listener, router(state)).await.unwrap();
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -199,7 +144,7 @@ async fn diskdb_usage_returns_502_without_group_zero() {
 
 #[tokio::test]
 async fn set_disk_status_returns_404_for_unknown_disk() {
-    let addr = spawn_web().await;
+    let addr = spawn_web_with_config(ConsoleConfig::default(), true).await;
     let base = format!("http://{addr}");
     let client = reqwest::Client::new();
 

@@ -4,7 +4,7 @@
 //! Fixed-origin Dataset control proxy with bounded metadata and private credentials.
 
 use crate::{
-    error::{err_400, err_403, err_502},
+    error::{err_400, err_502},
     state::AppState,
 };
 use axum::{body::Body, extract::Request, http::Method, response::Response};
@@ -52,9 +52,6 @@ async fn forward(state: AppState, request: Request) -> Result<Response, super::A
         return Err(err_400("Unsupported Dataset control version or namespace"));
     }
     let observe = observes(request.method(), request.uri().path());
-    if state.readonly && !observe {
-        return Err(err_403("Workspace is readonly"));
-    }
     if !matches!(
         *request.method(),
         Method::GET | Method::HEAD | Method::POST | Method::PUT | Method::DELETE

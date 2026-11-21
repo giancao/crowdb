@@ -114,6 +114,8 @@ pub(crate) async fn prepare(
     } else {
         NodeRecord {
             web_port: 9090,
+            kv_management_port: crowdb_protocol::PAXOS_KV_SERVER_MGMT_BASE,
+            kv_rpc_port: crowdb_protocol::PAXOS_KV_SERVER_RPC_BASE,
             discovery_id: id.to_string(),
             node_id: super::admission::next_node_id(&config, &records)?,
             physical_host_id: handshake.physical_host_id,

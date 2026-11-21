@@ -183,7 +183,7 @@ fn execute_reconcile(plan: &[ReconcileAction], registry: &PaxosKvStoreRegistry) 
         if !action.seed_remotes.is_empty() {
             if let Some(store) = registry.get_store(action.store_id) {
                 if let Some(group) = store.get_group(action.group_id) {
-                    let new_group = rebuild_group_with_new_remotes(&group, &action.seed_remotes);
+                    let new_group = rebuild_group_with_new_remotes(&group, &action.seed_remotes, false);
                     let _ = super::member_routes::apply(
                         &new_group,
                         &registry.config.config_root,

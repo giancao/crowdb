@@ -1090,6 +1090,26 @@ async fn replaceable(
     Ok((node_id, replicas))
 }
 
+/// Record that the id of a replica that leaves its group is not given out
+/// again. This is the first write to Group 0 after the replica stepped
+/// down: when it led Group 0, the write waits for the election of the next
+/// leader. Every group takes this path; Group 0 answers the others at once.
+async fn retire_removed_replica_id(
+    ctx: &MembershipContext,
+    store_id: u64,
+    group_id: u64,
+    replica_id: u64,
+    removing: Reporter<'_>,
+) -> Result<()> {
+    super::replica_join::after_step_down(removing, || async {
+        ctx.membership()
+            .retire_replica_id(store_id, group_id, replica_id)
+            .await
+            .map_err(Error::from)
+    })
+    .await
+}
+
 async fn remove_member(
     ctx: &MembershipContext,
     store_id: u64,
@@ -1180,10 +1200,7 @@ async fn remove_member(
             })?;
     }
 
-    // The id of a replica that leaves the group is not given out again.
-    ctx.membership()
-        .retire_replica_id(store_id, group_id, replica_id)
-        .await?;
+    retire_removed_replica_id(ctx, store_id, group_id, replica_id, removing).await?;
     let installing = begin_membership_change(
         ctx,
         store_id,

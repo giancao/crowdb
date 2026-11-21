@@ -159,6 +159,8 @@ fn owner() -> NodeRecord {
         rack_id: 4,
         host: "node-7".into(),
         web_port: 9090,
+        kv_management_port: 10135,
+        kv_rpc_port: 11135,
         ssh_port: 2222,
         ssh_user: "crowdb".into(),
         operation_id: "admit-7".into(),

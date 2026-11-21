@@ -150,3 +150,91 @@ async fn a_recovered_singleton_registers_its_current_address_with_unreachable_re
     http.abort();
     store.shutdown(Duration::from_secs(1)).await;
 }
+
+#[tokio::test]
+async fn a_heartbeat_missed_while_registered_is_retried_well_before_the_next_interval() {
+    async fn topology(State(store): State<Arc<PxKvStore>>) -> Json<serde_json::Value> {
+        Json(serde_json::json!({"stores": [store.status()]}))
+    }
+    fn unix_ms() -> u64 {
+        u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap()
+    }
+    const INTERVAL_SECS: u64 = 6;
+    let store = Arc::new(PxKvStore::new(0, "127.0.0.1:0".parse().unwrap()));
+    store.add_group(PxGroup::new(
+        0,
+        PxLocalReplica::new(1, PxLocalReplicaRole::Leader),
+    ));
+    store.start().await.unwrap();
+    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("keepalive-missed-heartbeat");
+    let mut config = PaxosKvConfig::for_tests();
+    config.config_root = root.path().to_path_buf();
+    let registry = Arc::new(PaxosKvStoreRegistry::with_config(config));
+    registry.add_store(0, &store);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let management = format!("http://{}", listener.local_addr().unwrap());
+    let router = Router::new()
+        .route("/topology", get(topology))
+        .with_state(store.clone());
+    let http = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let keepalive = KeepAliveLoop::spawn(
+        registry,
+        KvServerIdentity {
+            instance_id: 7,
+            node_id: Some(1),
+        },
+        management.clone(),
+        &store.listen_addr().unwrap().to_string(),
+        Vec::new(),
+        String::new(),
+        INTERVAL_SECS,
+    );
+    let client = PaxosKvClient::new(ClientConfig::new(Vec::new()));
+    client.seed_leader(0, 0, store.listen_addr().unwrap().to_string());
+    let observations = crowdb_paxos_kv_client::ServiceRegistryClient::new(client);
+    let registered = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(value) = observations.read_instance("kv-server", 7).await.unwrap() {
+                break value.last_heartbeat_ms;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Discovery hints that resolve nowhere make the first regular heartbeat miss.
+    let hints = root.path().join("group0-discovery.json");
+    std::fs::write(&hints, br#"{"management_seeds":["http://127.0.0.1:1"]}"#).unwrap();
+    let missed = registered + INTERVAL_SECS * 1000 + 300;
+    tokio::time::sleep(Duration::from_millis(missed.saturating_sub(unix_ms()))).await;
+    std::fs::write(
+        &hints,
+        serde_json::to_vec(&serde_json::json!({"management_seeds": [management]})).unwrap(),
+    )
+    .unwrap();
+    // The next regular heartbeat is a whole interval after the missed one.
+    let before_next_interval = registered + 2 * INTERVAL_SECS * 1000 - 1500;
+    tokio::time::timeout(
+        Duration::from_millis(before_next_interval.saturating_sub(unix_ms())),
+        async {
+            loop {
+                let current = observations.read_instance("kv-server", 7).await.unwrap().unwrap();
+                if current.last_heartbeat_ms > registered {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await
+    .expect("a missed heartbeat must be retried before the registration can expire");
+    keepalive.stop().await;
+    http.abort();
+    store.shutdown(Duration::from_secs(1)).await;
+}

@@ -70,7 +70,7 @@ pub struct ServerSummary {
 /// Panics if the `RwLock` is poisoned.
 pub async fn http_list_servers(State(state): State<AppState>) -> Json<Vec<ServerSummary>> {
     let cfg = state.config.read().unwrap().clone();
-    let remote = state.node_monitor_url.is_some();
+    let remote = true;
     let binding = remote
         .then(|| crate::node::cluster_binding(&state).ok().flatten())
         .flatten();
@@ -152,7 +152,7 @@ async fn observe_health(
     intents: &[crowdb_protocol::mgmt::node::NodeServiceIntent],
 ) -> NodeHealth {
     if s.service_type == ServiceType::AccessServer {
-        access::observe(cfg, s, state.node_monitor_url.is_some(), intents).await
+        access::observe(cfg, s, true, intents).await
     } else if s.service_type == ServiceType::PaxosKv
         && pid.is_some()
         && s.node_id.is_some_and(|id| {

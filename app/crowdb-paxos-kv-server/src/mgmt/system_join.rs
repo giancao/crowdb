@@ -24,7 +24,7 @@ async fn join_owned(
     state: RegistryArc,
     request: JoinGroupRequest,
 ) -> Result<(StatusCode, Json<JoinGroupResult>), ManagementError> {
-    super::system_bootstrap::accept(&state, request.replica_id, request.bootstrap.as_ref()).await?;
+    super::system_bootstrap::accept_join(&state, request.replica_id, request.bootstrap.as_ref()).await?;
     let store = super::system_store::ensure(&state).await?;
     if let Some(group) = store.get_group(0) {
         return if group.local_replica().id == request.replica_id && request.bootstrap.is_some() {

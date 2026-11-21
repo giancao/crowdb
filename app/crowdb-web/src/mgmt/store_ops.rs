@@ -35,8 +35,7 @@ pub(crate) async fn http_list_stores(
             config.group(0, 0).is_some(),
         )
     };
-    if !state.managed_mode
-        && !initialized
+    if !initialized
         && (!has_servers || !cluster_initialized(&state).await)
         && state
             .monitor_cache

@@ -288,6 +288,26 @@ async fn remove_unreachable_leader_retains_group0_membership() {
     let sid = Cluster::sid();
     let gid = Cluster::gid();
 
+    // The node that stopped may have led Group 0 as well. The console answers
+    // 502 until Group 0 has a leader again; the removal is asked for then.
+    let recovered = Instant::now() + super::web_voters::RECOVERY;
+    loop {
+        let view = http
+            .get(format!("{base}/api/stores/{sid}/groups/{gid}"))
+            .send()
+            .await
+            .unwrap();
+        if view.status() == 200 {
+            break;
+        }
+        assert!(
+            Instant::now() < recovered,
+            "Group 0 did not answer again: {}",
+            view.text().await.unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
     let resp = http
         .delete(format!(
             "{base}/api/stores/{sid}/groups/{gid}/replicas/{leader_rid}"

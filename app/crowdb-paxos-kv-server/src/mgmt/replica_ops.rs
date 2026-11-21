@@ -9,7 +9,6 @@ use axum::Json;
 use tracing::{debug, info};
 
 use crowdb_paxos_kv::cluster::paxos_kv_server::PaxosKvServer;
-use crowdb_paxos_kv::cluster::remote_replica::PxRemoteReplica;
 use crowdb_paxos_kv::paxos::MAX_MEMBERSHIP_EPOCH;
 use crowdb_protocol::mgmt::{RemoteListResponse, RemoteReplicaInfo, TopologyResponse};
 
@@ -143,7 +142,7 @@ pub(super) async fn add_remote_replicas(
         .iter()
         .map(|r| (r.replica_id, r.endpoint.clone(), r.voting))
         .collect();
-    let mut new_group = rebuild_group_with_new_remotes(&group, &new_remotes);
+    let mut new_group = rebuild_group_with_new_remotes(&group, &new_remotes, true);
     if promote_local {
         new_group.set_local_voting(true);
     }
@@ -255,13 +254,7 @@ pub(super) async fn remove_remote_replica(
     // `add_remote_replica` calls over the *surviving* members would bump
     // the epoch once per survivor instead of once for the actual removal.
     let mut new_group = rebuild_group_with_same_config(&group);
-    new_group.set_remote_replicas(
-        group
-            .remote_replica_info()
-            .into_iter()
-            .map(|(id, endpoint, voting)| PxRemoteReplica::new(id, endpoint.to_string()).with_voting(voting))
-            .collect(),
-    );
+    new_group.set_remote_replicas(crate::recovery::group_rebuild::carried_remotes(&group));
     new_group.remove_remote_replica(rid);
     if let Some(epoch) = expected_epoch {
         new_group.set_membership_epoch(epoch);
@@ -383,7 +376,7 @@ pub(super) async fn batch_add_remote_replicas(
         .iter()
         .map(|r| (r.replica_id, r.endpoint.clone(), r.voting))
         .collect();
-    let new_group = rebuild_group_with_new_remotes(&group, &remotes_tuple);
+    let new_group = rebuild_group_with_new_remotes(&group, &remotes_tuple, true);
     let new_group = new_group;
     if let Some(epoch) = expected_epoch {
         new_group.set_membership_epoch(epoch);

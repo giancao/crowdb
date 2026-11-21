@@ -3,7 +3,6 @@
 
 use crowdb_paxos_kv_client::{ChunkSlotMapClient, ClientConfig, PaxosKvClient};
 use crowdb_protocol::chunk_slot::{ChunkSlotBootstrap, ChunkStorageGroup};
-use crowdb_protocol::port::ports::WEB_BASE;
 use reqwest::StatusCode;
 use serde_json::Value;
 use std::sync::Arc;
@@ -19,15 +18,13 @@ async fn get(origin: &str, query: &str) -> (StatusCode, Value) {
 }
 
 #[tokio::test]
-#[ignore = "requires owned release Web and KV containers"]
+#[ignore = "requires three owned release nodes that hold Group 0 and a console node"]
 async fn owner_windows_keep_disjoint_slots_generations_and_exact_ids() {
-    let cluster = super::fixture::web_kv().await;
+    let (cluster, state) = super::fixture::node_web_kv().await;
     let kv = Arc::new(PaxosKvClient::new(ClientConfig::new(
         cluster.mgmt_endpoints.clone(),
     )));
     kv.seed_leader(0, 0, cluster.group0_leader_endpoint.clone());
-    let addresses = crate::common::management::addresses(5);
-    let state = format!("http://{}:{WEB_BASE}", addresses[3]);
     let bootstrap = ChunkSlotBootstrap {
         service_instances: vec![1, u64::MAX],
         storage_groups: vec![

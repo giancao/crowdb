@@ -25,9 +25,6 @@ use std::{
 type Failure = (StatusCode, Json<ErrorBody>);
 
 pub(crate) async fn read(State(state): State<AppState>) -> Result<Json<ClusterStatus>, Failure> {
-    if state.node_monitor_url.is_none() {
-        return Err(err_409("Cluster observation requires an owning node monitor"));
-    }
     let (local, failure) = match super::observation::read(State(state.clone())).await {
         Ok(Json(local)) => (local, None),
         Err(error) if error.0 == StatusCode::BAD_GATEWAY => (retained(&state)?, Some(error.1 .0.error)),

@@ -64,6 +64,8 @@ impl TestStorageApi {
                     rack_id: 1,
                     host: "127.0.0.1".into(),
                     web_port: 9090,
+                    kv_management_port: 10135,
+                    kv_rpc_port: 11135,
                     ssh_port: 22,
                     ssh_user: "crowdb".into(),
                     operation_id: "admit-2".into(),

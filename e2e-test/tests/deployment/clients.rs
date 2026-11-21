@@ -121,7 +121,7 @@ async fn verify_public_services(address: &str) {
         .json()
         .await
         .unwrap();
-    assert_eq!(mode, serde_json::json!({"mode":"node","readonly":false}));
+    assert_eq!(mode, serde_json::json!({"mode":"node"}));
     for (path, expected) in [
         ("/api/stores", 422),
         ("/api/racks", 400),

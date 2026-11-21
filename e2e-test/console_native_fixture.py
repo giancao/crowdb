@@ -10,7 +10,7 @@ import urllib.error
 from urllib.parse import urlparse
 from allocation import LABEL, create_network, node_data, start_node
 from fixture import Cluster, HTTP, wait
-from console_shell_fixture import ShellBrowserCluster
+from console_browser_client import BrowserClient
 from console_native_observation import services, process, retained_marker, disk_backing, BrowserObservations
 from control import Control
 from console_native_browser import INSPECTION_CASES
@@ -21,7 +21,7 @@ from profiles.node_resources import capture as capture_resources
 from console_native_policy import accept as accept_policy
 
 
-class NativeConsoleCluster(ShellBrowserCluster):
+class NativeConsoleCluster(BrowserClient, Cluster):
     def __init__(self, image, artifacts, bundle, *, disk_gib=(80, 8, 8),
                  zone_gib=(1, 1, 1), spare_disk_gib=0, bootstrap=True, rack_ids=None,
                  admission_count=None, diskless_nodes=(), auto_bootstrap=False, supplied_candidates=False, **kwargs):
@@ -50,7 +50,6 @@ class NativeConsoleCluster(ShellBrowserCluster):
                          advertise=True, **kwargs)
         self.bundle = bundle
         self.node_ids = []
-        self.rejected = False
         self.disk_gib = tuple(disk_gib)
         self.zone_gib = tuple(zone_gib)
         self.spare_disk_gib = spare_disk_gib
@@ -329,4 +328,7 @@ class NativeConsoleCluster(ShellBrowserCluster):
             return services(self, body.get("node"))
         if body.get("action") == "observe-native-process":
             return process(self, body.get("node"), body.get("pid"))
-        return super().control(body)
+        result = super().control(body)
+        if body.get("action") == "start":
+            self.ready()
+        return result

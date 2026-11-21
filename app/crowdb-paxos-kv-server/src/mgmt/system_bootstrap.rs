@@ -212,7 +212,7 @@ fn validate(replica_id: u64, identity: &SystemBootstrapIdentity) -> Result<(), M
     Ok(())
 }
 
-async fn verify(path: &Path, expected: &AcceptedBootstrap) -> Result<(), ManagementError> {
+async fn load(path: &Path) -> Result<AcceptedBootstrap, ManagementError> {
     let metadata = fs::symlink_metadata(path)
         .await
         .map_err(|error| storage_error(&error))?;
@@ -233,15 +233,80 @@ async fn verify(path: &Path, expected: &AcceptedBootstrap) -> Result<(), Managem
         .read_to_end(&mut bytes)
         .await
         .map_err(|error| storage_error(&error))?;
-    let actual: AcceptedBootstrap = serde_json::from_slice(&bytes)
-        .map_err(|_| err_json(StatusCode::CONFLICT, "invalid durable system bootstrap ownership"))?;
-    if &actual != expected {
+    serde_json::from_slice(&bytes)
+        .map_err(|_| err_json(StatusCode::CONFLICT, "invalid durable system bootstrap ownership"))
+}
+
+async fn verify(path: &Path, expected: &AcceptedBootstrap) -> Result<(), ManagementError> {
+    if &load(path).await? != expected {
         return Err(err_json(
             StatusCode::CONFLICT,
             "system store is reserved by a conflicting bootstrap operation",
         ));
     }
     Ok(())
+}
+
+/// Accept a join of Group 0. Replica ids are not reused: a node whose replica
+/// left Group 0 joins again under a new id. Its ownership keeps the bootstrap
+/// identity and takes that id once no replica of Group 0 is left on the node.
+pub(super) async fn accept_join(
+    state: &RegistryArc,
+    replica_id: u64,
+    identity: Option<&SystemBootstrapIdentity>,
+) -> Result<(), ManagementError> {
+    if let Some(identity) = identity {
+        let root = &state.config.config_root;
+        if has_owner(state).await? {
+            let owner = load(&root.join(OWNERSHIP_FILE)).await?;
+            let departed = !state
+                .get_store(0)
+                .is_some_and(|store| store.get_group(0).is_some());
+            if departed && owner.identity == *identity && owner.replica_id != replica_id {
+                validate(replica_id, identity)?;
+                let rejoined = AcceptedBootstrap {
+                    version: 1,
+                    replica_id,
+                    identity: identity.clone(),
+                };
+                replace(root, &rejoined).await?;
+            }
+        }
+    }
+    accept(state, replica_id, identity).await
+}
+
+async fn replace(root: &Path, accepted: &AcceptedBootstrap) -> Result<(), ManagementError> {
+    let temporary = root.join(format!(
+        ".system-bootstrap-{}-{}.tmp",
+        std::process::id(),
+        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = async {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)
+            .await
+            .map_err(|error| storage_error(&error))?;
+        let bytes =
+            serde_json::to_vec(accepted).map_err(|error| storage_error(&std::io::Error::other(error)))?;
+        file.write_all(&bytes)
+            .await
+            .map_err(|error| storage_error(&error))?;
+        file.flush().await.map_err(|error| storage_error(&error))?;
+        file.sync_all().await.map_err(|error| storage_error(&error))?;
+        fs::rename(&temporary, root.join(OWNERSHIP_FILE))
+            .await
+            .map_err(|error| storage_error(&error))?;
+        sync_directory(root).await
+    }
+    .await;
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary).await;
+    }
+    result
 }
 
 async fn sync_directory(root: &Path) -> Result<(), ManagementError> {

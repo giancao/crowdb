@@ -160,18 +160,6 @@ impl ProcessManager {
         Ok(pids)
     }
 
-    pub(crate) async fn maintain_logs(&self) -> Result<(), ProcessError> {
-        for (id, process) in &self.processes {
-            retention::prune(
-                &self.log_root.join(id),
-                process.child.id(),
-                self.log_policy.max_files,
-            )
-            .await?;
-        }
-        Ok(())
-    }
-
     /// # Errors
     /// Returns process observation failures. A completed process remains owned until stopped.
     pub fn alive(&mut self, id: &str) -> Result<bool, ProcessError> {

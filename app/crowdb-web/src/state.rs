@@ -5,9 +5,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
-use crowdb_console_shared::config::web::{LaunchRegistry, WebMode, WebProcessConfig};
 use crowdb_console_shared::error::{Error, Result};
-use crowdb_console_shared::launch::LaunchRuntime;
 use crowdb_console_shared::monitor::MonitorCache;
 use crowdb_console_shared::ops::OpContext;
 use crowdb_console_shared::{config::ServerEntry, ConsoleConfig};
@@ -54,19 +52,13 @@ pub struct AppState {
     /// console with identical "instance query failed" warnings every
     /// poll cycle when a diskdb instance is unreachable.
     pub warn_dedup: Arc<std::sync::Mutex<HashMap<String, std::time::Instant>>>,
-    /// Enables faster spawned-process intervals for E2E runs.
-    pub test_mode: bool,
-    pub managed_mode: bool,
-    pub web_mode: Option<WebMode>,
-    pub readonly: bool,
     pub ui_root: Arc<PathBuf>,
-    pub authority_seeds: Arc<Vec<String>>,
-    pub monitor_status_path: Option<Arc<PathBuf>>,
-    pub(crate) node_monitor_url: Option<Arc<str>>,
-    pub authority_timeout_ms: u64,
+    pub(crate) node_monitor_url: Arc<str>,
     pub(crate) iceberg_read_token: Option<Arc<str>>,
-    pub(crate) launch_registry_path: Option<Arc<PathBuf>>,
 }
+
+/// The monitor of a state built without naming one: nothing listens there.
+const UNREACHABLE_MONITOR: &str = "http://127.0.0.1:1";
 
 impl Default for AppState {
     fn default() -> Self {
@@ -121,39 +113,10 @@ impl AppState {
             kv_client: Arc::new(tokio::sync::RwLock::new(None)),
             discovery_client: Arc::new(tokio::sync::RwLock::new(None)),
             warn_dedup: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            test_mode: false,
-            managed_mode: false,
-            web_mode: None,
-            readonly: false,
             ui_root: Arc::new(PathBuf::from(FRONTEND_DIST)),
-            authority_seeds: Arc::new(Vec::new()),
-            monitor_status_path: None,
-            node_monitor_url: None,
-            authority_timeout_ms: 3_000,
+            node_monitor_url: Arc::from(UNREACHABLE_MONITOR),
             iceberg_read_token: None,
-            launch_registry_path: None,
         }
-    }
-
-    #[must_use]
-    pub fn with_managed_ui(mut self, ui_root: PathBuf) -> Self {
-        self.managed_mode = true;
-        self.web_mode = Some(WebMode::Docker);
-        self.ui_root = Arc::new(ui_root);
-        self
-    }
-
-    #[must_use]
-    pub fn with_process_config(mut self, config: &WebProcessConfig) -> Self {
-        self.config_path = None;
-        self.managed_mode = true;
-        self.web_mode = Some(config.mode);
-        self.readonly = config.readonly;
-        self.ui_root = Arc::new(config.ui_root.clone());
-        self.authority_seeds = Arc::new(config.group0_management_seeds.clone());
-        self.monitor_status_path = config.monitor_status.clone().map(Arc::new);
-        self.authority_timeout_ms = config.request_timeout_ms.unwrap_or(3_000);
-        self
     }
 
     /// Connect the local node's read-only discovery surface.
@@ -173,32 +136,8 @@ impl AppState {
         {
             return Err(Error::Config("node monitor must be a local HTTP origin".into()));
         }
-        self.node_monitor_url = Some(Arc::from(endpoint.trim_end_matches('/')));
+        self.node_monitor_url = Arc::from(endpoint.trim_end_matches('/'));
         Ok(self)
-    }
-
-    /// # Errors
-    /// Rejects launch policy outside bare-metal mode or invalid registry content.
-    pub fn with_launch_registry(mut self, path: PathBuf) -> Result<Self> {
-        if self.web_mode != Some(WebMode::BareMetal) {
-            return Err(Error::Config(
-                "only bare-metal Web accepts a launch registry".into(),
-            ));
-        }
-        LaunchRegistry::load(&path)?;
-        self.launch_registry_path = Some(Arc::new(std::fs::canonicalize(path)?));
-        Ok(self)
-    }
-
-    /// # Errors
-    /// Reports invalid policy or a failed configured service launch.
-    pub async fn start_configured_services(&self) -> Result<usize> {
-        let Some(path) = &self.launch_registry_path else {
-            return Ok(0);
-        };
-        let registry = LaunchRegistry::load(path)?;
-        let runtime = LaunchRuntime::for_registry(path)?;
-        Ok(runtime.start_enabled(&registry).await?.len())
     }
 
     /// Configures the deployment's read-only Catalog credential, retained only on the server.
@@ -214,13 +153,6 @@ impl AppState {
         }
         self.iceberg_read_token = Some(Arc::from(token));
         Ok(self)
-    }
-
-    /// Enable or disable E2E test-mode behavior.
-    #[must_use]
-    pub fn with_test_mode(mut self, test_mode: bool) -> Self {
-        self.test_mode = test_mode;
-        self
     }
 
     /// Save standalone UI configuration; managed and in-memory test states do not write it.
@@ -420,7 +352,7 @@ impl AppState {
         }
         let transport = self.kv_rpc_transport().await;
         let c = Arc::new(crowdb_paxos_kv_client::PaxosKvClient::new_with_rpc_transport(
-            crowdb_paxos_kv_client::ClientConfig::new(self.authority_seeds.as_ref().clone()),
+            crowdb_paxos_kv_client::ClientConfig::new(Vec::new()),
             transport,
         ));
         *guard = Some(Arc::clone(&c));
@@ -522,14 +454,12 @@ impl AppState {
         // hint (see below). Only a live endpoint from the monitor cache
         // (the actual leader) overwrites the hint.
         let (_, mut mgmt_seeds) = resolve_group0_endpoint(&config_snapshot);
-        if self.node_monitor_url.is_some() {
-            if let Some(binding) =
-                crate::node::cluster_binding(self).map_err(|(_, body)| Error::Config(body.0.error))?
-            {
-                // A bound node can serve the first request before its console
-                // projection or monitor cache has observed the cluster.
-                mgmt_seeds = binding.management_seeds;
-            }
+        if let Some(binding) =
+            crate::node::cluster_binding(self).map_err(|(_, body)| Error::Config(body.0.error))?
+        {
+            // A bound node can serve the first request before its console
+            // projection or monitor cache has observed the cluster.
+            mgmt_seeds = binding.management_seeds;
         }
         let live_endpoint = self.monitor_cache.group0_leader_endpoint().await;
 

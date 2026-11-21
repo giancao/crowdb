@@ -27,12 +27,6 @@ pub(crate) async fn status(State(state): State<AppState>) -> Json<Value> {
     {
         return Json(json!({"phase": "recovery_required", "available": false}));
     }
-    if state.managed_mode {
-        let (status, _) = crate::managed::authority(State(state.clone())).await;
-        return Json(
-            json!({"phase": if status.is_success() { "active" } else { "authority_unavailable" }, "available": status.is_success(), "readonly": true}),
-        );
-    }
     let prepared = state.runtime_root.join("prepared-bootstrap.json");
     if let Ok(bytes) = std::fs::read(state.runtime_root.join("cleanup-progress.json")) {
         return Json(
@@ -90,9 +84,6 @@ async fn bootstrap_status(operation: &PreparedBootstrap) -> Value {
 
 pub(crate) async fn guard(State(state): State<AppState>, request: Request, next: Next) -> Response {
     if observation_request(&request) {
-        return next.run(request).await;
-    }
-    if state.node_monitor_url.is_none() {
         return next.run(request).await;
     }
     if let Err(error) = reconcile_cleanup(&state).and_then(|()| super::preparation::recover(&state)) {

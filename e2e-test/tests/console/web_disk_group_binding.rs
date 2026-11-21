@@ -1,20 +1,20 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-use super::web_legacy::{bootstrap, get};
+use super::web_node::{bootstrap, get};
 use reqwest::Client;
 use serde_json::{json, Value};
 
-async fn initialize_data_group(http: &Client, base: &str) {
+async fn create_data_group(http: &Client, base: &str) {
     let response = http
-        .post(format!("{base}/api/cluster/init"))
-        .json(&json!({"nodes":[1], "create_data_group":true}))
+        .post(format!("{base}/api/stores/0/groups"))
+        .json(&json!({"group_id":1,"replica_id":1,"nodes":[1]}))
         .send()
         .await
         .unwrap();
     let status = response.status().as_u16();
     let text = response.text().await.unwrap();
-    assert_eq!(status, 201, "cluster init: {text}");
+    assert_eq!(status, 201, "create group: {text}");
 }
 
 async fn reject_binding(http: &Client, base: &str, body: Value, expected: Option<u16>) {
@@ -36,15 +36,14 @@ async fn reject_binding(http: &Client, base: &str, body: Value, expected: Option
 }
 
 #[tokio::test]
-#[ignore = "requires an owned release Web container with its packaged KV service"]
-async fn bootstrap_replays_data_group_without_changing_replica_or_publishing_invalid_bindings() {
+#[ignore = "requires an owned release node that holds Group 0"]
+async fn names_an_existing_data_group_and_leaves_its_replica() {
     let (http, base) = bootstrap().await;
     reject_binding(&http, &base, json!({"id":1}), Some(422)).await;
-    initialize_data_group(&http, &base).await;
+    create_data_group(&http, &base).await;
     let group = "/api/stores/0/groups/1";
     let before = get(&http, &base, group).await;
     assert_eq!(before["replicas"].as_array().unwrap().len(), 1);
-    initialize_data_group(&http, &base).await;
     for group_id in [0, 99] {
         reject_binding(
             &http,

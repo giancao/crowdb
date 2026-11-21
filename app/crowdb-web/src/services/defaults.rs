@@ -1,11 +1,8 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-use super::{operation::Operation, Failure};
-use crate::{
-    error::{err_400, err_409},
-    state::AppState,
-};
+use super::Failure;
+use crate::{error::err_409, state::AppState};
 use axum::{extract::State, Json};
 use crowdb_console_shared::{config::ServiceType, ConsoleConfig};
 use crowdb_protocol::ServicePort;
@@ -134,21 +131,4 @@ pub(super) async fn get(State(state): State<AppState>) -> Result<Json<Value>, Fa
         result.insert(kind, value);
     }
     Ok(Json(json!(result)))
-}
-
-pub(crate) fn claim_ports(state: &AppState, ports: &[u16]) -> Result<Operation, Failure> {
-    if ports.contains(&0) || ports.iter().collect::<HashSet<_>>().len() != ports.len() {
-        return Err(err_400("Listeners must use distinct, nonzero ports"));
-    }
-    let operation = Operation::claim(
-        state,
-        ports.iter().map(|port| format!("listener/{port}")).collect(),
-    )?;
-    let used = occupied(&state.config.read().unwrap());
-    if ports.iter().any(|port| used.contains(port) || !available(*port)) {
-        return Err(err_409(
-            "A listener port is already in use; reopen the dialog for fresh defaults",
-        ));
-    }
-    Ok(operation)
 }

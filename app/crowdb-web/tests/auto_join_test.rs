@@ -94,14 +94,8 @@ async fn default_enabled_policy_survives_disable_and_restart_without_touching_ac
 }
 
 #[tokio::test]
-async fn readonly_rejects_policy_mutation_and_invalid_policy_never_reenables_defaults() {
+async fn invalid_policy_never_reenables_defaults() {
     let workspace = TestWorkspace::new();
-    let mut state = workspace.state();
-    state.readonly = true;
-    let (status, body) = request(router(state), Some(json!({"enabled": false}))).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["error"], "Workspace is readonly");
-    assert!(!workspace.0.join("console/auto-join.json").exists());
     std::fs::write(
         workspace.0.join("console/auto-join.json"),
         br#"{"version":2,"enabled":true,"target_cluster_id":null}"#,
@@ -155,11 +149,29 @@ async fn pinned_target_without_binding_blocks_replacement_bootstrap() {
     assert!(!workspace.0.join("console/prepared-bootstrap.json").exists());
 }
 
+fn unconfirmed(discovery_id: &str, node_id: u64) -> crowdb_console_shared::deployment::registry::NodeRecord {
+    crowdb_console_shared::deployment::registry::NodeRecord {
+        web_port: 9090,
+        kv_management_port: 10135,
+        kv_rpc_port: 11135,
+        discovery_id: discovery_id.into(),
+        node_id,
+        physical_host_id: "host".into(),
+        rack_id: 1,
+        host: "127.0.0.1".into(),
+        ssh_port: 2222,
+        ssh_user: "crowdb".into(),
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        confirmed: false,
+        host_key: None,
+        cancelled: false,
+    }
+}
+
 #[tokio::test]
 async fn two_authenticated_nodes_wait_in_uuid_order_without_initializing() {
     use axum::{routing::get, Json};
     use crowdb_console_shared::config::{NodeEntry, RackEntry};
-    use crowdb_console_shared::deployment::registry::NodeRecord;
     use crowdb_protocol::mgmt::node::{
         CandidateNode, CandidateSnapshot, CandidateState, NodeAdvertisement, NodeHandshake, NodeHardware,
         NODE_PROTOCOL_VERSION,
@@ -188,20 +200,7 @@ async fn two_authenticated_nodes_wait_in_uuid_order_without_initializing() {
             ssh_password: None,
             ssh_credential_ref: Some("id_ed25519".into()),
         });
-        let record = NodeRecord {
-            web_port: 9090,
-            discovery_id: discovery_id.into(),
-            node_id,
-            physical_host_id: "host".into(),
-            rack_id: 1,
-            host: "127.0.0.1".into(),
-            ssh_port: 2222,
-            ssh_user: "crowdb".into(),
-            operation_id: uuid::Uuid::new_v4().to_string(),
-            confirmed: false,
-            host_key: None,
-            cancelled: false,
-        };
+        let record = unconfirmed(discovery_id, node_id);
         std::fs::write(
             workspace.0.join(format!("console/admission-{discovery_id}.json")),
             serde_json::to_vec(&record).unwrap(),

@@ -20,6 +20,10 @@ struct Cluster {
     dir: PathBuf,
     node_ids: Vec<u64>,
     wal_dirs: Vec<PathBuf>,
+    /// Whether the fixture formed Group 0 on these nodes before the case ran. Each
+    /// such node runs its KV server under a monitor, which acts on it only while
+    /// Group 0 answers: the fixture stops and starts the nodes themselves.
+    initialized: bool,
 }
 
 async fn setup_cluster() -> Cluster {
@@ -48,6 +52,7 @@ async fn setup_cluster() -> Cluster {
         dir: dir.clone(),
         node_ids: vec![1],
         wal_dirs: vec![dir.join("N-1/waldata")],
+        initialized: false,
     }
 }
 
@@ -58,9 +63,23 @@ async fn setup_remote_cluster(client: reqwest::Client, ips: &[String]) -> Cluste
     let count = ips.len() - 1;
     let wal_dirs = mounts["host_data"].as_array().unwrap()[..count]
         .iter()
-        .map(|data| PathBuf::from(data.as_str().unwrap()).join("kv/waldata"))
+        .enumerate()
+        .map(|(index, data)| super::web_voters::kv_root(data.as_str().unwrap(), index + 1).join("waldata"))
         .collect();
     let base = format!("http://{}:{WEB_BASE}", ips[count]);
+    let (status, mode) = json_get(&client, &format!("{base}/api/mode")).await;
+    assert_eq!(status.as_u16(), 200, "{mode}");
+    if mode["mode"] == "node" {
+        // The fixture admitted every node and formed Group 0 on the first `count`.
+        return Cluster {
+            base,
+            client,
+            dir,
+            node_ids: (1..=u64::try_from(count).unwrap()).collect(),
+            wal_dirs,
+            initialized: true,
+        };
+    }
     create_rack(&client, &base, 1).await;
     if count > 3 {
         create_rack(&client, &base, 2).await;
@@ -81,6 +100,7 @@ async fn setup_remote_cluster(client: reqwest::Client, ips: &[String]) -> Cluste
         dir,
         node_ids: (1..=u64::try_from(count).unwrap()).collect(),
         wal_dirs,
+        initialized: false,
     }
 }
 
@@ -90,7 +110,7 @@ impl Cluster {
     }
 
     async fn stop_all(&self) {
-        if self.node_ids.len() > 1 {
+        if self.node_ids.len() > 1 || self.initialized {
             crate::common::control::node("stop-voters", 0).await;
             return;
         }
@@ -103,7 +123,7 @@ impl Cluster {
     }
 
     async fn restart_all(&self) {
-        if self.node_ids.len() > 1 {
+        if self.node_ids.len() > 1 || self.initialized {
             crate::common::control::node("start-voters", 0).await;
             return;
         }

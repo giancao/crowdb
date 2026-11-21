@@ -50,9 +50,6 @@ impl Drop for SamplingLease {
 /// # Errors
 /// Rejects another active sampling worker.
 pub fn start_node_observer(state: &AppState) -> Result<Option<NodeObserver>, &'static str> {
-    if state.node_monitor_url.is_none() {
-        return Ok(None);
-    }
     let sample_state = state.clone();
     start(state, move || {
         let state = sample_state.clone();
@@ -70,9 +67,6 @@ where
     F: Fn() -> Fut + Send + 'static,
     Fut: Future<Output = ObservationResult> + Send,
 {
-    if state.node_monitor_url.is_none() {
-        return Err("Node sampling requires an owning monitor");
-    }
     state
         .node_observations
         .running

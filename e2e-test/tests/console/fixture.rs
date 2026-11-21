@@ -54,7 +54,13 @@ pub(super) fn client_data_dir(name: &str) -> std::path::PathBuf {
     path
 }
 
-pub(super) async fn web_kv() -> TestKvCluster {
-    let addresses = crate::common::management::addresses(5);
-    TestKvCluster::from_addresses(addresses[..3].to_vec()).await
+/// Group 0 on the three voters of the node Web fixture, and the Web of its console node.
+pub(super) async fn node_web_kv() -> (TestKvCluster, String) {
+    let addresses = crate::common::management::addresses(4);
+    let web = format!(
+        "http://{}:{}",
+        addresses[3],
+        crowdb_protocol::port::ports::WEB_BASE
+    );
+    (TestKvCluster::from_addresses(addresses[..3].to_vec()).await, web)
 }
