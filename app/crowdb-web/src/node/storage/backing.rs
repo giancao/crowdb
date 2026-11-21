@@ -47,7 +47,7 @@ pub(crate) async fn get(
     State(state): State<AppState>,
     Path((node_id, group, disk)): Path<(u64, u64, String)>,
 ) -> Result<Json<Option<DiskBackingInfo>>, Failure> {
-    let (hardware, key) = super::authority::disk(&state, node_id, group, &disk).await?;
+    let (hardware, key) = super::disk_at(&state, node_id, group, &disk).await?;
     let rack_id = key.rack_id;
     let Some(record) = hardware
         .disk_storage(&key)

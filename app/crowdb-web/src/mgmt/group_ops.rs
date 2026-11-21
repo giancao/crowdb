@@ -37,6 +37,32 @@ pub(crate) async fn http_list_groups(
 }
 
 #[derive(Debug, Deserialize)]
+pub(crate) struct FreeIdsQuery {
+    pub store: Option<u64>,
+}
+
+/// `GET /api/kv/free-ids[?store=<id>]`. The ids the dialogs offer for a
+/// new store and, with `store`, for a new group of it and its first
+/// replica. They are computed from what refuses a creation, Group 0 and
+/// the nodes, so that the default can be accepted as it is.
+///
+/// # Errors
+/// Returns `502` if Group 0 cannot be read.
+pub(crate) async fn http_free_ids(
+    State(state): State<AppState>,
+    axum::extract::Query(query): axum::extract::Query<FreeIdsQuery>,
+) -> Result<Json<ops::kv_logical::FreeIds>, (StatusCode, Json<ErrorBody>)> {
+    let ctx = state
+        .op_context()
+        .await
+        .map_err(|error| err_502(error.to_string()))?;
+    ops::kv_logical::free_ids(&ctx, query.store)
+        .await
+        .map(Json)
+        .map_err(|error| err_502(error.to_string()))
+}
+
+#[derive(Debug, Deserialize)]
 pub(crate) struct CreateGroupBody {
     pub group_id: u64,
     pub replica_id: u64,

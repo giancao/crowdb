@@ -1,40 +1,20 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! UI triggers durable validation; the current `DiskDB` owner completes it.
-use super::{lifecycle::Revision, Failure};
-use crate::{
-    error::{err_409, err_502},
-    state::AppState,
-};
+//! A request to bring a disk Online; the owner of its disk group completes it.
+
 use axum::{
     extract::{Path, State},
     http::StatusCode,
     Json,
 };
-use crowdb_protocol::{
-    disk_storage::{DiskOnlineRecord, DiskOnlineState},
-    mgmt::node::storage::RetainedDiskCondition,
+use crowdb_console_shared::ops::disk::{
+    self,
+    lifecycle::{self, OnlineOperation},
 };
-use serde::Serialize;
 
-#[derive(Serialize)]
-pub(crate) struct OnlineOperation {
-    operation_id: String,
-    offline_revision: String,
-    state: DiskOnlineState,
-    error: Option<String>,
-}
-impl From<DiskOnlineRecord> for OnlineOperation {
-    fn from(record: DiskOnlineRecord) -> Self {
-        Self {
-            operation_id: record.operation_id,
-            offline_revision: record.offline_revision.to_string(),
-            state: record.state,
-            error: record.error,
-        }
-    }
-}
+use super::{access, failure, lifecycle::Revision, Failure};
+use crate::state::AppState;
 
 pub(crate) async fn request(
     State(state): State<AppState>,
@@ -42,42 +22,13 @@ pub(crate) async fn request(
     Json(body): Json<Revision>,
 ) -> Result<(StatusCode, Json<OnlineOperation>), Failure> {
     let expected = body.parse()?;
-    let (hardware, key) = super::authority::disk(&state, node, group, &disk).await?;
-    if let Some(operation) = hardware
-        .disk_online_operation(&key)
+    disk::disk_id(&disk).map_err(failure)?;
+    let access = access(&state, "Original medium check is waiting for Group 0").await?;
+    let key = disk::disk_key(&access.hardware, node, group, &disk)
         .await
-        .map_err(|e| err_502(e.to_string()))?
-    {
-        if operation.offline_revision == expected && operation.state != DiskOnlineState::Failed {
-            let reconciled = hardware
-                .request_disk_online(&key, expected)
-                .await
-                .map_err(|error| err_409(error.to_string()))?;
-            return Ok((StatusCode::ACCEPTED, Json(reconciled.into())));
-        }
-    }
-    let backing = hardware
-        .disk_storage(&key)
+        .map_err(failure)?;
+    let operation = lifecycle::online(&access, &key, expected)
         .await
-        .map_err(|e| err_502(e.to_string()))?
-        .filter(|record| !record.removed)
-        .ok_or_else(|| err_409("Online requires registered retained backing"))?;
-    super::retained_medium::verify(
-        &state,
-        &key,
-        &backing,
-        RetainedDiskCondition::Offline {
-            revision: expected.to_string(),
-        },
-    )
-    .await?;
-    let operation = hardware
-        .request_disk_online(&key, expected)
-        .await
-        .map_err(|error| {
-            err_502(format!(
-        "Online request outcome is unconfirmed: {error}; inspect the same disk revision before retrying"
-    ))
-        })?;
-    Ok((StatusCode::ACCEPTED, Json(operation.into())))
+        .map_err(failure)?;
+    Ok((StatusCode::ACCEPTED, Json(operation)))
 }

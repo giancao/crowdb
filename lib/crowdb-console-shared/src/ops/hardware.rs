@@ -768,6 +768,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_ids_of_a_removed_disk_group_node_and_rack_are_accepted_again() {
+        let ctx = test_ctx(config_with_rack_node_dg());
+        let node = || NodeEntry {
+            id: 10,
+            rack_id: 1,
+            host: "127.0.0.2".into(),
+            ssh_port: 22,
+            ssh_user: String::new(),
+            ssh_key: None,
+            ssh_password: None,
+            ssh_credential_ref: None,
+        };
+        let disk = valid_disk_input("00000000000000000000000000000001");
+        add_disk(&ctx, 10, 100, &disk).await.unwrap();
+        remove_disk_group(&ctx, 10, 100).await.unwrap();
+        remove_node(&ctx, 10).await.unwrap();
+        remove_rack(&ctx, 1).await.unwrap();
+
+        // Under other names: nothing of what was removed refuses them.
+        add_rack(&ctx, 1, "again").await.unwrap();
+        add_node(&ctx, node()).await.unwrap();
+        let group = add_disk_group(&ctx, 10, 100, "again").await.unwrap();
+        assert_eq!((group.id, group.name.as_str()), (100, "again"));
+        add_disk(&ctx, 10, 100, &disk).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn remove_disk_group_unknown_returns_not_found() {
         let ctx = test_ctx(ConsoleConfig::default());
         let result = remove_disk_group(&ctx, 10, 999).await;

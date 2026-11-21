@@ -218,6 +218,39 @@ test.describe('kv cluster · store + group CRUD', () => {
       const stores = await groupApi.get('/api/stores');
       expect(stores.ok(), await stores.text()).toBe(true);
       expect(await stores.json()).not.toEqual(expect.arrayContaining([expect.objectContaining({ store_id: 88 })]));
+
+      // The ids the dialogs offer are accepted as they are: for a new store and its first group, and again
+      // for the store that takes the place of one that was deleted. Nothing is typed into the dialogs.
+      await step('del-replica-group: offered ids are accepted, also after a deletion', async () => {
+        const aside = page.getByRole('complementary', { name: 'Cluster tree sidebar' });
+        const offered = aside.getByTestId('tree-node-S-78').locator(':scope > [role="treeitem"]');
+        for (const round of ['first', 'again']) {
+          await aside.getByRole('button', { name: 'datacenter', exact: true }).click({ button: 'right' });
+          await page.getByRole('menuitem', { name: 'Add Store', exact: true }).click();
+          const addStore = page.getByRole('dialog', { name: 'Add KV Store' });
+          // Store 77 is the highest in use; store 88 is gone.
+          await expect(addStore.getByLabel('KV Store ID (numeric)'), round).toHaveValue('78', { timeout: 3_000 });
+          await addStore.getByRole('button', { name: /create kv store/i }).click();
+          await expect(offered, round).toBeVisible({ timeout: 3_000 });
+
+          await offered.click({ button: 'right' });
+          await page.getByRole('menuitem', { name: /add group/i }).click();
+          const addGroupDialog = page.getByRole('dialog', { name: 'Add Group' });
+          await expect(addGroupDialog.getByLabel('Group ID (numeric)'), round).toHaveValue('1', { timeout: 3_000 });
+          await expect(addGroupDialog.getByLabel('Starting Replica ID (numeric)'), round).toHaveValue('1', { timeout: 3_000 });
+          await addGroupDialog.getByRole('button', { name: /create group/i }).click();
+          await expect.poll(async () => {
+            const response = await groupApi.get('/api/stores/78/groups');
+            return response.ok() ? (await response.json()).map((group: { group_id: number }) => group.group_id) : [];
+          }, { message: round, timeout: 3_000, intervals: [100] }).toEqual([1]);
+          if (round === 'again') break;
+
+          await offered.click({ button: 'right' });
+          await page.getByRole('menuitem', { name: 'Delete Store', exact: true }).click();
+          await page.getByRole('dialog', { name: 'Delete Store', exact: true }).getByRole('button', { name: 'Delete Store', exact: true }).click();
+          await expect(offered).toHaveCount(0);
+        }
+      });
     } finally {
       await groupApi.dispose();
     }

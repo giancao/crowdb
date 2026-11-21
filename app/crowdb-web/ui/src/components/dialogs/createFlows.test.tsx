@@ -44,10 +44,15 @@ const deploymentDefaults = {
   'access-server': { instance_id: '1', http_port: 9092, s3_port: 9091, dataset_port: 9093, health_port: 9094 },
 };
 
+/** What the backend offers for a new store, and for a new group of a store. */
+let freeIds: { store_id: number; group_id?: number; replica_id?: number } = { store_id: 1 };
+
 function installFetchMock(response: any = {}, status = 200) {
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input.toString();
     if (url.endsWith('/deployment-defaults')) return new Response(JSON.stringify(deploymentDefaults), { status: 200 });
+    // The ids the store and group dialogs offer come from the backend.
+    if (url.includes('/api/kv/free-ids')) return new Response(JSON.stringify(freeIds), { status: 200, headers: { 'content-type': 'application/json' } });
     const method = (init?.method || 'GET').toUpperCase();
     const bodyText = typeof init?.body === 'string' ? init.body : '';
     captured.push({
@@ -359,6 +364,19 @@ describe('minUnusedId', () => {
 });
 
 describe('Add Store dialog', () => {
+  it('offers the store id the backend gives and submits it as it is', async () => {
+    freeIds = { store_id: 5 };
+    installFetchMock({ store_id: 5 }, 201);
+    render(<AddStoreDialog isOpen onClose={() => {}} nodes={mockNodes} servers={mockServers} defaultStoreId="2" defaultNodeIds={[1]} />, { wrapper });
+
+    // The id the tree suggests gives way to the one the backend offers.
+    await waitFor(() => expect(screen.getByLabelText('KV Store ID (numeric)')).toHaveValue('5'));
+    fireEvent.click(screen.getByRole('button', { name: /create kv store/i }));
+    await waitFor(() => expect(captured.some(request => request.method === 'POST')).toBe(true));
+    expect(captured.find(request => request.method === 'POST')?.body).toEqual({ store_id: 5, nodes: [1] });
+    freeIds = { store_id: 1 };
+  });
+
   it('POSTs numeric store_id + nodes', async () => {
     installFetchMock({ store_id: 7 }, 201);
     render(<AddStoreDialog isOpen onClose={() => {}} nodes={mockNodes} servers={mockServers} />, { wrapper });
@@ -483,6 +501,31 @@ describe('Add Group dialog', () => {
       method: 'POST',
       body: { group_id: 80, replica_id: 800, nodes: [1, 2] },
     });
+  });
+
+  it('offers the ids the backend gives for the store, keeps what was typed, and offers again when an id is taken', async () => {
+    freeIds = { store_id: 9, group_id: 3, replica_id: 12 };
+    installFetchMock({ error: 'group 7/3 already exists' }, 409);
+    render(
+      <AddGroupDialog isOpen onClose={() => {}} storeId="7" stores={mockStores} nodes={mockNodes} servers={mockServers}
+        defaultGroupId="2" defaultReplicaId="2" defaultNodeIds={[1]} />,
+      { wrapper },
+    );
+    const group = screen.getByLabelText('Group ID (numeric)');
+    const replica = screen.getByLabelText('Starting Replica ID (numeric)');
+    await waitFor(() => expect(group).toHaveValue('3'));
+    expect(replica).toHaveValue('12');
+
+    // What the operator typed is submitted. Another console took group 3 meanwhile: the request is
+    // refused, and the dialog offers the ids that are free now.
+    fireEvent.change(replica, { target: { value: '40' } });
+    freeIds = { store_id: 9, group_id: 4, replica_id: 13 };
+    fireEvent.click(screen.getByRole('button', { name: /create group/i }));
+    await waitFor(() => expect(captured.some(request => request.method === 'POST')).toBe(true));
+    expect(captured.find(request => request.method === 'POST')?.body).toEqual({ group_id: 3, replica_id: 40, nodes: [1] });
+    await waitFor(() => expect(group).toHaveValue('4'));
+    expect(replica).toHaveValue('13');
+    freeIds = { store_id: 1 };
   });
 
   it('can submit with prefilled group defaults', async () => {

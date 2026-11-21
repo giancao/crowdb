@@ -300,3 +300,70 @@ async fn committed_disk_group_survives_a_lost_response() {
         "recovered"
     );
 }
+
+/// The id of a rack, a node or a disk group that was removed is free
+/// again: the console offers it for the next one, and Group 0 accepts it,
+/// also under another name. Nothing of what was removed is left to refuse
+/// it.
+#[tokio::test]
+#[ignore = "requires the owned release KV containers"]
+async fn the_ids_of_removed_hardware_are_accepted_again() {
+    let cluster = KvCluster::start().await;
+    let bootstrap = bootstrap_authority::context(&cluster).await;
+    cluster_ops::init(&bootstrap, &[1]).await.unwrap();
+    let ctx = OpContext::new(
+        cluster.group0_leader_endpoint.clone(),
+        cluster.mgmt_endpoints.clone(),
+        ConsoleConfig::default(),
+    );
+    let node = |host: &str| NodeEntry {
+        id: 12,
+        rack_id: 12,
+        host: host.into(),
+        ssh_port: 22,
+        ssh_user: String::new(),
+        ssh_key: None,
+        ssh_password: None,
+        ssh_credential_ref: None,
+    };
+    let disk = hardware::AddDiskInput {
+        disk_id: "0000000000000000-000000000000000d".into(),
+        disk_type: "Ssd".into(),
+        capacity_bytes: 4096,
+        zone_size_bytes: 4096,
+        unit_size_bytes: 4096,
+        // This fixture owns metadata only, with no physical medium to remove.
+        device_path: String::new(),
+    };
+    for (rack, host, group) in [("first", "127.0.0.1", "hot"), ("second", "127.0.0.2", "cold")] {
+        hardware::add_rack_to_group0(&ctx, 12, rack)
+            .await
+            .unwrap_or_else(|error| panic!("rack 12 as {rack}: {error}"));
+        hardware::add_node_to_group0(&ctx, node(host))
+            .await
+            .unwrap_or_else(|error| panic!("node 12 at {host}: {error}"));
+        hardware::add_disk_group_to_group0(&ctx, 12, 5, group)
+            .await
+            .unwrap_or_else(|error| panic!("disk group 5 as {group}: {error}"));
+        hardware::add_disk_to_group0(&ctx, 12, 5, &disk).await.unwrap();
+        let groups = hardware::list_disk_groups_from_group0(&ctx, 12).await.unwrap();
+        assert_eq!(groups.len(), 1, "{groups:?}");
+        assert_eq!(groups[0].name, group);
+        let racks = hardware::list_racks_from_group0(&ctx).await.unwrap();
+        assert!(
+            racks.iter().any(|entry| entry.id == 12 && entry.name == rack),
+            "{racks:?}"
+        );
+
+        hardware::remove_disk_from_group0(&ctx, 12, 5, &disk.disk_id)
+            .await
+            .unwrap();
+        hardware::remove_disk_group_from_group0(&ctx, 12, 5)
+            .await
+            .unwrap();
+        hardware::remove_node_from_group0(&ctx, 12).await.unwrap();
+        hardware::remove_rack_from_group0(&ctx, 12).await.unwrap();
+        let racks = hardware::list_racks_from_group0(&ctx).await.unwrap();
+        assert!(racks.iter().all(|entry| entry.id != 12), "{racks:?}");
+    }
+}

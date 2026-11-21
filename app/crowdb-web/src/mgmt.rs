@@ -16,7 +16,9 @@ mod store_ops;
 mod topology;
 
 pub(crate) use cluster_init::http_cluster_init;
-pub(crate) use group_ops::{http_add_group, http_get_group, http_list_groups, http_remove_group};
+pub(crate) use group_ops::{
+    http_add_group, http_free_ids, http_get_group, http_list_groups, http_remove_group,
+};
 #[cfg(feature = "test-util")]
 pub use group_ops::{project_group_for_tests, project_group_with_others_for_tests};
 pub(crate) use replica_ops::{

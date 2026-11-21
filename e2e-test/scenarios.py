@@ -450,6 +450,7 @@ CONSOLE_OPERATION_CASES = (
     Case("console.cli.container", "console::cli_container::hardware_round_trip", cli_replay="hardware"),
     Case("console.cli.container", "console::cli_container::logical_round_trip", cli_replay="logical"),
     Case("console.cli.container", "console::cli_container::data_round_trip", cli_replay="data"),
+    Case("console.cli.container", "console::cli_container::disk_round_trip", cli_replay="disk"),
     Case("console.managed", "console::managed::authority_outage", console_browser="Node authority outage rejects mutations and marks retained observations stale"),
     Case("console.managed", "console::managed::hardware_and_user_flows", console_browser="Managed native KV, Iceberg, S3, Dataset and Chunk operations retain hardware boundaries"),
     Case("console.browser.kv", "console::browser_kv::pagination", shell_browser="Group selection opens data directly; pages replace rows and expose complete values"),
@@ -524,6 +525,7 @@ CONSOLE_OPERATION_CASES = (
     Case("console.hardware", "console::hardware::committed_rack_survives_a_lost_conditional_write_response", (0, 0, 0), True, groups=(0,)),
     Case("console.hardware", "console::hardware::two_consoles_share_disk_groups_and_disks_without_local_topology", (0, 0, 0), True, groups=(0,)),
     Case("console.hardware", "console::hardware::committed_disk_group_survives_a_lost_response", (0, 0, 0), True, groups=(0,)),
+    Case("console.hardware", "console::hardware::the_ids_of_removed_hardware_are_accepted_again", (0, 0, 0), True, groups=(0,)),
     Case("console.logical", "console::group_publication::group_and_initial_replica_share_one_committed_revision", (0, 0, 0), True, groups=(0,)),
     Case("console.logical", "console::group_publication::lost_batch_response_confirms_complete_group_membership", (0, 0, 0), True, groups=(0,)),
     Case("console.logical", "console::group_publication::group_creation_prepares_a_local_store_on_new_nodes", (0, 0, 0), True, groups=(0,)),
@@ -695,7 +697,7 @@ def allocate_cluster(case, image, artifacts, bundle, data_root):
                                     diskless_nodes=case.native_diskless_nodes,
                                     data_root=data_root)
     if case.cli_replay:
-        if case.cli_replay in ("attachment", "observation", "hardware", "logical", "data"):
+        if case.cli_replay in ("attachment", "observation", "hardware", "logical", "data", "disk"):
             return CliAttachedCluster(image, artifacts, bundle, data_root=data_root)
         return CliContainerCluster(image, artifacts, bundle, checkpoint=case.cli_replay, data_root=data_root)
     if case.shell_browser:

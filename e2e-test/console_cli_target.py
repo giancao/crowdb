@@ -135,6 +135,7 @@ class CliAttachedCluster(CliClient, Cluster):
             operation = {"observation": console_cli_operations.observation,
                          "hardware": console_cli_operations.hardware,
                          "logical": console_cli_operations.logical,
+                         "disk": console_cli_operations.disks,
                          "data": console_cli_operations.data}[checkpoint]
             operation(self)
             self.check_ready()

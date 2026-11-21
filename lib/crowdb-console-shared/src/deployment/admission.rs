@@ -66,6 +66,44 @@ pub async fn remote_control(node: &NodeEntry, command: &NodeControl) -> Result<V
     Ok(replies.remove(0))
 }
 
+/// Why a control command sent to the monitor of a node returned no value.
+#[derive(Debug)]
+pub enum ControlFailure {
+    /// The monitor ran the command and refused it: what it wrote.
+    Rejected(String),
+    /// The monitor waits for a condition, which it names.
+    Waiting(String),
+    /// The node was not reached, or its reply was lost or not understood.
+    Unreached(Error),
+}
+
+impl From<ControlFailure> for Error {
+    fn from(failure: ControlFailure) -> Self {
+        match failure {
+            ControlFailure::Rejected(message) => {
+                Error::Config(format!("monitor SSH command failed: {message}"))
+            }
+            ControlFailure::Waiting(reason) => Error::DependenciesNotReady(reason),
+            ControlFailure::Unreached(error) => error,
+        }
+    }
+}
+
+/// As [`remote_control`], telling a refusal of the monitor from a node
+/// that was not reached.
+///
+/// # Errors
+/// Returns which of the two it was, with the reason.
+pub async fn remote_control_classified(
+    node: &NodeEntry,
+    command: &NodeControl,
+) -> std::result::Result<Value, ControlFailure> {
+    let mut session = connect(node).await.map_err(ControlFailure::Unreached)?;
+    let result = control_classified(&mut session, command).await;
+    session.close().await;
+    result
+}
+
 /// Authenticate an already accepted member at a rediscovered address.
 /// Never falls back to passwords or learns a replacement host key.
 ///
@@ -301,25 +339,34 @@ async fn verify_pair(session: &mut Session, target: &NodeEntry, identity: &str) 
 }
 
 async fn control(session: &mut Session, request: &NodeControl) -> Result<Value> {
-    let json = serde_json::to_string(request).map_err(config_error)?;
+    control_classified(session, request).await.map_err(Error::from)
+}
+
+async fn control_classified(
+    session: &mut Session,
+    request: &NodeControl,
+) -> std::result::Result<Value, ControlFailure> {
+    let unreached = |error: Error| ControlFailure::Unreached(error);
+    let json = serde_json::to_string(request).map_err(|error| unreached(config_error(error)))?;
     let command = format!(
         "LD_LIBRARY_PATH=/opt/crowdb/lib /opt/crowdb/bin/crowdb-monitor control --json {}",
         quote(&json)
     );
     let output = tokio::time::timeout(Duration::from_secs(45), session.exec_bounded(&command, 65536))
         .await
-        .map_err(config_error)??;
+        .map_err(|error| unreached(config_error(error)))?
+        .map_err(unreached)?;
     if !output.success() {
         let message = output.stderr_str();
         if let Some(reason) = message.trim().strip_prefix("Error: Waiting: ") {
-            return Err(Error::DependenciesNotReady(reason.into()));
+            return Err(ControlFailure::Waiting(reason.into()));
         }
-        return Err(Error::Config(format!("monitor SSH command failed: {message}")));
+        return Err(ControlFailure::Rejected(message.into_owned()));
     }
     if output.stdout.len() > 65536 {
-        return Err(Error::Config("monitor reply too large".into()));
+        return Err(unreached(Error::Config("monitor reply too large".into())));
     }
-    serde_json::from_slice(&output.stdout).map_err(config_error)
+    serde_json::from_slice(&output.stdout).map_err(|error| unreached(config_error(error)))
 }
 
 fn quote(value: &str) -> String {

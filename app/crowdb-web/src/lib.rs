@@ -173,6 +173,7 @@ pub fn router(state: AppState) -> axum::Router {
                 "/api/stores/:sid/groups/:gid/replicas/:rid/replace",
                 post(managed_logical::replace_replica),
             )
+            .route("/api/kv/free-ids", get(mgmt::http_free_ids))
             .route(
                 "/api/stores/:sid/groups/:gid/change/cancel",
                 post(managed_logical::cancel_change),
@@ -473,6 +474,7 @@ pub fn router(state: AppState) -> axum::Router {
             "/api/stores/:sid/groups/:gid/replicas/:rid/replace",
             post(mgmt::http_replace_replica),
         )
+        .route("/api/kv/free-ids", get(mgmt::http_free_ids))
         .route(
             "/api/stores/:sid/groups/:gid/change/cancel",
             post(mgmt::http_cancel_change),

@@ -223,6 +223,16 @@ fn shell_quote(value: &str) -> String {
 }
 
 async fn dispatch(mut cli: Cli) -> ExitCode {
+    // Arguments that are wrong are said before a cluster is looked for.
+    if let Domain::Cluster {
+        verb: ClusterVerb::Disk { verb },
+    } = &cli.command
+    {
+        if let Some(usage) = verb.usage_error() {
+            eprintln!("error: {usage}");
+            return ExitCode::from(1);
+        }
+    }
     cli.target = match commands::cluster::target::resolve(&cli).await {
         Ok(target) => target,
         Err(code) => return code,

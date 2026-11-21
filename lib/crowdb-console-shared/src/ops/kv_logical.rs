@@ -237,6 +237,81 @@ pub async fn remove_store(ctx: &OpContext, store_id: u64) -> Result<()> {
     Ok(())
 }
 
+/// Ids that a new store, and a new group of a store with its first
+/// replica, can take: the defaults a console offers. They are above every
+/// id that would refuse the creation: those Group 0 records, membership
+/// records included, and those the nodes that answer hold, whether Group 0
+/// knows of them or not. The id of what was deleted is free again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct FreeIds {
+    pub store_id: u64,
+    /// For a group of the store that was asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<u64>,
+    /// For the first replica of that group: above every replica id of the
+    /// store, so the replicas of a store are told apart by their ids.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replica_id: Option<u64>,
+}
+
+/// The ids a console offers for a new store and, with `store`, for a new
+/// group of that store.
+///
+/// # Errors
+/// Returns the error of a Group 0 read. A node that does not answer is
+/// passed over.
+pub async fn free_ids(ctx: &OpContext, store: Option<u64>) -> Result<FreeIds> {
+    let mut stores: Vec<u64> = ctx
+        .sysmd()
+        .list_stores()
+        .await?
+        .iter()
+        .map(|recorded| recorded.store_id)
+        .collect();
+    let (mut groups, mut replicas) = (Vec::new(), Vec::new());
+    for record in ctx.membership().list().await? {
+        stores.push(record.store_id);
+        if Some(record.store_id) == store {
+            groups.push(record.group_id);
+            replicas.extend(record.members.iter().map(|member| member.replica_id));
+        }
+    }
+    if let Some(store_id) = store {
+        let recorded = ctx.sysmd().list_groups_in_store(store_id).await?;
+        groups.extend(recorded.iter().map(|group| group.group_id));
+        let recorded = ctx.sysmd().list_replicas_in_store(store_id).await?;
+        replicas.extend(recorded.iter().map(|replica| replica.replica_id));
+    }
+    let nodes = ctx.membership_ops();
+    let held = futures::future::join_all(nodes.kv_server_nodes().await?.into_iter().map(|node_id| {
+        let nodes = &nodes;
+        async move {
+            let client = membership_ops::server_client(nodes, node_id).await.ok()?;
+            client.topology().await.ok()
+        }
+    }))
+    .await;
+    for reported in held.into_iter().flatten().flatten() {
+        stores.push(reported.store_id);
+        if Some(reported.store_id) == store {
+            for group in &reported.groups {
+                groups.push(group.group_id);
+                replicas.push(group.local_replica_id);
+            }
+            for damaged in &reported.damaged_groups {
+                groups.push(damaged.group_id);
+                replicas.push(damaged.replica_id);
+            }
+        }
+    }
+    let next = |ids: &[u64]| ids.iter().max().map_or(1, |highest| highest + 1);
+    Ok(FreeIds {
+        store_id: next(&stores),
+        group_id: store.map(|_| next(&groups)),
+        replica_id: store.map(|_| next(&replicas)),
+    })
+}
+
 /// List stores from group-0 sysdata.
 ///
 /// # Errors

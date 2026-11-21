@@ -5,6 +5,9 @@
 import json
 import signal
 import subprocess
+import time
+
+from fixture import request
 
 
 def observation(cluster):
@@ -31,6 +34,154 @@ def hardware(cluster):
     assert "192.0.2.71" not in cluster.invoke("cluster", "node", "list")
     cluster.invoke("cluster", "rack", "remove", "--id", "71")
     assert "cli-rack" not in cluster.invoke("cluster", "rack", "list")
+
+
+def disk_status(cluster, disk):
+    """The lines `cluster disk status --disk` prints: the state, its revision, what removal waits for."""
+    lines = cluster.invoke("cluster", "disk", "status", "--disk", disk).splitlines()
+    head = lines[0].split(": ", 1)[1].split()
+    revision = head[2] if len(head) == 3 and head[1] == "revision" else None
+    return head[0], revision, lines[1:]
+
+
+def disks(cluster):
+    """A disk is added, taken Offline, removed, added again and brought Online by the CLI alone."""
+    listed = lambda: {tuple(line.split("\t")) for line in cluster.invoke("cluster", "disk", "list").splitlines()}
+    rack, node, group = next(line.split("\t")[:3]
+                             for line in cluster.invoke("cluster", "disk-group", "list").splitlines())
+    secret = cluster.root / "ssh-password"
+    secret.write_text("crowdb\n")
+    secret.chmod(0o600)
+    # Host keys of this run only: addresses are used again by later runs.
+    cluster.extra_environment = {"CROWDB_PAXOS_KV_KNOWN_HOSTS": str(cluster.root / "known_hosts")}
+    ssh = ("--password-file", str(secret))
+    target = ("--node", node, "--group", group)
+    before = listed()
+    cluster.invoke("cluster", "disk", "candidates", "--node", node, *ssh)
+
+    # Nothing is submitted with credentials that do not open a session, or for a node that has only
+    # a hardware record and no monitor.
+    wrong = cluster.root / "wrong-password"
+    wrong.write_text("not-the-password\n")
+    wrong.chmod(0o600)
+    cluster.invoke("cluster", "disk", "add", *target, "--file", "--capacity", str(64 * 1024 ** 2),
+                   "--password-file", str(wrong), expected_exit=2)
+    cluster.invoke("cluster", "node", "add", "--id", "701", "--rack", rack, "--host", "192.0.2.71")
+    cluster.invoke("cluster", "disk", "add", "--node", "701", "--group", group, "--file", *ssh, expected_exit=2)
+    cluster.invoke("cluster", "node", "remove", "--id", "701")
+    assert listed() == before
+
+    added = cluster.invoke("cluster", "disk", "add", *target, "--file", "--capacity", str(64 * 1024 ** 2),
+                           "--wait", "120", *ssh).splitlines()
+    operation = added[0].removeprefix("operation ")
+    assert added[0].startswith("operation ") and added[-1].endswith(": registered"), added
+    (new,) = listed() - before
+    assert new[:3] == (rack, node, group), new
+    disk = new[3]
+    # The same operation with another input is refused; with the same input it is the same disk.
+    cluster.invoke("cluster", "disk", "add", *target, "--file", "--capacity", str(128 * 1024 ** 2),
+                   "--operation", operation, *ssh, expected_exit=2)
+    cluster.invoke("cluster", "disk", "add", *target, "--file", "--capacity", str(64 * 1024 ** 2),
+                   "--operation", operation, "--wait", "120", *ssh)
+    assert listed() == before | {new}
+    assert ": registered" in cluster.invoke("cluster", "disk", "status", "--node", node,
+                                            "--operation", operation, *ssh)
+    # Group 0 holds the disk with its backing record, as an admission through the Web console leaves it.
+    api = f"/api/nodes/{node}/disk-groups/{group}/disks/{disk}"
+    backing = request(cluster.endpoint(0), f"{api}/backing")
+    assert backing["version"] == 2 and backing["operation_id"] == operation and not backing["removed"], backing
+    assert backing["physical_backing"]["capacity_bytes"] == str(64 * 1024 ** 2), backing
+
+    def same_as_web(state, revision):
+        web = request(cluster.endpoint(1), f"{api}/lifecycle")
+        seen = "removed" if web["removed"] else "offline" if web["offline"] else "registered"
+        assert (seen, web["disk_revision"]) == (state, revision), (web, state, revision)
+
+    state, revision, _ = disk_status(cluster, disk)
+    assert state == "registered" and revision, (state, revision)
+    same_as_web(state, revision)
+    # A revision that is not the current one changes nothing.
+    cluster.invoke("cluster", "disk", "offline", "--disk", disk, "--revision", str(int(revision) + 1),
+                   expected_exit=2)
+    assert disk_status(cluster, disk)[:2] == (state, revision)
+    cluster.invoke("cluster", "disk", "offline", "--disk", disk, "--revision", revision)
+    state, offline, _ = disk_status(cluster, disk)
+    assert state == "offline" and offline != revision, (state, offline)
+    same_as_web(state, offline)
+
+    # A removal is not carried out without its confirmation, nor before the node's services left the disk.
+    cluster.invoke("cluster", "disk", "remove", "--disk", disk, "--revision", offline, expected_exit=1)
+    deadline = time.monotonic() + 60
+    while disk_status(cluster, disk)[2]:
+        assert time.monotonic() < deadline, disk_status(cluster, disk)
+        time.sleep(1)
+    removed = cluster.invoke("cluster", "disk", "remove", "--disk", disk, "--revision", offline, "--yes")
+    removal = removed.splitlines()[-1].removeprefix("removal operation ")
+    state, revision, details = disk_status(cluster, disk)
+    assert (state, revision) == ("removed", None) and f"removal operation {removal}" in details, details
+    same_as_web(state, None)
+    assert listed() == before
+    candidates = cluster.invoke("cluster", "disk", "candidates", "--node", node, *ssh)
+    assert any(line.startswith("removed\t") and f"disk {disk}" in line for line in candidates.splitlines()), candidates
+
+    # Added again it is Offline with its id; Online is complete when the owner of its group verified it.
+    cluster.invoke("cluster", "disk", "re-add", "--disk", disk, "--removal-operation", "another-removal",
+                   *ssh, expected_exit=2)
+    cluster.invoke("cluster", "disk", "re-add", "--disk", disk, "--removal-operation", removal, *ssh)
+    state, revision, _ = disk_status(cluster, disk)
+    assert state == "offline" and revision, (state, revision)
+    same_as_web(state, revision)
+    assert listed() == before | {new}
+    online = cluster.invoke("cluster", "disk", "online", "--disk", disk, "--revision", revision,
+                            "--wait", "120", *ssh)
+    assert online.strip().endswith(" complete"), online
+    state, revision, _ = disk_status(cluster, disk)
+    assert state == "registered", state
+    same_as_web(state, revision)
+
+    # Every node of the one machine takes a disk of its own. Each record names its node, all name the
+    # same physical host, and each disk holds the reservation of its resource on that host.
+    admitted = {operation: node}
+    for _, other, other_group in (line.split("\t")[:3]
+                                  for line in cluster.invoke("cluster", "disk-group", "list").splitlines()):
+        if other != node and other not in admitted.values():
+            lines = cluster.invoke("cluster", "disk", "add", "--node", other, "--group", other_group, "--file",
+                                   "--capacity", str(64 * 1024 ** 2), "--wait", "120", *ssh).splitlines()
+            assert lines[-1].endswith(": registered"), lines
+            admitted[lines[0].removeprefix("operation ")] = other
+    assert len(admitted) == 3, admitted
+    records, reservations = group_zero(cluster, "/hw/disk-storage/"), group_zero(cluster, "/hw/disk-resource/")
+    hosts = set()
+    for admission, owner in admitted.items():
+        (record,) = [value for value in records if value["operation_id"] == admission]
+        assert record["version"] == 2 and str(record["node_id"]) == owner and not record["removed"], record
+        hosts.add(record["physical_backing"]["physical_host_id"])
+        (reserved,) = [value for value in reservations if value["operation_id"] == admission]
+        assert reserved["physical_backing"] == record["physical_backing"], (reserved, record)
+    assert len(hosts) == 1, hosts
+
+    # A file the monitor finds on the node that was not supplied to it is listed and cannot be added.
+    container = next(name for name in cluster.servers if json.loads(
+        cluster.command("exec", name, "cat", "/opt/crowdb/data/node-binding.json"))["node_id"] == int(node))
+    stray = "/opt/crowdb/data/disks/not-supplied.img"
+    cluster.command("exec", "--user", "crowdb", container, "truncate", "-s", str(64 * 1024 ** 2), stray)
+    try:
+        found = cluster.invoke("cluster", "disk", "candidates", "--node", node, *ssh).splitlines()
+        (line,) = [line for line in found if line.startswith("device\t") and stray in line]
+        assert "cannot be added" in line, line
+        members = listed()
+        cluster.invoke("cluster", "disk", "add", *target, "--device", stray, "--resource", "file:0:0",
+                       "--initialize", *ssh, expected_exit=2)
+        assert listed() == members
+    finally:
+        cluster.command("exec", "--user", "crowdb", container, "rm", "--", stray)
+    cluster.extra_environment = {}
+
+
+def group_zero(cluster, prefix):
+    """The records Group 0 holds under `prefix`."""
+    lines = cluster.invoke("paxos-kv", "data", "scan", "--store", "0", "--group", "0", "--prefix", prefix)
+    return [json.loads(line.split("  ", 1)[1]) for line in lines.splitlines() if line.startswith(prefix)]
 
 
 def logical(cluster):

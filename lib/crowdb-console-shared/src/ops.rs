@@ -13,6 +13,7 @@ pub mod bench;
 pub mod chunk;
 pub mod cluster;
 pub mod context;
+pub mod disk;
 pub mod hardware;
 pub mod kv_data;
 pub mod kv_logical;

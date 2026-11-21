@@ -773,6 +773,16 @@ export async function listReplicas(storeId: string, groupId: string, options?: R
 }
 
 /**
+ * The ids a dialog offers for a new store and, with `storeId`, for a new
+ * group of that store and its first replica. The backend computes them
+ * from what would refuse the creation, so the default can be accepted.
+ */
+export async function getFreeKvIds(storeId?: string, options?: RequestOptions): Promise<{ store_id: number; group_id?: number; replica_id?: number }> {
+  const url = storeId ? `/api/kv/free-ids?store=${encodeURIComponent(storeId)}` : '/api/kv/free-ids';
+  return jsonOrThrow(await fetchWithOptions(url, { ...options, method: 'GET', skipDeduplication: true }));
+}
+
+/**
  * Body accepted by `POST /api/stores/:sid/groups/:gid/replicas`
  * (`AddReplicaBody`). The replica's id is given by Group 0 and returned in
  * the reply; a request cannot name one.

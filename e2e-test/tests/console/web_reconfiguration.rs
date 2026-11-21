@@ -389,8 +389,11 @@ async fn ended(
     let after = ready(ctx).await;
     assert_eq!(after.epoch, before.record.epoch + 1, "{}", change.what);
     let held: Vec<u64> = after.members.iter().map(|member| member.node_id).collect();
-    let install = assert_rules(&change, before, &watch.seen(), &held, joining);
+    // The nodes are asked on their own clock: a change can have returned
+    // before the first answer in its epoch arrived. The rules are checked
+    // on what was seen once a leader of that epoch has answered.
     let elected = watch.leader_in(after.epoch).await.received;
+    let install = assert_rules(&change, before, &watch.seen(), &held, joining);
     Done {
         change,
         install,
