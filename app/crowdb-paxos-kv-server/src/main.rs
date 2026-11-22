@@ -108,18 +108,10 @@ async fn main() {
     info!("  ports               {:?}", args.ports.as_deref());
     info!("  management_addr     {}", args.management_addr);
     info!("  management_port     {}", args.management_port);
-    info!("  election_profile    {:?}", args.election_profile);
     info!("  kv_backend          {}", args.kv_backend);
     info!("  wal_backend         {}", args.wal_backend);
-    info!("  max_inflight        {:?}", args.max_inflight);
-    info!("  coalesce_max_keys   {:?}", args.coalesce_max_keys);
-    info!("  peer_pool_size      {:?}", args.peer_pool_size);
-    info!("  event_write         {}", args.event_write);
-    info!("  enable_nagle        {}", args.enable_nagle);
-    info!("  quickack            {}", args.quickack);
-    info!("  send_queue_capacity {:?}", args.send_queue_capacity);
-    info!("  rpc_workers         {:?}", args.rpc_workers);
     info!("  no_fsync            {}", args.no_fsync);
+    info!("  config              {:?}", args.config);
 
     let bootstrap = parse_and_validate_cli_args(&args);
 
@@ -141,8 +133,6 @@ async fn main() {
     config.wal_backend = args.wal_backend.clone();
     config.crowtree_store_kind = args.kv_backend.clone();
     config.wal_skip_fsync = args.no_fsync;
-    args.apply_config_overrides(&mut config)
-        .unwrap_or_else(|e| panic!("invalid config after CLI overrides: {e}"));
 
     let keepalive_timing = (config.server.keepalive_interval_secs > 0).then(|| {
         crowdb_paxos_kv_server::background::keepalive::KeepAliveTiming::new(

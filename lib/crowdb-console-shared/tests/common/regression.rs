@@ -1,9 +1,17 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
+mod chunkdb;
+mod container;
+mod diskdb;
+mod diskio;
 mod inspection;
+mod kv;
 mod options;
 mod ownership;
+mod process;
+mod reset;
+mod service;
 
 use axum::{
     extract::State,
@@ -15,7 +23,7 @@ use clap::Parser;
 use crowdb_console_shared::{
     config::{ConsoleConfig, ServiceType},
     deployment::PreparedBootstrap,
-    ops::{cluster, OpContext},
+    ops::OpContext,
 };
 use crowdb_protocol::mgmt::cluster::ClusterTargetIdentity;
 use options::TestSetup;
@@ -104,34 +112,26 @@ async fn setup(
             if !context.config().servers.is_empty() {
                 return Err("KV fixture already exists; stop it before replacing inputs".into());
             }
-            let (_, members) =
-                cluster::prepare_local_deploy(context, options.nodes, Some(&workspace), Some(&options.kv()))
-                    .await?;
+            let members = kv::start(context, &workspace, options).await?;
             let config = context.config().clone();
             owned.record(context)?;
             let prepared = PreparedBootstrap::open(&root.join("bootstrap.json"), &config, &members)?;
             let result = prepared.execute(context).await;
             // Bootstrap seals topology and intentionally drops process-local
-            // fields. This test fixture still owns the native children.
+            // fields. This test fixture still owns the containers.
             context.config_mut().servers = config.servers;
             result?;
             if options.kind == "combined" {
-                cluster::local_deploy_combined_after_kv(
-                    context,
-                    &workspace,
-                    &options.disk(),
-                    &options.chunk(),
-                    &options.diskio_dummy_disk_type,
-                )
-                .await?;
+                for group in &options.data_groups {
+                    kv::ensure_data_group(context, *group).await?;
+                }
+                diskdb::start(context, &workspace, options).await?;
+                diskio::start(context, &workspace, options).await?;
+                chunkdb::start(context, &workspace, options).await?;
             }
         }
-        "diskdb" => {
-            cluster::local_deploy_diskdb(context, &workspace, &options.disk()).await?;
-        }
-        "chunkdb" => {
-            cluster::local_deploy_chunkdb(context, &workspace, &options.chunk()).await?;
-        }
+        "diskdb" => diskdb::start(context, &workspace, options).await?,
+        "chunkdb" => chunkdb::start(context, &workspace, options).await?,
         _ => return Err("unsupported fixture kind".into()),
     }
     Ok(())
@@ -205,9 +205,9 @@ async fn command(
             if (store, group) == (0, 0) {
                 return Err("fixture reset cannot wipe Group 0 authority".into());
             }
-            let mut result = cluster::clean(context, store, group).await?;
+            let mut result = reset::wipe(context, store, group).await?;
             if restart_storage {
-                result.restarted_services = cluster::restart_storage_services(context).await?;
+                result.restarted_services = reset::restart_storage(context).await?;
             }
             return Ok((false, serde_json::json!({"ok": true, "result": result})));
         }
@@ -229,6 +229,7 @@ pub async fn run() -> TestResult<()> {
     let args = TestFixtureArgs::parse();
     let owner_start = process_start(args.owner_pid).ok_or("fixture owner is not alive")?;
     let mut owned = TestOwnedProcesses::new(&args.root)?;
+    container::configure(&args.root)?;
     let context = OpContext::new("127.0.0.1:1".into(), vec![], ConsoleConfig::default());
     let result = setup(&context, &args.root, &parse_setup(args.setup)?, &mut owned).await;
     owned.record(&context)?;
@@ -293,7 +294,8 @@ pub async fn run() -> TestResult<()> {
         &args.state.with_extension("fixture-stopped.json"),
         &serde_json::to_vec(&serde_json::json!({
             "pid": ready.pid, "start": ready.start, "ok": result.is_ok(),
-            "error": result.as_ref().err().map(ToString::to_string)
+            "error": result.as_ref().err().map(ToString::to_string),
+            "killed": owned.killed
         }))?,
     )?;
     result

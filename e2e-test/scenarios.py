@@ -547,7 +547,6 @@ CONSOLE_OPERATION_CASES = (
     Case("console.deployment", "console::deployment::concurrent_admissions_allocate_unique_stable_ids_through_group_zero", (0, 0, 0), True, groups=(0,)),
     Case("console.deployment", "console::deployment::service_retries_retain_identity_and_other_nodes_cannot_claim_the_same_service", (0, 0, 0), True, groups=(0,)),
     Case("console.deployment", "console::deployment::authenticated_node_update_preserves_ids_and_converges_from_another_console", (0, 0, 0), True, groups=(0,)),
-    Case("console.bootstrap", "console::cluster::clean_requires_confirmed_group_replicas", (0, 0, 0), True, groups=(0,)),
 
 
 

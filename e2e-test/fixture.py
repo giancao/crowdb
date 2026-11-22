@@ -120,11 +120,9 @@ class Cluster:
 
     def start(self):
         subnet = create_network(self)
-        mounts = ()
-        if self.kv_config:
-            config = self.artifacts / "kv.toml"
-            config.write_text(self.kv_config)
-            mounts = (f"type=bind,source={config},target={KV_CONFIG},readonly",)
+        config = self.artifacts / "kv.toml"
+        config.write_text('election_profile = "e2e"\n' + (self.kv_config or ""))
+        mounts = (f"type=bind,source={config},target={KV_CONFIG},readonly",)
         for index in range(self.node_count):
             data = node_data(self, index)
             address = str(subnet.network_address + index + 2) if subnet else None

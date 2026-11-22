@@ -74,52 +74,6 @@ pub struct AddDiskBody {
     pub device_path: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct DeployNodeServerBody {
-    pub rest_port: u16,
-    pub rpc_port: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub binary: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub election_profile: Option<String>,
-    /// `--kv-backend` value (`"block"` or `"mem-block"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kv_backend: Option<String>,
-    /// `--wal-backend` value (e.g. `"file"`, `"mem-block"`, `"block-device"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wal_backend: Option<String>,
-    /// Sets `--no-fsync` on the spawned server when `true`.
-    #[serde(default)]
-    pub no_fsync: bool,
-    /// `--metrics-interval` value in seconds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metrics_interval: Option<u64>,
-    /// `--max-inflight` value for the proposal admission window.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_inflight: Option<usize>,
-    /// `--coalesce-max-keys` value for R45 proposal coalescing.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub coalesce_max_keys: Option<usize>,
-    /// `--peer-pool-size` value for inter-server RPC connection pool.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub peer_pool_size: Option<usize>,
-    /// `--enable-nagle` flag for RPC connections.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enable_nagle: Option<bool>,
-    /// `--quickack` flag for RPC connections (Linux only).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quickack: Option<bool>,
-    /// `--event-write` flag for RPC transports.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub event_write: Option<bool>,
-    /// `--send-queue-capacity` value for per-connection send queue.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub send_queue_capacity: Option<u32>,
-    /// Optional `--config` JSON path passed to the spawned `crowdb-paxos-kv-server`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config: Option<String>,
-}
-
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PingResult {
     pub ok: bool,
@@ -138,12 +92,6 @@ pub struct DeployResult {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct StopResult {
     pub sent: bool,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct ResetResult {
-    #[serde(default)]
-    pub stopped: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -406,19 +354,6 @@ impl ConsoleClient {
         self.get_json(&format!("/api/nodes/{node_id}/server")).await
     }
 
-    /// `POST /api/nodes/:node_id/server/deploy`.
-    ///
-    /// # Errors
-    /// Transport, decode, or 4xx/5xx errors surface as `Error::UpstreamRpc`.
-    pub async fn deploy_node_server(
-        &self,
-        node_id: NodeId,
-        body: &DeployNodeServerBody,
-    ) -> Result<DeployResult> {
-        self.post_json(&format!("/api/nodes/{node_id}/server/deploy"), body)
-            .await
-    }
-
     /// `POST /api/nodes/:node_id/server/stop`.
     ///
     /// # Errors
@@ -636,17 +571,6 @@ impl ConsoleClient {
             &Body { store_id, group_id },
         )
         .await
-    }
-
-    // ── Cluster destroy ──────────────────────────────────────────────
-
-    /// `POST /internal/reset` — full cluster destroy (stops all servers,
-    /// removes all racks/nodes/stores/groups, clears workspaces).
-    ///
-    /// # Errors
-    /// Transport or non-2xx errors surface as `Error::UpstreamRpc`.
-    pub async fn reset_all(&self) -> Result<ResetResult> {
-        self.post_json("/internal/reset", &serde_json::json!({})).await
     }
 
     // ── KV data plane ──────────────────────────────────────────────

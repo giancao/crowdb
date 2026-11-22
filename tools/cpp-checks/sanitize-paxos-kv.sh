@@ -2,17 +2,20 @@
 # Copyright 2026-present Gian <crow.db@outlook.com>
 # Licensed under the Apache License, Version 2.0.
 # ASan/LSan correctness gate: three owned containers, external host load client.
-# Requires a local CROWDB_SANITIZER_BASE_IMAGE. No CPU or memory quota.
-# --built reuses binaries built by sanitize-regression.sh; symbol checks still run.
+# The containers run the instrumented server this script builds, added to the node
+# image CROWDB_SANITIZER_BASE_IMAGE (by default crowdb-node:dev from `pixi run oci-build`).
+# No CPU or memory quota.
+# --built reuses binaries built by sanitize-regression.sh, and its sanitizer image
+# when CROWDB_SANITIZER_IMAGE names one; symbol checks still run.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-: "${CROWDB_SANITIZER_BASE_IMAGE:?set a local CrowDB OCI base image}"
+CROWDB_SANITIZER_BASE_IMAGE="${CROWDB_SANITIZER_BASE_IMAGE:-crowdb-node:dev}"
 export CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
 export CARGO_PROFILE_DEV_DEBUG=line-tables-only
 export KV_BENCH_LOG_ROOT="${KV_BENCH_LOG_ROOT:-$PWD/.crowdb-runtime/artifacts/sanitize-paxos-kv-$(date +%Y%m%d-%H%M%S)-$$}"
 mkdir -p "$KV_BENCH_LOG_ROOT"
 if [[ "${1:-}" != --built ]]; then
-    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target/sanitize-paxos-kv}"
+    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target/sanitize}"
     CROWDB_ASAN=1 pixi run cargo build --locked -p crowdb-cli -p crowdb-paxos-kv-server
 fi
 BUILD_DIR="${CARGO_TARGET_DIR:-$PWD/target}/debug"
@@ -40,10 +43,13 @@ cleanup() {
     exit "$code"
 }
 trap cleanup EXIT
-pixi run python tools/cpp-checks/sanitize-paxos-image.py --binary "$BUILD_DIR/crowdb-paxos-kv-server" \
-    --base-image "$CROWDB_SANITIZER_BASE_IMAGE" --output "$KV_BENCH_LOG_ROOT/image"
+if [[ -z "${CROWDB_SANITIZER_IMAGE:-}" ]]; then
+    pixi run python tools/cpp-checks/sanitize-image.py --binary "$BUILD_DIR/crowdb-paxos-kv-server" \
+        --base-image "$CROWDB_SANITIZER_BASE_IMAGE" --output "$KV_BENCH_LOG_ROOT/image"
+    CROWDB_SANITIZER_IMAGE=$(cat "$KV_BENCH_LOG_ROOT/image/image-id")
+fi
 pixi run python container/oci-image/paxos-kv-cluster.py up --state "$KV_BENCH_DEPLOYMENT" \
-    --image "$(cat "$KV_BENCH_LOG_ROOT/image/image-id")" --sanitizer
+    --image "$CROWDB_SANITIZER_IMAGE" --sanitizer
 source tools/benchmark/bench-kv-common.sh
 ASAN_LIBRARY=$(pixi run python -c 'import os; print(os.path.join(os.environ["CONDA_PREFIX"], "lib/libasan.so"))')
 BENCH_PREFIX=(env "LD_PRELOAD=$ASAN_LIBRARY" "ASAN_OPTIONS=detect_leaks=1:abort_on_error=0:log_path=$LOG_ROOT/client-asan")

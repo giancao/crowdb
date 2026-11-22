@@ -22,20 +22,6 @@ fn service_kinds_share_the_canonical_wire_and_persisted_names() {
     assert!(serde_json::from_str::<ServiceType>("\"kv\"").is_err());
 }
 
-#[tokio::test]
-async fn legacy_access_restart_is_rejected_before_spawning_or_stopping() {
-    let spec = LocalLaunchSpec {
-        program: "/nonexistent/crowdb-access-server".into(),
-        readiness_url: Some("http://127.0.0.1:9091/_crowdb/health/ready".into()),
-        ..Default::default()
-    };
-    let error =
-        crowdb_console_shared::lifecycle::restart_local_service("access-server-1", std::process::id(), &spec)
-            .await
-            .unwrap_err();
-    assert!(error.to_string().contains("reconciliation"));
-}
-
 #[test]
 fn access_health_launch_never_falls_back_to_the_s3_listener() {
     let mut spec = LocalLaunchSpec {

@@ -13,7 +13,6 @@ use crate::common::rpc_response_proxy;
 mod bootstrap_authority;
 mod bootstrap_intent;
 mod bootstrap_publication;
-mod cluster;
 mod deployment;
 mod logical_delete;
 mod logical_fanout;

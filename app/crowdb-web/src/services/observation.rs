@@ -70,49 +70,15 @@ pub struct ServerSummary {
 /// Panics if the `RwLock` is poisoned.
 pub async fn http_list_servers(State(state): State<AppState>) -> Json<Vec<ServerSummary>> {
     let cfg = state.config.read().unwrap().clone();
-    let remote = true;
-    let binding = remote
-        .then(|| crate::node::cluster_binding(&state).ok().flatten())
-        .flatten();
+    let binding = crate::node::cluster_binding(&state).ok().flatten();
+    // Inventory readers never perform authority, SSH, or endpoint I/O.
     let observed = state.service_observations.latest.load_full();
-    // Remote inventory readers never perform authority, SSH, or endpoint I/O.
-    let snap = if remote {
-        std::collections::BTreeMap::default()
-    } else {
-        state.monitor_cache.snapshot().await
-    };
-    let rows = futures::future::join_all(cfg.servers.iter().map(|s| {
-        let state = &state;
-        let cfg = &cfg;
-        let snap = &snap;
-        let observed = &observed;
-        let binding = &binding;
-        async move {
-            let (pid, health, start_pending, process_observed) = if remote {
-                let (pid, health, pending, observed) =
-                    observed.read(binding.as_ref(), s.node_id.and_then(|id| cfg.node(id)), s);
-                (pid, health, pending, Some(observed))
-            } else {
-                let runtime_pid = match s.node_id {
-                    Some(node_id) if s.service_type == ServiceType::Diskdb => {
-                        state.diskdb_runtime_pid(node_id.to_string())
-                    }
-                    Some(node_id) if s.service_type == ServiceType::PaxosKv => {
-                        state.runtime_pid(node_id.to_string())
-                    }
-                    _ => None,
-                };
-                let pid = runtime_pid.or_else(|| {
-                    s.pid
-                        .filter(|pid| crowdb_console_shared::lifecycle::process_is_alive(*pid))
-                });
-                (
-                    pid,
-                    observe_health(state, cfg, s, pid, snap, &[]).await,
-                    false,
-                    None,
-                )
-            };
+    let rows = cfg
+        .servers
+        .iter()
+        .map(|s| {
+            let (pid, health, start_pending, process_observed) =
+                observed.read(binding.as_ref(), s.node_id.and_then(|id| cfg.node(id)), s);
             ServerSummary {
                 id: s.id.clone(),
                 node_id: s.node_id,
@@ -123,8 +89,8 @@ pub async fn http_list_servers(State(state): State<AppState>) -> Json<Vec<Server
                 rpc_url: s.rpc_url.clone(),
                 pid,
                 start_pending,
-                process_observed,
-                pid_node_id: if remote && pid.is_some() { s.node_id } else { None },
+                process_observed: Some(process_observed),
+                pid_node_id: if pid.is_some() { s.node_id } else { None },
                 health,
                 service_type: match s.service_type {
                     crowdb_console_shared::config::ServiceType::PaxosKv => "paxos-kv",
@@ -137,9 +103,8 @@ pub async fn http_list_servers(State(state): State<AppState>) -> Json<Vec<Server
                 }
                 .to_string(),
             }
-        }
-    }))
-    .await;
+        })
+        .collect();
     Json(rows)
 }
 

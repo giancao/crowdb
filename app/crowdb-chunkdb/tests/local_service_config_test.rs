@@ -22,18 +22,10 @@ fn local_chunkdb_configuration_is_release_supported_without_ec_or_production_cla
     };
     let mut request = ChunkdbDeployRequest {
         local_deployment: true,
-        server_id: "chunkdb-2".into(),
         instance_id: 2,
         http_port: 7300,
         rpc_port: 7301,
         kv_server_mgmt_seeds: vec!["http://127.0.0.1:10000".into()],
-        allow_unsafe_ec: false,
-        rpc_workers: None,
-        kv_connections: None,
-        kv_client_rpc_workers: None,
-        diskdb_connections: None,
-        diskdb_client_rpc_workers: None,
-        metrics_interval: None,
     };
     let local: ChunkdbConfig = toml::from_str(&chunkdb_config(&request, &node)).unwrap();
     local.validate().unwrap();
@@ -61,18 +53,10 @@ fn generated_chunkdb_configuration_sets_no_timing() {
     .unwrap();
     let request = ChunkdbDeployRequest {
         local_deployment: false,
-        server_id: "chunkdb-2".into(),
         instance_id: 2,
         http_port: 7300,
         rpc_port: 7301,
         kv_server_mgmt_seeds: vec!["http://127.0.0.1:10000".into()],
-        allow_unsafe_ec: false,
-        rpc_workers: None,
-        kv_connections: None,
-        kv_client_rpc_workers: None,
-        diskdb_connections: None,
-        diskdb_client_rpc_workers: None,
-        metrics_interval: None,
     };
     let generated: toml::Table = toml::from_str(&chunkdb_config(&request, &node)).unwrap();
     let mut sections: Vec<_> = generated.keys().map(String::as_str).collect();

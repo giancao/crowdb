@@ -86,16 +86,8 @@ fn validate_command(args: &PaxosKvArgs, command: &[String], endpoint: &str) -> R
             return Err("native benchmark requires explicit mem-block KV and WAL backends".into());
         }
     }
-    for (expected, name) in [
-        (args.expect_window, "--max-inflight"),
-        (args.expect_coalesce, "--coalesce-max-keys"),
-    ] {
-        if let Some(expected) = expected {
-            if flag(name).and_then(|s| s.parse::<u64>().ok()) != Some(expected) {
-                return Err(format!("native server {name} does not match expected {expected}"));
-            }
-        }
-    }
+    let config = flag("--config").ok_or("native server command names no configuration file")?;
+    super::expect_proposal_settings(args, std::path::Path::new(config))?;
     let origin = reqwest::Url::parse(endpoint).map_err(|e| e.to_string())?;
     if !matches!(origin.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
         || flag("--management-port").and_then(|p| p.parse::<u16>().ok()) != origin.port_or_known_default()

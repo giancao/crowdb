@@ -47,7 +47,7 @@ pub(super) async fn deploy(
     if matches!(body.kind, Kind::AccessServer) {
         prepare_credentials(state, &binding, &node, body).await?;
     }
-    let configuration = configuration(state, &node, &id, &binding.management_seeds, body).await?;
+    let configuration = configuration(state, &node, &binding.management_seeds, body).await?;
     let intent = NodeServiceIntent {
         cluster_id: binding.bootstrap.cluster_id,
         operation_id: uuid::Uuid::new_v4().to_string(),
@@ -153,7 +153,6 @@ pub(super) async fn prepare_credentials(
 pub(super) async fn configuration(
     state: &AppState,
     node: &NodeEntry,
-    id: &str,
     seeds: &[String],
     body: &Deploy,
 ) -> Result<String, Failure> {
@@ -163,25 +162,16 @@ pub(super) async fn configuration(
             Ok(lifecycle::chunkdb_config(
                 &ChunkdbDeployRequest {
                     local_deployment: body.local(),
-                    server_id: id.into(),
                     instance_id: body.instance_id,
                     http_port: body.http_port.unwrap(),
                     rpc_port: body.rpc_port.unwrap(),
                     kv_server_mgmt_seeds: seeds.to_vec(),
-                    allow_unsafe_ec: false,
-                    rpc_workers: None,
-                    kv_connections: None,
-                    kv_client_rpc_workers: None,
-                    diskdb_connections: None,
-                    diskdb_client_rpc_workers: None,
-                    metrics_interval: None,
                 },
                 node,
             ))
         }
         Kind::Diskio => Ok(lifecycle::diskio_config(
             &DiskioDeployRequest {
-                server_id: id.into(),
                 instance_id: body.instance_id,
                 rpc_port: body.rpc_port.unwrap(),
                 node_id: node.id,
@@ -189,10 +179,7 @@ pub(super) async fn configuration(
                 disk_group_id: body.disk_group_id.unwrap_or(0),
                 kv_server_mgmt_seeds: seeds.to_vec(),
                 dummy_disk_type: "mem".into(),
-                rpc_workers: None,
-                metrics_interval: None,
                 o_direct: true,
-                disks: Vec::new(),
             },
             node,
             Path::new("/opt/crowdb/data/log/diskio"),

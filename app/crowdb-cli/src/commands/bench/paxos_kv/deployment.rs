@@ -4,6 +4,30 @@
 //! Read-only deployment evidence and cgroup v2 resource accounting.
 mod memory;
 mod native;
+
+/// Check the proposal window and coalescing bound a server was started with
+/// against the expected ones. They are set in the server's configuration file.
+fn expect_proposal_settings(args: &PaxosKvArgs, config: &std::path::Path) -> Result<(), String> {
+    let text = std::fs::read_to_string(config).map_err(|e| format!("{}: {e}", config.display()))?;
+    let table: toml::Table = toml::from_str(&text).map_err(|e| format!("{}: {e}", config.display()))?;
+    for (expected, key) in [
+        (args.expect_window, "max_inflight_proposals"),
+        (args.expect_coalesce, "coalesce_max_keys"),
+    ] {
+        if let Some(expected) = expected {
+            let configured = table
+                .get("paxos")
+                .and_then(|paxos| paxos.get(key))
+                .and_then(toml::Value::as_integer);
+            if configured != i64::try_from(expected).ok() {
+                return Err(format!(
+                    "server paxos.{key} is {configured:?}, expected {expected}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
 use super::args::PaxosKvArgs;
 use serde_json::{json, Value};
 use std::{
@@ -129,16 +153,13 @@ pub(super) async fn inspect(args: &PaxosKvArgs) -> Result<Vec<ServerProcess>, St
         if flag("--kv-backend") != Some("mem-block") || flag("--wal-backend") != Some("mem-block") {
             return Err("benchmark requires explicit mem-block KV and WAL backends".into());
         }
-        for (expected, name) in [
-            (args.expect_window, "--max-inflight"),
-            (args.expect_coalesce, "--coalesce-max-keys"),
-        ] {
-            if let Some(expected) = expected {
-                if flag(name).and_then(|s| s.parse::<u64>().ok()) != Some(expected) {
-                    return Err(format!("container {name} does not match expected {expected}"));
-                }
-            }
-        }
+        let config = flag("--config").ok_or("container command names no configuration file")?;
+        let source = node["Mounts"]
+            .as_array()
+            .and_then(|mounts| mounts.iter().find(|mount| mount["Destination"] == config))
+            .and_then(|mount| mount["Source"].as_str())
+            .ok_or("the container's configuration file is not a host mount")?;
+        expect_proposal_settings(args, std::path::Path::new(source))?;
         let origin = reqwest::Url::parse(endpoint).map_err(|e| e.to_string())?;
         let host = origin.host_str().ok_or("management endpoint has no host")?;
         // A RoCE local-loop endpoint uses the address assigned to the local

@@ -201,35 +201,49 @@ fn explicit_uring_initialization_never_silently_falls_back() {
 }
 
 #[test]
-fn rpc_workers_is_only_an_explicit_override() {
-    let defaults = Cli::parse_from([
-        "crowdb-paxos-kv-server",
-        "--root",
-        ".crowdb-runtime/ephemeral/cli-parse/n1",
-    ]);
-    assert_eq!(defaults.rpc_workers, None);
-    assert_eq!(defaults.election_profile, None);
-    assert_eq!(defaults.max_inflight, None);
-    assert_eq!(defaults.peer_pool_size, None);
-    assert_eq!(defaults.send_queue_capacity, None);
+fn transport_and_proposal_tunables_are_set_in_the_configuration_file_and_by_no_argument() {
+    for argument in [
+        ["--rpc-workers", "7"].as_slice(),
+        &["--max-inflight", "23"],
+        &["--coalesce-max-keys", "16"],
+        &["--peer-pool-size", "3"],
+        &["--send-queue-capacity", "2048"],
+        &["--election-profile", "e2e"],
+        &["--enable-nagle"],
+        &["--quickack"],
+        &["--event-write"],
+    ] {
+        let mut arguments = vec!["crowdb-paxos-kv-server", "--root", "/data/N-1"];
+        arguments.extend(argument);
+        assert!(
+            Cli::try_parse_from(arguments).is_err(),
+            "{argument:?} is no longer an argument"
+        );
+    }
+    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("tunables-config");
+    let path = root.path().join("server.toml");
+    std::fs::write(
+        &path,
+        "election_profile = \"e2e\"\n[paxos]\nmax_inflight_proposals = 23\ncoalesce_max_keys = 16\n[server]\nrpc_workers = 4\npeer_pool_size = 3\nsend_queue_capacity = 2048\nenable_nagle = true\nquickack = true\nevent_write = true\n",
+    )
+    .unwrap();
+    let (config, unknown) = crowdb_common::config::load_with_unknown_keys::<PaxosKvConfig>(&path).unwrap();
+    assert!(unknown.is_empty(), "{unknown:?}");
+    assert_eq!(config.paxos.max_inflight_proposals, 23);
+    assert_eq!(config.paxos.coalesce_max_keys, 16);
+    assert_eq!(config.server.rpc_workers, 4);
+    assert_eq!(config.server.peer_pool_size, 3);
+    assert_eq!(config.server.send_queue_capacity, 2048);
+    assert!(config.server.enable_nagle && config.server.quickack && config.server.event_write);
+    assert_eq!(
+        config.election,
+        crowdb_paxos_kv::common::config::PxElectionConfig::for_e2e()
+    );
 
-    let overridden = Cli::parse_from([
-        "crowdb-paxos-kv-server",
-        "--root",
-        ".crowdb-runtime/ephemeral/cli-parse/n1",
-        "--rpc-workers",
-        "7",
-    ]);
-    assert_eq!(overridden.rpc_workers, Some(7));
-
-    let invalid = Cli::try_parse_from([
-        "crowdb-paxos-kv-server",
-        "--root",
-        ".crowdb-runtime/ephemeral/cli-parse/n1",
-        "--rpc-workers",
-        "0",
-    ]);
-    assert!(invalid.is_err());
+    std::fs::write(&path, "election_profile = \"fastest\"\n").unwrap();
+    assert!(PaxosKvConfig::load_from_file(&path).is_err());
+    std::fs::write(&path, "[server]\nrpc_workers = 0\n").unwrap();
+    assert!(PaxosKvConfig::load_from_file(&path).is_err());
 }
 
 #[test]
@@ -272,48 +286,4 @@ fn service_registry_rejects_file_tree_backend() {
     };
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     assert!(error.to_string().contains("expected block or mem-block"));
-}
-
-#[test]
-fn config_values_survive_absent_cli_and_explicit_values_override() {
-    let defaults = Cli::parse_from([
-        "crowdb-paxos-kv-server",
-        "--root",
-        ".crowdb-runtime/ephemeral/cli-parse/n1",
-    ]);
-    let mut config = PaxosKvConfig::default();
-    config.paxos.max_inflight_proposals = 19;
-    config.server.peer_pool_size = 7;
-    config.server.send_queue_capacity = 1234;
-    config.server.rpc_workers = 5;
-    config.server.enable_nagle = true;
-    config.server.quickack = true;
-    config.server.event_write = true;
-    defaults.apply_config_overrides(&mut config).unwrap();
-    assert_eq!(config.paxos.max_inflight_proposals, 19);
-    assert_eq!(config.server.peer_pool_size, 7);
-    assert_eq!(config.server.send_queue_capacity, 1234);
-    assert_eq!(config.server.rpc_workers, 5);
-    assert!(config.server.enable_nagle);
-    assert!(config.server.quickack);
-    assert!(config.server.event_write);
-
-    let overrides = Cli::parse_from([
-        "crowdb-paxos-kv-server",
-        "--root",
-        ".crowdb-runtime/ephemeral/cli-parse/n1",
-        "--max-inflight",
-        "23",
-        "--peer-pool-size",
-        "3",
-        "--send-queue-capacity",
-        "2048",
-        "--rpc-workers",
-        "4",
-    ]);
-    overrides.apply_config_overrides(&mut config).unwrap();
-    assert_eq!(config.paxos.max_inflight_proposals, 23);
-    assert_eq!(config.server.peer_pool_size, 3);
-    assert_eq!(config.server.send_queue_capacity, 2048);
-    assert_eq!(config.server.rpc_workers, 4);
 }

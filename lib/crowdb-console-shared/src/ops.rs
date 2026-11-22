@@ -3,8 +3,8 @@
 
 //! Operations layer for the console CLI (R126).
 //!
-//! Each submodule wraps a domain area (hardware, KV logical, KV server,
-//! KV data-plane, cluster, chunk/diskdb, bench) as free functions that
+//! Each submodule wraps a domain area (hardware, KV logical, KV data-plane,
+//! cluster, chunk/diskdb, bench) as free functions that
 //! take an [`OpContext`] — the shared connection to Group 0 and
 //! ephemeral bootstrap inputs. The CLI command handlers are thin wrappers
 //! that parse args, call these functions, and render the result.
@@ -17,7 +17,6 @@ pub mod disk;
 pub mod hardware;
 pub mod kv_data;
 pub mod kv_logical;
-pub mod kv_server;
 pub mod s3;
 pub mod s3_bench;
 

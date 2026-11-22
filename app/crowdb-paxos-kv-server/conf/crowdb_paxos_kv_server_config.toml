@@ -8,8 +8,9 @@
 # ample resources first, then reduce resources using the measured curves.
 # Sizes are integer bytes; 1 MiB = 1,048,576 bytes. Tune threads, queues and budgets
 # together for the whole process and all of its Trees.
-# --election-profile replaces the entire [election] table below. Omit that flag
-# when tuning maintenance intervals in this file.
+# A top-level election_profile key (default, test or e2e) replaces the entire
+# [election] table below. Omit that key when tuning maintenance intervals in
+# this file.
 
 # Preserve the default apply mode when introducing a configuration file.
 async_engine_apply = true

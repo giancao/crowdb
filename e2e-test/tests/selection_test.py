@@ -50,7 +50,7 @@ class SelectionTest(unittest.TestCase):
 
     def test_console_operations_combines_host_client_scopes(self):
         cases = json.loads(self.invoke("--list", "--scope", "console.operations"))
-        self.assertEqual(len(cases), 158)
+        self.assertEqual(len(cases), 157)
         self.assertEqual(sum(case["scope"] == "console.managed" for case in cases), 2)
         exact = json.loads(self.invoke("--list", "--scope", "console.operations", "--case", cases[0]["case"]))
         self.assertEqual(exact, [cases[0]])
@@ -111,7 +111,7 @@ class SelectionTest(unittest.TestCase):
                           ["dataset.http", "dataset.http", "dataset.http", "dataset.sdk", "dataset.sdk"])
         self.assertTrue(all(case["nodes"] == 13 for case in dataset))
         console = json.loads(self.invoke("--list", "--layer", "console"))
-        self.assertEqual(len(console), 158)
+        self.assertEqual(len(console), 157)
         wal_nodes = {"remove_leader_from_five_node_group_elects_new_leader": 6,
                      "quorum_grows_and_shrinks_while_the_group_is_written": 6,
                      "group_zero_loses_and_gains_a_member": 5,

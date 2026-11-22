@@ -40,6 +40,7 @@ libc = "0.2.189"
 crossbeam-channel = "0.5.16"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 quick-xml = "0.38"
+toml = "0.8"
 
 [dev-dependencies]
 crowdb-rpc-ffi = { path = "../../lib/crowdb-rpc/ffi", features = ["test-util"] }

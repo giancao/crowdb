@@ -217,11 +217,9 @@ pub async fn http_remove_node(
 ) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
     let _operation = crate::services::node_removal(&state, id)?;
     let t0 = std::time::Instant::now();
-    // Cascade-stop the server process and drop its deployment record +
-    // topology before removing the node, so a direct DELETE /api/nodes/:id
-    // does not orphan a running crowdb-paxos-kv-server. No-op when no server is
-    // deployed (e.g. the UI already called DELETE .../server first).
-    stop_and_remove_server_for_node(&state, id).await;
+    // Drop the server's deployment record and topology before removing the
+    // node. No-op when no server is recorded.
+    remove_server_record_for_node(&state, id).await;
     let t_stop = t0.elapsed().as_millis();
     let rack_id = {
         let cfg = state.config.read().unwrap();
@@ -555,57 +553,20 @@ pub async fn http_stop_node_server(
     Ok(Json(StopResult { sent: true }))
 }
 
-/// Stop the server process deployed on `node_id` (best-effort) and remove
-/// its deployment record + topology from config. Returns `true` if a
-/// server was deployed (and is now removed), `false` if no server was
-/// deployed on the node. Does NOT persist — the caller persists. Does NOT
-/// remove the node itself. Used by both `DELETE /api/nodes/:id/server`
-/// and the node-delete cascade so a direct `DELETE /api/nodes/:id` does
-/// not orphan a running crowdb-paxos-kv-server.
+/// Remove the deployment record and topology of the server on `node_id`
+/// from config. Returns `true` if a server was recorded (and is now
+/// removed), `false` otherwise. Does NOT persist — the caller persists. Does
+/// NOT remove the node itself. The server's process belongs to the node's
+/// monitor, which stops it.
 ///
 /// # Panics
 /// Panics if the `RwLock` is poisoned.
-async fn stop_and_remove_server_for_node(state: &AppState, node_id: u64) -> bool {
-    use crowdb_console_shared::lifecycle;
-
-    let (node, config_pid) = {
-        let cfg = state.config.read().unwrap();
+async fn remove_server_record_for_node(state: &AppState, node_id: u64) -> bool {
+    {
+        let mut cfg = state.config.write().unwrap();
         if cfg.server_for_node(node_id).is_none() {
             return false;
         }
-        (
-            cfg.node(node_id).cloned(),
-            cfg.server_for_node(node_id).and_then(|s| s.pid),
-        )
-    };
-    // Prefer the in-memory runtime PID (set at deploy time); fall back
-    // to the persisted config PID so we can still stop a server whose
-    // process was spawned by a prior web-server instance.
-    let pid = state.runtime_pid(node_id).or(config_pid);
-    if let Some(pid) = pid {
-        match node {
-            Some(n) if n.ssh_enabled() => {
-                let _ = crowdb_console_shared::ssh::stop_via_ssh(&n, pid)
-                    .await
-                    .unwrap_or(false);
-            }
-            _ => {
-                // Send SIGTERM and reap the process in the background.
-                // The server's graceful shutdown can take up to 10s
-                // (shutdown_timeout_ms), and blocking here delays the
-                // DELETE response until the process fully exits. The
-                // node is removed from config below regardless — the
-                // tree updates immediately. The background task ensures
-                // the process is reaped (SIGKILL after 15s if needed)
-                // so ports/WAL files are released for reuse.
-                tokio::task::spawn_blocking(move || {
-                    let _ = lifecycle::stop_pid(pid);
-                });
-            }
-        }
-    }
-    {
-        let mut cfg = state.config.write().unwrap();
         let _ = cfg.remove_server_for_node(node_id);
         cfg.purge_node_topology(node_id);
     }

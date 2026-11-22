@@ -125,17 +125,19 @@ def start(args):
                 command += ["--cpus", str(args.cpus)]
             if args.cpuset:
                 command += ["--cpuset-cpus", args.cpuset[i]]
-            command += [args.image]
+            config = args.state.with_name(f"{args.state.stem}-kv-{i+1}.toml").resolve()
+            config.write_text(f'election_profile = "{args.election_profile}"\n[paxos]\n'
+                              f"max_inflight_proposals = {args.window}\ncoalesce_max_keys = {args.coalesce}\n"
+                              f"[server]\npeer_pool_size = 4\nrpc_workers = {args.workers}\nevent_write = true\n")
+            command += ["--mount", f"type=bind,source={config},target=/opt/crowdb/etc/kv.toml,readonly", args.image]
             if not args.sanitizer:
                 command += ["server", "paxos-kv"]
             command += ["--root","/opt/crowdb/data/kv",
                         "--management-port",str(PAXOS_KV_SERVER_MGMT_BASE+offset),"--management-addr","0.0.0.0",
                         "--management-advertise-addr","127.0.0.1","--ports",str(PAXOS_KV_SERVER_RPC_BASE+offset),
                         "--stores","0","--groups","1","--replica",str(i+1),
-                        "--kv-backend","mem-block","--wal-backend","mem-block","--event-write",
-                        "--election-profile", args.election_profile,
-                        "--max-inflight",str(args.window),"--coalesce-max-keys",str(args.coalesce),
-                        "--peer-pool-size","4","--rpc-workers",str(args.workers),"--log"]
+                        "--kv-backend","mem-block","--wal-backend","mem-block",
+                        "--config","/opt/crowdb/etc/kv.toml","--log"]
             docker(*command)
             state["containers"].append(name)
             state["endpoints"].append(f"http://127.0.0.1:{PAXOS_KV_SERVER_MGMT_BASE+offset}")

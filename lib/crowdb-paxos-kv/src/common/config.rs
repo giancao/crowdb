@@ -447,6 +447,10 @@ pub struct PaxosKvConfig {
     pub paxos: PaxosConfig,
     #[serde(default)]
     pub election: PxElectionConfig,
+    /// static: named election preset, `default`, `test` or `e2e`. When set
+    /// it replaces the whole `[election]` table.
+    #[serde(default)]
+    pub election_profile: Option<String>,
     #[serde(default)]
     pub wal: WalConfig,
     /// static: force classic paxos path (no pipelining).
@@ -493,6 +497,13 @@ pub struct PaxosKvConfig {
 impl BaseConfig for PaxosKvConfig {
     fn validate(&self) -> Result<(), String> {
         self.validate_tree_config()?;
+        if let Some(profile) = &self.election_profile {
+            if !["default", "test", "e2e"].contains(&profile.as_str()) {
+                return Err(format!(
+                    "election_profile {profile:?} is not default, test or e2e"
+                ));
+            }
+        }
         if self.server.rpc_workers == 0 {
             return Err("server.rpc_workers must be > 0".to_string());
         }
@@ -533,6 +544,12 @@ impl BaseConfig for PaxosKvConfig {
     }
 
     fn fill_skip_defaults(&mut self) {
+        match self.election_profile.as_deref() {
+            Some("default") => self.election = PxElectionConfig::DEFAULT,
+            Some("test") => self.election = PxElectionConfig::for_tests(),
+            Some("e2e") => self.election = PxElectionConfig::for_e2e(),
+            _ => {}
+        }
         if self.wal_root.as_os_str().is_empty() {
             self.wal_root = PathBuf::from("waldata");
         }
@@ -562,6 +579,7 @@ impl Default for PaxosKvConfig {
             server: ServerConfig::DEFAULT,
             paxos: PaxosConfig::DEFAULT,
             election: PxElectionConfig::DEFAULT,
+            election_profile: None,
             wal: WalConfig::default(),
             force_classic: false,
             // R35: async engine apply on by default — the Linearizable

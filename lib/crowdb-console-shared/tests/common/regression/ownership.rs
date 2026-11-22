@@ -1,8 +1,8 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-use super::TestResult;
-use crowdb_console_shared::{lifecycle, ops::OpContext};
+use super::{container, process, TestResult};
+use crowdb_console_shared::ops::OpContext;
 use crowdb_protocol::port::namespace::RuntimeNamespace;
 use std::{collections::BTreeMap, fs, path::Path, time::Duration};
 
@@ -30,6 +30,8 @@ pub fn process_start(pid: u32) -> Option<String> {
 pub struct TestOwnedProcesses {
     processes: BTreeMap<u32, String>,
     namespace: Option<RuntimeNamespace>,
+    /// The owned processes that did not exit on SIGTERM and were killed.
+    pub killed: Vec<u32>,
 }
 
 impl TestOwnedProcesses {
@@ -40,6 +42,7 @@ impl TestOwnedProcesses {
         Ok(Self {
             processes: BTreeMap::new(),
             namespace: Some(RuntimeNamespace::persistent(root, "regression-fixture")?),
+            killed: Vec::new(),
         })
     }
     pub fn record(&mut self, context: &OpContext) -> TestResult<()> {
@@ -56,11 +59,17 @@ impl TestOwnedProcesses {
     pub fn stop(&mut self) -> TestResult<()> {
         let mut errors = Vec::new();
         for (&pid, start) in self.processes.iter().rev() {
-            if process_start(pid).as_ref() == Some(start) {
-                if let Err(error) = lifecycle::stop_pid_with_timeout(pid, Duration::from_secs(5)) {
-                    errors.push(format!("stop owned fixture process {pid}: {error}"));
-                }
+            if process_start(pid).as_ref() != Some(start) {
+                continue;
             }
+            match process::stop(pid, Duration::from_secs(5)) {
+                Ok(true) => {}
+                Ok(false) => self.killed.push(pid),
+                Err(error) => errors.push(format!("stop owned fixture process {pid}: {error}")),
+            }
+        }
+        if let Err(error) = container::remove_all() {
+            errors.push(format!("remove fixture containers: {error}"));
         }
         if let Some(namespace) = self.namespace.take() {
             if let Err(error) = namespace.release() {

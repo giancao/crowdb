@@ -185,7 +185,7 @@ async fn build(
             super::remote::prepare_credentials(state, binding, &node, &body).await?;
         }
         let configuration =
-            super::remote::configuration(state, &node, &id, &binding.management_seeds, &body).await?;
+            super::remote::configuration(state, &node, &binding.management_seeds, &body).await?;
         let configuration = if selected.kind == SetupServiceKind::ChunkKv {
             catalog::configure(state, binding, configuration).await?
         } else {

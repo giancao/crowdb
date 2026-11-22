@@ -104,6 +104,7 @@ def main() -> int:
     required.update({
         ("default", "test-container-e2e"),
         ("default", "test-container-e2e-fixture"),
+        ("default", "test-measurement-fixture"),
         ("default", "test-console-ui"),
         ("s3-e2e", "test-boto3-copy-error"),
         ("default", "test-access-sdk"),

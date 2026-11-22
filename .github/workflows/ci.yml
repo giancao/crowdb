@@ -644,6 +644,7 @@ jobs:
     - name: Verify centralized KV fixtures and protocol layer
       run: |
         pixi run test-container-e2e-fixture
+        pixi run test-measurement-fixture
         pixi run clean --runtime-only
         pixi run test-e2e-kv
     - name: Record KV verified digest

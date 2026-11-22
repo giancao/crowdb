@@ -315,8 +315,8 @@ run_case() {
     fi
 }
 
-echo "=== building release binaries ==="
-pixi run -- cargo build --release -p crowdb-cli -p crowdb-paxos-kv-server -p crowdb-diskdb
+echo "=== building the release client ==="
+pixi run -- cargo build --release -p crowdb-cli
 regression_init
 mkdir -p "$LOG_ROOT" "$(dirname "$RESULTS_FILE")"
 printf 'Wl\tGrp\tThr\tBlk\tCli\tDdb\tKv\tWkr\tWin\tCoal\tops/s\tavg\tp50\tp99\tDur\tErr\tSpc\tFB\tFReq\tFKV\tFCo\n' >"$RESULTS_FILE"

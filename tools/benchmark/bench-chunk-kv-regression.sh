@@ -45,6 +45,12 @@ cleanup() {
         fi
     done
     regression_destroy || status=1
+    # A server whose PID was never recorded still owns its container.
+    local leftover
+    leftover=$(docker ps -aq --filter "label=crowdb.measurement=$LOG_ROOT" 2>/dev/null || true)
+    if [ -n "$leftover" ]; then
+        docker rm -f $leftover >/dev/null 2>&1 || status=1
+    fi
     return "$status"
 }
 trap cleanup EXIT
@@ -62,10 +68,7 @@ if ! [[ "$READ_PERCENT" =~ ^[0-9]+$ ]] || [ "$READ_PERCENT" -gt 100 ]; then
     exit 2
 fi
 if [ "$SKIP_BUILD" -eq 0 ]; then
-    pixi run build
-    pixi run -- cargo build --release -p crowdb-cli -p crowdb-paxos-kv-server \
-        -p crowdb-diskdb -p crowdb-chunkdb -p crowdb-chunk-kv-server \
-        -p crowdb-chunk-kv-client
+    pixi run -- cargo build --release -p crowdb-cli -p crowdb-chunk-kv-client
 fi
 
 mkdir -p "$LOG_ROOT"
@@ -119,12 +122,30 @@ start_server() {
     local instance="$1" start
     local config="$LOG_ROOT/chunk-kv-$instance.toml"
     write_config "$instance" "$((15200 + instance))" "$((15100 + instance))" "$config"
-    # The caller runs this script through Pixi. Keep the native child PID,
-    # rather than the PID of another Pixi command wrapper.
-    ./target/release/crowdb-chunk-kv-server --config "$config" \
-        --log-dir "$LOG_ROOT/chunk-kv-$instance-log" \
+    # The server runs in a container of the node image, as this user on the
+    # host network. Keep the host PID of the server itself, which is observed
+    # and signalled like a local child, rather than that of the Docker client.
+    local name="crowdb-measurement-chunk-kv-$instance-$$-$RANDOM" deadline=$((SECONDS + 30))
+    mkdir -p "$LOG_ROOT/chunk-kv-$instance-log"
+    docker run --rm --network host --security-opt seccomp=unconfined --name "$name" \
+        --user "$(id -u):$(id -g)" --label "crowdb.measurement=$LOG_ROOT" \
+        --volume "$LOG_ROOT:$LOG_ROOT" --workdir "$LOG_ROOT" \
+        --entrypoint /opt/crowdb/bin/crowdb-chunk-kv-server "$CROWDB_REGRESSION_IMAGE" \
+        --config "$config" --log-dir "$LOG_ROOT/chunk-kv-$instance-log" \
         >"$LOG_ROOT/chunk-kv-$instance.console.log" 2>&1 &
-    SERVER_PID=$!
+    SERVER_PID=0
+    while [ "$SERVER_PID" = 0 ]; do
+        SERVER_PID=$(docker inspect --format '{{.State.Pid}}' "$name" 2>/dev/null | tr -d '[:space:]' || true)
+        [[ "$SERVER_PID" =~ ^[1-9][0-9]*$ ]] || SERVER_PID=0
+        if [ "$SERVER_PID" = 0 ]; then
+            if [ "$SECONDS" -ge "$deadline" ]; then
+                echo "ERROR: Chunk-KV container $name did not start" >&2
+                cat "$LOG_ROOT/chunk-kv-$instance.console.log" >&2
+                exit 1
+            fi
+            sleep 0.1
+        fi
+    done
     start=$(process_start "$SERVER_PID")
     CHUNK_KV_PIDS+=("$SERVER_PID")
     CHUNK_KV_STARTS+=("$start")

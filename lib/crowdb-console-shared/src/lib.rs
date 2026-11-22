@@ -15,7 +15,6 @@
 pub mod bootstrap_intent;
 pub mod clients;
 pub mod cluster;
-pub mod cluster_deployer;
 pub mod config;
 pub mod corr_id;
 pub mod deployment;

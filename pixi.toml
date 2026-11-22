@@ -168,6 +168,7 @@ test-e2e-console = "python tools/pixi-tasks/test.py e2e console"
 test-e2e-deployment = "python tools/pixi-tasks/test.py e2e deployment"
 test-container-e2e = "python e2e-test/run.py"
 test-container-e2e-fixture = "env PYTHONPATH=e2e-test python -m unittest discover -s e2e-test/tests -p '*_test.py' -v"
+test-measurement-fixture = "python tools/benchmark/fixture-smoke.py"
 test-oci-image = "pixi run --manifest-path container/oci-image/pixi.toml test"
 test-oci-image-acceptance = { cmd = "pixi run --manifest-path container/oci-image/pixi.toml test && bash container/oci-image/tests/image-smoke.sh && bash container/oci-image/tests/container-e2e.sh", depends-on = ["install-deps"] }
 

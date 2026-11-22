@@ -116,12 +116,13 @@ class FixtureTest(unittest.TestCase):
                 cluster.start()
             arguments, options = started[0][0][3], started[0][1]
             source = cluster.artifacts / "kv.toml"
-            self.assertEqual(source.read_text(), text)
+            self.assertEqual(source.read_text(), 'election_profile = "e2e"\n' + text)
             self.assertEqual(arguments[arguments.index("--config") + 1], "/opt/crowdb/etc/kv.toml")
             self.assertEqual(options["mounts"],
                              (f"type=bind,source={source},target=/opt/crowdb/etc/kv.toml,readonly",))
             self.assertNotIn("--keepalive-interval", arguments)
-            self.assertNotIn("--config", kv_arguments(Cluster("image", directory), 0, None))
+            self.assertNotIn("--election-profile", arguments)
+            self.assertIn("--config", kv_arguments(Cluster("image", directory), 0, None))
 
     def test_invalid_pid_budget_fails_before_allocating_a_node(self):
         with tempfile.TemporaryDirectory() as directory:
