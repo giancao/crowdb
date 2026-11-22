@@ -7,6 +7,7 @@ import json
 import socket
 import time
 from allocation import create_network, node_data, start_node
+from diskio_config import diskio_arguments
 from fixture import Cluster, wait
 
 
@@ -25,10 +26,9 @@ class DiskioCluster(Cluster):
         # released service UID; it is never shared with another run.
         disk.chmod(0o666)
         address = str(subnet.network_address + 2)
-        self.addresses.append(start_node(self, 0, data, (
-            "server", "diskio", "--port", "7200", "--bind", "0.0.0.0",
-            "--disk", "1:/opt/crowdb/data/disk.dat:16777216",
-            *(() if self.direct else ("--no-o-direct",))), address))
+        self.addresses.append(start_node(self, 0, data, diskio_arguments(
+            data, "0.0.0.0", o_direct=self.direct,
+            disks=(("1", "/opt/crowdb/data/disk.dat", 16777216),)), address))
         self.ready()
         (self.artifacts / "endpoints.json").write_text(json.dumps({"nodes": [{
             "ip": self.addresses[0], "rpc_port": 7200, "data": str(data),
@@ -78,14 +78,12 @@ class DiskioDiscoveryCluster(DiskioCluster):
 
     def launch_diskio(self, index, data, address, fault_rate=None, latency=None, running=True):
         fault_rate = self.fault_rate if fault_rate is None else fault_rate
-        return start_node(self, index, data, (
-            "server", "diskio", "--port", "7200", "--bind", address,
-            "--dummy-disk", self.backend, "--kv-seeds", self.origins[0],
-            "--instance-id", "999", "--rack-id", "1", "--node-id", "10",
-            "--dg-id", "100", "--sync-interval-ms", "200", "--registration-ttl-ms", "10000", "--auto-discover-disks",
-            "--log-dir", "/opt/crowdb/data/log/diskio",
-            "--fault-error-rate", str(fault_rate),
-            *(("--fault-latency", latency) if latency else ())), address, running=running)
+        return start_node(self, index, data, diskio_arguments(
+            data, address, dummy_disk=self.backend, fault_error_rate=fault_rate,
+            fault_latency=tuple(map(int, latency.split(":"))) if latency else None, log=True,
+            group0={"kv_seeds": [self.origins[0]], "instance_id": 999, "rack_id": 1, "node_id": 10,
+                    "disk_group_id": 100, "sync_interval_ms": 200, "registration_ttl_ms": 10000,
+                    "auto_discover_disks": True}), address, running=running)
     def ready(self):
         if not self.diskio_started:
             return Cluster.ready(self)

@@ -33,29 +33,9 @@ use tracing::{error, info, warn};
 #[derive(Parser, Debug)]
 #[command(name = "crowdb-chunkdb", about = "CROWDB distributed chunk manager")]
 struct Cli {
-    /// Config file path (TOML).
+    /// Config file path (TOML), the only source of configuration.
     #[arg(long)]
     config: String,
-
-    /// HTTP management listen address (overrides config).
-    #[arg(long)]
-    http_addr: Option<String>,
-
-    /// crowdb-rpc listener address (overrides config `rpc_listen_addr`).
-    #[arg(long)]
-    rpc_listen_addr: Option<String>,
-
-    /// HTTP management port (overrides the port in config `http_listen_addr`).
-    #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
-    http_port: Option<u16>,
-
-    /// crowdb-rpc listener port (overrides the port in config `rpc_listen_addr`).
-    #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
-    rpc_port: Option<u16>,
-
-    /// Number of crowdb-rpc I/O worker threads. Overrides config.
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
-    rpc_workers: Option<u32>,
 
     /// Log directory. Defaults to the manual `ChunkDB` runtime namespace.
     #[arg(long)]
@@ -73,10 +53,6 @@ struct Cli {
     /// Number of rotated log files to keep. Default: 5.
     #[arg(long, default_value_t = crowdb_common::logging::DEFAULT_LOG_MAX_FILES)]
     log_max_files: usize,
-
-    /// Metrics flush interval in seconds. Zero disables metrics logging.
-    #[arg(long, default_value_t = 5)]
-    metrics_interval: u64,
 
     /// Also print logs to console (in addition to file logging).
     #[arg(short = 'l', long)]
@@ -144,7 +120,7 @@ async fn main() {
     info!(config = ?config, "crowdb-chunkdb starting");
 
     let (workflow_metrics, mut metrics_runner) = create_metrics(
-        args.metrics_interval,
+        config.metrics.interval_secs,
         &log_dir,
         args.log_max_file_mb,
         args.log_max_files,
@@ -226,26 +202,26 @@ async fn main() {
 
     // Binding cache + chunk store.
     let bindings = BindingCache::new();
-    let slot_maps = crowdb_paxos_kv_client::ChunkSlotMapClient::new(Arc::clone(&kv));
-    if let Some(bootstrap) = &config.slot_bootstrap {
-        if let Err(error) = slot_maps.initialize_dynamic_layout(bootstrap).await {
-            error!(%error, "chunk slot initialization failed; refusing startup");
+    let hash_slot_maps = crowdb_paxos_kv_client::ChunkHashSlotMapClient::new(Arc::clone(&kv));
+    if let Some(bootstrap) = &config.hash_slot_bootstrap {
+        if let Err(error) = hash_slot_maps.initialize_dynamic_layout(bootstrap).await {
+            error!(%error, "chunk hash slot initialization failed; refusing startup");
             return;
         }
     }
-    if let Err(error) = slot_maps.initialize_service_epochs().await {
-        error!(%error, "dynamic slot initialization failed; refusing startup");
+    if let Err(error) = hash_slot_maps.initialize_service_epochs().await {
+        error!(%error, "dynamic hash slot initialization failed; refusing startup");
         return;
     }
-    let storage_map = match slot_maps.read_storage().await {
+    let storage_map = match hash_slot_maps.read_storage().await {
         Ok(map) => map,
         Err(error) => {
-            error!(%error, "chunk storage slot map unavailable; refusing startup");
+            error!(%error, "chunk storage hash slot map unavailable; refusing startup");
             return;
         }
     };
     if let Err(error) = bindings.replace(BindingTable::new(storage_map)) {
-        error!(%error, "chunk storage slot map rejected; refusing startup");
+        error!(%error, "chunk storage hash slot map rejected; refusing startup");
         return;
     }
 
@@ -260,11 +236,11 @@ async fn main() {
         return;
     };
     if let Err(error) = range_guard.load_from_group0(&kv, instance_id).await {
-        error!(%error, "chunk service slot map rejected; refusing startup");
+        error!(%error, "chunk service hash slot map rejected; refusing startup");
         return;
     }
 
-    if let Err(error) = slot_maps.regrant_service_epochs(instance_id).await {
+    if let Err(error) = hash_slot_maps.regrant_service_epochs(instance_id).await {
         error!(%error, "restart epoch publication failed; refusing startup");
         return;
     }
@@ -399,10 +375,11 @@ async fn main() {
         Arc::clone(&workflow_metrics.conversion),
         Arc::clone(&workflow_metrics.repair),
         conversion,
+        stop_rx.clone(),
     ));
 
     let rpc_server_stop = Arc::clone(&rpc_server);
-    let _ = tokio::signal::ctrl_c().await;
+    shutdown_signal().await;
     info!("received shutdown signal");
     rpc_server_stop.stop();
     let _ = stop_tx.send(true);
@@ -457,6 +434,18 @@ fn create_metrics(
         ChunkdbMetrics::register(&mut registry)
     };
     (metrics, Some(runner))
+}
+
+/// Completes on SIGINT or SIGTERM. A supervisor stops the service with SIGTERM.
+async fn shutdown_signal() {
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("failed to install SIGTERM handler");
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => {
+            let _ = result;
+        }
+        _ = terminate.recv() => {}
+    }
 }
 
 /// Periodic sweep loop — reaps idle chunk locks.
@@ -546,6 +535,7 @@ async fn run_http_server(
     conversion_metrics: Arc<crowdb_chunkdb::metrics::ConversionMetrics>,
     repair_metrics: Arc<crowdb_chunkdb::metrics::RepairMetrics>,
     conversion: [Arc<ConversionCoordinator>; 2],
+    mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
     let app = readiness
         .router()
@@ -631,35 +621,20 @@ async fn run_http_server(
         );
     info!(%addr, "HTTP server listening");
     let listener = tokio::net::TcpListener::bind(addr).await.expect("bind http addr");
-    axum::serve(listener, app).await.expect("HTTP server error");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            // A dropped sender also ends the server.
+            let _ = stop.wait_for(|stopped| *stopped).await;
+            info!("HTTP server shutting down");
+        })
+        .await
+        .expect("HTTP server error");
 }
 
 fn load_config(args: &Cli) -> ChunkdbConfig {
     let config_path = &args.config;
-    let mut config =
-        crowdb_common::config::load_from_file::<ChunkdbConfig>(std::path::Path::new(config_path))
-            .unwrap_or_else(|e| panic!("failed to load config file {config_path}: {e}"));
-
-    if let Some(addr) = &args.http_addr {
-        config.server.http_listen_addr.clone_from(addr);
-    }
-    if let Some(addr) = &args.rpc_listen_addr {
-        config.server.rpc_listen_addr.clone_from(addr);
-    }
-    if let Some(port) = args.http_port {
-        config.server.http_listen_addr = replace_port(&config.server.http_listen_addr, port);
-    }
-    if let Some(port) = args.rpc_port {
-        config.server.rpc_listen_addr = replace_port(&config.server.rpc_listen_addr, port);
-    }
-    if let Some(rpc_workers) = args.rpc_workers {
-        config.server.rpc_workers = rpc_workers;
-    }
-
-    crowdb_common::config::BaseConfig::validate(&config)
-        .unwrap_or_else(|e| panic!("invalid config after CLI overrides: {e}"));
-
-    config
+    crowdb_common::config::load_from_file::<ChunkdbConfig>(std::path::Path::new(config_path))
+        .unwrap_or_else(|e| panic!("failed to load config file {config_path}: {e}"))
 }
 
 async fn validate_voting_topology(kv: &Arc<PaxosKvClient>, mode: DeploymentMode) -> Result<(), String> {
@@ -707,15 +682,6 @@ async fn validate_voting_topology(kv: &Arc<PaxosKvClient>, mode: DeploymentMode)
         }
     }
     Ok(())
-}
-
-/// Replace the port portion of a `host:port` address string.
-fn replace_port(addr: &str, port: u16) -> String {
-    if let Some(idx) = addr.rfind(':') {
-        format!("{}:{port}", &addr[..idx])
-    } else {
-        format!("0.0.0.0:{port}")
-    }
 }
 
 fn unix_time_ms() -> u64 {

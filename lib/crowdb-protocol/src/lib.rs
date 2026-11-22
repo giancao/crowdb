@@ -314,8 +314,8 @@ pub use common_type::{DiskGroupId, GroupId, InstanceId, NodeId, RackId, ReplicaI
 
 pub mod chunk_bitmap;
 pub mod chunk_domain;
+pub mod chunk_hash_slot;
 pub mod chunk_id;
-pub mod chunk_slot;
 pub mod owner_fence;
 pub use chunk_id::{
     generate as generate_chunk_id, is_zero as is_zero_chunk, ChunkIdParts, CHUNK_TYPE_BTREE_PAGE,

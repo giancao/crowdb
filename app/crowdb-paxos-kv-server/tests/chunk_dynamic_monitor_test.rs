@@ -1,23 +1,23 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-#[path = "common/dynamic_slots.rs"]
-mod dynamic_slots;
+#[path = "common/dynamic_hash_slots.rs"]
+mod dynamic_hash_slots;
 use bytes::Bytes;
 use crowdb_paxos_kv_server::background::domain_monitor::{ChunkdbDynamicMonitorDriver, DomainMonitorDriver};
-use crowdb_protocol::key::{ChunkSlotMapHeadKey, TextKey};
-use dynamic_slots::{control, descriptor, entry, initialize, TestDynamicOwners};
+use crowdb_protocol::key::{ChunkHashSlotMapHeadKey, TextKey};
+use dynamic_hash_slots::{control, descriptor, entry, initialize, TestDynamicOwners};
 
 #[tokio::test]
-async fn join_balances_service_slots_in_bounded_batches_without_changing_storage() {
+async fn join_balances_service_hash_slots_in_bounded_batches_without_changing_storage() {
     let (_store, control) = control().await;
     initialize(&control).await;
     let storage = control
-        .scan_all_prefix(Bytes::from_static(b"/chunkdb/slot_storage/"), 8)
+        .scan_all_prefix(Bytes::from_static(b"/chunkdb/hash_slot_storage/"), 8)
         .await
         .unwrap();
     let storage_head = control
-        .get(ChunkSlotMapHeadKey::Storage.to_path().as_bytes())
+        .get(ChunkHashSlotMapHeadKey::Storage.to_path().as_bytes())
         .await
         .unwrap();
     for owner in 1..=4 {
@@ -31,8 +31,8 @@ async fn join_balances_service_slots_in_bounded_batches_without_changing_storage
             .iter()
             .find(|binding| binding.owner == 4)
             .unwrap()
-            .slots
-            .slots()
+            .hash_slots
+            .hash_slots()
             .count(),
         64
     );
@@ -42,17 +42,17 @@ async fn join_balances_service_slots_in_bounded_batches_without_changing_storage
     let bindings = TestDynamicOwners::bindings(&control).await;
     assert_eq!(bindings.len(), 4);
     for binding in bindings {
-        assert_eq!(binding.slots.slots().count(), 256);
+        assert_eq!(binding.hash_slots.hash_slots().count(), 256);
     }
     assert_eq!(
         storage,
         control
-            .scan_all_prefix(Bytes::from_static(b"/chunkdb/slot_storage/"), 8)
+            .scan_all_prefix(Bytes::from_static(b"/chunkdb/hash_slot_storage/"), 8)
             .await
             .unwrap()
     );
     let after = control
-        .get(ChunkSlotMapHeadKey::Storage.to_path().as_bytes())
+        .get(ChunkHashSlotMapHeadKey::Storage.to_path().as_bytes())
         .await
         .unwrap();
     assert_eq!(storage_head.value, after.value);
@@ -76,7 +76,7 @@ async fn missing_owner_grace_survives_controller_replacement_and_resets_after_re
         .await
         .unwrap();
     assert_eq!(before, TestDynamicOwners::bindings(&control).await);
-    let path = "/chunkdb/slot_suspect/1";
+    let path = "/chunkdb/hash_slot_suspect/1";
     assert!(control.get(path.as_bytes()).await.unwrap().value.is_some());
     TestDynamicOwners::register(&control, 1, u64::MAX).await;
     ChunkdbDynamicMonitorDriver
@@ -95,8 +95,8 @@ async fn missing_owner_grace_survives_controller_replacement_and_resets_after_re
             .iter()
             .find(|binding| binding.owner == 1)
             .unwrap()
-            .slots
-            .slots()
+            .hash_slots
+            .hash_slots()
             .count()
             < 342
     );
@@ -109,8 +109,8 @@ async fn corrupt_dynamic_snapshot_is_rejected_without_overwriting_it() {
     TestDynamicOwners::register(&control, 4, u64::MAX).await;
     control
         .put_batch(vec![entry(
-            ChunkSlotMapHeadKey::Authority.to_path(),
-            &crowdb_protocol::chunk_slot::ChunkSlotMapHead {
+            ChunkHashSlotMapHeadKey::Authority.to_path(),
+            &crowdb_protocol::chunk_hash_slot::ChunkHashSlotMapHead {
                 layout_version: 1,
                 generation: 2,
                 owner_count: 3,
@@ -167,6 +167,6 @@ async fn replacement_group_zero_tenure_resumes_and_obsolete_control_cannot_publi
     let after = TestDynamicOwners::bindings(&successor).await;
     assert!(after[0].generation > before[0].generation);
     for binding in after {
-        assert_eq!(binding.slots.slots().count(), 256);
+        assert_eq!(binding.hash_slots.hash_slots().count(), 256);
     }
 }

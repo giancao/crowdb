@@ -21,8 +21,8 @@ use crate::kv::{BatchOp, Op};
 /// watcher is lazily removed by `emit` (no connection-close callback
 /// in crowdb-rpc).
 pub struct CrowdbRpcPushTarget {
-    /// The connection to the watching client (borrowed from the
-    /// transport via `Connection::from_handle`).
+    /// The connection to the watching client, retained from the
+    /// subscribing request so it stays valid after the client disconnects.
     pub conn: crowdb_rpc_ffi::Connection,
     /// The client-side RPC client (for `send`).
     pub rpc: Arc<crowdb_rpc_ffi::RpcClient>,
@@ -336,14 +336,9 @@ impl WatchRegistry {
         builder.finish(fb, None);
         let control = crowdb_rpc_ffi::Buffer::from_bytes(builder.finished_data());
         let msg_type = crowdb_protocol::fb::FBMsgType::EWatchNotify.0 as u16;
-        let result = target.rpc.send_one_way_to_handle(
-            &target.server,
-            target.conn.handle().cast::<std::ffi::c_void>(),
-            push_id,
-            control,
-            None,
-            msg_type,
-        );
+        let result = target
+            .rpc
+            .send_one_way(&target.server, &target.conn, push_id, control, None, msg_type);
         if let Err(e) = result {
             if matches!(
                 e,

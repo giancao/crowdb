@@ -37,7 +37,7 @@ pub enum TaskStoreError {
     KeyMismatch,
     #[error("task transition lost its compare-and-write race")]
     Conflict,
-    #[error("task is outside this runtime domain or service slot authority")]
+    #[error("task is outside this runtime domain or service hash slot authority")]
     Authority,
 }
 

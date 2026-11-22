@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use super::Failure;
 use crate::{error::err_400, state::AppState};
 
-mod chunk_slots;
+mod chunk_hash_slots;
 mod credentials;
 mod geometry;
 mod launch;

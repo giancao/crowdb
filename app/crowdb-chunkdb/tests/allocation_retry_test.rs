@@ -1,14 +1,14 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-#[path = "common/slot_groups.rs"]
+#[path = "common/hash_slot_groups.rs"]
 #[allow(dead_code)]
-mod slot_groups;
+mod hash_slot_groups;
 
 use crowdb_chunkdb_client::{ChunkdbClient, ChunkdbClientError, ChunkdbRpcTransport};
-use crowdb_paxos_kv_client::{ChunkSlotMapClient, ServiceRegistryClient};
+use crowdb_paxos_kv_client::{ChunkHashSlotMapClient, ServiceRegistryClient};
 use crowdb_protocol::{
-    chunk_slot::{ChunkSlotBootstrap, ChunkStorageGroup},
+    chunk_hash_slot::{ChunkHashSlotBootstrap, ChunkStorageGroup},
     chunkdb::rpc::{AllocateChunkRequest, ChunkType},
     chunkdb_fb::{
         FBAllocateChunkRequest, FBAllocateChunkResponse, FBAllocateChunkResponseArgs, FBChunk, FBChunkArgs,
@@ -22,9 +22,9 @@ use std::sync::{
     Arc,
 };
 
-async fn client(test: &slot_groups::TestGroups, port: i32) -> ChunkdbClient {
-    let maps = ChunkSlotMapClient::new(Arc::clone(&test.kv));
-    maps.initialize_layout(&ChunkSlotBootstrap {
+async fn client(test: &hash_slot_groups::TestGroups, port: i32) -> ChunkdbClient {
+    let maps = ChunkHashSlotMapClient::new(Arc::clone(&test.kv));
+    maps.initialize_layout(&ChunkHashSlotBootstrap {
         service_instances: vec![1],
         storage_groups: vec![ChunkStorageGroup {
             store_id: 0,
@@ -57,7 +57,7 @@ fn request() -> AllocateChunkRequest {
 
 #[tokio::test]
 async fn known_quorum_unavailability_retries_allocation_with_the_same_chunk_id() {
-    let test = slot_groups::TestGroups::start().await;
+    let test = hash_slot_groups::TestGroups::start().await;
     let server = crowdb_rpc_ffi::RpcServer::new(None);
     server.listen("127.0.0.1", 0).unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -110,7 +110,7 @@ async fn known_quorum_unavailability_retries_allocation_with_the_same_chunk_id()
 
 #[tokio::test]
 async fn an_allocation_with_a_lost_reply_is_not_replayed() {
-    let test = slot_groups::TestGroups::start().await;
+    let test = hash_slot_groups::TestGroups::start().await;
     let server = crowdb_rpc_ffi::RpcServer::new(None);
     server.listen("127.0.0.1", 0).unwrap();
     let calls = Arc::new(AtomicUsize::new(0));

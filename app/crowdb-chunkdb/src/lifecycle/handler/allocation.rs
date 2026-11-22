@@ -154,7 +154,7 @@ impl LifecycleHandler {
             let candidate = generate_chunk_id(chunk_type as u8).to_proto();
             return self.check_range(&candidate).map(|()| candidate);
         }
-        let attempts = 32 * u64::from(crowdb_protocol::chunk_slot::CHUNK_SLOT_COUNT)
+        let attempts = 32 * u64::from(crowdb_protocol::chunk_hash_slot::CHUNK_HASH_SLOT_COUNT)
             / range_guard.owned_bucket_count().max(1);
         for _ in 0..attempts {
             let candidate = generate_chunk_id(chunk_type as u8).to_proto();

@@ -268,3 +268,34 @@ fn placement_rebalance_defaults_and_enforces_slow_single_move_cycles() {
         Err("placement_rebalance.max_moves_per_cycle must be 1".to_string())
     );
 }
+
+/// The configuration file is the only source of configuration: no argument
+/// sets a value the file can set.
+#[test]
+fn command_line_sets_no_configuration_value() {
+    for argument in [
+        "--http-addr",
+        "--rpc-listen-addr",
+        "--http-port",
+        "--rpc-port",
+        "--rpc-workers",
+        "--metrics-interval",
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_crowdb-chunkdb"))
+            .args(["--config", "/nonexistent/config.toml", argument, "1"])
+            .output()
+            .expect("the service binary runs");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.code() == Some(2) && stderr.contains("unexpected argument"),
+            "{argument} is no longer an argument: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn metrics_interval_is_a_configuration_key() {
+    assert_eq!(ChunkdbConfig::default().metrics.interval_secs, 5);
+    let config: ChunkdbConfig = toml::from_str("[metrics]\ninterval_secs = 1\n").expect("config parses");
+    assert_eq!(config.metrics.interval_secs, 1);
+}

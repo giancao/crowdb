@@ -115,17 +115,17 @@ export async function disklessExpansion(context: UIContext) {
   });
 }
 
-export async function verifyDisklessSlotBalance({ request }: UIContext) {
-  await step('diskless: dynamic slots reach every prepared owner', async () => {
+export async function verifyDisklessHashSlotBalance({ request }: UIContext) {
+  await step('diskless: dynamic hash slots reach every prepared owner', async () => {
     await expect.poll(async () => {
       const results = await Promise.all([1, 2, 3, 4, 5, 6].map(async instance => {
-        const response = await request.get(`/api/chunk-slots?layer=service&instance_id=${instance}`);
+        const response = await request.get(`/api/chunk-hash-slots?layer=service&instance_id=${instance}`);
         expect(response.ok(), await response.text()).toBe(true);
         return (await response.json()).owned_count as number;
       }));
       return results.every(count => count >= 170 && count <= 171) && results.reduce((sum,count) => sum+count,0) === 1024;
     }, { timeout: 60_000, intervals: [100] }).toBe(true);
-    const response = await request.get('/api/chunk-slots?layer=storage&store_id=0&group_id=1');
+    const response = await request.get('/api/chunk-hash-slots?layer=storage&store_id=0&group_id=1');
     expect(response.ok(), await response.text()).toBe(true);
     expect(await response.json()).toMatchObject({ generation: '1', owned_count: 1024 });
   });

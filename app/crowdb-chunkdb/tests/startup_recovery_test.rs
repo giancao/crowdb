@@ -8,7 +8,7 @@ use crowdb_chunkdb::{
 };
 use crowdb_protocol::{
     chunk_domain::ChunkDomain,
-    chunk_slot::{ChunkSlotBootstrap, ChunkStorageGroup},
+    chunk_hash_slot::{ChunkHashSlotBootstrap, ChunkStorageGroup},
     chunkdb::rpc::{Chunk, ChunkState},
     common::ChunkId,
 };
@@ -16,12 +16,12 @@ use std::{sync::Arc, time::Duration};
 
 #[path = "common/cluster.rs"]
 mod cluster;
+#[path = "common/hash_slot_groups.rs"]
+#[allow(dead_code)]
+mod hash_slot_groups;
 #[path = "common/runtime_context.rs"]
 #[allow(dead_code)]
 mod runtime_context;
-#[path = "common/slot_groups.rs"]
-#[allow(dead_code)]
-mod slot_groups;
 use cluster::{seed_hardware, seeded_dg_ids, ChunkdbHarness, DiskdbServer, KvCluster, INSTANCE_ID};
 
 struct TestRecovery {
@@ -63,7 +63,7 @@ impl TestRecovery {
         let guard = Arc::new(RangeGuard::new());
         guard
             .install(
-                &ChunkSlotBootstrap {
+                &ChunkHashSlotBootstrap {
                     service_instances: vec![1],
                     storage_groups: vec![ChunkStorageGroup {
                         store_id: 0,

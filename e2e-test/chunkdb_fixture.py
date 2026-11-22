@@ -8,6 +8,7 @@ import socket
 import time
 from allocation import node_data, start_node
 from diskdb_fixture import DiskdbCluster
+from diskio_config import diskio_arguments
 from fixture import HTTP, wait
 
 
@@ -34,7 +35,7 @@ class ChunkdbCluster(DiskdbCluster):
         address = str(ipaddress.ip_address(self.addresses[0]) + index)
         config = self.artifacts / f"chunkdb-{instance}.toml"
         groups = ", ".join(f"{{ store_id = 0, group_id = {group} }}" for group in self.storage_groups)
-        config.write_text(f'''[slot_bootstrap]
+        config.write_text(f'''[hash_slot_bootstrap]
 service_instances = {list(self.service_instances)}
 storage_groups = [{groups}]
 [server]
@@ -148,15 +149,14 @@ memory_bytes = {o["repair_memory_bytes"]}
                     with path.open("wb") as output:
                         output.truncate(128 * 1024 * 1024)
                     path.chmod(0o666)
-                    disks.extend(("--disk", f"{disk_id:x}:/opt/crowdb/data/{path.name}:134217728"))
-            self.addresses.append(start_node(self, index, data, (
-                "server", "diskio", "--port", str(rpc_port), "--bind", address,
-                *(("--dummy-disk", self.storage_backend) if not disks else ("--no-o-direct", *disks)),
-                "--fault-error-rate", str(self.fault_rate), "--kv-seeds", self.origins[0],
-                "--instance-id", str(8000 + offset), "--rack-id", str(100 + offset),
-                "--node-id", str(10 + offset), "--dg-id", str(1000 + offset),
-                "--sync-interval-ms", "200", "--registration-ttl-ms", "10000", "--auto-discover-disks",
-                "--log-dir", "/opt/crowdb/data/log/diskio"), address,
+                    disks.append((f"{disk_id:x}", f"/opt/crowdb/data/{path.name}", 134217728))
+            self.addresses.append(start_node(self, index, data, diskio_arguments(
+                data, address, port=rpc_port, o_direct=not disks,
+                dummy_disk=None if disks else self.storage_backend, disks=disks,
+                fault_error_rate=self.fault_rate, log=True,
+                group0={"kv_seeds": [self.origins[0]], "instance_id": 8000 + offset, "rack_id": 100 + offset,
+                        "node_id": 10 + offset, "disk_group_id": 1000 + offset, "sync_interval_ms": 200,
+                        "registration_ttl_ms": 10000, "auto_discover_disks": True}), address,
                 preserve_network=self.diskio_process_exit))
             endpoints.append({"node": index, "ip": address, "rpc_port": rpc_port,
                 "instance_id": 8000 + offset, "disk_group_id": 1000 + offset,

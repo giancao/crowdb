@@ -21,7 +21,7 @@ test.describe("shell · embedding", () => {
 
   test('domain toggle switches between seven domains and shared Cluster views', async ({ page }) => {
     const probes: string[] = [];
-    page.on('request', request => { if (request.url().includes('/api/chunk-slots')) probes.push(request.url()); });
+    page.on('request', request => { if (request.url().includes('/api/chunk-hash-slots')) probes.push(request.url()); });
     await step('shell: goto', () => page.goto('/'));
 
     await expect(page).toHaveTitle('CrowDB Console');
@@ -64,7 +64,7 @@ test.describe("shell · embedding", () => {
     // Switch to Chunk.
     await page.getByTestId('domain-chunk').click();
     await expect(page.getByTestId('domain-chunk')).toHaveAttribute('aria-pressed', 'true');
-    // Group 0 owns no chunk slot: a cluster that has only Group 0 shows no ownership and asks for none.
+    // Group 0 owns no chunk hash slot: a cluster that has only Group 0 shows no ownership and asks for none.
     const chunkTree = page.getByRole('navigation', { name: 'Chunk hierarchy' });
     for (const label of [`N-${fixtureNode}`, `PKV-${fixtureNode}`, 'S-0']) {
       await chunkTree.getByRole('treeitem').filter({ has: page.getByRole('button', { name: label, exact: true }) }).getByRole('button', { name: 'Expand', exact: true }).click();

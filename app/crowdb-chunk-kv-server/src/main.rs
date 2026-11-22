@@ -37,14 +37,6 @@ struct Cli {
     #[arg(long)]
     config: PathBuf,
 
-    /// HTTP management listen address override.
-    #[arg(long)]
-    http_addr: Option<String>,
-
-    /// Data RPC listen address override.
-    #[arg(long)]
-    rpc_addr: Option<String>,
-
     /// Log directory.
     #[arg(long)]
     log_dir: Option<String>,
@@ -52,10 +44,6 @@ struct Cli {
     /// Also emit warning and error logs to the console.
     #[arg(short = 'l', long)]
     log: bool,
-
-    /// Perf log interval in seconds; zero disables periodic metrics.
-    #[arg(long, default_value_t = 1)]
-    metrics_interval: u64,
 
     /// Maximum log file size in MiB before rotation.
     #[arg(long, default_value_t = crowdb_common::logging::DEFAULT_LOG_MAX_FILE_MB)]
@@ -110,23 +98,13 @@ async fn main() -> std::process::ExitCode {
         "crowdb-chunk-kv-server-rpc",
     );
 
-    let mut config = match ChunkKvServerConfig::load(&args.config) {
+    let config = match ChunkKvServerConfig::load(&args.config) {
         Ok(config) => config,
         Err(error) => {
             error!(path = %args.config.display(), %error, "failed to load configuration");
             return std::process::ExitCode::FAILURE;
         }
     };
-    if let Some(http_addr) = args.http_addr {
-        config.http_listen_addr = http_addr;
-    }
-    if let Some(rpc_addr) = args.rpc_addr {
-        config.rpc_listen_addr = rpc_addr;
-    }
-    if let Err(error) = config.validate() {
-        error!(%error, "configuration overrides are invalid");
-        return std::process::ExitCode::FAILURE;
-    }
 
     let http_addr: SocketAddr = config
         .http_listen_addr
@@ -150,7 +128,7 @@ async fn main() -> std::process::ExitCode {
 
     let mut metrics_runner = crowdb_chunk_kv_server::metrics::create_perf_log(
         &log_dir,
-        args.metrics_interval,
+        config.metrics.interval_secs,
         args.log_max_file_mb,
         args.log_max_files,
     )

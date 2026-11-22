@@ -37,9 +37,9 @@ mod transport;
 pub mod ffi;
 
 pub use binding::{
-    compute_sub_range_assignment, BindingMonitor, BindingStrategy, ChunkServiceHandoffSnapshot,
-    ChunkServiceSnapshot, ChunkSlotMapClient, ChunkdbRangeBinding, ChunkdbRangeStrategy, MonitorTickResult,
-    RangeBindingClient, RangeRouteError, DEFAULT_SUB_RANGE_COUNT,
+    compute_sub_range_assignment, BindingMonitor, BindingStrategy, ChunkHashSlotMapClient,
+    ChunkServiceHandoffSnapshot, ChunkServiceSnapshot, ChunkdbRangeBinding, ChunkdbRangeStrategy,
+    MonitorTickResult, RangeBindingClient, RangeRouteError, DEFAULT_SUB_RANGE_COUNT,
 };
 pub use client::{
     new_client_id, BatchOp, GetOutcome, JournalOp, JournalScanOutcome, PaxosKvClient, ScanDirection,

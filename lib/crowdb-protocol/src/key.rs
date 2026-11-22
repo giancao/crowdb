@@ -39,10 +39,10 @@ pub use chunk_stream::{
 };
 pub use chunk_task::{ChunkTaskKey, FinalizeChunkTaskKey, LeasedChunkTaskKey, ReadyChunkTaskKey};
 pub use chunkdb::{ChunkdbRangeBindingKey, ChunkdbRangeMigrationKey};
-mod chunk_slot;
-pub use chunk_slot::{
-    ChunkServiceAuthorityKey, ChunkServiceHandoffKey, ChunkServiceSlotsKey, ChunkSlotFenceKey,
-    ChunkSlotMapHeadKey, ChunkStorageSlotsKey,
+mod chunk_hash_slot;
+pub use chunk_hash_slot::{
+    ChunkHashSlotFenceKey, ChunkHashSlotMapHeadKey, ChunkServiceAuthorityKey, ChunkServiceHandoffKey,
+    ChunkServiceHashSlotsKey, ChunkStorageHashSlotsKey,
 };
 pub use common::{NodeKey, RackKey};
 pub use diskdb::{

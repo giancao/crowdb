@@ -45,9 +45,9 @@ pub enum StoreError {
     OutcomeUnknown(String),
     #[error("serialization error: {0}")]
     Serde(String),
-    #[error("chunk is outside this runtime domain or service slot authority")]
+    #[error("chunk is outside this runtime domain or service hash slot authority")]
     Authority,
-    #[error("chunk slot {0} ownership changed before submission")]
+    #[error("chunk hash slot {0} ownership changed before submission")]
     OwnershipChanged(u16),
 }
 

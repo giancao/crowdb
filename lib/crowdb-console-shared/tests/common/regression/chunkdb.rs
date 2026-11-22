@@ -16,7 +16,7 @@ use crowdb_console_shared::{
 };
 use crowdb_paxos_kv_client::RangeBindingClient;
 use crowdb_protocol::{
-    chunk_slot::{ChunkSlotBootstrap, ChunkStorageGroup},
+    chunk_hash_slot::{ChunkHashSlotBootstrap, ChunkStorageGroup},
     port::namespace::assign_process_ports,
     ServicePort,
 };
@@ -34,7 +34,7 @@ async fn initialize_layout(ctx: &OpContext, instances: usize) -> TestResult<()> 
     for group in STORAGE_GROUPS {
         kv::ensure_data_group(ctx, group).await?;
     }
-    let bootstrap = ChunkSlotBootstrap {
+    let bootstrap = ChunkHashSlotBootstrap {
         service_instances: (0..instances).map(instance).collect::<TestResult<_>>()?,
         storage_groups: STORAGE_GROUPS
             .map(|group_id| ChunkStorageGroup {
@@ -43,7 +43,7 @@ async fn initialize_layout(ctx: &OpContext, instances: usize) -> TestResult<()> 
             })
             .into(),
     };
-    let maps = crowdb_paxos_kv_client::ChunkSlotMapClient::new(Arc::clone(ctx.kv_arc()));
+    let maps = crowdb_paxos_kv_client::ChunkHashSlotMapClient::new(Arc::clone(ctx.kv_arc()));
     Ok(maps.initialize_dynamic_layout(&bootstrap).await?)
 }
 
@@ -73,6 +73,7 @@ fn configuration(
             ("server", "kv_rpc_workers", options.kv_client_rpc_workers),
             ("server", "diskdb_pool_size", options.diskdb_connections),
             ("server", "diskdb_rpc_workers", options.diskdb_client_rpc_workers),
+            ("metrics", "interval_secs", options.metrics_interval),
         ],
     )
 }
@@ -97,17 +98,12 @@ async fn launch(
         &config,
         configuration(node, instance(index)?, http, rpc, seeds, options)?,
     )?;
-    let mut launch = service::launch(
+    let launch = service::launch(
         &container::program("crowdb-chunkdb"),
         &directory,
         &[Path::new("--config"), &config, Path::new("--log-dir"), &logs],
         Some(format!("http://{}:{http}", node.host)),
     );
-    if let Some(interval) = options.metrics_interval {
-        launch
-            .args
-            .extend(["--metrics-interval".into(), interval.to_string()]);
-    }
     let output = logs.join("crowdb-chunkdb.stdout.log");
     let pid = service::run(&launch, &output, Duration::from_secs(30), "ChunkDB").await?;
     let mut server = ServerEntry::new(id, format!("http://{}:{rpc}", node.host));

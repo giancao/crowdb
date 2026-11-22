@@ -21,9 +21,9 @@ mod replica_cleanup;
 mod server_data;
 mod server_management;
 mod web_catalog;
+mod web_hash_slots;
 mod web_isolation;
 mod web_local_config;
-mod web_slots;
 
 mod web_wal_restart;
 

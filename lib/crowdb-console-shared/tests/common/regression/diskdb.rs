@@ -141,6 +141,7 @@ fn configuration(node: &NodeEntry, http: u16, rpc: u16, seeds: &[String], option
         "kv_rpc_workers",
         options.kv_client_rpc_workers,
     );
+    configuration.push_str("\n[metrics]\ninterval_secs = 1\n");
     if options.free_batch || options.free_flush_max_batch.is_some() {
         writeln!(
             configuration,
@@ -177,13 +178,12 @@ pub async fn start(ctx: &OpContext, workspace: &Path, options: &TestSetup) -> Te
             &config,
             configuration(node, http[index], rpc[index], &seeds, options),
         )?;
-        let mut launch = service::launch(
+        let launch = service::launch(
             &container::program("crowdb-diskdb"),
             &directory,
             &[Path::new("--config"), &config, Path::new("--log-dir"), &logs],
             Some(format!("http://{}:{}", node.host, http[index])),
         );
-        launch.args.extend(["--metrics-interval".into(), "1".into()]);
         let output = logs.join("crowdb-diskdb.stdout.log");
         let pid = service::run(&launch, &output, Duration::from_secs(30), "DiskDB").await?;
         std::fs::rename(&output, logs.join(format!("crowdb-diskdb-{pid}.out.log")))?;

@@ -15,7 +15,7 @@ use crowdb_chunkdb::{
     routing::{BindingCache, BindingTable},
     storage::ChunkStore,
 };
-use crowdb_paxos_kv_client::{ChunkSlotMapClient, PaxosKvClient};
+use crowdb_paxos_kv_client::{ChunkHashSlotMapClient, PaxosKvClient};
 use crowdb_protocol::chunkdb::rpc::{Chunk, ChunkState, ChunkType};
 
 use super::storage::TestPayloads;
@@ -32,7 +32,7 @@ impl TestRangeProof {
         let kv = Arc::new(PaxosKvClient::new(crowdb_paxos_kv_client::ClientConfig::new(
             stack.seeds.clone(),
         )));
-        let maps = ChunkSlotMapClient::new(kv.clone());
+        let maps = ChunkHashSlotMapClient::new(kv.clone());
         let bindings = BindingCache::new();
         bindings
             .replace(BindingTable::new(maps.read_storage().await.unwrap()))

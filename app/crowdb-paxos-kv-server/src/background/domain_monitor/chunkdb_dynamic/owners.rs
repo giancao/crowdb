@@ -4,8 +4,8 @@
 use super::decode;
 use crate::group0_control_plane::Group0ControlPlane;
 use bytes::Bytes;
+use crowdb_protocol::chunk_hash_slot::{ChunkHashSlot, ChunkHashSlotAuthority, ChunkHashSlotMap};
 use crowdb_protocol::chunk_kv::DomainMonitorDescriptor;
-use crowdb_protocol::chunk_slot::{ChunkSlot, ChunkSlotAuthority, ChunkSlotMap};
 use crowdb_protocol::common::InstanceValue;
 use crowdb_protocol::key::InstanceKey;
 use std::collections::{BTreeMap, HashMap};
@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 pub(super) async fn live_owners(
     control: &Group0ControlPlane,
     descriptor: &DomainMonitorDescriptor,
-    authority: &ChunkSlotMap<ChunkSlotAuthority>,
+    authority: &ChunkHashSlotMap<ChunkHashSlotAuthority>,
 ) -> Result<(BTreeMap<u64, usize>, HashMap<u64, bool>), String> {
     let observations = control
         .scan_all_prefix(Bytes::from_static(b"/srv/chunkdb-epoch-v1/"), 256)
@@ -43,7 +43,7 @@ pub(super) async fn live_owners(
         return Err("no compatible prepared chunkdb owners".into());
     }
     for owner in live.keys() {
-        let missing = format!("/chunkdb/slot_suspect/{owner}");
+        let missing = format!("/chunkdb/hash_slot_suspect/{owner}");
         let observed = control
             .get(missing.as_bytes())
             .await
@@ -56,15 +56,15 @@ pub(super) async fn live_owners(
         }
     }
     let mut eligible = HashMap::new();
-    for slot in ChunkSlot::all() {
-        let owner = authority.owner(slot).instance_id();
+    for hash_slot in ChunkHashSlot::all() {
+        let owner = authority.owner(hash_slot).instance_id();
         if let Some(count) = live.get_mut(&owner) {
             *count += 1;
         } else if let Some(seen) = last_seen.get(&owner) {
             eligible.insert(owner, now.saturating_sub(*seen) >= descriptor.dead_after_ms);
         } else if let std::collections::hash_map::Entry::Vacant(entry) = eligible.entry(owner) {
             // Persist the first missing observation so controller replacement cannot reset grace.
-            let missing = format!("/chunkdb/slot_suspect/{owner}");
+            let missing = format!("/chunkdb/hash_slot_suspect/{owner}");
             let observed = control
                 .get(missing.as_bytes())
                 .await

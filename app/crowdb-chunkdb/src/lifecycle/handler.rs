@@ -404,7 +404,7 @@ impl LifecycleHandler {
         self.locks.as_ref()
     }
 
-    /// Enforce service slot and maintenance-domain authority before access.
+    /// Enforce service hash slot and maintenance-domain authority before access.
     fn check_range(&self, chunk_id: &ChunkId) -> Result<(), LifecycleError> {
         if let Some(guard) = &self.range_guard {
             guard

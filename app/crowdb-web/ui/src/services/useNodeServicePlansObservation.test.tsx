@@ -176,9 +176,9 @@ it('keeps failed-service observation at two seconds while another plan waits for
 });
 
 
-it('preserves an existing failure and fixed-slot warning across inventory read errors and observes recovery', async () => {
+it('preserves an existing failure and hash slot warning across inventory read errors and observes recovery', async () => {
   const steps = failedPlan();
-  steps.chunkdb = { state: 'warning', detail: 'Healthy service outside the fixed slot plan' };
+  steps.chunkdb = { state: 'warning', detail: 'Healthy service outside the fixed hash slot plan' };
   recoverPlan(steps);
   let unavailable = true;
   vi.mocked(listServers).mockImplementation(async () => {

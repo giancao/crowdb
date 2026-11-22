@@ -407,10 +407,10 @@ describe('node service plans', () => {
     for (const kind of serviceOrder.filter(kind => kind !== 'paxos-kv')) expect(result.current.plans[1][kind].state).toBe('disabled');
     expect(serviceRequest).toHaveBeenCalledWith('/nodes/1/service-plan', 'PUT', expect.objectContaining({ overrides: { 'paxos-kv': { http_port: 19222, rpc_port: 19223 } } }));
   });
-  it('retries a saved fixed-slot warning as an idle ChunkDB deployment', async () => {
+  it('retries a saved hash slot warning as an idle ChunkDB deployment', async () => {
     const steps = newPlan();
     for (const kind of serviceOrder) steps[kind] = { state: 'disabled' };
-    steps.chunkdb = { state: 'warning', detail: 'CDB instance is outside the fixed slot plan' };
+    steps.chunkdb = { state: 'warning', detail: 'CDB instance is outside the fixed hash slot plan' };
     vi.mocked(listServers).mockResolvedValue([{ node_id: 1, service_type: 'diskio', pid: 10 }] as Awaited<ReturnType<typeof listServers>>);
     vi.mocked(serviceRequest).mockImplementation(async path => path === '/service-plans'
       ? { 1: { revision: 4, steps } } : path === '/deployment-defaults'

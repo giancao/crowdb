@@ -47,6 +47,7 @@ pub struct ChunkKvServerConfig {
     pub bootstrap_partition: Option<BootstrapPartitionConfig>,
     pub monitor: DomainMonitorDescriptor,
     pub balance: BalanceConfig,
+    pub metrics: crowdb_common::config::MetricsConfig,
 }
 
 impl Default for ChunkKvServerConfig {
@@ -72,6 +73,7 @@ impl Default for ChunkKvServerConfig {
             bootstrap_partition: None,
             monitor: default_monitor(),
             balance: BalanceConfig::default(),
+            metrics: crowdb_common::config::MetricsConfig { interval_secs: 1 },
         }
     }
 }

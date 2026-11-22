@@ -7,18 +7,18 @@ use crowdb_chunkdb::range_guard::RangeGuard;
 use crowdb_chunkdb::routing::{BindingCache, BindingTable};
 use crowdb_chunkdb::storage::{ChunkStore, StoreError};
 use crowdb_protocol::chunk_domain::ChunkDomain;
-use crowdb_protocol::chunk_slot::{ChunkSlotBootstrap, ChunkStorageGroup};
+use crowdb_protocol::chunk_hash_slot::{ChunkHashSlotBootstrap, ChunkStorageGroup};
 use crowdb_protocol::chunkdb::rpc::{Chunk, ChunkState, StripReservationGroup};
 use crowdb_protocol::common::ChunkId;
 
-#[path = "common/slot_groups.rs"]
-mod slot_groups;
-use slot_groups::{finalize, TestGroups};
+#[path = "common/hash_slot_groups.rs"]
+mod hash_slot_groups;
+use hash_slot_groups::{finalize, TestGroups};
 
 #[tokio::test]
 async fn lifecycle_metadata_and_reservations_cannot_escape_domain_authority() {
     let test = TestGroups::start().await;
-    let layout = ChunkSlotBootstrap {
+    let layout = ChunkHashSlotBootstrap {
         service_instances: vec![1, 2],
         storage_groups: (1..=3)
             .map(|group_id| ChunkStorageGroup {

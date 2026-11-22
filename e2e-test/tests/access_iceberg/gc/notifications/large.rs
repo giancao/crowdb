@@ -15,7 +15,7 @@ use crowdb_chunkdb::{
     storage::ChunkStore,
 };
 use crowdb_common::ec::EcScheme;
-use crowdb_paxos_kv_client::{ChunkSlotMapClient, PaxosKvClient};
+use crowdb_paxos_kv_client::{ChunkHashSlotMapClient, PaxosKvClient};
 use crowdb_protocol::chunkdb::rpc::{Chunk, ChunkState, ChunkType, Location};
 use md5::{Digest, Md5};
 use std::sync::Arc;
@@ -68,7 +68,10 @@ async fn chunk_store(stack: &TestNativeStorage) -> ChunkStore {
     let bindings = BindingCache::new();
     bindings
         .replace(BindingTable::new(
-            ChunkSlotMapClient::new(kv.clone()).read_storage().await.unwrap(),
+            ChunkHashSlotMapClient::new(kv.clone())
+                .read_storage()
+                .await
+                .unwrap(),
         ))
         .unwrap();
     ChunkStore::new(kv, bindings)

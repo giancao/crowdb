@@ -1,26 +1,26 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! Chunk ID -> fixed logical slot -> explicitly selected nonzero KV group.
+//! Chunk ID -> fixed logical hash slot -> explicitly selected nonzero KV group.
 
 use arc_swap::ArcSwap;
-use crowdb_protocol::chunk_slot::{ChunkSlot, ChunkSlotMap, ChunkStorageGroup};
+use crowdb_protocol::chunk_hash_slot::{ChunkHashSlot, ChunkHashSlotMap, ChunkStorageGroup};
 use crowdb_protocol::common::ChunkId;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Default)]
 pub struct BindingTable {
-    map: Option<ChunkSlotMap<ChunkStorageGroup>>,
+    map: Option<ChunkHashSlotMap<ChunkStorageGroup>>,
     destinations: Vec<Route>,
 }
 
 impl BindingTable {
     #[must_use]
-    pub fn new(map: ChunkSlotMap<ChunkStorageGroup>) -> Self {
+    pub fn new(map: ChunkHashSlotMap<ChunkStorageGroup>) -> Self {
         let destinations = map
             .bindings()
             .iter()
-            .filter(|binding| !binding.slots.is_empty())
+            .filter(|binding| !binding.hash_slots.is_empty())
             .map(|binding| Route::from(binding.owner))
             .collect();
         Self {
@@ -98,16 +98,16 @@ impl BindingCache {
 
     #[must_use]
     pub fn route(&self, chunk_id: &ChunkId) -> Option<Route> {
-        self.route_slot(ChunkSlot::for_chunk(chunk_id))
+        self.route_hash_slot(ChunkHashSlot::for_chunk(chunk_id))
     }
 
     #[must_use]
-    pub fn route_slot(&self, slot: ChunkSlot) -> Option<Route> {
+    pub fn route_hash_slot(&self, hash_slot: ChunkHashSlot) -> Option<Route> {
         self.inner
             .load()
             .map
             .as_ref()
-            .map(|map| Route::from(map.owner(slot)))
+            .map(|map| Route::from(map.owner(hash_slot)))
     }
 
     #[must_use]
@@ -124,16 +124,16 @@ impl BindingCache {
 /// Hashing is shared by lifecycle admission and storage placement.
 #[must_use]
 pub fn hash_to_bucket(id: &ChunkId) -> u16 {
-    ChunkSlot::for_chunk(id).value()
+    ChunkHashSlot::for_chunk(id).value()
 }
 
 /// Construct a single-group test fixture; production loads its map from group 0.
 #[cfg(feature = "test-util")]
 #[must_use]
 pub fn default_binding_table(store_id: u64, group_id: u64) -> BindingTable {
-    use crowdb_protocol::chunk_slot::ChunkSlotBootstrap;
+    use crowdb_protocol::chunk_hash_slot::ChunkHashSlotBootstrap;
     BindingTable::new(
-        ChunkSlotBootstrap {
+        ChunkHashSlotBootstrap {
             service_instances: vec![1],
             storage_groups: vec![ChunkStorageGroup { store_id, group_id }],
         }
@@ -144,9 +144,9 @@ pub fn default_binding_table(store_id: u64, group_id: u64) -> BindingTable {
 
 #[derive(Debug, thiserror::Error)]
 pub enum RouteError {
-    #[error("chunk storage slot map is not initialized")]
+    #[error("chunk storage hash slot map is not initialized")]
     NoBinding,
-    #[error("chunk storage slot map is fixed; remapping requires migration")]
+    #[error("chunk storage hash slot map is fixed; remapping requires migration")]
     FixedLayout,
 }
 

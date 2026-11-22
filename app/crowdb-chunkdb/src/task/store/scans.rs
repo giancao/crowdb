@@ -4,7 +4,7 @@
 //! Scope first, paginate at a fixed cutoff, then select eligible work.
 
 use bytes::Bytes;
-use crowdb_protocol::chunk_slot::ChunkSlotBitmap;
+use crowdb_protocol::chunk_hash_slot::ChunkHashSlotBitmap;
 use tracing::warn;
 
 use super::{
@@ -57,7 +57,7 @@ impl TaskStore {
         .await
     }
 
-    /// Return expired claims within the runtime's domain and owned slots.
+    /// Return expired claims within the runtime's domain and owned hash slots.
     ///
     /// # Errors
     /// Fails on missing routes, incomplete pagination, or KV failures.
@@ -121,8 +121,8 @@ impl TaskStore {
                         }
                         start = key.clone();
                         match decode(&key) {
-                            // Exclude the domain/slot prefix when merging priority/deadline
-                            // order across slots and groups. Keep memory bounded per page.
+                            // Exclude the domain/hash slot prefix when merging priority/deadline
+                            // order across hash slots and groups. Keep memory bounded per page.
                             Ok(Some(task)) => selected.push((key.slice(6..), task)),
                             Ok(None) => {}
                             Err(error) => warn!(%error, "skipping malformed task index"),
@@ -150,7 +150,7 @@ impl TaskStore {
         };
         let mut prefix = prefix;
         prefix.push(*domain as u8);
-        slot_runs(&guard.owned_slots())
+        hash_slot_runs(&guard.owned_hash_slots())
             .into_iter()
             .map(|(start, end)| {
                 let mut lower = prefix.clone();
@@ -167,14 +167,14 @@ impl TaskStore {
     }
 }
 
-/// Half-open contiguous runs avoid one RPC per slot for banded ownership.
-fn slot_runs(slots: &ChunkSlotBitmap) -> Vec<(u16, u16)> {
+/// Half-open contiguous runs avoid one RPC per hash slot for banded ownership.
+fn hash_slot_runs(hash_slots: &ChunkHashSlotBitmap) -> Vec<(u16, u16)> {
     let mut runs: Vec<(u16, u16)> = Vec::new();
-    for slot in slots.slots() {
-        if let Some(last) = runs.last_mut().filter(|last| last.1 == slot.value()) {
+    for hash_slot in hash_slots.hash_slots() {
+        if let Some(last) = runs.last_mut().filter(|last| last.1 == hash_slot.value()) {
             last.1 += 1;
         } else {
-            runs.push((slot.value(), slot.value() + 1));
+            runs.push((hash_slot.value(), hash_slot.value() + 1));
         }
     }
     runs

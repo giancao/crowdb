@@ -6,7 +6,7 @@ import type { SelectedEntity } from '../../contexts/SelectionContext';
 import type { EnrichedStoreView, Node } from '../../types';
 
 export type Layer = 'service' | 'storage';
-export interface Snapshot { layer: Layer; generation: string; slot_count: number; owners: string[]; source: string }
+export interface Snapshot { layer: Layer; generation: string; hash_slot_count: number; owners: string[]; source: string }
 export interface Owner { id: string; label: string; nodes: string[]; scope: 'inside' | 'outside' | 'unknown' }
 export function ownershipLayers(selection: SelectedEntity): Layer[] {
   if (selection.type === 'Server') {
@@ -53,7 +53,7 @@ export function projectOwners(snapshot: Snapshot, selection: SelectedEntity, nod
 }
 export function parseSnapshot(value: Snapshot): Snapshot {
   if (!value || !['service', 'storage'].includes(value.layer) || !/^\d+$/.test(value.generation) ||
-    value.slot_count !== 1024 || !Array.isArray(value.owners) || value.owners.length !== 1024 ||
+    value.hash_slot_count !== 1024 || !Array.isArray(value.owners) || value.owners.length !== 1024 ||
     value.owners.some(id => typeof id !== 'string' || !(value.layer === 'service' ? /^[1-9]\d*$/ : /^\d+\/[1-9]\d*$/).test(id))) {
     throw new Error('Invalid ownership observation');
   }

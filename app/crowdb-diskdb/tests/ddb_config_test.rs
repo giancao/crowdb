@@ -323,3 +323,37 @@ fn ownership_thresholds_cover_a_delayed_heartbeat_and_reach_the_monitor() {
     config.heartbeat.ownership_dead_after_secs = 3;
     assert!(validate(&config).is_err());
 }
+
+/// The configuration file is the only source of configuration: no argument
+/// sets a value the file can set.
+#[test]
+fn command_line_sets_no_configuration_value() {
+    for argument in [
+        "--http-addr",
+        "--rpc-listen-addr",
+        "--http-port",
+        "--rpc-port",
+        "--rpc-workers",
+        "--kv-connections",
+        "--kv-client-rpc-workers",
+        "--metrics-interval",
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_crowdb-diskdb"))
+            .args(["--config", "/nonexistent/config.toml", argument, "1"])
+            .output()
+            .expect("the service binary runs");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.code() == Some(2) && stderr.contains("unexpected argument"),
+            "{argument} is no longer an argument: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn metrics_interval_is_a_configuration_key() {
+    assert_eq!(DdbConfig::default().metrics.interval_secs, 5);
+    let config: DdbConfig =
+        toml::from_str("[server]\n[metrics]\ninterval_secs = 1\n").expect("config parses");
+    assert_eq!(config.metrics.interval_secs, 1);
+}

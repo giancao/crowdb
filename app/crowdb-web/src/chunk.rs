@@ -3,7 +3,7 @@
 
 //! Bounded, read-only `ChunkDB` diagnostics with routed detail and real placements.
 
-pub(crate) mod slots;
+pub(crate) mod hash_slots;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

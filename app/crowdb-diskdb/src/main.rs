@@ -35,37 +35,10 @@ use tracing::{error, info, warn};
 #[derive(Parser, Debug)]
 #[command(name = "crowdb-diskdb", about = "CROWDB distributed disk-block allocator")]
 struct Cli {
-    /// Required: config file path (TOML). Example: `conf/crowdb_diskdb_config.toml`
+    /// Required: config file path (TOML), the only source of configuration.
+    /// Example: `conf/crowdb_diskdb_config.toml`
     #[arg(long)]
     config: String,
-
-    /// HTTP management listen address (overrides config).
-    #[arg(long)]
-    http_addr: Option<String>,
-
-    /// crowdb-rpc listener address (overrides config `rpc_listen_addr`).
-    #[arg(long)]
-    rpc_listen_addr: Option<String>,
-
-    /// HTTP management port (overrides the port in config `http_listen_addr`).
-    #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
-    http_port: Option<u16>,
-
-    /// crowdb-rpc listener port (overrides the port in config `rpc_listen_addr`).
-    #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
-    rpc_port: Option<u16>,
-
-    /// Number of crowdb-rpc I/O worker threads. Overrides config.
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
-    rpc_workers: Option<u32>,
-
-    /// KV client connections kept per endpoint. Zero uses config.
-    #[arg(long, default_value_t = 0)]
-    kv_connections: usize,
-
-    /// KV client crowdb-rpc I/O workers. Zero uses config.
-    #[arg(long, default_value_t = 0)]
-    kv_client_rpc_workers: u32,
 
     /// Log directory. Defaults to the manual `DiskDB` runtime namespace.
     #[arg(long)]
@@ -83,10 +56,6 @@ struct Cli {
     /// Number of rotated log files to keep. Default: 5.
     #[arg(long, default_value_t = crowdb_common::logging::DEFAULT_LOG_MAX_FILES)]
     log_max_files: usize,
-
-    /// Metrics flush interval in seconds. Zero disables metrics logging.
-    #[arg(long, default_value_t = 5)]
-    metrics_interval: u64,
 
     /// Also print logs to console (in addition to file logging).
     #[arg(short = 'l', long)]
@@ -256,15 +225,16 @@ async fn main() {
     // `disk.bad.impacted_blocks`). The CAS retry counter is attached
     // to each `Zone` during disk-add init so the allocate path can
     // increment it on each failed `cas_bit`.
+    let metrics_interval = config.load().metrics.interval_secs;
     let (metrics, mut metrics_runner) = create_metrics(
-        args.metrics_interval,
+        metrics_interval,
         &log_dir,
         args.log_max_file_mb,
         args.log_max_files,
     );
     if let Some(runner) = &mut metrics_runner {
         runner.start();
-        info!(interval_secs = args.metrics_interval, "metrics runner started");
+        info!(interval_secs = metrics_interval, "metrics runner started");
     }
     let dg_kv = Arc::new(
         DdbKvClient::from_shared(Arc::clone(&kv_client))
@@ -597,46 +567,11 @@ async fn run_zone_load(
 
 fn load_config(args: &Cli) -> DdbConfig {
     let config_path = &args.config;
-    let mut config = crowdb_common::config::load_from_file::<DdbConfig>(std::path::Path::new(config_path))
-        .unwrap_or_else(|e| {
+    crowdb_common::config::load_from_file::<DdbConfig>(std::path::Path::new(config_path)).unwrap_or_else(
+        |e| {
             panic!("failed to load config file {config_path}: {e}");
-        });
-
-    if let Some(addr) = &args.http_addr {
-        config.server.http_listen_addr.clone_from(addr);
-    }
-    if let Some(addr) = &args.rpc_listen_addr {
-        config.server.rpc_listen_addr.clone_from(addr);
-    }
-    if let Some(port) = args.http_port {
-        config.server.http_listen_addr = replace_port(&config.server.http_listen_addr, port);
-    }
-    if let Some(port) = args.rpc_port {
-        config.server.rpc_listen_addr = replace_port(&config.server.rpc_listen_addr, port);
-    }
-    if args.kv_connections > 0 {
-        config.server.kv_pool_size = args.kv_connections;
-    }
-    if args.kv_client_rpc_workers > 0 {
-        config.server.kv_rpc_workers = args.kv_client_rpc_workers;
-    }
-    if let Some(rpc_workers) = args.rpc_workers {
-        config.server.rpc_workers = rpc_workers;
-    }
-
-    crowdb_common::config::BaseConfig::validate(&config)
-        .unwrap_or_else(|e| panic!("invalid config after CLI overrides: {e}"));
-
-    config
-}
-
-/// Replace the port portion of a `host:port` address string.
-fn replace_port(addr: &str, port: u16) -> String {
-    if let Some(idx) = addr.rfind(':') {
-        format!("{}:{port}", &addr[..idx])
-    } else {
-        format!("0.0.0.0:{port}")
-    }
+        },
+    )
 }
 
 /// Resolve the diskdb instance ID.

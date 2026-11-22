@@ -49,7 +49,7 @@ impl ChunkStore {
 
     /// Keys begin with the owning chunk ID immediately after the prefix.
     /// Exclude other maintenance domains at KV, then continue past foreign
-    /// slots until the requested owned result is filled.
+    /// hash slots until the requested owned result is filled.
     pub(super) async fn scan_owned_records(
         &self,
         prefix: &[u8],

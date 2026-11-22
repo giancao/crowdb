@@ -2,12 +2,14 @@
 // Licensed under the Apache License, Version 2.0.
 
 use crowdb_protocol::{
-    chunk_slot::{
-        ChunkServiceIncarnation, ChunkSlotAuthority, ChunkSlotBinding, ChunkSlotBootstrap, ChunkStorageGroup,
+    chunk_hash_slot::{
+        ChunkHashSlotAuthority, ChunkHashSlotBinding, ChunkHashSlotBootstrap, ChunkServiceIncarnation,
+        ChunkStorageGroup,
     },
     fb::FBMsgType,
     key::{
-        ChunkServiceAuthorityKey, ChunkServiceSlotsKey, ChunkSlotMapHeadKey, ChunkStorageSlotsKey, TextKey,
+        ChunkHashSlotMapHeadKey, ChunkServiceAuthorityKey, ChunkServiceHashSlotsKey,
+        ChunkStorageHashSlotsKey, TextKey,
     },
     kv_client_fb::{
         FBKvBatchWriteRequest, FBKvClientRetCode, FBKvGetRequest, FBKvResponse, FBKvResponseArgs,
@@ -93,7 +95,7 @@ impl Drop for TestPublicationPeer {
 
 impl Records {
     fn new(submissions: Arc<AtomicUsize>, committed_generation: Arc<AtomicU64>) -> Self {
-        let bootstrap = ChunkSlotBootstrap {
+        let bootstrap = ChunkHashSlotBootstrap {
             service_instances: vec![1, 2],
             storage_groups: vec![ChunkStorageGroup {
                 store_id: 0,
@@ -109,30 +111,33 @@ impl Records {
             let mut binding = binding.clone();
             binding.generation = 2;
             values.insert(
-                ChunkServiceSlotsKey {
+                ChunkServiceHashSlotsKey {
                     instance_id: binding.owner,
                 }
                 .to_path()
                 .into_bytes(),
                 (100, serde_json::to_vec(&binding).unwrap()),
             );
-            let authority = ChunkSlotAuthority::new(
+            let authority = ChunkHashSlotAuthority::new(
                 binding.owner,
                 ChunkServiceIncarnation::try_from([1; 16]).unwrap(),
                 1,
             )
             .unwrap();
-            let binding = ChunkSlotBinding {
+            let binding = ChunkHashSlotBinding {
                 generation: 2,
                 owner: authority,
-                slots: binding.slots,
+                hash_slots: binding.hash_slots,
             };
             values.insert(
                 ChunkServiceAuthorityKey { authority }.to_path().into_bytes(),
                 (100, serde_json::to_vec(&binding).unwrap()),
             );
         }
-        for key in [ChunkSlotMapHeadKey::Service, ChunkSlotMapHeadKey::Authority] {
+        for key in [
+            ChunkHashSlotMapHeadKey::Service,
+            ChunkHashSlotMapHeadKey::Authority,
+        ] {
             values.insert(
                 key.to_path().into_bytes(),
                 (100, serde_json::to_vec(&head).unwrap()),
@@ -140,7 +145,7 @@ impl Records {
         }
         for binding in storage.bindings() {
             values.insert(
-                ChunkStorageSlotsKey {
+                ChunkStorageHashSlotsKey {
                     store_id: binding.owner.store_id,
                     group_id: binding.owner.group_id,
                 }
@@ -150,7 +155,7 @@ impl Records {
             );
         }
         values.insert(
-            ChunkSlotMapHeadKey::Storage.to_path().into_bytes(),
+            ChunkHashSlotMapHeadKey::Storage.to_path().into_bytes(),
             (100, serde_json::to_vec(storage.head()).unwrap()),
         );
         Self {
@@ -170,7 +175,7 @@ impl Records {
             let request = flatbuffers::root::<FBKvGetRequest>(control).unwrap();
             assert_eq!(request.group_id(), 0);
             let key = request.key().unwrap().bytes();
-            if key == ChunkSlotMapHeadKey::Service.to_path().as_bytes() && self.moving_head_reads > 0 {
+            if key == ChunkHashSlotMapHeadKey::Service.to_path().as_bytes() && self.moving_head_reads > 0 {
                 // A competing cohort reservation can rewrite an unchanged service head.
                 self.moving_head_reads -= 1;
                 self.revision += 1;
@@ -240,7 +245,7 @@ impl Records {
         assert_eq!(request.group_id(), 0);
         let precondition = request.precondition().unwrap();
         let key = precondition.key().unwrap().bytes();
-        assert_eq!(key, ChunkSlotMapHeadKey::Service.to_path().as_bytes());
+        assert_eq!(key, ChunkHashSlotMapHeadKey::Service.to_path().as_bytes());
         assert_eq!(precondition.expected_revision(), self.values[key].0);
         self.revision += 1;
         for item in request.items().unwrap() {
@@ -253,7 +258,7 @@ impl Records {
             }
         }
         let first = self.submissions.fetch_add(1, Ordering::AcqRel) == 0;
-        let head = &self.values[ChunkSlotMapHeadKey::Service.to_path().as_bytes()].1;
+        let head = &self.values[ChunkHashSlotMapHeadKey::Service.to_path().as_bytes()].1;
         self.committed_generation.store(
             serde_json::from_slice::<serde_json::Value>(head).unwrap()["generation"]
                 .as_u64()

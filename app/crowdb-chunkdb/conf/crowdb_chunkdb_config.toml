@@ -12,3 +12,7 @@ rpc_workers = 2
 normal_connections_per_endpoint = 1
 priority_connections_per_endpoint = 1
 rpc_workers = 2
+
+[metrics]
+# Seconds between two flushes of the metrics log; 0 writes none.
+interval_secs = 5

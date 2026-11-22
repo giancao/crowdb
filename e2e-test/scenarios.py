@@ -112,22 +112,22 @@ class Case:
 KV_HEARTBEAT_EVERY_SECOND = "[server]\nkeepalive_interval_secs = 1\n"
 
 KV_CASES = (
-    Case("kv.metadata", "kv::slot_handoff::a_replacement_controller_resumes_partial_fences_without_replacing_the_cohort", groups=(0, 1)),
-    Case("kv.metadata", "kv::slot_handoff::competing_cohorts_use_the_service_head_revision_and_reject_stale_maps", groups=(0, 1)),
-    Case("kv.metadata", "kv::slot_publication::missing_cached_endpoint_refreshes_dynamic_owner_before_routing", groups=(0, 1)),
-    Case("kv.metadata", "kv::slot_publication::stale_epoch_publications_are_conflicts_and_concurrent_regrants_preserve_all_slots", groups=(0, 1)),
-    Case("kv.metadata", "kv::slot_publication::complete_epoch_publication_is_atomic_idempotent_and_storage_independent", groups=(0, 1)),
-    Case("kv.metadata", "kv::slot_publication::competing_publications_choose_one_complete_epoch_map_without_changing_data_fences", groups=(0, 1)),
-    Case("kv.metadata", "kv::slot_map::initialize_is_atomic_idempotent_and_layer_independent", groups=(0,)),
-    Case("kv.metadata", "kv::slot_map::concurrent_initializers_cannot_combine_different_assignments", groups=(0,)),
-    Case("kv.metadata", "kv::slot_map::paginated_owner_records_preserve_empty_instances", groups=(0,)),
-    Case("kv.metadata", "kv::slot_map_recovery::interrupted_large_bootstrap_resumes_after_crash", groups=(0,),
+    Case("kv.metadata", "kv::hash_slot_handoff::a_replacement_controller_resumes_partial_fences_without_replacing_the_cohort", groups=(0, 1)),
+    Case("kv.metadata", "kv::hash_slot_handoff::competing_cohorts_use_the_service_head_revision_and_reject_stale_maps", groups=(0, 1)),
+    Case("kv.metadata", "kv::hash_slot_publication::missing_cached_endpoint_refreshes_dynamic_owner_before_routing", groups=(0, 1)),
+    Case("kv.metadata", "kv::hash_slot_publication::stale_epoch_publications_are_conflicts_and_concurrent_regrants_preserve_all_hash_slots", groups=(0, 1)),
+    Case("kv.metadata", "kv::hash_slot_publication::complete_epoch_publication_is_atomic_idempotent_and_storage_independent", groups=(0, 1)),
+    Case("kv.metadata", "kv::hash_slot_publication::competing_publications_choose_one_complete_epoch_map_without_changing_data_fences", groups=(0, 1)),
+    Case("kv.metadata", "kv::hash_slot_map::initialize_is_atomic_idempotent_and_layer_independent", groups=(0,)),
+    Case("kv.metadata", "kv::hash_slot_map::concurrent_initializers_cannot_combine_different_assignments", groups=(0,)),
+    Case("kv.metadata", "kv::hash_slot_map::paginated_owner_records_preserve_empty_instances", groups=(0,)),
+    Case("kv.metadata", "kv::hash_slot_map_recovery::interrupted_large_bootstrap_resumes_after_crash", groups=(0,),
          restart=True, persisted_paths=("kv/waldata/store0/group0",)),
-    Case("kv.metadata", "kv::slot_map::service_client_needs_no_storage_map_and_refreshes_same_owner_endpoints", groups=(0,)),
-    Case("kv.metadata", "kv::slot_map_validation::legacy_records_are_never_overwritten", groups=(0,)),
-    Case("kv.metadata", "kv::slot_map_validation::legacy_chunk_state_without_range_bindings_is_not_reinterpreted", groups=(0,)),
-    Case("kv.metadata", "kv::slot_map_validation::corrupt_owner_and_partial_generation_fail_closed", groups=(0,)),
-    Case("kv.metadata", "kv::slot_map_validation::orphan_binding_is_preserved_without_creating_a_head", groups=(0,)),
+    Case("kv.metadata", "kv::hash_slot_map::service_client_needs_no_storage_map_and_refreshes_same_owner_endpoints", groups=(0,)),
+    Case("kv.metadata", "kv::hash_slot_map_validation::legacy_records_are_never_overwritten", groups=(0,)),
+    Case("kv.metadata", "kv::hash_slot_map_validation::legacy_chunk_state_without_range_bindings_is_not_reinterpreted", groups=(0,)),
+    Case("kv.metadata", "kv::hash_slot_map_validation::corrupt_owner_and_partial_generation_fail_closed", groups=(0,)),
+    Case("kv.metadata", "kv::hash_slot_map_validation::orphan_binding_is_preserved_without_creating_a_head", groups=(0,)),
     Case("kv.client", "kv::client_data::put_get_delete_round_trip_via_topology_discovery", (1,)),
     Case("kv.client", "kv::client_data::revision_cas_and_conditional_batch_round_trip", (1,)),
     Case("kv.client", "kv::client_data::batch_write_and_scan", (1,)),
@@ -136,7 +136,7 @@ KV_CASES = (
     Case("kv.client", "kv::domain_monitor::concurrent_domain_monitor_ensure_reconciles_cas_busy", groups=(0,)),
     Case("kv.group0", "kv::membership_cas::independent_clients_cannot_submit_two_changes_or_skip_installation", groups=(0,)),
     Case("kv.membership", "kv::authority::incarnation_change_revokes_old_writes_and_preserves_record_cas", (1,)),
-    Case("kv.membership", "kv::authority::ordinary_and_malformed_writes_cannot_change_slot_authority", (1,)),
+    Case("kv.membership", "kv::authority::ordinary_and_malformed_writes_cannot_change_hash_slot_authority", (1,)),
     Case("kv.membership", "kv::authority::raw_owner_rpc_rejects_malformed_authority_and_cross_namespace_mutation", (1,)),
     Case("kv.group0", "kv::discovery::paused_bootstrap_admits_no_registration_writes",
          stores_per_node=((),), groups=(), node_args=(("--node-id", "2"),), kv_config=KV_HEARTBEAT_EVERY_SECOND,
@@ -237,7 +237,7 @@ CHUNKDB_CASES = (
     Case("chunkdb.handoff", "chunkdb::handoff::relocation_journal_copies_publishes_then_frees_exact_source", chunkdb_storage=True),
     Case("chunkdb.repair", "chunkdb::repair::topology::degraded_ec_recovers_protection_and_exact_bytes_after_node_returns", chunkdb_storage=True),
     Case("chunkdb.conversion", "chunkdb::conversion::foreground::expired_client_claim_preserves_dirty_destination_tail_and_completes_once", chunkdb_storage=True),
-    Case("chunkdb.slots", "chunkdb::slots::three_service_owners_preserve_all_purposes_across_paxos_failover", chunkdb_multi=True),
+    Case("chunkdb.hash-slots", "chunkdb::hash_slots::three_service_owners_preserve_all_purposes_across_paxos_failover", chunkdb_multi=True),
     Case("chunkdb.repair", "chunkdb::repair::four_missing_shards_repair_partial_data_and_parity", chunkdb_storage=True),
     Case("chunkdb.conversion", "chunkdb::conversion::manual_partial_mirror_to_ec_preserves_exact_shards", chunkdb_storage=True),
     Case("chunkdb.io", "chunkdb::io::all_failure_domains_route_exact_segment_bytes", chunkdb_storage=True),
@@ -458,7 +458,7 @@ CONSOLE_OPERATION_CASES = (
     Case("console.browser.registry", "console::browser_registry::empty", shell_browser="renders the SPA shell against a real empty backend", node_stage="started"),
     Case("console.browser.registry", "console::browser_registry::datacenter", shell_browser="datacenter root wraps racks; Add Rack from datacenter context menu", node_stage="started"),
     Case("console.browser.registry", "console::browser_registry::ownership_scope", shell_browser="keeps Cluster and unprovisioned Chunk selections free of ownership probes", node_stage="admitted"),
-    Case("console.browser.registry", "console::browser_registry::slot_warning", shell_browser="fixed-slot warning stays healthy and persists across reload"),
+    Case("console.browser.registry", "console::browser_registry::hash_slot_warning", shell_browser="hash slot warning stays healthy and persists across reload"),
     Case("console.browser.shell", "console::shell::embedding", shell_browser="embedding honors apiPrefix and module opt-out"),
     Case("console.browser.shell", "console::shell::backend_unavailable", shell_browser="shows an alert when backend API requests fail"),
     Case("console.browser.shell", "console::shell::domain_toggle", shell_browser="domain toggle switches between seven domains and shared Cluster views"),
@@ -496,7 +496,7 @@ CONSOLE_OPERATION_CASES = (
     Case("console.web.node", "console::web_local_config::malformed_config_is_preserved_and_rejected"),
     Case("console.web.catalog", "console::web_catalog::published_owner_change_invalidates_saved_catalog_and_runtime_cursors", stores=(0, 0, 0)),
     Case("console.clients", "console::observation::formal_server_appears_healthy_in_aggregate_snapshot", stores_per_node=((),), groups=()),
-    Case("console.web.slots", "console::web_slots::owner_windows_keep_disjoint_slots_generations_and_exact_ids", stores=(0, 0, 0)),
+    Case("console.web.hash-slots", "console::web_hash_slots::owner_windows_keep_disjoint_hash_slots_generations_and_exact_ids", stores=(0, 0, 0)),
     Case("console.discovery", "console::discovery::discover_registered_diskdb_instance", (0, 0, 0), True, groups=(0,)),
     Case("console.discovery", "console::discovery::chunk_kv_raw_observation_preserves_load_and_partition_state", (0, 0, 0), True, groups=(0,)),
     Case("console.discovery", "console::discovery::cache_hit_within_ttl", (0, 0, 0), True, groups=(0,)),
@@ -593,7 +593,7 @@ def case_nodes(case):
         return 1 + case.spare_node
     if case.s3_node_fault:
         return 14
-    if case.scope in ("console.web.wal", "console.web.catalog", "console.web.slots"):
+    if case.scope in ("console.web.wal", "console.web.catalog", "console.web.hash-slots"):
         return len(case.stores) + 1
     if case.scope == "console.web.node":
         return 1
@@ -701,7 +701,7 @@ def allocate_cluster(case, image, artifacts, bundle, data_root):
         return RejectedBootstrapCluster(image, artifacts, kind, data_root=data_root)
     if case.scope == "deployment.bootstrap":
         return InterruptedBootstrapCluster(image, artifacts, services=case.service_selection, data_root=data_root)
-    if case.scope in ("console.web.catalog", "console.web.slots"):
+    if case.scope in ("console.web.catalog", "console.web.hash-slots"):
         return NodeWebCluster(image, artifacts, len(case.stores), data_root=data_root)
     if case.scope.startswith("dataset."):
         return AccessDatasetCluster(image, artifacts, bundle, data_root=data_root)

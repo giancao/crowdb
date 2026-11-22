@@ -92,7 +92,7 @@ export function useNodeServicePlans(stores: EnrichedStoreView[], groups: Record<
         overrides.current[id] = saved.overrides ?? {};
         const steps = Object.fromEntries(serviceOrder.map(kind => {
           const savedStep = saved.steps?.[kind] ?? { state: 'pending' as const };
-          const normalizedStep = kind === 'chunkdb' && savedStep.state === 'failed' && savedStep.detail?.includes('outside the fixed slot plan')
+          const normalizedStep = kind === 'chunkdb' && savedStep.state === 'failed' && savedStep.detail?.includes('outside the fixed hash slot plan')
             ? { ...savedStep, state: 'warning' as const }
             : savedStep;
           return [kind, normalizedStep.state === 'deploying'
@@ -215,7 +215,7 @@ export function useNodeServicePlans(stores: EnrichedStoreView[], groups: Record<
               const diskGroup = disks?.diskGroups.find(group => disks.disksByDg[group.id]?.length && disks.disksByDg[group.id].every(disk => disk.device_path?.trim()));
               let waiting = '';
               if (kind !== 'paxos-kv' && !authorityReady) waiting = 'Waiting: initialize Group 0 in Paxos KV';
-              else if (kind === 'chunkdb' && !metadata) waiting = 'Waiting: create an ordinary data group in KV for chunk storage slots';
+              else if (kind === 'chunkdb' && !metadata) waiting = 'Waiting: create an ordinary data group in KV for chunk storage hash slots';
               else if (kind === 'chunkdb' && existing.some(server => server.service_type === 'diskio' && !server.pid)) waiting = 'Waiting: restart registered DiskIO services before connecting chunk storage';
               else if (kind === 'chunkdb' && new Set(existing.filter(server => server.service_type === 'diskio' && server.pid).map(server => server.node_id)).size < Object.keys(currentGroups).length) waiting = 'Waiting: deploy DiskIO services before starting ChunkDB';
               else if (kind === 'chunk-kv' && !metadata) waiting = 'Waiting: create a non-system metadata group in KV';
@@ -263,10 +263,10 @@ export function useNodeServicePlans(stores: EnrichedStoreView[], groups: Record<
                   continue;
                 }
                 const detail = serviceFailureDetail(kind, overrides.current[id], error);
-                // A node without a fixed ChunkDB slot is valid. Keep it as a
+                // A node without a fixed ChunkDB hash slot is valid. Keep it as a
                 // warning so the rest of the node plan and existing balance
                 // services continue running.
-                const state = kind === 'chunkdb' && detail.includes('outside the fixed slot plan') ? 'warning' : 'failed';
+                const state = kind === 'chunkdb' && detail.includes('outside the fixed hash slot plan') ? 'warning' : 'failed';
                 await write(kind, { state, detail });
               }
             }

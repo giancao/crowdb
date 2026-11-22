@@ -93,14 +93,6 @@ async fn main() {
 
     info!("crowdb-paxos-kv-server starting...");
 
-    // Metrics runner: periodic flush to a dedicated metrics log file.
-    let mut metrics_runner = create_metrics_runner(
-        args.metrics_interval,
-        &log_dir,
-        args.log_max_file_mb,
-        args.log_max_files,
-    );
-
     info!("server config:");
     info!("  stores              {:?}", args.stores.as_deref());
     info!("  groups              {:?}", args.groups.as_deref());
@@ -123,6 +115,14 @@ async fn main() {
             .unwrap_or_else(|e| panic!("failed to load config from {}: {e}", path.display())),
         None => PaxosKvConfig::default(),
     };
+    // Metrics runner: periodic flush to a dedicated metrics log file.
+    let metrics_interval = config.metrics.interval_secs;
+    let mut metrics_runner = create_metrics_runner(
+        metrics_interval,
+        &log_dir,
+        args.log_max_file_mb,
+        args.log_max_files,
+    );
     config.apply_root(&args.root);
     if let Some(root) = &args.node_recovery_root {
         crowdb_paxos_kv_server::recovery::member_routes::configure(&config.config_root, root)
@@ -398,7 +398,7 @@ async fn main() {
         let reg = runner.registry().clone();
         crowdb_paxos_kv_server::engine_collector::setup_engine_collector(&reg, &registry, runner);
         runner.start();
-        info!(interval_secs = args.metrics_interval, "metrics runner started");
+        info!(interval_secs = metrics_interval, "metrics runner started");
     }
 
     // Serve until shutdown signal

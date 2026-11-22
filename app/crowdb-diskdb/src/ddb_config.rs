@@ -32,6 +32,8 @@ pub struct DdbConfig {
     pub reporting: ReportingConfig,
     #[serde(default)]
     pub notify: NotifyConfig,
+    #[serde(default)]
+    pub metrics: crowdb_common::config::MetricsConfig,
 }
 
 impl BaseConfig for DdbConfig {

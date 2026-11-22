@@ -8,7 +8,7 @@ import { waitForLeader } from '../fixtures/localSetup';
 import { queueFullPlans } from '../fixtures/fullServicePlans';
 import { step } from '../fixtures/stepTimer';
 import { observeDefaultDeployments } from '../fixtures/defaultDeployments';
-import { disklessExpansion, verifyDisklessSlotBalance } from '../fixtures/disklessExpansion';
+import { disklessExpansion, verifyDisklessHashSlotBalance } from '../fixtures/disklessExpansion';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { resolve } from 'node:path';
@@ -29,7 +29,7 @@ test('UI creates three storage nodes, adds three diskless nodes, then KV, S3 and
   await disklessExpansion(context);
   await s3RoundTrip(context);
   await icebergRoundTrip(context);
-  await verifyDisklessSlotBalance(context);
+  await verifyDisklessHashSlotBalance(context);
 });
 
 async function createCluster({ page, request, baseURL, deployments }: UIContext) {

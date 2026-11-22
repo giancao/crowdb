@@ -291,6 +291,22 @@ class Worker
     // writev all pending responses in one syscall.
     std::vector<Connection *> pending_write_conns_;
 
+    // Readable connections take turns: each loop iteration gives every one
+    // of them READS_PER_TURN reads. A connection with unread input stays
+    // here, unarmed, so no other worker reads it; a drained one goes back
+    // to the engine, where any worker may serve it next.
+    struct ReadTurn
+    {
+        std::shared_ptr<Connection> connection;
+        int                         fd = -1;
+    };
+
+    static constexpr int  READS_PER_TURN = 4;
+    std::vector<ReadTurn> ready_reads_;
+    // Connections that left ready_reads_ in this iteration; pending_write_conns_
+    // may still point at them until the responses are flushed.
+    std::vector<std::shared_ptr<Connection>> finished_reads_;
+
     struct CloseRequest
     {
         std::shared_ptr<Connection> connection;
@@ -308,7 +324,8 @@ class Worker
     void drain_closes(ClosedConnections &closed_fds);
     void discard_closes();
     void enqueue_close(CloseRequest *request);
-    void process_readable(const EngineEvent &ev, ClosedConnections &closed_fds);
+    void process_readable(const EngineEvent &ev);
+    void read_ready(ClosedConnections &closed_fds);
     void process_writable(const EngineEvent &ev, ClosedConnections &closed_fds);
     void process_error(const EngineEvent &ev, ClosedConnections &closed_fds);
     void flush_responses(ClosedConnections &closed_fds);

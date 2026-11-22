@@ -212,3 +212,28 @@ fn pin_release_capacity_rejects_zero_and_the_native_closed_bit() {
     let restored: ChunkKvServerConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
     assert_eq!(restored.storage.tree_pin_release_slots, 64);
 }
+
+/// The configuration file is the only source of configuration: no argument
+/// sets a value the file can set.
+#[test]
+fn command_line_sets_no_configuration_value() {
+    for argument in ["--http-addr", "--rpc-addr", "--metrics-interval"] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_crowdb-chunk-kv-server"))
+            .args(["--config", "/nonexistent/config.toml", argument, "1"])
+            .output()
+            .expect("the service binary runs");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.code() == Some(2) && stderr.contains("unexpected argument"),
+            "{argument} is no longer an argument: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn metrics_interval_is_a_configuration_key() {
+    assert_eq!(ChunkKvServerConfig::default().metrics.interval_secs, 1);
+    let config: ChunkKvServerConfig =
+        toml::from_str("[metrics]\ninterval_secs = 5\n").expect("config parses");
+    assert_eq!(config.metrics.interval_secs, 5);
+}

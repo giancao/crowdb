@@ -108,7 +108,7 @@ fn malformed_task_key_is_rejected() {
 #[test]
 fn task_index_scope_is_bound_to_partition_identity() {
     use crowdb_protocol::chunk_domain::ChunkDomain;
-    use crowdb_protocol::chunk_slot::ChunkSlot;
+    use crowdb_protocol::chunk_hash_slot::ChunkHashSlot;
 
     for purpose in 1_u64..=10 {
         let partition_id = id(purpose << 56, 12);
@@ -129,7 +129,7 @@ fn task_index_scope_is_bound_to_partition_identity() {
         assert_eq!(bytes[3], domain as u8);
         assert_eq!(
             &bytes[4..6],
-            &ChunkSlot::for_chunk(&partition_id).value().to_be_bytes()
+            &ChunkHashSlot::for_chunk(&partition_id).value().to_be_bytes()
         );
         for offset in 3..6 {
             let mut corrupt = bytes.clone();

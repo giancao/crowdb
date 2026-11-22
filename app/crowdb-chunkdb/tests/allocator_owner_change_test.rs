@@ -2,8 +2,8 @@
 // Licensed under the Apache License, Version 2.0.
 
 #[allow(dead_code)]
-#[path = "common/slot_groups.rs"]
-mod slot_groups;
+#[path = "common/hash_slot_groups.rs"]
+mod hash_slot_groups;
 
 use crowdb_chunkdb::allocator::DiskdbClientPool;
 use crowdb_diskdb_client::DiskdbClientError;
@@ -44,7 +44,7 @@ fn endpoint(code: FBDiskdbRetCode) -> (crowdb_rpc_ffi::RpcServer, Arc<AtomicUsiz
 
 #[tokio::test]
 async fn allocation_reroutes_after_an_explicit_old_owner_rejection() {
-    let test = slot_groups::TestGroups::start().await;
+    let test = hash_slot_groups::TestGroups::start().await;
     let registry = ServiceRegistryClient::from_shared(test.kv.clone());
     let (old, old_calls) = endpoint(FBDiskdbRetCode::NotOwner);
     let (new, new_calls) = endpoint(FBDiskdbRetCode::Success);
@@ -78,7 +78,7 @@ async fn allocation_reroutes_after_an_explicit_old_owner_rejection() {
 
 #[tokio::test]
 async fn allocation_does_not_reroute_an_ambiguous_submitted_request() {
-    let test = slot_groups::TestGroups::start().await;
+    let test = hash_slot_groups::TestGroups::start().await;
     let registry = ServiceRegistryClient::from_shared(test.kv.clone());
     let old = crowdb_rpc_ffi::RpcServer::new(None);
     old.listen("127.0.0.1", 0).unwrap();

@@ -8,21 +8,21 @@ use crowdb_chunkdb::range_guard::RangeGuard;
 use crowdb_chunkdb::routing::{BindingCache, BindingTable};
 use crowdb_chunkdb::task::{TaskExecutor, TaskManager, TaskStore};
 use crowdb_protocol::chunk_domain::ChunkDomain;
-use crowdb_protocol::chunk_slot::{ChunkSlotBootstrap, ChunkStorageGroup};
+use crowdb_protocol::chunk_hash_slot::{ChunkHashSlotBootstrap, ChunkStorageGroup};
 use crowdb_protocol::chunk_task::ChunkTaskState;
 use crowdb_protocol::common::ChunkId;
 
-#[path = "common/slot_groups.rs"]
-mod slot_groups;
+#[path = "common/hash_slot_groups.rs"]
+mod hash_slot_groups;
 #[path = "common/task_execution.rs"]
 mod task_execution;
-use slot_groups::{finalize, TestGroups};
+use hash_slot_groups::{finalize, TestGroups};
 use task_execution::TestTaskHandler;
 
 #[tokio::test]
 async fn blocked_user_work_cannot_consume_system_capacity_or_execute_system_claims() {
     let test = TestGroups::start().await;
-    let layout = ChunkSlotBootstrap {
+    let layout = ChunkHashSlotBootstrap {
         service_instances: vec![1],
         storage_groups: vec![ChunkStorageGroup {
             store_id: 0,
@@ -94,7 +94,7 @@ async fn blocked_user_work_cannot_consume_system_capacity_or_execute_system_clai
 #[tokio::test]
 async fn restarted_owner_replaces_expired_claim_and_fences_old_execution_and_completion() {
     let test = TestGroups::start().await;
-    let layout = ChunkSlotBootstrap {
+    let layout = ChunkHashSlotBootstrap {
         service_instances: vec![1],
         storage_groups: vec![ChunkStorageGroup {
             store_id: 0,
@@ -146,9 +146,9 @@ mod submission_epoch;
 #[tokio::test]
 async fn dynamic_epoch_regrant_revokes_task_renewal_and_completion_in_both_domains() {
     use crowdb_chunkdb::task::{TaskManagerError, TaskStoreError};
-    use crowdb_protocol::chunk_slot::ChunkSlot;
+    use crowdb_protocol::chunk_hash_slot::ChunkHashSlot;
     let test = TestGroups::start().await;
-    let layout = ChunkSlotBootstrap {
+    let layout = ChunkHashSlotBootstrap {
         service_instances: vec![1],
         storage_groups: vec![ChunkStorageGroup {
             store_id: 0,
@@ -164,9 +164,9 @@ async fn dynamic_epoch_regrant_revokes_task_renewal_and_completion_in_both_domai
             high: purpose << 56,
             low: 55,
         };
-        let slot = ChunkSlot::for_chunk(&id);
+        let hash_slot = ChunkHashSlot::for_chunk(&id);
         let guard = Arc::new(RangeGuard::new());
-        let map = submission_epoch::TestEpochLayout::map(1, slot, 1, 1, 1);
+        let map = submission_epoch::TestEpochLayout::map(1, hash_slot, 1, 1, 1);
         guard.install_dynamic(&map, 1).unwrap();
         let store = Arc::new(
             TaskStore::new(Arc::clone(&test.kv), routes.clone()).with_scope(Arc::clone(&guard), domain),
@@ -181,7 +181,7 @@ async fn dynamic_epoch_regrant_revokes_task_renewal_and_completion_in_both_domai
             .unwrap()
             .unwrap();
         guard
-            .install_dynamic(&map.reassign(&[(slot, 1)]).unwrap(), 1)
+            .install_dynamic(&map.reassign(&[(hash_slot, 1)]).unwrap(), 1)
             .unwrap();
         assert!(matches!(
             manager.renew(&stale, 150).await,

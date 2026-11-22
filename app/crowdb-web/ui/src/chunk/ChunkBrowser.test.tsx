@@ -26,7 +26,7 @@ function browser(topology = stores, servers: ServerSummary[] = []) {
   </SelectionProvider></DomainProvider>;
 }
 
-it('shows ownership only when a ChunkDB or an ordinary group can own slots', () => {
+it('shows ownership only when a ChunkDB or an ordinary group can own hash slots', () => {
   vi.stubGlobal('fetch', vi.fn(async () => json({ chunks: [], scanned: 0, next: null, owners: 0, failures: [], observed_at_ms: 0 })));
   const group0: EnrichedStoreView[] = [{ ...stores[0], groups: [{ ...stores[0].groups[0], group_id: '0' }] }];
   const { rerender } = render(browser(group0));

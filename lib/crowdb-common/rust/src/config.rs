@@ -47,6 +47,19 @@ pub trait BaseConfig: DeserializeOwned + Serialize + Default + Clone + Send + Sy
     fn fill_skip_defaults(&mut self) {}
 }
 
+/// `[metrics]`: the periodic metrics log of a service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct MetricsConfig {
+    /// static: seconds between two flushes of the metrics log. 0 writes none.
+    pub interval_secs: u64,
+}
+
+impl Default for MetricsConfig {
+    fn default() -> Self {
+        Self { interval_secs: 5 }
+    }
+}
+
 /// Load a TOML config file, fill skip defaults, and validate.
 ///
 /// A key the config does not define is reported as an error and

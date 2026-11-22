@@ -87,11 +87,6 @@ pub struct Cli {
     #[arg(long, default_value = "block-device", value_parser = ["file", "uring", "mem-block", "block-device"])]
     pub wal_backend: String,
 
-    /// Metrics flush interval in seconds. 0 disables metrics logging.
-    /// Default: 5.
-    #[arg(long, default_value_t = 5)]
-    pub metrics_interval: u64,
-
     /// Skip the durable `fdatasync` on every WAL write batch. Records are
     /// still written to the segment file, but the flush is not durable.
     /// Unsafe for production — only for benchmark path-overhead isolation

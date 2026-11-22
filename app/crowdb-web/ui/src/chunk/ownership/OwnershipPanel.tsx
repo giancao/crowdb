@@ -17,7 +17,7 @@ interface Props {
 }
 export function OwnershipPanel(props: Props) {
   const { selection } = props;
-  const [queries, setQueries] = useState<Record<string, { slot: number | null; legendPage: number }>>({});
+  const [queries, setQueries] = useState<Record<string, { hashSlot: number | null; legendPage: number }>>({});
   useNavigationSnapshot(selection.domain, 'chunk-ownership', () => {
     const saved = { ...queries };
     return () => setQueries(saved);
@@ -28,19 +28,19 @@ export function OwnershipPanel(props: Props) {
     <h2 className="tw-text-sm tw-font-semibold">Chunk ownership · {selection.name ?? `${selection.type} ${selection.id}`}</h2>
     {missing && <p role="alert">Selected Node is unavailable or has been removed. Refresh topology before interpreting ownership.</p>}
     <div className="ownership-layers">{layers.map(layer => <OwnershipLayer key={layer} {...props} layer={layer}
-      query={queries[`${layer}/${selection.type}/${selection.id}`] ?? { slot: null, legendPage: 0 }}
+      query={queries[`${layer}/${selection.type}/${selection.id}`] ?? { hashSlot: null, legendPage: 0 }}
       onQuery={query => setQueries(previous => Object.fromEntries([...Object.entries(previous).filter(([key]) => key !== `${layer}/${selection.type}/${selection.id}`).slice(-31), [`${layer}/${selection.type}/${selection.id}`, query]]))} />)}</div>
   </section>;
 }
 function OwnershipLayer({ active, selection, nodes, servers, stores, onSelect, layer, query, onQuery }: Props & {
-  layer: Layer; query: { slot: number | null; legendPage: number }; onQuery: (query: { slot: number | null; legendPage: number }) => void;
+  layer: Layer; query: { hashSlot: number | null; legendPage: number }; onQuery: (query: { hashSlot: number | null; legendPage: number }) => void;
 }) {
   const [snapshot, setSnapshot] = useState<Snapshot>();
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [revision, setRevision] = useState(0);
-  const { slot, legendPage } = query;
-  const setSlot = (slot: number) => onQuery({ ...query, slot });
+  const { hashSlot, legendPage } = query;
+  const setHashSlot = (hashSlot: number) => onQuery({ ...query, hashSlot });
   const [hover, setHover] = useState<string | null>(null);
 
   const [observed, setObserved] = useState('');
@@ -49,7 +49,7 @@ function OwnershipLayer({ active, selection, nodes, servers, stores, onSelect, l
     const controller = new AbortController();
     setBusy(true); setError('');
     const token = getManagementToken();
-    void fetch(`${getApiBase()}/chunk-slots?layer=${layer}&view=bitmap`, {
+    void fetch(`${getApiBase()}/chunk-hash-slots?layer=${layer}&view=bitmap`, {
       signal: controller.signal, headers: token ? { Authorization: `Bearer ${token}` } : {},
     }).then(readJson<Snapshot>).then(parseSnapshot).then(result => {
       if (result.layer !== layer) throw new Error('Ownership response layer mismatch');
@@ -62,7 +62,7 @@ function OwnershipLayer({ active, selection, nodes, servers, stores, onSelect, l
   const byId = new Map(owners.map(owner => [owner.id, owner]));
   const legend = owners.filter(owner => owner.scope !== 'outside');
   const title = layer === 'service' ? 'Chunk Serving Ownership' : 'Chunk Storage Ownership';
-  const selectedOwner = snapshot && slot !== null ? byId.get(snapshot.owners[slot]) : undefined;
+  const selectedOwner = snapshot && hashSlot !== null ? byId.get(snapshot.owners[hashSlot]) : undefined;
   const owned = snapshot?.owners.filter(id => byId.get(id)?.scope === 'inside').length ?? 0;
   const unknown = snapshot?.owners.filter(id => byId.get(id)?.scope === 'unknown').length ?? 0;
   const selectOwner = (id: string) => {
@@ -72,23 +72,23 @@ function OwnershipLayer({ active, selection, nodes, servers, stores, onSelect, l
       : { domain: selection.domain, type: 'Group', id: id.split('/')[1], name: owner.label, parentIds: { store_id: id.split('/')[0] } });
   };
   return <section aria-label={title} className="ownership-card">
-    <div className="tw-flex tw-justify-between tw-items-center tw-gap-2"><h3 className="tw-text-sm tw-font-semibold">{title}</h3><button className={buttonClass} disabled={busy} onClick={() => setRevision(value => value + 1)}>Refresh slots</button></div>
+    <div className="tw-flex tw-justify-between tw-items-center tw-gap-2"><h3 className="tw-text-sm tw-font-semibold">{title}</h3><button className={buttonClass} disabled={busy} onClick={() => setRevision(value => value + 1)}>Refresh hash slots</button></div>
     {busy && <p role="status">{snapshot ? 'Refreshing observation…' : 'Loading ownership…'}</p>}
     {error && <p role="alert">Unavailable: {error}{snapshot && ' · Previous observation is stale.'}</p>}
     {snapshot && <>
-      <p>{owned} / 1024 slots in scope · generation {snapshot.generation} · observed {observed}{unknown > 0 && ` · ${unknown} slots have unknown scope`}</p>
+      <p>{owned} / 1024 hash slots in scope · generation {snapshot.generation} · observed {observed}{unknown > 0 && ` · ${unknown} hash slots have unknown scope`}</p>
       <p className="tw-text-muted">0–1023 · left to right, top to bottom · gray: outside scope · patterned: unknown scope</p>
       <div className="ownership-grid" role="group" aria-label={`${title} bitmap`} data-generation={snapshot.generation} data-stale={!!error}>
         {snapshot.owners.map((id, index) => {
           const owner = byId.get(id)!;
-          return <button key={index} type="button" data-slot={index} data-owner={id} data-scope={owner.scope} aria-label={`Slot ${index}: ${owner.label} · ${owner.scope}`} aria-pressed={slot === index}
-            className={`ownership-cell ${owner.scope}`} title={`Slot ${index} · ${owner.label} · ${owner.nodes.map(node => `N-${node}`).join(', ') || 'Node association unknown'}`}
+          return <button key={index} type="button" data-hash-slot={index} data-owner={id} data-scope={owner.scope} aria-label={`Hash slot ${index}: ${owner.label} · ${owner.scope}`} aria-pressed={hashSlot === index}
+            className={`ownership-cell ${owner.scope}`} title={`Hash slot ${index} · ${owner.label} · ${owner.nodes.map(node => `N-${node}`).join(', ') || 'Node association unknown'}`}
             style={{ backgroundColor: owner.scope === 'inside' ? ownerColor(`${layer}/${id}`) : undefined, opacity: hover && hover !== id ? 0.2 : 1 }}
-            tabIndex={index === (slot ?? 0) ? 0 : -1} onClick={() => setSlot(index)}
+            tabIndex={index === (hashSlot ?? 0) ? 0 : -1} onClick={() => setHashSlot(index)}
             onKeyDown={event => {
               const delta = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -32, ArrowDown: 32 }[event.key];
               if (delta == null) return;
-              event.preventDefault(); const next = Math.max(0, Math.min(1023, index + delta)); setSlot(next);
+              event.preventDefault(); const next = Math.max(0, Math.min(1023, index + delta)); setHashSlot(next);
               (event.currentTarget.parentElement?.children[next] as HTMLButtonElement)?.focus();
             }} />;
         })}
@@ -99,8 +99,8 @@ function OwnershipLayer({ active, selection, nodes, servers, stores, onSelect, l
           disabled={!onSelect} onClick={() => selectOwner(owner.id)}><span className="ownership-swatch" style={{ backgroundColor: ownerColor(`${layer}/${owner.id}`) }} />{owner.label} · {snapshot.owners.filter(id => id === owner.id).length}{owner.scope === 'unknown' && ' · scope unknown'}</button>)}
       </div>
       {legend.length > 12 && <nav aria-label={`${title} legend pages`}><button disabled={!legendPage} onClick={() => onQuery({ ...query, legendPage: legendPage - 1 })}>Previous owners</button> {legendPage + 1} <button disabled={(legendPage + 1) * 12 >= legend.length} onClick={() => onQuery({ ...query, legendPage: legendPage + 1 })}>Next owners</button></nav>}
-      {selectedOwner && <aside aria-label={`${title} slot properties`} className="ownership-properties">
-        <strong>Slot {slot} · {selectedOwner.label}</strong>
+      {selectedOwner && <aside aria-label={`${title} hash slot properties`} className="ownership-properties">
+        <strong>Hash slot {hashSlot} · {selectedOwner.label}</strong>
         <p>Owner ID: {selectedOwner.id} · generation {snapshot.generation}</p>
         <p>{layer === 'storage' ? 'Replica nodes' : 'Serving node'}: {selectedOwner.nodes.map(node => `N-${node}`).join(', ') || 'Unknown'}</p>
         <p>Scope: {selectedOwner.scope} · Source: {snapshot.source}</p>

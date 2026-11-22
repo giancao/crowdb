@@ -36,11 +36,14 @@ fn configuration(options: &TestSetup) -> String {
         "send_queue_capacity",
         options.send_queue_capacity,
     );
+    if let Some(interval) = options.metrics_interval {
+        configuration.push_str("[metrics]\n");
+        tunable(&mut configuration, "interval_secs", Some(interval));
+    }
     configuration
 }
 
-/// The storage backends and the metrics interval have no key in the
-/// configuration file.
+/// The storage backends have no key in the configuration file.
 fn backend_arguments(options: &TestSetup) -> Vec<String> {
     let mut arguments = Vec::new();
     if let Some(backend) = &options.kv_backend {
@@ -51,9 +54,6 @@ fn backend_arguments(options: &TestSetup) -> Vec<String> {
     }
     if options.no_fsync {
         arguments.push("--no-fsync".into());
-    }
-    if let Some(interval) = options.metrics_interval {
-        arguments.extend(["--metrics-interval".into(), interval.to_string()]);
     }
     arguments
 }

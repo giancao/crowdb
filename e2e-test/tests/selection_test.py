@@ -98,7 +98,7 @@ class SelectionTest(unittest.TestCase):
             self.assertEqual(len(cases), count)
             self.assertTrue(all(case["scope"] == scope for case in cases))
             if scope == "kv.metadata":
-                self.assertIn("kv::slot_map_recovery::interrupted_large_bootstrap_resumes_after_crash",
+                self.assertIn("kv::hash_slot_map_recovery::interrupted_large_bootstrap_resumes_after_crash",
                               [case["case"] for case in cases])
 
     def test_layers_select_only_their_domains_and_count_dependencies(self):
@@ -136,7 +136,7 @@ class SelectionTest(unittest.TestCase):
             elif case["case"] == "console::browser_inspector::activity":
                 self.assertEqual(case["nodes"], 2)
             else:
-                self.assertEqual(case["nodes"], 4 if case["scope"] in ("console.native.browser.shell", "console.web.catalog", "console.web.slots")
+                self.assertEqual(case["nodes"], 4 if case["scope"] in ("console.native.browser.shell", "console.web.catalog", "console.web.hash-slots")
                                  else 1 if case["scope"] == "console.web.node"
                                  else 2 if case["scope"] == "console.browser.discovery"
                                  else 1 if case["scope"] in ("console.managed", "console.browser.shell", "console.browser.registry", "console.browser.kv", "console.browser.canvas", "console.browser.inspector", "console.clients") else 3)

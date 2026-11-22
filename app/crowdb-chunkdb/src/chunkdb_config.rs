@@ -50,7 +50,7 @@ impl Default for DeploymentConfig {
 pub struct ChunkdbConfig {
     /// Optional explicit initialization; omitted on restart of an initialized cluster.
     #[serde(default)]
-    pub slot_bootstrap: Option<crowdb_protocol::chunk_slot::ChunkSlotBootstrap>,
+    pub hash_slot_bootstrap: Option<crowdb_protocol::chunk_hash_slot::ChunkHashSlotBootstrap>,
     #[serde(default)]
     pub deployment: DeploymentConfig,
     #[serde(default)]
@@ -73,6 +73,8 @@ pub struct ChunkdbConfig {
     pub reservation: ReservationConfig,
     #[serde(default)]
     pub conversion_io: ConversionIoConfig,
+    #[serde(default)]
+    pub metrics: crowdb_common::config::MetricsConfig,
 }
 
 /// DiskIO transport used by background conversion and repair.
@@ -110,7 +112,7 @@ pub struct PlacementConfig {
 
 impl ChunkdbConfig {
     /// The domain monitor this instance asks Group 0 to run for `ChunkDB`
-    /// slot ownership. Every instance of a cluster must describe the same
+    /// hash slot ownership. Every instance of a cluster must describe the same
     /// monitor.
     #[must_use]
     pub fn ownership_monitor_descriptor(&self) -> crowdb_protocol::chunk_kv::DomainMonitorDescriptor {
@@ -128,7 +130,7 @@ impl ChunkdbConfig {
             max_clock_skew_ms: 1_000,
             self_fence_margin_ms: 1_000,
             failure_policy: DomainFailurePolicy::AutomaticSharedStorage,
-            balance_policy: "dynamic-service-slots-v1".into(),
+            balance_policy: "dynamic-service-hash-slots-v1".into(),
             chunk_kv_range_balance: None,
         }
     }
@@ -461,14 +463,14 @@ pub struct ServerConfig {
     #[serde(default = "default_keepalive_ttl_secs")]
     pub keepalive_ttl_secs: u32,
     /// Tick of the `ChunkDB` domain monitor under dynamic service ownership,
-    /// in milliseconds. The monitor moves at most 64 slots a tick: the slots
+    /// in milliseconds. The monitor moves at most 64 hash slots a tick: the hash slots
     /// of an owner that stopped move after its dead threshold plus one tick
     /// for every 64 of them. Must not exceed `ownership_suspect_after_secs`.
     /// Default: 1000.
     #[serde(default = "default_ownership_monitor_tick_ms")]
     pub ownership_monitor_tick_ms: u64,
     /// Seconds without a heartbeat after which the domain monitor gives this
-    /// instance no further slots. Must exceed `keepalive_interval_secs +
+    /// instance no further hash slots. Must exceed `keepalive_interval_secs +
     /// keepalive_retry_interval_secs`. To keep a live instance from becoming
     /// suspect across a Group 0 election it must also cover the election
     /// time of Group 0, five seconds with the default lease and election
@@ -477,7 +479,7 @@ pub struct ServerConfig {
     #[serde(default = "default_ownership_suspect_after_secs")]
     pub ownership_suspect_after_secs: u32,
     /// Seconds without a heartbeat after which the domain monitor moves the
-    /// slots of this instance to other instances. Must not be below
+    /// hash slots of this instance to other instances. Must not be below
     /// `ownership_suspect_after_secs`. Every instance of a cluster uses the
     /// same value. Default: 30.
     #[serde(default = "default_ownership_dead_after_secs")]

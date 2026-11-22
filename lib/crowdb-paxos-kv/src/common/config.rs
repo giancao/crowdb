@@ -453,6 +453,8 @@ pub struct PaxosKvConfig {
     pub election_profile: Option<String>,
     #[serde(default)]
     pub wal: WalConfig,
+    #[serde(default)]
+    pub metrics: crowdb_common::config::MetricsConfig,
     /// static: force classic paxos path (no pipelining).
     #[serde(default)]
     pub force_classic: bool,
@@ -581,6 +583,7 @@ impl Default for PaxosKvConfig {
             election: PxElectionConfig::DEFAULT,
             election_profile: None,
             wal: WalConfig::default(),
+            metrics: crowdb_common::config::MetricsConfig::default(),
             force_classic: false,
             // R35: async engine apply on by default — the Linearizable
             // read path's apply fence (`PxLearner::await_applied`) preserves

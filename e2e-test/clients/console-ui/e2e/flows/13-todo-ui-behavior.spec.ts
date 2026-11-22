@@ -6,10 +6,10 @@ import { test, expect } from '../fixtures/realBackend';
 import { apiContext, fixtureNode } from '../fixtures/localSetup';
 
 test.describe('cluster · registry browser', () => {
-  test('fixed-slot warning stays healthy and persists across reload', async ({ page, baseURL }) => {
+  test('hash slot warning stays healthy and persists across reload', async ({ page, baseURL }) => {
     const api = await apiContext(baseURL!);
     try {
-      const detail = 'CDB instance is outside the fixed slot plan; explicit slot migration is required';
+      const detail = 'CDB instance is outside the fixed hash slot plan; explicit hash slot migration is required';
       const steps = Object.fromEntries(['access-server', 'chunk-kv', 'chunkdb', 'diskdb', 'diskio', 'paxos-kv'].map(kind => [kind, kind === 'chunkdb' ? { state: 'warning', detail } : { state: 'disabled' }]));
       const saved = await api.put(`/api/nodes/${fixtureNode}/service-plan`, { data: { revision: 0, steps } });
       expect(saved.ok(), await saved.text()).toBeTruthy();

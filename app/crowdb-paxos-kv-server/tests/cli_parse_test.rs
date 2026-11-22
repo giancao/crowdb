@@ -212,6 +212,7 @@ fn transport_and_proposal_tunables_are_set_in_the_configuration_file_and_by_no_a
         &["--enable-nagle"],
         &["--quickack"],
         &["--event-write"],
+        &["--metrics-interval", "1"],
     ] {
         let mut arguments = vec!["crowdb-paxos-kv-server", "--root", "/data/N-1"];
         arguments.extend(argument);
@@ -224,7 +225,7 @@ fn transport_and_proposal_tunables_are_set_in_the_configuration_file_and_by_no_a
     let path = root.path().join("server.toml");
     std::fs::write(
         &path,
-        "election_profile = \"e2e\"\n[paxos]\nmax_inflight_proposals = 23\ncoalesce_max_keys = 16\n[server]\nrpc_workers = 4\npeer_pool_size = 3\nsend_queue_capacity = 2048\nenable_nagle = true\nquickack = true\nevent_write = true\n",
+        "election_profile = \"e2e\"\n[paxos]\nmax_inflight_proposals = 23\ncoalesce_max_keys = 16\n[server]\nrpc_workers = 4\npeer_pool_size = 3\nsend_queue_capacity = 2048\nenable_nagle = true\nquickack = true\nevent_write = true\n[metrics]\ninterval_secs = 1\n",
     )
     .unwrap();
     let (config, unknown) = crowdb_common::config::load_with_unknown_keys::<PaxosKvConfig>(&path).unwrap();
@@ -235,6 +236,8 @@ fn transport_and_proposal_tunables_are_set_in_the_configuration_file_and_by_no_a
     assert_eq!(config.server.peer_pool_size, 3);
     assert_eq!(config.server.send_queue_capacity, 2048);
     assert!(config.server.enable_nagle && config.server.quickack && config.server.event_write);
+    assert_eq!(config.metrics.interval_secs, 1);
+    assert_eq!(PaxosKvConfig::default().metrics.interval_secs, 5);
     assert_eq!(
         config.election,
         crowdb_paxos_kv::common::config::PxElectionConfig::for_e2e()

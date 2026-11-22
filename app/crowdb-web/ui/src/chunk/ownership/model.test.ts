@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { ownershipLayers, parseSnapshot, projectOwners, type Snapshot } from './model';
 import { Domain, type EnrichedStoreView, type Node } from '../../types';
 
-const observation: Snapshot = { layer: 'storage', generation: '18446744073709551615', slot_count: 1024, owners: Array.from({ length: 1024 }, (_, slot) => `0/${slot % 2 + 1}`), source: 'test' };
+const observation: Snapshot = { layer: 'storage', generation: '18446744073709551615', hash_slot_count: 1024, owners: Array.from({ length: 1024 }, (_, hashSlot) => `0/${hashSlot % 2 + 1}`), source: 'test' };
 const nodes = [{ id: 1, rack_id: 1 }, { id: 2, rack_id: 1 }, { id: 3, rack_id: 2 }] as Node[];
 const stores = [{ store_id: '0', groups: [
   { group_id: '1', replicas: [{ node_id: 1 }, { node_id: 2 }] },

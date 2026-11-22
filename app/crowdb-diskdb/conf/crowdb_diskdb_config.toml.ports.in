@@ -79,3 +79,7 @@ interval_secs = 10
 
 [notify]
 notify_enabled = true
+
+[metrics]
+# Seconds between two flushes of the metrics log; 0 writes none.
+interval_secs = 5

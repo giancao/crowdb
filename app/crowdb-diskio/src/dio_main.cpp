@@ -3,16 +3,15 @@
 
 // crowdb-diskio: the disk I/O server binary.
 //
-// Parses config from CLI args, auto-detects the I/O engine (io_uring
+// Loads its configuration file, auto-detects the I/O engine (io_uring
 // on Linux with liburing, blocking thread-pool otherwise), creates
 // DiskSet + IoEngine, registers diskio RPC handlers, and serves until
 // SIGTERM/SIGINT.
 //
-// Usage: crowdb-diskio --port <port> [--bind <addr>]
-//   [--dummy-disk null|mem] [--disk <hex_id>:<path>[:<capacity>]]...
+// Usage: crowdb-diskio --config <toml>
 //
-// Engine is auto-detected — no --engine flag. Disks with an empty path
-// are dummy disks (NullDisk by default, MemDisk with --dummy-disk mem).
+// Engine is auto-detected. Disks with an empty path are dummy disks
+// (NullDisk by default, MemDisk with `server.dummy_disk_type = "mem"`).
 
 #include "crowdb-common/metrics/metrics.h"
 #include "crowdb-common/metrics/system_metrics.h"

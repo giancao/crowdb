@@ -7,6 +7,7 @@ import json
 import socket
 
 from allocation import node_data, start_node
+from diskio_config import diskio_arguments
 from fixture import Cluster, HTTP, wait
 from timeout_budget import scaled_timeout
 
@@ -117,13 +118,12 @@ allow_degraded_failure_domains = false
         with path.open("wb") as output:
             output.truncate(capacity)
         path.chmod(0o666)
-        self.launch_service(index, (
-            "server", "diskio", "--port", "7200", "--bind", address, "--no-o-direct",
-            "--disk", f"{logical + 1:x}:/opt/crowdb/data/disk.dat:{capacity}",
-            "--kv-seeds", ",".join(self.origins), "--instance-id", str(11001 + logical),
-            "--rack-id", str(logical + 1), "--node-id", str(logical + 1),
-            "--dg-id", str(logical + 1), "--sync-interval-ms", "200", "--registration-ttl-ms", "10000", "--auto-discover-disks",
-            "--log-dir", "/opt/crowdb/data/log/diskio"), preserve_network=True, data=data)
+        self.launch_service(index, diskio_arguments(
+            data, address, o_direct=False, disks=((f"{logical + 1:x}", "/opt/crowdb/data/disk.dat", capacity),),
+            log=True, group0={"kv_seeds": list(self.origins), "instance_id": 11001 + logical,
+                              "rack_id": logical + 1, "node_id": logical + 1, "disk_group_id": logical + 1,
+                              "sync_interval_ms": 200, "registration_ttl_ms": 10000,
+                              "auto_discover_disks": True}), preserve_network=True, data=data)
         wait(lambda: socket.create_connection((address, 7200), timeout=1).close() or True,
              bool, "three-node DiskIO endpoint", seconds=scaled_timeout(90))
 

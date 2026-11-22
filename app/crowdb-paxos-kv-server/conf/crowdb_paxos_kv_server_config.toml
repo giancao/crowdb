@@ -217,3 +217,7 @@ wal_segment_size = 67_108_864
 # WAL batch size and low-traffic flush watchdog; affect consensus input cost.
 wal_flush_batch_bytes = 65_536
 wal_flush_watchdog_ms = 100
+
+[metrics]
+# Seconds between two flushes of the metrics log; 0 writes none.
+interval_secs = 5

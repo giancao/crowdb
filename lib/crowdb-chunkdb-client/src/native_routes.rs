@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use crowdb_protocol::chunk_slot::{ChunkSlot, CHUNK_SLOT_COUNT};
+use crowdb_protocol::chunk_hash_slot::{ChunkHashSlot, CHUNK_HASH_SLOT_COUNT};
 use crowdb_protocol::common::ChunkId;
 use crowdb_rpc_ffi::OwnedClientRoute;
 use tokio::sync::Notify;
@@ -16,7 +16,7 @@ use super::ChunkdbClient;
 use crate::{ChunkdbRpcTransport, Result};
 
 struct Snapshot {
-    slots: Box<[usize; CHUNK_SLOT_COUNT as usize]>,
+    hash_slots: Box<[usize; CHUNK_HASH_SLOT_COUNT as usize]>,
     routes: Vec<Option<OwnedClientRoute>>,
 }
 
@@ -58,9 +58,9 @@ impl NativeChunkRoutes {
         }
         let snapshot = self.state.snapshot.load();
         match chunk {
-            Some(id) => {
-                snapshot.routes[snapshot.slots[usize::from(ChunkSlot::for_chunk(&id).value())]].clone()
-            }
+            Some(id) => snapshot.routes
+                [snapshot.hash_slots[usize::from(ChunkHashSlot::for_chunk(&id).value())]]
+            .clone(),
             None => snapshot.routes.iter().find_map(Clone::clone),
         }
     }
@@ -73,7 +73,7 @@ impl Drop for NativeChunkRoutes {
 }
 
 impl ChunkdbClient {
-    /// Start a retained native resolver backed only by the service slot map.
+    /// Start a retained native resolver backed only by the service hash slot map.
     ///
     /// # Errors
     /// Rejects missing/invalid maps or initial discovery failures.
@@ -105,15 +105,15 @@ impl ChunkdbClient {
 
     async fn native_snapshot(&self, transport: &ChunkdbRpcTransport) -> Result<Snapshot> {
         self.refresh_routes().await?;
-        let mut slots = Box::new([0; CHUNK_SLOT_COUNT as usize]);
+        let mut hash_slots = Box::new([0; CHUNK_HASH_SLOT_COUNT as usize]);
         let mut routes = Vec::new();
         for binding in self.range_binding.snapshot() {
-            if binding.slots.is_empty() {
+            if binding.hash_slots.is_empty() {
                 continue;
             }
             let index = routes.len();
-            for slot in binding.slots.slots() {
-                slots[usize::from(slot.value())] = index;
+            for hash_slot in binding.hash_slots.hash_slots() {
+                hash_slots[usize::from(hash_slot.value())] = index;
             }
             let route = if binding.rpc_endpoint.is_empty() {
                 None
@@ -128,6 +128,6 @@ impl ChunkdbClient {
             };
             routes.push(route);
         }
-        Ok(Snapshot { slots, routes })
+        Ok(Snapshot { hash_slots, routes })
     }
 }

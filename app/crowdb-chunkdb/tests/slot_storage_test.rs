@@ -6,20 +6,20 @@ use std::sync::Arc;
 use crowdb_chunkdb::routing::{BindingCache, BindingTable};
 use crowdb_chunkdb::storage::ChunkStore;
 use crowdb_chunkdb::task::TaskStore;
-use crowdb_paxos_kv_client::{ChunkSlotMapClient, GetOutcome, ReadMode};
-use crowdb_protocol::chunk_slot::{ChunkSlot, ChunkSlotBootstrap, ChunkStorageGroup};
+use crowdb_paxos_kv_client::{ChunkHashSlotMapClient, GetOutcome, ReadMode};
+use crowdb_protocol::chunk_hash_slot::{ChunkHashSlot, ChunkHashSlotBootstrap, ChunkStorageGroup};
 use crowdb_protocol::chunkdb::rpc::{Chunk, ChunkState, ChunkType};
 use crowdb_protocol::common::ChunkId;
 use crowdb_protocol::key::{BinaryKey, ChunkTaskKey, FinalizeChunkTaskKey};
 
-#[path = "common/slot_groups.rs"]
-mod slot_groups;
-use slot_groups::{finalize, TestGroups};
+#[path = "common/hash_slot_groups.rs"]
+mod hash_slot_groups;
+use hash_slot_groups::{finalize, TestGroups};
 
 #[tokio::test]
 async fn chunk_task_and_index_commit_together_only_in_selected_group() {
     let test = TestGroups::start().await;
-    let layout = ChunkSlotBootstrap {
+    let layout = ChunkHashSlotBootstrap {
         service_instances: vec![11, 12, 13],
         storage_groups: (1..=3)
             .map(|group_id| ChunkStorageGroup {
@@ -28,7 +28,7 @@ async fn chunk_task_and_index_commit_together_only_in_selected_group() {
             })
             .collect(),
     };
-    let maps = ChunkSlotMapClient::new(Arc::clone(&test.kv));
+    let maps = ChunkHashSlotMapClient::new(Arc::clone(&test.kv));
     maps.initialize_layout(&layout).await.unwrap();
     let map = maps.read_storage().await.unwrap();
     let routes = BindingCache::new();
@@ -38,7 +38,7 @@ async fn chunk_task_and_index_commit_together_only_in_selected_group() {
     let mut covered = std::collections::HashSet::new();
     for low in 0..100 {
         let id = ChunkId { high: 1 << 56, low };
-        let group = map.owner(ChunkSlot::for_chunk(&id)).group_id;
+        let group = map.owner(ChunkHashSlot::for_chunk(&id)).group_id;
         if !covered.insert(group) {
             continue;
         }

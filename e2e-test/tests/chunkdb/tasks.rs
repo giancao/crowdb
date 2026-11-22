@@ -3,7 +3,7 @@
 
 use crowdb_chunkdb::routing::{BindingCache, BindingTable};
 use crowdb_chunkdb::task::TaskStore;
-use crowdb_paxos_kv_client::ChunkSlotMapClient;
+use crowdb_paxos_kv_client::ChunkHashSlotMapClient;
 use crowdb_protocol::chunk_task::{ChunkTaskState, ChunkTaskValue};
 use crowdb_protocol::common::ChunkId;
 use std::sync::Arc;
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 pub(super) async fn store() -> TaskStore {
     let kv = Arc::new(crate::common::hardware::kv_client());
-    let maps = ChunkSlotMapClient::new(Arc::clone(&kv));
+    let maps = ChunkHashSlotMapClient::new(Arc::clone(&kv));
     let bindings = BindingCache::new();
     bindings
         .replace(BindingTable::new(maps.read_storage().await.unwrap()))

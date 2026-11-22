@@ -94,18 +94,18 @@ impl TestRuntimeStack {
             .heartbeat_chunkdb(100, &format!("http://127.0.0.1:{}", rpc.port()))
             .await
             .unwrap();
-        let slots = crowdb_paxos_kv_client::ChunkSlotMapClient::new(cluster.make_crowdb_client());
-        slots
-            .initialize_layout(&crowdb_protocol::chunk_slot::ChunkSlotBootstrap {
+        let hash_slots = crowdb_paxos_kv_client::ChunkHashSlotMapClient::new(cluster.make_crowdb_client());
+        hash_slots
+            .initialize_layout(&crowdb_protocol::chunk_hash_slot::ChunkHashSlotBootstrap {
                 service_instances: vec![100],
-                storage_groups: vec![crowdb_protocol::chunk_slot::ChunkStorageGroup {
+                storage_groups: vec![crowdb_protocol::chunk_hash_slot::ChunkStorageGroup {
                     store_id: 0,
                     group_id: 1,
                 }],
             })
             .await
             .unwrap();
-        slots.initialize_service_epochs().await.unwrap();
+        hash_slots.initialize_service_epochs().await.unwrap();
         let io = ChunkIoClient::connect_with_kv(
             ChunkIoClientConfig {
                 management_seeds: vec![],

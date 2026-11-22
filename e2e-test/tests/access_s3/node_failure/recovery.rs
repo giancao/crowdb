@@ -234,13 +234,14 @@ pub(super) async fn ownership(
             let instances = registry.read_all_diskdb_instances().await.unwrap();
             let owners = hardware.list_owners().await.unwrap();
             let groups = hardware.list_disk_groups().await.unwrap();
-            let slots_recovered = crowdb_protocol::chunk_slot::ChunkSlot::all().all(|slot| {
-                let owners: Vec<_> = snapshot
-                    .iter()
-                    .filter(|binding| binding.slots.contains(slot))
-                    .collect();
-                owners.len() == 1 && owners[0].instance_id != 20000 + failed_node - 1
-            });
+            let hash_slots_recovered =
+                crowdb_protocol::chunk_hash_slot::ChunkHashSlot::all().all(|hash_slot| {
+                    let owners: Vec<_> = snapshot
+                        .iter()
+                        .filter(|binding| binding.hash_slots.contains(hash_slot))
+                        .collect();
+                    owners.len() == 1 && owners[0].instance_id != 20000 + failed_node - 1
+                });
             let disks_recovered = !instances.iter().any(|(id, _)| *id == 10000 + failed_node)
                 && groups
                     .iter()
@@ -258,7 +259,7 @@ pub(super) async fn ownership(
                                 })
                         })
                     });
-            if slots_recovered && disks_recovered {
+            if hash_slots_recovered && disks_recovered {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(200)).await;

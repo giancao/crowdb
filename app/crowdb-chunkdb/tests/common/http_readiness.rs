@@ -3,7 +3,7 @@
 
 use axum::{body::Body, http::Request};
 use crowdb_chunkdb::{range_guard::RangeGuard, readiness::RangeReadiness};
-use crowdb_protocol::chunk_slot::{ChunkSlotBootstrap, ChunkStorageGroup};
+use crowdb_protocol::chunk_hash_slot::{ChunkHashSlotBootstrap, ChunkStorageGroup};
 use std::{
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -71,8 +71,8 @@ impl TestReadiness {
     }
 }
 
-pub fn layout() -> ChunkSlotBootstrap {
-    ChunkSlotBootstrap {
+pub fn layout() -> ChunkHashSlotBootstrap {
+    ChunkHashSlotBootstrap {
         service_instances: vec![1],
         storage_groups: vec![ChunkStorageGroup {
             store_id: 0,

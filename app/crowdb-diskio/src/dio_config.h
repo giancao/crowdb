@@ -87,7 +87,8 @@ struct DioConfig
         (crowdb::common::runtime_root() / "persistent" / "manual" / "diskio" / "log").string();
     uint32_t metrics_interval_secs = 5; // 0 disables metrics logging
 
-    // Parse CLI args. Returns true on success, false on error (msg in err).
+    // Load the file named by the required `--config <path>`, the only
+    // source of configuration. Returns false on error (msg in err).
     static bool parse_args(int argc, char *argv[], DioConfig &out, std::string &err);
 
     // Overlay a TOML file on compiled defaults. Assignment to out is

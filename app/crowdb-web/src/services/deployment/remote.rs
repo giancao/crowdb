@@ -158,7 +158,7 @@ pub(super) async fn configuration(
 ) -> Result<String, Failure> {
     match body.kind {
         Kind::Chunkdb => {
-            super::chunk_slots::prepare(state, body.instance_id).await?;
+            super::chunk_hash_slots::prepare(state, body.instance_id).await?;
             Ok(lifecycle::chunkdb_config(
                 &ChunkdbDeployRequest {
                     local_deployment: body.local(),

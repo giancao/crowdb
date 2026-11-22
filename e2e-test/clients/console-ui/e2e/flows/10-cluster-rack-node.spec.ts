@@ -94,7 +94,7 @@ test.describe('cluster · registry browser', () => {
   // The fixture admits its node and forms no Group 0.
   test('keeps Cluster and unprovisioned Chunk selections free of ownership probes', async ({ page }) => {
     const probes: string[] = [];
-    page.on('request', request => { if (request.url().includes('/api/chunk-slots')) probes.push(request.url()); });
+    page.on('request', request => { if (request.url().includes('/api/chunk-hash-slots')) probes.push(request.url()); });
     await page.goto('/');
     const aside = page.getByRole('complementary', { name: 'Cluster tree sidebar' });
     for (const name of ['datacenter', fixtureRack, `N-${fixtureNode}`]) {
