@@ -39,12 +39,10 @@ fn body() -> Value {
 }
 
 #[tokio::test]
-async fn invalid_stream_geometry_is_rejected_before_execution() {
-    for bytes in [0, 1024 * 1024 - 1, 256 * 1024 * 1024 + 1] {
-        let mut request = body();
-        request["stream_chunk_capacity_bytes"] = json!(bytes);
-        let (status, message) = submit(request).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(message.contains("Stream chunk capacity"));
-    }
+async fn stream_chunk_capacity_is_not_a_deploy_parameter() {
+    let mut request = body();
+    request["stream_chunk_capacity_bytes"] = json!(16 * 1024 * 1024);
+    let (status, message) = submit(request).await;
+    assert!(status.is_client_error(), "{status}: {message}");
+    assert!(message.contains("stream_chunk_capacity_bytes"), "{message}");
 }

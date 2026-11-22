@@ -10,6 +10,30 @@ use crowdb_protocol::key::{ChunkSlotMapHeadKey, TextKey};
 use std::collections::HashMap;
 
 impl ChunkSlotMapClient {
+    /// Initialize the layout together with its per-slot epochs, or accept the
+    /// assignment the cluster already serves. Publishing epochs advances the
+    /// service map, and the monitor moves slots afterwards, so an initialized
+    /// cluster no longer matches the bootstrap and is not compared with it.
+    ///
+    /// # Errors
+    /// Returns validation, availability or publication errors.
+    pub async fn initialize_dynamic_layout(
+        &self,
+        bootstrap: &crowdb_protocol::chunk_slot::ChunkSlotBootstrap,
+    ) -> Result<()> {
+        if self.read_dynamic_service_snapshot().await?.is_some() {
+            return Ok(());
+        }
+        if let Err(error) = self.initialize_layout(bootstrap).await {
+            // Another initializer published its epochs between the two reads.
+            return match self.read_dynamic_service_snapshot().await {
+                Ok(Some(_)) => Ok(()),
+                _ => Err(error),
+            };
+        }
+        self.initialize_service_epochs().await
+    }
+
     /// Explicitly initialize dynamic epochs before the deployment begins serving.
     ///
     /// # Errors

@@ -17,10 +17,7 @@ fn node_catalog_has_no_prescribed_members_media_or_rendered_service_configuratio
     let profile = catalog();
     profile.validate_node_catalog().unwrap();
     assert!(profile.nodes.is_empty() && profile.groups.is_empty() && profile.disks.is_empty());
-    assert!(profile
-        .services
-        .iter()
-        .all(|service| service.args.is_empty() && service.config_template.is_none()));
+    assert!(profile.services.iter().all(|service| service.args.is_empty()));
     let web = profile
         .services
         .iter()

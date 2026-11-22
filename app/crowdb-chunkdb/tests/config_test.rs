@@ -59,12 +59,79 @@ fn ownership_monitor_tick_is_bounded_by_the_suspect_threshold() {
         .validate()
         .expect("the tick does not follow the keep-alive interval");
     assert_eq!(config.server.ownership_monitor_tick_ms, 1_000);
-    for tick in [0, 10_001] {
+    for tick in [0, 20_001] {
         config.server.ownership_monitor_tick_ms = tick;
         assert!(config.validate().is_err(), "{tick}");
     }
+    config.server.ownership_monitor_tick_ms = 20_000;
+    config.validate().unwrap();
+    config.server.keepalive_interval_secs = 1;
+    config.server.ownership_suspect_after_secs = 10;
+    config.server.ownership_dead_after_secs = 15;
+    assert!(
+        config.validate().is_err(),
+        "a twenty-second tick with a ten-second suspect threshold"
+    );
     config.server.ownership_monitor_tick_ms = 10_000;
     config.validate().unwrap();
+}
+
+/// The thresholds are set for a ten-second heartbeat: a live owner whose
+/// heartbeat a Group 0 election delayed is not suspect, and the monitor reads
+/// what the configuration says.
+#[test]
+fn ownership_thresholds_cover_a_delayed_heartbeat_and_reach_the_monitor() {
+    let mut config = ChunkdbConfig::default();
+    assert_eq!(config.server.keepalive_interval_secs, 10);
+    assert_eq!(config.server.ownership_suspect_after_secs, 20);
+    assert_eq!(config.server.ownership_dead_after_secs, 30);
+    config.validate().unwrap();
+    let descriptor = config.ownership_monitor_descriptor();
+    descriptor.validate().unwrap();
+    assert_eq!(descriptor.driver_version, 3);
+    assert_eq!(
+        descriptor.failure_policy,
+        crowdb_protocol::chunk_kv::DomainFailurePolicy::AutomaticSharedStorage
+    );
+    assert_eq!(descriptor.heartbeat_interval_ms, 1_000);
+    assert_eq!(descriptor.suspect_after_ms, 20_000);
+    assert_eq!(descriptor.dead_after_ms, 30_000);
+    assert_eq!(descriptor.lease_duration_ms, 35_000);
+
+    config.server.keepalive_interval_secs = 1;
+    config.server.ownership_suspect_after_secs = 10;
+    config.server.ownership_dead_after_secs = 15;
+    config.validate().unwrap();
+    let descriptor = config.ownership_monitor_descriptor();
+    descriptor.validate().unwrap();
+    assert_eq!(
+        (
+            descriptor.suspect_after_ms,
+            descriptor.dead_after_ms,
+            descriptor.lease_duration_ms
+        ),
+        (10_000, 15_000, 20_000)
+    );
+
+    // One heartbeat that was not written is retried before the owner is suspect.
+    config.server.ownership_suspect_after_secs = 2;
+    assert!(config.validate().is_err());
+    config.server.ownership_suspect_after_secs = 3;
+    config.validate().unwrap();
+    config.server.ownership_dead_after_secs = 2;
+    assert!(config.validate().is_err());
+    // A disabled keep-alive leaves only the order of the two thresholds.
+    config.server.keepalive_interval_secs = 0;
+    config.server.ownership_suspect_after_secs = 1;
+    config.server.ownership_dead_after_secs = 1;
+    config.validate().unwrap();
+}
+
+/// A refresh is how `ChunkDB` learns that a `DiskIO` stopped heartbeating, so it
+/// runs well inside the registration TTL.
+#[test]
+fn topology_refreshes_every_second_by_default() {
+    assert_eq!(ChunkdbConfig::default().topology.refresh_interval_secs, 1);
 }
 
 #[test]
@@ -80,17 +147,6 @@ fn tracked_config_file_loads_and_validates() {
         FailureDomainPriority::RackFirst
     );
     assert!(!config.placement.allow_degraded_failure_domains);
-}
-
-#[test]
-fn container_declares_release_supported_local_deployment() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../container/single-node-container/templates/chunkdb.toml");
-    let config = crowdb_common::config::load_from_file::<ChunkdbConfig>(&path).unwrap();
-    assert_eq!(config.deployment.mode, DeploymentMode::Local);
-    assert_eq!(config.deployment.max_node_failures, 0);
-    assert_eq!(config.placement.mode, PlacementMode::UnsafeColocated);
-    assert_eq!(config.conversion_io.rpc_workers, 1);
 }
 
 #[test]

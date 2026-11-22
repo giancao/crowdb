@@ -48,9 +48,6 @@ impl Default for DeploymentConfig {
 /// Top-level configuration for a chunkdb instance.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChunkdbConfig {
-    /// Explicit service ownership policy; existing deployments remain fixed.
-    #[serde(default)]
-    pub service_ownership: ServiceOwnershipPolicy,
     /// Optional explicit initialization; omitted on restart of an initialized cluster.
     #[serde(default)]
     pub slot_bootstrap: Option<crowdb_protocol::chunk_slot::ChunkSlotBootstrap>,
@@ -76,14 +73,6 @@ pub struct ChunkdbConfig {
     pub reservation: ReservationConfig,
     #[serde(default)]
     pub conversion_io: ConversionIoConfig,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ServiceOwnershipPolicy {
-    #[default]
-    Fixed,
-    Dynamic,
 }
 
 /// DiskIO transport used by background conversion and repair.
@@ -117,6 +106,32 @@ pub struct PlacementConfig {
     pub allow_degraded_failure_domains: bool,
     /// Failure-domain ordering for new strips and policy-less replacements.
     pub failure_domain_priority: FailureDomainPriority,
+}
+
+impl ChunkdbConfig {
+    /// The domain monitor this instance asks Group 0 to run for `ChunkDB`
+    /// slot ownership. Every instance of a cluster must describe the same
+    /// monitor.
+    #[must_use]
+    pub fn ownership_monitor_descriptor(&self) -> crowdb_protocol::chunk_kv::DomainMonitorDescriptor {
+        use crowdb_protocol::chunk_kv::{DomainFailurePolicy, DomainMonitorDescriptor};
+        let dead_after_ms = u64::from(self.server.ownership_dead_after_secs) * 1_000;
+        DomainMonitorDescriptor {
+            domain: "chunkdb".into(),
+            service_registry_name: "chunkdb".into(),
+            driver_version: 3,
+            capability_version: 1,
+            heartbeat_interval_ms: self.server.ownership_monitor_tick_ms,
+            suspect_after_ms: u64::from(self.server.ownership_suspect_after_secs) * 1_000,
+            dead_after_ms,
+            lease_duration_ms: dead_after_ms + 5_000,
+            max_clock_skew_ms: 1_000,
+            self_fence_margin_ms: 1_000,
+            failure_policy: DomainFailurePolicy::AutomaticSharedStorage,
+            balance_policy: "dynamic-service-slots-v1".into(),
+            chunk_kv_range_balance: None,
+        }
+    }
 }
 
 impl BaseConfig for ChunkdbConfig {
@@ -171,20 +186,7 @@ impl BaseConfig for ChunkdbConfig {
         if self.topology.refresh_interval_secs == 0 {
             return Err("topology.refresh_interval_secs must be > 0".into());
         }
-        if self.server.keepalive_interval_secs != 0
-            && (self.server.keepalive_retry_interval_secs == 0
-                || u64::from(self.server.keepalive_ttl_secs)
-                    <= u64::from(self.server.keepalive_interval_secs)
-                        + u64::from(self.server.keepalive_retry_interval_secs))
-        {
-            return Err(
-                "server.keepalive_ttl_secs must exceed keepalive_interval_secs + a positive keepalive_retry_interval_secs"
-                    .into(),
-            );
-        }
-        if self.server.ownership_monitor_tick_ms == 0 || self.server.ownership_monitor_tick_ms > 10_000 {
-            return Err("server.ownership_monitor_tick_ms must be in 1..=10000".into());
-        }
+        self.server.validate_timing()?;
         if self.server.kv_pool_size == 0
             || self.server.kv_rpc_workers == 0
             || self.server.diskdb_pool_size == 0
@@ -461,10 +463,64 @@ pub struct ServerConfig {
     /// Tick of the `ChunkDB` domain monitor under dynamic service ownership,
     /// in milliseconds. The monitor moves at most 64 slots a tick: the slots
     /// of an owner that stopped move after its dead threshold plus one tick
-    /// for every 64 of them. Must not exceed the ten-second suspect
-    /// threshold of the monitor. Default: 1000.
+    /// for every 64 of them. Must not exceed `ownership_suspect_after_secs`.
+    /// Default: 1000.
     #[serde(default = "default_ownership_monitor_tick_ms")]
     pub ownership_monitor_tick_ms: u64,
+    /// Seconds without a heartbeat after which the domain monitor gives this
+    /// instance no further slots. Must exceed `keepalive_interval_secs +
+    /// keepalive_retry_interval_secs`. To keep a live instance from becoming
+    /// suspect across a Group 0 election it must also cover the election
+    /// time of Group 0, five seconds with the default lease and election
+    /// timeout; that part depends on the KV servers and is not checked here.
+    /// Every instance of a cluster uses the same value. Default: 20.
+    #[serde(default = "default_ownership_suspect_after_secs")]
+    pub ownership_suspect_after_secs: u32,
+    /// Seconds without a heartbeat after which the domain monitor moves the
+    /// slots of this instance to other instances. Must not be below
+    /// `ownership_suspect_after_secs`. Every instance of a cluster uses the
+    /// same value. Default: 30.
+    #[serde(default = "default_ownership_dead_after_secs")]
+    pub ownership_dead_after_secs: u32,
+}
+
+impl ServerConfig {
+    fn validate_timing(&self) -> Result<(), String> {
+        if self.keepalive_interval_secs != 0
+            && (self.keepalive_retry_interval_secs == 0
+                || u64::from(self.keepalive_ttl_secs)
+                    <= u64::from(self.keepalive_interval_secs)
+                        + u64::from(self.keepalive_retry_interval_secs))
+        {
+            return Err(
+                "server.keepalive_ttl_secs must exceed keepalive_interval_secs + a positive keepalive_retry_interval_secs"
+                    .into(),
+            );
+        }
+        if self.keepalive_interval_secs != 0
+            && u64::from(self.ownership_suspect_after_secs)
+                <= u64::from(self.keepalive_interval_secs) + u64::from(self.keepalive_retry_interval_secs)
+        {
+            return Err(
+                "server.ownership_suspect_after_secs must exceed keepalive_interval_secs + keepalive_retry_interval_secs"
+                    .into(),
+            );
+        }
+        if self.ownership_dead_after_secs < self.ownership_suspect_after_secs {
+            return Err(
+                "server.ownership_dead_after_secs must not be below ownership_suspect_after_secs".into(),
+            );
+        }
+        if self.ownership_monitor_tick_ms == 0
+            || self.ownership_monitor_tick_ms > u64::from(self.ownership_suspect_after_secs) * 1_000
+        {
+            return Err(
+                "server.ownership_monitor_tick_ms must be positive and within ownership_suspect_after_secs"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
 }
 
 const fn default_client_pool_size() -> usize {
@@ -495,6 +551,14 @@ fn default_ownership_monitor_tick_ms() -> u64 {
     1_000
 }
 
+fn default_ownership_suspect_after_secs() -> u32 {
+    20
+}
+
+fn default_ownership_dead_after_secs() -> u32 {
+    30
+}
+
 fn default_rpc_listen_addr() -> String {
     format!("0.0.0.0:{CHUNKDB_RPC_BASE}")
 }
@@ -515,6 +579,8 @@ impl Default for ServerConfig {
             keepalive_retry_interval_secs: default_keepalive_retry_interval_secs(),
             keepalive_ttl_secs: default_keepalive_ttl_secs(),
             ownership_monitor_tick_ms: default_ownership_monitor_tick_ms(),
+            ownership_suspect_after_secs: default_ownership_suspect_after_secs(),
+            ownership_dead_after_secs: default_ownership_dead_after_secs(),
         }
     }
 }
@@ -522,13 +588,17 @@ impl Default for ServerConfig {
 /// Topology cache refresh configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TopologyConfig {
+    /// Seconds between two refreshes of the topology snapshot. A refresh is
+    /// also when the liveness of every `DiskIO` registration is sampled, so
+    /// the interval stays well inside the registration TTL of `DiskIO`.
+    /// Default: 1.
     pub refresh_interval_secs: u32,
 }
 
 impl Default for TopologyConfig {
     fn default() -> Self {
         Self {
-            refresh_interval_secs: 30,
+            refresh_interval_secs: 1,
         }
     }
 }

@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! Explicit local deployment initialization for fixed chunk slot ownership.
+//! Explicit local deployment initialization of chunk hash slot ownership.
 
 use super::{ensure_local_data_group, Error, LocalChunkdbDeployConfig, OpContext, Result};
 use std::sync::Arc;
@@ -30,9 +30,5 @@ pub(super) async fn initialize(ctx: &OpContext, config: &LocalChunkdbDeployConfi
             .collect(),
     };
     let maps = crowdb_paxos_kv_client::ChunkSlotMapClient::new(Arc::clone(ctx.kv_arc()));
-    maps.initialize_layout(&bootstrap).await?;
-    if config.dynamic_ownership {
-        maps.initialize_service_epochs().await?;
-    }
-    Ok(())
+    Ok(maps.initialize_dynamic_layout(&bootstrap).await?)
 }

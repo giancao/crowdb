@@ -12,8 +12,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from fixture import LABEL, Cluster, redact, docker
+from kv_node import arguments as kv_arguments
 from run import capacity
-from allocation import start_node
+from allocation import OVERRIDES, OVERRIDES_TARGET, start_node
 
 
 class Daemon:
@@ -77,6 +78,50 @@ class FixtureTest(unittest.TestCase):
             start_node(cluster, 0, Path(directory), (), "10.20.30.4")
             self.assertIn(("--security-opt", "seccomp=unconfined"),
                           tuple(zip(calls[0], calls[0][1:])))
+
+    def test_a_case_adds_its_service_overrides_to_those_every_node_container_carries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            info = lambda cluster: json.dumps(
+                [{"NetworkSettings": {"Networks": {cluster.run_id: {"IPAddress": "10.20.30.4"}}}}])
+
+            def mounted(cluster):
+                calls = []
+                cluster.command = lambda *args: calls.append(args) or (info(cluster) if args[0] == "inspect" else "created")
+                start_node(cluster, 0, Path(directory), (), "10.20.30.4")
+                return next(value for flag, value in zip(calls[0], calls[0][1:])
+                            if flag == "--mount" and value.endswith(f"target={OVERRIDES_TARGET},readonly"))
+
+            self.assertEqual(mounted(Cluster("image", directory)),
+                             f"type=bind,source={OVERRIDES},target={OVERRIDES_TARGET},readonly")
+            text = "[storage]\nstream_chunk_capacity_bytes = 1048576\n"
+            cluster = Cluster("image", directory, service_overrides=(("chunk-kv", text),))
+            source = cluster.artifacts / "overrides"
+            self.assertEqual(mounted(cluster), f"type=bind,source={source},target={OVERRIDES_TARGET},readonly")
+            self.assertEqual((source / "chunk-kv.toml").read_text(), text)
+            self.assertEqual({path.name: path.read_text() for path in source.iterdir() if path.name != "chunk-kv.toml"},
+                             {path.name: path.read_text() for path in OVERRIDES.iterdir()})
+
+    def test_a_direct_kv_node_takes_its_tunables_from_the_configuration_of_its_case(self):
+        with tempfile.TemporaryDirectory() as directory:
+            text = "[server]\nkeepalive_interval_secs = 1\n"
+            cluster = Cluster("image", directory, wire_replicas=False, kv_config=text)
+            started = []
+
+            def start(*args, **options):
+                started.append((args, options))
+                return "10.20.30.4"
+
+            with patch("fixture.create_network", return_value=None), patch("fixture.start_node", start), \
+                    patch.object(Cluster, "ready"):
+                cluster.start()
+            arguments, options = started[0][0][3], started[0][1]
+            source = cluster.artifacts / "kv.toml"
+            self.assertEqual(source.read_text(), text)
+            self.assertEqual(arguments[arguments.index("--config") + 1], "/opt/crowdb/etc/kv.toml")
+            self.assertEqual(options["mounts"],
+                             (f"type=bind,source={source},target=/opt/crowdb/etc/kv.toml,readonly",))
+            self.assertNotIn("--keepalive-interval", arguments)
+            self.assertNotIn("--config", kv_arguments(Cluster("image", directory), 0, None))
 
     def test_invalid_pid_budget_fails_before_allocating_a_node(self):
         with tempfile.TemporaryDirectory() as directory:

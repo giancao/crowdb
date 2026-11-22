@@ -7,6 +7,8 @@ pub(crate) mod access;
 pub(crate) mod defaults;
 pub(crate) mod dependencies;
 mod deployment;
+#[cfg(feature = "test-util")]
+pub use deployment::generated_configuration_for_tests;
 mod lifecycle;
 pub(crate) mod observation;
 mod operation;

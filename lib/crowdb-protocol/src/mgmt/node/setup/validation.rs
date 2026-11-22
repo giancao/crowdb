@@ -135,13 +135,12 @@ impl NodeSetupChoices {
 }
 
 fn valid_listeners(service: &SetupService, ports: &mut BTreeSet<u16>) -> bool {
-    use SetupServiceKind::{AccessServer, Chunkdb, Diskio};
+    use SetupServiceKind::{AccessServer, Diskio};
     let listeners = &service.listeners;
-    if (service.kind != Chunkdb && listeners.dynamic_ownership.is_some())
-        || (service.kind != AccessServer
-            && (listeners.s3_port.is_some()
-                || listeners.health_port.is_some()
-                || listeners.dataset_port.is_some()))
+    if (service.kind != AccessServer
+        && (listeners.s3_port.is_some()
+            || listeners.health_port.is_some()
+            || listeners.dataset_port.is_some()))
         || (service.kind == AccessServer && listeners.rpc_port.is_some())
         || (service.kind == Diskio && listeners.http_port.is_some())
     {

@@ -18,10 +18,11 @@ use std::{
 #[tokio::test]
 async fn http_readers_share_real_validated_ownership_without_group_zero_work() {
     let groups = slot_groups::TestGroups::start().await;
-    ChunkSlotMapClient::new(Arc::clone(&groups.kv))
-        .initialize_service(&http_readiness::layout().service_map().unwrap())
+    let maps = ChunkSlotMapClient::new(Arc::clone(&groups.kv));
+    maps.initialize_service(&http_readiness::layout().service_map().unwrap())
         .await
         .unwrap();
+    maps.initialize_service_epochs().await.unwrap();
     let guard = Arc::new(RangeGuard::new());
     let readiness = Arc::new(RangeReadiness::new(guard));
     assert_eq!(http_readiness::read(Arc::clone(&readiness)).await, 503);

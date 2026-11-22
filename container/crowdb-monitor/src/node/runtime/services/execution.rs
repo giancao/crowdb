@@ -361,7 +361,6 @@ fn validate(intent: &NodeServiceIntent) -> Result<()> {
     }
     if intent.environment.iter().any(|(name, value)| {
         ![
-            "CROWDB_CHUNKDB_OWNERSHIP_POLICY",
             "CROWDB_S3_PUBLIC_URI",
             "CROWDB_ICEBERG_PUBLIC_URI",
             "CROWDB_DATASET_PUBLIC_URI",

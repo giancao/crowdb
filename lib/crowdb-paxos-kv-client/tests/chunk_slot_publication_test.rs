@@ -18,6 +18,38 @@ use std::{
     time::Duration,
 };
 
+/// A second instance, and a restarted one, start from the same bootstrap after
+/// the first has published epochs and the monitor has moved slots.
+#[tokio::test]
+async fn a_bootstrap_repeated_on_an_initialized_cluster_keeps_the_served_assignment() {
+    let fixture = TestChunkSlotPublication::start().await;
+    let maps = ChunkSlotMapClient::new(Arc::clone(&fixture.kv));
+    let bootstrap = crowdb_protocol::chunk_slot::ChunkSlotBootstrap {
+        service_instances: vec![1, 2],
+        storage_groups: vec![crowdb_protocol::chunk_slot::ChunkStorageGroup {
+            store_id: 0,
+            group_id: 1,
+        }],
+    };
+    assert!(
+        maps.initialize_layout(&bootstrap).await.is_err(),
+        "the plain layout check refuses a map whose epochs were published"
+    );
+    maps.initialize_dynamic_layout(&bootstrap).await.unwrap();
+    let before = maps.read_service_snapshot().await.unwrap();
+    let moved: Vec<_> = ChunkSlot::all()
+        .filter(|slot| before.service().owner(*slot) == 1)
+        .take(8)
+        .map(|slot| (slot, 2))
+        .collect();
+    maps.publish_service_epochs(&before.authority().reassign(&moved).unwrap())
+        .await
+        .unwrap();
+    let served = maps.read_service_snapshot().await.unwrap();
+    maps.initialize_dynamic_layout(&bootstrap).await.unwrap();
+    assert_complete(&maps.read_service_snapshot().await.unwrap(), served.authority());
+}
+
 #[tokio::test]
 async fn ambiguous_publication_does_not_rebase_after_busy_reconciliation() {
     let peer = peer::TestPublicationPeer::start().await;

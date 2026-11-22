@@ -144,6 +144,21 @@ pub struct HeartbeatConfig {
     /// Group 0, five seconds with the default lease and election timeout;
     /// that part depends on the KV servers and is not checked here.
     pub ttl_secs: u32,
+    /// static: seconds without a heartbeat after which the disk-group
+    /// ownership monitor gives this instance no further disk groups
+    /// (default: 20). Must exceed `interval_secs + retry_interval_secs`. To
+    /// keep a live instance from becoming suspect across a Group 0 election
+    /// it must also cover the election time of Group 0, five seconds with
+    /// the default lease and election timeout; that part depends on the KV
+    /// servers and is not checked here. Every instance of a cluster uses the
+    /// same value.
+    pub ownership_suspect_after_secs: u32,
+    /// static: seconds without a heartbeat after which the disk-group
+    /// ownership monitor moves the disk groups of this instance to other
+    /// instances (default: 30). Must not be below
+    /// `ownership_suspect_after_secs`. Every instance of a cluster uses the
+    /// same value.
+    pub ownership_dead_after_secs: u32,
     /// dynamic: missed heartbeats before entering degraded mode (default: 3).
     pub miss_threshold: u32,
     /// dynamic: duration in `TempFailure` before transitioning to
@@ -157,6 +172,8 @@ impl Default for HeartbeatConfig {
             interval_secs: 10,
             retry_interval_secs: 1,
             ttl_secs: 20,
+            ownership_suspect_after_secs: 20,
+            ownership_dead_after_secs: 30,
             miss_threshold: 3,
             temp_failure_timeout_secs: 900,
         }
@@ -493,20 +510,7 @@ pub fn validate(config: &DdbConfig) -> Result<(), String> {
     if config.sync.sync_interval_secs == 0 {
         return Err("sync.sync_interval_secs must be > 0".to_string());
     }
-    if config.heartbeat.interval_secs == 0 {
-        return Err("heartbeat.interval_secs must be > 0".to_string());
-    }
-    if config.heartbeat.retry_interval_secs == 0 {
-        return Err("heartbeat.retry_interval_secs must be > 0".to_string());
-    }
-    if u64::from(config.heartbeat.ttl_secs)
-        <= u64::from(config.heartbeat.interval_secs) + u64::from(config.heartbeat.retry_interval_secs)
-    {
-        return Err(
-            "heartbeat.ttl_secs must exceed heartbeat.interval_secs + heartbeat.retry_interval_secs"
-                .to_string(),
-        );
-    }
+    validate_heartbeat(&config.heartbeat)?;
     if config.heartbeat.miss_threshold == 0 {
         return Err("heartbeat.miss_threshold must be > 0".to_string());
     }
@@ -531,6 +535,38 @@ pub fn validate(config: &DdbConfig) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_heartbeat(heartbeat: &HeartbeatConfig) -> Result<(), String> {
+    if heartbeat.interval_secs == 0 {
+        return Err("heartbeat.interval_secs must be > 0".to_string());
+    }
+    if heartbeat.retry_interval_secs == 0 {
+        return Err("heartbeat.retry_interval_secs must be > 0".to_string());
+    }
+    if u64::from(heartbeat.ttl_secs)
+        <= u64::from(heartbeat.interval_secs) + u64::from(heartbeat.retry_interval_secs)
+    {
+        return Err(
+            "heartbeat.ttl_secs must exceed heartbeat.interval_secs + heartbeat.retry_interval_secs"
+                .to_string(),
+        );
+    }
+    if u64::from(heartbeat.ownership_suspect_after_secs)
+        <= u64::from(heartbeat.interval_secs) + u64::from(heartbeat.retry_interval_secs)
+    {
+        return Err(
+            "heartbeat.ownership_suspect_after_secs must exceed heartbeat.interval_secs + heartbeat.retry_interval_secs"
+                .to_string(),
+        );
+    }
+    if heartbeat.ownership_dead_after_secs < heartbeat.ownership_suspect_after_secs {
+        return Err(
+            "heartbeat.ownership_dead_after_secs must not be below heartbeat.ownership_suspect_after_secs"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 fn is_power_of_two(n: u32) -> bool {
     n > 0 && n.is_power_of_two()
 }
@@ -541,15 +577,16 @@ impl DdbConfig {
     #[must_use]
     pub fn ownership_monitor_descriptor(&self) -> crowdb_protocol::chunk_kv::DomainMonitorDescriptor {
         use crowdb_protocol::chunk_kv::{DomainFailurePolicy, DomainMonitorDescriptor};
+        let dead_after_ms = u64::from(self.heartbeat.ownership_dead_after_secs) * 1_000;
         DomainMonitorDescriptor {
             domain: "diskdb-ownership".into(),
             service_registry_name: "diskdb".into(),
             driver_version: 1,
             capability_version: 1,
             heartbeat_interval_ms: u64::from(self.heartbeat.interval_secs.min(5)) * 1_000,
-            suspect_after_ms: 10_000,
-            dead_after_ms: 15_000,
-            lease_duration_ms: 20_000,
+            suspect_after_ms: u64::from(self.heartbeat.ownership_suspect_after_secs) * 1_000,
+            dead_after_ms,
+            lease_duration_ms: dead_after_ms + 5_000,
             max_clock_skew_ms: 1_000,
             self_fence_margin_ms: 1_000,
             failure_policy: DomainFailurePolicy::AutomaticSharedStorage,

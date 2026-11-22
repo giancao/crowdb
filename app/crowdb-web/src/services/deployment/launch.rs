@@ -18,13 +18,11 @@ pub(super) async fn chunk_kv_config(
         "rpc_advertise_addr":format!("{}:{}",node.host,body.rpc_port.unwrap()),
         "http_listen_addr":format!("{}:{}",node.host,body.http_port.unwrap()),
         "http_advertise_addr":format!("{}:{}",node.host,body.http_port.unwrap()),
-        "group0_mgmt_seeds":seeds, "storage":{"metadata_store_id":store,"stream_mirror_copies":if body.local() {body.local_copies()} else {2}},
+        "group0_mgmt_seeds":seeds, "storage":{"metadata_store_id":store},
     });
     if body.local() {
+        config["storage"]["stream_mirror_copies"] = json!(body.local_copies());
         config["storage"]["tree_strip_capacity_bytes"] = json!(1024 * 1024);
-    }
-    if let Some(bytes) = body.stream_chunk_capacity_bytes {
-        config["storage"]["stream_chunk_capacity_bytes"] = json!(bytes);
     }
     if let Some(group) = body.bootstrap_group_id {
         let client = crowdb_paxos_kv_client::PaxosKvClient::new(crowdb_paxos_kv_client::ClientConfig::new(
@@ -59,7 +57,7 @@ pub(super) fn access_config(body: &Deploy, seeds: &[String], node: &NodeEntry) -
         "iceberg":{"listen":format!("{}:{}",node.host,body.http_port.unwrap())},
     });
     if let Some(port) = body.dataset_port {
-        config["dataset"] = json!({"listen":format!("{}:{port}",node.host),"request_timeout_seconds":60});
+        config["dataset"] = json!({"listen":format!("{}:{port}",node.host)});
     }
     if body.local() {
         config["deployment"] = json!({"mode":"local","max_node_failures":0});

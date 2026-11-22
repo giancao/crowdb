@@ -99,7 +99,6 @@ impl TestSetup {
         LocalChunkdbDeployConfig {
             instance_count: self.chunkdb_instances,
             storage_groups: vec![1, 2, 3],
-            dynamic_ownership: false,
             allow_unsafe_ec: false,
             rpc_workers: self.rpc_workers,
             diskio_rpc_workers: self.diskio_rpc_workers,

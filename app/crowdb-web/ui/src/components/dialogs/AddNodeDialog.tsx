@@ -130,10 +130,6 @@ export function AddNodeDialog({ isOpen, onClose, racks, defaultRackId,
             onToggle={() => setSelected(current => current.includes(kind) ? current.filter(value => value !== kind) : [...current, kind])}
             onChange={(field, value) => setPorts(current => ({ ...current, [kind]: { ...current[kind], [field]: value } }))} />)}
         </ul>
-        {selected.includes('chunkdb') && <label className="tw-flex tw-gap-2 tw-text-sm"><input type="checkbox"
-          checked={ports.chunkdb?.dynamic_ownership ?? false}
-          disabled={defaults.values?.chunkdb?.dynamic_ownership != null}
-          onChange={event => setPorts(current => ({ ...current, chunkdb: { ...current.chunkdb, dynamic_ownership: event.target.checked } }))} />Automatically redistribute ChunkDB slots</label>}
 
       </fieldset>
     </div>

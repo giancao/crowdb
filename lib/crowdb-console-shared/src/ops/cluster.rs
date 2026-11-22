@@ -405,7 +405,6 @@ pub struct LocalChunkdbDeploySummary {
 pub struct LocalChunkdbDeployConfig {
     pub instance_count: usize,
     pub storage_groups: Vec<u64>,
-    pub dynamic_ownership: bool,
     pub allow_unsafe_ec: bool,
     pub rpc_workers: Option<u32>,
     pub diskio_rpc_workers: Option<u32>,
@@ -725,7 +724,6 @@ pub async fn local_deploy_chunkdb(
                 .join(&server_id);
             let request = ChunkdbDeployRequest {
                 local_deployment: false,
-                dynamic_ownership: config.dynamic_ownership,
                 server_id: server_id.clone(),
                 instance_id,
                 http_port: http_ports[index],

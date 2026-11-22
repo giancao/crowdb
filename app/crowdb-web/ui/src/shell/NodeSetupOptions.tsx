@@ -20,7 +20,7 @@ export function NodeSetupOptions({ choices, inventory, disabled, onChange }: Pro
   const storage = choices.storage;
   const supplied = discoveredStorage(inventory);
   const updateService = (index: number, change: Partial<SetupService>) => onChange({ ...choices, services: choices.services.map((service, position) => position === index ? { ...service, ...change } : service) });
-  const updateListener = (index: number, field: keyof SetupListeners, value: number | boolean | undefined) => updateService(index, { listeners: { ...choices.services[index].listeners, [field]: value } });
+  const updateListener = (index: number, field: keyof SetupListeners, value: number | undefined) => updateService(index, { listeners: { ...choices.services[index].listeners, [field]: value } });
   return <fieldset disabled={disabled} className="tw-space-y-4">
     <section aria-label="Node service choices" className="tw-space-y-2">
       <h3 className="tw-font-semibold">Services</h3>
@@ -31,10 +31,6 @@ export function NodeSetupOptions({ choices, inventory, disabled, onChange }: Pro
         <fieldset disabled={!service.enabled} className="tw-space-y-2">{listeners(service).map(field => <Input key={field} label={`${serviceLabels[service.kind]} ${field.replace('_port', '').toUpperCase()} port`}
           inputMode="numeric" placeholder="Automatic" value={Number.isNaN(service.listeners[field]) ? '' : service.listeners[field] ?? ''}
           onChange={event => updateListener(index, field, event.target.value === '' ? undefined : Number(event.target.value))} />)}
-          {service.kind === 'chunkdb' && <Select label="ChunkDB ownership policy" value={service.listeners.dynamic_ownership == null ? 'default' : String(service.listeners.dynamic_ownership)}
-            onChange={event => updateListener(index, 'dynamic_ownership', event.target.value === 'default' ? undefined : event.target.value === 'true')}>
-            <option value="default">Cluster default</option><option value="false">Fixed</option><option value="true">Dynamic</option>
-          </Select>}
         </fieldset>
       </div>)}</div>
     </section>

@@ -128,7 +128,6 @@ pub use chunkdb::chunkdb_config;
 #[derive(Debug, Clone)]
 pub struct ChunkdbDeployRequest {
     pub local_deployment: bool,
-    pub dynamic_ownership: bool,
     pub server_id: String,
     pub instance_id: u64,
     pub http_port: u16,
@@ -1245,10 +1244,7 @@ pub async fn deploy_chunkdb_local(
             program: launch_binary.to_string_lossy().into_owned(),
             args: chunkdb_launch_args(req, &config_path, &log_dir),
             workdir: workspace_dir.to_string_lossy().into_owned(),
-            env: std::collections::BTreeMap::from([(
-                "CROWDB_CHUNKDB_OWNERSHIP_POLICY".into(),
-                if req.dynamic_ownership { "dynamic" } else { "fixed" }.into(),
-            )]),
+            env: std::collections::BTreeMap::default(),
             readiness_url: Some(management),
         },
     })

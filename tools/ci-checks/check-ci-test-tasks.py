@@ -122,7 +122,7 @@ def main() -> int:
         return 1
 
     manual_tasks = {
-        "docker-preview.yml": {("default", "test-single-node-container")},
+        "docker-preview.yml": {("default", "test-oci-image-acceptance")},
     }
     for workflow, tasks in manual_tasks.items():
         manual_reachable = graph.reachable((workflows / workflow).read_text())

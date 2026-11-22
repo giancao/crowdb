@@ -43,7 +43,7 @@ Playwright uses an installed system browser; do not install one locally. See [pi
 Container acceptance is a separate Linux amd64 gate requiring Docker:
 
 ```sh
-pixi run test-single-node-container
+pixi run test-oci-image-acceptance
 ```
 
 ## Before writing code

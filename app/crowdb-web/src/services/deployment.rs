@@ -52,8 +52,6 @@ impl Kind {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Deploy {
-    #[serde(default)]
-    dynamic_ownership: bool,
     kind: Kind,
     #[serde(deserialize_with = "deserialize_id")]
     instance_id: u64,
@@ -74,8 +72,6 @@ pub(super) struct Deploy {
     #[serde(default)]
     bootstrap_group_id: Option<u64>,
     #[serde(default)]
-    stream_chunk_capacity_bytes: Option<u64>,
-    #[serde(default)]
     local_deployment: Option<bool>,
     #[serde(default)]
     local_mirror_copies: Option<u32>,
@@ -87,6 +83,26 @@ impl Deploy {
     }
     fn local_copies(&self) -> u32 {
         self.local_mirror_copies.unwrap_or(1)
+    }
+}
+
+/// The configuration a deploy request for Chunk-KV or the access server commits.
+///
+/// # Panics
+/// Panics on a request of another kind and on one its generator rejects.
+#[cfg(feature = "test-util")]
+pub async fn generated_configuration_for_tests(
+    request: Value,
+    seeds: &[String],
+    node: &crowdb_console_shared::config::NodeEntry,
+) -> Value {
+    let body: Deploy = serde_json::from_value(request).unwrap();
+    match body.kind {
+        Kind::ChunkKv => launch::chunk_kv_config(&body, seeds, node)
+            .await
+            .unwrap_or_else(|_| panic!("the Chunk-KV request is rejected")),
+        Kind::AccessServer => launch::access_config(&body, seeds, node),
+        Kind::Chunkdb | Kind::Diskio => panic!("the kind is generated elsewhere"),
     }
 }
 
@@ -156,17 +172,9 @@ fn validate(body: &Deploy) -> Result<(), Failure> {
     if body.bootstrap_group_id == Some(0) {
         return Err(err_400("Partition journal metadata must use a non-system group"));
     }
-    if body
-        .stream_chunk_capacity_bytes
-        .is_some_and(|bytes| !(1024 * 1024..=256 * 1024 * 1024).contains(&bytes))
-    {
-        return Err(err_400("Stream chunk capacity must be between 1 MiB and 256 MiB"));
-    }
     if (!matches!(body.kind, Kind::Diskio) && body.disk_group_id.is_some())
         || (!matches!(body.kind, Kind::ChunkKv)
-            && (body.metadata_store_id.is_some()
-                || body.bootstrap_group_id.is_some()
-                || body.stream_chunk_capacity_bytes.is_some()))
+            && (body.metadata_store_id.is_some() || body.bootstrap_group_id.is_some()))
         || (!matches!(body.kind, Kind::AccessServer) && body.s3_port.is_some())
         || (!matches!(body.kind, Kind::AccessServer) && body.dataset_port.is_some())
         || (!matches!(body.kind, Kind::AccessServer) && body.health_port.is_some())

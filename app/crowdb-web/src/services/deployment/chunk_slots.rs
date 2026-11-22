@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! Initialize a fixed layout once for the configured local deployment plan.
+//! Initialize the chunk hash slot layout once for the configured deployment plan.
 
 use crate::{
     error::{err_409, err_502},
@@ -14,7 +14,7 @@ use crowdb_protocol::{
     key::{ChunkSlotMapHeadKey, TextKey},
 };
 
-pub(super) async fn prepare(state: &AppState, instance_id: u64, dynamic: bool) -> Result<(), Failure> {
+pub(super) async fn prepare(state: &AppState, instance_id: u64) -> Result<(), Failure> {
     state
         .op_context()
         .await
@@ -34,17 +34,10 @@ pub(super) async fn prepare(state: &AppState, instance_id: u64, dynamic: bool) -
         maps.read_storage()
             .await
             .map_err(|error| err_502(error.to_string()))?;
-        if dynamic
-            != maps
-                .read_dynamic_service_snapshot()
-                .await
-                .map_err(|error| err_502(error.to_string()))?
-                .is_some()
-        {
-            return Err(err_409(
-                "ChunkDB ownership policy differs from the initialized cluster",
-            ));
-        }
+        maps.read_dynamic_service_snapshot()
+            .await
+            .map_err(|error| err_502(error.to_string()))?
+            .ok_or_else(|| err_409("ChunkDB hash slots were initialized without ownership epochs"))?;
         return Ok(());
     }
     let sysmd = CrowdbSysmdClient::from_shared(kv);
@@ -97,16 +90,10 @@ pub(super) async fn prepare(state: &AppState, instance_id: u64, dynamic: bool) -
         next += 1;
     }
     instances.sort_unstable();
-    maps.initialize_layout(&ChunkSlotBootstrap {
+    maps.initialize_dynamic_layout(&ChunkSlotBootstrap {
         service_instances: instances,
         storage_groups: vec![storage],
     })
     .await
-    .map_err(|error| err_502(format!("Chunk slot initialization: {error}")))?;
-    if dynamic {
-        maps.initialize_service_epochs()
-            .await
-            .map_err(|error| err_502(error.to_string()))?;
-    }
-    Ok(())
+    .map_err(|error| err_502(format!("Chunk hash slot initialization: {error}")))
 }

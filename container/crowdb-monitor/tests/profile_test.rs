@@ -15,7 +15,6 @@ iceberg_catalog = "test"
 [paths]
 install_root = "/opt/crowdb"
 bin_root = "/opt/crowdb/bin"
-template_root = "/opt/crowdb/etc/templates"
 data_root = "/opt/crowdb/data"
 run_root = "/opt/crowdb/run"
 log_root = "/opt/crowdb/data/log"
@@ -63,7 +62,6 @@ id = "kv"
 program = "/opt/crowdb/bin/crowdb-paxos-kv-server"
 args = []
 dependencies = []
-config_template = "/opt/crowdb/etc/templates/kv.toml"
 [services.probe]
 kind = "http"
 target = "http://127.0.0.1:10000/health"
@@ -79,7 +77,6 @@ id = "web"
 program = "/opt/crowdb/bin/crowdb-web"
 args = []
 dependencies = ["kv"]
-config_template = "/opt/crowdb/etc/templates/crowdb-web.toml"
 [services.probe]
 kind = "http"
 target = "http://127.0.0.1:14000/healthz"

@@ -13,7 +13,6 @@ iceberg_catalog = "default"
 [paths]
 install_root = "/opt/crowdb"
 bin_root = "/opt/crowdb/bin"
-template_root = "/opt/crowdb/etc/templates"
 data_root = "/opt/crowdb/data"
 run_root = "/opt/crowdb/run"
 log_root = "/opt/crowdb/data/log"

@@ -32,8 +32,7 @@ pub fn chunkdb_config(req: &ChunkdbDeployRequest, node: &NodeEntry) -> String {
         ""
     };
     let mut configuration = format!(
-        "service_ownership = \"{}\"\n\n[deployment]\nmode = \"{}\"\n{}\n[server]\nhttp_listen_addr = \"{}:{}\"\nrpc_listen_addr = \"{}:{}\"\ninstance_id = \"{}\"\nkv_server_mgmt_seeds = [{}]\nkeepalive_interval_secs = 1\n",
-        if req.dynamic_ownership { "dynamic" } else { "fixed" },
+        "[deployment]\nmode = \"{}\"\n{}\n[server]\nhttp_listen_addr = \"{}:{}\"\nrpc_listen_addr = \"{}:{}\"\ninstance_id = \"{}\"\nkv_server_mgmt_seeds = [{}]\n",
         deployment_mode,
         deployment_budget,
         node.host,
@@ -54,7 +53,7 @@ pub fn chunkdb_config(req: &ChunkdbDeployRequest, node: &NodeEntry) -> String {
     );
     write!(
         configuration,
-        "\n[topology]\nrefresh_interval_secs = 1\n\n[placement]\nmode = \"{}\"\nallow_unsafe_ec = {}\nallow_degraded_failure_domains = {}\n",
+        "\n[placement]\nmode = \"{}\"\nallow_unsafe_ec = {}\nallow_degraded_failure_domains = {}\n",
         placement_mode,
         req.allow_unsafe_ec && !req.local_deployment,
         req.allow_unsafe_ec || req.local_deployment,

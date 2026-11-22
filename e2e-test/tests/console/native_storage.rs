@@ -13,22 +13,18 @@ use std::{collections::BTreeSet, time::Duration};
 mod media;
 
 pub(super) async fn start(context: &TestNativeContext) {
-    start_with_geometry(context, None).await;
-}
-
-pub(super) async fn start_with_geometry(context: &TestNativeContext, geometry: Option<u64>) {
-    start_through(context, geometry, "access-server").await;
+    start_through(context, "access-server").await;
 }
 
 pub(super) async fn start_prerequisites(context: &TestNativeContext) {
-    start_through(context, None, "chunkdb").await;
+    start_through(context, "chunkdb").await;
 }
 
 pub(super) async fn start_chunk_kv(context: &TestNativeContext) {
-    start_through(context, None, "chunk-kv").await;
+    start_through(context, "chunk-kv").await;
 }
 
-async fn start_through(context: &TestNativeContext, geometry: Option<u64>, last: &str) {
+async fn start_through(context: &TestNativeContext, last: &str) {
     start_diskdb(context, [128 * 1024; 3]).await;
     for (kind, http, rpc) in [
         ("diskio", None, Some(7200)),
@@ -53,7 +49,7 @@ async fn start_through(context: &TestNativeContext, geometry: Option<u64>, last:
             .expect("live DiskIO ownership before ChunkDB");
         }
         for node in 1..=3 {
-            deploy(context, node, kind, http, rpc, geometry).await;
+            deploy(context, node, kind, http, rpc).await;
             match kind {
                 "chunkdb" => ready(context, node, 7300, "/ready").await,
                 "chunk-kv" => ready(context, node, 7400, "/ready").await,
@@ -187,14 +183,7 @@ async fn wait_diskdb(context: &TestNativeContext) {
     .expect("actual loaded DiskDB groups are published before consumers");
 }
 
-async fn deploy(
-    context: &TestNativeContext,
-    node: usize,
-    kind: &str,
-    http: Option<u16>,
-    rpc: Option<u16>,
-    geometry: Option<u64>,
-) {
+async fn deploy(context: &TestNativeContext, node: usize, kind: &str, http: Option<u16>, rpc: Option<u16>) {
     let mut body = context
         .api(
             Method::GET,
@@ -218,9 +207,6 @@ async fn deploy(
         "chunk-kv" => {
             body["metadata_store_id"] = json!(0);
             body["bootstrap_group_id"] = json!(2);
-            if let Some(bytes) = geometry {
-                body["stream_chunk_capacity_bytes"] = json!(bytes);
-            }
         }
         "access-server" => {
             body["s3_port"] = json!(9001);

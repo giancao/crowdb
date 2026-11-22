@@ -159,7 +159,7 @@ pub(super) async fn configuration(
 ) -> Result<String, Failure> {
     match body.kind {
         Kind::Chunkdb => {
-            super::chunk_slots::prepare(state, body.instance_id, body.dynamic_ownership).await?;
+            super::chunk_slots::prepare(state, body.instance_id).await?;
             Ok(lifecycle::chunkdb_config(
                 &ChunkdbDeployRequest {
                     local_deployment: body.local(),
@@ -169,7 +169,6 @@ pub(super) async fn configuration(
                     rpc_port: body.rpc_port.unwrap(),
                     kv_server_mgmt_seeds: seeds.to_vec(),
                     allow_unsafe_ec: false,
-                    dynamic_ownership: body.dynamic_ownership,
                     rpc_workers: None,
                     kv_connections: None,
                     kv_client_rpc_workers: None,
@@ -232,17 +231,6 @@ pub(super) fn owned_environment(
 
 pub(super) fn environment(body: &Deploy, node: &NodeEntry) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
-    if matches!(body.kind, Kind::Chunkdb) {
-        env.insert(
-            "CROWDB_CHUNKDB_OWNERSHIP_POLICY".into(),
-            if body.dynamic_ownership {
-                "dynamic"
-            } else {
-                "fixed"
-            }
-            .into(),
-        );
-    }
     if matches!(body.kind, Kind::AccessServer) {
         env.insert(
             "CROWDB_ICEBERG_PUBLIC_URI".into(),

@@ -74,7 +74,6 @@ fn parse_root_cli_option() {
     assert_eq!(cli.root, std::path::PathBuf::from("/data/N-1"));
     // --config is now optional.
     assert!(cli.config.is_none());
-    assert_eq!(cli.binding_monitor_interval, 1);
     assert_eq!(cli.kv_backend, "block");
     assert_eq!(cli.wal_backend, "block-device");
     assert!(!cli.no_fsync);
@@ -89,6 +88,60 @@ fn parse_root_is_required() {
     // Omitting --root should fail (clap rejects the invocation).
     let result = Cli::try_parse_from(["crowdb-paxos-kv-server", "--management-port", "10000"]);
     assert!(result.is_err());
+}
+
+#[test]
+fn registration_and_monitor_timing_is_set_in_the_configuration_file_and_by_no_argument() {
+    let timing = |config: &PaxosKvConfig| {
+        (
+            config.server.keepalive_interval_secs,
+            config.server.keepalive_retry_interval_secs,
+            config.server.keepalive_ttl_secs,
+            config.server.binding_monitor_interval_secs,
+        )
+    };
+    assert_eq!(timing(&PaxosKvConfig::default()), (10, 1, 20, 1));
+    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("registration-timing-config");
+    let path = root.path().join("server.toml");
+    std::fs::write(
+        &path,
+        "[server]\nkeepalive_interval_secs = 2\nkeepalive_ttl_secs = 10\n",
+    )
+    .unwrap();
+    assert_eq!(
+        timing(&PaxosKvConfig::load_from_file(&path).unwrap()),
+        (2, 1, 10, 1)
+    );
+    for argument in [
+        "--keepalive-interval",
+        "--keepalive-retry-interval",
+        "--keepalive-ttl",
+        "--binding-monitor-interval",
+    ] {
+        assert!(
+            Cli::try_parse_from(["crowdb-paxos-kv-server", "--root", "/data/N-1", argument, "1"]).is_err(),
+            "{argument} is no longer an argument"
+        );
+    }
+}
+
+#[test]
+fn a_misspelled_configuration_key_is_reported_and_the_server_runs_on_its_other_settings() {
+    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("misspelled-config-key");
+    let path = root.path().join("server.toml");
+    std::fs::write(
+        &path,
+        "[server]\nkeepalive_interval_sec = 2\nkeepalive_ttl_secs = 12\n",
+    )
+    .unwrap();
+    let (config, unknown) = crowdb_common::config::load_with_unknown_keys::<PaxosKvConfig>(&path).unwrap();
+    assert_eq!(unknown, ["server.keepalive_interval_sec"]);
+    assert_eq!(config.server.keepalive_interval_secs, 10);
+    assert_eq!(config.server.keepalive_ttl_secs, 12);
+    assert_eq!(
+        PaxosKvConfig::load_from_file(&path).unwrap().server,
+        config.server
+    );
 }
 
 #[test]

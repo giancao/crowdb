@@ -38,7 +38,6 @@ pub struct SetupListeners {
     pub s3_port: Option<u16>,
     pub dataset_port: Option<u16>,
     pub health_port: Option<u16>,
-    pub dynamic_ownership: Option<bool>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

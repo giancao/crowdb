@@ -11,6 +11,61 @@ from pathlib import Path
 from fixture import LABEL, docker
 
 
+# A complete topology of one node, which a node profile may not preset.
+PRESET_TOPOLOGY = """
+[[nodes]]
+node_id = 1
+rack_id = 1
+
+[[groups]]
+store_id = 0
+group_id = 0
+replica_id = 1
+node_id = 1
+rpc_endpoint = "127.0.0.1:11135"
+role = "system"
+
+[[groups]]
+store_id = 0
+group_id = 1
+replica_id = 2
+node_id = 1
+rpc_endpoint = "127.0.0.1:11135"
+role = "data"
+
+[[disks]]
+disk_id = "00000000000000010000000000000001"
+disk_group_id = 101
+node_id = 1
+path = "/opt/crowdb/data/disks/disk-0001.img"
+capacity_bytes = 17179869184
+zone_size_bytes = 17179869184
+
+[[disks]]
+disk_id = "00000000000000010000000000000002"
+disk_group_id = 101
+node_id = 1
+path = "/opt/crowdb/data/disks/disk-0002.img"
+capacity_bytes = 17179869184
+zone_size_bytes = 17179869184
+
+[[disks]]
+disk_id = "00000000000000010000000000000003"
+disk_group_id = 101
+node_id = 1
+path = "/opt/crowdb/data/disks/disk-0003.img"
+capacity_bytes = 17179869184
+zone_size_bytes = 17179869184
+
+[[disks]]
+disk_id = "00000000000000010000000000000004"
+disk_group_id = 101
+node_id = 1
+path = "/opt/crowdb/data/disks/disk-0004.img"
+capacity_bytes = 17179869184
+zone_size_bytes = 17179869184
+"""
+
 def check_startup(image, artifacts):
     root = Path(artifacts) / "release-startup"
     root.mkdir()
@@ -82,8 +137,7 @@ def check_startup(image, artifacts):
                 '[[services]]\nid = "unknown"', 1), catalog_error),
             ("missing-selected-dependency", source.replace('dependencies = ["kv"]',
                 'dependencies = ["missing"]', 1), "service diskdb has an invalid dependency"),
-            ("preset-selected-topology", (repository / "container/single-node-container/profile.toml").read_text(),
-                catalog_error)):
+            ("preset-selected-topology", source + PRESET_TOPOLOGY, catalog_error)):
         profile = root / f"{case}.toml"
         profile.write_text(body)
         check(case, [], expected, mounts=(

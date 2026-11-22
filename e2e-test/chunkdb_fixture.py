@@ -45,8 +45,8 @@ instance_id = "{instance}"
 kv_server_mgmt_seeds = ["{self.origins[0]}"]
 keepalive_interval_secs = 1
 keepalive_ttl_secs = 10
-[topology]
-refresh_interval_secs = 1
+ownership_suspect_after_secs = 10
+ownership_dead_after_secs = 15
 ''' + self.extra_config())
         observed = start_node(self, index, node_data(self, index),
             ("server", "chunkdb", "--config", "/opt/crowdb/etc/e2e-chunkdb.toml",

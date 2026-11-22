@@ -144,18 +144,18 @@ async fn main() {
     args.apply_config_overrides(&mut config)
         .unwrap_or_else(|e| panic!("invalid config after CLI overrides: {e}"));
 
-    let keepalive_timing = (args.keepalive_interval > 0).then(|| {
+    let keepalive_timing = (config.server.keepalive_interval_secs > 0).then(|| {
         crowdb_paxos_kv_server::background::keepalive::KeepAliveTiming::new(
-            std::time::Duration::from_secs(args.keepalive_interval),
-            std::time::Duration::from_secs(args.keepalive_retry_interval),
-            std::time::Duration::from_secs(args.keepalive_ttl),
+            std::time::Duration::from_secs(config.server.keepalive_interval_secs),
+            std::time::Duration::from_secs(config.server.keepalive_retry_interval_secs),
+            std::time::Duration::from_secs(config.server.keepalive_ttl_secs),
             std::time::Duration::from_millis(
                 config.election.lease_duration_ms + config.election.election_max_ms,
             ),
         )
         .unwrap_or_else(|error| panic!("invalid keep-alive timing: {error}"))
     });
-    let service_identity = (args.keepalive_interval > 0).then(|| {
+    let service_identity = (config.server.keepalive_interval_secs > 0).then(|| {
         crowdb_paxos_kv_server::background::identity::load_or_create(
             &config.config_root,
             args.instance_id,
@@ -180,6 +180,7 @@ async fn main() {
     let member_routes = crowdb_paxos_kv_server::recovery::member_routes::start(Arc::clone(&registry));
     // Spawn a config file watcher for diff logging. Only when --config is
     // passed; with no toml there is nothing to watch.
+    let binding_monitor_interval_secs = config.server.binding_monitor_interval_secs;
     let watcher_old_config = Arc::new(std::sync::Mutex::new(config));
     let _config_watcher = match args.config.as_ref() {
         Some(path) => {
@@ -364,21 +365,20 @@ async fn main() {
     // Every group-0 replica discovers persisted monitor descriptors and keeps
     // their compiled drivers prepared. Driver ticks acquire an exact local
     // leader tenure, so followers remain idle without loopback RPC.
-    let domain_monitors = if args.binding_monitor_interval > 0 {
+    let domain_monitors = if binding_monitor_interval_secs > 0 {
         use crowdb_paxos_kv_server::background::domain_monitor::{
             spawn_domain_monitor_supervisor, ChunkKvRangeMonitorDriver, ChunkdbDynamicMonitorDriver,
-            ChunkdbRangeMonitorDriver, DiskdbOwnershipMonitorDriver, DomainMonitorDrivers,
+            DiskdbOwnershipMonitorDriver, DomainMonitorDrivers,
         };
         Some(spawn_domain_monitor_supervisor(
             Arc::clone(&registry),
             DomainMonitorDrivers::new(vec![
-                Arc::new(ChunkdbRangeMonitorDriver::new()),
                 Arc::new(ChunkdbDynamicMonitorDriver),
                 Arc::new(ChunkKvRangeMonitorDriver::new()),
                 Arc::new(DiskdbOwnershipMonitorDriver::new()),
                 Arc::new(crowdb_paxos_kv_server::background::domain_monitor::DiskdbPlacementMonitorDriver),
             ]),
-            std::time::Duration::from_secs(args.binding_monitor_interval),
+            std::time::Duration::from_secs(binding_monitor_interval_secs),
         ))
     } else {
         None

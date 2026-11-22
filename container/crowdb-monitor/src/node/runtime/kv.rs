@@ -202,12 +202,15 @@ async fn spawn(
         accepted.node_id.to_string(),
         "--node-id".into(),
         accepted.node_id.to_string(),
-        "--binding-monitor-interval".into(),
-        "1".into(),
         "--log-dir".into(),
         profile.paths.log_root.join("kv").to_string_lossy().into_owned(),
         "--log".into(),
     ];
+    let overrides = super::services::override_path(profile, "kv");
+    if overrides.try_exists()? {
+        kv.args
+            .extend(["--config".into(), overrides.to_string_lossy().into_owned()]);
+    }
     if let Some(binding) = durable::read::<NodeBinding>(&profile.paths.data_root.join("node-binding.json"))? {
         for seed in binding.management_seeds {
             kv.args.extend(["--group0-management-seed".into(), seed]);

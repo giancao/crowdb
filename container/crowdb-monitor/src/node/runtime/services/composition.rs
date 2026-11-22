@@ -7,13 +7,24 @@
 use super::Result;
 use crate::DeploymentProfile;
 use crowdb_protocol::mgmt::node::{NodeServiceAction, NodeServiceIntent};
+use std::path::PathBuf;
 
-/// Merge `<install_root>/etc/overrides/<kind>.toml`, which the party that
-/// starts the container provides, into the committed configuration. Tables
-/// merge key by key and any other value is taken whole. A key the committed
-/// file already sets belongs to the node and its deployment, and an override
-/// that names one is refused. KV is launched from arguments and an intent
-/// that starts nothing has no configuration to compose.
+/// `<install_root>/etc/overrides/<kind>.toml`, where the party that starts
+/// the container puts the tunables it changes for one kind of service.
+pub(in crate::node::runtime) fn override_path(profile: &DeploymentProfile, kind: &str) -> PathBuf {
+    profile
+        .paths
+        .install_root
+        .join("etc/overrides")
+        .join(format!("{kind}.toml"))
+}
+
+/// Merge the override of the intent's kind into the committed configuration.
+/// Tables merge key by key and any other value is taken whole. A key the
+/// committed file already sets belongs to the node and its deployment, and an
+/// override that names one is refused. KV has no committed file and reads its
+/// override itself, and an intent that starts nothing has no configuration to
+/// compose.
 pub(super) fn compose(profile: &DeploymentProfile, intent: &NodeServiceIntent) -> Result<String> {
     if intent.kind == "kv"
         || !matches!(
@@ -23,11 +34,7 @@ pub(super) fn compose(profile: &DeploymentProfile, intent: &NodeServiceIntent) -
     {
         return Ok(intent.configuration.clone());
     }
-    let path = profile
-        .paths
-        .install_root
-        .join("etc/overrides")
-        .join(format!("{}.toml", intent.kind));
+    let path = override_path(profile, &intent.kind);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

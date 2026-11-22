@@ -278,3 +278,48 @@ fn ownership_monitor_observes_fast_heartbeats_without_changing_failure_threshold
     assert_eq!(accelerated.dead_after_ms, ordinary.dead_after_ms);
     assert_eq!(accelerated.lease_duration_ms, ordinary.lease_duration_ms);
 }
+
+/// The thresholds are set for a ten-second heartbeat: a live owner whose
+/// heartbeat a Group 0 election delayed is not suspect, and the monitor reads
+/// what the configuration says.
+#[test]
+fn ownership_thresholds_cover_a_delayed_heartbeat_and_reach_the_monitor() {
+    let mut config = crowdb_diskdb::ddb_config::DdbConfig::default();
+    assert_eq!(config.heartbeat.interval_secs, 10);
+    assert_eq!(config.heartbeat.ownership_suspect_after_secs, 20);
+    assert_eq!(config.heartbeat.ownership_dead_after_secs, 30);
+    validate(&config).unwrap();
+    let descriptor = config.ownership_monitor_descriptor();
+    descriptor.validate().unwrap();
+    assert_eq!(
+        (
+            descriptor.suspect_after_ms,
+            descriptor.dead_after_ms,
+            descriptor.lease_duration_ms
+        ),
+        (20_000, 30_000, 35_000)
+    );
+
+    config.heartbeat.interval_secs = 2;
+    config.heartbeat.ownership_suspect_after_secs = 10;
+    config.heartbeat.ownership_dead_after_secs = 15;
+    validate(&config).unwrap();
+    let descriptor = config.ownership_monitor_descriptor();
+    descriptor.validate().unwrap();
+    assert_eq!(
+        (
+            descriptor.suspect_after_ms,
+            descriptor.dead_after_ms,
+            descriptor.lease_duration_ms
+        ),
+        (10_000, 15_000, 20_000)
+    );
+
+    // One heartbeat that was not written is retried before the owner is suspect.
+    config.heartbeat.ownership_suspect_after_secs = 3;
+    assert!(validate(&config).is_err());
+    config.heartbeat.ownership_suspect_after_secs = 4;
+    validate(&config).unwrap();
+    config.heartbeat.ownership_dead_after_secs = 3;
+    assert!(validate(&config).is_err());
+}

@@ -73,6 +73,8 @@ kv_server_mgmt_seeds = {json.dumps(self.origins)}
 [heartbeat]
 interval_secs = 2
 ttl_secs = 10
+ownership_suspect_after_secs = 10
+ownership_dead_after_secs = 15
 '''
         self.launch_service(index, ("server", "diskdb", "--config", "/opt/crowdb/etc/e2e-service.toml",
                                    "--log-dir", "/opt/crowdb/data/log/diskdb", "--log"), config,
@@ -83,8 +85,7 @@ ttl_secs = 10
     def chunkdb(self, logical):
         index = logical + 6
         address = str(ipaddress.ip_address(self.addresses[0]) + index)
-        config = f'''service_ownership = "dynamic"
-[deployment]
+        config = f'''[deployment]
 mode = "production"
 [server]
 rpc_workers = 2
@@ -94,8 +95,8 @@ instance_id = "{20000 + logical}"
 kv_server_mgmt_seeds = {json.dumps(self.origins)}
 keepalive_interval_secs = 1
 keepalive_ttl_secs = 10
-[topology]
-refresh_interval_secs = 1
+ownership_suspect_after_secs = 10
+ownership_dead_after_secs = 15
 [placement]
 mode = "protected"
 allow_unsafe_ec = false

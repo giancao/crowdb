@@ -53,6 +53,8 @@ class Case:
     groups_per_node: tuple | None = None
     persisted_paths: tuple = ()
     node_args: tuple | None = None
+    kv_config: str | None = None
+    service_overrides: tuple = ()
     advertise: bool = False
     service_selection: tuple = ()
     diskio_backend: str | None = None
@@ -107,6 +109,8 @@ class Case:
     client_timeout: int = 120
 
 
+KV_HEARTBEAT_EVERY_SECOND = "[server]\nkeepalive_interval_secs = 1\n"
+
 KV_CASES = (
     Case("kv.metadata", "kv::slot_handoff::a_replacement_controller_resumes_partial_fences_without_replacing_the_cohort", groups=(0, 1)),
     Case("kv.metadata", "kv::slot_handoff::competing_cohorts_use_the_service_head_revision_and_reject_stale_maps", groups=(0, 1)),
@@ -135,11 +139,12 @@ KV_CASES = (
     Case("kv.membership", "kv::authority::ordinary_and_malformed_writes_cannot_change_slot_authority", (1,)),
     Case("kv.membership", "kv::authority::raw_owner_rpc_rejects_malformed_authority_and_cross_namespace_mutation", (1,)),
     Case("kv.group0", "kv::discovery::paused_bootstrap_admits_no_registration_writes",
-         stores_per_node=((),), groups=(), node_args=(("--node-id", "2", "--keepalive-interval", "1"),), advertise=True),
+         stores_per_node=((),), groups=(), node_args=(("--node-id", "2"),), kv_config=KV_HEARTBEAT_EVERY_SECOND,
+         advertise=True),
     Case("kv.group0", "kv::discovery::nonmember_recovers_discovery_and_registration_identity",
          stores_per_node=((), ()), groups=(), node_args=(
-             ("--instance-id", "9001", "--node-id", "1", "--keepalive-interval", "1"),
-             ("--node-id", "2", "--keepalive-interval", "1")), advertise=True),
+             ("--instance-id", "9001", "--node-id", "1"), ("--node-id", "2")),
+         kv_config=KV_HEARTBEAT_EVERY_SECOND, advertise=True),
     Case("kv.recovery", "kv::failover::graceful_leader_shutdown", (0, 1, 2), True),
     Case("kv.membership", "kv::failover::remove_leader_and_continue", (0, 1, 2), True),
     Case("kv.membership", "kv::failover::unavailable_voter_and_follower_removal",
@@ -412,7 +417,8 @@ CONSOLE_OPERATION_CASES = (
     Case("console.native.browser.prerequisites", "console::native_browser::waiting_plan_prerequisites", native_client=True, client_timeout=360),
     Case("console.native.browser.storage-windows", "console::native_browser::storage_windows_and_access_recovery", native_client=True, native_disk_gib=(80, 256, 256), client_timeout=360),
     Case("console.native.browser.scanner", "console::native_browser::scanner_and_scoped_recalc", native_client=True, client_timeout=360),
-    Case("console.native.browser.journal-windows", "console::native_browser::large_journal_records_and_restart", native_client=True, client_timeout=480),
+    Case("console.native.browser.journal-windows", "console::native_browser::large_journal_records_and_restart", native_client=True,
+         service_overrides=(("chunk-kv", "[storage]\nstream_chunk_capacity_bytes = 1048576\n"),), client_timeout=480),
     Case("console.native.recovery", "console::native_recovery::all_typed_restarts_preserve_objects_and_keep_one_live_process", native_client=True),
     Case("console.native.load", "console::native_load::production_load_keeps_heartbeats_and_durable_bytes_across_owner_restart", native_client=True),
     Case("console.native.inspection", "console::native_browser::page_layout_and_iceberg_inspection", native_client=True, native_disk_gib=(80, 256, 256), client_timeout=3840),
@@ -422,6 +428,7 @@ CONSOLE_OPERATION_CASES = (
     Case("console.native.browser.s3", "console::native_browser::multipart_upload_and_physical_navigation", native_client=True, client_timeout=360),
     Case("console.native.s3", "console::native_s3::multipart_locations_bind_actual_chunks_and_reject_stale_cursors", native_client=True),
     Case("console.native.binding", "console::native_binding::prebound_groups_acquire_live_owners_and_require_explicit_binding_repair", native_client=True),
+    Case("console.native.binding", "console::native_timing::storage_services_take_the_timing_their_node_overrides", native_client=True),
     Case("console.browser.registry", "console::browser_registry::duplicate_ids", shell_browser="rejects a duplicate rack ID from the add dialog"),
     Case("console.browser.node", "console::browser_node::replica_navigation", native_browser="cross-jumps between views and shows local + remote replicas"),
     Case("console.browser.node", "console::browser_node::store_navigation", native_browser="physical node with store shows cross-jump to logical store"),
@@ -477,6 +484,7 @@ CONSOLE_OPERATION_CASES = (
     Case("console.web.node", "console::web_management::store_and_group_management_cycle_preserves_identity"),
     Case("console.web.node", "console::web_kv::put_get_delete_and_binary_values_through_web_routes"),
     Case("console.web.node", "console::web_metrics::structured_metrics_preserve_node_group_and_store_scopes"),
+    Case("console.web.node", "console::web_registration::the_kv_server_of_a_node_registers_with_the_timing_its_container_overrides"),
     Case("console.web.wal", "console::web_wal_restart::restart_3node_1group", stores=(0, 0, 0)),
     Case("console.web.wal", "console::web_wal_restart::restart_5node_1group", stores=(0, 0, 0, 0, 0)),
     Case("console.web.wal", "console::web_wal_restart::restart_5node_2group", stores=(0, 0, 0, 0, 0)),
@@ -661,6 +669,7 @@ def allocate_cluster(case, image, artifacts, bundle, data_root):
                                     rack_ids=case.native_rack_ids,
                                     admission_count=case.native_admission_count,
                                     diskless_nodes=case.native_diskless_nodes,
+                                    service_overrides=case.service_overrides,
                                     data_root=data_root)
     if case.cli_replay:
         if case.cli_replay in ("attachment", "observation", "hardware", "logical", "data", "disk"):
@@ -747,7 +756,7 @@ def allocate_cluster(case, image, artifacts, bundle, data_root):
                    node_count=len(case.stores_per_node or case.stores),
                    store_ids=case.stores, wire_replicas=case.wired,
                    stores_per_node=case.stores_per_node, groups=case.groups,
-                   groups_per_node=case.groups_per_node, node_args=case.node_args,
+                   groups_per_node=case.groups_per_node, node_args=case.node_args, kv_config=case.kv_config,
                    advertise=case.advertise)
 
 

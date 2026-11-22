@@ -117,6 +117,22 @@ pub struct ServerConfig {
     pub snapshot_session_lease_ms: u64,
     /// Maximum number of fresh Begin attempts during a new-member join.
     pub snapshot_restart_attempts: usize,
+    /// static: seconds between two heartbeats of this server's registration
+    /// in Group 0. 0 writes no registration.
+    pub keepalive_interval_secs: u64,
+    /// static: seconds between attempts while a heartbeat is not written.
+    pub keepalive_retry_interval_secs: u64,
+    /// static: seconds readers count this server as live after a heartbeat;
+    /// written into its registration. Must exceed the heartbeat interval
+    /// plus the retry interval plus the election time of Group 0 (lease
+    /// duration plus upper election timeout), so that a heartbeat missed
+    /// while Group 0 elects a leader is retried before the registration
+    /// expires.
+    pub keepalive_ttl_secs: u64,
+    /// static: seconds between two discoveries of the persisted domain
+    /// monitor descriptors. 0 runs no domain monitor. Drivers tick at the
+    /// interval of their own descriptor.
+    pub binding_monitor_interval_secs: u64,
 }
 
 impl ServerConfig {
@@ -133,6 +149,10 @@ impl ServerConfig {
         snapshot_source_sessions: 4,
         snapshot_session_lease_ms: 30_000,
         snapshot_restart_attempts: 3,
+        keepalive_interval_secs: 10,
+        keepalive_retry_interval_secs: 1,
+        keepalive_ttl_secs: 20,
+        binding_monitor_interval_secs: 1,
     };
 }
 

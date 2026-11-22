@@ -32,6 +32,7 @@ mod web_metrics;
 
 mod web_kv;
 mod web_node;
+mod web_registration;
 
 mod web_management;
 
@@ -53,6 +54,7 @@ mod native_load;
 mod native_recovery;
 mod native_s3;
 mod native_storage;
+mod native_timing;
 mod web_leader_removal;
 
 mod native_journal;

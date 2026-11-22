@@ -4,7 +4,7 @@
 use super::Failure;
 use crate::{error::err_409, state::AppState};
 use axum::{extract::State, Json};
-use crowdb_console_shared::{config::ServiceType, ConsoleConfig};
+use crowdb_console_shared::ConsoleConfig;
 use crowdb_protocol::ServicePort;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -114,19 +114,6 @@ pub(super) async fn get(State(state): State<AppState>) -> Result<Json<Value>, Fa
         let mut value = json!({"instance_id":instance.to_string()});
         for (field, service) in listeners {
             value[field] = json!(next(&mut used, service)?);
-        }
-        if kind == "chunkdb" {
-            if let Some(server) = config
-                .servers
-                .iter()
-                .find(|server| server.service_type == ServiceType::Chunkdb)
-            {
-                value["dynamic_ownership"] = json!(config
-                    .local_launches
-                    .get(&server.id)
-                    .and_then(|launch| launch.env.get("CROWDB_CHUNKDB_OWNERSHIP_POLICY"))
-                    .is_some_and(|policy| policy == "dynamic"));
-            }
         }
         result.insert(kind, value);
     }

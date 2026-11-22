@@ -265,7 +265,7 @@ The manual release workflow constructs one OCI artifact without Docker installed
 
 ```bash
 pixi run test-oci-image
-pixi run --skip-deps test-single-node-container
+pixi run --skip-deps test-oci-image-acceptance
 pixi run test-container-e2e --profile bridge-admission --concurrency 1 --node-cpus 1 --cpus 4 --memory-mib 6144
 pixi run sudo "$(command -v pixi)" run --as-is test-container-e2e --profile host --concurrency 1 --cpus 4 --memory-mib 4096
 pixi run test-container-e2e --profile containerd-cluster --concurrency 1 --node-cpus 1 --cpus 4 --memory-mib 8192

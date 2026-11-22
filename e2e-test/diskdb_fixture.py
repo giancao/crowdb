@@ -44,6 +44,8 @@ sync_interval_secs = 2
 [heartbeat]
 interval_secs = 2
 ttl_secs = 10
+ownership_suspect_after_secs = 10
+ownership_dead_after_secs = 15
 miss_threshold = 3
 temp_failure_timeout_secs = 900
 [reporting]

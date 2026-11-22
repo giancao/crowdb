@@ -173,11 +173,12 @@ impl RangeGuard {
         }
     }
 
-    /// Install the server's bitmap from a validated complete service map.
+    /// Install a bitmap without per-slot epochs, for tests of what an owned
+    /// slot admits.
     ///
     /// # Errors
-    /// Rejects unsupported changes to initialized authority. New instances
-    /// start with no slots until an explicit ownership migration assigns work.
+    /// Rejects a second, different assignment.
+    #[cfg(feature = "test-util")]
     pub fn install(&self, map: &ChunkSlotMap<u64>, instance_id: u64) -> crowdb_paxos_kv_client::Result<()> {
         let binding = map
             .bindings()
@@ -208,22 +209,22 @@ impl RangeGuard {
         }
     }
 
-    /// Reload a complete fixed-layout service map; endpoint changes are separate.
+    /// Reload the complete service authority; endpoint changes are separate.
     ///
     /// # Errors
-    /// Returns read, validation or unsupported ownership-change errors.
+    /// Returns read or validation errors, and an error for a map whose
+    /// per-slot epochs were never published.
     pub async fn load_from_group0(
         &self,
         kv: &Arc<PaxosKvClient>,
         instance_id: u64,
     ) -> crowdb_paxos_kv_client::Result<()> {
         let maps = ChunkSlotMapClient::new(Arc::clone(kv));
-        if let Some(snapshot) = maps.read_dynamic_service_snapshot().await? {
-            self.install_dynamic(snapshot.authority(), instance_id)
-        } else {
-            let map = maps.read_service().await?;
-            self.install(&map, instance_id)
-        }
+        let snapshot = maps
+            .read_dynamic_service_snapshot()
+            .await?
+            .ok_or_else(|| invalid("service slot epochs are not initialized"))?;
+        self.install_dynamic(snapshot.authority(), instance_id)
     }
 
     /// Immutable fixed-layout authority used to bound maintenance scans.

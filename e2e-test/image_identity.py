@@ -21,9 +21,7 @@ SERVER_PATHS = (
     ":(glob,exclude)app/crowdb-web/ui/e2e/**",
     ":(exclude)tools/pixi-tasks/test-console-managed-native.py",
     # The staging script does not package this operator documentation.
-    ":(exclude)container/single-node-container/README.md",
-    # Host development/cleanup commands are not read or packaged by staging.
-    ":(exclude)container/single-node-container/dev-container.sh",
+    ":(exclude)container/oci-image/local-node.md",
     ":(exclude)tools/pixi-tasks/clean-build.sh",
     ":(exclude)container/oci-image/README.md",
     # Host launch resource flags do not enter the release artifact (stage.sh).

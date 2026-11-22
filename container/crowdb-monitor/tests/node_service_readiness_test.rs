@@ -138,7 +138,6 @@ async fn recovery_waits_for_live_dependencies_without_consuming_launches() {
     profile.paths.log_root = root.join("log");
     profile.paths.install_root = directory.path().to_path_buf();
     profile.paths.bin_root = directory.path().join("bin");
-    profile.paths.template_root = directory.path().join("templates");
     profile.paths.run_root = directory.path().join("run");
     std::fs::create_dir_all(&profile.paths.bin_root).unwrap();
     std::fs::create_dir_all(&profile.paths.log_root).unwrap();
@@ -241,11 +240,9 @@ async fn completed_service_preserves_live_recovery_and_restarts_failed_health() 
     profile.paths.data_root = root.clone();
     profile.paths.install_root = directory.path().to_path_buf();
     profile.paths.bin_root = directory.path().join("bin");
-    profile.paths.template_root = directory.path().join("templates");
     profile.paths.log_root = root.join("log");
     profile.paths.run_root = directory.path().join("run");
     std::fs::create_dir_all(&profile.paths.bin_root).unwrap();
-    std::fs::create_dir_all(&profile.paths.template_root).unwrap();
     std::fs::create_dir_all(&profile.paths.log_root).unwrap();
     std::fs::create_dir_all(&profile.paths.run_root).unwrap();
 

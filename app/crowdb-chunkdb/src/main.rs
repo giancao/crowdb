@@ -189,37 +189,8 @@ async fn main() {
         error!(%error, "KV voting topology does not satisfy deployment mode; refusing readiness");
         return;
     }
-    let dynamic_ownership =
-        config.service_ownership == crowdb_chunkdb::chunkdb_config::ServiceOwnershipPolicy::Dynamic;
     let monitor_request = crowdb_protocol::chunk_kv::EnsureDomainMonitorRequest {
-        descriptor: crowdb_protocol::chunk_kv::DomainMonitorDescriptor {
-            domain: "chunkdb".into(),
-            service_registry_name: "chunkdb".into(),
-            driver_version: if dynamic_ownership { 3 } else { 2 },
-            capability_version: 1,
-            heartbeat_interval_ms: if dynamic_ownership {
-                config.server.ownership_monitor_tick_ms
-            } else {
-                5_000
-            },
-            suspect_after_ms: 10_000,
-            dead_after_ms: 15_000,
-            lease_duration_ms: 20_000,
-            max_clock_skew_ms: 1_000,
-            self_fence_margin_ms: 1_000,
-            failure_policy: if dynamic_ownership {
-                crowdb_protocol::chunk_kv::DomainFailurePolicy::AutomaticSharedStorage
-            } else {
-                crowdb_protocol::chunk_kv::DomainFailurePolicy::OperatorOnly
-            },
-            balance_policy: if dynamic_ownership {
-                "dynamic-service-slots-v1"
-            } else {
-                "fixed-slots-v1"
-            }
-            .into(),
-            chunk_kv_range_balance: None,
-        },
+        descriptor: config.ownership_monitor_descriptor(),
     };
     match DomainMonitorClient::from_shared(Arc::clone(&kv))
         .ensure(&monitor_request)
@@ -257,16 +228,14 @@ async fn main() {
     let bindings = BindingCache::new();
     let slot_maps = crowdb_paxos_kv_client::ChunkSlotMapClient::new(Arc::clone(&kv));
     if let Some(bootstrap) = &config.slot_bootstrap {
-        if let Err(error) = slot_maps.initialize_layout(bootstrap).await {
+        if let Err(error) = slot_maps.initialize_dynamic_layout(bootstrap).await {
             error!(%error, "chunk slot initialization failed; refusing startup");
             return;
         }
     }
-    if dynamic_ownership {
-        if let Err(error) = slot_maps.initialize_service_epochs().await {
-            error!(%error, "dynamic slot initialization failed; refusing startup");
-            return;
-        }
+    if let Err(error) = slot_maps.initialize_service_epochs().await {
+        error!(%error, "dynamic slot initialization failed; refusing startup");
+        return;
     }
     let storage_map = match slot_maps.read_storage().await {
         Ok(map) => map,
@@ -295,21 +264,19 @@ async fn main() {
         return;
     }
 
-    if dynamic_ownership {
-        if let Err(error) = slot_maps.regrant_service_epochs(instance_id).await {
-            error!(%error, "restart epoch publication failed; refusing startup");
-            return;
-        }
-        if let Err(error) = range_guard.load_from_group0(&kv, instance_id).await {
-            error!(%error, "restart authority refresh failed; refusing startup");
-            return;
-        }
+    if let Err(error) = slot_maps.regrant_service_epochs(instance_id).await {
+        error!(%error, "restart epoch publication failed; refusing startup");
+        return;
+    }
+    if let Err(error) = range_guard.load_from_group0(&kv, instance_id).await {
+        error!(%error, "restart authority refresh failed; refusing startup");
+        return;
     }
 
     // Service-registry keep-alive: register this chunkdb instance under
-    // `/srv/chunkdb/<instance_id>` and heartbeat periodically. The
-    // fixed service-slot ownership map is bootstrapped separately; registry
-    // liveness does not automatically reassign chunk slots.
+    // `/srv/chunkdb/<instance_id>` and heartbeat periodically. The domain
+    // monitor in Group 0 reassigns the hash slots of an instance whose
+    // heartbeat stops.
     let prepared = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let keepalive_handle = spawn_chunkdb_keepalive(
         svc_keepalive,
@@ -318,11 +285,7 @@ async fn main() {
         Duration::from_secs(u64::from(config.server.keepalive_interval_secs)),
         Duration::from_secs(u64::from(config.server.keepalive_retry_interval_secs)),
         stop_rx.clone(),
-        if dynamic_ownership {
-            Some(Arc::clone(&prepared))
-        } else {
-            None
-        },
+        Arc::clone(&prepared),
     );
 
     let readiness = Arc::new(crowdb_chunkdb::readiness::RangeReadiness::new(Arc::clone(
@@ -532,7 +495,7 @@ fn spawn_chunkdb_keepalive(
     interval: Duration,
     retry: Duration,
     mut stop: tokio::sync::watch::Receiver<bool>,
-    prepared: Option<Arc<std::sync::atomic::AtomicBool>>,
+    prepared: Arc<std::sync::atomic::AtomicBool>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let instance_id = instance_id_str?.parse::<u64>().ok()?;
     let rpc_endpoint = format!("http://{listen_addr}");
@@ -553,7 +516,7 @@ fn spawn_chunkdb_keepalive(
                         warn!(error = %e, "chunkdb keep-alive: heartbeat failed");
                         wait = retry;
                     }
-                    if prepared.as_ref().is_some_and(|prepared| prepared.load(std::sync::atomic::Ordering::Acquire)) {
+                    if prepared.load(std::sync::atomic::Ordering::Acquire) {
                         if let Err(error) = svc.register("chunkdb-epoch-v1",instance_id,&rpc_endpoint,&crowdb_protocol::common::ServiceExtra::default()).await {
                             warn!(%error, instance_id, "dynamic chunkdb readiness heartbeat failed");
                         }

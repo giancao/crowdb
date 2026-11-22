@@ -24,7 +24,6 @@ async fn repeated_idle_rpc_probes_reclaim_descriptors_while_the_executor_stays_a
         env: BTreeMap::new(),
         dependencies: vec![],
         fence_listeners: vec![],
-        config_template: None,
         probe: ProbeProfile {
             kind: ProbeKind::RpcPing,
             target: format!("127.0.0.1:{}", server.port()),

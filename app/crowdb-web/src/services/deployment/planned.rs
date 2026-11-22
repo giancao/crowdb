@@ -160,12 +160,6 @@ async fn build(
         }
         choices["kind"] = public_name;
         choices["instance_id"] = json!(node.id);
-        if selected.kind != SetupServiceKind::Chunkdb {
-            choices
-                .as_object_mut()
-                .expect("default service choices")
-                .remove("dynamic_ownership");
-        }
         if selected.kind == SetupServiceKind::ChunkKv {
             metadata(state, binding, &mut choices).await?;
         }

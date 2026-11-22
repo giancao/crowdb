@@ -49,7 +49,6 @@ pub struct DeploymentProfile {
 pub struct PathProfile {
     pub install_root: PathBuf,
     pub bin_root: PathBuf,
-    pub template_root: PathBuf,
     pub data_root: PathBuf,
     pub run_root: PathBuf,
     pub log_root: PathBuf,
@@ -153,7 +152,6 @@ pub struct ServiceProfile {
     pub dependencies: Vec<String>,
     #[serde(default)]
     pub fence_listeners: Vec<String>,
-    pub config_template: Option<PathBuf>,
     pub probe: ProbeProfile,
     #[serde(default)]
     pub additional_probes: Vec<ProbeProfile>,

@@ -19,6 +19,16 @@ cas_retry_limit = 100
 
 [heartbeat]
 interval_secs = 10
+retry_interval_secs = 1
+# Must exceed interval_secs + retry_interval_secs + the five seconds Group 0
+# takes to elect a leader with the default election settings.
+ttl_secs = 20
+# Seconds without a heartbeat after which the ownership monitor gives this
+# instance no further disk groups, and after which it moves the disk groups of
+# this instance away. The first must exceed what ttl_secs must exceed. Every
+# DiskDB of a cluster uses the same two values.
+ownership_suspect_after_secs = 20
+ownership_dead_after_secs = 30
 miss_threshold = 3
 temp_failure_timeout_secs = 900
 

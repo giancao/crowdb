@@ -182,6 +182,18 @@ event_write = false
 send_queue_capacity = 4_096
 # Unary scan payload limit for mixed workloads; independent of checkpoint frame size.
 scan_byte_budget = 3_670_016
+# Seconds between two heartbeats of this server's registration in Group 0.
+# 0 writes no registration.
+keepalive_interval_secs = 10
+# Seconds between attempts while a heartbeat is not written.
+keepalive_retry_interval_secs = 1
+# Seconds readers count this server as live after a heartbeat. Must exceed
+# keepalive_interval_secs + keepalive_retry_interval_secs + the time Group 0
+# takes to elect a leader ([election] lease_duration_ms + election_max_ms).
+keepalive_ttl_secs = 20
+# Seconds between two discoveries of the domain monitor descriptors in Group 0.
+# 0 runs no domain monitor.
+binding_monitor_interval_secs = 1
 
 [election]
 # Watchdog/idle maintenance interval; source rotation also signals maintenance.

@@ -49,7 +49,6 @@ fn validate_paths(profile: &DeploymentProfile) -> Result<(), ProfileError> {
     for (name, path) in [
         ("install_root", paths.install_root.as_path()),
         ("bin_root", paths.bin_root.as_path()),
-        ("template_root", paths.template_root.as_path()),
         ("data_root", paths.data_root.as_path()),
         ("run_root", paths.run_root.as_path()),
         ("log_root", paths.log_root.as_path()),
@@ -60,7 +59,6 @@ fn validate_paths(profile: &DeploymentProfile) -> Result<(), ProfileError> {
     }
     for (name, path) in [
         ("bin_root", paths.bin_root.as_path()),
-        ("template_root", paths.template_root.as_path()),
         ("data_root", paths.data_root.as_path()),
         ("run_root", paths.run_root.as_path()),
     ] {
@@ -166,14 +164,6 @@ fn validate_services(profile: &DeploymentProfile) -> Result<(), ProfileError> {
         require_slug("service ID", &service.id)?;
         if !is_strict_descendant(&profile.paths.bin_root, &service.program) {
             return invalid(format!("service {} program must be below bin_root", service.id));
-        }
-        if let Some(template) = &service.config_template {
-            if !is_strict_descendant(&profile.paths.template_root, template) {
-                return invalid(format!(
-                    "service {} template must be below template_root",
-                    service.id
-                ));
-            }
         }
         let mut dependencies = BTreeSet::new();
         for dependency in &service.dependencies {
