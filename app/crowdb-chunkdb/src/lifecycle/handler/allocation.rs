@@ -83,6 +83,11 @@ impl LifecycleHandler {
                 "chunk id prefix does not match chunk type".into(),
             ));
         }
+        if writer_epoch != 0 && writer_lease_ms == 0 {
+            return Err(LifecycleError::InvalidRequest(
+                "writer_lease_ms must be nonzero for a shared writer".into(),
+            ));
+        }
         self.check_range(&id)?;
         let mut allocation_guard = AllocationMetricGuard::new(self.metrics.clone());
 
@@ -100,12 +105,6 @@ impl LifecycleHandler {
             return Err(error);
         }
         let now_ms = unix_time_ms();
-        if writer_epoch != 0 && writer_lease_ms == 0 {
-            self.allocator.rollback_strips(&strips).await?;
-            return Err(LifecycleError::InvalidRequest(
-                "writer_lease_ms must be nonzero for a shared writer".into(),
-            ));
-        }
 
         let chunk = Chunk {
             id: Some(id),

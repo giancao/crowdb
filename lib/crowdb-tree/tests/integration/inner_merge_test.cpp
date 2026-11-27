@@ -85,9 +85,6 @@ TEST(InnerMerge, DeleteHeavyCollapsesTreeAndReopens)
             oracle.erase(make_key(i));
         }
 
-        int collapsed_height = t.height();
-        EXPECT_LT(collapsed_height, tall_height) << "tree did not collapse";
-
         // Surviving keys read correctly; deleted keys are gone.
         for (int i = 0; i < N; ++i) {
             std::string v;
@@ -103,6 +100,9 @@ TEST(InnerMerge, DeleteHeavyCollapsesTreeAndReopens)
         }
         ASSERT_TRUE(t.flush_with_persistent(nullptr).ok());
         EXPECT_FALSE(t.io_failed());
+        // Sibling merges belong to the persistent round of a Tree with a durable store.
+        int collapsed_height = t.height();
+        EXPECT_LT(collapsed_height, tall_height) << "tree did not collapse";
     }
 
     // Reopen: the collapsed tree round-trips.

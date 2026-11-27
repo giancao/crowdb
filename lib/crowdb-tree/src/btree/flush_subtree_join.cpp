@@ -142,7 +142,7 @@ void FlushBatch::State::Subtree::join()
         auto  left   = a.task->lookup(a.pid);
         auto  right  = b.task->lookup(b.pid);
         bool  merged = false;
-        if (a.shrank || b.shrank) {
+        if (owner.options.sibling_merge && (a.shrank || b.shrank)) {
             a.task->prepare_builder();
             b.task->prepare_builder();
             if (left->leaf && right->leaf && left->metrics.page_size_known && right->metrics.page_size_known &&
@@ -153,6 +153,13 @@ void FlushBatch::State::Subtree::join()
                     complete(std::move(result));
                     return;
                 }
+                auto limits = builder->options.pages;
+                if (owner.options.persistent) {
+                    // This round writes the joined leaf as one base, so it may
+                    // carry every base view of both sides until then.
+                    limits.max_base_views =
+                        std::max(limits.max_base_views, left->leaf->bases.size() + right->leaf->bases.size());
+                }
                 auto plan = detail::plan_published_leaf_merge(*left, *right,
                                                               {.left          = left->leaf,
                                                                .right         = right->leaf,
@@ -160,7 +167,7 @@ void FlushBatch::State::Subtree::join()
                                                                .right_page_id = b.pid,
                                                                .left_parent   = pid,
                                                                .right_parent  = pid},
-                                                              builder->options.pages, version, 1);
+                                                              limits, version, 1);
                 if (!plan.logical.status.ok()) {
                     complete(std::move(plan.logical.status));
                     return;

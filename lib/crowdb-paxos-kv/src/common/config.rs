@@ -309,7 +309,7 @@ pub struct PxElectionConfig {
     /// Maximum wall-clock interval between WAL durable flushes, in
     /// milliseconds. The maintenance loop forces `wal.flush_all()`
     /// (real `fsync`) when this interval elapses, so WAL data is
-    /// persisted even with `--no-fsync`. `0` disables periodic WAL
+    /// persisted even with `node.wal_skip_fsync`. `0` disables periodic WAL
     /// flush (WAL is still flushed on shutdown).
     pub wal_flush_interval_ms: u64,
     /// Per-RPC deadline for peer consensus calls, in milliseconds. A hung
@@ -418,18 +418,120 @@ impl Default for PxElectionConfig {
     }
 }
 
+/// What the party that starts a server decides for it: identity, listeners,
+/// paths and storage backends. None of these is a tunable. On a node the
+/// monitor writes them into the generated configuration file.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct NodeConfig {
+    /// Stable node identity published with the service-registry record.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<u64>,
+    /// Instance ID of the service-registry keep-alive. Generated at the
+    /// first start when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<u64>,
+    /// Node root directory. The WAL (`waldata`), group configuration
+    /// (`conf`), Tree data (`ctdata`) and default log directory (`log`) live
+    /// under it. A server does not start without it.
+    pub root: PathBuf,
+    /// Root of the owning monitor, for authenticated member address recovery.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_root: Option<PathBuf>,
+    /// HTTP management API bind address.
+    pub management_addr: String,
+    /// HTTP management API listen port.
+    pub management_port: u16,
+    /// Reachable address advertised in the Group 0 service registry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub management_advertise_addr: Option<std::net::IpAddr>,
+    /// RPC listen ports, one for each store in the order stores are created.
+    pub rpc_ports: Vec<u16>,
+    /// HTTP management seeds for discovering Group 0 when this node does not
+    /// host it.
+    pub group0_management_seeds: Vec<String>,
+    /// Tree page store: `block` or `mem-block`.
+    pub kv_backend: String,
+    /// WAL I/O backend: `block-device`, `file`, `uring` or `mem-block`.
+    pub wal_backend: String,
+    /// Skip the durable fdatasync of the WAL.
+    pub wal_skip_fsync: bool,
+    /// Stores created on the first start over an empty root, with `groups`
+    /// in each and `replica` as the local replica. Test and measurement
+    /// environments use these; a node's stores come from Group 0.
+    pub stores: Vec<u64>,
+    pub groups: Vec<u64>,
+    pub replica: u64,
+}
+
+impl Default for NodeConfig {
+    fn default() -> Self {
+        Self {
+            node_id: None,
+            instance_id: None,
+            root: PathBuf::new(),
+            recovery_root: None,
+            management_addr: "0.0.0.0".to_owned(),
+            management_port: crowdb_protocol::PAXOS_KV_SERVER_MGMT_BASE,
+            management_advertise_addr: None,
+            rpc_ports: Vec::new(),
+            group0_management_seeds: Vec::new(),
+            kv_backend: "block".to_owned(),
+            wal_backend: "block-device".to_owned(),
+            wal_skip_fsync: false,
+            stores: Vec::new(),
+            groups: Vec::new(),
+            replica: 1,
+        }
+    }
+}
+
+impl NodeConfig {
+    fn validate(&self) -> Result<(), String> {
+        if !["block", "mem-block"].contains(&self.kv_backend.as_str()) {
+            return Err(format!(
+                "node.kv_backend {:?} is not block or mem-block",
+                self.kv_backend
+            ));
+        }
+        if !["block-device", "file", "uring", "mem-block"].contains(&self.wal_backend.as_str()) {
+            return Err(format!(
+                "node.wal_backend {:?} is not block-device, file, uring or mem-block",
+                self.wal_backend
+            ));
+        }
+        if self.management_port == 0 {
+            return Err("node.management_port must be > 0".to_owned());
+        }
+        if self.rpc_ports.contains(&0) {
+            return Err("node.rpc_ports must not contain 0".to_owned());
+        }
+        if !(1..=128).contains(&self.replica) {
+            return Err(format!("node.replica must be in 1..=128, got {}", self.replica));
+        }
+        if !self.rpc_ports.is_empty() && self.rpc_ports.len() < self.stores.len() {
+            return Err(format!(
+                "node.rpc_ports has {} ports but node.stores needs {}",
+                self.rpc_ports.len(),
+                self.stores.len()
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Unified configuration for a `CrowDB` cluster node.
 ///
 /// Merges all sub-configs (`ServerConfig`, `PaxosConfig`,
 /// `PxElectionConfig`, `WalConfig`) and the former `PxGroup` internal
 /// flags (`force_classic`, `async_engine_apply`) into
 /// one struct with `serde` derives for TOML file loading. Runtime
-/// paths and backends are `#[serde(skip)]` — set from CLI args after
+/// paths and backends are `#[serde(skip)]` and derived from `[node]` after
 /// loading.
 ///
 /// Usage: `crowdb_common::config::load_from_file::<PaxosKvConfig>(path)`
-/// or `PaxosKvConfig::default()`, then CLI args override individual
-/// fields, then pass `&PaxosKvConfig` to `create_group_with_wal`.
+/// or `PaxosKvConfig::default()`, then pass `&PaxosKvConfig` to
+/// `create_group_with_wal`.
 ///
 /// All top-level fields are static (bind at startup / group creation).
 /// Dynamic fields are inside `WalConfig` (GC tunables).
@@ -455,43 +557,45 @@ pub struct PaxosKvConfig {
     pub wal: WalConfig,
     #[serde(default)]
     pub metrics: crowdb_common::config::MetricsConfig,
+    /// static: identity, listeners, paths and backends of this server.
+    #[serde(default)]
+    pub node: NodeConfig,
     /// static: force classic paxos path (no pipelining).
     #[serde(default)]
     pub force_classic: bool,
     /// static: async engine apply (R35).
     #[serde(default = "default_true")]
     pub async_engine_apply: bool,
-    /// static: WAL root directory. `#[serde(skip)]` — set from
-    /// `--wal-root` CLI.
+    /// static: WAL root directory. `#[serde(skip)]`, `node.root`/waldata.
     #[serde(skip)]
     pub wal_root: PathBuf,
-    /// static: group config root directory. `#[serde(skip)]` — set
-    /// from CLI.
+    /// static: group config root directory. `#[serde(skip)]`,
+    /// `node.root`/conf.
     #[serde(skip)]
     pub config_root: PathBuf,
-    /// static: crowtree data root directory. `#[serde(skip)]` — set
-    /// from CLI.
+    /// static: crowtree data root directory. `#[serde(skip)]`,
+    /// `node.root`/ctdata.
     #[serde(skip)]
     pub data_root: PathBuf,
-    /// static: WAL I/O backend label. `#[serde(skip)]` — set from
-    /// `--wal-backend`.
+    /// static: WAL I/O backend label. `#[serde(skip)]`, from
+    /// `node.wal_backend`.
     #[serde(skip)]
     pub wal_backend: String,
-    /// static: crowtree page store label. `#[serde(skip)]` — set
-    /// from `--kv-backend`.
+    /// static: crowtree page store label. `#[serde(skip)]`, from
+    /// `node.kv_backend`.
     #[serde(skip)]
     pub crowtree_store_kind: String,
-    /// static: skip durable fdatasync. `#[serde(skip)]` — set from
-    /// `--no-fsync`.
+    /// static: skip durable fdatasync. `#[serde(skip)]`, from
+    /// `node.wal_skip_fsync`.
     #[serde(skip)]
     pub wal_skip_fsync: bool,
-    /// static: log directory. `#[serde(skip)]` — set from CLI.
+    /// static: log directory. `#[serde(skip)]`, `node.root`/log unless the
+    /// launcher names another with `--log-dir`.
     #[serde(skip)]
     pub log_dir: String,
-    /// static: node root directory (the `--root` CLI arg). The four
-    /// path fields above are derived from it via `apply_root`.
-    /// `#[serde(skip)]` — set from CLI. Used to populate the
-    /// kv-server keep-alive's `data_root` field in group 0.
+    /// static: node root directory, `node.root`. The four path fields
+    /// above are derived from it via `apply_root`. `#[serde(skip)]`. Used
+    /// to populate the kv-server keep-alive's `data_root` field in group 0.
     #[serde(skip)]
     pub node_root: Option<PathBuf>,
 }
@@ -499,6 +603,7 @@ pub struct PaxosKvConfig {
 impl BaseConfig for PaxosKvConfig {
     fn validate(&self) -> Result<(), String> {
         self.validate_tree_config()?;
+        self.node.validate()?;
         if let Some(profile) = &self.election_profile {
             if !["default", "test", "e2e"].contains(&profile.as_str()) {
                 return Err(format!(
@@ -552,24 +657,18 @@ impl BaseConfig for PaxosKvConfig {
             Some("e2e") => self.election = PxElectionConfig::for_e2e(),
             _ => {}
         }
-        if self.wal_root.as_os_str().is_empty() {
+        if self.node.root.as_os_str().is_empty() {
             self.wal_root = PathBuf::from("waldata");
-        }
-        if self.config_root.as_os_str().is_empty() {
             self.config_root = PathBuf::from("conf");
-        }
-        if self.data_root.as_os_str().is_empty() {
             self.data_root = PathBuf::from("ctdata");
-        }
-        if self.wal_backend.is_empty() {
-            self.wal_backend = "block-device".to_string();
-        }
-        if self.crowtree_store_kind.is_empty() {
-            self.crowtree_store_kind = "block".to_string();
-        }
-        if self.log_dir.is_empty() {
             self.log_dir = "log".to_string();
+        } else {
+            let root = self.node.root.clone();
+            self.apply_root(&root);
         }
+        self.wal_backend.clone_from(&self.node.wal_backend);
+        self.crowtree_store_kind.clone_from(&self.node.kv_backend);
+        self.wal_skip_fsync = self.node.wal_skip_fsync;
     }
 }
 
@@ -584,6 +683,7 @@ impl Default for PaxosKvConfig {
             election_profile: None,
             wal: WalConfig::default(),
             metrics: crowdb_common::config::MetricsConfig::default(),
+            node: NodeConfig::default(),
             force_classic: false,
             // R35: async engine apply on by default — the Linearizable
             // read path's apply fence (`PxLearner::await_applied`) preserves

@@ -39,10 +39,16 @@ struct FlushBatchOptions
     using ReserveOverflow = detail::InlineFunction<Status(uint64_t, ReservedOverflowIds *)>;
     // Fixed for this flush. The parent submits only pages that survive its
     // sibling decisions; the ordinary memory flow has no persistence sink.
-    bool                                         persistent       = false;
-    size_t                                       persistent_pages = 0;
-    std::shared_ptr<FlushPersistence>            persistence      = nullptr;
-    uint64_t                                     checkpoint_token = 0;
+    // An ordinary flush over a durable store leaves sibling merges to the
+    // persistent round and clears `sibling_merge`.
+    // Nonzero for an ordinary flush over a durable store: a leaf whose
+    // estimated page bytes stay below it keeps its route and is not laid out.
+    bool                                         persistent             = false;
+    bool                                         sibling_merge          = true;
+    size_t                                       layout_candidate_bytes = 0;
+    size_t                                       persistent_pages       = 0;
+    std::shared_ptr<FlushPersistence>            persistence            = nullptr;
+    uint64_t                                     checkpoint_token       = 0;
     RunLimits                                    run_limits;
     std::optional<MaintenancePublicationOptions> consolidation;
     size_t                                       max_sources            = 64;

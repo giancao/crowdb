@@ -126,18 +126,21 @@ def start(args):
             if args.cpuset:
                 command += ["--cpuset-cpus", args.cpuset[i]]
             config = args.state.with_name(f"{args.state.stem}-kv-{i+1}.toml").resolve()
+            # The server takes everything from this file; the benchmark reads it back to check
+            # the backends, the management port and the proposal settings.
             config.write_text(f'election_profile = "{args.election_profile}"\n[paxos]\n'
                               f"max_inflight_proposals = {args.window}\ncoalesce_max_keys = {args.coalesce}\n"
-                              f"[server]\npeer_pool_size = 4\nrpc_workers = {args.workers}\nevent_write = true\n")
+                              f"[server]\npeer_pool_size = 4\nrpc_workers = {args.workers}\nevent_write = true\n"
+                              f'[node]\nroot = "/opt/crowdb/data/kv"\nmanagement_addr = "0.0.0.0"\n'
+                              f"management_port = {PAXOS_KV_SERVER_MGMT_BASE+offset}\n"
+                              f'management_advertise_addr = "127.0.0.1"\n'
+                              f"rpc_ports = [{PAXOS_KV_SERVER_RPC_BASE+offset}]\n"
+                              f"stores = [0]\ngroups = [1]\nreplica = {i+1}\n"
+                              f'kv_backend = "mem-block"\nwal_backend = "mem-block"\n')
             command += ["--mount", f"type=bind,source={config},target=/opt/crowdb/etc/kv.toml,readonly", args.image]
             if not args.sanitizer:
                 command += ["server", "paxos-kv"]
-            command += ["--root","/opt/crowdb/data/kv",
-                        "--management-port",str(PAXOS_KV_SERVER_MGMT_BASE+offset),"--management-addr","0.0.0.0",
-                        "--management-advertise-addr","127.0.0.1","--ports",str(PAXOS_KV_SERVER_RPC_BASE+offset),
-                        "--stores","0","--groups","1","--replica",str(i+1),
-                        "--kv-backend","mem-block","--wal-backend","mem-block",
-                        "--config","/opt/crowdb/etc/kv.toml","--log"]
+            command += ["--config","/opt/crowdb/etc/kv.toml","--log"]
             docker(*command)
             state["containers"].append(name)
             state["endpoints"].append(f"http://127.0.0.1:{PAXOS_KV_SERVER_MGMT_BASE+offset}")

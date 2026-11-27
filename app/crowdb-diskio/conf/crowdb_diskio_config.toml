@@ -22,5 +22,4 @@ registration_ttl_ms = 20000
 auto_discover_disks = true
 
 [metrics]
-log_dir = "log"
 interval_secs = 5

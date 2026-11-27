@@ -4,8 +4,6 @@
 //! The configuration a node's `ChunkDB` and `DiskIO` start with: the keys
 //! the node and the deployment decide. Tunables keep the service's defaults.
 
-use std::path::Path;
-
 use crate::config::NodeEntry;
 
 mod chunkdb;
@@ -36,7 +34,7 @@ pub struct DiskioDeployRequest {
 
 /// Render the node-specific `DiskIO` configuration.
 #[must_use]
-pub fn diskio_config(req: &DiskioDeployRequest, node: &NodeEntry, log_dir: &Path) -> String {
+pub fn diskio_config(req: &DiskioDeployRequest, node: &NodeEntry) -> String {
     let seeds = req
         .kv_server_mgmt_seeds
         .iter()
@@ -45,7 +43,7 @@ pub fn diskio_config(req: &DiskioDeployRequest, node: &NodeEntry, log_dir: &Path
         .join(", ");
     format!(
         "[server]\nbind_address = {:?}\nlisten_port = {}\nnode_id = {}\ndummy_disk_type = {:?}\no_direct = {}\n\
-         \n[group0]\nkv_seeds = [{}]\ninstance_id = {}\nrack_id = {}\ndisk_group_id = {}\n\n[metrics]\nlog_dir = {:?}\n",
+         \n[group0]\nkv_seeds = [{}]\ninstance_id = {}\nrack_id = {}\ndisk_group_id = {}\n",
         node.host,
         req.rpc_port,
         req.node_id,
@@ -55,6 +53,5 @@ pub fn diskio_config(req: &DiskioDeployRequest, node: &NodeEntry, log_dir: &Path
         req.instance_id,
         req.rack_id,
         req.disk_group_id,
-        log_dir.to_string_lossy(),
     )
 }

@@ -21,10 +21,12 @@ class DiscoveryBrowserCluster(BrowserClient, Cluster):
         provider = str(subnet.network_address + 2)
         monitor = "http://127.0.0.1:9095"
         host = json.loads(self.command("info", "--format", "{{json .}}"))["ID"]
-        self.addresses.append(start_node(self, 0, node_data(self, 0),
-            ("server", "web", "--bind", "0.0.0.0", "--port", "7135",
-             "--ui-root", "/opt/crowdb/ui", "--log-dir", "/opt/crowdb/data/log/web",
-             "--node-monitor", monitor), address=provider,
+        console = node_data(self, 0)
+        (console / "web.toml").write_text(
+            f'[server]\nbind = "0.0.0.0"\nport = 7135\nui_root = "/opt/crowdb/ui"\nnode_monitor = "{monitor}"\n')
+        self.addresses.append(start_node(self, 0, console,
+            ("server", "web", "--config", "/opt/crowdb/data/web.toml",
+             "--log-dir", "/opt/crowdb/data/log/web"), address=provider,
             environment=("CROWDB_RUNTIME_ROOT=/opt/crowdb/data",)))
         data = node_data(self, 1, prepare_logs=False)
         preparation = self.run_id + "-provider-owner"

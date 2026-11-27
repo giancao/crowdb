@@ -91,9 +91,11 @@ TEST(RuntimeSummary, OrdinaryAndPersistentFlushKeepRoutingForSummaryOnlyChanges)
         test.tree->apply(2, Batch{.ops = {{.key = "1001", .kind = OpKind::kPut, .value = std::string(59, 'y')}}}).ok());
     ASSERT_TRUE(test.tree->flush().ok());
     const auto ordinary = core->capture();
-    EXPECT_EQ(test.tree->tree_summary().live_value_bytes, 20000 + (79 * 60) - 1);
+    // The ordinary flush keeps the routing and does not lay the leaf out, so
+    // the summaries above it are unknown until the persistent round.
+    EXPECT_FALSE(test.tree->tree_summary().exact);
     size_t     updated       = 0;
-    const auto check_indexes = [&](const TreeRoot &view) {
+    const auto check_indexes = [&](const TreeRoot &view, bool exact = true) {
         size_t found = 0;
         for (uint64_t pid = 0; pid < prior->next_page_id; ++pid) {
             const auto page = prior->mapping.get(pid);
@@ -102,13 +104,13 @@ TEST(RuntimeSummary, OrdinaryAndPersistentFlushKeepRoutingForSummaryOnlyChanges)
             }
             EXPECT_EQ(view.mapping.get(pid), page);
             if (const auto summary = view.index_summaries.find(pid)) {
-                EXPECT_TRUE(summary->exact);
+                EXPECT_EQ(summary->exact, exact);
                 ++found;
             }
         }
         return found;
     };
-    updated = check_indexes(*ordinary);
+    updated = check_indexes(*ordinary, false);
     EXPECT_GT(updated, 0U);
     ASSERT_TRUE(test.tree->flush_with_persistent().ok());
     const auto durable = core->capture();

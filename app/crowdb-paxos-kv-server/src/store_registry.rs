@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-/// Parse the `--wal-backend` CLI value (`clap`'s `value_parser` already
+/// Parse the `node.wal_backend` value (the configuration's validation already
 /// restricts it to `["file", "uring", "mem-block", "block-device"]`) into the
 /// WAL's [`IoBackend`].
 fn parse_wal_backend(s: &str) -> std::io::Result<IoBackend> {
@@ -39,7 +39,7 @@ pub struct PaxosKvStoreRegistry {
     pub crowtree_store_kind: CrowdbTreeStoreKind,
     /// Shared by normal startup, restore, management creation and recreation.
     pub tree_runtime: Arc<crowdb_tree_ffi::TreeRuntime>,
-    /// Port pool for KV server listeners, populated from `--ports` CLI arg.
+    /// Port pool for KV server listeners, populated from `node.rpc_ports`.
     /// Used by `add_store` as a fallback before `persisted_port_for_store`.
     port_pool: Mutex<Vec<u16>>,
     /// Metrics registry shared by all stores. `None` when metrics disabled.
@@ -146,7 +146,7 @@ impl PaxosKvStoreRegistry {
         self
     }
 
-    /// Set the port pool (from `--ports` CLI argument).
+    /// Set the port pool (from `node.rpc_ports`).
     ///
     /// # Panics
     ///

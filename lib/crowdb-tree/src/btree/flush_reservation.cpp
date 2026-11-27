@@ -5,6 +5,7 @@
 #include "page_cache.h"
 #include "publication_lane.h"
 #include "snapshot/flush_persistence.h"
+#include "tree_core_geometry.h"
 
 namespace crowdb::tree::detail
 {
@@ -92,6 +93,13 @@ Status bind_flush_reservations(PublicationCoordinator &publisher, const FlushPre
     batch->publication = preparation.publication;
     batch->persistent  = preparation.persistent;
     batch->persistence = preparation.persistence;
+    // Sibling merges belong to the persistent round; a memory-only Tree has none.
+    batch->sibling_merge = preparation.persistent || !preparation.durable;
+    // An ordinary flush over a durable store leaves the layout of a leaf to
+    // the persistent round until the leaf may need its ordinary split.
+    batch->layout_candidate_bytes = !preparation.persistent && preparation.durable
+                                      ? ordinary_leaf_layout_bytes(preparation.maintenance.publication.pages)
+                                      : 0;
     if (preparation.persistent) {
         auto persistence = preparation.persistence;
         if (!persistence) {

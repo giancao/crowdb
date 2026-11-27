@@ -337,22 +337,20 @@ TEST(PersistentFlushPipeline, SplitLeavesReadTheirSharedColdPageBlockOnce)
     }
     ASSERT_TRUE(core->apply(2, inserts).ok());
     ASSERT_TRUE(core->flush().ok());
-    const auto split = core->capture();
-    ASSERT_GT(split->mapping.get(split->root_page_id)->level, 0U);
-    size_t clipped_leaves = 0;
-    for (uint64_t pid = 0; pid < split->next_page_id; ++pid) {
-        const auto page = split->mapping.get(pid);
-        if (page && page->leaf && (page->leaf->range.contains("a") || page->leaf->range.contains("z"))) {
-            ASSERT_EQ(page->leaf->bases.size(), 1U);
-            EXPECT_EQ(page->leaf->bases.front().page_block, page_block);
-            EXPECT_FALSE(page->leaf->bases.front().resident);
-            ++clipped_leaves;
-        }
-    }
-    ASSERT_EQ(clipped_leaves, 2U);
+    // The ordinary flush keeps the leaf whole over its cold base.
+    const auto kept = core->capture();
+    const auto leaf = kept->mapping.get(kept->root_page_id);
+    ASSERT_TRUE(leaf->leaf);
+    ASSERT_EQ(leaf->leaf->bases.size(), 1U);
+    EXPECT_EQ(leaf->leaf->bases.front().page_block, page_block);
+    EXPECT_FALSE(leaf->leaf->bases.front().resident);
     store->counted_read_address.store(page_block->address);
+    // The checkpoint lays the leaf out and splits it; the leaves it writes
+    // come from one read of the page block they share.
     ASSERT_TRUE(core->checkpoint().ok());
     EXPECT_EQ(store->counted_reads.load(), 1U);
+    const auto split = core->capture();
+    EXPECT_GT(split->mapping.get(split->root_page_id)->level, 0U);
     EXPECT_EQ(core->durable_coverage(), 2U);
 }
 

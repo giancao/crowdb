@@ -114,7 +114,7 @@ pub(super) async fn add_store(
         ));
     }
 
-    // Port priority: explicit request > port pool (--ports) > persisted
+    // Port priority: explicit request > port pool (node.rpc_ports) > persisted
     // config file > OS-assigned (0). Delegated to `resolve_store_port` so
     // `/system/init` and `POST /stores` stay consistent.
     let port = super::resolve_store_port(&state, req.port, req.store_id).await;

@@ -56,7 +56,7 @@ pub(super) fn err_json(
 }
 
 /// Resolve the listen port for a new store using the shared priority:
-/// explicit port > port pool (`--ports`) > persisted config > OS-assigned (0).
+/// explicit port > port pool (`node.rpc_ports`) > persisted config > OS-assigned (0).
 /// Centralized so `/system/init` and `POST /stores` stay consistent — if
 /// store 0 used `0.0.0.0:0` while the port pool still held a port, the OS
 /// could assign the pool port to store 0, causing a later `add_store` to

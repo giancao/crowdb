@@ -445,7 +445,13 @@ impl LifecycleHandler {
             payload: Vec::new(),
         };
         if let Err(error) = self.store.create_chunk_with_finalize_task(chunk, &task).await {
-            self.allocator.rollback_strips(&chunk.strips).await?;
+            if matches!(error, StoreError::OutcomeUnknown(_)) {
+                // The chunk may be published and reference these blocks, so
+                // they stay tentative until DiskDB's owner scan settles them.
+                warn!(chunk_id = ?id, %error, "chunk publication outcome unknown; retaining allocated strips");
+            } else {
+                self.allocator.rollback_strips(&chunk.strips).await?;
+            }
             return Err(error.into());
         }
         Ok(())

@@ -114,15 +114,28 @@ class FixtureTest(unittest.TestCase):
             with patch("fixture.create_network", return_value=None), patch("fixture.start_node", start), \
                     patch.object(Cluster, "ready"):
                 cluster.start()
-            arguments, options = started[0][0][3], started[0][1]
-            source = cluster.artifacts / "kv.toml"
-            self.assertEqual(source.read_text(), 'election_profile = "e2e"\n' + text)
-            self.assertEqual(arguments[arguments.index("--config") + 1], "/opt/crowdb/etc/kv.toml")
-            self.assertEqual(options["mounts"],
-                             (f"type=bind,source={source},target=/opt/crowdb/etc/kv.toml,readonly",))
-            self.assertNotIn("--keepalive-interval", arguments)
-            self.assertNotIn("--election-profile", arguments)
-            self.assertIn("--config", kv_arguments(Cluster("image", directory), 0, None))
+            data, arguments, options = started[0][0][2], started[0][0][3], started[0][1]
+            written = (data / "kv.toml").read_text()
+            self.assertTrue(written.startswith('election_profile = "e2e"\n' + text))
+            node = written[written.index("[node]"):]
+            for line in ('root = "/opt/crowdb/data/kv"', "management_port = 7000", "replica = 1",
+                         'kv_backend = "block"', 'wal_backend = "block-device"', "stores = [0]", "groups = [1]"):
+                self.assertIn(line, node)
+            self.assertEqual(arguments, ("server", "paxos-kv", "--config", "/opt/crowdb/data/kv.toml",
+                                         "--log-dir", "/opt/crowdb/data/log/kv", "--log"))
+            self.assertNotIn("mounts", options)
+
+    def test_kv_node_keys_are_written_into_the_node_table(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cluster = Cluster("image", directory, node_count=1, store_ids=(0,),
+                              node_keys=({"node_id": 2, "instance_id": 9001},))
+            data = Path(directory) / "data"
+            data.mkdir()
+            kv_arguments(cluster, 0, "10.20.30.4", data)
+            node = (data / "kv.toml").read_text().split("[node]")[1]
+            for line in ("node_id = 2", "instance_id = 9001", 'management_addr = "10.20.30.4"',
+                         'management_advertise_addr = "10.20.30.4"'):
+                self.assertIn(line, node)
 
     def test_invalid_pid_budget_fails_before_allocating_a_node(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -36,8 +36,10 @@ class NormalFlushPersistence : public ::testing::TestWithParam<std::tuple<bool, 
             config.page_store       = local_store.get();
             config.page_store_owner = local_store;
         }
-        config.frame_bytes                          = 4096;
-        config.leaf_split_bytes                     = 400;
+        config.frame_bytes = 4096;
+        // The 26 records of the test pass eight times this size, so its
+        // ordinary flush lays the root leaf out and splits it.
+        config.leaf_split_bytes                     = 128;
         config.max_inline_value                     = 32;
         config.inner_max_keys                       = 3;
         config.runtime_binding.limits.io_operations = 1;

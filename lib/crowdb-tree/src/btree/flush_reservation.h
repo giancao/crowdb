@@ -13,7 +13,9 @@ class SharedPageCache;
 
 struct FlushPreparationOptions
 {
+    // `durable` is false for a Tree whose pages all stay in memory; it has no persistent round.
     bool                                  persistent  = false;
+    bool                                  durable     = true;
     std::shared_ptr<FlushPersistence>     persistence = nullptr;
     std::shared_ptr<detail::FlushRuntime> runtime;
     std::shared_ptr<AsyncPageStore>       store;

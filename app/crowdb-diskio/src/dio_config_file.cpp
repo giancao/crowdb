@@ -267,8 +267,7 @@ bool DioConfig::load_file(const std::string &path, DioConfig &out, std::string &
     if (!read_section(root, "metrics", metrics, err)) {
         return false;
     }
-    if (metrics != nullptr && (!read_value(*metrics, "log_dir", candidate.metrics_log_dir, err) ||
-                               !read_u32(*metrics, "interval_secs", candidate.metrics_interval_secs, err))) {
+    if (metrics != nullptr && !read_u32(*metrics, "interval_secs", candidate.metrics_interval_secs, err)) {
         return false;
     }
     if (!read_disks(root, candidate, err) || !candidate.validate(err)) {

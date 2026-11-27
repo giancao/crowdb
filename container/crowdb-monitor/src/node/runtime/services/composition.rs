@@ -1,8 +1,10 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! The configuration a managed service starts with: the committed file of
-//! its intent with the node's override for its kind merged in.
+//! The configuration a service starts with: its generated file with the
+//! node's override for its kind merged in. The generated file of a managed
+//! service is the committed configuration of its intent; the monitor
+//! generates the files of KV and Web itself.
 
 use super::Result;
 use crate::DeploymentProfile;
@@ -20,11 +22,8 @@ pub(in crate::node::runtime) fn override_path(profile: &DeploymentProfile, kind:
 }
 
 /// Merge the override of the intent's kind into the committed configuration.
-/// Tables merge key by key and any other value is taken whole. A key the
-/// committed file already sets belongs to the node and its deployment, and an
-/// override that names one is refused. KV has no committed file and reads its
-/// override itself, and an intent that starts nothing has no configuration to
-/// compose.
+/// KV starts from the file the monitor generates, not from its intent, and
+/// an intent that starts nothing has no configuration to compose.
 pub(super) fn compose(profile: &DeploymentProfile, intent: &NodeServiceIntent) -> Result<String> {
     if intent.kind == "kv"
         || !matches!(
@@ -34,20 +33,32 @@ pub(super) fn compose(profile: &DeploymentProfile, intent: &NodeServiceIntent) -
     {
         return Ok(intent.configuration.clone());
     }
-    let path = override_path(profile, &intent.kind);
+    compose_generated(profile, &intent.kind, &intent.configuration)
+}
+
+/// Merge the node's override for `kind` into a generated configuration.
+/// Tables merge key by key and any other value is taken whole. A key the
+/// generated file already sets belongs to the node and its deployment, and an
+/// override that names one is refused.
+pub(in crate::node::runtime) fn compose_generated(
+    profile: &DeploymentProfile,
+    kind: &str,
+    generated: &str,
+) -> Result<String> {
+    let path = override_path(profile, kind);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(intent.configuration.clone());
+            return Ok(generated.to_owned());
         }
         Err(error) => return Err(format!("service override {}: {error}", path.display()).into()),
     };
     let overrides: toml::Table =
         toml::from_str(&text).map_err(|error| format!("service override {}: {error}", path.display()))?;
-    let mut composed: toml::Table = toml::from_str(&intent.configuration)?;
+    let mut composed: toml::Table = toml::from_str(generated)?;
     merge(&mut composed, overrides, &mut Vec::new()).map_err(|key| {
         format!(
-            "service override {} changes the committed key {key}",
+            "service override {} changes the generated key {key}",
             path.display()
         )
     })?;

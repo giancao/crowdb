@@ -9,28 +9,14 @@ use clap::Parser;
 use crowdb_common::logging::init_file_and_console_logging_split;
 use tracing::info;
 
+/// The configuration file is the only source of configuration. The other
+/// arguments say where the log goes and how detailed it is.
 #[derive(Parser, Debug)]
 #[command(name = "crowdb-web")]
 struct Args {
-    /// Bind address for the web server (default: 0.0.0.0)
+    /// Path to the TOML configuration file; `[server]` holds its keys.
     #[arg(long)]
-    bind: Option<String>,
-
-    /// Port for the web server (default: 6135)
-    #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
-    port: Option<u16>,
-
-    /// Persistent standalone draft and recovery directory for a node container.
-    #[arg(long)]
-    runtime_dir: Option<std::path::PathBuf>,
-
-    /// Directory containing the built console UI for standalone node mode.
-    #[arg(long)]
-    ui_root: Option<std::path::PathBuf>,
-
-    /// Local monitor discovery/handshake endpoint.
-    #[arg(long)]
-    node_monitor: String,
+    config: std::path::PathBuf,
 
     /// Log directory. Default: ~/.crowdb-paxos-kv/log.
     #[arg(long)]
@@ -59,25 +45,75 @@ struct Args {
     log_stderr: Option<String>,
 }
 
+/// What the party that starts the console decides for it. On a node the
+/// monitor writes these keys into the generated configuration file.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct WebConfig {
+    server: ServerConfig,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ServerConfig {
+    /// Bind address of the web server.
+    bind: String,
+    /// Port of the web server.
+    port: u16,
+    /// Persistent standalone draft and recovery directory for a node container.
+    runtime_dir: Option<std::path::PathBuf>,
+    /// Directory containing the built console UI.
+    ui_root: Option<std::path::PathBuf>,
+    /// Local monitor discovery/handshake endpoint. Required.
+    node_monitor: String,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            bind: "0.0.0.0".to_owned(),
+            port: crowdb_protocol::WEB_BASE,
+            runtime_dir: None,
+            ui_root: None,
+            node_monitor: String::new(),
+        }
+    }
+}
+
+fn load_config(path: &std::path::Path) -> Result<ServerConfig, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("failed to load configuration {}: {error}", path.display()))?;
+    let config: WebConfig = toml::from_str(&text)
+        .map_err(|error| format!("failed to load configuration {}: {error}", path.display()))?;
+    if config.server.port == 0 {
+        return Err(format!("{}: server.port must be > 0", path.display()));
+    }
+    if config.server.node_monitor.is_empty() {
+        return Err(format!("{}: server.node_monitor is required", path.display()));
+    }
+    Ok(config.server)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let args = Args::parse();
+    let config = load_config(&args.config)?;
     let _log_guards = init_logging(&args)?;
 
-    let addr = listen_address(&args)?;
+    let addr: SocketAddr = format!("{}:{}", config.bind, config.port).parse()?;
     info!(%addr, "crowdb-web starting");
 
-    let directory = args.runtime_dir.clone().unwrap_or_else(|| {
+    let directory = config.runtime_dir.clone().unwrap_or_else(|| {
         crowdb_protocol::port::namespace::runtime_root()
             .join("persistent")
             .join("console")
             .join("default")
     });
     let mut state = crowdb_web::AppState::open_standalone(directory)?;
-    if let Some(root) = args.ui_root {
+    if let Some(root) = config.ui_root {
         state.ui_root = std::sync::Arc::new(root);
     }
-    state = state.with_node_monitor(&args.node_monitor)?;
+    state = state.with_node_monitor(&config.node_monitor)?;
     if let Ok(token) = std::env::var("CROWDB_ICEBERG_READ_TOKEN") {
         state = state.with_iceberg_reader(token)?;
     }
@@ -98,12 +134,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     axum::serve(listener, crowdb_web::router(state)).await?;
     auto_join.abort();
     Ok(())
-}
-
-fn listen_address(args: &Args) -> Result<SocketAddr, std::net::AddrParseError> {
-    let bind = args.bind.as_deref().unwrap_or("0.0.0.0");
-    let port = args.port.unwrap_or(crowdb_protocol::WEB_BASE);
-    format!("{bind}:{port}").parse()
 }
 
 fn init_logging(args: &Args) -> Result<crowdb_common::logging::LogGuards, String> {

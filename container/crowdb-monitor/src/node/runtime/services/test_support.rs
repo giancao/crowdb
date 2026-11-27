@@ -107,7 +107,7 @@ impl NodeServiceForTests {
     /// The configuration `intent` would start its service with.
     ///
     /// # Errors
-    /// Rejects a malformed override and one that changes a committed key.
+    /// Rejects a malformed override and one that changes a generated key.
     pub fn compose_for_tests(profile: &DeploymentProfile, intent: &NodeServiceIntent) -> Result<String> {
         super::composition::compose(profile, intent)
     }

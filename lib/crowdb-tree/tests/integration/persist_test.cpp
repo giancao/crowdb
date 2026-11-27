@@ -208,13 +208,14 @@ TEST(Persist, TreeSummaryTracksPublishedRootAndRejectsUnknownAsZero)
 
     ASSERT_TRUE(t.apply(3, del_one("a")).ok());
     ASSERT_TRUE(t.flush().ok());
-    // Publication updates known live counts; exact graph sizes await a checkpoint.
+    // The ordinary flush does not lay the leaf out, so its live counts are
+    // unknown until the persistent round.
     const auto changed = t.tree_summary();
     EXPECT_FALSE(changed.exact);
-    EXPECT_EQ(changed.live_kv, 1U);
     EXPECT_EQ(changed.covered_slot, 3U);
     EXPECT_EQ(t.durable_coverage(), 2U);
     ASSERT_TRUE(t.flush_with_persistent().ok());
+    EXPECT_TRUE(t.tree_summary().exact);
     EXPECT_EQ(t.tree_summary().live_kv, 1U);
 }
 

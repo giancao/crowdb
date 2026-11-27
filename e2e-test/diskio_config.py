@@ -1,6 +1,9 @@
 # Copyright 2026-present Gian <crow.db@outlook.com>
 # Licensed under the Apache License, Version 2.0.
-"""DiskIO reads its whole configuration from one file, so a fixture writes that file."""
+"""DiskIO reads its whole configuration from one file, so a fixture writes that file.
+
+Where its log goes is a launch argument, as for every other service.
+"""
 
 import json
 
@@ -27,8 +30,6 @@ def diskio_arguments(data, bind, port=7200, o_direct=True, dummy_disk=None, disk
     sections = [("server", server)]
     if group0:
         sections.append(("group0", group0))
-    if log:
-        sections.append(("metrics", {"log_dir": f"{DATA}/log/diskio"}))
     lines = []
     for name, values in sections:
         lines.append(f"[{name}]")
@@ -38,4 +39,5 @@ def diskio_arguments(data, bind, port=7200, o_direct=True, dummy_disk=None, disk
         lines += ["[[disk]]", f"id = {json.dumps(identity)}", f"path = {json.dumps(path)}",
                   f"zone_capacity = {capacity}", ""]
     (data / "diskio.toml").write_text("\n".join(lines))
-    return ("server", "diskio", "--config", f"{DATA}/diskio.toml")
+    logs = ("--log-dir", f"{DATA}/log/diskio") if log else ()
+    return ("server", "diskio", "--config", f"{DATA}/diskio.toml", *logs)

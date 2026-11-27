@@ -30,7 +30,9 @@ struct TestPhysicalPages
         config.frame_bytes      = 4096;
         config.max_inline_value = 64;
         config.max_key_size     = 6000;
-        config.leaf_split_bytes = 3000;
+        // Three 5000-byte keys pass eight times this size, so an ordinary
+        // flush lays the leaf out and gives every key its own page.
+        config.leaf_split_bytes = 1500;
         const auto status       = TreeCore::open(config, &core);
         EXPECT_TRUE(status.ok()) << status.to_string();
     }

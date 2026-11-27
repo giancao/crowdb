@@ -94,7 +94,7 @@ fn an_override_cannot_change_what_the_committed_file_sets() {
         let error =
             NodeServiceForTests::compose_for_tests(&profile, &start("chunkdb", COMMITTED)).unwrap_err();
         assert!(
-            error.to_string().contains("changes the committed key server"),
+            error.to_string().contains("changes the generated key server"),
             "{error}"
         );
     }

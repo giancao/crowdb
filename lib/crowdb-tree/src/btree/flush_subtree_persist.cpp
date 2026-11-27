@@ -282,37 +282,48 @@ FinalPageSummary FlushBatch::State::Subtree::child_summary(uint64_t page_id, Ind
     return result;
 }
 
+// The first or last leaf below `page_id` that holds an encoded entry, as
+// recovery derives it: an empty leaf is no fence and is passed over. Returns
+// kInvalidPageId for a subtree of empty leaves and nullopt for an absent page.
+std::optional<uint64_t> FlushBatch::State::Subtree::fence_leaf(uint64_t page_id, bool upper, size_t depth) const
+{
+    const auto page = depth < owner.options.max_route_depth ? find_page(page_id) : nullptr;
+    if (!page) {
+        return std::nullopt;
+    }
+    if (page->level == 0) {
+        const bool empty =
+            page->primary && page->primary->frame.summary && page->primary->frame.summary->encoded_entries == 0;
+        return empty ? kInvalidPageId : page_id;
+    }
+    if (!page->inner) {
+        if (page->primary && page->primary->frame.summary && page->primary->frame.summary->inner_fences) {
+            return upper ? page->primary->frame.summary->inner_fences->upper_leaf
+                         : page->primary->frame.summary->inner_fences->lower_leaf;
+        }
+        // Native import validates the graph before publishing its immutable frames.
+        const auto &page_block = page->inner_page_block;
+        if (page_block && page_block->storage == PageBlockStorage::kResidentFrame) {
+            const auto *frame = page_block->resident_frame.data();
+            if (frame_fences_are_page_ids(frame)) {
+                return upper ? frame_upper_fence_page_id(frame) : frame_lower_fence_page_id(frame);
+            }
+        }
+        return std::nullopt;
+    }
+    const auto &children = page->inner->children;
+    for (size_t index = 0; index < children.size(); ++index) {
+        const auto leaf = fence_leaf(children[upper ? children.size() - 1 - index : index], upper, depth + 1);
+        if (!leaf || *leaf != kInvalidPageId) {
+            return leaf;
+        }
+    }
+    return kInvalidPageId;
+}
+
 InnerEncodeFences FlushBatch::State::Subtree::fences(uint64_t page_id) const
 {
-    auto edge = [&](bool upper) {
-        auto next = page_id;
-        for (size_t depth = 0; depth < owner.options.max_route_depth; ++depth) {
-            auto page = find_page(next);
-            if (!page) {
-                return kInvalidPageId;
-            }
-            if (page->level == 0) {
-                return next;
-            }
-            if (!page->inner) {
-                if (page->primary && page->primary->frame.summary && page->primary->frame.summary->inner_fences) {
-                    return upper ? page->primary->frame.summary->inner_fences->upper_leaf
-                                 : page->primary->frame.summary->inner_fences->lower_leaf;
-                }
-                // Native import validates the graph before publishing its immutable frames.
-                const auto &page_block = page->inner_page_block;
-                if (page_block && page_block->storage == PageBlockStorage::kResidentFrame) {
-                    const auto *frame = page_block->resident_frame.data();
-                    if (frame_fences_are_page_ids(frame)) {
-                        return upper ? frame_upper_fence_page_id(frame) : frame_lower_fence_page_id(frame);
-                    }
-                }
-                return kInvalidPageId;
-            }
-            next = upper ? page->inner->children.back() : page->inner->children.front();
-        }
-        return kInvalidPageId;
-    };
-    return {.lower_leaf = edge(false), .upper_leaf = edge(true)};
+    return {.lower_leaf = fence_leaf(page_id, false, 0).value_or(kInvalidPageId),
+            .upper_leaf = fence_leaf(page_id, true, 0).value_or(kInvalidPageId)};
 }
 } // namespace crowdb::tree

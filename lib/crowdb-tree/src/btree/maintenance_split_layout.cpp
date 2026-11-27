@@ -140,6 +140,29 @@ Status SplitWindowCursor::advance(bool complete)
     return Status::Ok();
 }
 
+size_t SplitWindowCursor::whole_bytes() const noexcept
+{
+    size_t bytes = kPageOverhead;
+    for (const auto output : layout_.primary_bytes) {
+        bytes += output - kPageOverhead;
+    }
+    return bytes;
+}
+
+void SplitWindowCursor::keep_whole()
+{
+    LeafLayoutStats stats;
+    for (const auto &output : layout_.statistics) {
+        stats.kv_count += output.kv_count;
+        stats.kv_bytes += output.kv_bytes;
+        stats.key_bytes += output.key_bytes;
+    }
+    const auto bytes = whole_bytes();
+    layout_.separators.clear();
+    layout_.primary_bytes.assign(1, bytes);
+    layout_.statistics.assign(1, stats);
+}
+
 Status plan_split_window(const std::shared_ptr<const PageState> &page, const PageMaintenanceLimits &limits,
                          SplitWindowLayout *layout, MaintenancePublicationResult *result)
 {

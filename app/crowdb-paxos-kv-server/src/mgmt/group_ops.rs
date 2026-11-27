@@ -305,7 +305,7 @@ async fn add_group_owned(
     // Persist the group config to node-config.json so the replica_id
     // and membership survive a restart. Without this, single-replica
     // groups (no remote-replica trigger) would have no node-config.json
-    // entry, and restore would fall back to the CLI --replica default.
+    // entry, and restore would fall back to the node.replica default.
     if let Some(g) = store.get_group(req.group_id) {
         g.persist_config().await;
     }

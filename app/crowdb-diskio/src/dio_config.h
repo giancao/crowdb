@@ -83,12 +83,14 @@ struct DioConfig
 
     // Metrics logging. When metrics_interval_secs > 0, system metrics
     // (CPU, RSS, TCP, DRAM BW) are flushed to a log file every interval.
+    // The directory is the `--log-dir` argument, not a configuration key.
     std::string metrics_log_dir =
         (crowdb::common::runtime_root() / "persistent" / "manual" / "diskio" / "log").string();
     uint32_t metrics_interval_secs = 5; // 0 disables metrics logging
 
     // Load the file named by the required `--config <path>`, the only
-    // source of configuration. Returns false on error (msg in err).
+    // source of configuration, and take the log directory from the optional
+    // `--log-dir <dir>`. Returns false on error (msg in err).
     static bool parse_args(int argc, char *argv[], DioConfig &out, std::string &err);
 
     // Overlay a TOML file on compiled defaults. Assignment to out is

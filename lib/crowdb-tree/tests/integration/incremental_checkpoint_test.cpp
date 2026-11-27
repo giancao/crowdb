@@ -307,6 +307,161 @@ TEST(IncrementalCheckpoint, MiddleLeafSplitAndMergeKeepOuterLeafLocations)
     }
 }
 
+// With a durable page store an ordinary flush does not join sibling leaves:
+// two adjacent leaves emptied by deletes stay two leaves until a persistent round.
+TEST(IncrementalCheckpoint, OrdinaryFlushDoesNotMergeSiblingLeaves)
+{
+    PageMemStore store(1);
+    Config       options;
+    options.page_store       = &store;
+    options.leaf_split_bytes = 1024;
+    options.frame_bytes      = 4096;
+    Crowdbtree                         tree(options);
+    std::map<std::string, std::string> oracle;
+    Batch                              batch;
+    for (int index = 0; index < 200; ++index) {
+        auto value = std::string(200, static_cast<char>('a' + (index % 26)));
+        batch.ops.push_back({.key = key(index), .kind = OpKind::kPut, .value = value});
+        oracle[key(index)] = value;
+    }
+    ASSERT_TRUE(tree.apply(1, batch).ok());
+    tree.force_advance_slot(1);
+    ASSERT_TRUE(tree.flush_with_persistent().ok());
+
+    const auto leaves = ordered_leaves(tree);
+    ASSERT_GT(leaves.size(), 8U);
+    Batch remove;
+    {
+        const auto view = RuntimeTreeAccess_for_tests::capture(tree);
+        for (const auto at : {leaves.size() / 2, (leaves.size() / 2) + 1}) {
+            const auto page = view->mapping.get(leaves[at]);
+            for (const auto &[key, value] : oracle) {
+                if (page->leaf->range.contains(Slice(key))) {
+                    remove.ops.push_back({.key = key, .kind = OpKind::kDelete, .value = {}});
+                }
+            }
+        }
+    }
+    ASSERT_GT(remove.ops.size(), 2U);
+    for (const auto &op : remove.ops) {
+        oracle.erase(op.key);
+    }
+    tree.set_gc_watermark(1000000, 1000000);
+    const auto slot = tree.contiguous_slot() + 1;
+    ASSERT_TRUE(tree.apply(slot, remove).ok());
+    tree.force_advance_slot(slot);
+    ASSERT_TRUE(tree.flush().ok());
+    EXPECT_EQ(ordered_leaves(tree), leaves);
+
+    std::vector<scan_entry> entries;
+    bool                    truncated = false;
+    ASSERT_TRUE(tree.scan(Slice(), Slice(), Slice(), 0, 0, false, 0, &entries, &truncated).ok());
+    ASSERT_EQ(entries.size(), oracle.size());
+    auto expected = oracle.begin();
+    for (const auto &entry : entries) {
+        EXPECT_EQ(entry.key, expected->first);
+        EXPECT_EQ(entry.value, expected->second);
+        ++expected;
+    }
+}
+
+// An ordinary flush empties the first leaf; the persistent round joins it
+// with its neighbor and the store reopens.
+TEST(IncrementalCheckpoint, PersistentRoundJoinsLeavesAnOrdinaryFlushEmptied)
+{
+    PageMemStore store(1);
+    Config       options;
+    options.page_store                       = &store;
+    options.leaf_split_bytes                 = 160;
+    options.frame_bytes                      = 4096;
+    auto                               owner = std::make_unique<Crowdbtree>(options);
+    auto                              &tree  = *owner;
+    std::map<std::string, std::string> oracle;
+    fill(&tree, 400, &oracle);
+    ASSERT_TRUE(tree.flush_with_persistent().ok());
+
+    const auto leaves = ordered_leaves(tree);
+    ASSERT_GT(leaves.size(), 60U);
+    Batch remove;
+    {
+        const auto view = RuntimeTreeAccess_for_tests::capture(tree);
+        for (size_t at = 0; at != 1; ++at) {
+            const auto page = view->mapping.get(leaves[at]);
+            for (const auto &[key, value] : oracle) {
+                if (page->leaf->range.contains(Slice(key))) {
+                    remove.ops.push_back({.key = key, .kind = OpKind::kDelete, .value = {}});
+                }
+            }
+        }
+    }
+    ASSERT_FALSE(remove.ops.empty());
+    for (const auto &op : remove.ops) {
+        oracle.erase(op.key);
+    }
+    tree.set_gc_watermark(1000000, 1000000);
+    const auto slot = tree.contiguous_slot() + 1;
+    ASSERT_TRUE(tree.apply(slot, remove).ok());
+    tree.force_advance_slot(slot);
+    ASSERT_TRUE(tree.flush().ok());
+    ASSERT_EQ(ordered_leaves(tree), leaves);
+    ASSERT_TRUE(tree.flush_with_persistent().ok());
+    EXPECT_EQ(ordered_leaves(tree).size(), leaves.size() - 1);
+
+    owner.reset();
+    std::unique_ptr<Crowdbtree> reopened;
+    const auto                  status = Crowdbtree::open(options, &reopened);
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    std::vector<scan_entry> entries;
+    bool                    truncated = false;
+    ASSERT_TRUE(reopened->scan(Slice(), Slice(), Slice(), 0, 0, false, 0, &entries, &truncated).ok());
+    EXPECT_EQ(entries.size(), oracle.size());
+}
+
+// A long run of emptied leaves joins in one persistent round.
+TEST(IncrementalCheckpoint, ManyAdjacentEmptiedLeavesJoinInOnePersistentRound)
+{
+    PageMemStore store(1);
+    Config       options;
+    options.page_store       = &store;
+    options.leaf_split_bytes = 160;
+    options.frame_bytes      = 4096;
+    Crowdbtree                         tree(options);
+    std::map<std::string, std::string> oracle;
+    fill(&tree, 400, &oracle);
+    ASSERT_TRUE(tree.flush_with_persistent().ok());
+
+    const auto leaves = ordered_leaves(tree);
+    ASSERT_GT(leaves.size(), 90U);
+    Batch remove;
+    {
+        const auto view = RuntimeTreeAccess_for_tests::capture(tree);
+        for (size_t at = 5; at != 85; ++at) {
+            const auto page = view->mapping.get(leaves[at]);
+            for (const auto &[key, value] : oracle) {
+                if (page->leaf->range.contains(Slice(key))) {
+                    remove.ops.push_back({.key = key, .kind = OpKind::kDelete, .value = {}});
+                }
+            }
+        }
+    }
+    ASSERT_FALSE(remove.ops.empty());
+    for (const auto &op : remove.ops) {
+        oracle.erase(op.key);
+    }
+    tree.set_gc_watermark(1000000, 1000000);
+    const auto slot = tree.contiguous_slot() + 1;
+    ASSERT_TRUE(tree.apply(slot, remove).ok());
+    tree.force_advance_slot(slot);
+    const auto flushed = tree.flush_with_persistent();
+    ASSERT_TRUE(flushed.ok()) << flushed.to_string();
+    EXPECT_EQ(ordered_leaves(tree).size(), leaves.size() - 80);
+
+    std::vector<scan_entry> entries;
+    bool                    truncated = false;
+    ASSERT_TRUE(tree.scan(Slice(), Slice(), Slice(), 0, 0, false, 0, &entries, &truncated).ok());
+    EXPECT_EQ(entries.size(), oracle.size());
+}
+
 TEST(IncrementalCheckpoint, EmptiedLeafMergesIntoItsNeighborInTheSamePersistentRound)
 {
     PageMemStore store(1);

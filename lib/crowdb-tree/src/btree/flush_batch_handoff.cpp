@@ -31,7 +31,9 @@ std::shared_ptr<const PageEntry> append_runs(const PageEntry                    
     metrics.writeback_candidate   = true;
     metrics.overlay_runs += runs.size();
     metrics.overlay_entries += entries;
-    metrics.page_size_estimate_bytes += bytes;
+    // An upper bound on what these entries add to the primary page: `bytes`
+    // counts key, value and cell header; every record also takes a slot.
+    metrics.page_size_estimate_bytes += bytes + (entries * kLeafSlotSize);
     return page;
 }
 } // namespace

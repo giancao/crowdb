@@ -27,33 +27,43 @@ bool parse_dummy_disk_type(const std::string &s, DummyDiskType &out)
 bool DioConfig::parse_args(int argc, char *argv[], DioConfig &out, std::string &err)
 {
     const char *config_path = nullptr;
+    const char *log_dir     = nullptr;
     for (int i = 1; i < argc; i++) {
         const std::string_view arg = argv[i];
         if (arg == "--help" || arg == "-h") {
-            std::printf("usage: crowdb-diskio --config <toml>\n"
+            std::printf("usage: crowdb-diskio --config <toml> [--log-dir <dir>]\n"
                         "  The file is the only source of configuration; "
-                        "conf/crowdb_diskio_config.toml lists its keys.\n");
+                        "conf/crowdb_diskio_config.toml lists its keys.\n"
+                        "  --log-dir names the directory of the metrics log.\n");
             std::exit(0);
         }
-        if (arg != "--config") {
+        const bool config = arg == "--config";
+        if (!config && arg != "--log-dir") {
             err = "unknown argument: " + std::string(arg);
             return false;
         }
+        auto &value = config ? config_path : log_dir;
         if (i + 1 >= argc) {
-            err = "--config requires a path";
+            err = std::string(arg) + " requires a path";
             return false;
         }
-        if (config_path != nullptr) {
-            err = "--config may be specified only once";
+        if (value != nullptr) {
+            err = std::string(arg) + " may be specified only once";
             return false;
         }
-        config_path = argv[++i];
+        value = argv[++i];
     }
     if (config_path == nullptr) {
         err = "--config <path> is required";
         return false;
     }
-    return load_file(config_path, out, err);
+    if (!load_file(config_path, out, err)) {
+        return false;
+    }
+    if (log_dir != nullptr) {
+        out.metrics_log_dir = log_dir;
+    }
+    return true;
 }
 
 bool DioConfig::validate(std::string &err) const

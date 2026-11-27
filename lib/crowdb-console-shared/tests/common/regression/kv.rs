@@ -17,9 +17,10 @@ use std::{path::Path, time::Duration};
 
 const RACK: u64 = 1;
 
-/// The election preset, proposal window and transport settings of a KV
-/// server are keys of its configuration file.
-fn configuration(options: &TestSetup) -> String {
+/// A KV server takes everything from its configuration file: the election
+/// preset, proposal window and transport settings, and in `[node]` its
+/// identity, listeners, root and storage backends.
+fn configuration(node: u64, management: u16, rpc: u16, directory: &Path, options: &TestSetup) -> String {
     let mut configuration = String::from("election_profile = \"e2e\"\n[paxos]\n");
     tunable(&mut configuration, "max_inflight_proposals", options.max_inflight);
     tunable(&mut configuration, "coalesce_max_keys", options.coalesce_max_keys);
@@ -40,22 +41,24 @@ fn configuration(options: &TestSetup) -> String {
         configuration.push_str("[metrics]\n");
         tunable(&mut configuration, "interval_secs", Some(interval));
     }
+    let root = directory.to_string_lossy();
+    let mut node = format!(
+        "[node]\nnode_id = {node}\nroot = {root:?}\nmanagement_addr = \"127.0.0.1\"\n\
+         management_port = {management}\nrpc_ports = [{rpc}]\n"
+    );
+    tunable(
+        &mut node,
+        "kv_backend",
+        options.kv_backend.as_ref().map(|backend| format!("{backend:?}")),
+    );
+    tunable(
+        &mut node,
+        "wal_backend",
+        options.wal_backend.as_ref().map(|backend| format!("{backend:?}")),
+    );
+    tunable(&mut node, "wal_skip_fsync", options.no_fsync.then_some(true));
+    configuration.push_str(&node);
     configuration
-}
-
-/// The storage backends have no key in the configuration file.
-fn backend_arguments(options: &TestSetup) -> Vec<String> {
-    let mut arguments = Vec::new();
-    if let Some(backend) = &options.kv_backend {
-        arguments.extend(["--kv-backend".into(), backend.clone()]);
-    }
-    if let Some(backend) = &options.wal_backend {
-        arguments.extend(["--wal-backend".into(), backend.clone()]);
-    }
-    if options.no_fsync {
-        arguments.push("--no-fsync".into());
-    }
-    arguments
 }
 
 /// Start one KV server whose root is `directory` and return its host PID.
@@ -69,21 +72,9 @@ async fn launch(
     let logs = directory.join("log");
     std::fs::create_dir_all(&logs)?;
     let config = directory.join("kv.toml");
-    std::fs::write(&config, configuration(options))?;
-    let mut arguments: Vec<String> = [
-        "--management-addr",
-        "127.0.0.1",
-        "--management-port",
-        &management.to_string(),
-        "--ports",
-        &rpc.to_string(),
-        "--node-id",
-        &node.to_string(),
-    ]
-    .map(String::from)
-    .into();
-    arguments.extend(backend_arguments(options));
-    for (name, path) in [("--root", directory), ("--log-dir", &logs), ("--config", &config)] {
+    std::fs::write(&config, configuration(node, management, rpc, directory, options))?;
+    let mut arguments = Vec::new();
+    for (name, path) in [("--config", &config), ("--log-dir", &logs)] {
         arguments.extend([name.into(), path.to_string_lossy().into_owned()]);
     }
     let output = logs.join("crowdb-paxos-kv-server.stdout.log");

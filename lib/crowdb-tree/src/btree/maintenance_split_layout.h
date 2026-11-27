@@ -51,6 +51,12 @@ class SplitWindowCursor
         return std::move(layout_);
     }
 
+    // Exact page bytes of a completely laid out page taken as one output.
+    [[nodiscard]] size_t whole_bytes() const noexcept;
+    // Drops the split of a completely laid out page: one output carries the
+    // exact size and counts of all of them.
+    void keep_whole();
+
   private:
     Status                           advance(bool complete);
     std::shared_ptr<const PageState> page_;

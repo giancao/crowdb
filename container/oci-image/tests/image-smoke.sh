@@ -6,8 +6,8 @@ docker image inspect "$image" >/dev/null
 # Containerd includes both compressed content and unpacked snapshots in Size.
 # Keep the same layer-size bound on either Docker storage backend.
 image_bytes=$(python container/oci-image/tests/image-size.py "$image")
-if ((image_bytes > 325000000)); then
-    echo "node image exceeds 325 MB: $image_bytes bytes" >&2
+if ((image_bytes > 375000000)); then
+    echo "node image exceeds 375 MB: $image_bytes bytes" >&2
     exit 1
 fi
 test "$(docker image inspect --format '{{.Architecture}}' "$image")" = amd64

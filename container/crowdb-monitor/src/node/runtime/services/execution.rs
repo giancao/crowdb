@@ -232,7 +232,7 @@ async fn apply(
                 service.env.insert("CROWDB_PHYSICAL_HOST_ID".into(), host);
             }
             let logs = profile.paths.log_root.join(&intent.service_id);
-            if matches!(intent.kind.as_str(), "diskdb" | "chunkdb" | "chunk-kv") {
+            if matches!(intent.kind.as_str(), "diskdb" | "diskio" | "chunkdb" | "chunk-kv") {
                 service
                     .args
                     .extend(["--log-dir".into(), logs.to_string_lossy().into_owned()]);

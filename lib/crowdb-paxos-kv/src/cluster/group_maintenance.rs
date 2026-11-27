@@ -19,7 +19,7 @@
 //! 3. Conditionally forces a durable WAL flush via
 //!    [`WalEngine::flush_all`] — only when
 //!    `time-since-last-wal-flush >= wal_flush_interval_ms`, so WAL data
-//!    is persisted even with `--no-fsync`. `0` disables (WAL is still
+//!    is persisted even with `node.wal_skip_fsync`. `0` disables (WAL is still
 //!    flushed on shutdown).
 //! 4. Advances the engine's GC retention watermark
 //!    ([`KVEngine::set_gc_watermark`](crate::kv::KVEngine::set_gc_watermark)),
@@ -365,7 +365,7 @@ pub(crate) async fn run_pass(group: &PxGroup, do_flush: bool) {
     }
 
     // 3. Conditionally force a durable WAL flush (real fsync, even with
-    //    --no-fsync). Gated on wal_flush_interval_ms so we don't fsync
+    //    node.wal_skip_fsync). Gated on wal_flush_interval_ms so we don't fsync
     //    every tick. The WAL writer's own pipeline mutex serializes
     //    flush commands against appends — no extra lock needed here.
     let wal_interval = group.config.election.wal_flush_interval_ms;

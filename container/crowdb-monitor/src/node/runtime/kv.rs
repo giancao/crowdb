@@ -7,6 +7,10 @@ use crowdb_protocol::mgmt::node::NodeBinding;
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, time::Duration};
 
+/// Carries the node's advertised management address from the profile to the
+/// generated KV configuration. It is not passed on to the KV process.
+const ADVERTISE_ADDRESS: &str = "CROWDB_PAXOS_KV_MANAGEMENT_ADVERTISE_ADDR";
+
 pub(super) fn resume_allowed(profile: &DeploymentProfile, accepted: &AcceptedNode) -> Result<bool> {
     let root = &profile.paths.data_root;
     Ok(accepted.prepared
@@ -51,10 +55,7 @@ pub(super) fn node_profile(config: &super::NodeRuntimeConfig) -> Result<Deployme
         .find(|service| service.id == "kv")
         .ok_or("node profile requires KV service")?
         .env
-        .insert(
-            "CROWDB_PAXOS_KV_MANAGEMENT_ADVERTISE_ADDR".into(),
-            address.to_string(),
-        );
+        .insert(ADVERTISE_ADDRESS.into(), address.to_string());
     Ok(profile)
 }
 
@@ -163,6 +164,48 @@ pub(super) async fn start_for_cleanup(
     wait_ready(profile, processes).await
 }
 
+/// The keys of a KV server this node decides: identity, listeners, paths
+/// and the Group 0 seeds. The node's `kv` override supplies any tunable.
+fn configuration(
+    profile: &DeploymentProfile,
+    accepted: &AcceptedNode,
+    root: &std::path::Path,
+    advertise: Option<String>,
+    seeds: Vec<String>,
+) -> Result<String> {
+    let (management_port, rpc_port) = ports(profile)?;
+    let rpc_health_port = rpc_port
+        .checked_add(1)
+        .ok_or("Paxos KV RPC listener has no health port")?;
+    let node_id = i64::try_from(accepted.node_id)?;
+    let mut node = toml::Table::new();
+    node.insert("node_id".into(), node_id.into());
+    node.insert("instance_id".into(), node_id.into());
+    node.insert("root".into(), root.to_string_lossy().into_owned().into());
+    node.insert(
+        "recovery_root".into(),
+        profile.paths.data_root.to_string_lossy().into_owned().into(),
+    );
+    node.insert("management_port".into(), i64::from(management_port).into());
+    if let Some(address) = advertise {
+        node.insert("management_advertise_addr".into(), address.into());
+    }
+    node.insert(
+        "rpc_ports".into(),
+        toml::Value::Array(vec![
+            i64::from(rpc_port).into(),
+            i64::from(rpc_health_port).into(),
+        ]),
+    );
+    node.insert(
+        "group0_management_seeds".into(),
+        toml::Value::Array(seeds.into_iter().map(Into::into).collect()),
+    );
+    let mut generated = toml::Table::new();
+    generated.insert("node".into(), toml::Value::Table(node));
+    Ok(toml::to_string(&generated)?)
+}
+
 async fn spawn(
     profile: &DeploymentProfile,
     processes: &mut ProcessManager,
@@ -175,6 +218,7 @@ async fn spawn(
         processes.stop("kv", Duration::from_secs(5)).await?;
     }
     let mut kv = service(profile, "kv")?;
+    let advertise = kv.env.remove(ADVERTISE_ADDRESS);
     kv.env.insert(
         "CROWDB_PAXOS_KV_CLUSTER_ID".into(),
         accepted.bootstrap.cluster_id.clone(),
@@ -185,37 +229,23 @@ async fn spawn(
         .join("kv")
         .join(format!("node-{}", accepted.node_id));
     std::fs::create_dir_all(&root)?;
-    let (management_port, rpc_port) = ports(profile)?;
-    let rpc_health_port = rpc_port
-        .checked_add(1)
-        .ok_or("Paxos KV RPC listener has no health port")?;
+    let seeds = durable::read::<NodeBinding>(&profile.paths.data_root.join("node-binding.json"))?
+        .map(|binding| binding.management_seeds)
+        .unwrap_or_default();
+    let generated = configuration(profile, accepted, &root, advertise, seeds)?;
+    let composed = super::services::compose_generated(profile, "kv", &generated)?;
+    // Written again at every start. `<data_root>/services` holds the managed
+    // services of the node's intents, which KV is not launched from.
+    std::fs::create_dir_all(&profile.paths.run_root)?;
+    let config = profile.paths.run_root.join("kv.toml");
+    durable::write_bytes(&config, composed.as_bytes())?;
     kv.args = vec![
-        "--node-recovery-root".into(),
-        profile.paths.data_root.to_string_lossy().into_owned(),
-        "--root".into(),
-        root.to_string_lossy().into_owned(),
-        "--management-port".into(),
-        management_port.to_string(),
-        "--ports".into(),
-        format!("{rpc_port},{rpc_health_port}"),
-        "--instance-id".into(),
-        accepted.node_id.to_string(),
-        "--node-id".into(),
-        accepted.node_id.to_string(),
+        "--config".into(),
+        config.to_string_lossy().into_owned(),
         "--log-dir".into(),
         profile.paths.log_root.join("kv").to_string_lossy().into_owned(),
         "--log".into(),
     ];
-    let overrides = super::services::override_path(profile, "kv");
-    if overrides.try_exists()? {
-        kv.args
-            .extend(["--config".into(), overrides.to_string_lossy().into_owned()]);
-    }
-    if let Some(binding) = durable::read::<NodeBinding>(&profile.paths.data_root.join("node-binding.json"))? {
-        for seed in binding.management_seeds {
-            kv.args.extend(["--group0-management-seed".into(), seed]);
-        }
-    }
     processes.start(&kv, &BTreeMap::new()).await?;
     Ok(())
 }

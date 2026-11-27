@@ -52,7 +52,7 @@ class Case:
     restart: bool = False
     groups_per_node: tuple | None = None
     persisted_paths: tuple = ()
-    node_args: tuple | None = None
+    node_keys: tuple | None = None
     kv_config: str | None = None
     service_overrides: tuple = ()
     advertise: bool = False
@@ -139,11 +139,11 @@ KV_CASES = (
     Case("kv.membership", "kv::authority::ordinary_and_malformed_writes_cannot_change_hash_slot_authority", (1,)),
     Case("kv.membership", "kv::authority::raw_owner_rpc_rejects_malformed_authority_and_cross_namespace_mutation", (1,)),
     Case("kv.group0", "kv::discovery::paused_bootstrap_admits_no_registration_writes",
-         stores_per_node=((),), groups=(), node_args=(("--node-id", "2"),), kv_config=KV_HEARTBEAT_EVERY_SECOND,
+         stores_per_node=((),), groups=(), node_keys=({"node_id": 2},), kv_config=KV_HEARTBEAT_EVERY_SECOND,
          advertise=True),
     Case("kv.group0", "kv::discovery::nonmember_recovers_discovery_and_registration_identity",
-         stores_per_node=((), ()), groups=(), node_args=(
-             ("--instance-id", "9001", "--node-id", "1"), ("--node-id", "2")),
+         stores_per_node=((), ()), groups=(), node_keys=(
+             {"instance_id": 9001, "node_id": 1}, {"node_id": 2}),
          kv_config=KV_HEARTBEAT_EVERY_SECOND, advertise=True),
     Case("kv.recovery", "kv::failover::graceful_leader_shutdown", (0, 1, 2), True),
     Case("kv.membership", "kv::failover::remove_leader_and_continue", (0, 1, 2), True),
@@ -755,7 +755,7 @@ def allocate_cluster(case, image, artifacts, bundle, data_root):
                    node_count=len(case.stores_per_node or case.stores),
                    store_ids=case.stores, wire_replicas=case.wired,
                    stores_per_node=case.stores_per_node, groups=case.groups,
-                   groups_per_node=case.groups_per_node, node_args=case.node_args, kv_config=case.kv_config,
+                   groups_per_node=case.groups_per_node, node_keys=case.node_keys, kv_config=case.kv_config,
                    advertise=case.advertise)
 
 

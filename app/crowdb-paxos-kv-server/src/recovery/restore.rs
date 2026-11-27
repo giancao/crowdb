@@ -9,7 +9,7 @@
 //! [`crate::recovery::startup::create_group_with_wal_on_runtime`] (which replays the WAL,
 //! opens the crowdb-tree engine, and applies the persisted membership
 //! from `node-config.json` — including remote-replica endpoints), and
-//! starts the stores. No `--stores`/`--groups` CLI args are needed;
+//! starts the stores. No `node.stores`/`node.groups` keys are needed;
 //! local disk is the source of truth for which stores/groups this node
 //! hosts. Group 0 is consulted afterward by
 //! [`crate::recovery::reconcile::reconcile_with_group0`] as verification and as
@@ -276,7 +276,7 @@ fn new_store(registry: &PaxosKvStoreRegistry, store_id: u64, port: u16) -> Arc<P
 /// Load every local store/group from disk and start them.
 ///
 /// Groups `local_groups` by `store_id`, creates each `PxKvStore`
-/// (port from the `--ports` pool, else `persisted_port_for_store`,
+/// (port from the `node.rpc_ports` pool, else `persisted_port_for_store`,
 /// else OS-assigned 0), then calls [`create_group_with_wal_on_runtime`] per group
 /// with [`PxLocalReplicaRole::Follower`] (the election driver
 /// promotes), `add_group`, `store.start()`, and registers the store.

@@ -457,7 +457,7 @@ impl WalEngine {
 
     /// Durably flush all active segments (real `fsync`/`sync_all`). Used
     /// during shutdown to persist WAL data to disk. Always durable —
-    /// even when `--no-fsync` is set, the final shutdown flush persists
+    /// even when `node.wal_skip_fsync` is set, the final shutdown flush persists
     /// data so a restart can recover. Does NOT seal or rotate segments.
     ///
     /// # Errors

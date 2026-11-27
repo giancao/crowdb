@@ -40,6 +40,7 @@ struct FlushBatch::State::Subtree
     void                                           persist_next();
     Status                                         prepare_root();
     [[nodiscard]] InnerEncodeFences                fences(uint64_t page_id) const;
+    [[nodiscard]] std::optional<uint64_t>          fence_leaf(uint64_t page_id, bool upper, size_t depth) const;
     [[nodiscard]] FinalPageSummary                 child_summary(uint64_t page_id, IndexSummary live) const;
     [[nodiscard]] IndexSummary                     index_summary(uint64_t page_id) const;
     [[nodiscard]] IndexSummary                     previous_summary(uint64_t page_id) const;

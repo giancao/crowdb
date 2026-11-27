@@ -28,7 +28,7 @@ async fn started_with(record: &Path) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn kv_takes_its_tunables_from_the_override_of_the_node_and_from_no_argument() {
+async fn kv_starts_from_a_generated_file_with_the_override_of_the_node_merged_in() {
     let directory = crowdb_test_harness::test_dirs::tempdir_in_test_data("kv-configuration");
     let root = directory.path();
     accept_node_policy(
@@ -67,22 +67,38 @@ async fn kv_takes_its_tunables_from_the_override_of_the_node_and_from_no_argumen
     let overrides = profile.paths.install_root.join("etc/overrides/kv.toml");
     let mut worker = NodeServiceForTests::new_for_tests(profile).await.unwrap();
 
+    // The monitor decides identity, listeners and paths and passes them in a
+    // file; the command line names that file and the log directory.
+    let config = root.join("run/kv.toml");
+    let expected = [
+        "--config".to_owned(),
+        config.to_string_lossy().into_owned(),
+        "--log-dir".to_owned(),
+        root.join("log/kv").to_string_lossy().into_owned(),
+        "--log".to_owned(),
+        "--end".to_owned(),
+    ];
     worker.resume_for_tests().await.unwrap();
-    let arguments = started_with(&record).await;
-    assert!(
-        !arguments.iter().any(|argument| argument == "--config"),
-        "without an override KV starts on its defaults: {arguments:?}"
+    assert_eq!(started_with(&record).await, expected);
+    let generated: toml::Table = toml::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+    assert_eq!(
+        generated.keys().collect::<Vec<_>>(),
+        ["node"],
+        "without an override the file holds only what the node decides"
     );
-    for tunable in [
-        "--binding-monitor-interval",
-        "--keepalive-interval",
-        "--election-profile",
-    ] {
-        assert!(
-            !arguments.iter().any(|argument| argument == tunable),
-            "the monitor passes no tunable argument: {arguments:?}"
-        );
-    }
+    let node = generated["node"].as_table().unwrap();
+    let node_id = node["node_id"].as_integer().unwrap();
+    assert_eq!(node["instance_id"].as_integer(), Some(node_id));
+    assert_eq!(
+        node["root"].as_str(),
+        Some(root.join(format!("kv/node-{node_id}")).to_str().unwrap())
+    );
+    assert_eq!(node["recovery_root"].as_str(), root.to_str());
+    assert!(node["management_port"].as_integer().unwrap() > 0);
+    let ports = node["rpc_ports"].as_array().unwrap();
+    assert_eq!(ports.len(), 2);
+    assert_eq!(ports[1].as_integer().unwrap(), ports[0].as_integer().unwrap() + 1);
+    assert!(node["group0_management_seeds"].is_array());
 
     std::fs::create_dir_all(overrides.parent().unwrap()).unwrap();
     std::fs::write(
@@ -93,11 +109,21 @@ async fn kv_takes_its_tunables_from_the_override_of_the_node_and_from_no_argumen
     std::fs::remove_file(&record).unwrap();
     worker.stop_kv_for_tests().await.unwrap();
     worker.resume_for_tests().await.unwrap();
-    let arguments = started_with(&record).await;
-    let position = arguments
-        .iter()
-        .position(|argument| argument == "--config")
-        .unwrap_or_else(|| panic!("KV starts with the override as its configuration: {arguments:?}"));
-    assert_eq!(arguments[position + 1], overrides.to_string_lossy());
+    assert_eq!(started_with(&record).await, expected);
+    let composed: toml::Table = toml::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+    assert_eq!(composed["node"], generated["node"]);
+    assert_eq!(
+        composed["server"]["keepalive_interval_secs"].as_integer(),
+        Some(2)
+    );
+    assert_eq!(composed["server"]["keepalive_ttl_secs"].as_integer(), Some(10));
     worker.stop_kv_for_tests().await.unwrap();
+
+    // An override cannot move the server: the keys the node decides are its own.
+    std::fs::write(&overrides, "[node]\nroot = \"/elsewhere\"\n").unwrap();
+    let error = worker.resume_for_tests().await.unwrap_err();
+    assert!(
+        error.to_string().contains("changes the generated key node.root"),
+        "{error}"
+    );
 }

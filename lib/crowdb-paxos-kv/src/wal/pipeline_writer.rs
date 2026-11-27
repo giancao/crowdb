@@ -105,7 +105,7 @@ pub(crate) enum WriterCommand {
     /// after the seal is durable.
     Seal { ack: oneshot::Sender<io::Result<()>> },
     /// Durably flush the active segment (real `fsync`/`sync_all`). Used
-    /// during shutdown to persist data even when `--no-fsync` is set.
+    /// during shutdown to persist data even when `node.wal_skip_fsync` is set.
     /// Does NOT seal or rotate the segment.
     Flush { ack: oneshot::Sender<io::Result<()>> },
     /// GC is about to unlink these sealed segments of this disk. The oneshot
@@ -279,7 +279,7 @@ async fn pipeline_writer_loop(
             WriterCommand::Flush { ack } => {
                 // Drain any pending writes first, then do a real fsync
                 // on the active segment. This is the shutdown path —
-                // always durable, regardless of --no-fsync.
+                // always durable, regardless of node.wal_skip_fsync.
                 let result = segment.flush().await;
                 if result.is_err() {
                     failed.store(true, Ordering::Release);

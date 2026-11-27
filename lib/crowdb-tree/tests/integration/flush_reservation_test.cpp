@@ -390,6 +390,8 @@ TEST(FlushReservation, LiveResidencyAndColdProxyPublicationUseHeldCreditUnderCom
 {
     for (const size_t workers : {1U, 4U}) {
         TestPreparedFlushTree tree(workers, true, true);
+        // With no persistent round to leave it to, this flush lays both leaves out.
+        tree.preparation.durable = false;
         EXPECT_EQ(tree.resources->snapshot().proxy_pages, 3U);
         SourceAdmission::Writer writer;
         ASSERT_TRUE(tree.sources.try_admit(0, {2, 2, 0}, &writer).ok());

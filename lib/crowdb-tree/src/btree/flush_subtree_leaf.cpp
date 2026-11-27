@@ -90,7 +90,45 @@ void FlushBatch::State::Subtree::leaf()
         return;
     }
     prepare_builder();
-    const auto &input = range && range->prepared_page ? range->prepared_page : expected;
+    const auto &input     = range && range->prepared_page ? range->prepared_page : expected;
+    const auto  candidate = owner.options.layout_candidate_bytes;
+    if (candidate != 0 && input->metrics.page_size_estimate_bytes < candidate) {
+        // The leaf cannot have reached the ordinary split size. It keeps its
+        // route and reads no base; the round that lays it out makes its size
+        // and counts exact again.
+        output.pids.clear();
+        output.separators.clear();
+        output.pids.push_back(pid);
+        auto result = input == expected ? Status::Ok() : builder->replace(pid, input);
+        if (result.ok()) {
+            result = coalesce_leaf(builder->options.pages);
+        }
+        if (const auto kept = builder->lookup(pid); result.ok() && kept != expected) {
+            // More than one page of estimated bytes: whoever writes this leaf
+            // lays it out first.
+            const bool split = !kept->metrics.page_size_known &&
+                               kept->metrics.page_size_estimate_bytes > builder->options.pages.target_page_bytes;
+            if (kept == input || kept->metrics.split_candidate != split) {
+                auto page = detail::reserved_shared<PageEntry>(builder->options.metadata, *kept);
+                page->primary.reset();
+                page->metrics.consolidate_candidate = false;
+                page->metrics.split_candidate       = split;
+                page->metrics.split_ready           = false;
+                result                              = builder->replace(pid, std::move(page));
+            }
+        }
+        if (!result.ok()) {
+            complete(std::move(result));
+            return;
+        }
+#ifdef CROWDB_TREE_TEST_UTIL
+        if (owner.options.after_page_for_tests) {
+            owner.options.after_page_for_tests(pid, 0);
+        }
+#endif
+        finish_pages();
+        return;
+    }
     if (!loaded_leaf) {
         loaded_leaf =
             detail::reserved_shared<PageState>(builder->options.metadata, *input->leaf, builder->options.metadata);
@@ -136,6 +174,10 @@ void FlushBatch::State::Subtree::leaf()
     if (layout_metrics) {
         (void)layout_metrics->finish(TreeOutcome::Success, tree_metrics_now_ns());
     }
+    if (candidate != 0 && !layout->layout().separators.empty() && layout->whole_bytes() < candidate) {
+        // The estimate overstated the leaf: it stays whole, now with exact sizes.
+        layout->keep_whole();
+    }
     std::optional<TreeMetricsOperation> split_metrics;
     if (!layout->layout().separators.empty()) {
         split_metrics.emplace(owner.publisher.work_metrics(), TreeStage::PageSplit, tree_metrics_now_ns());
@@ -156,9 +198,13 @@ void FlushBatch::State::Subtree::leaf()
         complete(std::move(result));
         return;
     }
+    // An ordinary flush may already have recorded the smaller size, so a
+    // persistent round offers every leaf it lays out to the sibling merge
+    // and lets the final sizes decide.
     shrank =
         output.pids.size() == 1 &&
-        ((expected->metrics.kv_known && layout->layout().statistics.front().kv_count < expected->metrics.kv_count) ||
+        (owner.options.persistent ||
+         (expected->metrics.kv_known && layout->layout().statistics.front().kv_count < expected->metrics.kv_count) ||
          (collect_tombstone && expected->metrics.page_size_known &&
           layout->layout().primary_bytes.front() < expected->metrics.page_size_bytes));
     result = coalesce_leaf(limits);
@@ -290,8 +336,13 @@ Status FlushBatch::State::Subtree::coalesce_leaf(const PageMaintenanceLimits &li
         LeafLayoutStats stats{.kv_count  = page->metrics.kv_count,
                               .kv_bytes  = page->metrics.kv_bytes,
                               .key_bytes = page->metrics.key_bytes};
-        auto result = builder->make_leaf(output_pid, page, std::move(compacted.page),
-                                         page->metrics.page_size_bytes - compacted.removed_primary_bytes, {}, &stats);
+        // A leaf that was not laid out carries an estimate, which stays one.
+        const bool exact = page->metrics.page_size_known && page->metrics.kv_known;
+        auto       result =
+            exact ? builder->make_leaf(output_pid, page, std::move(compacted.page),
+                                       page->metrics.page_size_bytes - compacted.removed_primary_bytes, {}, &stats)
+                  : builder->make_leaf(output_pid, page, std::move(compacted.page), std::nullopt, {}, nullptr,
+                                       compacted.removed_primary_bytes);
         if (!result.ok()) {
             return result;
         }

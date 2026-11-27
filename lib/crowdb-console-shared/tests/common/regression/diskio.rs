@@ -17,13 +17,7 @@ use crowdb_console_shared::{
 use crowdb_protocol::{port::namespace::assign_process_ports, ServicePort};
 use std::{collections::HashMap, path::Path, time::Duration};
 
-fn configuration(
-    node: &NodeEntry,
-    rpc: u16,
-    seed: &str,
-    logs: &Path,
-    options: &TestSetup,
-) -> TestResult<String> {
+fn configuration(node: &NodeEntry, rpc: u16, seed: &str, options: &TestSetup) -> TestResult<String> {
     let generated = diskio_config(
         &DiskioDeployRequest {
             instance_id: 30_000 + node.id,
@@ -36,7 +30,6 @@ fn configuration(
             o_direct: true,
         },
         node,
-        logs,
     );
     with_tunables(
         &generated,
@@ -64,13 +57,13 @@ pub async fn start(ctx: &OpContext, workspace: &Path, options: &TestSetup) -> Te
         std::fs::create_dir_all(&logs)?;
         std::fs::create_dir_all(directory.join("conf"))?;
         let config = directory.join("conf/crowdb_diskio_config.toml");
-        std::fs::write(&config, configuration(node, rpc, &seed, &logs, options)?)?;
+        std::fs::write(&config, configuration(node, rpc, &seed, options)?)?;
         // Readiness is the registration below: it proves the synchronization
         // with KV and the published ownership.
         let launch = service::launch(
             &container::program("crowdb-diskio"),
             &directory,
-            &[Path::new("--config"), &config],
+            &[Path::new("--config"), &config, Path::new("--log-dir"), &logs],
             None,
         );
         let output = logs.join("crowdb-diskio.stdout.log");

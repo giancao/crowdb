@@ -82,9 +82,17 @@ TEST(DioConfigTest, CommandLineTakesTheConfigurationFileAndNothingElse)
     EXPECT_FALSE(DioConfig::parse_args(5, twice, config, error));
     EXPECT_EQ(error, "--config may be specified only once");
 
+    // Where the log goes is the launcher's choice, like every other service.
+    char  log_flag[]  = "--log-dir";
+    char  log_path[]  = "/var/log/crowdb";
+    char *with_logs[] = {program, config_flag, path.data(), log_flag, log_path};
+    ASSERT_TRUE(DioConfig::parse_args(5, with_logs, config, error)) << error;
+    EXPECT_EQ(config.metrics_log_dir, "/var/log/crowdb");
+    EXPECT_EQ(config.listen_port, 13042);
+
     for (const char *removed :
          {"--port", "--bind", "--rpc-workers", "--threads", "--disk", "--kv-seeds", "--sync-interval-ms",
-          "--registration-ttl-ms", "--no-o-direct", "--auto-discover-disks", "--metrics-interval", "--log-dir"}) {
+          "--registration-ttl-ms", "--no-o-direct", "--auto-discover-disks", "--metrics-interval"}) {
         std::string flag    = removed;
         char        value[] = "1";
         char       *argv[]  = {program, config_flag, path.data(), flag.data(), value};
@@ -123,7 +131,6 @@ registration_ttl_ms = 2700
 auto_discover_disks = true
 
 [metrics]
-log_dir = "/var/log/crowdb"
 interval_secs = 13
 
 [[disk]]
@@ -157,7 +164,7 @@ zone_capacity = 4096
     EXPECT_EQ(config.sync_interval_ms, 900U);
     EXPECT_EQ(config.registration_ttl_ms, 2700U);
     EXPECT_TRUE(config.auto_discover_disks);
-    EXPECT_EQ(config.metrics_log_dir, "/var/log/crowdb");
+    EXPECT_EQ(config.metrics_log_dir, DioConfig{}.metrics_log_dir);
     EXPECT_EQ(config.metrics_interval_secs, 13U);
     ASSERT_EQ(config.disks.size(), 1U);
     EXPECT_EQ(config.disks[0].id.high, 0xAU);

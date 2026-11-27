@@ -14,7 +14,7 @@ from pathlib import Path
 
 from allocation import observed_address, LABEL, create_network, node_data, start_node
 from client import run_client
-from kv_node import CONFIG as KV_CONFIG, arguments as kv_arguments
+from kv_node import arguments as kv_arguments
 from control import Control
 from fixture_result import CaseNotExecuted
 from kv_topology import ready_nodes, wire_nodes
@@ -76,7 +76,7 @@ class Cluster:
 
     def __init__(self, image, artifacts, command=docker, data_root=None, node_count=3,
                  store_ids=None, wire_replicas=True, stores_per_node=None, groups=(1,), groups_per_node=None,
-                 node_args=None, advertise=False, preserve_network=False, kv_config=None,
+                 node_keys=None, advertise=False, preserve_network=False, kv_config=None,
                  service_overrides=()):
         if node_count < 1:
             raise ValueError("a cluster needs at least one node")
@@ -87,9 +87,9 @@ class Cluster:
         self.containers, self.origins, self.addresses = [], [], []
         self.servers = []
         self.node_count = node_count
-        self.node_args = node_args or ((),) * node_count
-        if len(self.node_args) != node_count:
-            raise ValueError("startup arguments must match the node count")
+        self.node_keys = node_keys or ({},) * node_count
+        if len(self.node_keys) != node_count:
+            raise ValueError("node keys must match the node count")
         self.kv_config = kv_config
         self.service_overrides = tuple(service_overrides)
         self.advertise = advertise
@@ -120,14 +120,11 @@ class Cluster:
 
     def start(self):
         subnet = create_network(self)
-        config = self.artifacts / "kv.toml"
-        config.write_text('election_profile = "e2e"\n' + (self.kv_config or ""))
-        mounts = (f"type=bind,source={config},target={KV_CONFIG},readonly",)
         for index in range(self.node_count):
             data = node_data(self, index)
             address = str(subnet.network_address + index + 2) if subnet else None
-            self.addresses.append(start_node(self, index, data, kv_arguments(self, index, address), address,
-                                             mounts=mounts, preserve_network=self.preserve_network))
+            self.addresses.append(start_node(self, index, data, kv_arguments(self, index, address, data), address,
+                                             preserve_network=self.preserve_network))
             self.origins.append(f"http://{self.addresses[-1]}:7000")
         self.ready()
         (self.artifacts / "endpoints.json").write_text(json.dumps({"nodes": [

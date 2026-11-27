@@ -47,6 +47,14 @@ size_t physical_frame_capacity(const Config &config) noexcept
     return *required > frame ? durable_exceptional_page_bytes(*required) : frame;
 }
 
+size_t ordinary_leaf_layout_bytes(const PageMaintenanceLimits &pages) noexcept
+{
+    constexpr size_t factor  = 8;
+    const size_t     records = pages.target_page_bytes > kOverhead ? pages.target_page_bytes - kOverhead : 0;
+    return records > (std::numeric_limits<size_t>::max() - kOverhead) / factor ? std::numeric_limits<size_t>::max()
+                                                                               : (records * factor) + kOverhead;
+}
+
 Status configure_leaf_geometry(const Config &config, PageMaintenanceLimits *pages)
 {
     const size_t capacity = leaf_record_capacity(static_cast<uint32_t>(page_frame_bytes(config)));

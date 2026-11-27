@@ -314,22 +314,37 @@ fn web_service(profile: &DeploymentProfile, monitor_port: u16) -> Result<Service
         .find(|endpoint| endpoint.id == "web")
         .map(|endpoint| endpoint.port)
         .ok_or("web public endpoint is absent from node profile")?;
-    web.args = vec![
-        "--bind".into(),
-        "0.0.0.0".into(),
-        "--port".into(),
-        web_port.to_string(),
-        "--runtime-dir".into(),
-        root.join("console").to_string_lossy().into_owned(),
-        "--node-monitor".into(),
-        format!("http://127.0.0.1:{}", monitor_port),
-        "--ui-root".into(),
+    let mut server = toml::Table::new();
+    server.insert("bind".into(), "0.0.0.0".into());
+    server.insert("port".into(), i64::from(web_port).into());
+    server.insert(
+        "runtime_dir".into(),
+        root.join("console").to_string_lossy().into_owned().into(),
+    );
+    server.insert(
+        "node_monitor".into(),
+        format!("http://127.0.0.1:{monitor_port}").into(),
+    );
+    server.insert(
+        "ui_root".into(),
         profile
             .paths
             .install_root
             .join("ui")
             .to_string_lossy()
-            .into_owned(),
+            .into_owned()
+            .into(),
+    );
+    let mut generated = toml::Table::new();
+    generated.insert("server".into(), toml::Value::Table(server));
+    let composed = services::compose_generated(profile, "web", &toml::to_string(&generated)?)?;
+    // Written again at every start, beside the generated KV file.
+    std::fs::create_dir_all(&profile.paths.run_root)?;
+    let config = profile.paths.run_root.join("web.toml");
+    durable::write_bytes(&config, composed.as_bytes())?;
+    web.args = vec![
+        "--config".into(),
+        config.to_string_lossy().into_owned(),
         "--log-dir".into(),
         profile.paths.log_root.join("web").to_string_lossy().into_owned(),
     ];

@@ -325,7 +325,9 @@ Status TreeCore::State::initialize(TreeCoreBootstrap bootstrap)
     preparation = {.runtime = binding->cpu(), .store = page_store, .loads = loads, .maintenance = {}, .cache = cache};
     preparation.cpu_progress = apply_dispatcher;
     preparation.allocations  = work_allocations;
-    status                   = publisher->prepare_lane(credit, &preparation.publication);
+    preparation.durable =
+        local != nullptr || chunk != nullptr || config.async_page_store != nullptr || config.page_store != nullptr;
+    status = publisher->prepare_lane(credit, &preparation.publication);
     if (!status.ok()) {
         return status;
     }

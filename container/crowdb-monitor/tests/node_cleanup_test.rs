@@ -38,6 +38,8 @@ async fn retired_cleanup_restarts_its_local_worker_after_a_failed_deletion() {
             .unwrap();
     profile.paths.data_root = root.to_path_buf();
     profile.paths.log_root = root.join("logs");
+    // The monitor writes the KV configuration it generates here.
+    profile.paths.run_root = root.join("run");
     let program = root.join("test-worker");
     std::fs::write(&program, "#!/bin/sh\nexec sleep 60\n").unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();

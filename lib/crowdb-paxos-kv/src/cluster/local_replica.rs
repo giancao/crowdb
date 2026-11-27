@@ -582,7 +582,7 @@ impl PxLocalReplica {
     /// The maintenance loop is already cancelled by `PxGroup::shutdown`
     /// before this method is called, so there is no concurrent
     /// flush/snapshot risk. The WAL is durably flushed (real `fsync`)
-    /// regardless of `--no-fsync` — shutdown always persists. Then
+    /// regardless of `node.wal_skip_fsync` — shutdown always persists. Then
     /// `engine.flush()` drains L0 memtable into L1 B+tree (in-memory);
     /// `persist_snapshot()` writes dirty L1 pages + superblock to the
     /// page store (disk). For `InMemKV` both are no-ops.
@@ -609,7 +609,7 @@ impl PxLocalReplica {
         // owned task's terminal state before shutdown proceeds.
         let mut report = self.stop_apply_loop(per_layer_timeout).await;
 
-        // Durably flush the WAL (real fsync, regardless of --no-fsync).
+        // Durably flush the WAL (real fsync, regardless of node.wal_skip_fsync).
         // This ensures shutdown always persists data to disk.
         if let Some(wal) = &self.wal {
             if let Err(e) = wal.flush_all().await {

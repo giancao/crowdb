@@ -123,7 +123,7 @@ def check_startup(image, artifacts):
     check("chunk-kv-missing-config", ["server", "chunk-kv", "--config", "/opt/crowdb/etc/missing.toml",
           "--log-dir", "/opt/crowdb/data/log/chunk-kv", "--log"], "failed to load configuration")
     check("managed-root", ["server", "paxos-kv"], "requires a separate data root")
-    check("web-without-monitor", ["server", "web"], "--node-monitor")
+    check("web-without-configuration", ["server", "web"], "--config")
     profile = root / "invalid-profile.toml"
     profile.write_text("version = [\n")
     check("invalid-profile", [], "failed to decode deployment profile", mounts=(

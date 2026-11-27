@@ -51,7 +51,10 @@ struct TestHostWriteback
 TEST(HostWritebackWindow, OnePrimaryPerPassConvergesAfterTheLastLeafAndRemainsCheckpointable)
 {
     TestHostWriteback test;
-    auto              status = test.open();
+    // Small enough for the ordinary flush in populate() to reach its split
+    // size, so the passes below start from several dirty pages.
+    test.config.leaf_split_bytes = 1024;
+    auto status                  = test.open();
     ASSERT_TRUE(status.ok()) << status.to_string();
     test.populate();
     auto initial = test.core->capture();

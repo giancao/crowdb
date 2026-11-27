@@ -24,6 +24,9 @@ void CheckpointOperation::State::preflight()
         return;
     }
     if (options.select_oldest_page) {
+        // The layout of an earlier attempt narrowed the depth to its one
+        // page. A selection after a structural step walks the whole route.
+        options.write.frames.max_depth = max_layout_depth;
         auto status = select_writeback_page(*current, options.write.frames, &options.write.frames.selected_page);
         if (!status.ok()) {
             finish(std::move(status));

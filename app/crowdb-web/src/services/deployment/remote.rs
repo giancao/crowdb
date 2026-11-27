@@ -14,7 +14,7 @@ use crowdb_console_shared::{
 };
 use crowdb_protocol::mgmt::node::{NodeServiceAction, NodeServiceIntent};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, path::Path};
+use std::collections::BTreeMap;
 
 pub(super) async fn deploy(
     state: &AppState,
@@ -182,7 +182,6 @@ pub(super) async fn configuration(
                 o_direct: true,
             },
             node,
-            Path::new("/opt/crowdb/data/log/diskio"),
         )),
         Kind::ChunkKv => encode(super::launch::chunk_kv_config(body, seeds, node).await?),
         Kind::AccessServer => encode(super::launch::access_config(body, seeds, node)),
