@@ -60,7 +60,6 @@ fn next(used: &mut HashSet<u16>, service: ServicePort) -> Result<u16, Failure> {
 pub(super) async fn get(State(state): State<AppState>) -> Result<Json<Value>, Failure> {
     let config = state.config.read().unwrap().clone();
     let mut used = occupied(&config);
-    used.extend(super::plans::reserved_ports(&state)?);
     let mut result = BTreeMap::new();
     for (kind, listeners) in [
         (

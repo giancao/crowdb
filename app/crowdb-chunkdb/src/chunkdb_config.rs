@@ -214,6 +214,7 @@ impl BaseConfig for ChunkdbConfig {
 
 /// Low-rate cross-disk-group placement rebalance policy.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PlacementRebalanceConfig {
     pub enabled: bool,
     pub scan_interval_secs: u64,
@@ -253,6 +254,7 @@ impl PlacementRebalanceConfig {
 
 /// Bounded background convergence for temporarily degraded EC placement.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PlacementRepairConfig {
     pub enabled: bool,
     pub max_concurrency: usize,
@@ -281,6 +283,7 @@ impl PlacementRepairConfig {
 /// Cluster-wide reservation capacity divided deterministically among live
 /// ChunkDB instances. The sum of instance shares never exceeds either limit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ReservationConfig {
     pub max_blocks: u64,
     pub max_bytes: u64,
@@ -311,6 +314,7 @@ impl ReservationConfig {
 
 /// Background repair policy for strips marked unavailable by readers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RepairConfig {
     pub enabled: bool,
     /// Test/development escape hatch for clusters without a spare failure domain.
@@ -589,6 +593,7 @@ impl Default for ServerConfig {
 
 /// Topology cache refresh configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TopologyConfig {
     /// Seconds between two refreshes of the topology snapshot. A refresh is
     /// also when the liveness of every `DiskIO` registration is sampled, so
@@ -607,6 +612,7 @@ impl Default for TopologyConfig {
 
 /// Lifecycle lock + cache configuration (R100).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LifecycleConfig {
     /// Max entries in the chunk payload cache.
     pub cache_capacity: usize,

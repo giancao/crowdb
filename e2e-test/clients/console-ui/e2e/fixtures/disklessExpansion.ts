@@ -3,16 +3,15 @@
 
 import type { APIRequestContext, Page } from '@playwright/test';
 import { expect } from './realBackend';
-import type { observeDefaultDeployments } from './defaultDeployments';
 import { step } from './stepTimer';
-import { queueFullPlans } from './fullServicePlans';
+import { deployServices } from './fullServices';
 import { reviewDisklessCandidate } from './candidateSetup';
 
-type UIContext = { page: Page; request: APIRequestContext; baseURL: string; deployments: ReturnType<typeof observeDefaultDeployments> };
+type UIContext = { page: Page; request: APIRequestContext; baseURL: string };
 const disklessNodes = [4, 5, 6];
 
 export async function disklessExpansion(context: UIContext) {
-  const { page, request, deployments } = context;
+  const { page, request } = context;
   const witness = 'diskless-node-round-trip';
   const sidebar = page.getByRole('complementary', { name: 'Cluster tree sidebar' });
   type Process = { id: string; node_id: number; pid: number };
@@ -35,24 +34,14 @@ export async function disklessExpansion(context: UIContext) {
       await reviewDisklessCandidate(dialog);
       await expect(dialog).toHaveCount(0, { timeout: 10_000 });
     }
-    await queueFullPlans(request, disklessNodes);
+    await deployServices(request, disklessNodes, ['diskdb', 'diskio', 'chunkdb', 'chunk-kv', 'access-server']);
     await page.reload();
     const emptyCandidates = page.getByTestId('tree-node-NODE-CANDIDATES');
     await expect(emptyCandidates.getByRole('button', { name: 'Candidate nodes', exact: true })).toBeVisible();
     await expect(emptyCandidates.getByRole('button', { name: /^(Expand|Collapse)$/ })).toHaveCount(0);
     await expect(emptyCandidates).not.toContainText('No candidate nodes');
   });
-  await step('diskless: all services become ready without local disks or Retry', async () => {
-    for (const kind of ['diskdb', 'diskio', 'chunkdb', 'chunk-kv', 'access-server']) {
-      for (const id of disklessNodes) {
-        await deployments.verify(id, kind);
-        await expect.poll(async () => {
-          const response = await request.get('/api/service-plans');
-          expect(response.ok(), await response.text()).toBe(true);
-          return (await response.json())[id].steps[kind];
-        }, { intervals: [100], message: `Diskless Node ${id}: ${kind} automatically deploys` }).toEqual({ state: 'deployed' });
-      }
-    }
+  await step('diskless: all services are ready without local disks', async () => {
     for (const id of disklessNodes) {
       const response = await request.get(`/api/nodes/${id}/disk-groups`);
       expect(response.ok(), await response.text()).toBe(true);

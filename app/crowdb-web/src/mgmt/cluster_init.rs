@@ -23,20 +23,15 @@ pub(crate) struct ClusterInitBody {
     pub create_data_group: Option<bool>,
 }
 
-/// `POST /api/cluster/init` — initialize the cluster by bootstrapping
-/// the system group (store 0, group 0) on the selected nodes, wiring
-/// remotes, and writing hardware + KV topology into group-0 sysdata.
-///
-/// Delegates to `ops::cluster::init` which handles the 5-phase
-/// bootstrap (system/init, remote wiring, config update, topology
-/// write). The handler retains web-specific concerns: monitor cache
-/// refresh after init so health badges reflect the new state.
-/// Node-managed deployments return `202` after monitor acceptance; progress
-/// and execution errors are available from `/api/cluster/initialization`.
+/// `POST /api/cluster/init` — have this node's monitor bootstrap the system
+/// group (store 0, group 0) on the selected nodes and publish the hardware and
+/// KV topology to Group 0. Answers `202` once the monitor accepted the prepared
+/// bootstrap; progress and execution errors are read from
+/// `/api/cluster/initialization`.
 ///
 /// # Errors
-/// Returns `502` if a node is unreachable or `system/init` fails,
-/// `500` if config persistence fails.
+/// Returns `409` while another initialization runs or when the members differ
+/// from an already prepared bootstrap, `502` if the monitor cannot be reached.
 pub(crate) async fn http_cluster_init(
     State(state): State<AppState>,
     Json(body): Json<ClusterInitBody>,

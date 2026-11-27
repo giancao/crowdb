@@ -45,6 +45,7 @@ pub struct ChunkKvServerConfig {
     pub tree_runtime: crowdb_tree_ffi::TreeRuntimeConfig,
     pub tree: crowdb_tree_ffi::TreeEngineConfig,
     pub bootstrap_partition: Option<BootstrapPartitionConfig>,
+    #[serde(deserialize_with = "monitor_over_defaults")]
     pub monitor: DomainMonitorDescriptor,
     pub balance: BalanceConfig,
     pub metrics: crowdb_common::config::MetricsConfig,
@@ -294,6 +295,20 @@ fn parse_address(field: &str, value: &str) -> Result<SocketAddr, ConfigError> {
     value
         .parse()
         .map_err(|error| ConfigError::Invalid(format!("{field}: {error}")))
+}
+
+/// `[monitor]` names the keys it changes and the others keep their
+/// defaults. The descriptor is also what the domain publishes, where every
+/// field is required, so the table is laid over the default descriptor here.
+fn monitor_over_defaults<'de, D>(deserializer: D) -> Result<DomainMonitorDescriptor, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    let named = toml::Table::deserialize(deserializer)?;
+    let mut monitor = toml::Table::try_from(default_monitor()).map_err(D::Error::custom)?;
+    monitor.extend(named);
+    monitor.try_into().map_err(D::Error::custom)
 }
 
 fn default_monitor() -> DomainMonitorDescriptor {

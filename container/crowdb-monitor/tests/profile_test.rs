@@ -24,34 +24,6 @@ max_file_bytes = 31457280
 max_files = 5
 mirror_warnings_to_stderr = true
 
-[[nodes]]
-node_id = 1
-rack_id = 1
-
-[[groups]]
-store_id = 0
-group_id = 0
-replica_id = 1
-node_id = 1
-rpc_endpoint = "127.0.0.1:10100"
-role = "system"
-
-[[groups]]
-store_id = 0
-group_id = 1
-replica_id = 2
-node_id = 1
-rpc_endpoint = "127.0.0.1:10100"
-role = "data"
-
-[[disks]]
-disk_id = "00000000000000000000000000000001"
-disk_group_id = 101
-node_id = 1
-path = "/opt/crowdb/data/disks/disk-0001.img"
-capacity_bytes = 17179869184
-zone_size_bytes = 17179869184
-
 [[public_endpoints]]
 id = "web"
 bind = "0.0.0.0"
@@ -119,11 +91,13 @@ fn secret_environment_is_rejected() {
 #[test]
 fn path_escape_is_rejected() {
     let body = profile().replace(
-        "/opt/crowdb/data/disks/disk-0001.img",
-        "/opt/crowdb/data/../etc/disk-0001.img",
+        "log_root = \"/opt/crowdb/data/log\"",
+        "log_root = \"/opt/crowdb/data/../etc/log\"",
     );
     let error = DeploymentProfile::parse(&body).unwrap_err();
-    assert!(matches!(error, ProfileError::Invalid(message) if message.contains("data_root/disks")));
+    assert!(
+        matches!(error, ProfileError::Invalid(message) if message.contains("log_root must be a clean absolute path"))
+    );
 }
 
 #[test]

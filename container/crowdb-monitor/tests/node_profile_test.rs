@@ -13,10 +13,9 @@ fn catalog() -> DeploymentProfile {
 }
 
 #[test]
-fn node_catalog_has_no_prescribed_members_media_or_rendered_service_configuration() {
+fn node_catalog_has_no_rendered_service_configuration() {
     let profile = catalog();
     profile.validate_node_catalog().unwrap();
-    assert!(profile.nodes.is_empty() && profile.groups.is_empty() && profile.disks.is_empty());
     assert!(profile.services.iter().all(|service| service.args.is_empty()));
     let web = profile
         .services
@@ -44,19 +43,28 @@ fn node_catalog_has_no_prescribed_members_media_or_rendered_service_configuratio
 }
 
 #[test]
-fn incomplete_catalog_and_preset_or_partial_topology_are_rejected() {
+fn incomplete_catalog_and_preset_topology_are_rejected() {
     let mut missing = catalog();
     missing.services.pop();
     assert!(missing.validate_node_catalog().is_err());
     let mut unknown = catalog();
     unknown.services.last_mut().unwrap().id = "unknown".into();
     assert!(unknown.validate_node_catalog().is_err());
-    let mut partial = catalog();
-    partial.nodes.push(crowdb_monitor::NodeProfile {
-        node_id: 1,
-        rack_id: 1,
-    });
-    assert!(partial.validate().is_err());
+    // A profile has no tables for members or media: naming one fails the decode.
+    let source =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../oci-image/node-profile.toml"))
+            .unwrap();
+    for table in [
+        "[[nodes]]\nnode_id = 1\nrack_id = 1\n",
+        "[[groups]]\nstore_id = 0\ngroup_id = 0\n",
+        "[[disks]]\ndisk_id = \"1\"\n",
+    ] {
+        let error = DeploymentProfile::parse(&format!("{source}\n{table}")).unwrap_err();
+        assert!(
+            matches!(error, crowdb_monitor::ProfileError::Decode(_)),
+            "{table}: {error}"
+        );
+    }
 }
 
 #[test]

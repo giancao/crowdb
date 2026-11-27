@@ -150,21 +150,6 @@ async fn auxiliary_dialog_defaults() {
 }
 
 #[tokio::test]
-#[ignore = "requires normal storage and durable plan reconciliation"]
-async fn interrupted_plan_reconciliation() {
-    browse_storage().await;
-}
-
-#[tokio::test]
-#[ignore = "requires a partial normal deployment and arriving DiskIO prerequisites"]
-async fn waiting_plan_prerequisites() {
-    let context = TestNativeContext::connect().await;
-    super::native_storage::start_prerequisites(&context).await;
-    let result = crate::common::control::native_browser().await;
-    assert_eq!(result["passed"], true);
-}
-
-#[tokio::test]
 #[ignore = "requires production count balancing and an actual split overlay browser"]
 async fn production_split_and_transfer_journals() {
     let context = TestNativeContext::connect().await;

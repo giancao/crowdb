@@ -84,7 +84,7 @@ export function Workbench({ sidebar, children, detail, showActivity = true, resi
 export function JsonView({ value }: { value: unknown }) {
   return <pre className="tw-whitespace-pre-wrap tw-break-all tw-rounded tw-bg-panel tw-border tw-border-border tw-p-3 tw-text-xs">{JSON.stringify(value, null, 2)}</pre>;
 }
-export function Connection({ protocol, active, onOrigin, readonly, busy = false }: { protocol: 's3' | 'iceberg'; active: boolean; onOrigin: (origin: string | null) => void; readonly: boolean; busy?: boolean }) {
+export function Connection({ protocol, active, onOrigin, busy = false }: { protocol: 's3' | 'iceberg'; active: boolean; onOrigin: (origin: string | null) => void; busy?: boolean }) {
   const [origin, setOrigin] = useState('');
   const [configurable, setConfigurable] = useState(false);
   const [error, setError] = useState('');
@@ -97,7 +97,7 @@ export function Connection({ protocol, active, onOrigin, readonly, busy = false 
   }, [active, protocol, onOrigin]);
   return <div className="tw-space-y-2">
     <div className="tw-text-xs tw-text-muted">{protocol === 's3' ? 'S3 endpoint' : 'Catalog endpoint'}</div>
-    {configurable && !readonly ? <form className="tw-space-y-2" onSubmit={event => { event.preventDefault(); void configure(protocol, origin).then(result => { onOrigin(result[protocol]); setError(''); }).catch(error => setError(String(error))); }}>
+    {configurable ? <form className="tw-space-y-2" onSubmit={event => { event.preventDefault(); void configure(protocol, origin).then(result => { onOrigin(result[protocol]); setError(''); }).catch(error => setError(String(error))); }}>
       <input className={`${inputClass} tw-w-full`} aria-label={`${protocol} endpoint`} disabled={busy} required type="url" value={origin} onChange={event => setOrigin(event.target.value)} placeholder="http://127.0.0.1:17000" />
       <button className={buttonClass} disabled={busy}>Save endpoint</button>
     </form> : <p className="tw-text-xs tw-break-all">{origin || 'Not configured'}</p>}

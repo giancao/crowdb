@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! Reload the confirmed Group 0 topology.
+//! Reload the confirmed Group 0 topology into the console's copy.
 
 use crowdb_console_shared::config::{
     DiskEntry, DiskGroupEntry, GroupEntry, NodeEntry, ReplicaEntry, StoreEntry,

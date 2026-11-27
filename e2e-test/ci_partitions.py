@@ -17,7 +17,6 @@ NATIVE_DATA_SCOPES = frozenset({
     "console.native.browser.dataset",
     "console.native.browser.six-node",
     "console.native.browser.topology",
-    "console.native.browser.retry",
     "console.native.geometry",
     "console.native.browser.hardware",
     "console.native.browser.maintenance",

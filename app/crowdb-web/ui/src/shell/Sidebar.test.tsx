@@ -90,7 +90,7 @@ function renderSidebar(domain: Domain, props: Record<string, unknown> = {}) {
 describe('Sidebar · Cluster tree projection', () => {
   it('places candidate nodes beside racks under Datacenter and toggles without selecting a resource', () => {
     const onNodeClick = vi.fn();
-    const { getByTestId, getByText, queryByText } = renderSidebar(Domain.Cluster, { nodeManagement: true, onNodeClick });
+    const { getByTestId, getByText, queryByText } = renderSidebar(Domain.Cluster, { onNodeClick });
     const candidates = getByTestId('tree-node-NODE-CANDIDATES');
     expect(candidates.parentElement).toBe(getByTestId('tree-node-R-1').parentElement);
     expect(getByTestId('tree-node-DC-datacenter')).toContainElement(candidates);
@@ -102,7 +102,7 @@ describe('Sidebar · Cluster tree projection', () => {
     expect(getByText('Candidate children')).toBeVisible();
   });
   it('keeps an empty candidate branch compact without a placeholder or expand arrow', () => {
-    const { getByTestId, queryByText } = renderSidebar(Domain.Cluster, { nodeManagement: true, candidateHasNodes: false });
+    const { getByTestId, queryByText } = renderSidebar(Domain.Cluster, { candidateHasNodes: false });
     const candidates = getByTestId('tree-node-NODE-CANDIDATES');
     expect(within(candidates).queryByRole('button', { name: 'Expand' })).toBeNull();
     expect(queryByText('No candidate nodes')).toBeNull();

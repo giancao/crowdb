@@ -9,7 +9,7 @@ import { Domain } from '../types';
  * Embedding contract: `CrowdbConsoleProps` is the public API surface
  * that host applications use to embed the console. These tests assert
  * the shape is stable and that removed fields (`initialViewMode`,
- * `initialNodeId`, `'swagger'` module) are not accepted.
+ * `initialNodeId`, `readonly`, `'swagger'` module) are not accepted.
  */
 describe('CrowdbConsoleProps embedding contract', () => {
   it('accepts apiPrefix', () => {
@@ -20,11 +20,6 @@ describe('CrowdbConsoleProps embedding contract', () => {
   it('accepts basePath', () => {
     const props: CrowdbConsoleProps = { basePath: '/storage/console' };
     expect(props.basePath).toBe('/storage/console');
-  });
-
-  it('accepts readonly', () => {
-    const props: CrowdbConsoleProps = { readonly: true };
-    expect(props.readonly).toBe(true);
   });
 
   it('accepts modules with known feature keys', () => {
@@ -66,14 +61,13 @@ describe('CrowdbConsoleProps embedding contract', () => {
     const props: CrowdbConsoleProps = {};
     expect(props.apiPrefix).toBeUndefined();
     expect(props.basePath).toBeUndefined();
-    expect(props.readonly).toBeUndefined();
     expect(props.modules).toBeUndefined();
     expect(props.initialDomain).toBeUndefined();
     expect(props.onEvent).toBeUndefined();
   });
 
   // Compile-time assertion: removed fields must not be accepted.
-  // If `initialViewMode`, `initialNodeId`, or `'swagger'` are re-added
+  // If `initialViewMode`, `initialNodeId`, `readonly`, or `'swagger'` are re-added
   // to the interface, these type checks will fail to compile.
   it('does not accept removed initialViewMode field', () => {
     // @ts-expect-error — initialViewMode was removed
@@ -84,6 +78,12 @@ describe('CrowdbConsoleProps embedding contract', () => {
   it('does not accept removed initialNodeId field', () => {
     // @ts-expect-error — initialNodeId was removed
     const _props: CrowdbConsoleProps = { initialNodeId: 1 };
+    void _props;
+  });
+
+  it('does not accept the removed readonly field', () => {
+    // @ts-expect-error — the console has no read-only mode
+    const _props: CrowdbConsoleProps = { readonly: true };
     void _props;
   });
 

@@ -40,8 +40,8 @@ pub use node::{
 pub use probe::{ProbeError, ProbeExecutor};
 pub use process::{ProcessError, ProcessManager};
 pub use profile::{
-    DeploymentProfile, DiskProfile, GroupProfile, GroupRole, LogProfile, NodeProfile, PathProfile, ProbeKind,
-    ProbeProfile, ProfileError, PublicEndpoint, RestartProfile, ServiceProfile,
+    DeploymentProfile, LogProfile, PathProfile, ProbeKind, ProbeProfile, ProfileError, PublicEndpoint,
+    RestartProfile, ServiceProfile,
 };
 pub use status::{MonitorPhase, MonitorStatus, ServiceStatus, StatusError, StatusStore};
 

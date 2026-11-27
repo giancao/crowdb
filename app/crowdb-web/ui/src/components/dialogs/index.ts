@@ -2,14 +2,11 @@
 // Licensed under the Apache License, Version 2.0.
 
 export { AddRackDialog } from './AddRackDialog';
-export { AddNodeDialog } from './AddNodeDialog';
 export { AddStoreDialog } from './AddStoreDialog';
 export { AddGroupDialog } from './AddGroupDialog';
 export { AddReplicaDialog } from './AddReplicaDialog';
 export { AddDiskGroupDialog } from './AddDiskGroupDialog';
-export { AddDiskDialog } from './AddDiskDialog';
 export { AssignDiskGroupDialog } from './AssignDiskGroupDialog';
-export { DeployServerDialog } from './DeployServerDialog';
 export { DeployDiskdbDialog } from './DeployDiskdbDialog';
 export { ConfirmDeleteDialog } from './ConfirmDeleteDialog';
 export { ReplaceReplicaDialog } from './ReplaceReplicaDialog';

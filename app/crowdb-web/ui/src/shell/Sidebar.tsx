@@ -13,7 +13,7 @@ import { changeStopped, membershipChanging, groupLabel, isCatchingUpReplica, isD
 import type { NodeDiskGroups } from '../data/useCapacityTree';
 import type { NodeDeploymentStatus, ServerSummary } from '../api';
 import { isAuxiliaryKind, serviceInstanceLabel } from '../services/client';
-import { serviceOrder, type NodeServicePlan, type ServiceKind } from '../services/useNodeServicePlans';
+import type { ServiceKind } from '../services/kinds';
 import { domainTabs } from './domainTabs';
 import { CandidateNodes } from './CandidateNodes';
 import { storageTree } from './storageTree';
@@ -62,7 +62,6 @@ interface SidebarProps {
   addNodeRequest?: { rackId: number; nonce: number };
   candidateSummaries?: Record<number, CandidateSummary>;
   onCandidatesChanged?: () => void;
-  nodeManagement?: boolean;
   nodeAuthority?: NodeDeploymentStatus;
   allServers?: ServerSummary[];
   racks?: Rack[];
@@ -72,7 +71,6 @@ interface SidebarProps {
   nodeHealthById?: Record<string, NodeHealth>;
   loading?: boolean;
   readonly?: boolean;
-  candidateReadonly?: boolean;
   /** Candidate branch stays expandable while loading, but not when its list is empty. */
   candidateHasNodes?: boolean;
   width?: number;
@@ -90,15 +88,12 @@ interface SidebarProps {
   diskdbNodeIds?: Set<number>;
   diskdbHealthById?: Map<number, string>;
   diskdbInstanceIdByNodeId?: Map<number, string>;
-  /** Durable deployment plans make queued and failed services visible before a process registers. */
-  servicePlans?: Record<number, NodeServicePlan>;
 }
 
 export function Sidebar({
   addNodeRequest,
   candidateSummaries = {},
   onCandidatesChanged,
-  nodeManagement = false,
   nodeAuthority,
   allServers = [],
   racks = [],
@@ -108,7 +103,6 @@ export function Sidebar({
   nodeHealthById = {},
   loading,
   readonly,
-  candidateReadonly,
   candidateHasNodes = true,
   width = 280,
   clusterInitialized = true,
@@ -124,7 +118,6 @@ export function Sidebar({
   diskdbNodeIds,
   diskdbHealthById,
   diskdbInstanceIdByNodeId = new Map(),
-  servicePlans = {},
 }: SidebarProps) {
   const { domain } = useDomain();
   const help = domainTabs.find(tab => tab.domain === domain);
@@ -146,25 +139,20 @@ export function Sidebar({
           const children: TreeNode[] = [];
           const nodeServices = allServers.filter(service => service.node_id === nodeId && service.id);
           const actualByKind = new Map(nodeServices.map(service => [service.service_type, service]));
-          const plan = servicePlans[nodeId];
-          const kinds: ServiceKind[] = plan ? [...serviceOrder] : [];
-          if (!plan) {
-            for (const service of nodeServices) if (isAuxiliaryKind(service.service_type)) kinds.push(service.service_type);
-            // Keep a registered KV service visible after it is stopped. The
-            // physical node projection may omit `kv_server` while the process
-            // is down, but `/api/servers` still owns the deployment record and
-            // the restart action must remain available for that record.
-            if (serverByNodeId.has(nodeId) || nodeServices.some(service => service.service_type === 'paxos-kv')) {
-              kinds.push('paxos-kv');
-            }
-            if (diskdbNodeIds?.has(nodeId)) kinds.push('diskdb');
+          const kinds: ServiceKind[] = [];
+          for (const service of nodeServices) if (isAuxiliaryKind(service.service_type)) kinds.push(service.service_type);
+          // Keep a registered KV service visible after it is stopped. The
+          // physical node projection may omit `kv_server` while the process
+          // is down, but `/api/servers` still owns the deployment record and
+          // the restart action must remain available for that record.
+          if (serverByNodeId.has(nodeId) || nodeServices.some(service => service.service_type === 'paxos-kv')) {
+            kinds.push('paxos-kv');
           }
+          if (diskdbNodeIds?.has(nodeId)) kinds.push('diskdb');
           for (const kind of [...new Set(kinds)]) {
             const service = actualByKind.get(kind);
-            const step = plan?.[kind];
             const rawId = service?.id ?? `${kind}-${nodeId}`;
-            const health = service ? toUiHealth(service.health)
-              : step?.state === 'failed' ? 'Failed' : step?.state === 'warning' ? 'Healthy' : 'Unknown';
+            const health = service ? toUiHealth(service.health) : 'Unknown';
             const childrenEntry: TreeNode = {
               id: kind === 'diskdb' ? `DDB-${nodeId}` : `SERVICE-${rawId}`,
               rawId,
@@ -173,7 +161,6 @@ export function Sidebar({
               serviceType: kind,
               icon: <Cog className="tw-h-4 tw-w-4 tw-text-muted" />,
               health,
-              title: step?.detail ? `${serviceInstanceLabel(kind, rawId)} · ${step.detail}` : undefined,
               parentIds: { rack_id: rack.id, node_id: nodeId },
             };
             if (kind === 'diskdb') {
@@ -217,11 +204,11 @@ export function Sidebar({
           };
         }),
       })));
-      if (nodeManagement) root.children!.push({
+      root.children!.push({
         id: 'NODE-CANDIDATES', label: 'Candidate nodes', type: 'Datacenter', navigationOnly: true,
         icon: <Monitor className="tw-h-4 tw-w-4 tw-text-muted" />,
         childrenContent: candidateHasNodes ? <CandidateNodes deployment={nodeAuthority} addNodeRequest={addNodeRequest} racks={racks}
-          readonly={candidateReadonly} onChange={onCandidatesChanged} /> : undefined,
+          onChange={onCandidatesChanged} /> : undefined,
       });
       return [root];
     }
@@ -297,7 +284,7 @@ export function Sidebar({
         }),
       };
     }))];
-  }, [allServers, nodeHealthById, nodeStores, serverByNodeId, stores, domain, racks, diskdbInstances, capacityUsage, hardwareCapacity, nodeDiskGroups, diskdbNodeIds, diskdbHealthById, diskdbInstanceIdByNodeId, onLoadNodeDisks, onLoadGroupDisks, servicePlans, candidateSummaries, nodeManagement, nodeAuthority, addNodeRequest, candidateReadonly, candidateHasNodes, onCandidatesChanged]);
+  }, [allServers, nodeHealthById, nodeStores, serverByNodeId, stores, domain, racks, diskdbInstances, capacityUsage, hardwareCapacity, nodeDiskGroups, diskdbNodeIds, diskdbHealthById, diskdbInstanceIdByNodeId, onLoadNodeDisks, onLoadGroupDisks, candidateSummaries, nodeAuthority, addNodeRequest, candidateHasNodes, onCandidatesChanged]);
 
   const expandedIds = useMemo(() => {
     const ids: string[] = [];

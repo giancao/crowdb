@@ -33,8 +33,8 @@ impl Cluster {
     }
 }
 
-async fn spawn_five_node_cluster(_name: &str) -> Cluster {
-    let (_, web, ips) = super::web_voters::setup(5).await;
+fn five_node_cluster() -> Cluster {
+    let (_, web, ips) = super::web_voters::setup(5);
     let nodes = ips
         .iter()
         .enumerate()
@@ -203,9 +203,9 @@ async fn role_on_node(cluster: &Cluster, node_id: u64, rid: u64) -> Option<Strin
 }
 
 #[tokio::test]
-#[ignore = "requires five owned release KV nodes and writable Web"]
+#[ignore = "requires five owned release KV nodes"]
 async fn remove_leader_from_five_node_group_elects_new_leader() {
-    let cluster = spawn_five_node_cluster("remove_leader_from_five_node_group_elects_new_leader").await;
+    let cluster = five_node_cluster();
     create_five_node_group(&cluster).await;
 
     let (leader_rid, _leader_node) = wait_for_leader(&cluster, Duration::from_secs(10), None)
@@ -259,9 +259,9 @@ async fn remove_leader_from_five_node_group_elects_new_leader() {
 }
 
 #[tokio::test]
-#[ignore = "requires five owned release KV nodes and writable Web"]
+#[ignore = "requires five owned release KV nodes"]
 async fn remove_unreachable_leader_retains_group0_membership() {
-    let cluster = spawn_five_node_cluster("remove_unreachable_leader_retains_group0_membership").await;
+    let cluster = five_node_cluster();
     create_five_node_group(&cluster).await;
 
     let (leader_rid, leader_node) = wait_for_leader(&cluster, Duration::from_secs(10), None)

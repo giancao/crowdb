@@ -31,11 +31,11 @@ fn in_memory_configuration_path_never_publishes_topology_or_bootstrap_intent() {
 }
 
 #[test]
-fn failed_standalone_publication_preserves_complete_previous_config() {
+fn failed_publication_preserves_complete_previous_config() {
     use std::os::unix::fs::PermissionsExt;
 
-    let root = tempdir_in_test_data("standalone-write-failure");
-    let state = crowdb_web::AppState::open_standalone(root.path().to_path_buf()).unwrap();
+    let root = tempdir_in_test_data("config-write-failure");
+    let state = crowdb_web::AppState::open(root.path().to_path_buf()).unwrap();
     let path = root.path().join("config.json");
     let before = std::fs::read(&path).unwrap();
     state
@@ -55,6 +55,6 @@ fn failed_standalone_publication_preserves_complete_previous_config() {
     assert_eq!(std::fs::read(&path).unwrap(), before);
     assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
     state.persist().unwrap();
-    let reopened = crowdb_web::AppState::open_standalone(root.path().to_path_buf()).unwrap();
+    let reopened = crowdb_web::AppState::open(root.path().to_path_buf()).unwrap();
     assert_eq!(reopened.config.read().unwrap().racks[0].id, 42);
 }

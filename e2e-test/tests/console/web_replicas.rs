@@ -96,9 +96,9 @@ async fn assert_authoritative_voters(ips: &[String]) {
 }
 
 #[tokio::test]
-#[ignore = "requires two owned release KV nodes and writable Web"]
+#[ignore = "requires two owned release KV nodes"]
 async fn replica_add_remove_wires_peers_bidirectionally() {
-    let (http, base, ips) = setup(2).await;
+    let (http, base, ips) = setup(2);
     single_replica_group(&http, &base).await;
     let initial = replicas(&http, &base).await;
     assert_eq!(initial.as_array().unwrap().len(), 1);
@@ -258,7 +258,7 @@ pub(super) async fn put(kv: &crowdb_paxos_kv_client::PaxosKvClient, key: &[u8], 
 /// Store 7 with group 70 on three nodes, eight keys written.
 async fn three_replicas_with_data() -> (Client, String, Vec<String>, crowdb_paxos_kv_client::PaxosKvClient) {
     use crowdb_paxos_kv_client::{ClientConfig, PaxosKvClient};
-    let (http, base, ips) = setup(3).await;
+    let (http, base, ips) = setup(3);
     single_replica_group(&http, &base).await;
     let path = "/api/stores/7/groups/70/replicas";
     for node in [2, 3] {
@@ -400,7 +400,7 @@ async fn damage_replica(http: &Client, base: &str, id: u64) {
 /// The lost replica had the highest id, so the next free one is its own;
 /// the new replica does not get it.
 #[tokio::test]
-#[ignore = "requires three owned release KV nodes and writable Web"]
+#[ignore = "requires three owned release KV nodes"]
 async fn add_replica_finishes_a_replacement_stopped_after_its_first_step() {
     let (http, base, ips, kv) = three_replicas_with_data().await;
     let path = "/api/stores/7/groups/70/replicas";
@@ -473,7 +473,7 @@ async fn add_replica_finishes_a_replacement_stopped_after_its_first_step() {
 /// group goes on with two replicas and node 2 keeps the journal renamed.
 /// A replica added to node 2 afterwards joins as a new member.
 #[tokio::test]
-#[ignore = "requires three owned release KV nodes and writable Web"]
+#[ignore = "requires three owned release KV nodes"]
 async fn damaged_replica_is_deleted_and_a_replica_added_back() {
     let (http, base, ips, kv) = three_replicas_with_data().await;
     let path = "/api/stores/7/groups/70/replicas";
@@ -529,7 +529,7 @@ async fn damaged_replica_is_deleted_and_a_replica_added_back() {
 /// written to after the damage, and catches up; the damaged journal is
 /// kept under another name.
 #[tokio::test]
-#[ignore = "requires three owned release KV nodes and writable Web"]
+#[ignore = "requires three owned release KV nodes"]
 #[allow(clippy::too_many_lines)]
 async fn damaged_replica_is_reported_and_replaced() {
     use crowdb_paxos_kv_client::{GetOutcome, ReadMode};
@@ -795,13 +795,13 @@ pub(super) async fn assert_each_replica_holds(ips: &[String], written: u64) {
 /// acknowledging writes during each addition, and afterwards every
 /// acknowledged write is in the Tree of each of the three replicas.
 #[tokio::test]
-#[ignore = "requires three owned release KV nodes and writable Web"]
+#[ignore = "requires three owned release KV nodes"]
 async fn add_replica_completes_while_the_group_is_written() {
     use crowdb_paxos_kv_client::{ClientConfig, PaxosKvClient};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
 
-    let (http, base, ips) = setup(3).await;
+    let (http, base, ips) = setup(3);
     single_replica_group(&http, &base).await;
 
     // One writer for the whole of both additions. Key `during-<n>` holds
@@ -909,9 +909,9 @@ async fn leave_a_replica_catching_up(
 /// its node for its own group only: another group gets a replica on that
 /// node meanwhile, and keeps it.
 #[tokio::test]
-#[ignore = "requires two owned release KV nodes and writable Web"]
+#[ignore = "requires two owned release KV nodes"]
 async fn a_replica_left_catching_up_is_deleted_and_its_node_gets_a_replica() {
-    let (http, base, ips) = setup(2).await;
+    let (http, base, ips) = setup(2);
     single_replica_group(&http, &base).await;
     let servers: Vec<_> = ips
         .iter()
@@ -999,9 +999,9 @@ async fn a_replica_left_catching_up_is_deleted_and_its_node_gets_a_replica() {
 /// and leaves the group as it was; the next addition takes its place, under
 /// an id that was not given out before.
 #[tokio::test]
-#[ignore = "requires three owned release KV nodes and writable Web"]
+#[ignore = "requires three owned release KV nodes"]
 async fn an_addition_that_fails_after_it_started_is_reported_by_the_group() {
-    let (http, base, _ips) = setup(3).await;
+    let (http, base, _ips) = setup(3);
     single_replica_group(&http, &base).await;
     let path = "/api/stores/7/groups/70/replicas";
 
@@ -1061,7 +1061,7 @@ async fn an_addition_that_fails_after_it_started_is_reported_by_the_group() {
 /// replica starts from the Tree its node held when the journal was damaged,
 /// and afterwards every acknowledged write is in the Tree of each replica.
 #[tokio::test]
-#[ignore = "requires three owned release KV nodes and writable Web"]
+#[ignore = "requires three owned release KV nodes"]
 async fn damaged_replica_is_replaced_while_the_group_is_written() {
     use crowdb_paxos_kv_client::{ClientConfig, PaxosKvClient};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

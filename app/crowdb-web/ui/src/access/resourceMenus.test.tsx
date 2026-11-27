@@ -10,12 +10,12 @@ vi.mock('./native', () => ({ iceberg: vi.fn(async () => ({})), s3: vi.fn(async (
 vi.mock('./s3Transfer', () => ({ uploadObject: vi.fn(), downloadObject: vi.fn() }));
 beforeEach(() => { vi.stubGlobal('crypto', { getRandomValues: crypto.getRandomValues.bind(crypto) }); });
 afterEach(() => { vi.clearAllMocks(); vi.unstubAllGlobals(); });
-function Catalog({ namespace = 'first', readonly = false }) {
-  const menu = useIcebergMenu(readonly, () => true, async () => {});
+function Catalog({ namespace = 'first' }) {
+  const menu = useIcebergMenu(() => true, async () => {});
   return <><button onContextMenu={event => menu.open(event, { namespace: [namespace], table: 'table' })}>Resource</button>{menu.overlay}</>;
 }
 function NamespaceMenu() {
-  const menu = useIcebergMenu(false, () => true, async () => {});
+  const menu = useIcebergMenu(() => true, async () => {});
   return <><button onContextMenu={event => menu.open(event, { namespace: ['first'] })}>Namespace</button>{menu.overlay}</>;
 }
 it('pins the exact Iceberg target across selection changes and requires confirmation', async () => {
@@ -27,11 +27,6 @@ it('pins the exact Iceberg target across selection changes and requires confirma
   expect(screen.getByRole('dialog')).toHaveTextContent('first / table');
   fireEvent.click(screen.getByRole('button', { name: 'Drop table' }));
   await waitFor(() => expect(iceberg).toHaveBeenCalledWith('/v1/namespaces/first/tables/table', '', 'DELETE'));
-});
-it('keeps readonly Iceberg mutations disabled', () => {
-  render(<Catalog readonly />); fireEvent.contextMenu(screen.getByRole('button', { name: 'Resource' }));
-  for (const item of screen.getAllByRole('menuitem')) expect(item).toBeDisabled();
-  expect(iceberg).not.toHaveBeenCalled();
 });
 it('prefills a valid table name in the Iceberg table editor', async () => {
   render(<NamespaceMenu />); fireEvent.contextMenu(screen.getByRole('button', { name: 'Namespace' }));
@@ -47,18 +42,10 @@ it('prefills a valid namespace name for one-click creation', async () => {
   fireEvent.click(screen.getByRole('button', { name: 'Create namespace' }));
   await waitFor(() => expect(iceberg).toHaveBeenCalledWith('/v1/namespaces', '', 'POST', expect.objectContaining({ namespace: ['first', expect.stringMatching(/^namespace-[0-9a-f]{8}$/)] })));
 });
-function ObjectMenu({ readonly = false }) {
-  const menu = useS3Menu(readonly, true, async () => {}, () => {}, () => {});
+function ObjectMenu() {
+  const menu = useS3Menu(true, async () => {}, () => {}, () => {});
   return <><button onContextMenu={event => menu.open(event, { bucket: 'photos', key: 'a/b' })}>Object</button>{menu.overlay}</>;
 }
-it('offers explicit object reads in readonly mode without permitting mutations', () => {
-  render(<ObjectMenu readonly />); fireEvent.contextMenu(screen.getByRole('button', { name: 'Object' }));
-  expect(screen.getByRole('menuitem', { name: 'Preview first 4 KiB' })).toBeEnabled();
-  expect(screen.getByRole('menuitem', { name: 'Download' })).toBeEnabled();
-  expect(screen.getByRole('menuitem', { name: 'Replace object…' })).toBeDisabled();
-  expect(screen.getByRole('menuitem', { name: 'Delete object…' })).toBeDisabled();
-  expect(s3).not.toHaveBeenCalled();
-});
 it('deletes only the confirmed S3 Object', async () => {
   render(<ObjectMenu />); fireEvent.contextMenu(screen.getByRole('button', { name: 'Object' }));
   fireEvent.click(screen.getByRole('menuitem', { name: 'Delete object…' }));
@@ -68,11 +55,11 @@ it('deletes only the confirmed S3 Object', async () => {
   await waitFor(() => expect(s3).toHaveBeenCalledWith('DELETE', '/photos/a/b'));
 });
 function BucketMenu() {
-  const menu = useS3Menu(false, true, async () => {}, () => {}, () => {});
+  const menu = useS3Menu(true, async () => {}, () => {}, () => {});
   return <><button onContextMenu={event => menu.open(event, { bucket: 'photos' })}>Bucket</button>{menu.overlay}</>;
 }
 function S3RootMenu() {
-  const menu = useS3Menu(false, true, async () => {}, () => {}, () => {});
+  const menu = useS3Menu(true, async () => {}, () => {}, () => {});
   return <><button onContextMenu={event => menu.open(event, {})}>S3</button>{menu.overlay}</>;
 }
 it('prefills a valid bucket name for one-click creation', async () => {

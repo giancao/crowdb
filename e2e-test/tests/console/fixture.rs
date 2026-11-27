@@ -45,15 +45,6 @@ impl TestKvCluster {
     }
 }
 
-pub(super) fn client_data_dir(name: &str) -> std::path::PathBuf {
-    let path =
-        std::path::PathBuf::from(std::env::var("CROWDB_E2E_ARTIFACTS").expect("owned fixture artifacts"))
-            .join("client-data")
-            .join(name);
-    std::fs::create_dir_all(&path).unwrap();
-    path
-}
-
 /// Group 0 on the three voters of the node Web fixture, and the Web of its console node.
 pub(super) async fn node_web_kv() -> (TestKvCluster, String) {
     let addresses = crate::common::management::addresses(4);

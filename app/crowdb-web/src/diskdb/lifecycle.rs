@@ -1,11 +1,10 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! `DiskDB` instance deploy / restart / stop / delete handlers (R77).
-//! These manage the `crowdb-diskdb` process lifecycle via
-//! `lifecycle::deploy_diskdb_local` (local-fork
-//! only; SSH is a C4 follow-up). The runtime REST proxy
-//! (`/api/diskdb/*`) lives in `crate::diskdb`.
+//! `DiskDB` instance deploy / restart / stop / delete handlers (R77). The
+//! node's monitor owns the `crowdb-diskdb` process; these handlers send it the
+//! request (`super::remote`, `crate::services::remote`). The runtime REST
+//! proxy (`/api/diskdb/*`) lives in `crate::diskdb`.
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -33,31 +32,14 @@ pub(super) fn validate_diskdb_ports(
     Ok((http, body.rpc_port))
 }
 
-#[cfg(target_os = "macos")]
-fn ensure_local_ports_free(ports: [u16; 2]) -> Result<(), (StatusCode, Json<ErrorBody>)> {
-    for port in ports {
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
-            return Err(err_409(format!("DiskDB listener port {port} is unavailable")));
-        }
-    }
-    Ok(())
-}
-
-/// `POST /api/nodes/:id/diskdb/deploy` — spawn `crowdb-diskdb` on the
-/// node's workspace. Registers a `ServerEntry` with
-/// `service_type: Diskdb` and tracks the PID.
-///
-/// Local-fork only (mirrors `deploy_diskdb_local`); `node.host` is
-/// used for URL construction but the process spawns on the console
-/// host. SSH deploy is a follow-up (C4 status — see
-/// `lib/crowdb-console-shared/src/lifecycle.rs`).
-///
-/// # Panics
-/// Panics if the `RwLock` is poisoned.
+/// `POST /api/nodes/:id/diskdb/deploy` — have the node's monitor start
+/// `crowdb-diskdb` and register its `ServerEntry` with `service_type: Diskdb`.
+/// The request is carried out even if the caller goes away.
 ///
 /// # Errors
-/// Returns `409` if a diskdb instance is already deployed on the
-/// node, `404` if the node doesn't exist, `502` on spawn failure.
+/// Returns `409` if a diskdb instance is already deployed on the node or
+/// another operation holds the node, `404` if the node doesn't exist, and the
+/// monitor's refusal or the failure to reach it.
 pub async fn http_deploy_diskdb(
     State(state): State<AppState>,
     Path(node_id): Path<u64>,
@@ -72,7 +54,6 @@ pub async fn http_deploy_diskdb(
     .map_err(|error| err_500(format!("DiskDB lifecycle task failed: {error}")))?
 }
 
-#[allow(clippy::too_many_lines)]
 async fn deploy_diskdb(
     state: AppState,
     node_id: u64,
@@ -81,17 +62,12 @@ async fn deploy_diskdb(
     super::remote::deploy(&state, node_id, &body).await
 }
 
-/// `POST /api/nodes/:id/diskdb/restart` — stop and redeploy the
-/// diskdb instance on a node, preserving ports and binary path from
-/// the persisted `ServerEntry`.
-///
-/// # Panics
-/// Panics if the `RwLock` is poisoned.
+/// `POST /api/nodes/:id/diskdb/restart` — have the node's monitor restart
+/// the diskdb instance on the listeners of its `ServerEntry`.
 ///
 /// # Errors
-/// Returns `404` if no diskdb instance is registered on the node,
-/// `502` on spawn/stop failure.
-#[allow(clippy::too_many_lines)]
+/// Returns `404` if no diskdb instance is registered on the node, and the
+/// monitor's refusal or the failure to reach it.
 pub async fn http_restart_diskdb(
     State(state): State<AppState>,
     Path(node_id): Path<u64>,
@@ -109,17 +85,12 @@ async fn restart_diskdb(
     super::remote::restart(&state, node_id).await
 }
 
-/// `POST /api/nodes/:id/diskdb/stop` — stop the diskdb process on a
-/// node but keep its `ServerEntry` so it can be restarted later.
-/// Mirrors `http_stop_node_server` for KV: stop process + clear PID
-/// only; the deployment record is preserved for restart.
-///
-/// # Panics
-/// Panics if the `RwLock` is poisoned.
+/// `POST /api/nodes/:id/diskdb/stop` — have the node's monitor stop the
+/// diskdb process; its `ServerEntry` stays, so it can be restarted.
 ///
 /// # Errors
-/// Returns `404` if no diskdb instance is registered, `400` if no
-/// tracked PID, `502` on stop failure.
+/// Returns `404` if no diskdb instance is registered, and the monitor's
+/// refusal or the failure to reach it.
 pub async fn http_stop_diskdb(
     State(state): State<AppState>,
     Path(node_id): Path<u64>,
@@ -133,16 +104,12 @@ pub async fn http_stop_diskdb(
     Ok(Json(crate::lifecycle::StopResult { sent: true }))
 }
 
-/// `DELETE /api/nodes/:id/diskdb` — stop the diskdb instance (if a
-/// PID is tracked) and remove its `ServerEntry`. Best-effort stop:
-/// if no PID is tracked (e.g. console restarted after deploy), the
-/// entry is still removed. Mirrors `http_delete_node_server` for KV.
-///
-/// # Panics
-/// Panics if the `RwLock` is poisoned.
+/// `DELETE /api/nodes/:id/diskdb` — have the node's monitor stop the diskdb
+/// instance and remove its registration.
 ///
 /// # Errors
-/// Returns `404` if no diskdb instance is registered on the node.
+/// Returns `404` if no diskdb instance is registered on the node, and the
+/// monitor's refusal or the failure to reach it.
 pub async fn http_delete_diskdb(
     State(state): State<AppState>,
     Path(node_id): Path<u64>,

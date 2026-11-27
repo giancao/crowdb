@@ -16,8 +16,8 @@ function menus(damagedReplicas: Set<string>, changingGroups = new Set<string>(),
   const requestDelete = vi.fn();
   const runMutation = vi.fn(async (_action: string, _target: string, operation: () => Promise<unknown>) => { await operation(); });
   const context = {
-    readonly: false, managed: false, managementAuthorized: true, domain: Domain.KV, physicalActive: false,
-    modules: undefined, setDialog, requestDelete, runMutation, serverNodeIds: new Set<number>(),
+    managementAuthorized: true, domain: Domain.KV, physicalActive: false,
+    modules: undefined, setDialog, requestDelete, runMutation,
     diskdbNodeIds: new Set<number>(), capacityUsage: null, damagedReplicas, changingGroups,
     stoppedGroups: operations.stopped, cancellableGroups: operations.cancellable, unreachableReplicas: operations.unreachable,
   } as unknown as MenuContext;

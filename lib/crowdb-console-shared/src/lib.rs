@@ -18,7 +18,6 @@ pub mod cluster;
 pub mod config;
 pub mod corr_id;
 pub mod deployment;
-pub mod diskdb;
 pub mod error;
 pub mod expand;
 pub mod lifecycle;

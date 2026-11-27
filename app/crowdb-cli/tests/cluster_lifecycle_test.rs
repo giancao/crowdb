@@ -178,6 +178,70 @@ async fn concurrent_foreign_resource_removal_does_not_break_selected_cluster_rep
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overrides_are_checked_sealed_with_the_launch_and_mounted_read_only() {
+    let test = TestDocker::new();
+    let (port, server) = serve("local", 1, true).await;
+    let port = port.to_string();
+    let overrides = test.root.path().join("overrides");
+    fs::create_dir(&overrides).unwrap();
+    let start = |directory: &Path, code| {
+        let directory = directory.to_str().unwrap();
+        let args = [
+            "start",
+            "--port-base",
+            port.as_str(),
+            "--overrides",
+            directory,
+            "--wait",
+            "0",
+        ];
+        test.run(None, &args, code)
+    };
+
+    // A file that is no override of a service kind, or no TOML, is refused before any container exists.
+    fs::write(overrides.join("notes.txt"), "balance").unwrap();
+    let refused = start(&overrides, 2);
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("one <kind>.toml"));
+    fs::remove_file(overrides.join("notes.txt")).unwrap();
+    fs::write(overrides.join("chunk-kv.toml"), "[balance\ncooldown_ms = 1000\n").unwrap();
+    let refused = start(&overrides, 2);
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("is not valid TOML"));
+    assert!(!test.receipt("local").exists());
+    assert!(test.state()["container"].as_object().unwrap().is_empty());
+
+    fs::write(overrides.join("chunk-kv.toml"), "[balance]\ncooldown_ms = 1000\n").unwrap();
+    start(&overrides, 0);
+    let directory = overrides.canonicalize().unwrap();
+    let accepted: Value = serde_json::from_slice(&fs::read(test.receipt("local")).unwrap()).unwrap();
+    assert_eq!(accepted["overrides"], directory.to_str().unwrap());
+    let mounts = test.state()["container"]["crowdb-local-1"]["Mounts"].clone();
+    assert_eq!(
+        mounts[1],
+        json!({"Destination": "/opt/crowdb/etc/overrides", "Type": "bind", "Source": directory.to_str().unwrap(), "RW": false})
+    );
+
+    // The directory belongs to the accepted launch: a start without it resumes, another directory is refused.
+    test.run(None, &["start", "--wait", "0"], 0);
+    start(&overrides, 0);
+    let other = test.root.path().join("other-overrides");
+    fs::create_dir(&other).unwrap();
+    let refused = start(&other, 2);
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("launch arguments differ"));
+    assert_eq!(test.state()["container"].as_object().unwrap().len(), 1);
+
+    // A container that lost the mount is not the accepted one.
+    let mut state = test.state();
+    state["container"]["crowdb-local-1"]["Mounts"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    test.save(&state);
+    let refused = test.run(None, &["start", "--wait", "0"], 2);
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("overrides differ from accepted inputs"));
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn default_single_node_start_seals_identity_and_resumes_without_duplicate_resources() {
     let test = TestDocker::new();
     let (port, server) = serve("local", 1, true).await;

@@ -226,7 +226,7 @@ class ImageIdentityTest(unittest.TestCase):
         source=directory / "src/App.tsx"
         build_inputs=[directory / "tsconfig.json", directory / "vite.config.ts"]
         registry=directory / "e2e/flows/10-cluster-rack-node.spec.ts"
-        warning=directory / "e2e/flows/13-todo-ui-behavior.spec.ts"
+        warning=directory / "e2e/flows/11-cluster-server-lifecycle.spec.ts"
         native=directory / "e2e/flows/71-s3-native.spec.ts"
         selectors=[directory / "e2e" / name for name in
                    ("nativeS3.config.ts", "nativeDiagnostics.config.ts", "managedNative.config.ts", "realBackend.config.ts")]

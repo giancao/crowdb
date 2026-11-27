@@ -3,7 +3,7 @@
 
 # Access server acceptance
 
-Architecture: [native Iceberg storage](../../../doc/design/design-crowdb-access-iceberg.md). Protocol implementation: [Iceberg wire types](../../../lib/crowdb-access-iceberg/src/wire.rs) and [request handlers](../../../lib/crowdb-access-iceberg/src). Client recipes: [container development](../../../container/single-node-container/README.md).
+Architecture: [native Iceberg storage](../../../doc/design/design-crowdb-access-iceberg.md). Protocol implementation: [Iceberg wire types](../../../lib/crowdb-access-iceberg/src/wire.rs) and [request handlers](../../../lib/crowdb-access-iceberg/src). Client recipes: [container development](../../../container/oci-image/local-node.md).
 
 - REST/official-SDK conformance, native durability and ecosystem compatibility are distinct evidence. Passing SDK tests cannot certify compute engines.
 - The [manual ecosystem fixture](../../../e2e-test/clients/ecosystem/README.md) uses a separate locked environment and workflow dispatch. Its matrix records only actual pinned client operations against the container and a volume restart.

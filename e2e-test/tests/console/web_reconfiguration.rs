@@ -476,9 +476,9 @@ async fn assert_group_after(ctx: &OpContext, ips: &[String], servers: &[ServerCl
 /// rules above; afterwards every acknowledged write is in the Tree of each
 /// of the three replicas that are left.
 #[tokio::test]
-#[ignore = "requires five owned release KV nodes and writable Web"]
+#[ignore = "requires five owned release KV nodes"]
 async fn quorum_grows_and_shrinks_while_the_group_is_written() {
-    let (http, base, ips) = setup(5).await;
+    let (http, base, ips) = setup(5);
     let store = json!({"store_id":STORE,"nodes":[1,2,3]});
     request(&http, &base, Method::POST, "/api/stores", store, 201).await;
     let group = json!({"group_id":GROUP,"replica_id":1,"nodes":[1,2,3]});
@@ -560,9 +560,9 @@ async fn assert_group_zero_votes(servers: &[ServerClient], record: &GroupMembers
 /// voting in the record's epoch, and Group 0 serves the console
 /// afterwards: a store and a group are created.
 #[tokio::test]
-#[ignore = "requires four owned release KV nodes and writable Web"]
+#[ignore = "requires four owned release KV nodes"]
 async fn group_zero_loses_and_gains_a_member() {
-    let (http, base, ips) = setup(4).await;
+    let (http, base, ips) = setup(4);
     let origins: Vec<String> = ips.iter().map(|ip| format!("http://{ip}:7000")).collect();
     let servers: Vec<ServerClient> = origins
         .iter()
@@ -618,9 +618,9 @@ async fn group_zero_loses_and_gains_a_member() {
 /// out: the removal waits for that election instead of failing on the first
 /// record it writes to Group 0.
 #[tokio::test]
-#[ignore = "requires four owned release KV nodes and writable Web"]
+#[ignore = "requires four owned release KV nodes"]
 async fn the_leader_of_group_zero_is_removed() {
-    let (_http, _base, ips) = setup(4).await;
+    let (_http, _base, ips) = setup(4);
     let servers: Vec<ServerClient> = ips
         .iter()
         .map(|ip| ServerClient::new(format!("http://{ip}:7000")).unwrap())
@@ -793,9 +793,9 @@ async fn assert_one_member_more(
 /// carried out as well. The console that starts again shows the operation
 /// Group 0 holds, which it never saw submitted.
 #[tokio::test]
-#[ignore = "requires three owned release KV nodes and writable Web"]
+#[ignore = "requires three owned release KV nodes"]
 async fn an_operation_goes_on_without_the_console_that_submitted_it() {
-    let (http, base, ips) = setup(3).await;
+    let (http, base, ips) = setup(3);
     let store = json!({"store_id":STORE,"nodes":[1,2]});
     request(&http, &base, Method::POST, "/api/stores", store, 201).await;
     let group = json!({"group_id":GROUP,"replica_id":1,"nodes":[1,2]});
@@ -868,9 +868,9 @@ async fn an_operation_goes_on_without_the_console_that_submitted_it() {
 /// the group has one member more, on the node the addition names, and
 /// nothing is left of an attempt its predecessor began.
 #[tokio::test]
-#[ignore = "requires five owned release KV nodes and writable Web"]
+#[ignore = "requires five owned release KV nodes"]
 async fn an_addition_is_completed_when_the_leader_of_group_zero_stops() {
-    let (http, base, ips) = setup(5).await;
+    let (http, base, ips) = setup(5);
     let servers: Vec<ServerClient> = ips
         .iter()
         .map(|ip| ServerClient::new(format!("http://{ip}:7000")).unwrap())
@@ -960,9 +960,9 @@ async fn an_addition_is_completed_when_the_leader_of_group_zero_stops() {
 /// does not wait for Group 0 and goes on taking writes. When Group 0 has
 /// its quorum back, the leader it has then completes the addition.
 #[tokio::test]
-#[ignore = "requires five owned release KV nodes and writable Web"]
+#[ignore = "requires five owned release KV nodes"]
 async fn an_addition_waits_for_group_zero_and_its_group_does_not() {
-    let (http, base, ips) = setup(5).await;
+    let (http, base, ips) = setup(5);
     let servers: Vec<ServerClient> = ips
         .iter()
         .map(|ip| ServerClient::new(format!("http://{ip}:7000")).unwrap())
@@ -1146,9 +1146,9 @@ async fn written_and_read(kv: &PaxosKvClient, prefix: &str) -> Duration {
 /// that stopped starts again with what it held, its replica is not let
 /// back in: the group it still holds is deleted.
 #[tokio::test]
-#[ignore = "requires four owned release KV nodes and writable Web"]
+#[ignore = "requires four owned release KV nodes"]
 async fn a_member_whose_node_stopped_is_removed_and_the_group_gets_another() {
-    let (http, base, ips) = setup(4).await;
+    let (http, base, ips) = setup(4);
     let store = json!({"store_id":STORE,"nodes":[1,2,3]});
     request(&http, &base, Method::POST, "/api/stores", store, 201).await;
     let group = json!({"group_id":GROUP,"replica_id":1,"nodes":[1,2,3]});
@@ -1244,9 +1244,9 @@ async fn a_member_whose_node_stopped_is_removed_and_the_group_gets_another() {
 /// as the next change, and the group is back at its two members. When the
 /// node answers again, what it holds of the group is deleted.
 #[tokio::test]
-#[ignore = "requires four owned release KV nodes and writable Web"]
+#[ignore = "requires four owned release KV nodes"]
 async fn a_change_that_waits_for_a_frozen_node_is_completed_without_it() {
-    let (http, base, ips) = setup(4).await;
+    let (http, base, ips) = setup(4);
     let servers: Vec<ServerClient> = ips
         .iter()
         .map(|ip| ServerClient::new(format!("http://{ip}:7000")).unwrap())

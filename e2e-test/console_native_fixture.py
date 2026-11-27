@@ -253,11 +253,6 @@ class NativeConsoleCluster(BrowserClient, Cluster):
                         config="native.config.ts", extra_env={
                             "CROWDB_NATIVE_OBSERVATION_CONTROL": str(control.directory)})
                 return {"passed": True}
-            if self.case_name == "console::native_browser::waiting_plan_prerequisites":
-                self.browser_timeout = 180
-                self.browser("native diagnostics: waiting plan resumes when DiskIO prerequisites arrive",
-                    config="native.config.ts", extra_env={"CROWDB_NATIVE_PLAN_PREREQUISITES": "1"})
-                return {"passed": True}
             if self.case_name == "console::native_browser::storage_windows_and_access_recovery":
                 chunks = body.get("chunks")
                 if not isinstance(chunks, dict) or len(chunks.get("ids", [])) != 21:
@@ -299,8 +294,6 @@ class NativeConsoleCluster(BrowserClient, Cluster):
                     "native diagnostics: hardware capacity aggregates disks and dashed status updates",
                 "console::native_browser::auxiliary_dialog_defaults":
                     "native diagnostics: auxiliary dialogs reopen with unused IDs ports and valid dependencies",
-                "console::native_browser::interrupted_plan_reconciliation":
-                    "native diagnostics: interrupted six-service plan reconciles without duplicate deployment",
                 "console::native_browser::scanner_and_scoped_recalc":
                     ("native diagnostics: Capacity retains hardware and marks interrupted DDB usage unknown",
                      "native diagnostics: scanner and scoped recalc show actual completed observations"),

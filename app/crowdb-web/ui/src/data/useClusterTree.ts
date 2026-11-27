@@ -2,10 +2,9 @@
 // Licensed under the Apache License, Version 2.0.
 
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { listRacks, listNodes, type ServerSummary } from '../api';
+import { listRacks, listNodes } from '../api';
 import { NodeHealth } from '../types';
 import type { Rack, Node, NodeStore } from '../types';
-import { physicalSnapshot } from '../managed/physicalSnapshot';
 
 import { useDiskInventory, type NodeDiskGroups } from './useDiskInventory';
 export type { NodeDiskGroups } from './useDiskInventory';
@@ -15,11 +14,9 @@ interface UseClusterTreeOptions {
   pollIntervalInactive?: number;
   enabled?: boolean;
   recursive?: number;
-  managed?: boolean;
 }
 
 interface UseClusterTreeResult {
-  services: ServerSummary[];
   racks: Rack[];
   nodes: Node[];
   nodeStores: Record<string, NodeStore[]>;
@@ -44,15 +41,12 @@ export function useClusterTree({
   pollIntervalActive = 3000,
   enabled = true,
   recursive = 3,
-  managed = false,
 }: UseClusterTreeOptions = {}): UseClusterTreeResult {
   const [racks, setRacks] = useState<Rack[]>([]);
-  const [services, setServices] = useState<ServerSummary[]>([]);
   const [nodes, setNodes] = useState<Node[]>([]);
   const [nodeStores, setNodeStores] = useState<Record<string, NodeStore[]>>({});
   const [nodeHealthById, setNodeHealthById] = useState<Record<string, NodeHealth>>({});
   const disks = useDiskInventory(enabled);
-  const [managedDiskGroups, setManagedDiskGroups] = useState<Record<number, NodeDiskGroups>>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<Error | null>(null);
   const hasLoadedRef = useRef(false);
@@ -72,15 +66,6 @@ export function useClusterTree({
         setLoading(true);
       }
 
-      if (managed) {
-        const snapshot = await physicalSnapshot();
-        if (controller.signal.aborted) return;
-        setRacks(snapshot.racks); setNodes(snapshot.nodes); setManagedDiskGroups(snapshot.diskGroups); setServices(snapshot.servers);
-        setNodeStores({});
-        setNodeHealthById(Object.fromEntries(snapshot.nodes.map(node => [node.id, node.kv_server?.health ?? NodeHealth.Unknown])));
-        setError(null);
-        return;
-      }
       const racksData = await listRacks(recursive, options);
       if (controller.signal.aborted) return;
       const rackList = Array.isArray(racksData) ? racksData : [];
@@ -105,13 +90,12 @@ export function useClusterTree({
     } catch (err) {
       if (controller.signal.aborted) return;
       console.error('Failed to fetch cluster tree:', err);
-      if (managed) { setRacks([]); setNodes([]); setManagedDiskGroups({}); setServices([]); }
       setError(err instanceof Error ? err : new Error('Unknown error fetching cluster tree'));
     } finally {
       if (!controller.signal.aborted) { hasLoadedRef.current = true; setLoading(false); }
       if (requestRef.current === controller) requestRef.current = null;
     }
-  }, [enabled, recursive, managed]);
+  }, [enabled, recursive]);
 
   useEffect(() => {
     if (!enabled) return;
@@ -121,7 +105,7 @@ export function useClusterTree({
     const poll = async (version = generation) => {
       if (document.visibilityState === 'hidden') return;
       // Inventory failures or slow disk observations must not stall topology.
-      if (!managed) void disks.refresh();
+      void disks.refresh();
       await fetchData();
       if (!stopped && version === generation) timer = setTimeout(() => void poll(version), pollIntervalActive);
     };
@@ -139,7 +123,7 @@ export function useClusterTree({
       requestRef.current?.abort();
       document.removeEventListener('visibilitychange', visibility);
     };
-  }, [enabled, managed, pollIntervalActive, fetchData, disks.refresh]);
+  }, [enabled, pollIntervalActive, fetchData, disks.refresh]);
 
   const getNodeById = useCallback(
     (nodeId: number): Node | undefined => {
@@ -151,12 +135,11 @@ export function useClusterTree({
   const refresh = useCallback(async () => { await Promise.all([fetchData(true), disks.refresh()]); }, [fetchData, disks.refresh]);
 
   return {
-    services,
     racks,
     nodes,
     nodeStores,
     nodeHealthById,
-    nodeDiskGroups: managed ? managedDiskGroups : disks.inventory,
+    nodeDiskGroups: disks.inventory,
     loading,
     error: error ?? disks.error,
     refresh,

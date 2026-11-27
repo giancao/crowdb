@@ -36,6 +36,10 @@ pub struct StartArgs {
     cpus: Option<f64>,
     #[arg(long)]
     memory_mib: Option<u64>,
+    /// Host directory of service override files (`<kind>.toml`), mounted read-only into every node; used
+    /// only when accepting a new launch.
+    #[arg(long)]
+    overrides: Option<std::path::PathBuf>,
     /// Application readiness wait in seconds; zero observes once.
     #[arg(long, default_value_t = 180)]
     wait: u64,

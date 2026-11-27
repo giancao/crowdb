@@ -9,6 +9,7 @@
 
 mod cluster_init;
 mod group_ops;
+mod kv_service;
 pub(crate) mod membership_change;
 pub(crate) mod membership_operation;
 mod replica_ops;
@@ -20,6 +21,7 @@ pub(crate) use group_ops::{
 };
 #[cfg(feature = "test-util")]
 pub use group_ops::{project_group_for_tests, project_group_with_others_for_tests};
+pub(crate) use kv_service::http_delete_node_server;
 pub(crate) use replica_ops::{
     http_add_replica, http_cancel_change, http_get_replica, http_list_replicas, http_remove_replica,
     http_replace_replica, http_retry_change,
@@ -54,39 +56,12 @@ pub(crate) fn build_server_client(url: String) -> Result<ServerClient, (StatusCo
     ServerClient::new(url).map_err(|e| err_500(format!("client build: {e}")))
 }
 
-/// Check whether the cluster is initialized (group 0 exists and is ready
-/// on at least one reachable node). Returns `true` if the topology
-/// cutover has been finalized, or if no nodes are deployed yet (first-run
-/// scenario where the console itself drives init).
-pub(crate) async fn cluster_initialized(state: &AppState) -> bool {
-    let node_ids: Vec<NodeId> = {
-        let cfg = state.config.read().unwrap();
-        cfg.servers.iter().filter_map(|s| s.node_id).collect()
-    };
-    if node_ids.is_empty() {
-        return true; // No servers deployed yet; allow first-run flows.
-    }
-    for nid in &node_ids {
-        // Skip stopped servers — no runtime pid means not running.
-        if state.runtime_pid(*nid).is_none() {
-            continue;
-        }
-        let Ok(url) = mgmt_url_for_node(state, *nid) else {
-            continue;
-        };
-        let Ok(client) = build_server_client(url) else {
-            continue;
-        };
-        if let Ok(stores) = client.list_stores().await {
-            if stores.iter().any(|s| s.store_id == 0) {
-                return true;
-            }
-        }
-    }
-    // If no node has group 0, but group 0 exists in the console
-    // config, treat it as initialized (covers restart-before-finalize).
+/// Whether the cluster has its Group 0, as far as this console's copy of the
+/// topology says. A console that knows no KV server answers `true`: nothing is
+/// deployed that an initialization could be missing from.
+pub(crate) fn cluster_initialized(state: &AppState) -> bool {
     let cfg = state.config.read().unwrap();
-    cfg.group(0, 0).is_some()
+    cfg.servers.iter().all(|server| server.node_id.is_none()) || cfg.group(0, 0).is_some()
 }
 
 pub(crate) async fn refresh_node_cache(state: &AppState, node_id: NodeId) {
@@ -170,74 +145,18 @@ pub(crate) fn remap_zero_host(addr: &str) -> String {
         .map_or_else(|| addr.to_string(), |port| format!("127.0.0.1:{port}"))
 }
 
-/// Build a [`HardwareClient`] pinned to group 0 by finding nodes in the
-/// monitor cache that host store 0's crowdb-rpc listener. All group-0 hosting
-/// nodes' mgmt API URLs are passed as topology-discovery seeds so that
-/// when the current leader is down (e.g. a test stopped it), the client
-/// can contact another seed's `/topology` endpoint to discover the new
-/// leader instead of failing with "no seeds configured".
-/// Returns `None` when no group-0 endpoint is known (e.g. cluster not
-/// yet initialized).
+/// Build a [`HardwareClient`] for Group 0 from the node's cluster binding:
+/// its management seeds let the client find the leader, also after the
+/// one it knew went away. Returns `None` on a node that has no binding.
 pub(crate) async fn build_hardware_client(
     state: &AppState,
 ) -> Option<crowdb_paxos_kv_client::HardwareClient> {
     let binding = crate::node::cluster_binding(state).ok()??;
     let kv = state.kv_client().await;
     kv.set_mgmt_seeds(binding.management_seeds);
-    // Admitted remote services have no PID in this console's namespace.
-    // A persisted binding supplies discovery before any browser warms the
+    // The binding supplies discovery before any browser warms the
     // process/topology observation cache, including after a web restart.
     Some(crowdb_paxos_kv_client::HardwareClient::from_shared(kv))
-}
-
-/// Check whether group-0 (store 0) is available for a sysdata read.
-///
-/// Only the monitor cache is consulted: group-0 may be hosted remotely and
-/// its process is not owned by this console.
-pub(crate) async fn group0_available(state: &AppState) -> bool {
-    state.monitor_cache.resolve_store(0).await.is_some()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crowdb_console_shared::cluster::NodeStore;
-    use crowdb_console_shared::monitor::NodeRecord;
-    use std::collections::BTreeMap;
-
-    async fn seed_cached_group0(state: &AppState) {
-        let mut stores = BTreeMap::new();
-        stores.insert(
-            0,
-            NodeStore {
-                node_id: 7,
-                store_id: 0,
-                listen_addr: Some("127.0.0.1:10136".into()),
-                groups: Vec::new(),
-            },
-        );
-        state
-            .monitor_cache
-            .set_node_report(
-                7,
-                NodeRecord {
-                    health: NodeHealth::Up,
-                    last_seen_ms: 1,
-                    stores,
-                    last_error: None,
-                    recovering: false,
-                },
-            )
-            .await;
-    }
-
-    #[tokio::test]
-    async fn production_group0_availability_does_not_require_local_pid() {
-        let state = AppState::default();
-        seed_cached_group0(&state).await;
-
-        assert!(group0_available(&state).await);
-    }
 }
 
 // ── Metrics proxy (R11) ───────────────────────────────────────────────

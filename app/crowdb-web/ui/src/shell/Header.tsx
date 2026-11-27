@@ -1,6 +1,6 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 
-import { RefreshCw, RotateCcw } from 'lucide-react';
+import { RefreshCw } from 'lucide-react';
 import { useDomain } from '../contexts/DomainContext';
 import { Domain } from '../types';
 import { cn } from '../utils/cn';
@@ -17,7 +17,6 @@ interface HeaderProps {
   refreshing?: boolean;
   onShowTopology?: () => void;
   onShowCapacity?: () => void;
-  onResetCluster?: () => void;
 }
 
 const healthPill: Record<ClusterHealth, string> = {
@@ -41,7 +40,6 @@ export function Header({
   refreshing,
   onShowTopology,
   onShowCapacity,
-  onResetCluster,
 }: HeaderProps) {
   const { domain, setDomain, back, forward, canBack, canForward } = useDomain();
 
@@ -77,16 +75,6 @@ export function Header({
       </nav>
 
       <div className="tw-flex-1" />
-
-      {onResetCluster && domain === Domain.Cluster && (
-        <button
-          onClick={onResetCluster}
-          className="tw-flex tw-items-center tw-gap-1.5 tw-px-2.5 tw-py-1.5 tw-rounded-md tw-text-xs tw-border tw-border-failed/30 tw-text-failed hover:tw-bg-failed/10 tw-transition-colors"
-          title="Reset entire cluster: tear down all stores, groups, servers, nodes, and racks"
-        >
-          <RotateCcw className="tw-h-3.5 tw-w-3.5" /> Reset
-        </button>
-      )}
 
       <nav aria-label="Navigation history" className="tw-flex tw-gap-1">
         <button aria-label="Back" title="Back" disabled={!canBack} onClick={back} className="tw-rounded tw-border tw-border-border tw-px-2 tw-py-1 disabled:tw-opacity-40">←</button>

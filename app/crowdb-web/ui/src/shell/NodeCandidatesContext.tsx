@@ -63,9 +63,9 @@ function useCandidates(active: boolean) {
   return { snapshot, candidates, admissions, policy, saving, unavailable, policyUnavailable, actionError, setActionError, changeAutoJoin };
 }
 const CandidateContext = createContext<ReturnType<typeof useCandidates> | null>(null);
-export function CandidateProvider({ active, children }: { active: boolean; children: ReactNode }) {
+export function CandidateProvider({ children }: { children: ReactNode }) {
   const { domain } = useDomain();
-  const value = useCandidates(active && domain === Domain.Cluster);
+  const value = useCandidates(domain === Domain.Cluster);
   return <CandidateContext.Provider value={value}>{children}</CandidateContext.Provider>;
 }
 export function useNodeCandidates() {

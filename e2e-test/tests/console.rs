@@ -11,7 +11,6 @@ use crate::common::rpc_response_proxy;
 
 #[path = "console/common/bootstrap_authority.rs"]
 mod bootstrap_authority;
-mod bootstrap_intent;
 mod bootstrap_publication;
 mod deployment;
 mod logical_delete;
@@ -37,6 +36,7 @@ mod web_management;
 
 mod web_admitted_node;
 mod web_disk_group_binding;
+mod web_kv_service;
 mod web_reconfiguration;
 mod web_replicas;
 mod web_voters;

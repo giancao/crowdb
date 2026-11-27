@@ -22,48 +22,6 @@ pub(super) async fn json_post(
     (status, v)
 }
 
-pub(super) async fn create_rack(client: &reqwest::Client, base: &str, rack_id: u64) {
-    let (status, body) = json_post(client, &format!("{base}/api/racks"), json!({ "id": rack_id })).await;
-    assert_eq!(status.as_u16(), 201, "create rack {rack_id}: {body}");
-}
-
-pub(super) async fn create_node(
-    client: &reqwest::Client,
-    base: &str,
-    node_id: u64,
-    rack_id: u64,
-    host: &str,
-) {
-    let (status, body) = json_post(
-        client,
-        &format!("{base}/api/nodes"),
-        json!({ "id": node_id, "rack_id": rack_id, "host": host, "ssh_user": "" }),
-    )
-    .await;
-    assert_eq!(status.as_u16(), 201, "create node {node_id}: {body}");
-}
-
-pub(super) async fn stop_server(client: &reqwest::Client, base: &str, node_id: u64) {
-    let (status, body) = json_post(
-        client,
-        &format!("{base}/api/nodes/{node_id}/server/stop"),
-        json!({}),
-    )
-    .await;
-    assert!(status.is_success(), "stop {node_id}: {status} {body}");
-}
-
-pub(super) async fn restart_server(client: &reqwest::Client, base: &str, node_id: u64) -> u32 {
-    let (status, body) = json_post(
-        client,
-        &format!("{base}/api/nodes/{node_id}/server/restart"),
-        json!({}),
-    )
-    .await;
-    assert!(status.is_success(), "restart {node_id}: {status} {body}");
-    u32::try_from(body["pid"].as_u64().expect("pid")).unwrap()
-}
-
 pub(super) async fn create_store(client: &reqwest::Client, base: &str, store_id: u64, nodes: &[u64]) {
     // Retry with backoff — a node may be momentarily unreachable
     // right after concurrent deploy (the REST server may not have

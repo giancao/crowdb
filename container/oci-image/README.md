@@ -206,7 +206,7 @@ pixi run docker logs crowdb-one
 pixi run docker exec crowdb-one crowdb-monitor credentials show --format env
 ```
 
-The credential command prints S3, Iceberg and Dataset client values and their public origins. Keep that output private. Setup completion is historical; protocol availability requires current services and storage to be ready. See [local storage and client details](../single-node-container/README.md).
+The credential command prints S3, Iceberg and Dataset client values and their public origins. Keep that output private. Setup completion is historical; protocol availability requires current services and storage to be ready. See [local storage and client details](local-node.md).
 
 ## Linux host deployment
 

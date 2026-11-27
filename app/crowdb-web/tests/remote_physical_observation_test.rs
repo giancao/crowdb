@@ -74,14 +74,12 @@ async fn remote_topology_supplies_store_and_process_observations_without_local_p
     assert!(node["kv_server"].get("pid").is_none());
     let racks = read(&app, "/api/racks?recursive=1").await;
     assert_eq!(racks["items"][0]["nodes"][0]["kv_server"]["state"], "running");
-    assert!(state.kv_pid_snapshot().is_empty());
 
     upstream.abort();
     let _ = upstream.await;
     let node = read(&app, "/api/nodes/1").await;
     assert_eq!(node["kv_server"]["health"], "down");
     assert_eq!(node["kv_server"]["state"], "failed");
-    assert!(state.kv_pid_snapshot().is_empty());
 }
 
 #[tokio::test]

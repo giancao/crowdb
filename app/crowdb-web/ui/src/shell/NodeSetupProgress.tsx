@@ -4,7 +4,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { nodeSetupStatus, retryNodeSetup } from '../api';
 import { Button } from '../components/ui/Button';
-import { serviceLabels } from '../services/useNodeServicePlans';
+import { serviceLabels } from '../services/kinds';
 import type { NodeSetupStatus, NodeSetupSummary } from './nodeSetup';
 
 export function NodeSetupProgress({ node, readonly, onObserved }: { node: number; readonly: boolean; onObserved?: (node: number, summary: NodeSetupSummary) => void }) {

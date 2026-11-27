@@ -193,6 +193,26 @@ class DockerLocalTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "symlink"):
                 load("foreign", directory)
 
+    def test_a_receipt_may_name_the_override_directory_of_its_nodes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            record = dict(self.record, overrides="/srv/crowdb/overrides")
+            seal(record, directory)
+            self.assertEqual(load("first", directory), record)
+            # Cleanup needs the record of a cluster the product CLI started with overrides.
+            self.assertEqual(selected("first", False, directory), [record])
+            for cluster, value in (("relative", "overrides"), ("empty", ""), ("typed", 7)):
+                path = directory / f"{cluster}.json"
+                path.write_text(json.dumps(dict(self.record, cluster=cluster, overrides=value)))
+                path.chmod(0o600)
+                with self.subTest(value=value), self.assertRaisesRegex(ValueError, "invalid retained cluster inputs"):
+                    load(cluster, directory)
+            path = directory / "unknown.json"
+            path.write_text(json.dumps(dict(self.record, cluster="unknown", other=1)))
+            path.chmod(0o600)
+            with self.assertRaisesRegex(ValueError, "invalid cluster receipt fields"):
+                load("unknown", directory)
+
     def test_delete_data_retires_only_matching_optional_application_binding(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary) / "oci-clusters"

@@ -14,9 +14,12 @@ use axum::http::StatusCode;
 use axum::Json;
 use crowdb_chunkdb_client::ChunkdbClient;
 use crowdb_console_shared::ops::hardware;
-use crowdb_paxos_kv_client::{RangeBindingClient, ServiceRegistryClient};
+use crowdb_paxos_kv_client::{
+    ChunkHashSlotMapClient, GetOutcome, PaxosKvClient, RangeBindingClient, ReadMode, ServiceRegistryClient,
+};
 use crowdb_protocol::chunkdb::rpc::{Chunk, ListChunksRequest, QueryChunkRequest};
 use crowdb_protocol::common::ChunkId;
+use crowdb_protocol::key::{ChunkHashSlotMapHeadKey, TextKey};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -83,7 +86,7 @@ pub(crate) async fn list(State(state): State<AppState>, Query(query): Query<List
     }
     let start_token = query.after.as_deref().map(parse_id).transpose()?;
     let kv = state.kv_client().await;
-    let registry = ServiceRegistryClient::from_shared(kv);
+    let registry = ServiceRegistryClient::from_shared(Arc::clone(&kv));
     let instances = registry
         .read_all_instances("chunkdb")
         .await
@@ -91,7 +94,8 @@ pub(crate) async fn list(State(state): State<AppState>, Query(query): Query<List
     if instances.len() > 32 {
         return Err(err_502("Chunk query supports at most 32 live owners"));
     }
-    let results = futures::future::join_all(instances.iter().map(|(id, instance)| {
+    let registered: Vec<u64> = instances.iter().map(|(id, _)| *id).collect();
+    let queries = futures::future::join_all(instances.iter().map(|(id, instance)| {
         let endpoint = instance.rpc_endpoint.clone();
         let transport = Arc::clone(&state.chunk_rpc_transport);
         async move {
@@ -110,8 +114,8 @@ pub(crate) async fn list(State(state): State<AppState>, Query(query): Query<List
                 .await,
             )
         }
-    }))
-    .await;
+    }));
+    let (results, unregistered) = tokio::join!(queries, unregistered_owners(&kv, &registered));
     let mut candidates = BTreeMap::new();
     let mut failures = Vec::new();
     for (owner, result) in results {
@@ -126,6 +130,12 @@ pub(crate) async fn list(State(state): State<AppState>, Query(query): Query<List
             Ok(Err(error)) => failures.push(json!({"owner":owner.to_string(),"error":error.to_string()})),
             Err(_) => failures.push(json!({"owner":owner.to_string(),"error":"query timed out"})),
         }
+    }
+    match unregistered {
+        Ok(owners) => failures.extend(owners.into_iter().map(
+            |owner| json!({"owner":owner.to_string(),"error":"owns hash slots but has no live registration"}),
+        )),
+        Err(error) => failures.push(json!({"owner":null,"error":format!("serving hash slot map: {error}")})),
     }
     let more = candidates.len() > limit as usize;
     let scanned: Vec<_> = candidates.into_iter().take(limit as usize).collect();
@@ -145,6 +155,30 @@ pub(crate) async fn list(State(state): State<AppState>, Query(query): Query<List
         json!({"chunks":chunks,"scanned":scanned.len(),"next":if more && failures.is_empty() {after} else {None},
         "failures":failures,"observed_at_ms":observed_at(),"source":"chunkdb","owners":instances.len()}),
     ))
+}
+
+/// Instances that own serving hash slots without a live registration. Nobody
+/// can be asked for their chunks, so the list reports each one as a failed owner.
+async fn unregistered_owners(kv: &Arc<PaxosKvClient>, registered: &[u64]) -> Result<Vec<u64>, String> {
+    let head = ChunkHashSlotMapHeadKey::Service.to_path();
+    let published = kv
+        .get(0, 0, head.as_bytes(), ReadMode::Linearizable, None)
+        .await
+        .map_err(|error| error.to_string())?;
+    // No instance owns a hash slot before the serving map is published.
+    if !matches!(published, GetOutcome::Found { .. }) {
+        return Ok(Vec::new());
+    }
+    let map = ChunkHashSlotMapClient::new(Arc::clone(kv))
+        .read_service()
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(map
+        .bindings()
+        .iter()
+        .filter(|binding| !binding.hash_slots.is_empty() && !registered.contains(&binding.owner))
+        .map(|binding| binding.owner)
+        .collect())
 }
 
 #[derive(Debug, Deserialize)]

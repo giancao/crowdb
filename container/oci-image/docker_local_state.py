@@ -76,7 +76,8 @@ def load(cluster, directory=RECORDS):
     if record.get("version") not in (1, 2, 3) or record.get("cluster") != cluster:
         raise ValueError("invalid cluster receipt")
     required = {"version", "cluster", "owner", "runtime", "nodes", "port_base", "image", "image_id", "cpus", "memory_mib"}
-    if set(record) != required or not isinstance(record["runtime"], dict):
+    # `crowdb-cli cluster start --overrides` also records the host directory its nodes mount.
+    if not required <= set(record) <= required | {"overrides"} or not isinstance(record["runtime"], dict):
         raise ValueError("invalid cluster receipt fields")
     owner = uuid.UUID(record["owner"])
     if owner.int == 0 or str(owner) != record["owner"]:
@@ -88,7 +89,9 @@ def load(cluster, directory=RECORDS):
             or not 1 <= record["port_base"] <= 65535 - spread
             or not isinstance(record["cpus"], (float, int)) or not math.isfinite(record["cpus"]) or record["cpus"] <= 0
             or not isinstance(record["memory_mib"], int) or record["memory_mib"] < 512
-            or not all(isinstance(record[key], str) and record[key] for key in ("image", "image_id"))):
+            or not all(isinstance(record[key], str) and record[key] for key in ("image", "image_id"))
+            or "overrides" in record and not (isinstance(record["overrides"], str)
+                                              and os.path.isabs(record["overrides"]))):
         raise ValueError("invalid retained cluster inputs")
     return record
 

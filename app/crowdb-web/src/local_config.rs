@@ -1,7 +1,8 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! Local configuration for the standalone UI before Group 0 bootstrap.
+//! The console's `config.json`: the draft a node keeps before it has a cluster, and afterwards the copy of
+//! what was last read from Group 0. It is replaced atomically and is never the authority.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -16,14 +17,12 @@ use crate::state::AppState;
 
 static NEXT_WRITE: AtomicU64 = AtomicU64::new(0);
 
-mod recovery;
-
 impl AppState {
-    /// Open the standalone UI workspace, creating an empty configuration on first use.
+    /// Open the console's directory, creating an empty configuration on first use.
     ///
     /// # Errors
     /// Reports unreadable or malformed existing configuration and failed durable writes.
-    pub fn open_standalone(directory: PathBuf) -> Result<Self> {
+    pub fn open(directory: PathBuf) -> Result<Self> {
         fs::create_dir_all(&directory)?;
         let directory = fs::canonicalize(directory)?;
         let path = directory.join("config.json");
@@ -39,7 +38,12 @@ impl AppState {
         Ok(state)
     }
 
-    pub(crate) fn persist_standalone(&self) -> Result<()> {
+    /// Write the configuration to `config.json`. A state that was not opened from a directory, as tests
+    /// build it, has no file and writes nothing.
+    ///
+    /// # Errors
+    /// Reports configuration serialization or durable write failures.
+    pub fn persist(&self) -> Result<()> {
         let Some(path) = &self.config_path else {
             return Ok(());
         };

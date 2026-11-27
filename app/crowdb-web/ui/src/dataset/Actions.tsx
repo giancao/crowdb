@@ -11,7 +11,7 @@ import { ImportEditor } from './import/Editor';
 import { SplitEditor } from './splits/Editor';
 
 export type DatasetAction = 'delete' | 'empty-snapshot' | 'composition' | 'split' | 'create-split' | 'remove-split' | 'resume' | 'stable' | 'retain' | 'release' | 'reclaim' | 'inspect';
-export function Actions({ selected: target, action, draftId, readonly, capabilities, complete, close = () => {} }: { selected: Exclude<DatasetSelection, { kind: 'root' }>; action: DatasetAction; draftId?: string; readonly: boolean; capabilities: string[]; complete: (receipt?: PublicationResult) => void; close?: () => void }) {
+export function Actions({ selected: target, action, draftId, capabilities, complete, close = () => {} }: { selected: Exclude<DatasetSelection, { kind: 'root' }>; action: DatasetAction; draftId?: string; capabilities: string[]; complete: (receipt?: PublicationResult) => void; close?: () => void }) {
   const [selected] = useState(target);
   const started = useRef(false);
   const [editor, setEditor] = useState<{ kind: 'snapshot' | 'split'; parent?: string | null; revision?: string; source?: SplitSource; recovery?: Operation; sample?: string; field?: string }>();
@@ -33,7 +33,6 @@ export function Actions({ selected: target, action, draftId, readonly, capabilit
   useEffect(() => {
     if (started.current) return;
     started.current = true;
-    if (readonly && action !== 'inspect') return;
     if (['composition', 'empty-snapshot'].includes(action) && capabilities.includes('composition-preparation') && capabilities.includes('snapshot-head-update')) void run(() => open('snapshot'));
     if (['split', 'create-split', 'remove-split'].includes(action) && snapshot && capabilities.includes('split-preparation') && capabilities.includes('split-head-update')) void run(() => open('split'));
     if (action === 'resume') void run(async () => { const recovery = await savedOperation(dataset, draftId); if (!recovery) throw new Error('No saved Draft for this Dataset.'); setEditor({ kind: recovery.kind, recovery, parent: recovery.snapshot }); });
@@ -44,7 +43,7 @@ export function Actions({ selected: target, action, draftId, readonly, capabilit
   }, []);
   return <section aria-label="Dataset operation" className="tw-space-y-3">
     {busy && <p role="status">Working on {dataset}{snapshot ? ` / ${snapshot}` : ''}…</p>}
-    {!readonly && confirm && <Dialog isOpen title="Reclaim Snapshot" description={`Target: ${dataset} / ${confirm}`} onClose={() => setConfirm(undefined)} confirmLabel="Confirm reclamation" confirmDisabled={!!unknown} confirmLoading={busy} onConfirm={() => mutate('reclaim', confirm)} destructive>
+    {confirm && <Dialog isOpen title="Reclaim Snapshot" description={`Target: ${dataset} / ${confirm}`} onClose={() => setConfirm(undefined)} confirmLabel="Confirm reclamation" confirmDisabled={!!unknown} confirmLoading={busy} onConfirm={() => mutate('reclaim', confirm)} destructive>
       <p>Eligible data and metadata become unavailable. Latest, stable, retained or reachable Snapshots remain protected. New reads stop after marking; cleanup follows the grace period.</p>
       {error && <p role="alert">{error}</p>}
     </Dialog>}
@@ -52,7 +51,7 @@ export function Actions({ selected: target, action, draftId, readonly, capabilit
       <button className={buttonClass} disabled={busy} onClick={() => void run(async () => { setObservation(await api.control(`${api.snapshotPath(dataset, unknown)}/reclaim`)); setUnknown(undefined); setConfirm(undefined); })}>Reconcile reclamation</button>
     </div>}
     {error && <p role="alert">{error}</p>}{observation !== undefined && <JsonView value={observation} />}
-    {!readonly && editor?.kind === 'snapshot' && <ImportEditor embedded dataset={dataset} parent={editor.parent} source={editor.source} initialSample={editor.sample} initialField={editor.field} recovery={editor.recovery} close={close} complete={done} />}
-    {!readonly && editor?.kind === 'split' && editor.parent && <SplitEditor embedded initialRevision={editor.revision} initialChange={editor.recovery ? undefined : action === 'create-split' ? 'create' : action === 'remove-split' ? 'remove' : undefined} splitName={'split' in selected ? selected.split : undefined} dataset={dataset} snapshot={editor.parent} recovery={editor.recovery} close={close} complete={done} />}
+    {editor?.kind === 'snapshot' && <ImportEditor embedded dataset={dataset} parent={editor.parent} source={editor.source} initialSample={editor.sample} initialField={editor.field} recovery={editor.recovery} close={close} complete={done} />}
+    {editor?.kind === 'split' && editor.parent && <SplitEditor embedded initialRevision={editor.revision} initialChange={editor.recovery ? undefined : action === 'create-split' ? 'create' : action === 'remove-split' ? 'remove' : undefined} splitName={'split' in selected ? selected.split : undefined} dataset={dataset} snapshot={editor.parent} recovery={editor.recovery} close={close} complete={done} />}
   </section>;
 }

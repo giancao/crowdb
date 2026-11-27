@@ -79,8 +79,39 @@ pub(crate) async fn remove(
         unreachable,
     };
     let submitted = submit(ctx, (store_id, group_id), kind).await?;
+    followed(ctx, (store_id, group_id), submitted.id, wait).await
+}
+
+/// As [`remove`] of a member that answers, and a removal of the same
+/// replica that is already in progress is followed instead of refused.
+///
+/// # Errors
+/// As [`remove`].
+pub(crate) async fn remove_or_follow(
+    ctx: &OpContext,
+    (store_id, group_id): (u64, u64),
+    replica_id: u64,
+    wait: Duration,
+) -> Result<Removal> {
+    let current = submission::in_progress(&ctx.membership_ops(), store_id, group_id).await?;
+    if let Some(current) = current {
+        if matches!(current.kind, GroupOperationKind::RemoveReplica { replica_id: removed, .. } if removed == replica_id)
+        {
+            return followed(ctx, (store_id, group_id), current.id, wait).await;
+        }
+    }
+    remove(ctx, (store_id, group_id), (replica_id, false), wait).await
+}
+
+/// Follow removal `id` of the group for up to `wait`.
+async fn followed(
+    ctx: &OpContext,
+    (store_id, group_id): (u64, u64),
+    id: u64,
+    wait: Duration,
+) -> Result<Removal> {
     let ops = ctx.membership_ops();
-    let followed = submission::follow(&ops, store_id, group_id, submitted.id, FOLLOW_EVERY, |_| {});
+    let followed = submission::follow(&ops, store_id, group_id, id, FOLLOW_EVERY, |_| {});
     Ok(match tokio::time::timeout(wait, followed).await {
         Ok(Ok(rested)) if rested.state == GroupOperationState::Succeeded => Removal::Done,
         Ok(Ok(rested)) => Removal::Rested(rested),

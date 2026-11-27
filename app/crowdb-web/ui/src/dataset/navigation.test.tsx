@@ -8,6 +8,7 @@ import { Domain } from '../types';
 import { DatasetView } from '../views/DatasetView';
 
 const first = '1'.repeat(32); const second = '2'.repeat(32);
+vi.mock('./operation/storage', () => ({ listRequests: vi.fn(async () => []), readRequest: vi.fn(async () => undefined), writeRequest: vi.fn(async () => {}), removeRequest: vi.fn(async () => {}) }));
 vi.mock('./api', async original => ({ ...await original<typeof import('./api')>(),
   listDatasets: vi.fn(async (cursor?: string) => ({ entries: [{ id: cursor ? second : first, name: cursor ? 'other' : 'demo', namespace: 'dataset-ns', latest: null, stable: null }], after: cursor ? null : 'next-dataset' })),
   capabilities: vi.fn(async () => []), head: vi.fn(async () => ({ latest: null, stable: null })),
@@ -22,7 +23,7 @@ vi.mock('./Ancestry', () => ({ Ancestry: () => null }));
 vi.mock('./splits/History', () => ({ History: () => null }));
 function Workspace() {
   const { back } = useDomain();
-  return <><button onClick={back}>Navigate back</button><DatasetView active readonly /></>;
+  return <><button onClick={back}>Navigate back</button><DatasetView active /></>;
 }
 function setup() {
   render(<DomainProvider initialDomain={Domain.Dataset}><SelectionProvider><Workspace /></SelectionProvider></DomainProvider>);

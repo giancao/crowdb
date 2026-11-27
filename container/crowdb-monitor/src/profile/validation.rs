@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 
-use super::{DeploymentProfile, GroupRole, ProbeKind, ProfileError, ServiceProfile, PROFILE_VERSION};
+use super::{DeploymentProfile, ProbeKind, ProfileError, ServiceProfile, PROFILE_VERSION};
 use crate::layout::{is_clean_absolute, is_strict_descendant};
 
 pub(super) fn validate(profile: &DeploymentProfile) -> Result<(), ProfileError> {
@@ -21,7 +21,6 @@ pub(super) fn validate(profile: &DeploymentProfile) -> Result<(), ProfileError> 
     require_text("Iceberg catalog", &profile.iceberg_catalog)?;
     validate_paths(profile)?;
     validate_logs(profile)?;
-    validate_topology(profile)?;
     validate_endpoints(profile)?;
     validate_services(profile)?;
     topological_order(profile)?;
@@ -71,61 +70,6 @@ fn validate_paths(profile: &DeploymentProfile) -> Result<(), ProfileError> {
     }
     if paths.data_root.starts_with(&paths.run_root) || paths.run_root.starts_with(&paths.data_root) {
         return invalid("data_root and run_root must not overlap");
-    }
-    Ok(())
-}
-
-fn validate_topology(profile: &DeploymentProfile) -> Result<(), ProfileError> {
-    if profile.nodes.is_empty() && profile.groups.is_empty() && profile.disks.is_empty() {
-        return Ok(());
-    }
-    if profile.nodes.is_empty() || profile.groups.is_empty() || profile.disks.is_empty() {
-        return invalid("nodes, groups, and disks must be non-empty");
-    }
-    let mut node_ids = BTreeSet::new();
-    for node in &profile.nodes {
-        if node.node_id == 0 || node.rack_id == 0 || !node_ids.insert(node.node_id) {
-            return invalid("node and rack IDs must be nonzero and node IDs unique");
-        }
-    }
-    let mut groups = BTreeSet::new();
-    let mut system_groups = 0_u32;
-    for group in &profile.groups {
-        if group.replica_id == 0 || !groups.insert((group.store_id, group.group_id)) {
-            return invalid("group identities must be unique and replica IDs nonzero");
-        }
-        if !node_ids.contains(&group.node_id) || group.rpc_endpoint.parse::<SocketAddr>().is_err() {
-            return invalid("group replica node or RPC endpoint is invalid");
-        }
-        if group.role == GroupRole::System {
-            system_groups += 1;
-        }
-    }
-    if system_groups != 1 {
-        return invalid("exactly one system group is required");
-    }
-    let disk_root = profile.paths.data_root.join("disks");
-    let mut disk_ids = BTreeSet::new();
-    let mut disk_paths = BTreeSet::new();
-    for disk in &profile.disks {
-        if !node_ids.contains(&disk.node_id) {
-            return invalid(format!("disk {} references an unknown node", disk.disk_id));
-        }
-        if disk.disk_id.is_empty() || !disk_ids.insert(&disk.disk_id) || !disk_paths.insert(&disk.path) {
-            return invalid("disk identities and paths must be non-empty and unique");
-        }
-        if disk.disk_group_id == 0 || disk.capacity_bytes == 0 || disk.zone_size_bytes == 0 {
-            return invalid(format!("disk {} has invalid capacity or group", disk.disk_id));
-        }
-        if disk.capacity_bytes % disk.zone_size_bytes != 0 {
-            return invalid(format!("disk {} capacity must contain whole zones", disk.disk_id));
-        }
-        if !is_strict_descendant(&disk_root, &disk.path) {
-            return invalid(format!(
-                "disk {} path must be below data_root/disks",
-                disk.disk_id
-            ));
-        }
     }
     Ok(())
 }

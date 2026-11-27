@@ -20,6 +20,44 @@ fn rpc_workers_defaults_and_validates() {
     );
 }
 
+/// An override names the keys it changes: every table keeps the defaults of
+/// the keys it leaves out.
+#[test]
+fn a_table_that_names_one_key_keeps_the_other_defaults() {
+    let defaults = ChunkdbConfig::default();
+    let config: ChunkdbConfig = toml::from_str(
+        "[repair]\nscan_interval_secs = 1\n\
+         [placement_repair]\nscan_interval_secs = 2\n\
+         [placement_rebalance]\nscan_interval_secs = 3\n\
+         [reservation]\nscan_interval_secs = 4\n\
+         [lifecycle]\nsweep_chunk_lock_interval_secs = 5\n\
+         [topology]\n[metrics]\n",
+    )
+    .expect("tables that name one key parse");
+    assert_eq!(config.repair.scan_interval_secs, 1);
+    assert_eq!(config.repair.max_concurrency, defaults.repair.max_concurrency);
+    assert_eq!(config.repair.enabled, defaults.repair.enabled);
+    assert_eq!(config.placement_repair.scan_interval_secs, 2);
+    assert_eq!(
+        config.placement_repair.max_concurrency,
+        defaults.placement_repair.max_concurrency
+    );
+    assert_eq!(config.placement_rebalance.scan_interval_secs, 3);
+    assert_eq!(
+        config.placement_rebalance.imbalance_threshold_pct,
+        defaults.placement_rebalance.imbalance_threshold_pct
+    );
+    assert_eq!(config.reservation.scan_interval_secs, 4);
+    assert_eq!(config.reservation.max_bytes, defaults.reservation.max_bytes);
+    assert_eq!(config.lifecycle.sweep_chunk_lock_interval_secs, 5);
+    assert_eq!(config.lifecycle.cache_capacity, defaults.lifecycle.cache_capacity);
+    assert_eq!(
+        config.topology.refresh_interval_secs,
+        defaults.topology.refresh_interval_secs
+    );
+    assert_eq!(config.metrics, defaults.metrics);
+}
+
 /// A registration must outlive one heartbeat that was not written: its TTL
 /// exceeds the keep-alive interval plus the retry interval.
 #[test]

@@ -26,7 +26,7 @@
 //! Deeper levels (per-replica detail) are intentionally not inlined;
 //! callers needing them follow the logical-tree replica endpoints.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use serde::Serialize;
 
@@ -69,14 +69,14 @@ pub struct NodeView {
 }
 
 /// Physical `DiskDB` service projection. `DiskDB` exposes only its service
-/// endpoint; it has no HTTP management URL.
+/// endpoint; it has no HTTP management URL. This projection does not observe
+/// the process, so `state` and `health` are `Unknown`; the observed health of
+/// the service is in `GET /api/servers`.
 #[derive(Debug, Serialize)]
 pub struct DiskdbServerProcess {
     pub endpoint: String,
     pub state: ProcState,
     pub health: NodeHealth,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pid: Option<u32>,
 }
 
 /// A per-node store entry with an optional inlined group list. Distinct
@@ -160,20 +160,14 @@ impl Expandable for GroupOnNodeView {
 pub struct PhysicalBuilder<'a> {
     pub cfg: &'a ConsoleConfig,
     pub snap: &'a BTreeMap<NodeId, NodeRecord>,
-    pub pids: &'a HashMap<NodeId, u32>,
-    pub diskdb_pids: &'a HashMap<NodeId, u32>,
     truncation: Truncation,
     path: Vec<String>,
 }
 
 impl<'a> PhysicalBuilder<'a> {
-    fn build_server_process(
-        entry: &ServerEntry,
-        rec: Option<&NodeRecord>,
-        pid: Option<u32>,
-    ) -> ServerProcess {
-        // Nodes are freshly observed before projection and never use the
-        // local PID namespace.
+    fn build_server_process(entry: &ServerEntry, rec: Option<&NodeRecord>) -> ServerProcess {
+        // The process runs under its node's monitor: the console knows its
+        // health from the node's report and has no PID for it.
         let health = rec.map_or(NodeHealth::Unknown, |node| node.health);
         let state = match health {
             NodeHealth::Up => ProcState::Running,
@@ -183,7 +177,7 @@ impl<'a> PhysicalBuilder<'a> {
         ServerProcess {
             mgmt_url: entry.url.clone(),
             rpc_url: entry.rpc_url.clone().unwrap_or_default(),
-            pid,
+            pid: None,
             state,
             health,
             last_seen_ms: rec.map_or(0, |node| node.last_seen_ms),
@@ -191,33 +185,10 @@ impl<'a> PhysicalBuilder<'a> {
     }
 
     #[must_use]
-    pub fn new(
-        cfg: &'a ConsoleConfig,
-        snap: &'a BTreeMap<NodeId, NodeRecord>,
-        pids: &'a HashMap<NodeId, u32>,
-    ) -> Self {
+    pub fn new(cfg: &'a ConsoleConfig, snap: &'a BTreeMap<NodeId, NodeRecord>) -> Self {
         Self {
             cfg,
             snap,
-            pids,
-            diskdb_pids: pids,
-            truncation: Truncation::default(),
-            path: Vec::new(),
-        }
-    }
-
-    #[must_use]
-    pub fn new_with_diskdb_pids(
-        cfg: &'a ConsoleConfig,
-        snap: &'a BTreeMap<NodeId, NodeRecord>,
-        pids: &'a HashMap<NodeId, u32>,
-        diskdb_pids: &'a HashMap<NodeId, u32>,
-    ) -> Self {
-        Self {
-            cfg,
-            snap,
-            pids,
-            diskdb_pids,
             truncation: Truncation::default(),
             path: Vec::new(),
         }
@@ -267,25 +238,16 @@ impl<'a> PhysicalBuilder<'a> {
             .servers
             .iter()
             .find(|entry| entry.node_id == Some(node.id) && entry.service_type == ServiceType::PaxosKv)
-            .map(|entry| Self::build_server_process(entry, rec, self.pids.get(&node.id).copied()));
+            .map(|entry| Self::build_server_process(entry, rec));
         let diskdb_server = self
             .cfg
             .servers
             .iter()
             .find(|entry| entry.node_id == Some(node.id) && entry.service_type == ServiceType::Diskdb)
-            .map(|entry| {
-                let pid = self.diskdb_pids.get(&node.id).copied();
-                let health = pid.map_or(NodeHealth::Down, |_| NodeHealth::Up);
-                DiskdbServerProcess {
-                    endpoint: entry.rpc_url.clone().unwrap_or_else(|| entry.url.clone()),
-                    state: if pid.is_some() {
-                        ProcState::Running
-                    } else {
-                        ProcState::Failed
-                    },
-                    health,
-                    pid,
-                }
+            .map(|entry| DiskdbServerProcess {
+                endpoint: entry.rpc_url.clone().unwrap_or_else(|| entry.url.clone()),
+                state: ProcState::Unknown,
+                health: NodeHealth::Unknown,
             });
         let has_server = kv_server.is_some() || diskdb_server.is_some();
         let has_stores = rec.is_some_and(|r| !r.stores.is_empty());
@@ -402,8 +364,7 @@ mod tests {
     #[test]
     fn depth_one_inlines_nodes_but_not_stores() {
         let (cfg, snap) = seeded_state();
-        let pids = std::collections::HashMap::new();
-        let mut b = PhysicalBuilder::new(&cfg, &snap, &pids);
+        let mut b = PhysicalBuilder::new(&cfg, &snap);
         let view = b.build_rack(&cfg.racks[0], 1);
         let nodes = view.nodes.as_ref().expect("nodes inlined");
         assert_eq!(nodes.len(), 1);
@@ -414,8 +375,7 @@ mod tests {
     #[test]
     fn depth_two_inlines_stores_but_not_groups() {
         let (cfg, snap) = seeded_state();
-        let pids = std::collections::HashMap::new();
-        let mut b = PhysicalBuilder::new(&cfg, &snap, &pids);
+        let mut b = PhysicalBuilder::new(&cfg, &snap);
         let view = b.build_rack(&cfg.racks[0], 2);
         let stores = view.nodes.as_ref().unwrap()[0]
             .stores
@@ -429,8 +389,7 @@ mod tests {
     #[test]
     fn depth_three_inlines_groups() {
         let (cfg, snap) = seeded_state();
-        let pids = std::collections::HashMap::new();
-        let mut b = PhysicalBuilder::new(&cfg, &snap, &pids);
+        let mut b = PhysicalBuilder::new(&cfg, &snap);
         let view = b.build_rack(&cfg.racks[0], 3);
         let groups = view.nodes.as_ref().unwrap()[0].stores.as_ref().unwrap()[0]
             .groups
@@ -444,8 +403,7 @@ mod tests {
     #[test]
     fn depth_zero_returns_flat_rack_no_children() {
         let (cfg, snap) = seeded_state();
-        let pids = std::collections::HashMap::new();
-        let mut b = PhysicalBuilder::new(&cfg, &snap, &pids);
+        let mut b = PhysicalBuilder::new(&cfg, &snap);
         let view = b.build_rack(&cfg.racks[0], 0);
         assert!(view.nodes.is_none());
     }
@@ -453,8 +411,7 @@ mod tests {
     #[test]
     fn truncation_reports_path_when_children_clipped() {
         let (cfg, snap) = seeded_state();
-        let pids = std::collections::HashMap::new();
-        let mut b = PhysicalBuilder::new(&cfg, &snap, &pids);
+        let mut b = PhysicalBuilder::new(&cfg, &snap);
         // depth=1: nodes inlined but stores clipped under n1.
         let _view = b.build_rack(&cfg.racks[0], 1);
         let trunc = b.into_truncation();
@@ -467,8 +424,7 @@ mod tests {
     #[test]
     fn truncation_empty_when_build_reaches_leaves() {
         let (cfg, snap) = seeded_state();
-        let pids = std::collections::HashMap::new();
-        let mut b = PhysicalBuilder::new(&cfg, &snap, &pids);
+        let mut b = PhysicalBuilder::new(&cfg, &snap);
         let _view = b.build_rack(&cfg.racks[0], 3);
         let trunc = b.into_truncation();
         assert!(trunc.is_empty(), "depth 3 reaches every leaf");
@@ -477,8 +433,7 @@ mod tests {
     #[test]
     fn truncation_at_rack_when_depth_zero_but_rack_has_nodes() {
         let (cfg, snap) = seeded_state();
-        let pids = std::collections::HashMap::new();
-        let mut b = PhysicalBuilder::new(&cfg, &snap, &pids);
+        let mut b = PhysicalBuilder::new(&cfg, &snap);
         let _view = b.build_rack(&cfg.racks[0], 0);
         let trunc = b.into_truncation();
         assert_eq!(trunc.paths, vec![vec!["rack:1".to_string()]]);
@@ -506,8 +461,7 @@ mod tests {
         })
         .unwrap();
         let snap = BTreeMap::new();
-        let pids = std::collections::HashMap::new();
-        let mut b = PhysicalBuilder::new(&cfg, &snap, &pids);
+        let mut b = PhysicalBuilder::new(&cfg, &snap);
         let _view = b.build_rack(&cfg.racks[0], 2);
         assert!(
             b.into_truncation().is_empty(),

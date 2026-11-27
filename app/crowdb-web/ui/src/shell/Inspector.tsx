@@ -53,9 +53,7 @@ function displayEntityId(entity: SelectedEntity): string {
 }
 
 interface InspectorProps {
-  recoveryReadonly?: boolean;
   nodeAuthority?: import('../api').NodeDeploymentStatus;
-  nodeManagement?: boolean;
   allServers?: ServerSummary[];
   readonly?: boolean;
   modules?: Record<string, boolean>;
@@ -75,7 +73,7 @@ interface InspectorProps {
  * Right-side inspector. Reacts to SelectionContext: Details + Activity for any
  * selection.
  */
-export function Inspector({ recoveryReadonly, nodeAuthority, allServers = [], readonly, modules: _modules, nodes = [], racks = [], servers = [], stores = [], capacityUsage = null, hardwareCapacity = null, diskdbInstances = [], width = 320, drawer = false, pendingSelectionRef, nodeManagement = false }: InspectorProps) {
+export function Inspector({ nodeAuthority, allServers = [], readonly, modules: _modules, nodes = [], racks = [], servers = [], stores = [], capacityUsage = null, hardwareCapacity = null, diskdbInstances = [], width = 320, drawer = false, pendingSelectionRef }: InspectorProps) {
   const { selectedEntity, clearSelection, selectEntity } = useSelection();
   const { setDomain } = useDomain();
   const [activeTab, setActiveTab] = useState<TabId>('details');
@@ -121,15 +119,15 @@ export function Inspector({ recoveryReadonly, nodeAuthority, allServers = [], re
       </div>
 
       <div className="tw-flex-1 tw-overflow-y-auto">
-        {activeTab === 'details' && nodeManagement && selectedEntity.type === 'Datacenter' && <InitializationProgress readonly={recoveryReadonly ?? readonly} deployment={nodeAuthority} />}
+        {activeTab === 'details' && selectedEntity.type === 'Datacenter' && <InitializationProgress deployment={nodeAuthority} />}
         {activeTab === 'details' && (
           selectedEntity.allocationBlock ? <div className="tw-p-4"><Fields stacked values={{ Disk: selectedEntity.id, Zone: selectedEntity.allocationBlock.zone, 'Block index': selectedEntity.allocationBlock.index, State: selectedEntity.allocationBlock.state, 'Allocation unit (bytes)': selectedEntity.allocationBlock.unitBytes, 'Zone offset (bytes)': selectedEntity.allocationBlock.zoneOffset, 'Disk offset (bytes)': selectedEntity.allocationBlock.diskOffset, Observation: selectedEntity.allocationBlock.stale ? 'Stale' : 'Observed' }} /></div>
-          : selectedEntity.section === 'discovery' ? <CandidateProperties id={selectedEntity.id} readonly={recoveryReadonly ?? readonly} />
+          : selectedEntity.section === 'discovery' ? <CandidateProperties id={selectedEntity.id} />
           : selectedEntity.type === 'Server' && isAuxiliaryKind(selectedEntity.serviceType)
             ? <ServiceProperties service={allServers.find(service => service.id === selectedEntity.id)} />
-            : <DetailsTab entity={selectedEntity} nodes={nodes} racks={racks} servers={servers} stores={stores} capacityUsage={capacityUsage} hardwareCapacity={hardwareCapacity} diskdbInstances={diskdbInstances} selectEntity={selectEntity} setDomain={setDomain} readonly={readonly} pendingSelectionRef={pendingSelectionRef} nodeManagement={nodeManagement} />
+            : <DetailsTab entity={selectedEntity} nodes={nodes} racks={racks} servers={servers} stores={stores} capacityUsage={capacityUsage} hardwareCapacity={hardwareCapacity} diskdbInstances={diskdbInstances} selectEntity={selectEntity} setDomain={setDomain} readonly={readonly} pendingSelectionRef={pendingSelectionRef} />
         )}
-        {activeTab === 'details' && nodeManagement && selectedEntity.type === 'Node' && selectedEntity.section !== 'discovery' && <NodeAdmissionProperties node={Number(selectedEntity.id)} racks={racks} readonly={readonly} />}
+        {activeTab === 'details' && selectedEntity.type === 'Node' && selectedEntity.section !== 'discovery' && <NodeAdmissionProperties node={Number(selectedEntity.id)} racks={racks} readonly={readonly} />}
         {activeTab === 'activity' && <ActivityLog />}
       </div>
     </aside>
@@ -167,7 +165,6 @@ function Tab({
 }
 
 interface DetailsTabProps {
-  nodeManagement?: boolean;
   entity: SelectedEntity;
   nodes: Node[];
   racks: Rack[];
@@ -182,7 +179,7 @@ interface DetailsTabProps {
   pendingSelectionRef?: MutableRefObject<SelectedEntity | null>;
 }
 
-export function DetailsTab({ entity, nodes, racks, servers, stores, capacityUsage, hardwareCapacity, diskdbInstances, selectEntity, setDomain, pendingSelectionRef, nodeManagement }: DetailsTabProps) {
+export function DetailsTab({ entity, nodes, racks, servers, stores, capacityUsage, hardwareCapacity, diskdbInstances, selectEntity, setDomain, pendingSelectionRef }: DetailsTabProps) {
   const displayType = entity.type === 'Server'
     ? (entity.serviceType === 'diskdb' ? 'DiskDB' : 'KV')
     : entity.type;
@@ -359,7 +356,7 @@ export function DetailsTab({ entity, nodes, racks, servers, stores, capacityUsag
       {isDamagedReplica(replica) && <p role="status" data-testid="replica-damaged-hint" className="tw-text-xs tw-text-red-500">
         This replica does not vote. Right-click it and choose "Replace Damaged Replica…" to restore the group's redundancy. The damaged journal is kept on the node, renamed.
       </p>}
-      {nodeManagement && entity.type === 'Disk' && entity.parentIds?.node_id !== undefined && entity.parentIds?.disk_group_id !== undefined &&
+      {entity.type === 'Disk' && entity.parentIds?.node_id !== undefined && entity.parentIds?.disk_group_id !== undefined &&
         <DiskBackingProperties observationKey={entity} key={entity.id} nodeId={Number(entity.parentIds.node_id)} groupId={Number(entity.parentIds.disk_group_id)} diskId={entity.id} />}
 
       {dgDisks && dgDisks.length > 0 && (

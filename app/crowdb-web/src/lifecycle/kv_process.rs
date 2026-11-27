@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! Cancellation-safe KV deployment and restart.
+//! The KV server of a node: its record, and its restart by the node's monitor.
 
 use axum::{
     extract::{Path, State},
@@ -18,14 +18,14 @@ use crate::{
 };
 
 #[derive(Debug, Serialize)]
-pub struct DeployResult {
+pub struct RestartResult {
     node_id: NodeId,
     mgmt_url: String,
     rpc_url: String,
     pid: u32,
 }
 
-/// `GET /api/nodes/:node_id/server`. Runtime info; 404 if not deployed.
+/// `GET /api/nodes/:node_id/server`. The server's record; 404 if the node has none.
 ///
 /// # Panics
 /// Panics if the `RwLock` is poisoned.
@@ -37,42 +37,29 @@ pub async fn http_get_node_server(
     Path(node_id): Path<u64>,
     Recursive(_depth): Recursive,
 ) -> Result<Json<ServerEntry>, (StatusCode, Json<ErrorBody>)> {
-    let mut entry = {
-        let cfg = state.config.read().unwrap();
-        cfg.server_for_node(node_id).cloned().ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                Json(ErrorBody {
-                    error: format!("no server deployed on node {node_id}"),
-                }),
-            )
-        })?
-    };
-    entry.pid = state.runtime_pid(node_id);
+    let cfg = state.config.read().unwrap();
+    let entry = cfg.server_for_node(node_id).cloned().ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(ErrorBody {
+                error: format!("no server deployed on node {node_id}"),
+            }),
+        )
+    })?;
     Ok(Json(entry))
 }
 
-/// `POST /api/nodes/:node_id/server/restart`. Stop the tracked
-/// `crowdb-paxos-kv-server` process on this node (if any) and immediately
-/// re-deploy on the same ports recorded in the `ServerEntry`. The
-/// binary path falls back to `CROWDB_PAXOS_KV_SERVER_BIN` / `"crowdb-paxos-kv-server"`
-/// the same way the initial deploy does when no `binary` override
-/// is supplied. Returns the new `DeployResult`.
-///
-/// Idempotent in the sense that calling it when no process is
-/// currently running still performs a deploy (so an operator can
-/// recover from an out-of-band crash).
-///
-/// # Panics
-/// Panics if the `RwLock` is poisoned.
+/// `POST /api/nodes/:node_id/server/restart`. Ask the node's monitor to restart
+/// its KV server and answer with the process the monitor started. The request
+/// is carried out even if the caller goes away.
 ///
 /// # Errors
-/// Returns `404` if no server is registered for this node, `502` if
-/// the SSH/local restart cycle fails.
+/// Returns `404` if no server is registered for this node, and the monitor's
+/// refusal or the failure to reach it.
 pub async fn http_restart_node_server(
     State(state): State<AppState>,
     Path(node_id): Path<u64>,
-) -> Result<Json<DeployResult>, (StatusCode, Json<ErrorBody>)> {
+) -> Result<Json<RestartResult>, (StatusCode, Json<ErrorBody>)> {
     let operation = crate::services::Operation::claim(&state, vec![format!("node/{node_id}")])?;
     tokio::spawn(async move {
         let _operation = operation;
@@ -85,7 +72,7 @@ pub async fn http_restart_node_server(
 async fn restart_node_server(
     state: AppState,
     node_id: u64,
-) -> Result<Json<DeployResult>, (StatusCode, Json<ErrorBody>)> {
+) -> Result<Json<RestartResult>, (StatusCode, Json<ErrorBody>)> {
     let reply = crate::services::remote::kv_action(
         &state,
         node_id,
@@ -96,7 +83,7 @@ async fn restart_node_server(
     let entry = config
         .server_for_node(node_id)
         .ok_or_else(|| crate::error::err_404("KV service not found"))?;
-    Ok(Json(DeployResult {
+    Ok(Json(RestartResult {
         node_id,
         mgmt_url: entry.url.clone(),
         rpc_url: entry.rpc_url.clone().unwrap_or_default(),

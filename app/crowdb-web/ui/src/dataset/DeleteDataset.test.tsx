@@ -11,9 +11,9 @@ beforeEach(() => {
 });
 it('pins the identity through a selection change and uncertain retry', async () => {
   const complete = vi.fn(); const close = vi.fn();
-  const view = render(<DeleteDataset dataset="original" readonly={false} complete={complete} close={close} />);
+  const view = render(<DeleteDataset dataset="original" disabled={false} complete={complete} close={close} />);
   await screen.findByText(`Dataset ID: ${'1'.repeat(32)}`);
-  view.rerender(<DeleteDataset dataset="replacement" readonly={false} complete={complete} close={close} />);
+  view.rerender(<DeleteDataset dataset="replacement" disabled={false} complete={complete} close={close} />);
   vi.mocked(api.mutate).mockRejectedValueOnce(new api.DatasetError(0, 'Connection lost', true)).mockResolvedValueOnce({});
   fireEvent.click(screen.getByRole('button', { name: 'Delete Dataset' }));
   expect(await screen.findByRole('alert')).toHaveTextContent('Retry uses the same Dataset ID');
@@ -22,14 +22,14 @@ it('pins the identity through a selection change and uncertain retry', async () 
   await waitFor(() => expect(complete).toHaveBeenCalledOnce());
   for (const call of vi.mocked(api.mutate).mock.calls) expect(call).toEqual(['dataset-delete', api.datasetPath('original'), 'DELETE', { id: '1'.repeat(32) }]);
 });
-it('keeps nonempty errors in the dialog and disables readonly deletion', async () => {
+it('keeps nonempty errors in the dialog and disables deletion that is not permitted', async () => {
   vi.mocked(api.mutate).mockRejectedValue(new api.DatasetError(409, 'dataset_not_empty'));
   const complete = vi.fn(); const close = vi.fn();
-  const view = render(<DeleteDataset dataset="original" readonly={false} complete={complete} close={close} />);
+  const view = render(<DeleteDataset dataset="original" disabled={false} complete={complete} close={close} />);
   await screen.findByText(`Dataset ID: ${'1'.repeat(32)}`);
   fireEvent.click(screen.getByRole('button', { name: 'Delete Dataset' }));
   expect(await screen.findByRole('alert')).toHaveTextContent('Dataset is not empty');
   expect(complete).not.toHaveBeenCalled();
-  view.rerender(<DeleteDataset dataset="original" readonly complete={complete} close={close} />);
+  view.rerender(<DeleteDataset dataset="original" disabled complete={complete} close={close} />);
   expect(screen.getByRole('button', { name: 'Delete Dataset' })).toBeDisabled();
 });

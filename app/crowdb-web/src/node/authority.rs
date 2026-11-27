@@ -17,6 +17,7 @@ use crate::{
     state::AppState,
 };
 pub(crate) mod projection;
+mod reload;
 
 type Failure = (StatusCode, Json<ErrorBody>);
 
@@ -129,7 +130,7 @@ pub(crate) async fn guard(State(state): State<AppState>, request: Request, next:
                 return response;
             }
         }
-        if *request.method() == Method::GET {
+        if matches!(*request.method(), Method::GET | Method::HEAD) {
             if let Some(response) = super::hardware::read(&state, &path).await {
                 return response;
             }

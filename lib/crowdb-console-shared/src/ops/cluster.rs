@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! Cluster-level operations: status, topology, init.
+//! Cluster-level operations: topology, readiness, init.
 //!
 //! `init` bootstraps group 0 (store 0, group 0) on the selected nodes,
 //! wires remotes, and writes the hardware + KV-cluster topology into
@@ -15,21 +15,13 @@ mod bootstrap;
 pub mod readiness;
 #[cfg(feature = "test-util")]
 pub use bootstrap::publish_topology_for_tests;
-pub use bootstrap::{init, init_prepared, init_with_intent, initialize_system_replicas, InitSummary};
+pub use bootstrap::{init, init_prepared, InitSummary};
 
-// Bootstrap runs before Group 0 registration exists, so its sealed intent
-// supplies the initial management endpoint for each selected node.
+// Bootstrap runs before Group 0 registration exists, so the bootstrap's own
+// configuration supplies the initial management endpoint for each selected node.
 fn server_client(ctx: &OpContext, node_id: u64) -> Result<ServerClient> {
     let url = ctx.node_mgmt_url(node_id)?;
     ServerClient::new(&url)
-}
-
-/// Get cluster status: list all stores from group-0 sysdata.
-///
-/// # Errors
-/// Returns an error if the group-0 sysdata read fails.
-pub async fn status(ctx: &OpContext) -> Result<Vec<crowdb_protocol::common::StoreValue>> {
-    ctx.sysmd().list_stores().await.map_err(Into::into)
 }
 
 /// Get the topology view from a node's `/topology` endpoint.

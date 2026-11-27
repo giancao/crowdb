@@ -30,22 +30,6 @@ function inventoryJson<T>(url: string, options?: RequestOptions): Promise<T> {
 }
 
 /**
- * Flat shape accepted by `POST /api/nodes` (backend `NodeEntry` in
- * `crowdb-console-shared::config`). The tagged `SshCreds` enum is a
- * response-only shape; on the wire the create body uses these flat
- * fields.
- */
-export interface AddNodeRequest {
-  id: number;
-  rack_id: number;
-  host: string;
-  ssh_port?: number;
-  ssh_user?: string;
-  ssh_key?: string;
-  ssh_password?: string;
-}
-
-/**
  * Configurable API base. Every wrapper builds its URL with a literal
  * `/api` prefix; `setApiBase` lets an embedding host (see `App` /
  * `CrowdbConsoleProps.apiPrefix`) re-root all data-plane traffic under a
@@ -389,28 +373,6 @@ export async function getNode(nodeId: number, recursive?: number, options?: Requ
 }
 
 /**
- * Create a new node. Matches backend `NodeEntry` shape exactly: `ssh_user=""`
- * (default) selects the local-fork lifecycle used by integration tests.
- */
-export async function addNode(req: AddNodeRequest, options?: RequestOptions): Promise<Node> {
-  const body = JSON.stringify({
-    ssh_port: 22,
-    ssh_user: '',
-    ...req,
-  });
-  const url = `/api/nodes`;
-  return jsonOrThrow(
-    await fetchWithOptions(url, {
-      ...options,
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body,
-      skipDeduplication: true,
-    })
-  );
-}
-
-/**
  * Delete a node
  */
 export async function removeNode(nodeId: number, options?: RequestOptions): Promise<void> {
@@ -423,41 +385,6 @@ export async function removeNode(nodeId: number, options?: RequestOptions): Prom
  */
 export async function pingNode(nodeId: number, options?: RequestOptions): Promise<{ ok: boolean; error?: string }> {
   const url = `/api/nodes/${encodeURIComponent(nodeId)}/ping`;
-  return jsonOrThrow(
-    await fetchWithOptions(url, {
-      ...options,
-      method: 'POST',
-      skipDeduplication: true,
-    })
-  );
-}
-
-/**
- * Deploy a crowdb-paxos-kv-server instance to a node
- */
-export async function deployServer(
-  nodeId: number,
-  req: { rest_port: number; rpc_port: number; binary?: string },
-  options?: RequestOptions
-): Promise<ServerProcess> {
-  const body = JSON.stringify(req);
-  const url = `/api/nodes/${encodeURIComponent(nodeId)}/server/deploy`;
-  return jsonOrThrow(
-    await fetchWithOptions(url, {
-      ...options,
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body,
-      skipDeduplication: true,
-    })
-  );
-}
-
-/**
- * Start a previously deployed server on a node
- */
-export async function startServer(nodeId: number, options?: RequestOptions): Promise<ServerProcess> {
-  const url = `/api/nodes/${encodeURIComponent(nodeId)}/server/start`;
   return jsonOrThrow(
     await fetchWithOptions(url, {
       ...options,
@@ -503,20 +430,20 @@ export async function getServer(nodeId: number, options?: RequestOptions): Promi
   return jsonOrThrow(await fetchWithOptions(url, { ...options, method: 'GET' }));
 }
 
+/** What the confirmation of a KV server's deletion tells the operator. */
+export const kvServerDeletionWarning = "Deletes this node's replica of every group, then stops the KV server. The replicas are deleted, not moved: each group has one member fewer. Refused while the node holds a replica of Group 0, or when a group would have more members out than it tolerates. Stored data is preserved.";
+
 /**
- * Delete the server deployment record for a node
+ * Delete the KV server of a node. Its replica of every group is deleted
+ * first. A request that returns while replicas are still being deleted has
+ * left the server in place: it rejects with what is pending, and the
+ * deletion is repeated once the groups show their change done.
  */
 export async function removeServer(nodeId: number, options?: RequestOptions): Promise<void> {
   const url = `/api/nodes/${encodeURIComponent(nodeId)}/server`;
-  await jsonOrThrow(await fetchWithOptions(url, { ...options, method: 'DELETE', skipDeduplication: true }));
-}
-
-/**
- * Get the OpenAPI spec for a node's crowdb-paxos-kv-server instance
- */
-export async function getNodeOpenApi(nodeId: number, options?: RequestOptions): Promise<Record<string, any>> {
-  const url = `/api/nodes/${encodeURIComponent(nodeId)}/openapi.json`;
-  return jsonOrThrow(await fetchWithOptions(url, { ...options, method: 'GET' }));
+  const response = await fetchWithOptions(url, { ...options, method: 'DELETE', skipDeduplication: true });
+  const body = await jsonOrThrow<{ message?: string } | undefined>(response);
+  if (response.status === 202) throw new Error(body?.message ?? 'replicas are still being deleted; delete the KV server again later');
 }
 
 /**
@@ -592,7 +519,7 @@ export interface AddStoreRequest {
 
 /**
  * Create a new cluster-wide store. The target nodes must already have a
- * running `crowdb-paxos-kv-server` (deployed via `deployServer`).
+ * running `crowdb-paxos-kv-server`, which the node monitor starts when the node joins the cluster.
  */
 export async function addStore(
   req: AddStoreRequest,
@@ -684,22 +611,6 @@ export async function initCluster(
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body,
-      skipDeduplication: true,
-    })
-  );
-}
-
-/**
- * Destroy the entire cluster: tear down all groups, stores, server
- * processes, nodes, and racks in dependency order. The system group
- * (store 0, group 0) is included. Console config is cleared.
- */
-export async function resetCluster(options?: RequestOptions): Promise<unknown> {
-  const url = `/api/cluster/destroy`;
-  return jsonOrThrow(
-    await fetchWithOptions(url, {
-      ...options,
-      method: 'POST',
       skipDeduplication: true,
     })
   );
@@ -920,24 +831,6 @@ export async function healthCheck(options?: RequestOptions): Promise<{ status: '
 // ─────────────────────────────────────────────────────────────────────
 // ── Disk / DiskDB API (R77) ───────────────────────────────────────
 
-export interface AddDiskRequest {
-  disk_id: string;
-  disk_type: string;
-  capacity_bytes: number;
-  zone_size_bytes: number;
-  unit_size_bytes: number;
-  device_path?: string;
-}
-
-export interface AddDisksBatchRequest {
-  disks: AddDiskRequest[];
-}
-
-export interface AddDisksBatchResult {
-  added: any[];
-  sysdata_errors: string[];
-}
-
 export interface DeployDiskdbRequest {
   rpc_port: number;
   http_port?: number;
@@ -1157,24 +1050,6 @@ export async function removeDiskdb(nodeId: number, options?: RequestOptions): Pr
     await fetchWithOptions(`/api/nodes/${nodeId}/diskdb`, {
       ...options,
       method: 'DELETE',
-      skipDeduplication: true,
-    }),
-  );
-}
-
-/** `POST /api/nodes/:id/disk-groups/:dg_id/disks/batch` — batch add disks. */
-export async function addDisksBatch(
-  nodeId: number,
-  dgId: number,
-  req: AddDisksBatchRequest,
-  options?: RequestOptions,
-): Promise<AddDisksBatchResult> {
-  return jsonOrThrow(
-    await fetchWithOptions(`/api/nodes/${nodeId}/disk-groups/${dgId}/disks/batch`, {
-      ...options,
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(req),
       skipDeduplication: true,
     }),
   );

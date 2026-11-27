@@ -3,7 +3,7 @@
 
 import { PAXOS_KV_SERVER_MGMT_BASE, PAXOS_KV_SERVER_RPC_BASE } from '../ports';
 import { Input, Select } from '../components/ui/Input';
-import { serviceLabels } from '../services/useNodeServicePlans';
+import { serviceLabels } from '../services/kinds';
 import type { DiskInventory } from '../storage/types';
 import { formatBytes } from '../utils/capacity';
 import { automaticStorage, discoveredStorage, type NodeSetupChoices, type SetupListeners, type SetupService } from './nodeSetup';

@@ -17,7 +17,7 @@ vi.mock('./api', async importOriginal => ({
   listServers: vi.fn(async () => []),
 }));
 vi.mock('./data/useClusterTree', () => ({ useClusterTree: () => ({
-  racks: [], nodes: [], services: [], nodeStores: {}, nodeHealthById: {}, nodeDiskGroups: {},
+  racks: [], nodes: [], nodeStores: {}, nodeHealthById: {}, nodeDiskGroups: {},
   loading: false, error: null, refresh: vi.fn(), loadNodeDisks: vi.fn(), loadGroupDisks: vi.fn(),
 }) }));
 vi.mock('./data/useLogicalTree', () => ({ useLogicalTree: () => ({
@@ -28,7 +28,6 @@ vi.mock('./data/useCapacityTree', () => ({ useCapacityTree: (options: unknown) =
   instances: diskdbInstances, usage: null, hardwareCapacity: null, scanStatus: null, loading: false,
   error: null, refresh: vi.fn(),
 }); } }));
-vi.mock('./services/useNodeServicePlans', () => ({ useNodeServicePlans: () => ({ plans: {}, stop: vi.fn() }) }));
 vi.mock('./views/ClusterView', () => ({ ClusterView: () => null }));
 vi.mock('./views/KvView', () => ({ KvView: () => null }));
 vi.mock('./views/CapacityView', () => ({ CapacityView: () => null }));
@@ -74,6 +73,22 @@ it('shows a read-only console when the initial authority check fails', async () 
   expect(screen.getByRole('complementary', { name: 'Cluster tree sidebar' })).toBeVisible();
   expect(screen.queryByRole('button', { name: 'Add Store' })).not.toBeInTheDocument();
   expect(screen.getByRole('alert')).toHaveTextContent('Group 0 unavailable · confirmed view is stale');
+});
+
+it('accepts only the node mode and has no Reset control', async () => {
+  vi.mocked(api.nodeDeploymentStatus).mockResolvedValue({ available: true, phase: 'active' });
+  // A backend that names another mode, or a read-only switch, is not one this console can use or obey.
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ mode: 'legacy' }))));
+  const other = render(<App initialDomain={Domain.Cluster} />);
+  await act(async () => {});
+  expect(screen.getByRole('alert')).toHaveTextContent('Console mode unavailable.');
+  other.unmount();
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ mode: 'node', readonly: true }))));
+  render(<App initialDomain={Domain.KV} />);
+  await act(async () => {});
+  expect(screen.queryByRole('button', { name: /Reset/ })).not.toBeInTheDocument();
+  fireEvent.contextMenu(screen.getByRole('button', { name: /^datacenter$/ }));
+  expect(screen.getByRole('menuitem', { name: 'Add Store' })).toBeEnabled();
 });
 
 it('automatically observes runtime capacity after selecting a Datacenter', async () => {

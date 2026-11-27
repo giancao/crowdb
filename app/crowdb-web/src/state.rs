@@ -12,8 +12,9 @@ use crowdb_console_shared::{config::ServerEntry, ConsoleConfig};
 
 /// Shared, mutable console state.
 ///
-/// `config` is an in-memory context for bootstrap and test-only routes.
-/// Production authority reads use Group 0 and live registrations.
+/// `config` is this console's copy of the topology: the draft a node keeps
+/// before it has a cluster, and afterwards what was last read from Group 0.
+/// Group 0 and the live registrations decide; the copy does not.
 ///
 /// `diskdb_client` is lazily initialized on the first `/api/diskdb/*`
 /// request (the service registry may not be ready at console startup).
@@ -29,7 +30,6 @@ pub struct AppState {
     pub(crate) config_path: Option<PathBuf>,
     pub runtime_root: Arc<PathBuf>,
     pub monitor_cache: Arc<MonitorCache>,
-    pub runtime_pids: Arc<std::sync::Mutex<HashMap<String, u32>>>,
     pub diskdb_client: Arc<tokio::sync::RwLock<Option<crowdb_diskdb_client::DiskdbClient>>>,
     /// Cached crowdb-rpc transport reused across KV requests to avoid
     /// spawning 6+ threads per request. Shared by the cached `kv_client`.
@@ -39,7 +39,7 @@ pub struct AppState {
     pub(crate) chunk_rpc_transport: Arc<crowdb_chunkdb_client::ChunkdbRpcTransport>,
     /// Cached `PaxosKvClient` reused across KV requests so the topology
     /// cache persists — avoids re-discovering the leader from seeds on
-    /// every put/get/delete. Invalidated on `/internal/reset`.
+    /// every put/get/delete.
     pub kv_client: Arc<tokio::sync::RwLock<Option<Arc<crowdb_paxos_kv_client::PaxosKvClient>>>>,
     /// Cached `ServiceDiscoveryClient` reused across requests so the
     /// discovery cache (service registry entries) persists. Built from
@@ -105,7 +105,6 @@ impl AppState {
             config_path: None,
             runtime_root: Arc::new(runtime_root),
             monitor_cache: Arc::new(MonitorCache::new()),
-            runtime_pids: Arc::new(std::sync::Mutex::new(HashMap::new())),
             diskdb_client: Arc::new(tokio::sync::RwLock::new(None)),
             kv_rpc_transport: Arc::new(tokio::sync::RwLock::new(None)),
             rpc_health: Arc::new(crate::services::rpc_health::RpcHealth::new()),
@@ -155,114 +154,6 @@ impl AppState {
         Ok(self)
     }
 
-    /// Save standalone UI configuration; managed and in-memory test states do not write it.
-    ///
-    /// # Errors
-    /// Reports configuration serialization or durable write failures.
-    pub fn persist(&self) -> crowdb_console_shared::error::Result<()> {
-        self.persist_standalone()
-    }
-
-    /// Get the runtime PID for a node.
-    ///
-    /// # Panics
-    /// Panics if the `Mutex` is poisoned.
-    #[must_use]
-    pub fn runtime_pid(&self, node_id: impl std::fmt::Display) -> Option<u32> {
-        self.runtime_pids
-            .lock()
-            .unwrap()
-            .get(&node_id.to_string())
-            .copied()
-    }
-
-    /// Set the runtime PID for a node.
-    ///
-    /// # Panics
-    /// Panics if the `Mutex` is poisoned.
-    pub fn set_runtime_pid(&self, node_id: impl std::fmt::Display, pid: u32) {
-        self.runtime_pids.lock().unwrap().insert(node_id.to_string(), pid);
-    }
-
-    /// Clear the runtime PID for a node.
-    ///
-    /// # Panics
-    /// Panics if the `Mutex` is poisoned.
-    pub fn clear_runtime_pid(&self, node_id: impl std::fmt::Display) {
-        self.runtime_pids.lock().unwrap().remove(&node_id.to_string());
-    }
-
-    /// Snapshot of all tracked KV server PIDs, keyed by node id.
-    /// Excludes DDB PIDs (keyed as `diskdb-{node_id}`).
-    ///
-    /// # Panics
-    /// Panics if the `Mutex` is poisoned.
-    #[must_use]
-    pub fn kv_pid_snapshot(&self) -> std::collections::HashMap<u64, u32> {
-        self.runtime_pids
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|(k, v)| {
-                if k.starts_with("diskdb-") {
-                    None
-                } else {
-                    k.parse::<u64>().ok().map(|n| (n, *v))
-                }
-            })
-            .collect()
-    }
-
-    /// Get the runtime PID for a diskdb instance on a node (R77).
-    /// Keyed separately from kv-server PIDs.
-    ///
-    /// # Panics
-    /// Panics if the `Mutex` is poisoned.
-    #[must_use]
-    pub fn diskdb_runtime_pid(&self, node_id: impl std::fmt::Display) -> Option<u32> {
-        self.runtime_pids
-            .lock()
-            .unwrap()
-            .get(&format!("diskdb-{node_id}"))
-            .copied()
-    }
-
-    /// Snapshot of all tracked `DiskDB` PIDs, keyed by node id.
-    ///
-    /// # Panics
-    /// Panics if the runtime PID mutex is poisoned.
-    #[must_use]
-    pub fn diskdb_pid_snapshot(&self) -> std::collections::HashMap<u64, u32> {
-        self.runtime_pids
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|(key, pid)| key.strip_prefix("diskdb-")?.parse().ok().map(|id| (id, *pid)))
-            .collect()
-    }
-
-    /// Set the runtime PID for a diskdb instance on a node (R77).
-    ///
-    /// # Panics
-    /// Panics if the `Mutex` is poisoned.
-    pub fn set_diskdb_runtime_pid(&self, node_id: impl std::fmt::Display, pid: u32) {
-        self.runtime_pids
-            .lock()
-            .unwrap()
-            .insert(format!("diskdb-{node_id}"), pid);
-    }
-
-    /// Clear the runtime PID for a diskdb instance on a node (R77).
-    ///
-    /// # Panics
-    /// Panics if the `Mutex` is poisoned.
-    pub fn clear_diskdb_runtime_pid(&self, node_id: impl std::fmt::Display) {
-        self.runtime_pids
-            .lock()
-            .unwrap()
-            .remove(&format!("diskdb-{node_id}"));
-    }
-
     #[must_use]
     pub fn node_workspace_dir(&self, node_id: impl std::fmt::Display) -> PathBuf {
         self.runtime_root.join(format!("N-{node_id}"))
@@ -285,26 +176,6 @@ impl AppState {
         }
         map.insert(key.to_string(), now);
         true
-    }
-
-    /// Remove all node workspace directories under `runtime_root`.
-    /// Called by the internal reset endpoint after stopping servers.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a directory cannot be removed.
-    pub fn clear_workspaces(&self) -> Result<()> {
-        if !self.runtime_root.exists() {
-            return Ok(());
-        }
-        for entry in std::fs::read_dir(&*self.runtime_root).map_err(Error::Io)? {
-            let entry = entry.map_err(Error::Io)?;
-            let name = entry.file_name();
-            if name.to_string_lossy().starts_with("N-") {
-                std::fs::remove_dir_all(entry.path()).map_err(Error::Io)?;
-            }
-        }
-        Ok(())
     }
 
     /// Prepares the workspace directory for a node.
@@ -391,48 +262,13 @@ impl AppState {
         d
     }
 
-    /// Re-seed the cached `PaxosKvClient`'s mgmt seed list from the
-    /// current config. Called after cluster init (or server deploy) so
-    /// the shared client can discover leaders for the new topology.
-    /// No-op if no client is cached (it will be created with config
-    /// seeds on the next `kv_client()` call).
-    ///
-    /// # Panics
-    /// Panics if the config read lock is poisoned.
-    pub async fn reseed_kv_client(&self) {
-        let seeds = {
-            let cfg = self.config.read().unwrap();
-            cfg.servers
-                .iter()
-                .filter(|s| {
-                    s.node_id.is_some()
-                        && s.service_type == crowdb_console_shared::config::ServiceType::PaxosKv
-                })
-                .map(|s| s.url.clone())
-                .collect::<Vec<_>>()
-        };
-        if let Some(c) = self.kv_client.read().await.as_ref() {
-            if !seeds.is_empty() {
-                c.set_mgmt_seeds(seeds);
-            }
-        }
-    }
-
     /// Build an [`OpContext`] for a single request, sharing the cached
     /// `PaxosKvClient` (topology cache + connection pool) and a
     /// snapshot of the persisted [`ConsoleConfig`].
     ///
-    /// The group-0 endpoint is resolved from the config's store-0
-    /// hosting nodes. If group 0 is not yet initialized, the first
-    /// deployed server's mgmt URL is used as a bootstrap seed. If no
-    /// server is deployed at all (the rack/node add bootstrap path),
-    /// a dummy endpoint is used — sysdata syncs silently fail, which
-    /// is correct since there is no group-0 to sync to.
-    ///
-    /// Mutations inside `ops::*` functions mutate the `OpContext`'s
-    /// own config snapshot; call [`Self::commit_op_context`] after a
-    /// successful `ops::*` call to write the changes back to
-    /// `AppState.config` + persist.
+    /// The management seeds are those of the node's cluster binding; a
+    /// node without a binding has only the servers of its local draft. The
+    /// leader hint is set only from an observed leader.
     ///
     /// # Errors
     /// Returns [`Error::Config`] if the config read lock is poisoned.
@@ -490,88 +326,6 @@ impl AppState {
                 config_snapshot,
             ))
         }
-    }
-
-    /// Refresh the monitor cache for all nodes hosting group 0, then poll
-    /// until a self-reported leader is observed among Up nodes. Returns
-    /// `true` if a leader was found, `false` if the poll budget was
-    /// exhausted. Used by handlers that do sysdata writes after stopping a
-    /// node (e.g. `http_remove_node`) so the write targets the
-    /// post-election leader instead of a stale hint.
-    ///
-    /// # Panics
-    /// Panics if the `RwLock` is poisoned.
-    pub async fn refresh_group0_leader(&self, exclude_node: Option<u64>) -> bool {
-        let t0 = std::time::Instant::now();
-        let group0_nodes: Vec<u64> = {
-            let cfg = self.config.read().unwrap();
-            cfg.group(0, 0)
-                .map(|g| g.replicas.iter().map(|r| r.node_id).collect())
-                .unwrap_or_default()
-        };
-        let alive: Vec<u64> = group0_nodes
-            .iter()
-            .filter(|&&n| exclude_node != Some(n) && self.runtime_pid(n).is_some())
-            .copied()
-            .collect();
-        tracing::debug!(
-            "refresh_group0_leader: start alive={:?} exclude={:?} group0_nodes={:?}",
-            alive,
-            exclude_node,
-            group0_nodes
-        );
-        // No alive group-0 nodes to query — don't waste 2.25s on backoff
-        // retries that can never find a leader (e.g. deleting the last
-        // node, or cluster not yet initialized).
-        if alive.is_empty() {
-            tracing::debug!(
-                "refresh_group0_leader: no alive nodes, skipping retries in {}ms",
-                t0.elapsed().as_millis()
-            );
-            return false;
-        }
-        for attempt in 0..10u32 {
-            futures::future::join_all(alive.iter().map(|&n| crate::mgmt::refresh_node_cache(self, n))).await;
-            if self.monitor_cache.group0_leader_endpoint().await.is_some() {
-                tracing::debug!(
-                    "refresh_group0_leader: found leader after {} attempts in {}ms",
-                    attempt + 1,
-                    t0.elapsed().as_millis()
-                );
-                return true;
-            }
-            if attempt < 9 {
-                tokio::time::sleep(std::time::Duration::from_millis(50u64 * (1 + u64::from(attempt)))).await;
-            }
-        }
-        tracing::warn!(
-            "refresh_group0_leader: no leader found after 10 attempts in {}ms alive={:?}",
-            t0.elapsed().as_millis(),
-            alive
-        );
-        false
-    }
-
-    /// Write a mutated [`OpContext`]'s config back to `AppState.config`
-    /// and persist it. Called by handlers after a successful `ops::*`
-    /// call that mutated the config.
-    ///
-    /// The write-back is a short critical section with no `await`
-    /// inside the lock — the `OpContext`'s config is cloned in, the
-    /// old config is replaced, and the lock is released.
-    ///
-    /// # Errors
-    /// Returns an error if the config lock is poisoned.
-    pub fn commit_op_context(&self, ctx: &OpContext) -> Result<()> {
-        let new_config = ctx.config().clone();
-        {
-            let mut cfg = self
-                .config
-                .write()
-                .map_err(|e| Error::Config(format!("config write lock poisoned: {e}")))?;
-            *cfg = new_config;
-        }
-        self.persist()
     }
 }
 
@@ -779,48 +533,6 @@ mod tests {
         assert!(
             !Arc::ptr_eq(&old_kv, &rebuilt_kv),
             "a reset must not reuse the prior topology cache"
-        );
-    }
-
-    #[tokio::test]
-    async fn commit_op_context_writes_back_config() {
-        let mut config = ConsoleConfig::default();
-        let _ = config.add_server(ServerEntry {
-            access_origins: std::collections::BTreeMap::new(),
-            id: "s1".into(),
-            url: "http://127.0.0.1:10135".into(),
-            node_id: Some(1),
-            rpc_url: Some("http://127.0.0.1:11135".into()),
-            rest_port: Some(crowdb_protocol::PAXOS_KV_SERVER_MGMT_BASE),
-            rpc_port: Some(crowdb_protocol::PAXOS_KV_SERVER_RPC_BASE),
-            auto_start: true,
-            binary: None,
-            election_profile: None,
-            pid: None,
-            service_type: crowdb_console_shared::config::ServiceType::default(),
-            rpc_workers: None,
-            no_fsync: false,
-        });
-        let state = AppState::with_config(config, None);
-
-        let ctx = state.op_context().await.expect("op_context");
-        // Mutate the OpContext's config snapshot (simulating an
-        // ops::hardware::add_rack call).
-        {
-            let mut cfg = ctx.config_mut();
-            let _ = cfg.add_rack(crowdb_console_shared::config::RackEntry {
-                id: 42,
-                name: "test-rack".into(),
-            });
-        }
-        // Write back.
-        state.commit_op_context(&ctx).expect("commit");
-
-        // The AppState's config should now contain the rack.
-        let cfg = state.config.read().unwrap();
-        assert!(
-            cfg.racks.iter().any(|r| r.id == 42),
-            "commit_op_context must write the mutated config back"
         );
     }
 }

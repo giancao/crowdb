@@ -8,8 +8,7 @@
 //!    via `shared::corr_id::new()` if absent.
 //! 2. Open a `shared::corr_id::scope` so any outbound client call made
 //!    inside the handler attaches the same id to its
-//!    `x-crowdb-paxos-kv-corr-id` header (see `ConsoleClient` /
-//!    `ServerClient` plumbing).
+//!    `x-crowdb-paxos-kv-corr-id` header (see the `ServerClient` plumbing).
 //! 3. Add the id to the response headers so the SPA / CLI can echo it
 //!    in user-facing error messages and operators can grep one log
 //!    line out of many.

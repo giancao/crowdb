@@ -408,6 +408,31 @@ impl GroupView {
     pub fn leader_id(&self) -> Option<ReplicaId> {
         self.leader().map(|r| r.replica_id)
     }
+
+    /// How many members would be out if `replica_id` left the group, when
+    /// that is more than the group tolerates: `(out, members, tolerated)`.
+    ///
+    /// A group of `n` members tolerates `(n - 1) / 2` of them out. The
+    /// replica that leaves counts as one, and so does every other member
+    /// that is not observed running on a healthy engine. A replica that is
+    /// joining is no member.
+    #[must_use]
+    pub fn loss_beyond_tolerance(&self, replica_id: ReplicaId) -> Option<(usize, usize, usize)> {
+        let members: Vec<&ReplicaView> = self
+            .replicas
+            .iter()
+            .filter(|replica| replica.state != ReplicaState::CatchingUp)
+            .collect();
+        let tolerated = members.len().saturating_sub(1) / 2;
+        let out = 1 + members
+            .iter()
+            .filter(|replica| {
+                replica.replica_id != replica_id
+                    && !(replica.state == ReplicaState::Running && replica.engine_healthy)
+            })
+            .count();
+        (out > tolerated).then_some((out, members.len(), tolerated))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

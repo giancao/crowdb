@@ -2,20 +2,17 @@
 // Licensed under the Apache License, Version 2.0.
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { render, screen, fireEvent, waitFor, within, act } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { ReactNode } from 'react';
 import { ToastProvider } from '../../contexts/ToastContext';
 import { AddRackDialog } from './AddRackDialog';
-import { AddNodeDialog } from './AddNodeDialog';
 import { AddStoreDialog } from './AddStoreDialog';
 import { AddGroupDialog } from './AddGroupDialog';
 import { AddReplicaDialog } from './AddReplicaDialog';
 import { DeployDiskdbDialog } from './DeployDiskdbDialog';
-import { DeployServerDialog } from './DeployServerDialog';
-import { serviceOrder, serviceLabels } from '../../services/useNodeServicePlans';
 import { NodeHealth, ProcState } from '../../types';
-import type { Node, Rack, CrowdbKVServerView, EnrichedStoreView } from '../../types';
-import { deployPortDefaultsForNode, diskdbPortDefaultsForNode, minUnusedId } from './defaults';
+import type { Node, CrowdbKVServerView, EnrichedStoreView } from '../../types';
+import { diskdbPortDefaultsForNode, minUnusedId } from './defaults';
 
 /**
  * These tests pin down the exact request bodies the SPA must send for the
@@ -77,7 +74,6 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-const mockRack: Rack = { id: 1, name: 'r1', nodes: [] };
 const mockNodes: Node[] = [
   { id: 1, rack_id: 1, host: '127.0.0.1', ssh: { type: 'KeyDefault', user: '' } },
   { id: 2, rack_id: 1, host: '127.0.0.1', ssh: { type: 'KeyDefault', user: '' } },
@@ -127,204 +123,6 @@ describe('Add Rack dialog', () => {
     );
 
     expect((screen.getByLabelText('Rack ID') as HTMLInputElement).value).toBe('3');
-  });
-});
-
-describe('late node listener defaults', () => {
-  it('preserves an operator edit when defaults arrive after the input', async () => {
-    const fetchMock = installFetchMock();
-    let resolve!: (response: Response) => void;
-    fetchMock.mockImplementationOnce(() => new Promise<Response>(done => { resolve = done; }));
-    render(<AddNodeDialog isOpen onClose={() => {}} racks={[mockRack]} />, { wrapper });
-    fireEvent.change(screen.getByLabelText('crowdb-access-server Health port'), { target: { value: '19333' } });
-    await act(async () => { resolve(new Response(JSON.stringify(deploymentDefaults), { status: 200 })); });
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Create Node' })).toBeEnabled());
-    expect(screen.getByLabelText('crowdb-access-server Health port')).toHaveValue('19333');
-  });
-});
-
-describe('Add Node dialog', () => {
-  async function ready() {
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Create Node' })).toBeEnabled());
-  }
-  it('registers one flat node then persists all six services without direct deployment', async () => {
-    installFetchMock({ id: 1 });
-    const onClose = vi.fn();
-    render(<AddNodeDialog isOpen onClose={onClose} racks={[mockRack]} />, { wrapper });
-    await ready();
-    fireEvent.change(screen.getByLabelText('SSH User (optional)'), { target: { value: 'crowdb' } });
-    fireEvent.change(screen.getByLabelText('SSH Key Path (optional)'), { target: { value: '/keys/id_rsa' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Create Node' }));
-    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
-    expect(captured).toHaveLength(2);
-    expect(captured[0]).toMatchObject({ url: '/api/nodes', method: 'POST', body: {
-      id: 1, rack_id: 1, host: '127.0.0.1', ssh_port: 22, ssh_user: 'crowdb', ssh_key: '/keys/id_rsa',
-    } });
-    expect(captured[1].url).toBe('/api/nodes/1/service-plan');
-    expect(Object.keys(captured[1].body.steps)).toEqual([...serviceOrder]);
-    expect(Object.values(captured[1].body.steps)).toEqual(serviceOrder.map(() => ({ state: 'pending' })));
-    expect(captured.some(request => request.url.endsWith('/deploy'))).toBe(false);
-  });
-  it('renders service-owned listeners and disables all Access listeners together', async () => {
-    installFetchMock();
-    render(<AddNodeDialog isOpen onClose={() => {}} racks={[mockRack]} />, { wrapper });
-    await ready();
-    const cards = screen.getByRole('list', { name: 'Default services' });
-    expect(within(cards).getAllByRole('checkbox').map(input => input.getAttribute('aria-label'))).toEqual(serviceOrder.map(kind => serviceLabels[kind]));
-    for (const kind of serviceOrder.filter(kind => kind !== 'access-server')) {
-      expect(within(screen.getByTestId(`service-card-${kind}`)).getAllByRole('textbox')).toHaveLength(kind === 'diskio' ? 1 : 2);
-      expect(screen.getByLabelText(`${serviceLabels[kind]} RPC port`)).toBeEnabled();
-    }
-    fireEvent.click(screen.getByLabelText('crowdb-access-server'));
-    for (const name of ['Iceberg', 'S3', 'Dataset', 'Health']) expect(screen.getByLabelText(`crowdb-access-server ${name} port`)).toBeDisabled();
-  });
-  it('preserves an arbitrary subset and the operator listener overrides', async () => {
-    installFetchMock();
-    render(<AddNodeDialog isOpen onClose={() => {}} racks={[mockRack]} />, { wrapper });
-    await ready();
-    for (const kind of serviceOrder.filter(kind => kind !== 'access-server')) fireEvent.click(screen.getByLabelText(serviceLabels[kind]));
-    fireEvent.change(screen.getByLabelText('crowdb-access-server Health port'), { target: { value: '19093' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Create Node' }));
-    await waitFor(() => expect(captured).toHaveLength(2));
-    const plan = captured[1].body;
-    expect(plan.overrides).toEqual({ 'access-server': { http_port: 9092, s3_port: 9091, dataset_port: 9093, health_port: 19093 } });
-    for (const kind of serviceOrder) expect(plan.steps[kind].state).toBe(kind === 'access-server' ? 'pending' : 'disabled');
-  });
-  it.each(['', '0', '65536', '9091'])('blocks invalid or duplicate health port %s', async value => {
-    installFetchMock();
-    render(<AddNodeDialog isOpen onClose={() => {}} racks={[mockRack]} />, { wrapper });
-    await ready();
-    fireEvent.change(screen.getByLabelText('crowdb-access-server Health port'), { target: { value } });
-    expect(screen.getByRole('button', { name: 'Create Node' })).toBeDisabled();
-    expect(captured).toEqual([]);
-  });
-  it('stops after registration failure and retains the editable form', async () => {
-    installFetchMock({ error: 'Node already exists' }, 409);
-    const onDefaultServices = vi.fn();
-    const onClose = vi.fn();
-    render(<AddNodeDialog isOpen onClose={onClose} onDefaultServices={onDefaultServices} racks={[mockRack]} />, { wrapper });
-    await ready();
-    fireEvent.click(screen.getByRole('button', { name: 'Create Node' }));
-    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('Node already exists'));
-    expect(captured).toHaveLength(1);
-    expect(onDefaultServices).not.toHaveBeenCalled();
-    expect(onClose).not.toHaveBeenCalled();
-    expect(screen.getByLabelText('Node ID')).toBeEnabled();
-  });
-  it('retries plan persistence with the same node and ports and closes only after durable success', async () => {
-    installFetchMock();
-    const onDefaultServices = vi.fn().mockRejectedValueOnce(new Error('Progress cannot be saved')).mockResolvedValue(undefined);
-    const onClose = vi.fn();
-    render(<AddNodeDialog isOpen onClose={onClose} onDefaultServices={onDefaultServices} racks={[mockRack]} />, { wrapper });
-    await ready();
-    fireEvent.change(screen.getByLabelText('crowdb-paxos-kv RPC port'), { target: { value: '19999' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Create Node' }));
-    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('Progress cannot be saved'));
-    expect(onClose).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole('button', { name: 'Retry service plan' }));
-    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
-    expect(captured.filter(request => request.url === '/api/nodes')).toHaveLength(1);
-    expect(onDefaultServices.mock.calls[0]).toEqual(onDefaultServices.mock.calls[1]);
-    expect(onDefaultServices.mock.calls[1][2]['paxos-kv'].rpc_port).toBe(19999);
-  });
-  it('uses a fresh node identity when the dialog is opened again', async () => {
-    installFetchMock();
-    const onDefaultServices = vi.fn().mockResolvedValue(undefined);
-    const { rerender } = render(<AddNodeDialog isOpen onClose={() => {}} onDefaultServices={onDefaultServices} racks={[mockRack]} />, { wrapper });
-    await ready();
-    fireEvent.click(screen.getByRole('button', { name: 'Create Node' }));
-    await waitFor(() => expect(onDefaultServices).toHaveBeenCalledTimes(1));
-    rerender(<AddNodeDialog isOpen={false} onClose={() => {}} onDefaultServices={onDefaultServices} racks={[mockRack]} existingNodeIds={['1']} />);
-    rerender(<AddNodeDialog isOpen onClose={() => {}} onDefaultServices={onDefaultServices} racks={[mockRack]} existingNodeIds={['1']} />);
-    await ready();
-    expect(screen.getByLabelText('Node ID')).toHaveValue('2');
-    fireEvent.click(screen.getByRole('button', { name: 'Create Node' }));
-    await waitFor(() => expect(onDefaultServices).toHaveBeenCalledTimes(2));
-    expect(captured.filter(request => request.url === '/api/nodes').map(request => request.body.id)).toEqual([1, 2]);
-  });
-});
-
-describe('Deploy Server dialog', () => {
-  it('POSTs DeployNodeServerBody to /api/nodes/:id/server/deploy', async () => {
-    installFetchMock({ node_id: 1, pid: 1234, mgmt_url: 'x', rpc_url: 'y' });
-    render(<DeployServerDialog isOpen onClose={() => {}} nodeId={1} />, { wrapper });
-
-    fireEvent.change(screen.getByLabelText('REST Port'), { target: { value: '19911' } });
-    fireEvent.change(screen.getByLabelText('RPC Port'), { target: { value: '19921' } });
-    await waitFor(() => expect(screen.getByRole('button', { name: /deploy/i })).toBeEnabled());
-    fireEvent.click(screen.getByRole('button', { name: /deploy/i }));
-
-    await waitFor(() => expect(captured.length).toBe(1));
-    expect(captured[0]).toMatchObject({
-      url: '/api/nodes/1/server/deploy',
-      method: 'POST',
-      body: { rest_port: 19911, rpc_port: 19921 },
-    });
-    expect(captured[0].body.binary).toBeUndefined();
-  });
-
-  it('uses freshly checked defaults instead of stale supplied ports', async () => {
-    installFetchMock({ node_id: 1, pid: 1234, mgmt_url: 'x', rpc_url: 'y' });
-    render(
-      <DeployServerDialog
-        isOpen
-        onClose={() => {}}
-        nodeId={1}
-        defaultRestPort="19915"
-        defaultRpcPort="19925"
-      />,
-      { wrapper },
-    );
-
-    await waitFor(() => expect(screen.getByRole('button', { name: /deploy/i })).toBeEnabled());
-    fireEvent.click(screen.getByRole('button', { name: /deploy/i }));
-
-    await waitFor(() => expect(captured.length).toBe(1));
-    expect(captured[0].body).toEqual({ rest_port: 19911, rpc_port: 19921 });
-  });
-
-  it('increments ports only when the same node already uses them', () => {
-    const defaults = deployPortDefaultsForNode(
-      [
-        {
-          id: 1,
-          server: { mgmt_url: 'http://127.0.0.1:10135', rpc_url: 'http://127.0.0.1:11135' },
-        },
-        {
-          id: 2,
-          server: { mgmt_url: 'http://127.0.0.1:10135', rpc_url: 'http://127.0.0.1:11135' },
-        },
-      ],
-      1,
-    );
-
-    expect(defaults).toEqual({ defaultRestPort: '10136', defaultRpcPort: '11136' });
-  });
-
-  it('increments globally when a different node already uses the base ports', () => {
-    const defaults = deployPortDefaultsForNode(
-      [
-        {
-          id: 2,
-          server: { mgmt_url: 'http://127.0.0.1:10135', rpc_url: 'http://127.0.0.1:11135' },
-        },
-      ],
-      1,
-    );
-
-    expect(defaults).toEqual({ defaultRestPort: '10136', defaultRpcPort: '11136' });
-  });
-
-  it('derives defaults from the node id suffix before checking collisions', () => {
-    const defaults = deployPortDefaultsForNode([], 2, 10135, 11135);
-
-    expect(defaults).toEqual({ defaultRestPort: '10136', defaultRpcPort: '11136' });
-  });
-
-  it('can increment from remembered same-node ports even after the server is gone', () => {
-    const defaults = deployPortDefaultsForNode([], 1, 10135, 11135, [10135], [11135]);
-
-    expect(defaults).toEqual({ defaultRestPort: '10136', defaultRpcPort: '11136' });
   });
 });
 
@@ -794,7 +592,7 @@ describe('end-to-end create flow', () => {
    * the dialogs and asserts the resulting HTTP transcript matches the
    * backend's normative contract (`mgmt_routes.rs`, `replica_routes.rs`).
    */
-  it('rack → node(with CrowDB Storage) → store → group → replica posts the right bodies', async () => {
+  it('rack → store → group → replica posts the right bodies', async () => {
     installFetchMock({}, 201);
 
     // Rack.
@@ -804,20 +602,6 @@ describe('end-to-end create flow', () => {
     await waitFor(() => expect(captured.length).toBe(1));
     rack.unmount();
 
-    // Node.
-    const node = render(
-      <AddNodeDialog isOpen onClose={() => {}} racks={[mockRack]} defaultRackId="1" />,
-      { wrapper },
-    );
-    // Disable DiskDB — this flow tests CrowDB Storage, not DiskDB deploy.
-    fireEvent.click(screen.getByLabelText('crowdb-disk-db'));
-    fireEvent.change(screen.getByLabelText('Node ID'), { target: { value: '1' } });
-    fireEvent.change(screen.getByLabelText('Host'), { target: { value: '127.0.0.1' } });
-    await waitFor(() => expect(screen.getByRole('button', { name: /create node/i })).toBeEnabled());
-    fireEvent.click(screen.getByRole('button', { name: /create node/i }));
-    await waitFor(() => expect(captured.length).toBe(3));
-    node.unmount();
-
     // Store.
     const store = render(
       <AddStoreDialog isOpen onClose={() => {}} nodes={[mockNodes[0]]} servers={mockServers} />,
@@ -826,7 +610,7 @@ describe('end-to-end create flow', () => {
     fireEvent.change(screen.getByLabelText('KV Store ID (numeric)'), { target: { value: '7' } });
     fireEvent.click(screen.getByLabelText(/^1\b/));
     fireEvent.click(screen.getByRole('button', { name: /create kv store/i }));
-    await waitFor(() => expect(captured.length).toBe(4));
+    await waitFor(() => expect(captured.length).toBe(2));
     store.unmount();
 
     // Group.
@@ -840,7 +624,7 @@ describe('end-to-end create flow', () => {
     });
     expect(screen.getByLabelText(/^1\b/) as HTMLInputElement).toBeChecked();
     fireEvent.click(screen.getByRole('button', { name: /create group/i }));
-    await waitFor(() => expect(captured.length).toBe(5));
+    await waitFor(() => expect(captured.length).toBe(3));
     group.unmount();
 
     // Replica.
@@ -856,23 +640,21 @@ describe('end-to-end create flow', () => {
     );
     fireEvent.change(screen.getByLabelText('Node'), { target: { value: '2' } });
     fireEvent.click(screen.getByRole('button', { name: /add replica/i }));
-    await waitFor(() => expect(captured.length).toBe(6));
+    await waitFor(() => expect(captured.length).toBe(4));
     replica.unmount();
 
     expect(captured.map((r) => `${r.method} ${r.url}`)).toEqual([
       'POST /api/racks',
-      'POST /api/nodes',
-      'PUT /api/nodes/1/service-plan',
       'POST /api/stores',
       'POST /api/stores/7/groups',
       'POST /api/stores/7/groups/70/replicas',
     ]);
-    expect(captured[3].body).toEqual({
+    expect(captured[1].body).toEqual({
       store_id: 7,
       nodes: [1],
     });
-    expect(captured[4].body).toEqual({ group_id: 80, replica_id: 800, nodes: [1] });
-    expect(captured[5].body).toEqual({ node_id: 2 });
+    expect(captured[2].body).toEqual({ group_id: 80, replica_id: 800, nodes: [1] });
+    expect(captured[3].body).toEqual({ node_id: 2 });
   });
 });
 

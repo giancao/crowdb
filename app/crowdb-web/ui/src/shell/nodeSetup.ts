@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-import type { ServiceKind } from '../services/useNodeServicePlans';
+import type { ServiceKind } from '../services/kinds';
 import type { DiskInventory, DiskBackend } from '../storage/types';
 
 export interface SetupListeners {

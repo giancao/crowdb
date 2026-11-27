@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 import { Input } from '../components/ui/Input';
-import { serviceLabels, type ServiceKind, type ServiceOverrides } from './useNodeServicePlans';
+import { serviceLabels, type ServiceKind, type ServiceOverrides } from './kinds';
 
 type Ports = NonNullable<ServiceOverrides[ServiceKind]>;
 export function listenerFields(kind: ServiceKind): [keyof Ports, string][] {

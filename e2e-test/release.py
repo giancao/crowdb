@@ -11,7 +11,7 @@ from pathlib import Path
 from fixture import LABEL, docker
 
 
-# A complete topology of one node, which a node profile may not preset.
+# A complete topology of one node. A node profile has no tables for it, so it fails the decode.
 PRESET_TOPOLOGY = """
 [[nodes]]
 node_id = 1
@@ -131,13 +131,13 @@ def check_startup(image, artifacts):
         environment=("CROWDB_PROFILE_PATH=/opt/crowdb/etc/selected.toml",))
     repository = Path(__file__).resolve().parents[1]
     source = (repository / "container/oci-image/node-profile.toml").read_text()
-    catalog_error = "node profile requires the complete service catalog without preset topology or media"
+    catalog_error = "node profile requires the complete service catalog"
     for case, body, expected in (
             ("unknown-selected-service", source.replace('[[services]]\nid = "web"',
                 '[[services]]\nid = "unknown"', 1), catalog_error),
             ("missing-selected-dependency", source.replace('dependencies = ["kv"]',
                 'dependencies = ["missing"]', 1), "service diskdb has an invalid dependency"),
-            ("preset-selected-topology", source + PRESET_TOPOLOGY, catalog_error)):
+            ("preset-selected-topology", source + PRESET_TOPOLOGY, "failed to decode deployment profile")):
         profile = root / f"{case}.toml"
         profile.write_text(body)
         check(case, [], expected, mounts=(

@@ -19,13 +19,13 @@ pub mod expand;
 pub mod health;
 pub mod kv;
 pub mod lifecycle;
+mod local_config;
 pub mod mgmt;
 mod node;
 pub mod owner_assignment;
 pub mod physical;
 mod services;
 pub mod spa;
-mod standalone;
 pub mod state;
 
 pub use node::observation::{start_node_observer, NodeObserver};
@@ -167,18 +167,10 @@ pub fn router(state: AppState) -> axum::Router {
             "/api/racks/:rack_id",
             get(lifecycle::http_get_rack).delete(lifecycle::http_remove_rack),
         )
-        .route(
-            "/api/racks/:rack_id/nodes",
-            get(lifecycle::http_list_rack_nodes).post(lifecycle::http_add_rack_node),
-        )
-        .route(
-            "/api/nodes",
-            get(lifecycle::http_list_nodes).post(lifecycle::http_add_node),
-        )
-        .route(
-            "/api/nodes/:id",
-            get(lifecycle::http_get_node).delete(lifecycle::http_remove_node),
-        )
+        .route("/api/racks/:rack_id/nodes", get(lifecycle::http_list_rack_nodes))
+        .route("/api/nodes", get(lifecycle::http_list_nodes))
+        // Deleting a node, a disk group or a disk is answered by `node::guard` from Group 0.
+        .route("/api/nodes/:id", get(lifecycle::http_get_node))
         .route("/api/nodes/:id/ping", post(lifecycle::http_ping_node))
         // Disk-group lifecycle (R81).
         .route(
@@ -187,7 +179,7 @@ pub fn router(state: AppState) -> axum::Router {
         )
         .route(
             "/api/nodes/:id/disk-groups/:dg_id",
-            get(lifecycle::http_get_node_disk_group).delete(lifecycle::http_remove_node_disk_group),
+            get(lifecycle::http_get_node_disk_group),
         )
         // Disk lifecycle (R81).
         .route(
@@ -200,7 +192,7 @@ pub fn router(state: AppState) -> axum::Router {
         )
         .route(
             "/api/nodes/:id/disk-groups/:dg_id/disks/:disk_id",
-            get(lifecycle::http_get_disk).delete(lifecycle::http_remove_disk),
+            get(lifecycle::http_get_disk),
         )
         // Disk status set (R77).
         .route(
@@ -244,7 +236,7 @@ pub fn router(state: AppState) -> axum::Router {
         )
         .route(
             "/api/nodes/:id/server",
-            get(lifecycle::http_get_node_server).delete(lifecycle::http_delete_node_server),
+            get(lifecycle::http_get_node_server).delete(mgmt::http_delete_node_server),
         )
         .route(
             "/api/nodes/:id/server/restart",

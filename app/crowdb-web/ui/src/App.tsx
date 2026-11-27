@@ -1,6 +1,6 @@
 import { PanelDivider } from './components/PanelDivider';
 import { ClusterBreadcrumb } from './shell/ClusterBreadcrumb';
-import { PAXOS_KV_SERVER_MGMT_BASE, PAXOS_KV_SERVER_RPC_BASE, DISKDB_RPC_BASE } from './ports';
+import { DISKDB_RPC_BASE } from './ports';
 import { useClusterLayout } from './shell/useClusterLayout';
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
@@ -15,11 +15,8 @@ import { useClusterTree } from './data/useClusterTree';
 import { useServiceObservations } from './data/useServiceObservations';
 import { useLogicalTree } from './data/useLogicalTree';
 import { useCapacityTree } from './data/useCapacityTree';
-import { MonitorSummary } from './managed/MonitorSummary';
 import { Header, ClusterHealth } from './shell/Header';
 import { Sidebar } from './shell/Sidebar';
-import { useNodeServicePlans } from './services/useNodeServicePlans';
-import { NodeServicesDialog } from './services/NodeServicesDialog';
 import { DeployServiceDialog } from './services/DeployServiceDialog';
 import { diskdbHealthForNodes, diskdbInstancesForNodes } from './services/observations';
 import { ToastContainer } from './components/ToastContainer';
@@ -29,14 +26,11 @@ import type { MenuTarget } from './topology/TopologyCanvas';
 import { CandidateProvider, useNodeCandidates } from './shell/NodeCandidatesContext';
 import {
   AddRackDialog,
-  AddNodeDialog,
   AddStoreDialog,
   AddGroupDialog,
   AddReplicaDialog,
   AddDiskGroupDialog,
-  AddDiskDialog,
   AssignDiskGroupDialog,
-  DeployServerDialog,
   DeployDiskdbDialog,
   ConfirmDeleteDialog,
   ReplaceReplicaDialog,
@@ -47,9 +41,9 @@ import { Domain } from './types';
 import type { ConsoleDialogState } from './menus/context';
 import { useClusterMenus } from './menus/useClusterMenus';
 import { useCapacityMenus } from './menus/useCapacityMenus';
-import { setApiBase, resetCluster, compactDiskdbZones, rebuildDiskdbZoneBitmap } from './api';
-import { deployPortDefaultsForNode, diskdbPortDefaultsForNode, nextIdFromSuffix, nextNumericId } from './components/dialogs/defaults';
-import { buildCrowdbKVServers, crowdbKvServerNodeIds } from './data/crowdbKvServers';
+import { setApiBase, compactDiskdbZones, rebuildDiskdbZoneBitmap } from './api';
+import { diskdbPortDefaultsForNode, nextNumericId } from './components/dialogs/defaults';
+import { buildCrowdbKVServers } from './data/crowdbKvServers';
 import { isCrowdbKVServerAvailable } from './data/crowdbKvServers';
 import { changeInProgress, changeStopped, isDamagedReplica, isUnreachableReplica, membershipChanging, replicaNodesInUse, toUiHealth } from './utils/entityDisplay';
 import { ClusterView } from './views/ClusterView';
@@ -71,20 +65,15 @@ export interface CrowdbConsoleProps {
   apiPrefix?: string;
   /** Mount hint for host routers (default "/"). Not used for navigation in v1. */
   basePath?: string;
-  /** Hide all mutating controls. */
-  readonly?: boolean;
   /** Opt feature areas in/out. */
   modules?: Partial<Record<'racks' | 'nodes' | 'stores' | 'groups' | 'replicas' | 'kv' | 'activity' | 'dataset', boolean>>;
   /** Initial domain (default Cluster). */
   initialDomain?: Domain;
-  /** Container topology is immutable; native data credentials remain independent. */
-  managed?: boolean;
-  nodeManagement?: boolean;
   /** Structured event callback for host integration. */
   onEvent?: (event: { type: string; payload?: unknown }) => void;
 }
 
-function AppContent({ apiPrefix = '/api', readonly = false, modules, onEvent, managed = false, nodeManagement = false }: CrowdbConsoleProps) {
+function AppContent({ apiPrefix = '/api', modules, onEvent }: CrowdbConsoleProps) {
   const { domain: activeDomain, setDomain } = useDomain();
   const { snapshot: candidateSnapshot, candidates: candidateNodes } = useNodeCandidates();
   const { selectedEntity, scopeEntity, scopeForDomain, selectionForDomain, selectEntity, clearSelection } = useSelection();
@@ -107,8 +96,7 @@ function AppContent({ apiPrefix = '/api', readonly = false, modules, onEvent, ma
     setApiBase(apiPrefix);
   }, [apiPrefix]);
 
-  const [lastUsedRackId, setLastUsedRackId] = useState<number>(0);
-  const [rememberedDeployPorts, setRememberedDeployPorts] = useState<{ mgmt: number[]; rpc: number[]; diskdbRpc: number[] }>({ mgmt: [], rpc: [], diskdbRpc: [] });
+  const [rememberedDiskdbPorts, setRememberedDiskdbPorts] = useState<number[]>([]);
   const [lastRefreshTime, setLastRefreshTime] = useState<Date>(new Date());
   const [refreshing, setRefreshing] = useState(false);
   const [candidateSummaries, setCandidateSummaries] = useState<Record<number, CandidateSummary>>({});
@@ -140,24 +128,22 @@ function AppContent({ apiPrefix = '/api', readonly = false, modules, onEvent, ma
 
   const { menuState, openMenu, closeMenu } = useContextMenu();
 
-  const nodeAuthority = useNodeAuthority(nodeManagement);
+  const nodeAuthority = useNodeAuthority();
   useEffect(() => { setCandidateSummaries({}); }, [nodeAuthority?.cluster_id]);
-  const managementAuthorized = !nodeManagement || nodeAuthority?.available === true;
+  const managementAuthorized = nodeAuthority?.available === true;
   const draftEditable = nodeAuthority?.phase === 'unbound_draft';
-  const topologyReadonly = readonly || managed || (nodeManagement && !managementAuthorized && !draftEditable);
-  const logicalReadonly = readonly || (nodeManagement && !managementAuthorized && !draftEditable);
+  // Nothing is edited while Group 0 does not answer, except the draft of a node that has no cluster yet.
+  const readonly = !managementAuthorized && !draftEditable;
   const ownsSidebar = domain === Domain.Dataset || domain === Domain.Iceberg || domain === Domain.S3 || (domain === Domain.Chunk || domain === Domain.ChunkKV);
   const physicalActive = domain === Domain.Cluster;
-  const { racks, nodes, services: managedServers, nodeStores, nodeHealthById, nodeDiskGroups: clusterDiskGroups, loadNodeDisks, loadGroupDisks, loading: physLoading, error: physError, refresh: refreshPhysical } = useClusterTree({
+  const { racks, nodes, nodeStores, nodeHealthById, nodeDiskGroups: clusterDiskGroups, loadNodeDisks, loadGroupDisks, loading: physLoading, error: physError, refresh: refreshPhysical } = useClusterTree({
     enabled: true,
-    managed,
     recursive: 2,
     pollIntervalActive: 1000,
     pollIntervalInactive: 30000,
   });
   const { stores, groups, loading: logLoading, error: logError, refresh: refreshLogical } = useLogicalTree({
     enabled: true,
-    managed,
     recursive: 2,
     pollIntervalActive: 1000,
     pollIntervalInactive: 30000,
@@ -176,21 +162,20 @@ function AppContent({ apiPrefix = '/api', readonly = false, modules, onEvent, ma
   const nodeDiskGroups = clusterDiskGroups;
   const diskSelection = scopeForDomain(Domain.Cluster);
   const clusterSelection = scopeForDomain(Domain.Cluster);
-  const workspaceNode = activeDomain === Domain.Cluster && nodeManagement && !managed && clusterSelection?.type === 'Node' && (clusterSelection.section === 'storage' || clusterSelection.section === 'candidates')
+  const workspaceNode = activeDomain === Domain.Cluster && clusterSelection?.type === 'Node' && (clusterSelection.section === 'storage' || clusterSelection.section === 'candidates')
     ? nodes.find(node => String(node.id) === clusterSelection.id) : undefined;
   useEffect(() => {
-    if (managed) return;
     const selected = capacityActive ? diskSelection : physicalActive ? clusterSelection : null;
     const nodeId = selected?.type === 'Node' ? Number(selected.id) : Number(selected?.parentIds?.node_id);
     if (!Number.isFinite(nodeId)) return;
     void loadNodeDisks(nodeId);
     const groupId = selected?.type === 'DiskGroup' ? Number(selected.id) : Number(selected?.parentIds?.disk_group_id);
     if (Number.isFinite(groupId)) void loadGroupDisks(nodeId, groupId);
-  }, [managed, capacityActive, physicalActive, diskSelection, clusterSelection, loadNodeDisks, loadGroupDisks]);
+  }, [capacityActive, physicalActive, diskSelection, clusterSelection, loadNodeDisks, loadGroupDisks]);
   useEffect(() => {
-    if (managed || !dialog.deployAuxiliary) return;
+    if (!dialog.deployAuxiliary) return;
     void loadNodeDisks(dialog.deployAuxiliary.nodeId);
-  }, [managed, dialog.deployAuxiliary, loadNodeDisks]);
+  }, [dialog.deployAuxiliary, loadNodeDisks]);
   const existingDiskGroupIds = useMemo(
     () => Array.from(new Set([
       ...Object.values(nodeDiskGroups).flatMap((entry) => entry.diskGroups.map((dg) => dg.id)),
@@ -202,10 +187,8 @@ function AppContent({ apiPrefix = '/api', readonly = false, modules, onEvent, ma
   const loading = physLoading || logLoading || capLoading;
   const dataError = (domain === Domain.Cluster ? physError ?? (capacityActive ? capError : null) : domain === Domain.KV ? logError : null);
   const servers = useMemo(() => buildCrowdbKVServers(nodes, racks), [nodes, racks]);
-  const serverNodeIds = useMemo(() => crowdbKvServerNodeIds(servers), [servers]);
-  const { servers: standaloneServers, refresh: refreshAllServers } = useServiceObservations(
-    !managed && (physicalActive || capacityActive || domain === Domain.Chunk || domain === Domain.ChunkKV), error);
-  const allServers = managed ? managedServers : standaloneServers;
+  const { servers: allServers, refresh: refreshAllServers } = useServiceObservations(
+    physicalActive || capacityActive || domain === Domain.Chunk || domain === Domain.ChunkKV, error);
   const diskdbNodeIds = useMemo(
     () => new Set([...allServers.filter((s) => s.service_type === 'diskdb' && s.node_id != null).map((s) => s.node_id!), ...nodes.filter(node => node.diskdb_server).map(node => node.id)]),
     [allServers, nodes],
@@ -222,16 +205,13 @@ function AppContent({ apiPrefix = '/api', readonly = false, modules, onEvent, ma
   const handleRefresh = useCallback(async () => {
     setRefreshing(true);
     try {
-      const tasks: Promise<unknown>[] = [refreshPhysical(), refreshLogical(), refreshCapacity()];
-      if (!managed) tasks.push(refreshAllServers());
-      await Promise.all(tasks);
+      await Promise.all([refreshPhysical(), refreshLogical(), refreshCapacity(), refreshAllServers()]);
       setLastRefreshTime(new Date());
     } finally {
       setRefreshing(false);
     }
-  }, [managed, refreshPhysical, refreshLogical, refreshCapacity, refreshAllServers]);
+  }, [refreshPhysical, refreshLogical, refreshCapacity, refreshAllServers]);
 
-  const servicePlans = useNodeServicePlans(stores, nodeDiskGroups, handleRefresh, !topologyReadonly && managementAuthorized);
   const clusterHealth: ClusterHealth = useMemo(() => {
     if (dataError) return capacityActive && !physError ? 'Degraded' : 'Failed';
     const statuses = [
@@ -242,23 +222,9 @@ function AppContent({ apiPrefix = '/api', readonly = false, modules, onEvent, ma
     if (statuses.length === 0) return 'Unknown';
     if (statuses.some((status) => status === 'Failed')) return 'Failed';
     if (statuses.some((status) => status === 'Degraded')) return 'Degraded';
-    const planStates = Object.values(servicePlans.plans).flatMap((plan) => Object.values(plan).map((step) => step.state));
-    if (planStates.some((state) => state === 'failed')) return 'Failed';
-    if (planStates.some((state) => state === 'waiting' || state === 'deploying' || state === 'pending')) return 'Degraded';
     if (statuses.every((status) => status === 'Healthy')) return 'Healthy';
     return 'Unknown';
-  }, [groups, nodes, allServers, servicePlans.plans, dataError, capacityActive, physError]);
-  useEffect(() => {
-    if (managed) return;
-    for (const [id, plan] of Object.entries(servicePlans.plans)) {
-      if (plan.diskio.state !== 'waiting') continue;
-      const nodeId = Number(id);
-      if (!nodeDiskGroups[nodeId]) { void loadNodeDisks(nodeId); continue; }
-      for (const group of nodeDiskGroups[nodeId].diskGroups) {
-        if (!nodeDiskGroups[nodeId].disksByDg[group.id]) void loadGroupDisks(nodeId, group.id);
-      }
-    }
-  }, [managed, servicePlans.plans, nodeDiskGroups, loadNodeDisks, loadGroupDisks]);
+  }, [groups, nodes, allServers, dataError, capacityActive, physError]);
 
   // After cluster init succeeds, refresh the tree so the system group
   // appears. Init only bootstraps store 0 / group 0; store creation is
@@ -294,28 +260,10 @@ function AppContent({ apiPrefix = '/api', readonly = false, modules, onEvent, ma
     [],
   );
 
-  const handleResetCluster = useCallback(() => {
-    setDialog((d) => ({
-      ...d,
-      delete: {
-        type: 'Cluster',
-        id: 'all',
-        onDelete: async () => {
-          await runMutation('Reset Cluster', 'all', async () => {
-            await servicePlans.stop();
-            await resetCluster();
-            selectEntity(null, false);
-          });
-        },
-      },
-    }));
-  }, [runMutation, selectEntity]);
-
   const openNodeStorage = useCallback((nodeId: number) => {
     const node = nodes.find(node => node.id === nodeId);
     if (node) selectEntity({ domain: Domain.Cluster, type: 'Node', id: String(node.id), parentIds: { rack_id: node.rack_id }, section: 'storage' });
   }, [nodes, selectEntity]);
-  const manageNodeStorage = nodeManagement && !managed ? openNodeStorage : undefined;
   // Groups whose membership is changing, for the menus of the group and its replicas.
   const changingGroups = useMemo(() => new Set(groups
     .filter((group) => membershipChanging(group))
@@ -338,7 +286,7 @@ function AppContent({ apiPrefix = '/api', readonly = false, modules, onEvent, ma
     .filter((replica) => isDamagedReplica(replica))
     .map((replica) => `${group.store_id}:${group.group_id}:${replica.replica_id}`))), [groups]);
 
-  const menuContext = { readonly, managed, nodeManagement, onAddNodeCandidate: openNodeCandidates, onManageNodeStorage: manageNodeStorage, managementAuthorized, draftEditable, clusterInitialized, domain: activeDomain, physicalActive: activeDomain === Domain.Cluster, modules, requestDelete, runMutation, serverNodeIds, diskdbNodeIds, allServers, setDialog, capacityUsage, damagedReplicas, unreachableReplicas, changingGroups, stoppedGroups, cancellableGroups };
+  const menuContext = { onAddNodeCandidate: openNodeCandidates, onManageNodeStorage: openNodeStorage, managementAuthorized, draftEditable, clusterInitialized, domain: activeDomain, physicalActive: activeDomain === Domain.Cluster, modules, requestDelete, runMutation, diskdbNodeIds, allServers, setDialog, capacityUsage, damagedReplicas, unreachableReplicas, changingGroups, stoppedGroups, cancellableGroups };
   const buildMenuItems = useClusterMenus(menuContext);
   const buildCapacityMenuItems = useCapacityMenus(menuContext);
 
@@ -371,71 +319,26 @@ function AppContent({ apiPrefix = '/api', readonly = false, modules, onEvent, ma
   }, []);
 
   const handleAdd = useCallback(() => {
-    if (readonly || (nodeManagement && !managementAuthorized && !draftEditable)) return;
+    if (readonly) return;
     if (physicalActive || capacityActive) setDialog((d) => ({ ...d, addRack: true }));
     else if (!clusterInitialized) setDialog((d) => ({ ...d, initCluster: true }));
     else if (managementAuthorized) setDialog((d) => ({ ...d, addStore: true }));
-  }, [readonly, physicalActive, capacityActive, clusterInitialized, nodeManagement, managementAuthorized, draftEditable]);
+  }, [readonly, physicalActive, capacityActive, clusterInitialized, managementAuthorized]);
 
   const closeDialogs = useCallback(() => setDialog({}), []);
 
   const kvEnabled = modules?.kv !== false;
 
   const rackIds = useMemo(() => racks.map((r) => r.id), [racks]);
-  const nodeIds = useMemo(() => nodes.map((n) => n.id), [nodes]);
-
-  const defaultAddNodeRackId = useMemo(() => {
-    if (dialog.addNode?.rackId) return dialog.addNode.rackId;
-    if (lastUsedRackId && rackIds.includes(lastUsedRackId)) return lastUsedRackId;
-    return racks[0]?.id ?? 0;
-  }, [dialog.addNode?.rackId, lastUsedRackId, rackIds, racks]);
-
-  const deployDialogDefaults = useMemo(() => {
-    if (!dialog.deployServer?.nodeId) {
-      return { defaultRestPort: String(PAXOS_KV_SERVER_MGMT_BASE), defaultRpcPort: String(PAXOS_KV_SERVER_RPC_BASE) };
-    }
-    return deployPortDefaultsForNode(
-      servers,
-      dialog.deployServer.nodeId,
-      PAXOS_KV_SERVER_MGMT_BASE,
-      PAXOS_KV_SERVER_RPC_BASE,
-      rememberedDeployPorts.mgmt,
-      rememberedDeployPorts.rpc,
-    );
-  }, [dialog.deployServer?.nodeId, rememberedDeployPorts, servers]);
-
-  const addNodeDeployDefaults = useMemo(
-    () => {
-      const nextNodeId = Number(nextIdFromSuffix(nodeIds, 1));
-      return {
-        ...deployPortDefaultsForNode(
-          servers,
-          nextNodeId,
-          PAXOS_KV_SERVER_MGMT_BASE,
-          PAXOS_KV_SERVER_RPC_BASE,
-          rememberedDeployPorts.mgmt,
-          rememberedDeployPorts.rpc,
-        ),
-        defaultDiskdbRpcPort: diskdbPortDefaultsForNode(
-          diskdbInstances,
-          nextNodeId,
-          undefined,
-          rememberedDeployPorts.diskdbRpc,
-        ),
-      };
-    },
-    [nodeIds, rememberedDeployPorts, servers, diskdbInstances],
-  );
-
   const deployDiskdbDefaults = useMemo(() => {
     if (!dialog.deployDiskdb?.nodeId) return String(DISKDB_RPC_BASE);
     return diskdbPortDefaultsForNode(
       diskdbInstances,
       dialog.deployDiskdb.nodeId,
       undefined,
-      rememberedDeployPorts.diskdbRpc,
+      rememberedDiskdbPorts,
     );
-  }, [dialog.deployDiskdb?.nodeId, diskdbInstances, rememberedDeployPorts.diskdbRpc]);
+  }, [dialog.deployDiskdb?.nodeId, diskdbInstances, rememberedDiskdbPorts]);
 
   const storeDialogDefaults = useMemo(() => {
     const availableNodeIds = servers.filter((server) => isCrowdbKVServerAvailable(server)).map((server) => server.node_id);
@@ -503,7 +406,7 @@ function AppContent({ apiPrefix = '/api', readonly = false, modules, onEvent, ma
     return info;
   }, [groups, nodes]);
 
-  if (nodeManagement && !nodeAuthority) {
+  if (!nodeAuthority) {
     return <div role="status" className="tw-p-6 tw-text-muted">Loading cluster authority…</div>;
   }
 
@@ -515,15 +418,11 @@ function AppContent({ apiPrefix = '/api', readonly = false, modules, onEvent, ma
         onRefresh={handleRefresh}
         refreshing={refreshing}
         onShowTopology={() => {}}
-        onResetCluster={topologyReadonly || nodeManagement ? undefined : handleResetCluster}
       />
-
-      {managed && <MonitorSummary apiPrefix={apiPrefix} />}
 
       <div hidden={ownsSidebar || clusterLayout.hidden}><Sidebar
         addNodeRequest={addNodeRequest}
         onCandidatesChanged={handleRefresh}
-        nodeManagement={nodeManagement}
         nodeAuthority={nodeAuthority}
         allServers={allServers}
         racks={racks}
@@ -532,8 +431,7 @@ function AppContent({ apiPrefix = '/api', readonly = false, modules, onEvent, ma
         nodeStores={nodeStores}
         nodeHealthById={nodeHealthById}
         loading={loading}
-        candidateReadonly={readonly}
-        readonly={domain === Domain.KV ? logicalReadonly : topologyReadonly}
+        readonly={readonly}
         width={sidebarWidth}
         clusterInitialized={clusterInitialized}
         onNodeClick={onTreeNodeClick}
@@ -543,12 +441,11 @@ function AppContent({ apiPrefix = '/api', readonly = false, modules, onEvent, ma
         capacityUsage={capacityUsage}
         hardwareCapacity={hardwareCapacity}
         nodeDiskGroups={nodeDiskGroups}
-        onLoadNodeDisks={managed ? undefined : loadNodeDisks}
-        onLoadGroupDisks={managed ? undefined : loadGroupDisks}
+        onLoadNodeDisks={loadNodeDisks}
+        onLoadGroupDisks={loadGroupDisks}
         diskdbNodeIds={diskdbNodeIds}
         diskdbHealthById={diskdbHealthById}
         diskdbInstanceIdByNodeId={diskdbInstanceIdByNodeId}
-        servicePlans={servicePlans.plans}
         candidateSummaries={candidateSummaries}
         candidateHasNodes={!candidateSnapshot || candidateNodes.length > 0}
       /></div>
@@ -583,13 +480,13 @@ function AppContent({ apiPrefix = '/api', readonly = false, modules, onEvent, ma
           <section aria-label="Capacity" hidden={!capacityActive} className="tw-border-t tw-border-border">
             <CapacityView active={capacityActive} instances={diskdbInstances} usage={capacityUsage}
               hardwareCapacity={hardwareCapacity} scanStatus={capacityScanStatus} loading={capLoading}
-              readonly={topologyReadonly}
-              onManageDisk={manageNodeStorage && clusterSelection?.type === 'Disk' ? () => manageNodeStorage(Number(clusterSelection.parentIds?.node_id)) : undefined}
+              readonly={readonly}
+              onManageDisk={clusterSelection?.type === 'Disk' ? () => openNodeStorage(Number(clusterSelection.parentIds?.node_id)) : undefined}
               onRefresh={clusterSelection?.type === 'Disk' || clusterSelection?.type === 'DiskGroup' ? refreshCapacity : observeCapacityRuntime}
               selectedEntity={clusterSelection} />
           </section>
           {workspaceNode && <div className="tw-p-4"><NodeStorage key={workspaceNode.id}
-            nodeId={workspaceNode.id} rackId={workspaceNode.rack_id} active readonly={topologyReadonly}
+            nodeId={workspaceNode.id} rackId={workspaceNode.rack_id} active readonly={readonly}
             ready={managementAuthorized} inventory={nodeDiskGroups[workspaceNode.id]}
             hardware={hardwareCapacity} usage={capacityUsage} loadGroup={loadGroupDisks}
             candidatesOnly={clusterSelection?.section === 'candidates'} onCandidates={observeCandidates}
@@ -597,7 +494,7 @@ function AppContent({ apiPrefix = '/api', readonly = false, modules, onEvent, ma
           </div>}
         </div>
         {kvEnabled && (
-          <div hidden={domain !== Domain.KV} className="tw-flex-1 tw-min-h-0"><KvView active={domain === Domain.KV} stores={stores} selectedEntity={selectionForDomain(Domain.KV)} readonly={logicalReadonly} backendError={!!logError} loading={logLoading} /></div>
+          <div hidden={domain !== Domain.KV} className="tw-flex-1 tw-min-h-0"><KvView active={domain === Domain.KV} stores={stores} selectedEntity={selectionForDomain(Domain.KV)} readonly={readonly} backendError={!!logError} loading={logLoading} /></div>
         )}
         <div data-testid="chunk-page" hidden={domain !== Domain.Chunk} className="tw-flex-1 tw-min-h-0"><ChunkBrowser stores={stores} racks={racks} nodes={nodes} servers={allServers} active={domain === Domain.Chunk} openRequest={chunkRequest}
           onPlacement={entity => { pendingSelectionRef.current = entity; setDomain(entity.domain); }}
@@ -606,14 +503,14 @@ function AppContent({ apiPrefix = '/api', readonly = false, modules, onEvent, ma
           active={domain === Domain.ChunkKV} racks={racks} nodes={nodes} servers={allServers}
           onChunk={id => { setChunkRequest(previous => ({ id, nonce: (previous?.nonce ?? 0) + 1 })); setDomain(Domain.Chunk); }}
         /></div>
-        <div hidden={domain !== Domain.Iceberg} className="tw-flex-1 tw-min-h-0"><IcebergView active={domain === Domain.Iceberg} readonly={readonly} /></div>
-        {modules?.dataset !== false && <div hidden={domain !== Domain.Dataset} className="tw-flex-1 tw-min-h-0"><DatasetView active={domain === Domain.Dataset} readonly={readonly} showActivity={modules?.activity !== false} /></div>}
-        <div hidden={domain !== Domain.S3} className="tw-flex-1 tw-min-h-0"><S3View active={domain === Domain.S3} readonly={readonly}
+        <div hidden={domain !== Domain.Iceberg} className="tw-flex-1 tw-min-h-0"><IcebergView active={domain === Domain.Iceberg} /></div>
+        {modules?.dataset !== false && <div hidden={domain !== Domain.Dataset} className="tw-flex-1 tw-min-h-0"><DatasetView active={domain === Domain.Dataset} showActivity={modules?.activity !== false} /></div>}
+        <div hidden={domain !== Domain.S3} className="tw-flex-1 tw-min-h-0"><S3View active={domain === Domain.S3}
           onChunk={id => { setChunkRequest(previous => ({ id, nonce: (previous?.nonce ?? 0) + 1 })); setDomain(Domain.Chunk); }} /></div>
       </main>
 
       {!ownsSidebar && <Suspense fallback={null}>
-        <Inspector recoveryReadonly={readonly} nodeAuthority={nodeAuthority} nodeManagement={nodeManagement && !managed} drawer={clusterLayout.drawer} readonly={domain === Domain.KV ? logicalReadonly : topologyReadonly} allServers={allServers} modules={modules} nodes={nodes} racks={racks} servers={servers} stores={stores} capacityUsage={capacityUsage} hardwareCapacity={hardwareCapacity} diskdbInstances={diskdbInstances} width={inspectorWidth} pendingSelectionRef={pendingSelectionRef} />
+        <Inspector nodeAuthority={nodeAuthority} drawer={clusterLayout.drawer} readonly={readonly} allServers={allServers} modules={modules} nodes={nodes} racks={racks} servers={servers} stores={stores} capacityUsage={capacityUsage} hardwareCapacity={hardwareCapacity} diskdbInstances={diskdbInstances} width={inspectorWidth} pendingSelectionRef={pendingSelectionRef} />
       </Suspense>}
 
       {selectedEntity && !ownsSidebar && !clusterLayout.drawer && <PanelDivider fixed side="right" width={inspectorWidth} onResize={setInspectorWidth}
@@ -628,33 +525,13 @@ function AppContent({ apiPrefix = '/api', readonly = false, modules, onEvent, ma
         existingRackIds={rackIds.map(String)}
         onSuccess={handleRefresh}
       />
-      {dialog.addNode && (
-        <AddNodeDialog
-        onDefaultServices={servicePlans.start}
-          servicePlans={servicePlans.plans}
-          isOpen
-          onClose={closeDialogs}
-          racks={racks}
-          defaultRackId={String(defaultAddNodeRackId)}
-          existingNodeIds={nodeIds.map(String)}
-          defaultRestPort={addNodeDeployDefaults.defaultRestPort}
-          defaultRpcPort={addNodeDeployDefaults.defaultRpcPort}
-          defaultDiskdbRpcPort={addNodeDeployDefaults.defaultDiskdbRpcPort}
-          onCreatedRackId={(rackId) => setLastUsedRackId(Number(rackId))}
-          onDiskdbPortReserved={(port) => setRememberedDeployPorts((prev) => ({
-            ...prev,
-            diskdbRpc: prev.diskdbRpc.includes(port) ? prev.diskdbRpc : [...prev.diskdbRpc, port],
-          }))}
-          onSuccess={handleRefresh}
-        />
-      )}
       <InitClusterDialog
-        preparedNodes={nodeManagement && draftEditable}
+        preparedNodes={draftEditable}
         isOpen={!!dialog.initCluster}
         onClose={closeDialogs}
         nodes={nodes}
         servers={servers}
-        defaultNodeIds={nodeManagement && draftEditable ? [] : storeDialogDefaults.nodeIds}
+        defaultNodeIds={draftEditable ? [] : storeDialogDefaults.nodeIds}
         onSuccess={handleInitSuccess}
       />
       <AddStoreDialog
@@ -692,23 +569,6 @@ function AppContent({ apiPrefix = '/api', readonly = false, modules, onEvent, ma
           onSuccess={handleRefresh}
         />
       )}
-      {dialog.deployServer && (
-        <DeployServerDialog
-          isOpen
-          onClose={closeDialogs}
-          nodeId={dialog.deployServer.nodeId}
-          defaultRestPort={deployDialogDefaults.defaultRestPort}
-          defaultRpcPort={deployDialogDefaults.defaultRpcPort}
-          onSuccess={async ({ restPort, rpcPort }) => {
-            setRememberedDeployPorts((prev) => ({
-              mgmt: prev.mgmt.includes(restPort) ? prev.mgmt : [...prev.mgmt, restPort],
-              rpc: prev.rpc.includes(rpcPort) ? prev.rpc : [...prev.rpc, rpcPort],
-              diskdbRpc: prev.diskdbRpc,
-            }));
-            await handleRefresh();
-          }}
-        />
-      )}
       {dialog.replaceReplica && (
         <ReplaceReplicaDialog
           isOpen
@@ -740,19 +600,13 @@ function AppContent({ apiPrefix = '/api', readonly = false, modules, onEvent, ma
         />
       )}
       {dialog.addDisk && (
-        nodeManagement && !managed ? <CreateFileDiskDialog nodeId={dialog.addDisk.nodeId}
+        <CreateFileDiskDialog nodeId={dialog.addDisk.nodeId}
           groups={nodeDiskGroups[dialog.addDisk.nodeId]?.diskGroups ?? []} groupId={dialog.addDisk.dgId} available={null}
           onClose={closeDialogs} onAccepted={() => {
             const node = nodes.find(node => node.id === dialog.addDisk!.nodeId);
             closeDialogs();
             if (node) selectEntity({ domain: Domain.Cluster, type: 'Node', id: String(node.id), parentIds: { rack_id: node.rack_id }, section: 'storage' });
-          }} /> : <AddDiskDialog
-          isOpen
-          onClose={closeDialogs}
-          nodeId={dialog.addDisk.nodeId}
-          dgId={dialog.addDisk.dgId}
-          onSuccess={handleRefresh}
-        />
+          }} />
       )}
       {dialog.assignDiskGroup && (
         <AssignDiskGroupDialog
@@ -774,17 +628,10 @@ function AppContent({ apiPrefix = '/api', readonly = false, modules, onEvent, ma
         defaultNodeId={dialog.deployDiskdb?.nodeId}
         defaultRpcPort={deployDiskdbDefaults}
         onSuccess={async () => {
-          setRememberedDeployPorts((prev) => ({
-            mgmt: prev.mgmt,
-            rpc: prev.rpc,
-            diskdbRpc: prev.diskdbRpc.includes(Number(deployDiskdbDefaults))
-              ? prev.diskdbRpc
-              : [...prev.diskdbRpc, Number(deployDiskdbDefaults)],
-          }));
+          setRememberedDiskdbPorts((prev) => prev.includes(Number(deployDiskdbDefaults)) ? prev : [...prev, Number(deployDiskdbDefaults)]);
           await handleRefresh();
         }}
       />
-      {dialog.defaultServices && <NodeServicesDialog nodeId={dialog.defaultServices.nodeId} plan={servicePlans.plans[dialog.defaultServices.nodeId]} onClose={closeDialogs} onStart={servicePlans.start} />}
       {dialog.deployAuxiliary && <DeployServiceDialog key={`${dialog.deployAuxiliary.kind}/${dialog.deployAuxiliary.nodeId}`} {...dialog.deployAuxiliary}
         servers={allServers} stores={stores} diskGroups={nodeDiskGroups[dialog.deployAuxiliary.nodeId]?.diskGroups ?? []}
         onClose={closeDialogs} onSuccess={handleRefresh} />}
@@ -827,8 +674,8 @@ function AppContent({ apiPrefix = '/api', readonly = false, modules, onEvent, ma
 
 export default function App(props: CrowdbConsoleProps = {}) {
   const apiPrefix = props.apiPrefix ?? '/api';
-  const [serverReadonly, setServerReadonly] = useState(false);
-  const [mode, setMode] = useState<'loading' | 'legacy' | 'docker' | 'node' | 'bare-metal-pending' | 'unavailable'>('loading');
+  // The backend has one mode, `node`: anything else means it cannot be used by this console.
+  const [mode, setMode] = useState<'loading' | 'node' | 'unavailable'>('loading');
   useEffect(() => {
     let active = true;
     fetch(`${apiPrefix}/mode`)
@@ -837,10 +684,7 @@ export default function App(props: CrowdbConsoleProps = {}) {
         return response.json();
       })
       .then((body) => {
-        if (active) {
-          setMode(body?.mode === 'docker' || body?.mode === 'node' || body?.mode === 'bare-metal-pending' || body?.mode === 'legacy' ? body.mode : 'unavailable');
-          setServerReadonly(body?.readonly === true);
-        }
+        if (active) setMode(body?.mode === 'node' ? 'node' : 'unavailable');
       })
       .catch(() => {
         if (active) setMode('unavailable');
@@ -849,15 +693,14 @@ export default function App(props: CrowdbConsoleProps = {}) {
   }, [apiPrefix]);
   if (mode === 'loading') return <div className="tw-p-6 tw-text-muted">Loading console…</div>;
   if (mode === 'unavailable') return <div role="alert" className="tw-p-6 tw-text-muted">Console mode unavailable.</div>;
-  if (mode === 'bare-metal-pending') return <div role="alert" className="tw-p-6 tw-text-muted">Bare-metal deployment management is not available yet.</div>;
 
   return (
     <DomainProvider initialDomain={props.initialDomain === Domain.Dataset && props.modules?.dataset === false ? Domain.Cluster : props.initialDomain}>
       <SelectionProvider>
         <ToastProvider>
           <ActivityProvider>
-            <CandidateProvider active={mode === 'node'}>
-            <AppContent {...props} readonly={props.readonly || serverReadonly} managed={mode === 'docker'} nodeManagement={mode === 'node' || mode === 'docker'} />
+            <CandidateProvider>
+            <AppContent {...props} />
             </CandidateProvider>
           </ActivityProvider>
         </ToastProvider>

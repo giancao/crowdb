@@ -266,20 +266,29 @@ async fn batch_disk_add_rejects_duplicate_ids_within_batch() {
 
 #[tokio::test]
 async fn batch_disk_add_returns_404_for_missing_disk_group() {
-    let addr = spawn_web_with_config(ConsoleConfig::default(), true).await;
+    // A rack and a node, but no disk-group.
+    let mut config = ConsoleConfig::default();
+    config
+        .add_rack(RackEntry {
+            id: 5,
+            name: String::new(),
+        })
+        .unwrap();
+    config
+        .add_node(NodeEntry {
+            id: 50,
+            rack_id: 5,
+            host: "127.0.0.1".to_string(),
+            ssh_port: 22,
+            ssh_user: String::new(),
+            ssh_key: None,
+            ssh_password: None,
+            ssh_credential_ref: None,
+        })
+        .unwrap();
+    let addr = spawn_web_with_config(config, true).await;
     let base = format!("http://{addr}");
     let client = reqwest::Client::new();
-
-    // Create rack + node but no disk-group.
-    let (s, v) = json_post(&client, &format!("{base}/api/racks"), json!({ "id": 5 })).await;
-    assert!(s.is_success(), "create rack: {s} {v}");
-    let (s, v) = json_post(
-        &client,
-        &format!("{base}/api/racks/5/nodes"),
-        json!({ "id": 50, "rack_id": 5, "host": "127.0.0.1" }),
-    )
-    .await;
-    assert!(s.is_success(), "create node: {s} {v}");
 
     let (s, v) = json_post(
         &client,

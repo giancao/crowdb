@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 import { RotateCw, Square, Trash2, Play } from 'lucide-react';
-import { restartServer, stopServer, removeServer, restartDiskdb, stopDiskdb, removeDiskdb, type ServerSummary } from '../api';
+import { restartServer, stopServer, removeServer, restartDiskdb, stopDiskdb, removeDiskdb, kvServerDeletionWarning, type ServerSummary } from '../api';
 import { serviceDisplayNames, serviceRequest } from '../services/client';
 import type { MenuContext } from './context';
 import type { MenuItemOrSeparator } from '../components/ContextMenu';
@@ -16,6 +16,6 @@ export function serviceLifecycle(server: ServerSummary, run: MenuContext['runMut
   return [
     { id: 'start-restart', label: `${server.pid ? 'Restart' : 'Start'} ${label}`, icon: server.pid ? <RotateCw size={16} /> : <Play size={16} />, onSelect: () => run(`Start / Restart ${label}`, id, restart) },
     { id: 'stop', label: `Stop ${label}`, icon: <Square size={16} />, disabled: !server.pid, onSelect: () => run(`Stop ${label}`, id, stop) },
-    { id: 'delete', label: `Delete ${label}`, icon: <Trash2 size={16} />, destructive: true, onSelect: () => remove(label, id, () => run(`Delete ${label}`, id, deletion), 'Stops this instance and removes its deployment record. Stored data is preserved.') },
+    { id: 'delete', label: `Delete ${label}`, icon: <Trash2 size={16} />, destructive: true, onSelect: () => remove(label, id, () => run(`Delete ${label}`, id, deletion), kind === 'paxos-kv' ? kvServerDeletionWarning : 'Stops this instance and removes its deployment record. Stored data is preserved.') },
   ];
 }

@@ -49,6 +49,7 @@ pub trait BaseConfig: DeserializeOwned + Serialize + Default + Clone + Send + Sy
 
 /// `[metrics]`: the periodic metrics log of a service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct MetricsConfig {
     /// static: seconds between two flushes of the metrics log. 0 writes none.
     pub interval_secs: u64,

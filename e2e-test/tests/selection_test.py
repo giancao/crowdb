@@ -50,7 +50,7 @@ class SelectionTest(unittest.TestCase):
 
     def test_console_operations_combines_host_client_scopes(self):
         cases = json.loads(self.invoke("--list", "--scope", "console.operations"))
-        self.assertEqual(len(cases), 157)
+        self.assertEqual(len(cases), 152)
         self.assertEqual(sum(case["scope"] == "console.managed" for case in cases), 2)
         exact = json.loads(self.invoke("--list", "--scope", "console.operations", "--case", cases[0]["case"]))
         self.assertEqual(exact, [cases[0]])
@@ -85,7 +85,7 @@ class SelectionTest(unittest.TestCase):
     def test_remote_browser_flows_reserve_each_server_node_and_host_client(self):
         from scenarios import CONSOLE_OPERATION_CASES, case_nodes, case_resources
         cases = [case for case in CONSOLE_OPERATION_CASES if case.native_browser]
-        self.assertEqual(len(cases), 13)
+        self.assertEqual(len(cases), 12)
         for case in cases:
             count = 6 if case.scope == "console.native.browser.six-node" else 4 if case.scope == "console.native.browser.shell" else 5 if case.name.endswith("independent_subsets") else 3
             self.assertEqual(case_nodes(case), count)
@@ -111,7 +111,7 @@ class SelectionTest(unittest.TestCase):
                           ["dataset.http", "dataset.http", "dataset.http", "dataset.sdk", "dataset.sdk"])
         self.assertTrue(all(case["nodes"] == 13 for case in dataset))
         console = json.loads(self.invoke("--list", "--layer", "console"))
-        self.assertEqual(len(console), 157)
+        self.assertEqual(len(console), 152)
         wal_nodes = {"remove_leader_from_five_node_group_elects_new_leader": 6,
                      "quorum_grows_and_shrinks_while_the_group_is_written": 6,
                      "group_zero_loses_and_gains_a_member": 5,
@@ -121,7 +121,7 @@ class SelectionTest(unittest.TestCase):
                      "an_addition_waits_for_group_zero_and_its_group_does_not": 6,
                      "a_member_whose_node_stopped_is_removed_and_the_group_gets_another": 5,
                      "a_change_that_waits_for_a_frozen_node_is_completed_without_it": 5,
-                     "remove_unreachable_leader_retains_group0_membership": 6, "replica_add_remove_wires_peers_bidirectionally": 3, "damaged_replica_is_reported_and_replaced": 4, "damaged_replica_is_replaced_while_the_group_is_written": 4, "damaged_replica_is_deleted_and_a_replica_added_back": 4, "add_replica_finishes_a_replacement_stopped_after_its_first_step": 4, "add_replica_completes_while_the_group_is_written": 4, "a_replica_left_catching_up_is_deleted_and_its_node_gets_a_replica": 3, "an_addition_that_fails_after_it_started_is_reported_by_the_group": 4, "restart_3node_1group": 4, "restart_5node_1group": 6,
+                     "remove_unreachable_leader_retains_group0_membership": 6, "replica_add_remove_wires_peers_bidirectionally": 3, "deleting_a_kv_server_deletes_its_replicas_within_what_their_groups_tolerate": 4, "damaged_replica_is_reported_and_replaced": 4, "damaged_replica_is_replaced_while_the_group_is_written": 4, "damaged_replica_is_deleted_and_a_replica_added_back": 4, "add_replica_finishes_a_replacement_stopped_after_its_first_step": 4, "add_replica_completes_while_the_group_is_written": 4, "a_replica_left_catching_up_is_deleted_and_its_node_gets_a_replica": 3, "an_addition_that_fails_after_it_started_is_reported_by_the_group": 4, "restart_3node_1group": 4, "restart_5node_1group": 6,
                      "restart_5node_2group": 6, "restart_6node_2group_overlap": 7, "restart_1node_1group": 2,
                      "a_node_admitted_after_bootstrap_is_reached_at_its_own_kv_ports": 2}
         for case in console:

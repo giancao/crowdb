@@ -33,12 +33,6 @@ pub struct DeploymentProfile {
     pub paths: PathProfile,
     pub logs: LogProfile,
     #[serde(default)]
-    pub nodes: Vec<NodeProfile>,
-    #[serde(default)]
-    pub groups: Vec<GroupProfile>,
-    #[serde(default)]
-    pub disks: Vec<DiskProfile>,
-    #[serde(default)]
     pub public_endpoints: Vec<PublicEndpoint>,
     #[serde(default)]
     pub services: Vec<ServiceProfile>,
@@ -60,42 +54,6 @@ pub struct LogProfile {
     pub max_file_bytes: u64,
     pub max_files: u16,
     pub mirror_warnings_to_stderr: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NodeProfile {
-    pub node_id: u64,
-    pub rack_id: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum GroupRole {
-    System,
-    Data,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GroupProfile {
-    pub store_id: u64,
-    pub group_id: u64,
-    pub replica_id: u64,
-    pub node_id: u64,
-    pub rpc_endpoint: String,
-    pub role: GroupRole,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DiskProfile {
-    pub disk_id: String,
-    pub disk_group_id: u64,
-    pub node_id: u64,
-    pub path: PathBuf,
-    pub capacity_bytes: u64,
-    pub zone_size_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,24 +138,22 @@ impl DeploymentProfile {
         validation::validate(self)
     }
 
-    /// Validate the software catalog before node-owned policy and topology effects.
+    /// Validate the software catalog before node-owned policy and topology effects. A profile names
+    /// no topology or media: those tables are unknown fields and fail the decode.
     ///
     /// # Errors
-    /// Rejects preset media/membership and missing or extra service programs.
+    /// Rejects missing or extra service programs.
     pub fn validate_node_catalog(&self) -> Result<(), ProfileError> {
         self.validate()?;
         let expected = ["kv", "diskdb", "diskio", "chunkdb", "chunk-kv", "access", "web"];
-        if !self.nodes.is_empty()
-            || !self.groups.is_empty()
-            || !self.disks.is_empty()
-            || self.services.len() != expected.len()
+        if self.services.len() != expected.len()
             || self
                 .services
                 .iter()
                 .any(|service| !expected.contains(&service.id.as_str()))
         {
             return Err(ProfileError::Invalid(
-                "node profile requires the complete service catalog without preset topology or media".into(),
+                "node profile requires the complete service catalog".into(),
             ));
         }
         Ok(())

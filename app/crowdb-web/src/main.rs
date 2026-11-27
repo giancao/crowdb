@@ -60,7 +60,7 @@ struct ServerConfig {
     bind: String,
     /// Port of the web server.
     port: u16,
-    /// Persistent standalone draft and recovery directory for a node container.
+    /// Directory of the console's `config.json` and of what it keeps for the node's admission and recovery.
     runtime_dir: Option<std::path::PathBuf>,
     /// Directory containing the built console UI.
     ui_root: Option<std::path::PathBuf>,
@@ -109,7 +109,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .join("console")
             .join("default")
     });
-    let mut state = crowdb_web::AppState::open_standalone(directory)?;
+    let mut state = crowdb_web::AppState::open(directory)?;
     if let Some(root) = config.ui_root {
         state.ui_root = std::sync::Arc::new(root);
     }

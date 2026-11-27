@@ -23,11 +23,18 @@ pub(super) async fn accepted(docker: &Docker, cluster: &str, args: &StartArgs) -
                 .cpus
                 .is_some_and(|value| value.to_bits() != previous.cpus.to_bits())
             || args.memory_mib.is_some_and(|value| value != previous.memory_mib)
+            || args
+                .overrides
+                .as_deref()
+                .map(accept_overrides)
+                .transpose()?
+                .is_some_and(|value| Some(value) != previous.overrides)
         {
             return Err(invalid("launch arguments differ from accepted cluster inputs"));
         }
         return Ok(previous);
     }
+    let overrides = args.overrides.as_deref().map(accept_overrides).transpose()?;
     let image = args.image.as_deref().unwrap_or("crowdb-node:dev");
     let metadata = docker.inspect("image", image).await.map_err(|error| {
         invalid(&format!(
@@ -55,9 +62,55 @@ pub(super) async fn accepted(docker: &Docker, cluster: &str, args: &StartArgs) -
             .into(),
         cpus: args.cpus.unwrap_or(1.0),
         memory_mib: args.memory_mib.unwrap_or(1536),
+        overrides,
     };
     record.seal(&state::directory())?;
     Ok(record)
+}
+
+/// Where a node reads the override file of each service kind.
+const OVERRIDES_TARGET: &str = "/opt/crowdb/etc/overrides";
+
+/// The service kinds a node reads an override file for.
+const OVERRIDE_KINDS: [&str; 7] = ["kv", "web", "diskdb", "diskio", "chunkdb", "chunk-kv", "access"];
+
+/// Check a directory of override files before any container carries it, and
+/// return its canonical path. Whether a service accepts the keys of its file
+/// is decided by the node when the service starts.
+fn accept_overrides(directory: &std::path::Path) -> Result<String> {
+    let directory = directory
+        .canonicalize()
+        .map_err(|error| invalid(&format!("overrides directory {}: {error}", directory.display())))?;
+    let entries = std::fs::read_dir(&directory)
+        .map_err(|error| invalid(&format!("overrides directory {}: {error}", directory.display())))?;
+    for entry in entries {
+        let path = entry
+            .map_err(|error| invalid(&format!("overrides directory {}: {error}", directory.display())))?
+            .path();
+        let kind = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".toml"));
+        if !path.is_file() || !kind.is_some_and(|kind| OVERRIDE_KINDS.contains(&kind)) {
+            return Err(invalid(&format!(
+                "overrides directory holds {}: it takes one <kind>.toml for each of {}",
+                path.display(),
+                OVERRIDE_KINDS.join(", ")
+            )));
+        }
+        let text = std::fs::read_to_string(&path)
+            .map_err(|error| invalid(&format!("override file {}: {error}", path.display())))?;
+        text.parse::<toml::Table>().map_err(|error| {
+            invalid(&format!(
+                "override file {} is not valid TOML: {error}",
+                path.display()
+            ))
+        })?;
+    }
+    directory
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| invalid("overrides directory path is not valid UTF-8"))
 }
 
 pub(super) async fn run(docker: &Docker, record: &Launch) -> Result<()> {
@@ -113,6 +166,12 @@ fn arguments(record: &Launch, index: u8) -> Vec<String> {
         "--mount",
         &format!("type=volume,source={volume},target=/opt/crowdb/data"),
     ]));
+    if let Some(directory) = &record.overrides {
+        args.extend(strings(&[
+            "--mount",
+            &format!("type=bind,source={directory},target={OVERRIDES_TARGET},readonly"),
+        ]));
+    }
     let base = record.port_base + u16::from(index - 1) * if record.version < 3 { 10 } else { 1 };
     for ((offset, protocol), internal) in [(0_u16, ""), (1, "S3"), (2, "ICEBERG"), (3, "DATASET")]
         .into_iter()
@@ -166,6 +225,19 @@ pub(super) fn verify(item: &Value, record: &Launch, index: u8) -> Result<()> {
         .iter()
         .filter(|mount| mount["Destination"] == "/opt/crowdb/data")
         .collect();
+    let overrides: Vec<_> = mounts
+        .iter()
+        .filter(|mount| mount["Destination"] == OVERRIDES_TARGET)
+        .collect();
+    let overrides_accepted = match &record.overrides {
+        None => overrides.is_empty(),
+        Some(directory) => {
+            overrides.len() == 1
+                && overrides[0]["Type"] == "bind"
+                && overrides[0]["Source"] == directory.as_str()
+                && overrides[0]["RW"] == false
+        }
+    };
     let nano_cpus = u64::try_from(Duration::from_secs_f64(record.cpus).as_nanos())
         .map_err(|_| invalid("invalid CPU boundary"))?;
     if item["Image"] != record.image_id
@@ -177,9 +249,10 @@ pub(super) fn verify(item: &Value, record: &Launch, index: u8) -> Result<()> {
         || mounted[0]["Type"] != "volume"
         || mounted[0]["RW"] != true
         || mounted[0]["Name"] != record.resource_name("volume", index)
+        || !overrides_accepted
     {
         return Err(invalid(
-            "container image, resources, endpoints or volume differ from accepted inputs",
+            "container image, resources, endpoints, volume or overrides differ from accepted inputs",
         ));
     }
     let environment = item["Config"]["Env"]

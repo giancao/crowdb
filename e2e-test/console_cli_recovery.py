@@ -6,7 +6,7 @@ import json
 import subprocess
 import time
 
-from fixture import request, wait
+from fixture import request
 from console_cli_io_fault import DiskIoOutage
 from console_cli_readiness import OUTAGE_SECONDS, observe_unavailable
 
@@ -86,6 +86,36 @@ def placement_settled(catalog):
             in ("no improving target", "insufficient benefit") for entry in entries))
 
 
+def quiescent_catalog(origin, seconds):
+    """Return the catalog once Chunk-KV placement has stopped changing.
+
+    The balance report covers moves only. A split toward the policy's partition
+    count is planned separately and shows in the catalog only when it publishes,
+    so one settled observation can sit just before a split. Once the same settled
+    generation has held for a cooldown plus two observation validities, every
+    partition was eligible for another transition and none was published.
+    """
+    deadline = time.monotonic() + seconds
+    generation, since, last = None, 0.0, None
+    while time.monotonic() < deadline:
+        try:
+            last = request(origin, "/api/chunk-kv/catalog")
+            now = time.monotonic()
+            if not placement_settled(last):
+                generation = None
+            elif last["generation"] != generation:
+                generation, since = last["generation"], now
+            else:
+                balance = last["balance"]
+                quiet = (int(balance["policy"]["cooldown_ms"]) + 2 * int(balance["valid_for_ms"])) / 1000
+                if now - since >= quiet:
+                    return last
+        except (OSError, ValueError) as error:
+            last, generation = str(error), None
+        time.sleep(1)
+    raise AssertionError(f"terminal writer fault requires quiescent ChunkKV placement: {last}")
+
+
 def terminal_writer_recovery(cluster, cluster_id):
     origin = f"http://{cluster.addresses[0]}:6135"
     inputs = cluster.state()
@@ -93,8 +123,7 @@ def terminal_writer_recovery(cluster, cluster_id):
     cluster.invoke("s3", "bucket", "put", "writer-recovery")
     cluster.invoke("s3", "object", "put", "writer-recovery", "before",
                    "--text", "acknowledged-before-fault")
-    catalog = wait(lambda: request(origin, "/api/chunk-kv/catalog"), placement_settled,
-                   "terminal writer fault requires settled ChunkKV placement", seconds=180)
+    catalog = quiescent_catalog(origin, 900)
     (cluster.artifacts / "placement-before-fault.json").write_text(json.dumps(catalog, indent=2))
     before = request(origin, "/api/servers")
     processes_before = managed_processes(cluster)

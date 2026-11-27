@@ -4,9 +4,7 @@
 //! Transport clients used across the console.
 //!
 //! - `http`: low-level management API on a single `crowdb-paxos-kv-server`.
-//!   Used by `crowdb-web` to fan out per-node primitives.
-//! - `console`: high-level two-tree API on a `crowdb-web`. Used by
-//!   the CLI, which never talks to a `crowdb-paxos-kv-server` directly.
+//!   Used by `crowdb-web` and the CLI to fan out per-node primitives.
 //!
 //! KV data-plane access used to live here too (`rpc::KvClient`,
 //! C6). It's gone: `crowdb-web`'s KV handlers and `crowdb-cli`'s `kv`
@@ -15,7 +13,4 @@
 //! discovery, retry, and connection pooling on top of the same generated
 //! `crowdb_paxos_kv::rpc` types.
 
-pub mod console;
 pub mod http;
-
-pub(crate) use crowdb_paxos_kv_client::mgmt::log_ops_http;

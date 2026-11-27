@@ -81,20 +81,13 @@ pub(crate) async fn http_add_group(
     Path(sid): Path<u64>,
     Json(body): Json<CreateGroupBody>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<ErrorBody>)> {
-    if sid != 0 && !cluster_initialized(&state).await {
+    if sid != 0 && !cluster_initialized(&state) {
         return Err((
             StatusCode::CONFLICT,
             Json(ErrorBody {
                 error: "cluster not initialized; call POST /api/cluster/init first".into(),
             }),
         ));
-    }
-    // Ensure the group-0 leader is available before the sysdata write
-    // inside add_group. Right after a resetAll + cluster init, the
-    // election may still be in progress and op_context would seed a
-    // stale/non-leader endpoint, causing a 5s retry cycle.
-    if sid != 0 {
-        state.refresh_group0_leader(None).await;
     }
     let ctx = state.op_context().await.map_err(|e| err_502(format!("{e}")))?;
     ops::kv_logical::add_group(&ctx, sid, body.group_id, body.replica_id, &body.nodes)

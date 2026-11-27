@@ -22,7 +22,7 @@ interface Strip { strip_sequence: number; chunk_offset: number; capacity: number
 interface Chunk { id_hex: string; chunk_type: number; state: number; modify_ts: string | number; capacity: number; sealed_length: number; strips: Strip[]; acknowledged_cursor: string | number; writer_epoch: string | number; owner?: string }
 interface Placement { disk_id: string; rack_id: string; node_id: string; disk_group_id: string; unit_size: number }
 interface ChunkDetail { chunk: Chunk; layout_validity_ms: number; observed_at_ms: number; placement_observed_at_ms: number; placements: Placement[]; placement_error: string | null }
-interface ChunkPage { chunks: Chunk[]; scanned: number; next: string | null; owners: number; failures: Array<{ owner: string; error: string }>; observed_at_ms: number; scope?: string; node_id?: number; rack_id?: number; group_ids?: number[] }
+interface ChunkPage { chunks: Chunk[]; scanned: number; next: string | null; owners: number; failures: Array<{ owner: string | null; error: string }>; observed_at_ms: number; scope?: string; node_id?: number; rack_id?: number; group_ids?: number[] }
 interface PxgroupItem {
   store_id: number; group_id: number; chunk_id: string; key_hex: string;
   chunk_type?: number | null; state?: number | null; capacity?: number | null;

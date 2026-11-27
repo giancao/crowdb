@@ -72,6 +72,29 @@ fn defaults_close_the_documented_timing_contract() {
 }
 
 #[test]
+fn a_balance_table_that_names_one_key_keeps_the_other_defaults() {
+    let config: ChunkKvServerConfig = toml::from_str("[balance]\ncooldown_ms = 1000\n").unwrap();
+    let expected = BalanceConfig {
+        cooldown_ms: 1000,
+        ..BalanceConfig::default()
+    };
+    assert_eq!(config.balance, expected);
+    assert_eq!(config.balance.target_partitions_per_owner, 4);
+}
+
+#[test]
+fn a_monitor_table_that_names_one_key_keeps_the_other_defaults() {
+    let defaults = ChunkKvServerConfig::default().monitor;
+    let config: ChunkKvServerConfig = toml::from_str("[monitor]\nheartbeat_interval_ms = 500\n").unwrap();
+    assert_eq!(config.monitor.heartbeat_interval_ms, 500);
+    assert_eq!(config.monitor.lease_duration_ms, defaults.lease_duration_ms);
+    assert_eq!(config.monitor.domain, defaults.domain);
+    assert_eq!(config.monitor.failure_policy, defaults.failure_policy);
+    let unchanged: ChunkKvServerConfig = toml::from_str("[balance]\ncooldown_ms = 1000\n").unwrap();
+    assert_eq!(unchanged.monitor, defaults);
+}
+
+#[test]
 fn legacy_balance_config_defaults_to_enabled() {
     let config: BalanceConfig = toml::from_str(
         r"target_partitions_per_owner = 1
