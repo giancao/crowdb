@@ -159,6 +159,9 @@ test('KV binding recommends the least loaded group and initialization creates Gr
     }, { timeout: 10_000, intervals: [100] }).toBe('active');
     await expect(page.getByRole('region', { name: 'Cluster initialization' })).toHaveCount(0);
   });
+  // The page asks for its authority once a second. Its menus act on the
+  // cluster only after it has itself seen the initialization end.
+  await expect(page.locator('.crowdb-console')).toHaveAttribute('data-management', 'authorized');
   const group = await request.get('/api/stores/0/groups/1');
   expect(group.ok(), await group.text()).toBe(true);
   await page.getByRole('complementary', { name: 'Cluster tree sidebar' }).getByRole('button', { name: 'datacenter', exact: true }).click();

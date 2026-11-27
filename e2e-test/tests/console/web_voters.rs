@@ -38,9 +38,10 @@ pub(super) fn kv_root(data: &str, node: usize) -> std::path::PathBuf {
 }
 
 /// How long a group whose members run and reach each other may take to have
-/// a leader. The nodes use the default election settings: a member grants no
-/// vote for 3 s after it heard a leader (the lease), and a round takes a
-/// timeout of 1 to 2 s; three rounds are allowed for.
+/// a leader. The nodes use the election preset of `overrides/kv.toml`: a
+/// member grants no vote for 0.8 s after it heard a leader (the lease), and a
+/// round takes a timeout of 0.3 to 0.6 s. The budget is the ten seconds a
+/// case allows an election, not what one takes.
 pub(super) const ELECTION: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How long Group 0 and then a data group may take to have leaders after

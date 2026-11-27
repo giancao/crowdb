@@ -54,6 +54,9 @@ pub use node::observation::{node_observation_time_for_tests, start_node_observer
 
 #[cfg(feature = "test-util")]
 pub use node::observation::protocol_probe_for_tests;
+
+#[cfg(feature = "test-util")]
+pub use node::auto_join::step_goes_on_at_once_for_tests;
 #[cfg(feature = "test-util")]
 pub use node::observation::s3_protocol_probe_for_tests;
 #[cfg(feature = "test-util")]

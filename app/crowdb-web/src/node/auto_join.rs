@@ -184,6 +184,16 @@ pub(crate) async fn update(
     status(State(state.clone())).await
 }
 
+/// Whether the step that reported `observation` is followed by the next one
+/// without the pause between steps.
+#[cfg(feature = "test-util")]
+pub fn step_goes_on_at_once_for_tests(
+    observation: &serde_json::Value,
+    admitted: &mut std::collections::BTreeSet<u64>,
+) -> bool {
+    runner::admitted_for_formation(observation, admitted)
+}
+
 /// Keep policy execution independent of browser connections. The monitor owns
 /// any initialization already accepted when this worker stops.
 pub(crate) fn start(state: AppState) -> tokio::task::JoinHandle<()> {

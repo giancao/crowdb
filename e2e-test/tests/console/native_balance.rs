@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! Slow acceptance of the persisted production balance policy and real data.
+//! Acceptance of the persisted count balance policy on real data.
 
 use super::native_context::TestNativeContext;
 use crowdb_chunk_kv_client::{
@@ -32,17 +32,17 @@ pub(super) async fn settle(context: &TestNativeContext) {
     )
     .unwrap();
     let phase = Instant::now();
-    eprintln!("[PHASE] native production balance seed started: 512 records");
+    eprintln!("[PHASE] native count balance seed started: 512 records");
     seed_values(&client).await;
     eprintln!(
-        "[PHASE] native production balance seed completed: phase_ms={}, total_ms={}",
+        "[PHASE] native count balance seed completed: phase_ms={}, total_ms={}",
         phase.elapsed().as_millis(),
         started.elapsed().as_millis()
     );
     let phase = Instant::now();
     let catalog = wait_balanced(&source, &registry, &kv, phase).await;
     eprintln!(
-        "[PHASE] native production balance converged: phase_ms={}, total_ms={}, partitions={}, owners={}",
+        "[PHASE] native count balance converged: phase_ms={}, total_ms={}, partitions={}, owners={}",
         phase.elapsed().as_millis(),
         started.elapsed().as_millis(),
         catalog.entries().len(),
@@ -51,7 +51,7 @@ pub(super) async fn settle(context: &TestNativeContext) {
     let phase = Instant::now();
     verify_values(&client).await;
     eprintln!(
-        "[PHASE] native production balance verified 512 records: phase_ms={}, total_ms={}",
+        "[PHASE] native count balance verified 512 records: phase_ms={}, total_ms={}",
         phase.elapsed().as_millis(),
         started.elapsed().as_millis()
     );
@@ -64,11 +64,17 @@ pub(super) async fn settle_existing(context: &TestNativeContext) {
     loop {
         interval.tick().await;
         let catalog = load(&source).await;
-        if catalog.entries().iter().all(|entry| {
-            entry.state == ChunkKvRangeCatalogPartitionState::Serving
-                && entry.transition_id.is_none()
-                && entry.artifact.tail_overlay.is_none()
-        }) && placement_ready(&context.kv, catalog.generation()).await
+        // Below the count the policy asks for, the next split is only a matter of time.
+        let complete = placement_observation(&context.kv)
+            .await
+            .is_some_and(|observation| catalog.entries().len() >= target_count(&observation));
+        if complete
+            && catalog.entries().iter().all(|entry| {
+                entry.state == ChunkKvRangeCatalogPartitionState::Serving
+                    && entry.transition_id.is_none()
+                    && entry.artifact.tail_overlay.is_none()
+            })
+            && placement_ready(&context.kv, catalog.generation()).await
         {
             eprintln!(
                 "[PHASE] native fixture placement settled in {:?}",
@@ -77,7 +83,7 @@ pub(super) async fn settle_existing(context: &TestNativeContext) {
             return;
         }
         assert!(
-            started.elapsed() < Duration::from_secs(40),
+            started.elapsed() < Duration::from_secs(90),
             "native fixture's normal placement did not settle"
         );
     }
@@ -173,7 +179,7 @@ async fn wait_balanced(
         }
         if report.elapsed() >= Duration::from_secs(30) {
             eprintln!(
-                "[PHASE] native production balance {}s: counts={counts:?}, bytes={:?}",
+                "[PHASE] native count balance {}s: counts={counts:?}, bytes={:?}",
                 started.elapsed().as_secs(),
                 observations
                     .iter()
@@ -183,7 +189,9 @@ async fn wait_balanced(
             report = Instant::now();
         }
         if counts.len() == 3
-            && catalog.entries().len() >= 12
+            && placement
+                .as_ref()
+                .is_some_and(|observation| catalog.entries().len() >= target_count(observation))
             && placement_ready(kv, catalog.generation()).await
             && catalog.entries().iter().all(|entry| {
                 entry.state == ChunkKvRangeCatalogPartitionState::Serving
@@ -194,11 +202,18 @@ async fn wait_balanced(
             return catalog;
         }
         assert!(
-            started.elapsed() < Duration::from_secs(10 * 60),
+            started.elapsed() < Duration::from_secs(5 * 60),
             "normal count-based placement did not converge: {counts:?}"
         );
         previous = Some(catalog);
     }
+}
+
+/// The partitions the count balance ends at: the share the published
+/// policy gives every owner. Splits toward it are planned apart from the
+/// moves the balance report covers.
+fn target_count(observation: &BalanceObservation) -> usize {
+    observation.owners.len() * observation.policy.target_partitions_per_owner as usize
 }
 
 async fn placement_ready(kv: &crowdb_paxos_kv_client::PaxosKvClient, generation: u64) -> bool {

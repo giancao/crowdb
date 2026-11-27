@@ -15,7 +15,9 @@ mod journal;
 
 #[derive(Default)]
 pub(super) struct NodeSetup {
-    task: Option<tokio::task::JoinHandle<Result<()>>>,
+    task: Option<tokio::task::JoinHandle<Result<bool>>>,
+    /// How the last pass ended, until `tick` acts on it.
+    ended: Option<std::result::Result<Result<bool>, tokio::task::JoinError>>,
     next: Option<Instant>,
 }
 
@@ -67,18 +69,47 @@ impl NodeSetup {
         Ok(())
     }
 
+    /// Resolves when the running pass has ended, so that the monitor acts
+    /// on it without waiting for its periodic tick. Pending while no pass
+    /// runs.
+    pub(super) async fn pass_ended(&mut self) {
+        let Some(task) = self.task.as_mut() else {
+            return std::future::pending().await;
+        };
+        let outcome = task.await;
+        self.task = None;
+        self.ended = Some(outcome);
+    }
+
+    /// Whether the pass that just ended moved a step, and so may have
+    /// published a service intent for the monitor to start.
+    pub(super) fn advanced(&self) -> bool {
+        matches!(self.ended, Some(Ok(Ok(true))))
+    }
+
     pub(super) async fn tick(&mut self, profile: &crate::DeploymentProfile) -> Result<()> {
         if self
             .task
             .as_ref()
             .is_some_and(tokio::task::JoinHandle::is_finished)
         {
-            match self.task.take().expect("finished setup task").await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => eprintln!("node setup deferred: {error}"),
-                Err(error) => eprintln!("node setup worker failed: {error}"),
-            }
-            self.next = Some(Instant::now() + Duration::from_secs(1));
+            self.ended = Some(self.task.take().expect("finished setup task").await);
+        }
+        if let Some(outcome) = self.ended.take() {
+            let advanced = match outcome {
+                Ok(Ok(advanced)) => advanced,
+                Ok(Err(error)) => {
+                    eprintln!("node setup deferred: {error}");
+                    false
+                }
+                Err(error) => {
+                    eprintln!("node setup worker failed: {error}");
+                    false
+                }
+            };
+            // A pass that moved a step is followed at once; one that waits
+            // for something, or failed, is tried again after a second.
+            self.next = (!advanced).then(|| Instant::now() + Duration::from_secs(1));
         }
         if self.task.is_some() || self.next.is_some_and(|next| Instant::now() < next) {
             return Ok(());
@@ -143,6 +174,13 @@ impl NodeSetupForTests {
     /// # Errors
     /// Propagates the same background pass and journal errors as production.
     pub async fn advance_for_tests(profile: crate::DeploymentProfile) -> Result<()> {
+        Self::pass_for_tests(profile).await.map(|_| ())
+    }
+
+    /// One background pass, reporting whether it moved a step.
+    /// # Errors
+    /// Propagates the same background pass and journal errors as production.
+    pub async fn pass_for_tests(profile: crate::DeploymentProfile) -> Result<bool> {
         let state = journal::read(&profile.paths.data_root)?.ok_or("setup not accepted")?;
         execution::run(profile, state).await
     }

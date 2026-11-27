@@ -188,7 +188,9 @@ DEPLOYMENT_CASES = (
     Case("deployment.reference", "deployment::reference::direct_docker_three_nodes", oci_reference="docker-three", oci_address_recovery=True),
     Case("deployment.reference", "deployment::reference::compose_one_node", oci_reference="compose-one"),
     Case("deployment.reference", "deployment::reference::compose_three_nodes", oci_reference="compose-three"),
-    Case("deployment.balance", "deployment::balance::single_node_preserves_default_chunk_kv_balance_policy", service_selection=("kv", "diskdb", "diskio", "chunkdb", "chunk-kv", "access", "web")),
+    # The published policy is compared with the defaults of the product, so this Chunk-KV carries no test override.
+    Case("deployment.balance", "deployment::balance::single_node_preserves_default_chunk_kv_balance_policy", service_selection=("kv", "diskdb", "diskio", "chunkdb", "chunk-kv", "access", "web"),
+         service_overrides=(("chunk-kv", None),)),
     Case("deployment.listeners", "deployment::listeners::fixed_s3_listener_recovers_after_explicit_termination", service_selection=("kv", "diskdb", "diskio", "chunkdb", "chunk-kv", "access", "web")),
     Case("deployment.listeners", "deployment::listeners::fixed_iceberg_listener_recovers_after_explicit_termination", service_selection=("kv", "diskdb", "diskio", "chunkdb", "chunk-kv", "access", "web")),
     Case("deployment.browser", "deployment::browser::release_ui_preserves_domains_and_live_authority", service_selection=("kv", "diskdb", "diskio", "chunkdb", "chunk-kv", "access", "web")),
@@ -409,7 +411,9 @@ CONSOLE_OPERATION_CASES = (
     Case("console.native.browser.diskdb", "console::browser_lifecycle::diskdb_and_kv_independence", native_browser="full deploy flow: deploy diskdb via UI, restart, stop, delete via context menu", native_observations=True),
     Case("console.native.browser.crud", "console::browser_capacity::mounted_crud_and_owner_binding", native_browser="native capacity: disk-group CRUD and explicit owner binding use mounted storage", native_spare_disk_gib=4096),
     Case("console.native.browser.shell", "console::browser_shell::defaults_and_tree", native_browser="shell defaults and tree interactions distinguish live and stopped release nodes", native_disk_gib=(80, 8, 8, 8), native_zone_gib=(1, 1, 1, 1)),
-    Case("console.native.browser.transition", "console::native_browser::production_split_and_transfer_journals", native_client=True, native_disk_gib=(256, 256, 256), client_timeout=1020),
+    # Four partitions an owner make eleven splits, which the browser watches for one whose overlay it can show.
+    Case("console.native.browser.transition", "console::native_browser::split_and_transfer_journals", native_client=True, native_disk_gib=(256, 256, 256), client_timeout=360,
+         service_overrides=(("chunk-kv", "[balance]\ntarget_partitions_per_owner = 4\n"),)),
     Case("console.native.browser.lifecycle", "console::native_browser::auxiliary_process_menus", native_client=True, client_timeout=360),
     Case("console.native.browser.defaults", "console::native_browser::auxiliary_dialog_defaults", native_client=True, client_timeout=360),
     Case("console.native.browser.storage-windows", "console::native_browser::storage_windows_and_access_recovery", native_client=True, native_disk_gib=(80, 256, 256), client_timeout=360),
@@ -469,9 +473,9 @@ CONSOLE_OPERATION_CASES = (
     Case("console.web.wal", "console::web_reconfiguration::a_member_whose_node_stopped_is_removed_and_the_group_gets_another", stores=(0, 0, 0, 0), client_timeout=300, preserve_network=True),
     Case("console.web.wal", "console::web_reconfiguration::a_change_that_waits_for_a_frozen_node_is_completed_without_it", stores=(0, 0, 0, 0), client_timeout=300),
     Case("console.web.wal", "console::web_replicas::replica_add_remove_wires_peers_bidirectionally", stores=(0, 0)),
+    Case("console.web.wal", "console::web_kv_service::deleting_a_kv_server_deletes_its_replicas_within_what_their_groups_tolerate", stores=(0, 0, 0), client_timeout=300),
     Case("console.web.wal", "console::web_replicas::damaged_replica_is_reported_and_replaced", stores=(0, 0, 0), client_timeout=300),
     Case("console.web.wal", "console::web_replicas::damaged_replica_is_replaced_while_the_group_is_written", stores=(0, 0, 0), client_timeout=300),
-    Case("console.web.wal", "console::web_kv_service::deleting_a_kv_server_deletes_its_replicas_within_what_their_groups_tolerate", stores=(0, 0, 0), client_timeout=300),
     Case("console.web.wal", "console::web_replicas::damaged_replica_is_deleted_and_a_replica_added_back", stores=(0, 0, 0), client_timeout=300),
     Case("console.web.wal", "console::web_replicas::add_replica_finishes_a_replacement_stopped_after_its_first_step", stores=(0, 0, 0), client_timeout=300),
     Case("console.web.wal", "console::web_replicas::add_replica_completes_while_the_group_is_written", stores=(0, 0, 0), client_timeout=300),
@@ -668,7 +672,8 @@ def allocate_cluster(case, image, artifacts, bundle, data_root):
     if case.cli_replay:
         if case.cli_replay in ("attachment", "observation", "hardware", "logical", "data", "disk"):
             return CliAttachedCluster(image, artifacts, bundle, data_root=data_root)
-        return CliContainerCluster(image, artifacts, bundle, checkpoint=case.cli_replay, data_root=data_root)
+        return CliContainerCluster(image, artifacts, bundle, checkpoint=case.cli_replay, data_root=data_root,
+                                   service_overrides=case.service_overrides)
     if case.shell_browser:
         return ShellBrowserCluster(image, artifacts, bundle, spare=case.spare_node,
                                    stage=case.node_stage, data_root=data_root)
@@ -735,7 +740,8 @@ def allocate_cluster(case, image, artifacts, bundle, data_root):
     if case.chunkdb_server:
         return ChunkdbCluster(image, artifacts, bundle, data_root=data_root)
     if case.scope.startswith("deployment."):
-        return ManagedCluster(image, artifacts, services=case.service_selection or ("kv",), data_root=data_root)
+        return ManagedCluster(image, artifacts, services=case.service_selection or ("kv",), data_root=data_root,
+                              service_overrides=case.service_overrides)
     if case.diskio_backend == "semantic":
         return DiskioSemanticCluster(image, artifacts, bundle, data_root=data_root)
     if case.diskio_backend:

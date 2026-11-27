@@ -411,7 +411,7 @@ function AppContent({ apiPrefix = '/api', modules, onEvent }: CrowdbConsoleProps
   }
 
   return (
-    <div className="tw-min-h-screen tw-bg-bg tw-text-text crowdb-console">
+    <div className="tw-min-h-screen tw-bg-bg tw-text-text crowdb-console" data-management={managementAuthorized ? 'authorized' : draftEditable ? 'draft' : 'readonly'}>
       <Header
         datasetEnabled={modules?.dataset !== false}
         clusterHealth={clusterHealth}

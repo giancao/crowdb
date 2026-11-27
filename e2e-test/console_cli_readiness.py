@@ -1,6 +1,6 @@
 # Copyright 2026-present Gian <crow.db@outlook.com>
 # Licensed under the Apache License, Version 2.0.
-"""Continuous negative readiness evidence during the original DiskIO outage."""
+"""Continuous negative readiness evidence during the DiskIO outage."""
 
 import json
 from pathlib import Path
@@ -8,8 +8,8 @@ import sys
 import time
 
 
-OUTAGE_SECONDS = 40
-OBSERVATION_SECONDS = 8
+# What the outage may take to be exercised and observed; no step waits it out.
+BUDGET_SECONDS = 60
 
 
 def check_unavailable(values, endpoints):
@@ -59,33 +59,56 @@ def check_progress(history, endpoints):
         assert len(generations) >= 3, ("Sampler did not advance twice", endpoint, history)
 
 
-def observe_unavailable(artifacts, snapshot, endpoints):
-    started = time.monotonic()
-    deadline = started + OUTAGE_SECONDS
-    time.sleep(OUTAGE_SECONDS - OBSERVATION_SECONDS)
-    history = []
-    failure = None
+def unavailable(values, endpoints):
     try:
-        while True:
+        check_unavailable(values, endpoints)
+    except (AssertionError, AttributeError, KeyError, TypeError):
+        return False
+    return True
+
+
+def advanced_twice(history, endpoints):
+    return all(len({sample["responses"][endpoint]["observation"]["generation"] for sample in history}) >= 3
+               for endpoint in range(endpoints))
+
+
+def observe_unavailable(artifacts, snapshot, endpoints, exercised):
+    """Hold the outage until its fault was exercised and readiness stayed negative.
+
+    The outage has to last until `exercised()` reports the outcome the fault
+    exists for. The record starts with the first sample taken after that in
+    which every endpoint is unavailable; from there every sample must be,
+    until the sampler of each endpoint has advanced twice.
+    """
+    started = time.monotonic()
+    deadline = started + BUDGET_SECONDS
+    history, before, exercised_after, failure = [], None, None, None
+    try:
+        while not (history and advanced_twice(history, endpoints)):
+            if exercised_after is None and exercised():
+                exercised_after = time.monotonic() - started
             sample = {"started_at_unix_ms": time.time_ns() // 1_000_000,
                       "elapsed_seconds": time.monotonic() - started,
                       "responses": snapshot()}
             sample["finished_at_unix_ms"] = time.time_ns() // 1_000_000
-            history.append(sample)
-            check_unavailable(sample["responses"], endpoints)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            time.sleep(min(0.25, remaining))
+            if history or (exercised_after is not None and unavailable(sample["responses"], endpoints)):
+                history.append(sample)
+                check_unavailable(sample["responses"], endpoints)
+            else:
+                before = sample
+            assert time.monotonic() < deadline, (
+                "The outage did not show its fault and two sampler advances within its budget",
+                exercised_after, history[-1] if history else before)
+            time.sleep(0.25)
         check_progress(history, endpoints)
     except BaseException as error:
         failure = repr(error)
         raise
     finally:
-        report = {"outage_seconds": OUTAGE_SECONDS,
-                  "observation_seconds": OBSERVATION_SECONDS,
+        report = {"budget_seconds": BUDGET_SECONDS,
+                  "exercised_after_seconds": exercised_after,
                   "elapsed_seconds": time.monotonic() - started,
-                  "failure": failure, "samples": history}
+                  "failure": failure, "last_sample_before_the_record": before, "samples": history}
         try:
             (Path(artifacts) / "access-health-paused-history.json").write_text(
                 json.dumps(report, indent=2))

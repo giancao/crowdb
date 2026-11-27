@@ -74,7 +74,7 @@ async fn journal_identity_and_owner_recovery() {
 }
 
 #[tokio::test]
-#[ignore = "requires normal storage, production balance and an installed host browser"]
+#[ignore = "requires normal storage, a finished count balance and an installed host browser"]
 async fn page_layout_and_iceberg_inspection() {
     let context = TestNativeContext::connect().await;
     super::native_storage::start(&context).await;
@@ -150,10 +150,10 @@ async fn auxiliary_dialog_defaults() {
 }
 
 #[tokio::test]
-#[ignore = "requires production count balancing and an actual split overlay browser"]
-async fn production_split_and_transfer_journals() {
+#[ignore = "requires a count balance that is still splitting and an actual split overlay browser"]
+async fn split_and_transfer_journals() {
     let context = TestNativeContext::connect().await;
-    super::native_storage::start(&context).await;
+    super::native_storage::start_unsettled(&context).await;
     let ((), browser) = tokio::join!(
         super::native_balance::settle(&context),
         crate::common::control::native_transition(),

@@ -32,9 +32,46 @@ impl TestKvCluster {
             .unwrap();
         let leader = usize::try_from(group["leader_id"].as_u64().unwrap()).unwrap();
         assert!((1..=3).contains(&leader));
+        let leader = Self::agreed_leader(&mgmt_endpoints, leader).await;
         Self {
             group0_leader_endpoint: format!("{}:7001", addresses[leader - 1]),
             mgmt_endpoints,
+        }
+    }
+
+    /// The leader of Group 0 once every voter reports it ready under the
+    /// same leader and term. One voter that names a leader may be ahead of
+    /// an election the others have not finished.
+    async fn agreed_leader(mgmt_endpoints: &[String], first: usize) -> usize {
+        let http = crate::common::management::client();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut seen = Vec::new();
+        loop {
+            seen.clear();
+            for origin in mgmt_endpoints {
+                let reply = http
+                    .get(format!("{origin}/stores/0/groups/0/ready"))
+                    .send()
+                    .await
+                    .unwrap();
+                let ready: serde_json::Value = reply.json().await.unwrap();
+                seen.push((
+                    ready["ready"] == true,
+                    ready["leader_id"].as_u64(),
+                    ready["term"].as_u64(),
+                ));
+            }
+            if seen.iter().all(|voter| voter.0 && *voter == seen[0]) {
+                return seen[0]
+                    .1
+                    .and_then(|leader| usize::try_from(leader).ok())
+                    .unwrap_or(first);
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Group 0 voters do not agree on a ready leader: {seen:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     }
 

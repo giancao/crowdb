@@ -1,7 +1,11 @@
-# Test timing for a KV server started by a node monitor, which passes this
-# file as its configuration. The TTL exceeds the heartbeat interval plus the
-# one-second retry plus the five seconds Group 0 takes to elect a leader with
-# the default election settings.
+# Test timing for a KV server started by a node monitor, merged into the
+# configuration the monitor generates. The `e2e` election preset elects in
+# 300 to 600 ms on a 100 ms heartbeat with an 800 ms lease, where production
+# takes one to two seconds on a three-second lease: a leader change or a
+# membership step that waits out the lease takes about a second here. The
+# TTL exceeds the heartbeat interval plus the one-second retry plus that.
+election_profile = "e2e"
+
 [server]
 keepalive_interval_secs = 2
 keepalive_ttl_secs = 10

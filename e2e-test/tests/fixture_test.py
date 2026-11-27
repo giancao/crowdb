@@ -7,6 +7,7 @@ import io
 import json
 import tempfile
 import subprocess
+import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -14,7 +15,7 @@ from unittest.mock import patch
 from fixture import LABEL, Cluster, redact, docker
 from kv_node import arguments as kv_arguments
 from run import capacity
-from allocation import OVERRIDES, OVERRIDES_TARGET, start_node
+from allocation import OVERRIDES, OVERRIDES_TARGET, merged, start_node, toml_text
 
 
 class Daemon:
@@ -93,13 +94,37 @@ class FixtureTest(unittest.TestCase):
 
             self.assertEqual(mounted(Cluster("image", directory)),
                              f"type=bind,source={OVERRIDES},target={OVERRIDES_TARGET},readonly")
-            text = "[storage]\nstream_chunk_capacity_bytes = 1048576\n"
+            text = "[storage]\nstream_chunk_capacity_bytes = 1048576\n[balance]\ntarget_partitions_per_owner = 4\n"
             cluster = Cluster("image", directory, service_overrides=(("chunk-kv", text),))
             source = cluster.artifacts / "overrides"
             self.assertEqual(mounted(cluster), f"type=bind,source={source},target={OVERRIDES_TARGET},readonly")
-            self.assertEqual((source / "chunk-kv.toml").read_text(), text)
-            self.assertEqual({path.name: path.read_text() for path in source.iterdir() if path.name != "chunk-kv.toml"},
-                             {path.name: path.read_text() for path in OVERRIDES.iterdir()})
+            # The case's keys are laid over the file of its kind: it keeps the test timing it does not name.
+            shared = tomllib.loads((OVERRIDES / "chunk-kv.toml").read_text())
+            carried = tomllib.loads((source / "chunk-kv.toml").read_text())
+            self.assertEqual(carried["storage"],
+                             {**shared.get("storage", {}), "stream_chunk_capacity_bytes": 1048576})
+            self.assertEqual(carried["balance"], {**shared["balance"], "target_partitions_per_owner": 4})
+            self.assertEqual({key: value for key, value in carried.items() if key not in ("storage", "balance")},
+                             {key: value for key, value in shared.items() if key not in ("storage", "balance")})
+            # The other kinds are carried as they are.
+            others = lambda directory: {path.name: path.read_text() for path in directory.iterdir()
+                                        if path.name != "chunk-kv.toml"}
+            self.assertEqual(others(source), others(OVERRIDES))
+            # A case about the defaults of the product carries no file for that kind.
+            plain = Cluster("image", directory, service_overrides=(("chunk-kv", None),))
+            mounted(plain)
+            self.assertFalse((plain.artifacts / "overrides" / "chunk-kv.toml").exists())
+            self.assertEqual(others(plain.artifacts / "overrides"), others(OVERRIDES))
+
+    def test_an_override_table_is_written_back_as_the_toml_it_was_read_from(self):
+        table = {"catalog_refresh_interval_ms": 1000, "name": "a \"quoted\" value", "enabled": True,
+                 "ports": [1, 2], "storage": {"stream_chunk_capacity_bytes": 1048576},
+                 "outer": {"inner": {"key": 1.5}}}
+        self.assertEqual(tomllib.loads(toml_text(table)), table)
+        self.assertEqual(merged({"a": {"b": 1, "c": 2}, "d": 3}, {"a": {"c": 4}, "e": {"f": 5}}),
+                         {"a": {"b": 1, "c": 4}, "d": 3, "e": {"f": 5}})
+        with self.assertRaisesRegex(ValueError, "nested array"):
+            toml_text({"servers": [{"host": "a"}]})
 
     def test_a_direct_kv_node_takes_its_tunables_from_the_configuration_of_its_case(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -68,41 +68,72 @@ class UnavailableProgressTest(unittest.TestCase):
         with self.assertRaises(AssertionError):
             check_progress(history, 3)
 
-    def test_observation_uses_the_last_eight_seconds_of_the_original_outage(self):
+    def observe(self, snapshot, exercised, endpoints=3):
+        """Run the observation on a clock that only its own sleeps and samples move."""
         clock = [0.0]
-        calls = []
 
         def sleep(seconds):
             clock[0] += seconds
 
-        def snapshot():
-            calls.append(clock[0])
-            generation = int(clock[0] // 2) + 1
+        def sample():
             clock[0] += 0.1
-            return [failed(generation, generation * 2000) for _ in range(3)]
+            return snapshot(clock[0])
 
         with tempfile.TemporaryDirectory() as directory, \
                 patch("console_cli_readiness.time.monotonic", side_effect=lambda: clock[0]), \
                 patch("console_cli_readiness.time.sleep", side_effect=sleep):
-            observe_unavailable(directory, snapshot, 3)
-            report = json.loads((Path(directory) / "access-health-paused-history.json").read_text())
-        self.assertEqual(calls[0], 32)
-        self.assertLessEqual(calls[-1], 40)
-        self.assertAlmostEqual(clock[0], 40.1)
-        self.assertIsNone(report["failure"])
-        self.assertEqual(len(report["samples"]), len(calls))
-
-    def test_failed_sample_is_retained_and_not_retried_until_it_passes(self):
-        with tempfile.TemporaryDirectory() as directory, \
-                patch("console_cli_readiness.time.sleep"), \
-                self.assertRaises(AssertionError):
             try:
-                observe_unavailable(directory, lambda: [{"error": "unreachable"}], 1)
+                observe_unavailable(directory, sample, endpoints, lambda: exercised(clock[0]))
             finally:
-                report = json.loads((Path(directory) / "access-health-paused-history.json").read_text())
-                self.assertEqual(len(report["samples"]), 1)
-                self.assertEqual(report["samples"][0]["responses"], [{"error": "unreachable"}])
-                self.assertIsNotNone(report["failure"])
+                self.report = json.loads((Path(directory) / "access-health-paused-history.json").read_text())
+        return clock[0]
+
+    def test_the_record_starts_once_the_fault_was_exercised_and_ends_at_two_sampler_advances(self):
+        def snapshot(now):
+            generation = int(now // 2) + 1
+            return [failed(generation, generation * 2000) for _ in range(3)]
+
+        ended = self.observe(snapshot, lambda now: now >= 17)
+        samples = self.report["samples"]
+        self.assertIsNone(self.report["failure"])
+        self.assertGreaterEqual(self.report["exercised_after_seconds"], 17)
+        self.assertGreaterEqual(samples[0]["elapsed_seconds"], 17)
+        generations = {sample["responses"][0]["observation"]["generation"] for sample in samples}
+        self.assertEqual(len(generations), 3)
+        # Two sampler periods after the fault showed, not a fixed outage length.
+        self.assertLess(ended, 17 + 3 * 2)
+
+    def test_a_ready_endpoint_before_the_record_delays_it_and_fails_inside_it(self):
+        def recovering(now):
+            generation = int(now // 2) + 1
+            value = failed(generation, generation * 2000)
+            return [dict(value, ready=True) if now < 4 else value]
+
+        self.observe(recovering, lambda now: True, endpoints=1)
+        self.assertGreaterEqual(self.report["samples"][0]["elapsed_seconds"], 4)
+        self.assertTrue(self.report["last_sample_before_the_record"]["responses"][0]["ready"])
+
+        def relapsing(now):
+            generation = int(now // 2) + 1
+            value = failed(generation, generation * 2000)
+            return [dict(value, ready=True) if now >= 1 else value]
+
+        with self.assertRaises(AssertionError):
+            self.observe(relapsing, lambda now: True, endpoints=1)
+        self.assertTrue(self.report["samples"][-1]["responses"][0]["ready"])
+        self.assertIsNotNone(self.report["failure"])
+
+    def test_an_outage_whose_fault_never_shows_ends_at_its_budget(self):
+        with self.assertRaisesRegex(AssertionError, "did not show its fault"):
+            self.observe(lambda now: [failed()], lambda now: False, endpoints=1)
+        self.assertEqual(self.report["samples"], [])
+        self.assertIsNone(self.report["exercised_after_seconds"])
+        self.assertIsNotNone(self.report["failure"])
+
+    def test_a_stalled_sampler_ends_the_record_at_its_budget(self):
+        with self.assertRaisesRegex(AssertionError, "did not show its fault and two sampler advances"):
+            self.observe(lambda now: [failed()], lambda now: True, endpoints=1)
+        self.assertGreater(len(self.report["samples"]), 1)
 
 
 if __name__ == "__main__":

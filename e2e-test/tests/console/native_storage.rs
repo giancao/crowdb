@@ -12,7 +12,17 @@ use std::{collections::BTreeSet, time::Duration};
 
 mod media;
 
+/// The whole stack on three nodes with the Chunk-KV count balance finished:
+/// no split or move is left that could change the catalog under a client or
+/// keep an owner from being ready while a case restarts a service.
 pub(super) async fn start(context: &TestNativeContext) {
+    start_unsettled(context).await;
+    super::native_balance::settle_existing(context).await;
+}
+
+/// The whole stack while the count balance still splits and moves, for the
+/// case that watches it.
+pub(super) async fn start_unsettled(context: &TestNativeContext) {
     start_through(context, "access-server").await;
 }
 

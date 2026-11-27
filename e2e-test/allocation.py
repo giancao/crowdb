@@ -5,6 +5,7 @@
 import ipaddress
 import json
 import shutil
+import tomllib
 import uuid
 from pathlib import Path
 
@@ -15,7 +16,40 @@ OVERRIDES = Path(__file__).resolve().parent / "overrides"
 OVERRIDES_TARGET = "/opt/crowdb/etc/overrides"
 
 
+def merged(base, extra):
+    """`extra` laid over `base`, table by table."""
+    result = dict(base)
+    for key, value in extra.items():
+        both = isinstance(value, dict) and isinstance(result.get(key), dict)
+        result[key] = merged(result[key], value) if both else value
+    return result
+
+
+def toml_text(table, path=()):
+    """A table of scalars, arrays of scalars and tables, written as TOML."""
+    lines = []
+    for key, value in table.items():
+        if isinstance(value, dict):
+            continue
+        if isinstance(value, list) and any(isinstance(item, (dict, list)) for item in value):
+            raise ValueError(f"override key {'.'.join((*path, key))} holds a nested array")
+        lines.append(f"{key} = {json.dumps(value)}")
+    if path and lines:
+        lines.insert(0, "[" + ".".join(path) + "]")
+    for key, value in table.items():
+        if isinstance(value, dict):
+            lines.append(toml_text(value, (*path, key)).rstrip("\n"))
+    return "\n".join(line for line in lines if line) + "\n"
+
+
 def overrides(cluster):
+    """The directory of override files the nodes of `cluster` carry.
+
+    Every node takes the test timing of `OVERRIDES`. What a case names for a
+    kind of service is laid over the file of that kind, so the case states
+    only where it differs from the other cases. A kind a case maps to `None`
+    carries no file: the case is about the defaults of the product.
+    """
     extra = getattr(cluster, "service_overrides", ())
     if not extra:
         return OVERRIDES
@@ -23,7 +57,12 @@ def overrides(cluster):
     if not directory.exists():
         shutil.copytree(OVERRIDES, directory)
         for kind, text in extra:
-            (directory / f"{kind}.toml").write_text(text)
+            path = directory / f"{kind}.toml"
+            if text is None:
+                path.unlink(missing_ok=True)
+                continue
+            shared = tomllib.loads(path.read_text()) if path.exists() else {}
+            path.write_text(toml_text(merged(shared, tomllib.loads(text))))
     return directory
 
 

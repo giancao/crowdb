@@ -27,7 +27,7 @@ class CiPartitionsTest(unittest.TestCase):
 
     def test_expensive_cases_have_independent_owners(self):
         for partition, domain, name in (
-            ("console-transition", "console", "console::native_browser::production_split_and_transfer_journals"),
+            ("console-transition", "console", "console::native_browser::split_and_transfer_journals"),
             ("console-inspection", "console", "console::native_browser::page_layout_and_iceberg_inspection"),
             ("iceberg-grace", "iceberg", "access_iceberg::rust_retired::official_rust_client_rejects_retired_native_catalog_after_full_grace"),
             ("iceberg-gc-convergence", "iceberg", "access_iceberg::gc::convergence::expired_inline_backlog_completes_with_foreground_progress"),

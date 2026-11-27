@@ -26,7 +26,7 @@ NATIVE_DATA_SCOPES = frozenset({
 
 def partition_for(case):
     if case.scope.startswith("console."):
-        if case.name == "console::native_browser::production_split_and_transfer_journals":
+        if case.name == "console::native_browser::split_and_transfer_journals":
             return "console-transition"
         if case.name == "console::native_browser::page_layout_and_iceberg_inspection":
             return "console-inspection"

@@ -31,6 +31,7 @@ pub enum ProcessError {
 
 struct ManagedProcess {
     spawn_pid: u32,
+    started: std::time::Instant,
     child: Child,
     logger: JoinHandle<io::Result<()>>,
 }
@@ -113,6 +114,7 @@ impl ProcessManager {
             service.id.clone(),
             ManagedProcess {
                 spawn_pid: pid,
+                started: std::time::Instant::now(),
                 child,
                 logger,
             },
@@ -141,6 +143,12 @@ impl ProcessManager {
     #[must_use]
     pub fn owns(&self, id: &str) -> bool {
         self.processes.contains_key(id)
+    }
+
+    /// How long ago this monitor launched the owned process of `id`.
+    #[must_use]
+    pub fn running_for(&self, id: &str) -> Option<Duration> {
+        self.processes.get(id).map(|process| process.started.elapsed())
     }
 
     /// Observe live children in this monitor's process namespace.

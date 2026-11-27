@@ -914,6 +914,8 @@ impl PxLearner {
         self.finish_apply_entry(slot, payload, started).await
     }
 
+    // The receiver is only read by the apply gate of the test hooks.
+    #[cfg_attr(not(feature = "test-util"), allow(clippy::unused_self))]
     pub(crate) fn start_admitted_apply(
         &self,
         slot: SlotIndex,

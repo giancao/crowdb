@@ -235,9 +235,9 @@ class NativeConsoleCluster(BrowserClient, Cluster):
                     assert node.get("pids.events") == "max 0", f"{name} exhausted its PID budget: {node}"
                     assert not node.get("OOMKilled", False), f"{name} was OOM killed: {node}"
                 return {"passed": True}
-            if self.case_name == "console::native_browser::production_split_and_transfer_journals":
-                self.browser_timeout = 12 * 60
-                self.browser("native diagnostics: production split displays actual inherited and current journals",
+            if self.case_name == "console::native_browser::split_and_transfer_journals":
+                self.browser_timeout = 180
+                self.browser("native diagnostics: a split displays actual inherited and current journals",
                     config="native.config.ts", extra_env={"CROWDB_NATIVE_TRANSITION_ACCEPTANCE": "1"})
                 return {"passed": True}
             if self.case_name == "console::native_browser::large_journal_records_and_restart":

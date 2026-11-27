@@ -87,10 +87,12 @@ test('shell defaults and tree interactions distinguish live and stopped release 
     await expect(replica).toHaveCount(0);
   });
   // The dialog does not wait for the addition. The leader of Group 0 carries it out, and the group then elects a leader in
-  // its new membership epoch: the replica Group 0 numbered 3 shows as a follower, with no change left running.
+  // its new membership epoch. Any member may win that election, the added one included: the replica Group 0 numbered 3
+  // shows as a voting member, the group has its one leader, and no change is left running.
   await step('shell defaults: added replica follows', async () => {
     const groupBranch = sidebar.getByTestId('tree-node-G-207-1');
-    await expect(groupBranch.getByTestId('tree-node-LR-207-1-3').getByTitle('Follower', { exact: true })).toBeVisible({ timeout: 10_000 });
+    await expect(groupBranch.getByTestId('tree-node-LR-207-1-3').getByTitle(/^(Follower|Leader)$/)).toBeVisible({ timeout: 10_000 });
+    await expect(groupBranch.getByTitle('Leader', { exact: true })).toHaveCount(1);
     await expect(groupBranch.getByTestId('replica-catching-up')).toHaveCount(0);
     await expect(groupBranch.getByTestId('group-change-running')).toHaveCount(0);
     await expect(groupBranch.getByTestId('group-change-failed')).toHaveCount(0);

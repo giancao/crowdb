@@ -412,3 +412,38 @@ async fn candidate_choices_are_independent_durable_and_do_not_enable_other_nodes
     server.abort();
     let _ = server.await;
 }
+
+/// The loop goes on without its pause only after a step that admitted a node
+/// of the initial formation it had not admitted before: every other step
+/// waits for something, and admitting the same node again is no step forward.
+#[test]
+fn only_a_newly_admitted_formation_candidate_is_followed_at_once() {
+    let mut admitted = std::collections::BTreeSet::new();
+    let preparing = |node: u64| json!({"phase": "preparing", "node_id": node});
+    assert!(crowdb_web::step_goes_on_at_once_for_tests(
+        &preparing(1),
+        &mut admitted
+    ));
+    assert!(crowdb_web::step_goes_on_at_once_for_tests(
+        &preparing(2),
+        &mut admitted
+    ));
+    assert!(!crowdb_web::step_goes_on_at_once_for_tests(
+        &preparing(2),
+        &mut admitted
+    ));
+    for waiting in [
+        json!({"phase": "waiting", "required_voters": 3}),
+        json!({"phase": "joining-nonvoter", "node_id": 3}),
+        json!({"phase": "initializing", "operation": {}}),
+        json!({"phase": "failed", "error": "authority unavailable"}),
+        json!({"phase": "ready"}),
+        json!({"phase": "preparing"}),
+    ] {
+        assert!(
+            !crowdb_web::step_goes_on_at_once_for_tests(&waiting, &mut admitted),
+            "{waiting}"
+        );
+    }
+    assert_eq!(admitted.into_iter().collect::<Vec<_>>(), [1, 2]);
+}

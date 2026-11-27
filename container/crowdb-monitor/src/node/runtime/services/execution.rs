@@ -7,6 +7,10 @@ use crowdb_protocol::mgmt::node::{NodeBinding, NodeServiceAction, NodeServiceInt
 use serde_json::{json, Value};
 use std::time::Duration;
 
+/// How long a launched service has to pass its first readiness probe while a
+/// command waits for it.
+const STARTUP_WINDOW: Duration = Duration::from_secs(10);
+
 pub(in crate::node::runtime) async fn stop_unhealthy(
     profile: &DeploymentProfile,
     processes: &mut ProcessManager,
@@ -107,7 +111,7 @@ async fn execute_with_readiness(
         },
     )?;
     let result = if continuing {
-        observe_ready(profile, &intent)
+        ready_while_running(profile, processes, &intent, process_id, wait_initial_ready)
             .await
             .map(|()| processes.pid(process_id))
     } else {
@@ -253,7 +257,7 @@ async fn apply(
                 .start(&service, &std::collections::BTreeMap::new())
                 .await?;
             if wait_initial_ready {
-                wait_ready(profile, processes, intent).await?;
+                wait_ready(profile, processes, intent, STARTUP_WINDOW).await?;
             } else {
                 // Recovery observes once per pass. A live child retains its
                 // durable launch attempt while health and control make progress.
@@ -265,6 +269,29 @@ async fn apply(
         None
     };
     Ok(pid)
+}
+
+/// Readiness of a service whose process already runs. The startup window
+/// belongs to the launch, whoever made it: a command that finds the process
+/// started by the background pass waits for what is left of the window, and
+/// after it every caller observes once.
+async fn ready_while_running(
+    profile: &DeploymentProfile,
+    processes: &mut ProcessManager,
+    intent: &NodeServiceIntent,
+    process_id: &str,
+    wait_initial_ready: bool,
+) -> Result<()> {
+    let left = if wait_initial_ready && intent.kind != "kv" {
+        STARTUP_WINDOW.saturating_sub(processes.running_for(process_id).unwrap_or(STARTUP_WINDOW))
+    } else {
+        Duration::ZERO
+    };
+    if left.is_zero() {
+        observe_ready(profile, intent).await
+    } else {
+        wait_ready(profile, processes, intent, left).await
+    }
 }
 
 // A live process has already had its initial startup window. Later health
@@ -285,39 +312,38 @@ async fn wait_ready(
     profile: &DeploymentProfile,
     processes: &mut ProcessManager,
     intent: &NodeServiceIntent,
+    window: Duration,
 ) -> Result<()> {
     let service = super::super::probes::for_intent(profile, intent)?;
     let probes = crate::ProbeExecutor::new(intent.kind == "diskio")?;
     let environment = std::collections::BTreeMap::new();
-    let mut last_error = crate::ProbeError::Unavailable;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if !processes.alive(&intent.service_id)? {
-                let status = processes.exit_status(&intent.service_id)?;
-                let code = status.and_then(|status| status.code());
-                return Err(format!(
-                    "managed service exited before readiness: node={} service={} exit_code={} exit_status={}",
-                    intent.node_id,
-                    intent.service_id,
-                    code.map_or_else(|| "unknown".into(), |code| code.to_string()),
-                    status.map_or_else(|| "unknown".into(), |status| status.to_string())
-                )
-                .into());
-            }
-            match probes.probe_service(&service, &environment).await {
-                Ok(()) => return Ok(()),
-                Err(error) => last_error = error,
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+    // Each probe is bounded by its own timeout. The window is checked after a
+    // probe, so that a caller left with little of it still gets one answer.
+    let until = tokio::time::Instant::now() + window;
+    loop {
+        if !processes.alive(&intent.service_id)? {
+            let status = processes.exit_status(&intent.service_id)?;
+            let code = status.and_then(|status| status.code());
+            return Err(format!(
+                "managed service exited before readiness: node={} service={} exit_code={} exit_status={}",
+                intent.node_id,
+                intent.service_id,
+                code.map_or_else(|| "unknown".into(), |code| code.to_string()),
+                status.map_or_else(|| "unknown".into(), |status| status.to_string())
+            )
+            .into());
         }
-    })
-    .await
-    .map_err(|_| {
-        format!(
-            "managed service {} readiness failed: {last_error}",
-            intent.service_id
-        )
-    })?
+        match probes.probe_service(&service, &environment).await {
+            Ok(()) => return Ok(()),
+            Err(error) if tokio::time::Instant::now() >= until => {
+                return Err(
+                    format!("managed service {} readiness failed: {error}", intent.service_id).into(),
+                );
+            }
+            Err(_) => {}
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 async fn verify_intent(binding: &NodeBinding, intent: &NodeServiceIntent) -> Result<()> {

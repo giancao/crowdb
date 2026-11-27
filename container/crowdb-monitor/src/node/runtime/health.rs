@@ -67,9 +67,28 @@ impl NodeHealth {
         processes: &mut ProcessManager,
     ) -> Result<()> {
         if let Some(intents) = self.intents.poll(profile).await {
-            self.apply_services(profile, processes, &intents).await?;
+            self.apply_services(profile, processes, &intents, true).await?;
         }
         Ok(())
+    }
+
+    /// Start the services whose intents a setup pass has just published,
+    /// without waiting for the periodic read of the intents. Only intents
+    /// that have not been carried out are acted on. A running service that
+    /// fails its probes stays with the periodic pass, which counts its
+    /// failures by the pass.
+    pub(super) async fn start_published(
+        &mut self,
+        profile: &DeploymentProfile,
+        processes: &mut ProcessManager,
+    ) -> Result<()> {
+        match super::services::desired(profile).await {
+            Ok(intents) => self.apply_services(profile, processes, &intents, false).await,
+            Err(error) => {
+                tracing::debug!(%error, "published service intents await the periodic read");
+                Ok(())
+            }
+        }
     }
 
     async fn apply_services(
@@ -77,10 +96,12 @@ impl NodeHealth {
         profile: &DeploymentProfile,
         processes: &mut ProcessManager,
         intents: &[crowdb_protocol::mgmt::node::NodeServiceIntent],
+        recover_unhealthy: bool,
     ) -> Result<()> {
         for intent in intents {
             let pending = super::services::pending(profile, intent, processes)?;
-            let restart_unhealthy = if !pending
+            let restart_unhealthy = if recover_unhealthy
+                && !pending
                 && matches!(
                     intent.action,
                     crowdb_protocol::mgmt::node::NodeServiceAction::Start
@@ -125,7 +146,7 @@ impl NodeHealth {
         processes: &mut ProcessManager,
     ) -> Result<()> {
         let intents = super::services::desired(profile).await?;
-        self.apply_services(profile, processes, &intents).await
+        self.apply_services(profile, processes, &intents, true).await
     }
 
     async fn restart_if_unhealthy(

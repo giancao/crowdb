@@ -118,6 +118,22 @@ impl NodeServiceForTests {
         execute(&self.profile, &mut self.processes, intent).await
     }
 
+    /// Start what a setup pass has published, as the monitor does when the
+    /// pass ends.
+    ///
+    /// # Errors
+    /// Propagates journal and process observation errors.
+    pub async fn start_published_for_tests(&mut self) -> Result<()> {
+        if self.health.is_none() {
+            self.health = Some(super::super::health::NodeHealth::new(&self.profile)?);
+        }
+        self.health
+            .as_mut()
+            .ok_or("missing test health worker")?
+            .start_published(&self.profile, &mut self.processes)
+            .await
+    }
+
     /// Reconcile committed recovery intents through the production dependency gate.
     ///
     /// # Errors
