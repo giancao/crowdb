@@ -667,18 +667,19 @@ async fn latency_distributes_minslot_reads() {
     shutdown(&[leader, follower, lagging]).await;
 }
 
-/// `LeastConnections` routes fewer reads to a slow replica than
-/// round-robin. C is slowed via `set_get_delay_for_tests` (50 ms per
-/// get). Phase 1 fires 3 concurrent reads (round-robin: one to each
-/// replica); phase 2 waits 5 ms (A/B complete, C still sleeping) then
-/// fires 21 more staggered reads. By then C has `in_flight` ≥ 1 while
-/// A/B are idle, so `LeastConnections` picks A/B. C (returns
-/// `NotFound` for `min_slot = 0`) should get only the initial
-/// round-robin hits, not the round-robin share (~1/3).
+/// `LeastConnections` keeps reads away from a replica that has one in
+/// flight. C holds every get it receives (`hold_gets_for_tests`). Reads go
+/// out one at a time until one is held on C; while it is held, 21 more reads
+/// all finish, which only A or B can serve, and C has still received only
+/// that one. The count is C's own, not the `NotFound` outcomes: A or B may
+/// also answer a `min_slot = 0` read before applying the put.
 #[tokio::test]
 async fn least_connections_routes_away_from_slow_replica() {
+    // Bounds a step that would otherwise hang the test; nothing waits for it.
+    const STEP: Duration = Duration::from_secs(10);
+
     let (leader, follower, lagging) = start_three_node_cluster().await;
-    lagging.set_get_delay_for_tests(Duration::from_millis(50));
+    lagging.hold_gets_for_tests();
     let lagging_ep = lagging.listen_addr().expect("lagging server started").to_string();
     let seed = spawn_topology_server(leader.clone(), lagging_ep).await;
     let client = Arc::new(PaxosKvClient::new(least_connections_config(seed)));
@@ -688,47 +689,53 @@ async fn least_connections_routes_away_from_slow_replica() {
         .await
         .expect("put");
 
-    let mut handles = Vec::new();
-    // Phase 1: fire 3 concurrent reads — round-robin distributes to
-    // A, B, C (all in_flight = 0, ties → round-robin).
-    for _ in 0..3 {
+    // With no read in flight the choice is round-robin over A, B and C, so
+    // one of the first reads reaches C and stays there.
+    let mut held = None;
+    for _ in 0..9 {
         let c = client.clone();
-        handles.push(tokio::spawn(async move {
+        let read = tokio::spawn(async move {
             c.get(STORE_ID, GROUP_ID, b"k1", ReadMode::MinSlot, Some(0))
                 .await
                 .expect("get")
-        }));
-    }
-    // Wait for A/B to complete (~1 ms) but not C (50 ms delay). C's
-    // in_flight stays ≥ 1 while A/B drop to 0.
-    tokio::time::sleep(Duration::from_millis(5)).await;
-
-    // Phase 2: fire 21 more staggered reads. LeastConnections sees
-    // in_flight[C] ≥ 1, in_flight[A/B] = 0 → picks A/B.
-    for _ in 0..21 {
-        let c = client.clone();
-        handles.push(tokio::spawn(async move {
-            c.get(STORE_ID, GROUP_ID, b"k1", ReadMode::MinSlot, Some(0))
-                .await
-                .expect("get")
-        }));
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
-
-    let mut not_found = 0u32;
-    for handle in handles {
-        if let GetOutcome::NotFound = handle.await.expect("task") {
-            not_found += 1;
+        });
+        tokio::time::timeout(STEP, async {
+            while !read.is_finished() && lagging.held_gets_for_tests() == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the read neither finished nor reached C");
+        if lagging.held_gets_for_tests() == 1 {
+            held = Some(read);
+            break;
         }
+        // Finished on A or B. `min_slot = 0` may be served before the apply
+        // of the put, so the outcome says nothing about which replica it was.
+        let _ = read.await.expect("task");
     }
-    // Round-robin would give ~total/3 = 8 reads to C. LeastConnections
-    // should give only the initial 1 (phase 1 round-robin), maybe 2-3
-    // if timing is unfavorable, but well below 8.
-    let total = 24u32;
-    let rr_share = total / 3;
+    let held = held.expect("round-robin sends a read to C");
+
+    // C has one read in flight and A and B have none: every read goes to A or B.
+    for _ in 0..21 {
+        tokio::time::timeout(
+            STEP,
+            client.get(STORE_ID, GROUP_ID, b"k1", ReadMode::MinSlot, Some(0)),
+        )
+        .await
+        .expect("a read waited behind the one held on C")
+        .expect("get");
+    }
+    assert_eq!(
+        lagging.held_gets_for_tests(),
+        1,
+        "C received a read while it had one in flight"
+    );
+
+    lagging.release_gets_for_tests();
     assert!(
-        not_found < rr_share,
-        "LeastConnections should route fewer reads to slow C than round-robin ({rr_share}), got {not_found}"
+        matches!(held.await.expect("task"), GetOutcome::NotFound),
+        "C has not applied the write"
     );
 
     shutdown(&[leader, follower, lagging]).await;

@@ -194,9 +194,20 @@ Status AllocationAccount::rebind(std::shared_ptr<ResourceBudget::Account> accoun
     if (!account || (current_domain != nullptr && ResourceBudget::allocation_domain(account) != current_domain)) {
         return Status::invalid_argument("backend metadata belongs to another host; reopen the backend object");
     }
-    uint64_t idle = 0;
-    if (!ingress_.compare_exchange_strong(idle, kClosed, std::memory_order_acq_rel)) {
-        return Status::unavailable("backend metadata allocation is active");
+    // Close first, then wait for the accesses already inside. One that enters
+    // after the close only records a delta, so it is not waited for.
+    auto seen = ingress_.load(std::memory_order_acquire);
+    do {
+        if ((seen & kClosed) != 0) {
+            return Status::unavailable("backend metadata is being bound to another Tree");
+        }
+    } while (
+        !ingress_.compare_exchange_weak(seen, seen | kClosed, std::memory_order_acq_rel, std::memory_order_acquire));
+    for (auto now = seen | kClosed; (now & kActive) != 0; now = ingress_.load(std::memory_order_acquire)) {
+        if (hook != nullptr) {
+            hook(context, Step::kWaitForEntered, 0);
+        }
+        ingress_.wait(now, std::memory_order_acquire);
     }
     const auto *closed_domain = domain();
     if (closed_domain != nullptr && ResourceBudget::allocation_domain(account) != closed_domain) {

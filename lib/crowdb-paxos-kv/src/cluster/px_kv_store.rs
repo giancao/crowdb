@@ -78,6 +78,37 @@ pub struct PxKvStore {
     /// `None` in production.
     #[cfg(feature = "test-util")]
     pub(crate) get_delay: Mutex<Option<Duration>>,
+    /// Test-only hold on `kv_get`, see `hold_gets_for_tests`.
+    #[cfg(feature = "test-util")]
+    pub(crate) get_hold: GetHold,
+}
+
+/// Test-only: holds every `kv_get` on a store until released and counts the
+/// gets that reached the store while it was holding them.
+#[cfg(feature = "test-util")]
+pub(crate) struct GetHold {
+    held: tokio::sync::watch::Sender<bool>,
+    arrived: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(feature = "test-util")]
+impl GetHold {
+    fn new() -> Self {
+        Self {
+            held: tokio::sync::watch::channel(false).0,
+            arrived: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) async fn pass(&self) {
+        if !*self.held.borrow() {
+            return;
+        }
+        self.arrived.fetch_add(1, Ordering::AcqRel);
+        let mut held = self.held.subscribe();
+        // The sender lives as long as the store, so this ends only on release.
+        let _ = held.wait_for(|held| !*held).await;
+    }
 }
 
 impl PxKvStore {
@@ -105,6 +136,8 @@ impl PxKvStore {
             snapshot_session_lease_ms: ServerConfig::DEFAULT.snapshot_session_lease_ms,
             #[cfg(feature = "test-util")]
             get_delay: Mutex::new(None),
+            #[cfg(feature = "test-util")]
+            get_hold: GetHold::new(),
         }
     }
 
@@ -206,6 +239,26 @@ impl PxKvStore {
     #[cfg(feature = "test-util")]
     pub fn set_get_delay_for_tests(&self, delay: Duration) {
         *self.get_delay.lock() = Some(delay);
+    }
+
+    /// Test-only: hold every `kv_get` on this store at the start of the
+    /// handler until `release_gets_for_tests`, so a test can keep a read in
+    /// flight on one replica for as long as it needs.
+    #[cfg(feature = "test-util")]
+    pub fn hold_gets_for_tests(&self) {
+        self.get_hold.held.send_replace(true);
+    }
+
+    /// Test-only: how many gets reached this store while it was holding them.
+    #[cfg(feature = "test-util")]
+    pub fn held_gets_for_tests(&self) -> u64 {
+        self.get_hold.arrived.load(Ordering::Acquire)
+    }
+
+    /// Test-only: let the held gets go on and stop holding new ones.
+    #[cfg(feature = "test-util")]
+    pub fn release_gets_for_tests(&self) {
+        self.get_hold.held.send_replace(false);
     }
 
     /// Cascade shutdown: close runtime proposals and drain accepted work while

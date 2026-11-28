@@ -72,6 +72,10 @@ TEST(FrameGroupTest, ReadsSharedVectorsAndEmitsTheSameBytes)
         std::string        name;
         std::string        hex;
         fields >> name >> hex;
+        if (name.starts_with("tree-page-")) {
+            // Tree pages; the Tree's page_compression_test reads them.
+            continue;
+        }
         std::vector<uint8_t> bytes;
         for (size_t offset = 0; offset < hex.size(); offset += 2) {
             bytes.push_back(static_cast<uint8_t>(std::stoul(hex.substr(offset, 2), nullptr, 16)));

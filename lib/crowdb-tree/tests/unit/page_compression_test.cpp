@@ -11,7 +11,10 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <random>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -39,6 +42,41 @@ std::vector<uint8_t> compressible_frame()
     }
     b.finish(1);
     return f;
+}
+
+// The frames both languages read: `name hex` lines of the protocol crate.
+std::vector<uint8_t> shared_vector(const std::string &wanted)
+{
+    const auto    path = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path().parent_path() /
+                         "crowdb-protocol/tests/data/frame-vectors.txt";
+    std::ifstream input(path);
+    std::string   line;
+    while (std::getline(input, line)) {
+        std::istringstream fields(line);
+        std::string        name;
+        std::string        hex;
+        fields >> name >> hex;
+        if (name != wanted) {
+            continue;
+        }
+        std::vector<uint8_t> bytes;
+        for (size_t offset = 0; offset + 1 < hex.size(); offset += 2) {
+            bytes.push_back(static_cast<uint8_t>(std::stoul(hex.substr(offset, 2), nullptr, 16)));
+        }
+        return bytes;
+    }
+    return {};
+}
+
+std::string hex_of(const std::vector<uint8_t> &bytes)
+{
+    std::string text;
+    for (const auto byte : bytes) {
+        std::array<char, 3> pair{};
+        snprintf(pair.data(), pair.size(), "%02x", byte);
+        text += pair.data();
+    }
+    return text;
 }
 } // namespace
 
@@ -149,7 +187,9 @@ TEST(PageCompression, BoundedEncoderRawFallbackOverwritesPartialCompressedOutput
     EXPECT_EQ(output[4], static_cast<uint8_t>(compress_algo::kNone));
     std::vector<uint8_t> legacy;
     encode_durable_page(frame.data(), frame.size(), compress_algo::kNone, &legacy);
-    EXPECT_EQ(output, legacy);
+    // The last six bytes are the time of each encoding, which no CRC covers.
+    ASSERT_EQ(output.size(), legacy.size());
+    EXPECT_TRUE(std::equal(output.begin(), output.end() - 6, legacy.begin()));
     EXPECT_EQ(length, output.size());
 }
 
@@ -283,4 +323,45 @@ TEST(PageCompression, RawPageFinishedInPlaceMatchesTheEncoder)
     EXPECT_TRUE(std::equal(encoded.begin(), encoded.begin() + 11, output.begin()));
     EXPECT_TRUE(std::equal(encoded.begin() + kDurablePageHeader, encoded.end() - kDurablePageFooter,
                            output.begin() + kDurablePageHeader));
+}
+
+// The same page three times in the shared vectors: stored as written, compressed
+// here, and compressed by the Rust encoder. Each language reads all three; the
+// Rust side is frame_group_test.rs.
+TEST(PageCompression, ReadsTheCompressedPageEitherLanguageWrote)
+{
+    if (!lz4_available()) {
+        GTEST_SKIP() << "LZ4 is not linked";
+    }
+    const auto frame = compressible_frame();
+    for (const std::string name : {"tree-page-raw", "tree-page-lz4-cpp", "tree-page-lz4-rust"}) {
+        const auto blob = shared_vector(name);
+        ASSERT_FALSE(blob.empty()) << name;
+        EXPECT_EQ(durable_page_is_raw(blob), name == "tree-page-raw") << name;
+        EXPECT_EQ(durable_blob_raw_len(blob.data(), blob.size()), kPb) << name;
+        std::vector<uint8_t> back(kPb);
+        DurablePageId        owner;
+        ASSERT_TRUE(decode_durable_page(blob.data(), blob.size(), back.data(), kPb, &owner).ok()) << name;
+        EXPECT_EQ(back, frame) << name;
+        EXPECT_EQ(owner, local_page_id(1)) << name;
+    }
+    // What this build writes for the page is what the vectors hold, up to the
+    // time of the write in the last six bytes.
+    std::vector<uint8_t> raw;
+    encode_durable_page(frame.data(), kPb, compress_algo::kNone, &raw);
+    const auto stored = shared_vector("tree-page-raw");
+    ASSERT_EQ(raw.size(), stored.size());
+    EXPECT_TRUE(std::equal(raw.begin(), raw.end() - 6, stored.begin()));
+}
+
+// Prints the two vectors this language writes for frame-vectors.txt; run with
+// --gtest_also_run_disabled_tests.
+TEST(PageCompression, DISABLED_PrintSharedPageVectors)
+{
+    const auto           frame = compressible_frame();
+    std::vector<uint8_t> blob;
+    encode_durable_page(frame.data(), kPb, compress_algo::kNone, &blob);
+    printf("tree-page-raw %s\n", hex_of(blob).c_str());
+    encode_durable_page(frame.data(), kPb, compress_algo::kLz4, &blob);
+    printf("tree-page-lz4-cpp %s\n", hex_of(blob).c_str());
 }

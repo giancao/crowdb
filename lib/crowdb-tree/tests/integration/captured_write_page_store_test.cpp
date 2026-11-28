@@ -17,9 +17,9 @@ TEST(CapturedWrite, RealBlockReopenReloadsPrimaryAndOverflowThroughItsCapturedMa
     ASSERT_TRUE(PageDiskStore::open_blocks(dir.path, 1, 3, 4096, 4096, &file).ok());
     crowdb::common::Topology topology;
     topology.pipelines.emplace_back().entries = 64;
-    crowdb::common::DiskIOUring uring(std::move(topology));
-    ASSERT_TRUE(uring.valid());
-    auto              store = std::make_shared<AsyncPageDiskStore>(file.get(), &uring);
+    auto uring                                = std::make_unique<crowdb::common::DiskIOUring>(std::move(topology));
+    ASSERT_TRUE(uring->valid());
+    auto              store = std::make_shared<AsyncPageDiskStore>(file.get(), uring.get());
     TestCapturedWrite test;
     const std::string value(3000, 'b');
     uint64_t          next = 1;
@@ -47,7 +47,7 @@ TEST(CapturedWrite, RealBlockReopenReloadsPrimaryAndOverflowThroughItsCapturedMa
     store.reset();
     file.reset();
     ASSERT_TRUE(PageDiskStore::open_blocks(dir.path, 1, 3, 4096, 4096, &file).ok());
-    store       = std::make_shared<AsyncPageDiskStore>(file.get(), &uring);
+    store       = std::make_shared<AsyncPageDiskStore>(file.get(), uring.get());
     auto loader = std::make_shared<AsyncStorePageLoader>(
         store, test.runtime, test.lane, PageLoadLimits{.max_blob_bytes = 4096, .max_frame_bytes = 512},
         [pages](uint64_t pid, std::shared_ptr<const PageBlockRef> *out) {
@@ -80,6 +80,11 @@ TEST(CapturedWrite, RealBlockReopenReloadsPrimaryAndOverflowThroughItsCapturedMa
     restored.reset();
     pages.reset();
     loader.reset();
+    store.reset();
+    // The reactor frees an I/O part, with its bounce buffer and the completion
+    // it holds, after that completion has run. Joining the reactor orders the
+    // release before the accounting below.
+    uring.reset();
     EXPECT_EQ(test.ledger->stats().protected_ranges, 0U);
     test.ledger.reset();
     test.credits.seal();

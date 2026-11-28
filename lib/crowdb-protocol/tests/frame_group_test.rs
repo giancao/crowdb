@@ -6,9 +6,9 @@ use crowdb_protocol::common::ChunkId;
 use crowdb_protocol::frame::{
     encode_append_group_views, encode_frame, encode_frame_group_views, encode_frame_parts,
     encode_frame_regions, encode_frame_views, local_frame_id, parse_append_group, parse_frame,
-    parse_frame_views, AppendGroupValidator, ChunkLocation, FrameError, FrameExtension, FrameLayout,
-    FrameType, FRAME_EXTENDED_HEADER_BYTES, FRAME_FOOTER_BYTES, FRAME_HEADER_BYTES, MAX_FRAME_BYTES,
-    MAX_FRAME_EXTENDED_PAYLOAD_BYTES, MAX_FRAME_PAYLOAD_BYTES,
+    parse_frame_views, AppendGroupValidator, ChunkLocation, FrameCodec, FrameError, FrameExtension,
+    FrameLayout, FrameType, FRAME_EXTENDED_HEADER_BYTES, FRAME_FOOTER_BYTES, FRAME_HEADER_BYTES,
+    MAX_FRAME_BYTES, MAX_FRAME_EXTENDED_PAYLOAD_BYTES, MAX_FRAME_PAYLOAD_BYTES,
 };
 
 const fn chunk(frame_type: FrameType) -> ChunkId {
@@ -53,7 +53,10 @@ fn vector_type(name: &str) -> FrameType {
 /// The C++ test reads the same file and must produce the same bytes.
 #[test]
 fn both_languages_read_all_shared_vectors_and_emit_the_same_bytes() {
-    let vectors: Vec<_> = vectors().collect();
+    // The page vectors have a test of their own.
+    let vectors: Vec<_> = vectors()
+        .filter(|(name, _)| !name.starts_with("tree-page-"))
+        .collect();
     assert_eq!(vectors.len(), 13);
     for (name, bytes) in vectors {
         let frame_type = vector_type(name);
@@ -365,7 +368,59 @@ fn malformed_extensions_fail_without_panics_and_the_crc_excludes_the_footer() {
     assert!(encode_append_group_views(CHUNK, u64::MAX, &Bytes::from_static(b"x"), 42).is_err());
 }
 
+/// The local id of a Tree page that is on no chunk: the frame type, then the page number.
+const PAGE: ChunkId = local_frame_id((FrameType::BtreePage as u64) << 48, 1);
+
+fn page_vector(name: &str) -> Vec<u8> {
+    vectors()
+        .find(|(found, _)| *found == name)
+        .unwrap_or_else(|| panic!("{name} is absent"))
+        .1
+}
+
+/// What this encoder writes for the page of `tree-page-raw`, compressed.
+fn compressed_page() -> Vec<u8> {
+    let raw = page_vector("tree-page-raw");
+    let stored = parse_frame(&raw, PAGE).unwrap();
+    let image = stored.decode().unwrap();
+    let clear = stored.clear_part();
+    encode_frame_parts(
+        FrameType::BtreePage,
+        FrameExtension::None,
+        PAGE,
+        clear,
+        &image[clear.len()..],
+        true,
+        stored.write_time_debug_ms,
+    )
+    .unwrap()
+}
+
+/// One Tree page three times: stored as written, compressed by the C++ encoder
+/// and compressed by this one. Each language reads all three; the C++ side is
+/// the Tree's `page_compression_test.cpp`.
+#[test]
+fn both_languages_read_the_compressed_page_the_other_wrote() {
+    let raw = page_vector("tree-page-raw");
+    let stored = parse_frame(&raw, PAGE).unwrap();
+    assert_eq!(stored.header.frame_type, FrameType::BtreePage);
+    assert_eq!(stored.header.codec, FrameCodec::None);
+    let image = stored.decode().unwrap();
+    assert_eq!(image.len(), 4096);
+    for name in ["tree-page-lz4-cpp", "tree-page-lz4-rust"] {
+        let bytes = page_vector(name);
+        assert!(bytes.len() < raw.len(), "{name}");
+        let parsed = parse_frame(&bytes, PAGE).unwrap();
+        assert_eq!(parsed.header.codec, FrameCodec::Lz4, "{name}");
+        assert_eq!(parsed.clear_part(), stored.clear_part(), "{name}");
+        assert_eq!(parsed.decode().unwrap(), image, "{name}");
+    }
+    assert_eq!(compressed_page(), page_vector("tree-page-lz4-rust"));
+}
+
 /// Regenerates `tests/data/frame-vectors.txt`; run with `--ignored --nocapture`.
+/// The `tree-page-raw` and `tree-page-lz4-cpp` lines come from the Tree's
+/// `PageCompression.DISABLED_PrintSharedPageVectors`.
 #[test]
 #[ignore = "prints the shared vectors"]
 fn print_shared_vectors() {
@@ -436,4 +491,5 @@ fn print_shared_vectors() {
     frame.extend_from_slice(&CHUNK.low.to_be_bytes());
     frame.extend_from_slice(&[42, 0, 0, 0, 0, 0]);
     println!("continuation {}", hex(&frame));
+    println!("tree-page-lz4-rust {}", hex(&compressed_page()));
 }

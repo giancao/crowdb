@@ -234,7 +234,8 @@ TEST(PageWriteback, CapturedFrameWritesToFileAndReloadsThroughExistingDurableCod
     std::vector<uint8_t> expected;
     encode_durable_page(buffer.bytes().data(), frame->info.bytes, compress_algo::kNone, &expected);
     ASSERT_GE(buffer.raw_blob().size(), expected.size());
-    EXPECT_TRUE(std::equal(expected.begin(), expected.end(), buffer.raw_blob().begin()));
+    // The last six bytes are the time of each encoding, which no CRC covers.
+    EXPECT_TRUE(std::equal(expected.begin(), expected.end() - 6, buffer.raw_blob().begin()));
     EXPECT_TRUE(std::all_of(buffer.raw_blob().begin() + static_cast<ptrdiff_t>(expected.size()),
                             buffer.raw_blob().end(), [](auto b) { return b == 0; }));
     ASSERT_TRUE(test.prepare({.info                = frame->info,

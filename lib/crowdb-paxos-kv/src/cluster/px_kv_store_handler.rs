@@ -153,6 +153,8 @@ impl KvStore for PxKvStore {
         if let Some(delay) = test_delay {
             tokio::time::sleep(delay).await;
         }
+        #[cfg(feature = "test-util")]
+        self.get_hold.pass().await;
         let Some(operations) = self.group_operations(group_id) else {
             return missing_group_response(request_id, request_create_ms);
         };

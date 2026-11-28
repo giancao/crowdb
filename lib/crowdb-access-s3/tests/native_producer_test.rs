@@ -5,7 +5,7 @@ use std::future::poll_fn;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crowdb_access_s3::native_buffer::NativeBodyAllocator;
+use crowdb_access_s3::native_buffer::{NativeBodyAllocator, NativeFramedOwner};
 use crowdb_chunk_client::FramedWriteBuffer;
 use crowdb_protocol::common::ChunkId;
 use crowdb_protocol::fb::{ConnectionPingRequest, ConnectionPingRequestArgs};
@@ -102,6 +102,47 @@ async fn framed_native_views_retain_storage_and_keep_original_payload_addresses(
     drop(mirror);
     assert_eq!(allocator.retained_bytes(), 0);
     assert!(source.allocate(32).is_some());
+}
+
+/// A producer leaves its frames unprepared, so the owner takes the type of
+/// the chunk at its first finalization and each payload is summed once.
+#[test]
+fn a_producer_owner_takes_the_type_of_the_chunk_it_is_finalized_into() {
+    let source = ProducerBufferAllocator::new(Arc::new(RpcServer::new(None)), false);
+    let buffer = source
+        .allocate(u32::try_from(2 * MAX_FRAME_BYTES).unwrap())
+        .unwrap();
+    let mut owner = NativeFramedOwner::initialize_producer(
+        buffer,
+        MAX_FRAME_PAYLOAD_BYTES + 7,
+        0x32,
+        Box::new(()),
+        |offset, bytes| bytes[0] = u8::from(offset != 0),
+    )
+    .unwrap();
+    let chunk = ChunkId {
+        high: ((FrameType::DatasetShared as u64) << 56) + 17,
+        low: 31,
+    };
+    for (index, length) in [MAX_FRAME_PAYLOAD_BYTES, 7].into_iter().enumerate() {
+        let range = owner
+            .finalize_frame(index, FrameType::DatasetShared, chunk, 123)
+            .unwrap();
+        let views = owner.views(range).unwrap();
+        assert_eq!(views.len(), 1);
+        let frame = parse_frame(&views[0], chunk).unwrap();
+        assert_eq!(frame.header.frame_type, FrameType::DatasetShared);
+        assert_eq!(frame.payload.len(), length);
+        assert_eq!(frame.payload[0], u8::from(index != 0));
+        assert!(frame.payload[1..].iter().all(|byte| *byte == 0x32));
+    }
+    let elsewhere = ChunkId {
+        high: ((FrameType::S3Dedicated as u64) << 56) + 17,
+        low: 31,
+    };
+    assert!(owner
+        .finalize_frame(0, FrameType::S3Dedicated, elsewhere, 123)
+        .is_err());
 }
 
 #[tokio::test]

@@ -61,7 +61,9 @@ class AllocationAccount final : public AllocationBudget
     void release_to(AllocationReservation &source, size_t bytes) noexcept;
 
     // Caller excludes page store growth while reopening a Tree. Existing owners
-    // may free concurrently. Refusal leaves the original account usable.
+    // may free concurrently: the transfer waits for the accesses that are
+    // inside the account when it starts, and one that starts later does not
+    // delay it. Refusal leaves the original account usable.
     Status rebind(std::shared_ptr<ResourceBudget::Account> account);
 
   private:
@@ -79,7 +81,8 @@ class AllocationAccount final : public AllocationBudget
         kAcquiredDrained,
         kBeforeReopen,
         kReleaseEntered,
-        kWaitForWriter
+        kWaitForWriter,
+        kWaitForEntered
     };
     using Hook = void (*)(void *, Step, size_t) noexcept;
     AllocationAccount(std::shared_ptr<ResourceBudget::Account> account, BudgetClass category, bool ongoing);
@@ -105,9 +108,10 @@ class AllocationAccount final : public AllocationBudget
     BudgetClass                              category_;
     const bool                               ongoing_;
     std::atomic<const void *>                domain_;
-    // Closing succeeds only between active account accesses. Closed releases
-    // publish bounded deltas without waiting. Reopen requires no active writer
-    // and no undrained delta in the same compare-and-exchange operation.
+    // Closing does not wait; the transfer that closed waits for the accesses
+    // that entered before it. Closed releases publish bounded deltas without
+    // waiting. Reopen requires no active writer and no undrained delta in the
+    // same compare-and-exchange operation.
     std::atomic<uint64_t>                   ingress_{0};
     std::atomic<size_t>                     allocated_{0};
     std::array<std::atomic<size_t>, kKinds> physical_{};

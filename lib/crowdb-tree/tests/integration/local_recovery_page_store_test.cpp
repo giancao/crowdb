@@ -30,9 +30,9 @@ TEST(LocalRecovery, ReopenedBlockFilesRebuildProtectedPrimaryAndOverflowOwners)
     ASSERT_TRUE(PageDiskStore::open_blocks(dir.path, 1, 3, 4096, 4096, &file).ok());
     crowdb::common::Topology topology;
     topology.pipelines.emplace_back().entries = 64;
-    crowdb::common::DiskIOUring uring(std::move(topology));
-    ASSERT_TRUE(uring.valid());
-    auto              store = std::make_shared<AsyncPageDiskStore>(file.get(), &uring);
+    auto uring                                = std::make_unique<crowdb::common::DiskIOUring>(topology);
+    ASSERT_TRUE(uring->valid());
+    auto              store = std::make_shared<AsyncPageDiskStore>(file.get(), uring.get());
     TestCheckpoint    test;
     uint64_t          next = 1;
     const std::string value(12000, 'r');
@@ -68,11 +68,17 @@ TEST(LocalRecovery, ReopenedBlockFilesRebuildProtectedPrimaryAndOverflowOwners)
     test.source.ledger.reset();
     store.reset();
     file.reset();
+    // The reactor frees an I/O part, with its bounce buffer and the completion
+    // it holds, after that completion has run. Joining the reactor orders the
+    // release before the accounting below.
+    uring.reset();
     test.source.credits.seal();
     EXPECT_EQ(test.source.credits.budget.snapshot().allocated[LoadCredits::kBytes], 0U);
 
     ASSERT_TRUE(PageDiskStore::open_blocks(dir.path, 1, 3, 4096, 4096, &file).ok());
-    store = std::make_shared<AsyncPageDiskStore>(file.get(), &uring);
+    uring = std::make_unique<crowdb::common::DiskIOUring>(topology);
+    ASSERT_TRUE(uring->valid());
+    store = std::make_shared<AsyncPageDiskStore>(file.get(), uring.get());
     LoadCredits                             credits;
     std::shared_ptr<LocalRecoveryOperation> recovery;
     ASSERT_TRUE(LocalRecoveryOperation::create(store, test.source.runtime, test.source.lane,
@@ -122,6 +128,8 @@ TEST(LocalRecovery, ReopenedBlockFilesRebuildProtectedPrimaryAndOverflowOwners)
     restored.reset();
     pages.reset();
     loader.reset();
+    store.reset();
+    uring.reset();
     EXPECT_EQ(ledger->stats().protected_ranges, 0U);
     ledger.reset();
     credits.seal();

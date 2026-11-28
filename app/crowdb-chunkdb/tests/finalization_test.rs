@@ -258,3 +258,129 @@ async fn finalizer_recovers_padded_shared_objects_written_after_the_persisted_cu
     assert_eq!(current.strips[0].usage_bitmap[0], 0b0000_0111);
     assert!(current.strips[0].usage_bitmap[1..].iter().all(|byte| *byte == 0));
 }
+
+/// Three Tree page frames of `id`, each zero-padded to its bitmap units: one
+/// unit compressed, two units stored as written, one unit compressed.
+fn compressed_tree_pack(id: crowdb_protocol::common::ChunkId) -> Vec<u8> {
+    use crowdb_protocol::frame::{
+        encode_frame_parts, parse_header, FrameCodec, FrameExtension, FrameType, FRAME_HEADER_BYTES,
+    };
+
+    // A body that repeats shrinks to a fraction of a unit; one without a
+    // pattern does not shrink and is stored as written, on two units.
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let noise: Vec<u8> = (0..5000)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()[3]
+        })
+        .collect();
+    let clear = [0x7A_u8; 16];
+    let mut image = Vec::new();
+    let mut codecs = Vec::new();
+    for body in [vec![0x41_u8; 8000], noise, vec![0x42; 60_000]] {
+        let frame = encode_frame_parts(
+            FrameType::BtreePage,
+            FrameExtension::None,
+            id,
+            &clear,
+            &body,
+            true,
+            1,
+        )
+        .unwrap();
+        codecs.push(parse_header(&frame[..FRAME_HEADER_BYTES]).unwrap().codec);
+        image.extend_from_slice(&frame);
+        image.resize(image.len().next_multiple_of(4096), 0);
+    }
+    assert_eq!(codecs, [FrameCodec::Lz4, FrameCodec::None, FrameCodec::Lz4]);
+    assert_eq!(image.len(), 4 * 4096);
+    image
+}
+
+/// Tree page frames as a pack writes them: each on its own bitmap units, some
+/// compressed, with zeros up to the next unit. The scan walks them by the
+/// stored length their headers give and finds the ones written after the
+/// persisted cursor.
+#[tokio::test]
+async fn finalizer_recovers_compressed_tree_frames_and_their_padding_after_the_persisted_cursor() {
+    let cluster = KvCluster::start_pinned().await;
+    let hardware = cluster.make_hardware_client();
+    seed_hardware(&hardware).await;
+    let _diskdb = DiskdbServer::start(&cluster).await;
+    let service = cluster.make_service_registry_client();
+    let mut diskio = Vec::new();
+    for index in 0..4 {
+        diskio.push(
+            common::diskio_stub::TestDiskio::start(
+                &service,
+                9000 + index,
+                100 + index,
+                10 + index,
+                1000 + index,
+            )
+            .await,
+        );
+    }
+    let harness = ChunkdbHarness::start(&cluster).await;
+    let io = Arc::new(ConversionDiskIo::connect(&service, &hardware).await.unwrap());
+    let chunk = harness
+        .handler
+        .allocate_chunk(
+            None,
+            1,
+            1,
+            StripType::Mirror,
+            0,
+            0,
+            3,
+            ChunkType::BtreePage,
+            1,
+            60_000,
+        )
+        .await
+        .unwrap();
+    let id = chunk.id.unwrap();
+
+    let image = compressed_tree_pack(id);
+
+    let strip = &chunk.strips[0];
+    let Some(crowdb_protocol::chunkdb::rpc::Strip::MirrorStrip(mirrors)) = &strip.strip else {
+        panic!("expected mirrors");
+    };
+    for segment in &mirrors.segments {
+        io.write_segment(
+            segment,
+            u64::from(strip.unit_kb) * 1024,
+            bytes::Bytes::from(image.clone()),
+        )
+        .await
+        .unwrap();
+    }
+    // The first page was confirmed; the other two were written but their info update was lost.
+    harness
+        .handler
+        .advance_chunk_write(&id, 1, chunk.modify_ts, 4096, None, 60_000)
+        .await
+        .unwrap();
+    let bindings = BindingCache::new();
+    bindings
+        .replace(default_binding_table(STORE_ID, DATA_GROUP_ID))
+        .unwrap();
+    let tasks = TaskStore::new(cluster.make_crowdb_client(), bindings);
+    let mut task = tasks
+        .get(&id, TASK_KIND_FINALIZE_CHUNK, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    task.eligible_at_ms = 0;
+    let finalizer = FinalizeChunkTaskHandler::new(Arc::clone(&harness.handler), io);
+    assert!(matches!(finalizer.execute(&task).await, TaskOutcome::Complete));
+    let current = harness.handler.query_chunk(&id).await.unwrap();
+    assert_eq!(current.state, ChunkState::Sealed as i32);
+    assert_eq!(current.acknowledged_cursor, 4 * 4096);
+    assert_eq!(current.strips[0].usage_bitmap[0], 0b0000_1111);
+    assert!(current.strips[0].usage_bitmap[1..].iter().all(|byte| *byte == 0));
+}
