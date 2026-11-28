@@ -1,8 +1,9 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! WAL scan: segment epochs, the search after an invalid position, the
-//! classification of segments, and the check and repair entries.
+//! WAL scan: segment epochs, where a segment without an entry ends, the
+//! search after an invalid position below a seal length, the classification
+//! of segments, and the check and repair entries.
 
 use bytes::Bytes;
 use crowdb_paxos_kv::paxos::roles::{PxBallot, PxLogEntry, PxProposalNumber};
@@ -213,10 +214,9 @@ async fn a_torn_tail_ends_the_segment_and_no_other_epoch_is_read() {
     assert_eq!((found.seal_length, found.record_count, found.epoch), (0, 0, None));
 }
 
-#[tokio::test]
-async fn a_valid_frame_after_an_invalid_region_makes_the_segment_damaged() {
-    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("wal-scan-damage");
-    let ours = epoch(7);
+/// Segments whose bytes are invalid before valid frames, and the offsets of the
+/// records in the intact layout.
+fn damage_cases(ours: SegmentEpoch) -> (Vec<DamageCase>, Vec<usize>) {
     let big = record_with(3, vec![5; 150_000]);
     let (valid, at) = layout(ours, &[record(1), record(2), big, record(4), record(5)]);
 
@@ -282,40 +282,141 @@ async fn a_valid_frame_after_an_invalid_region_makes_the_segment_damaged() {
         vec![(0, at[1] as u64), (at[4] as u64, at[5] as u64)],
         vec![2, 3, 4],
     ));
+    (cases, at)
+}
 
+/// Without an entry the segment ends at its first invalid position. Nothing
+/// after it was acknowledged, so it is neither read nor reported.
+async fn ends_at_the_first_invalid_position(
+    root: &Path,
+    name: &str,
+    bytes: &[u8],
+    first_invalid: u64,
+    before_invalid: &[u64],
+    ours: SegmentEpoch,
+) {
+    let _ = std::fs::remove_file(root.join("group1").join(SEGMENT_META_FILE));
+    write_segment(root, bytes);
+    let (segment, slots) = scan_one(root).await;
+    assert_eq!(segment.state, SegmentState::Unsealed, "{name}");
+    assert!(segment.invalid.is_empty(), "{name}");
+    assert_eq!(segment.records_after_invalid, 0, "{name}");
+    assert_eq!(slots, before_invalid, "{name}");
+    let found = segment.found.unwrap();
+    assert_eq!(found.seal_length, first_invalid, "{name}");
+    assert_eq!(found.record_count as usize, before_invalid.len(), "{name}");
+    assert_eq!(found.epoch, (first_invalid > 0).then_some(ours), "{name}");
+    assert_eq!(segment.repair_entry(), Some(found), "{name}");
+    assert_eq!(replay_slots(root).await.unwrap(), before_invalid, "{name}");
+}
+
+/// The same bytes below a seal length were all acknowledged: damage.
+async fn is_damaged_below_a_seal_length(
+    root: &Path,
+    name: &str,
+    bytes: &[u8],
+    invalid: &[(u64, u64)],
+    expected_slots: &[u64],
+    before_invalid: &[u64],
+    ours: SegmentEpoch,
+) {
+    let first_invalid = invalid[0].0;
+    let meta = root.join("group1").join(SEGMENT_META_FILE);
+    let sealed = SealedEntry {
+        segment_id: 1,
+        seal_length: bytes.len() as u64,
+        min_slot: 1,
+        max_slot: 5,
+        record_count: 5,
+        max_term: 1,
+        vote: None,
+        epoch: Some(ours),
+    };
+    std::fs::write(&meta, sealed_entry_frame(&sealed)).unwrap();
+    let before = files(root);
+    let (segment, slots) = scan_one(root).await;
+    assert_eq!(
+        segment.state,
+        SegmentState::Damaged(Damage::InvalidRegions),
+        "{name}"
+    );
+    assert_eq!(regions(&segment), invalid, "{name}");
+    assert_eq!(slots, expected_slots, "{name}");
+    let found = segment.found.unwrap();
+    assert_eq!(found.seal_length, first_invalid, "{name}");
+    assert_eq!(found.epoch, Some(ours), "{name}");
+    assert_eq!(found.record_count as usize, expected_slots.len(), "{name}");
+    assert_eq!(
+        segment.records_after_invalid as usize,
+        expected_slots.len() - before_invalid.len(),
+        "{name}"
+    );
+    assert_eq!(segment.repair_entry(), None, "{name}");
+
+    // Replay refuses the group, and a partial repair writes nothing.
+    assert!(replay_slots(root).await.is_err(), "{name}");
+    let disks = [root.to_path_buf()];
+    let repair = repair_group(&Arc::new(IoBackend::File), &disks, 1, RepairMode::Partial)
+        .await
+        .unwrap();
+    assert_eq!(repair.entries_written, 0, "{name}");
+    assert_eq!(repair.scan.damaged().count(), 1, "{name}");
+    assert_eq!(files(root), before, "{name}");
+
+    // A rebuild reads no entry, so it seals the segment like an unsealed one.
+    let repair = repair_group(&Arc::new(IoBackend::File), &disks, 1, RepairMode::Rebuild)
+        .await
+        .unwrap();
+    assert_eq!(repair.entries_written, 1, "{name}");
+    assert_eq!(repair.scan.damaged().count(), 0, "{name}");
+    assert_eq!(replay_slots(root).await.unwrap(), before_invalid, "{name}");
+}
+
+#[tokio::test]
+async fn an_unsealed_segment_ends_at_its_first_invalid_position_and_a_sealed_one_is_damaged() {
+    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("wal-scan-damage");
+    let ours = epoch(7);
+    let (cases, at) = damage_cases(ours);
     for (name, bytes, invalid, expected_slots) in cases {
-        write_segment(root.path(), &bytes);
-        let before = files(root.path());
-        let (segment, slots) = scan_one(root.path()).await;
-        assert_eq!(
-            segment.state,
-            SegmentState::Damaged(Damage::InvalidRegions),
-            "{name}"
-        );
-        assert_eq!(regions(&segment), invalid, "{name}");
-        assert_eq!(slots, expected_slots, "{name}");
-        let found = segment.found.unwrap();
-        assert_eq!(found.seal_length, invalid[0].0, "{name}");
-        assert_eq!(found.epoch, Some(ours), "{name}");
-        assert_eq!(found.record_count as usize, expected_slots.len(), "{name}");
-        let after = expected_slots
+        let first_invalid = invalid[0].0;
+        let before_invalid: Vec<u64> = expected_slots
             .iter()
-            .filter(|slot| at[usize::try_from(**slot).unwrap() - 1] as u64 >= invalid[0].0)
-            .count();
-        assert_eq!(segment.records_after_invalid as usize, after, "{name}");
-        assert_eq!(segment.repair_entry(), None, "{name}");
-
-        // Replay refuses the group, and no repair writes anything.
-        assert!(replay_slots(root.path()).await.is_err(), "{name}");
-        for mode in [RepairMode::Partial, RepairMode::Rebuild] {
-            let repair = repair_group(&Arc::new(IoBackend::File), &[root.path().to_path_buf()], 1, mode)
-                .await
-                .unwrap();
-            assert_eq!(repair.entries_written, 0, "{name}");
-            assert_eq!(repair.scan.damaged().count(), 1, "{name}");
-        }
-        assert_eq!(files(root.path()), before, "{name}");
+            .copied()
+            .filter(|slot| (at[usize::try_from(*slot).unwrap() - 1] as u64) < first_invalid)
+            .collect();
+        ends_at_the_first_invalid_position(root.path(), name, &bytes, first_invalid, &before_invalid, ours)
+            .await;
+        is_damaged_below_a_seal_length(
+            root.path(),
+            name,
+            &bytes,
+            &invalid,
+            &expected_slots,
+            &before_invalid,
+            ours,
+        )
+        .await;
     }
+}
+
+/// An interrupted write leaves invalid bytes where its record starts. A valid
+/// frame of the segment that starts no record there is something else.
+#[tokio::test]
+async fn a_valid_frame_that_starts_no_record_is_damage_without_an_entry_too() {
+    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("wal-scan-not-record");
+    let ours = epoch(7);
+    let (mut bytes, offsets) = layout(ours, &[record(1)]);
+    let end = offsets[1];
+    // The frames of a record after its first one, where a record must start.
+    let multi = record_with(3, vec![5; 150_000]).encode_at(ours, end as u64);
+    bytes.extend_from_slice(&multi[MAX_FRAME_BYTES..]);
+    write_segment(root.path(), &bytes);
+    let (segment, slots) = scan_one(root.path()).await;
+    assert_eq!(segment.state, SegmentState::Damaged(Damage::InvalidRegions));
+    assert_eq!(slots, [1]);
+    assert_eq!(regions(&segment), [(end as u64, bytes.len() as u64)]);
+    assert_eq!(segment.repair_entry(), None);
+    assert!(replay_slots(root.path()).await.is_err());
 }
 
 #[tokio::test]
@@ -342,6 +443,22 @@ async fn the_search_finds_a_frame_at_any_distance() {
         let next = bytes.len();
         bytes.extend_from_slice(&record(2).encode_at(ours, next as u64));
         write_segment(root.path(), &bytes);
+        // The search runs below a seal length, where the gap is damage.
+        let sealed = SealedEntry {
+            segment_id: 1,
+            seal_length: bytes.len() as u64,
+            min_slot: 1,
+            max_slot: 2,
+            record_count: 2,
+            max_term: 1,
+            vote: None,
+            epoch: Some(ours),
+        };
+        std::fs::write(
+            root.path().join("group1").join(SEGMENT_META_FILE),
+            sealed_entry_frame(&sealed),
+        )
+        .unwrap();
         let (segment, slots) = scan_one(root.path()).await;
         assert_eq!(slots, [1, 2], "{gap}");
         assert_eq!(regions(&segment), [(start as u64, next as u64)], "{gap}");

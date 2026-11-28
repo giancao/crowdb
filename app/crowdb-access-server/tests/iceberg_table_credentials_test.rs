@@ -289,3 +289,86 @@ async fn published_table_credentials_preserve_read_only_roles() {
     }
     fixture.finish().await;
 }
+
+fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        .try_into()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_configured_grant_lifetime_bounds_the_vended_credential_and_its_window() {
+    let fixture = TestTableHttp::vending_with_grant_ttl(4_000).await;
+    fixture.install("events").await;
+    let before = wall_ms();
+    let response = fixture
+        .request(
+            Method::GET,
+            "/v1/namespaces/analytics/tables/events/credentials",
+            "w",
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), 200);
+    let after = wall_ms();
+    let body: Value = response.json().await.unwrap();
+    let config = &body["storage-credentials"][0]["config"];
+    let (key, token) = (
+        config["s3.access-key-id"].as_str().unwrap(),
+        config["s3.session-token"].as_str().unwrap(),
+    );
+    let auth =
+        BearerAuthenticator::new(&"r".repeat(32), &"w".repeat(32), &"m".repeat(32), &"c".repeat(32)).unwrap();
+    let verified = FileGrantIssuer::new(auth.namespace_token_key(), 4_000)
+        .unwrap()
+        .verify(key, token, fixture.context, after)
+        .unwrap();
+    let grant = verified.grant();
+    // Issued at the start of a two second window, so between two and four seconds are left.
+    assert_eq!(grant.expires_ms - grant.issued_ms, 4_000);
+    assert_eq!(grant.issued_ms % 2_000, 0);
+    assert!(grant.expires_ms > before + 2_000 && grant.expires_ms <= after + 4_000);
+    // A server configured with a shorter lifetime does not accept this grant.
+    assert!(FileGrantIssuer::new(auth.namespace_token_key(), 3_999)
+        .unwrap()
+        .verify(key, token, fixture.context, after)
+        .is_err());
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn the_grant_lifetime_is_set_within_bounds_and_before_the_routes_that_use_it() {
+    let service = || {
+        let store = std::sync::Arc::new(common::TestStore::default());
+        let repository =
+            std::sync::Arc::new(CatalogRepository::new(store.clone(), ClearBounds::default()).unwrap());
+        let auth =
+            BearerAuthenticator::new(&"r".repeat(32), &"w".repeat(32), &"m".repeat(32), &"c".repeat(32))
+                .unwrap();
+        (
+            crowdb_access_server::iceberg::IcebergHttpService::new(
+                repository,
+                auth,
+                std::time::Duration::from_secs(2),
+            ),
+            store,
+        )
+    };
+    for ttl_ms in [0, 999, 1_800_001] {
+        assert!(service().0.with_file_grant_ttl(ttl_ms).is_err());
+    }
+    assert!(service().0.with_file_grant_ttl(1_000).is_ok());
+    let (vending, store) = service();
+    let vending = vending
+        .with_tables(
+            store.clone(),
+            std::sync::Arc::new(blocks::TestFileBlocks::default()),
+        )
+        .unwrap()
+        .with_table_credentials(store, "http://127.0.0.1:1".into())
+        .unwrap();
+    assert!(vending.with_file_grant_ttl(4_000).is_err());
+}

@@ -501,3 +501,63 @@ async fn accepted_entries_are_marked_durable_with_their_records() {
         Some((entry, true))
     );
 }
+
+/// An orderly shutdown seals the journal. The segment it wrote has a seal
+/// length, so a record damaged afterwards is damage; in a segment that a
+/// crash left without one, the journal would end at that record.
+#[tokio::test]
+async fn an_orderly_shutdown_seals_the_journal_so_that_later_damage_is_found() {
+    use crowdb_paxos_kv::wal::replay::journal_damage;
+    use crowdb_paxos_kv::wal::scan::{scan_group, MetadataUse, SegmentState};
+
+    let tmp = crowdb_test_harness::test_dirs::tempdir_in_test_data("persistence-shutdown-seal");
+    let wal_dir = tmp.path().join("wal");
+    let disks = vec![wal_dir.clone()];
+    {
+        let wal = create_file_wal(wal_dir.clone()).await;
+        let mut replica = PxLocalReplica::new(REPLICA_ID, PxLocalReplicaRole::Leader);
+        replica.set_wal(Arc::clone(&wal));
+        for slot in 1..=3 {
+            let reply = replica.on_accept(&write_entry(slot, b"key", b"value")).await;
+            assert!(
+                matches!(
+                    reply,
+                    crowdb_paxos_kv::paxos::roles::PxAcceptReply::Accepted { .. }
+                ),
+                "slot {slot} should be accepted: {reply:?}"
+            );
+        }
+        let report = replica.shutdown(std::time::Duration::from_secs(2)).await;
+        assert!(report.is_clean(), "{:?}", report.errors);
+    }
+
+    let backend = Arc::new(IoBackend::File);
+    let scan = scan_group(&backend, &disks, GROUP, MetadataUse::Read, |_, _, _, _| {})
+        .await
+        .expect("scan");
+    let written: Vec<_> = scan
+        .segments
+        .iter()
+        .filter(|segment| segment.found.is_some_and(|found| found.record_count > 0))
+        .collect();
+    assert_eq!(written.len(), 1, "{:?}", scan.segments);
+    assert_eq!(written[0].state, SegmentState::Consistent);
+    let sealed = written[0].entry.expect("the shutdown recorded a seal length");
+    assert_eq!(sealed.record_count, 3);
+    // Only the empty segment the seal started has no entry.
+    for segment in &scan.segments {
+        if segment.segment_id != written[0].segment_id {
+            assert_eq!(segment.state, SegmentState::Unsealed);
+            assert_eq!(segment.found.map(|found| found.seal_length), Some(0));
+        }
+    }
+
+    let file = wal_dir.join(format!("group{GROUP}/seg-{:07}.ck", written[0].segment_id));
+    let mut bytes = std::fs::read(&file).expect("read the sealed segment");
+    bytes[40] ^= 1;
+    std::fs::write(&file, bytes).expect("damage the first record");
+    let error = replay_group(&backend, &disks, GROUP)
+        .await
+        .expect_err("a damaged record below a seal length fails the replay");
+    assert!(journal_damage(&error).is_some(), "{error}");
+}

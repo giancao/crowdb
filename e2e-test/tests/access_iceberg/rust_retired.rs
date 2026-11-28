@@ -9,7 +9,6 @@ use super::{
 use crowdb_access_iceberg::catalog::CatalogError;
 use crowdb_access_iceberg::{
     catalog::{CatalogRepository, ClearBounds, ManagementPrivilege},
-    file::FILE_GRANT_TTL_MS,
     key::OperationId,
     operation::{ManagementAction, ManagementRequest, RequestIdentity},
 };
@@ -20,9 +19,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[ignore = "requires pinned Apache Iceberg Rust client and native retirement grace"]
 async fn official_rust_client_rejects_retired_native_catalog_after_full_grace() {
     let stack = TestNativeStorage::new();
+    // The catalog delegates access for as long as the frontends' file grants live, which is what
+    // lets them serve tables; the case's configuration keeps that, and so the grace, short.
+    let artifacts = std::path::PathBuf::from(std::env::var("CROWDB_E2E_ARTIFACTS").unwrap());
+    let access: crowdb_access_server::config::AccessConfig =
+        crowdb_common::config::load_from_file(&artifacts.join("iceberg.toml")).unwrap();
     let bounds = ClearBounds {
-        request_ms: 300_000,
-        delegated_access_ms: FILE_GRANT_TTL_MS,
+        request_ms: 10_000,
+        delegated_access_ms: access.iceberg_file_grant_ttl_ms(),
         ..ClearBounds::default()
     };
     let repository = CatalogRepository::new(stack.store().await, bounds).unwrap();

@@ -7,7 +7,7 @@ use super::{catalog_key, KvRootCatalogStore};
 use bytes::Bytes;
 use crowdb_paxos_kv_client::BatchOp;
 use crowdb_protocol::chunk_stream::StreamProcessIdentity;
-use crowdb_protocol::timing::{MAX_WRITE_CLOCK_SKEW_MS, MAX_WRITE_REQUEST_AGE_MS};
+use crowdb_protocol::timing::{write_request_age_ms, MAX_WRITE_CLOCK_SKEW_MS};
 use crowdb_tree_ffi::CtError;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -94,7 +94,7 @@ impl KvRootCatalogStore {
                 }
                 let deadline = words[1]
                     .checked_add(MAX_WRITE_CLOCK_SKEW_MS)
-                    .and_then(|value| value.checked_add(MAX_WRITE_REQUEST_AGE_MS))
+                    .and_then(|value| value.checked_add(write_request_age_ms()))
                     .ok_or(CtError::Corruption)?;
                 Ok(wall_time_ms()? >= deadline)
             }

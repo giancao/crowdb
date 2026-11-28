@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -37,6 +37,7 @@ struct BlockDeviceControllerInner {
     full: AtomicBool,
     io_error: AtomicBool,
     sync_error: AtomicBool,
+    segment_sync_failures: AtomicU32,
     corrupt_requests: Mutex<Vec<(PathBuf, u64)>>,
 }
 
@@ -54,6 +55,30 @@ impl BlockDeviceController {
     /// but cannot persist them, exercising the flush worker's error path (W3).
     pub fn inject_sync_error(&self, on: bool) {
         self.inner.sync_error.store(on, Ordering::Release);
+    }
+
+    /// Fail the next `count` durable flushes of segment files, and no other
+    /// file's: a transient failure, where [`Self::inject_sync_error`] lasts.
+    pub fn fail_segment_syncs(&self, count: u32) {
+        self.inner.segment_sync_failures.store(count, Ordering::Release);
+    }
+
+    fn check_segment_sync(&self, path: &Path) -> io::Result<()> {
+        let segment = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("seg-"));
+        let failures = &self.inner.segment_sync_failures;
+        if segment
+            && failures
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| left.checked_sub(1))
+                .is_ok()
+        {
+            return Err(io::Error::other(
+                "BlockDevice: injected transient durable-flush failure",
+            ));
+        }
+        Ok(())
     }
 
     fn check_sync(&self) -> io::Result<()> {
@@ -777,6 +802,7 @@ impl MemBlockSegment {
     }
 
     pub(super) fn fdatasync(&self) -> io::Result<()> {
+        self.device.controller.check_segment_sync(&self.segment_path)?;
         self.device.controller.check_sync()?;
         self.device.controller.check_write()?;
         self.device.fdatasync_count.fetch_add(1, Ordering::AcqRel);

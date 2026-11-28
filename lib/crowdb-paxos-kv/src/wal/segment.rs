@@ -168,6 +168,14 @@ impl WalSegment {
         Ok(())
     }
 
+    /// Leave this segment after a failed write. It ends at `len`, what it
+    /// held before that write, and takes no more; the bytes of the failed
+    /// write stay in the file, past the seal length the caller records.
+    pub(super) fn abandon(&mut self, len: u64) {
+        self.write_offset = len;
+        self.sealed = true;
+    }
+
     /// Current logical file length (write offset).
     #[must_use]
     #[allow(clippy::len_without_is_empty)]

@@ -323,3 +323,54 @@ fn persisted_delegation_bound_is_independent_of_issuer_configuration() {
         Err(FileGrantError::Invalid)
     ));
 }
+
+#[test]
+fn a_shorter_lifetime_shortens_the_issuance_window_with_it() {
+    let auth = authenticator();
+    let principal = auth.authenticate(&format!("Bearer {}", "w".repeat(32))).unwrap();
+    let context = context();
+    let table = TableId::random();
+    let mut authority = authority(context);
+    authority.admission_bounds.delegated_access_ms = 4_000;
+    let issuer = FileGrantIssuer::new([1; 32], 4_000).unwrap();
+    let limits = FileDelegationLimits {
+        ttl_ms: 4_000,
+        ..limits()
+    };
+    let issue = |now_ms| {
+        limits
+            .issue(&issuer, principal, context, &authority, target(table), now_ms)
+            .unwrap()
+    };
+    // The window is half the lifetime: one credential until 2 s, and at least 2 s left on it.
+    let first = issue(10_000);
+    let same = issue(11_999);
+    assert_eq!(first.session_token(), same.session_token());
+    assert_eq!(
+        (first.grant().issued_ms, first.grant().expires_ms),
+        (10_000, 14_000)
+    );
+    let next = issue(12_000);
+    assert_ne!(first.session_token(), next.session_token());
+    assert_eq!(
+        (next.grant().issued_ms, next.grant().expires_ms),
+        (12_000, 16_000)
+    );
+    // A catalog bounded below the lifetime gets no grant, and a lifetime too short to halve none.
+    authority.admission_bounds.delegated_access_ms = 3_999;
+    assert_eq!(
+        limits
+            .issue(&issuer, principal, context, &authority, target(table), 10_000)
+            .err(),
+        Some(FileGrantError::Bounds)
+    );
+    authority.admission_bounds.delegated_access_ms = 4_000;
+    let unhalvable = FileDelegationLimits { ttl_ms: 1, ..limits };
+    assert_eq!(
+        unhalvable
+            .issue(&issuer, principal, context, &authority, target(table), 10_000)
+            .err(),
+        Some(FileGrantError::Invalid)
+    );
+    assert_eq!(issuer.max_ttl_ms(), 4_000);
+}

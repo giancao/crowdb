@@ -6,7 +6,7 @@
 use super::{invalid, Result, StreamProcessLeaseClient, StreamProcessLeaseError};
 use crowdb_protocol::{
     chunk_stream::StreamProcessIdentity,
-    timing::{MAX_WRITE_CLOCK_SKEW_MS, MAX_WRITE_REQUEST_AGE_MS},
+    timing::{write_request_age_ms, MAX_WRITE_CLOCK_SKEW_MS},
 };
 
 impl StreamProcessLeaseClient {
@@ -34,7 +34,7 @@ impl StreamProcessLeaseClient {
             };
             let safe = expires
                 .checked_add(MAX_WRITE_CLOCK_SKEW_MS)
-                .and_then(|value| value.checked_add(MAX_WRITE_REQUEST_AGE_MS))
+                .and_then(|value| value.checked_add(write_request_age_ms()))
                 .ok_or_else(|| invalid("process exclusion deadline overflow"))?;
             if now_ms < safe {
                 return Ok(None);

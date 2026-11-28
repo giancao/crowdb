@@ -4,11 +4,12 @@
 
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 from chunkdb_fixture import ChunkdbCluster, ChunkdbStorageCluster
 from chunk_kv_fixture import ChunkKvCluster
-from access_iceberg_fixture import AccessIcebergCluster
+from access_iceberg_fixture import AccessIcebergCluster, access_config
 from access_dataset_fixture import AccessDatasetCluster
 from s3_node_fixture import S3NodeCluster
 from s3_recovery import run_recovery
@@ -117,6 +118,37 @@ class StorageReadinessTest(unittest.TestCase):
         self.assertEqual(cluster.control.call_args_list, [
             call({"action": "kill", "node": 11}),
             call({"action": "start", "node": 11})])
+
+    def test_iceberg_frontends_keep_the_file_grant_lifetime_of_the_server_unless_a_case_names_one(self):
+        tomllib = __import__("tomllib")
+        self.assertNotIn("file_grant_ttl_ms", tomllib.loads(access_config())["iceberg"])
+        named = tomllib.loads(access_config(4000))["iceberg"]
+        self.assertEqual((named["file_grant_ttl_ms"], named["large_mirror_copies"]), (4000, 2))
+        self.assertEqual(named["small_write"], tomllib.loads(access_config())["iceberg"]["small_write"])
+        retired = next(case for case in __import__("scenarios").ICEBERG_CASES if "rust_retired" in case.name)
+        self.assertEqual(retired.iceberg_file_grant_ttl_ms, 4000)
+
+    def test_every_test_diskio_and_chunk_kv_name_the_same_write_request_age(self):
+        tomllib = __import__("tomllib")
+        diskio_config = __import__("diskio_config")
+        age = diskio_config.WRITE_REQUEST_AGE_MS
+        overrides = Path(__import__("fixture").__file__).resolve().parent / "overrides"
+        self.assertEqual(tomllib.loads((overrides / "diskio.toml").read_text())["server"]["max_write_request_age_ms"], age)
+        self.assertEqual(tomllib.loads((overrides / "chunk-kv.toml").read_text())["max_write_request_age_ms"], age)
+        with tempfile.TemporaryDirectory() as root:
+            diskio_config.diskio_arguments(Path(root), "0.0.0.0")
+            written = tomllib.loads((Path(root) / "diskio.toml").read_text())
+        self.assertEqual(written["server"]["max_write_request_age_ms"], age)
+        for module in ("chunk_kv_fixture", "s3_node_fixture"):
+            source = Path(__import__(module).__file__).read_text()
+            self.assertIn("max_write_request_age_ms = {WRITE_REQUEST_AGE_MS}", source, module)
+
+    def test_iceberg_gc_cases_on_the_default_idle_interval_take_their_next_window_sooner(self):
+        cases = __import__("scenarios").ICEBERG_CASES
+        timer_free = [case for case in cases if case.iceberg_gc and case.iceberg_gc_interval_ms is None]
+        self.assertEqual(len(timer_free), 4)
+        self.assertEqual({case.iceberg_gc_retry_base_ms for case in timer_free}, {200})
+        self.assertTrue(all(case.iceberg_gc_retry_base_ms is None for case in cases if case not in timer_free))
 
     def test_protocol_restart_selects_fenced_recovery_readiness(self):
         for kind in (AccessIcebergCluster, AccessDatasetCluster):

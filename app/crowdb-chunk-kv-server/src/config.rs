@@ -38,6 +38,9 @@ pub struct ChunkKvServerConfig {
     pub catalog_refresh_interval_ms: u64,
     pub max_split_catchup_lag_records: u64,
     pub shutdown_drain_timeout_ms: u64,
+    /// How long this server lets the writes of a writer that lost its
+    /// authority age out. Not less than what any `DiskIO` of the cluster admits.
+    pub max_write_request_age_ms: u64,
     pub rpc_workers: u32,
     pub rpc_rdma: Option<crowdb_rpc_ffi::RdmaConfig>,
     pub storage: StorageConfig,
@@ -65,6 +68,7 @@ impl Default for ChunkKvServerConfig {
             catalog_refresh_interval_ms: 5_000,
             max_split_catchup_lag_records: 1_024,
             shutdown_drain_timeout_ms: 30_000,
+            max_write_request_age_ms: crowdb_protocol::timing::MAX_WRITE_REQUEST_AGE_MS,
             rpc_workers: 2,
             rpc_rdma: None,
             storage: StorageConfig::default(),
@@ -150,6 +154,14 @@ impl ChunkKvServerConfig {
             return Err(ConfigError::Invalid(
                 "partition capacity and lifecycle intervals must be nonzero".into(),
             ));
+        }
+        if self.max_write_request_age_ms == 0
+            || self.max_write_request_age_ms > crowdb_protocol::timing::MAX_WRITE_REQUEST_AGE_MS
+        {
+            return Err(ConfigError::Invalid(format!(
+                "max_write_request_age_ms must be between 1 and {}",
+                crowdb_protocol::timing::MAX_WRITE_REQUEST_AGE_MS
+            )));
         }
         self.validate_tree_config()?;
         self.storage.validate()?;

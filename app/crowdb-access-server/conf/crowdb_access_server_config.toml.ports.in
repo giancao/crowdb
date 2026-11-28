@@ -49,6 +49,7 @@ max_chunk_size = 1073741824
 listen = "127.0.0.1:@ACCESS_SERVER_ICEBERG_HTTP_BASE@"
 native_budget_bytes = 268435456
 max_chunk_size = 1073741824
+file_grant_ttl_ms = 1800000
 
 [iceberg.gc]
 enabled = false

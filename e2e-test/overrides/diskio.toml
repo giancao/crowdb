@@ -6,3 +6,9 @@
 [group0]
 sync_interval_ms = 1000
 registration_ttl_ms = 10000
+
+# The oldest write this DiskIO admits: five seconds where production has
+# thirty. overrides/chunk-kv.toml names the same value for the Chunk-KV that
+# waits for the writes of a killed owner to age out; the two must agree.
+[server]
+max_write_request_age_ms = 5000

@@ -20,9 +20,13 @@
 //!
 //! ## Durability contract
 //!
-//! An ack resolves `Ok` only after the covering `fdatasync` succeeds. On
-//! failure the writer marks the WAL failed, fails all batched acks, drains
-//! and fails remaining queued records, then exits.
+//! An ack resolves `Ok` only after the covering `fdatasync` succeeds. A
+//! batch whose write or flush fails is written again in a new segment, up
+//! to [`WRITE_RETRIES`] times: the segment it failed in is sealed at what it
+//! held before the batch and takes no more, so a transient error of the
+//! system does not fail the write at once. When the retries are spent the
+//! writer marks the WAL failed, fails all batched acks, drains and fails
+//! remaining queued records, then exits.
 //!
 //! ## Segment metadata
 //!
@@ -117,6 +121,10 @@ pub(crate) enum WriterCommand {
     /// The files of these removed segments are gone.
     Unlinked { segment_ids: Vec<u64> },
 }
+
+/// How often a batch whose write or flush failed is written again, each time
+/// in a new segment, before the writer fails.
+pub const WRITE_RETRIES: u32 = 3;
 
 /// Spawn the writer task for one pipeline. Returns the command sender.
 #[allow(clippy::too_many_arguments)]
@@ -368,41 +376,30 @@ async fn handle_write_command(
 
     // A MemBlock segment already owns its normal capacity. Rotate before a
     // batch would grow it. An oversized batch can fill a fresh segment.
-    if matches!(backend.as_ref(), IoBackend::MemBlock(_))
+    let rotate_first = matches!(backend.as_ref(), IoBackend::MemBlock(_))
         && segment.record_count != 0
-        && batch_bytes_acc as u64 > segment_size.saturating_sub(segment.len())
-    {
-        if let Err(error) = rotate_segment(
-            segment,
-            meta,
-            backend,
-            pipeline_path,
-            next_segment_id,
-            group_id,
-            index,
-            pipeline_idx,
-        )
-        .await
-        {
-            failed.store(true, Ordering::Release);
-            fail_batch(batch, &error);
-            drain_and_fail_all(rx).await;
-            return false;
-        }
-    }
+        && batch_bytes_acc as u64 > segment_size.saturating_sub(segment.len());
 
-    // Capture segment_id before potential rotation.
-    let segment_id = segment.segment_id;
-
-    let write_result = write_batch(
+    let write_result = write_batch_with_retries(
         segment,
         batch,
         offsets,
+        rotate_first,
+        meta,
+        backend,
+        pipeline_path,
+        next_segment_id,
+        group_id,
+        index,
+        pipeline_idx,
         skip_fsync,
         fsync_summary,
         write_bandwidth,
     )
     .await;
+
+    // The segment the batch is in, before a full one rotates.
+    let segment_id = segment.segment_id;
 
     match write_result {
         Ok(()) => {
@@ -619,6 +616,104 @@ async fn rotate_segment(
     Ok(())
 }
 
+/// Write a batch and make it durable, in the next segment when
+/// `rotate_first` says the current one has no room for it. A try that fails
+/// leaves its segment, and the batch is written again in a new one,
+/// [`WRITE_RETRIES`] times at most.
+#[allow(clippy::too_many_arguments)]
+async fn write_batch_with_retries(
+    segment: &mut WalSegment,
+    batch: &mut [PendingWrite],
+    offsets: &mut Vec<u64>,
+    rotate_first: bool,
+    meta: &mut SegmentMetaWriter,
+    backend: &Arc<IoBackend>,
+    pipeline_path: &std::path::Path,
+    next_segment_id: &Arc<AtomicU64>,
+    group_id: PxGroupId,
+    index: &Arc<ShardedSegmentIndex>,
+    pipeline_idx: usize,
+    skip_fsync: bool,
+    fsync_summary: &OnceLock<Arc<LatencySummary>>,
+    write_bandwidth: &OnceLock<Arc<Bandwidth>>,
+) -> io::Result<()> {
+    if rotate_first {
+        rotate_segment(
+            segment,
+            meta,
+            backend,
+            pipeline_path,
+            next_segment_id,
+            group_id,
+            index,
+            pipeline_idx,
+        )
+        .await?;
+    }
+    let mut retries = 0;
+    loop {
+        let acknowledged_len = segment.len();
+        let error = match write_batch(
+            segment,
+            batch,
+            offsets,
+            skip_fsync,
+            fsync_summary,
+            write_bandwidth,
+        )
+        .await
+        {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        if retries == WRITE_RETRIES {
+            return Err(error);
+        }
+        retries += 1;
+        warn!(
+            pipeline_idx,
+            segment_id = segment.segment_id,
+            retries,
+            %error,
+            "WAL write failed; the batch is written again in a new segment"
+        );
+        abandon_segment(
+            segment,
+            acknowledged_len,
+            meta,
+            backend,
+            pipeline_path,
+            next_segment_id,
+            group_id,
+            index,
+            pipeline_idx,
+        )
+        .await?;
+    }
+}
+
+/// Leave a segment whose last write failed and continue in a new one. The
+/// segment is sealed at `acknowledged_len`, what it held before that write:
+/// nothing of the failed batch is read from it again.
+#[allow(clippy::too_many_arguments)]
+async fn abandon_segment(
+    segment: &mut WalSegment,
+    acknowledged_len: u64,
+    meta: &mut SegmentMetaWriter,
+    backend: &Arc<IoBackend>,
+    pipeline_path: &std::path::Path,
+    next_segment_id: &Arc<AtomicU64>,
+    group_id: PxGroupId,
+    index: &Arc<ShardedSegmentIndex>,
+    pipeline_idx: usize,
+) -> io::Result<()> {
+    segment.abandon(acknowledged_len);
+    meta.seal(&[segment.sealed_entry()]).await?;
+    register_sealed(index, segment, pipeline_idx);
+    *segment = create_segment(backend, pipeline_path, next_segment_id, group_id).await?;
+    Ok(())
+}
+
 /// Publish what the active segment holds. After a rotation the records
 /// just written are in the sealed segment, and this names the new one.
 fn publish_active_tail(active_tail: &ArcSwapOption<ActiveTail>, segment: &WalSegment, pipeline_idx: usize) {
@@ -737,7 +832,19 @@ async fn write_batch(
     }
     segment.write_raw_vectored(&io_slices).await?;
 
-    // Update segment metadata (min/max slot, record_count).
+    // Single durable flush for the whole batch — skipped when skip_fsync is
+    // set (benchmark isolation mode: data written but not durably flushed).
+    if !skip_fsync {
+        let fsync_start = Instant::now();
+        segment.fdatasync().await?;
+        if let Some(s) = fsync_summary.get() {
+            #[allow(clippy::cast_possible_truncation)]
+            s.observe(fsync_start.elapsed().as_nanos() as u64);
+        }
+    }
+
+    // Update segment metadata (min/max slot, record_count) once the batch is
+    // durable: a segment left after a failed write counts none of it.
     for req in batch {
         if req.slot != 0 {
             if req.slot < segment.min_slot {
@@ -751,17 +858,6 @@ async fn write_batch(
         segment.max_term = segment.max_term.max(req.term);
         if let Some(voted_for) = req.vote {
             segment.note_vote(req.term, voted_for);
-        }
-    }
-
-    // Single durable flush for the whole batch — skipped when skip_fsync is
-    // set (benchmark isolation mode: data written but not durably flushed).
-    if !skip_fsync {
-        let fsync_start = Instant::now();
-        segment.fdatasync().await?;
-        if let Some(s) = fsync_summary.get() {
-            #[allow(clippy::cast_possible_truncation)]
-            s.observe(fsync_start.elapsed().as_nanos() as u64);
         }
     }
 

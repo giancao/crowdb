@@ -105,6 +105,11 @@ async fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
+    // Before any stream or catalog writer is waited for.
+    if let Err(error) = crowdb_protocol::timing::set_write_request_age_ms(config.max_write_request_age_ms) {
+        error!(%error, "failed to apply configuration");
+        return std::process::ExitCode::FAILURE;
+    }
 
     let http_addr: SocketAddr = config
         .http_listen_addr

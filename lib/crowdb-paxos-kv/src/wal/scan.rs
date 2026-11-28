@@ -4,11 +4,13 @@
 //! WAL scan: one read of a group's segments and segment metadata that
 //! replay, the read-only check and both repairs share.
 //!
-//! A segment is read record by record. At a position that is not a valid
-//! record the scan searches on, byte by byte, for the next valid frame of
-//! the segment's epoch. Finding none, the position is where the segment's
-//! content ends. Finding one, the bytes in between are an invalid region and
-//! the segment is damaged; the records after it are still read.
+//! A segment is read record by record. A segment without a sealed entry
+//! ends at its first position that is not a valid record: writes are
+//! acknowledged in order, so nothing after an interrupted write was. Below
+//! a seal length every byte belongs to a record, so there the scan searches
+//! on, byte by byte, for the next valid frame of the segment's epoch: the
+//! bytes up to it are an invalid region, the segment is damaged, and the
+//! records after it are still read for the report.
 //!
 //! The scan only reads. [`repair_group`] writes the entries a scan calls for.
 
@@ -32,7 +34,8 @@ use super::IoBackend;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Damage {
     /// Bytes that are not valid records where records must be: anywhere
-    /// below a seal length, or before a later valid frame.
+    /// below a seal length. Without an entry, only a valid frame that starts
+    /// no record where a record must start.
     InvalidRegions,
     /// The file ends before its seal length.
     ShorterThanSeal { file_len: u64 },
@@ -45,7 +48,8 @@ pub enum Damage {
 pub enum SegmentState {
     /// Its entry and its records agree.
     Consistent,
-    /// It has no entry and its records end where the valid frames end.
+    /// It has no entry and its records end at the first invalid position,
+    /// whatever follows it.
     Unsealed,
     /// Its records are valid up to the seal length, but the entry counts
     /// them differently.
@@ -175,8 +179,17 @@ async fn scan_records(
             }
             Err(_) => {
                 valid_end.get_or_insert(position);
-                let next = match reader.frames_at(position).await? {
-                    // Valid frames that are not a record are not a torn tail.
+                let frames = reader.frames_at(position).await?;
+                if !sealed && invalid.is_empty() && !matches!(frames, FramesAt::NotRecord(_)) {
+                    // Without an entry the records end at their first invalid
+                    // position. A writer acknowledges its writes in order, so
+                    // nothing past that position was acknowledged, whether or
+                    // not valid frames of a later write lie there.
+                    break;
+                }
+                let next = match frames {
+                    // Valid frames that are not a record are not a torn tail:
+                    // an interrupted write cannot leave one where a record starts.
                     FramesAt::NotRecord(end) => Some(end),
                     FramesAt::IncompleteGroup(end) => reader.find_frame(end).await?,
                     FramesAt::None => reader.find_frame(position).await?,

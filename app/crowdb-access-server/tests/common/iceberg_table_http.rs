@@ -61,13 +61,22 @@ impl TestTableHttp {
         Self::start(true, true, bits).await
     }
 
+    /// A vending service whose file grants, and whose catalog's delegation bound, last `ttl_ms`.
+    pub async fn vending_with_grant_ttl(ttl_ms: u64) -> Self {
+        Self::start_with(true, true, 0x3fff, ttl_ms).await
+    }
+
     async fn start(writable: bool, vending: bool, bits: u16) -> Self {
+        Self::start_with(writable, vending, bits, 1_800_000).await
+    }
+
+    async fn start_with(writable: bool, vending: bool, bits: u16, grant_ttl_ms: u64) -> Self {
         let store = Arc::new(TestStore::default());
         let repository = Arc::new(
             CatalogRepository::new(
                 store.clone(),
                 ClearBounds {
-                    delegated_access_ms: if vending { 1_800_000 } else { 0 },
+                    delegated_access_ms: if vending { grant_ttl_ms } else { 0 },
                     ..ClearBounds::default()
                 },
             )
@@ -118,6 +127,8 @@ impl TestTableHttp {
             BearerAuthenticator::new(&"r".repeat(32), &"w".repeat(32), &"m".repeat(32), &"c".repeat(32))
                 .unwrap();
         let service = IcebergHttpService::new(repository, auth, Duration::from_secs(2))
+            .with_file_grant_ttl(grant_ttl_ms)
+            .unwrap()
             .with_namespaces(store.clone())
             .unwrap();
         let blocks = Arc::new(TestFileBlocks::default());

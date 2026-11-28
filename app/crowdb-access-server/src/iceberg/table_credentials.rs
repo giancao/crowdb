@@ -5,7 +5,7 @@ use crowdb_access_iceberg::{
         CatalogAuthority, CatalogContext, CatalogLifecycle, CatalogRepository, CatalogStore, FormatAction,
         RootState,
     },
-    file::{FileGrantIssuer, FILE_GRANT_TTL_MS},
+    file::FileGrantIssuer,
     key::{NamespaceId, TableId},
     namespace::{NamespaceIdentifier, NamespaceRepository, NamespaceStore},
     table::{storage_head_key, TableLifecycle, TableRepository},
@@ -78,7 +78,7 @@ impl TableFileConfig {
             write!(endpoint, "&format-version={}", target.version).expect("string writes do not fail");
         }
         let credentials = FileDelegationLimits {
-            ttl_ms: FILE_GRANT_TTL_MS,
+            ttl_ms: self.issuer.max_ttl_ms(),
             max_request_bytes: 1024 * 1024 * 1024,
             max_file_bytes: 1024 * 1024 * 1024 * 1024,
         }
@@ -118,6 +118,7 @@ impl TableFileConfig {
     pub(super) fn new(
         mut endpoint: String,
         secret: [u8; 32],
+        grant_ttl_ms: u64,
     ) -> Result<Self, crowdb_access_iceberg::error::ValidationError> {
         let uri: hyper::Uri = endpoint
             .parse()
@@ -137,7 +138,7 @@ impl TableFileConfig {
         Ok(Self {
             endpoint,
             issuer: Arc::new(
-                FileGrantIssuer::new(secret, FILE_GRANT_TTL_MS)
+                FileGrantIssuer::new(secret, grant_ttl_ms)
                     .map_err(|_| crowdb_access_iceberg::error::ValidationError::Record)?,
             ),
         })
@@ -180,12 +181,13 @@ impl TableCredentials {
     pub(super) fn new<Store: NamespaceStore + 'static>(
         store: Arc<Store>,
         secret: [u8; 32],
+        grant_ttl_ms: u64,
     ) -> Result<Self, crowdb_access_iceberg::file::FileGrantError> {
         Ok(Self {
             store: store.clone(),
             namespaces: NamespaceRepository::new(store.clone()),
             tables: TableRepository::new(store),
-            issuer: FileGrantIssuer::new(secret, FILE_GRANT_TTL_MS)?,
+            issuer: FileGrantIssuer::new(secret, grant_ttl_ms)?,
         })
     }
 
@@ -353,7 +355,7 @@ impl TableCredentials {
             return Err(unsupported());
         }
         let limits = FileDelegationLimits {
-            ttl_ms: FILE_GRANT_TTL_MS,
+            ttl_ms: self.issuer.max_ttl_ms(),
             max_request_bytes: 1024 * 1024 * 1024,
             max_file_bytes: 1024 * 1024 * 1024 * 1024,
         };

@@ -575,14 +575,15 @@ impl PxLocalReplica {
         self.election_state.lock().clone()
     }
 
-    /// Cascade shutdown: flush WAL + engine state, then rely on
+    /// Cascade shutdown: seal the WAL and flush engine state, then rely on
     /// `Drop` for acceptor/learner resource release (slot list reclaim,
     /// in-memory KV map drop).
     ///
     /// The maintenance loop is already cancelled by `PxGroup::shutdown`
     /// before this method is called, so there is no concurrent
-    /// flush/snapshot risk. The WAL is durably flushed (real `fsync`)
-    /// regardless of `node.wal_skip_fsync` — shutdown always persists. Then
+    /// flush/snapshot risk. The WAL is sealed, which makes it durable (real
+    /// `fsync`) regardless of `node.wal_skip_fsync` and gives every segment
+    /// a seal length. Then
     /// `engine.flush()` drains L0 memtable into L1 B+tree (in-memory);
     /// `persist_snapshot()` writes dirty L1 pages + superblock to the
     /// page store (disk). For `InMemKV` both are no-ops.
@@ -609,17 +610,19 @@ impl PxLocalReplica {
         // owned task's terminal state before shutdown proceeds.
         let mut report = self.stop_apply_loop(per_layer_timeout).await;
 
-        // Durably flush the WAL (real fsync, regardless of node.wal_skip_fsync).
-        // This ensures shutdown always persists data to disk.
+        // Seal the WAL: its records become durable (a real fsync, regardless of
+        // node.wal_skip_fsync) and every segment gets a seal length. After an
+        // orderly stop an invalid frame below a seal length is damage; only a
+        // crash leaves a segment that ends at its first invalid position.
         if let Some(wal) = &self.wal {
-            if let Err(e) = wal.flush_all().await {
+            if let Err(e) = wal.seal_all().await {
                 warn!(
                     replica = self.id,
                     error = %e,
-                    "WAL flush_all failed during shutdown"
+                    "WAL seal_all failed during shutdown"
                 );
             } else {
-                debug!("WAL flush_all completed during shutdown");
+                debug!("WAL seal_all completed during shutdown");
             }
         }
         self.finish_engine_shutdown(&mut report).await;

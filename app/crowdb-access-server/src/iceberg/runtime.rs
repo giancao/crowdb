@@ -5,7 +5,6 @@ use crowdb_access_iceberg::catalog::{
     Capabilities, CatalogError, CatalogLifecycle, CatalogRepository, ManagementPrivilege, RootState,
     RoutedCatalogStore,
 };
-use crowdb_access_iceberg::file::FILE_GRANT_TTL_MS;
 use crowdb_access_iceberg::operation::{ManagementAction, ManagementRequest, RequestIdentity};
 use crowdb_access_iceberg::storage::{
     connect_with_chunk_kv_config, foreground_blocks, IcebergLargeWriteSettings,
@@ -103,6 +102,7 @@ pub async fn run_with_shutdown(
         access_config.common.diskio_connections_per_endpoint,
         access_config.common.diskio_rpc_workers,
         &access_config.common.chunk_kv_rpc,
+        access_config.iceberg_file_grant_ttl_ms(),
     )
     .await?;
     let result = if arguments.is_empty() || arguments == ["serve"] {
@@ -173,7 +173,9 @@ async fn start_listener(
         ),
     );
     let large_write = iceberg_large_write(&access_config)?;
+    let file_grant_ttl_ms = access_config.iceberg_file_grant_ttl_ms();
     let mut service = IcebergHttpService::new(repository.clone(), authentication, timeout)
+        .with_file_grant_ttl(file_grant_ttl_ms)?
         .with_namespaces(store.clone())?
         .with_fileio_native(
             store.clone(),
@@ -183,14 +185,18 @@ async fn start_listener(
         )?
         .with_small_object_threshold(access_config.iceberg_small_write().threshold_exclusive())?
         .with_large_write_policy(large_write)?;
-    if authority.admission_bounds.delegated_access_ms >= FILE_GRANT_TTL_MS {
+    if authority.admission_bounds.delegated_access_ms >= file_grant_ttl_ms {
         let endpoint =
             std::env::var("CROWDB_ICEBERG_PUBLIC_URI").unwrap_or_else(|_| format!("http://{address}"));
         service = service
             .with_tables(store.clone(), blocks.clone())?
             .with_table_credentials(store.clone(), endpoint)?;
     } else {
-        tracing::warn!("table routes disabled: persisted catalog delegation bound is below thirty minutes");
+        tracing::warn!(
+            delegated_access_ms = authority.admission_bounds.delegated_access_ms,
+            file_grant_ttl_ms,
+            "table routes disabled: persisted catalog delegation bound is below the file grant lifetime"
+        );
     }
     let service = Arc::new(service);
     let listener = TcpListener::bind(&address).await?;
@@ -245,6 +251,7 @@ async fn connect_gc_pool(
         access_config.common.diskio_connections_per_endpoint,
         access_config.common.diskio_rpc_workers,
         &access_config.common.chunk_kv_rpc,
+        access_config.iceberg_file_grant_ttl_ms(),
     )
     .await?;
     Ok((gc_store, Some(gc_chunks)))

@@ -7,7 +7,7 @@ use crowdb_access_iceberg::catalog::{
 };
 use crowdb_access_iceberg::file::{
     FileBlockStore, FileGrantError, FileGrantIssuer, FileOperation, FileRecord, FileRepository, FileSealer,
-    MultipartLister, MultipartPartStore, MultipartRepository, RangeError, FILE_GRANT_TTL_MS,
+    MultipartLister, MultipartPartStore, MultipartRepository, RangeError,
 };
 use crowdb_access_iceberg::key::OperationId;
 use crowdb_access_iceberg::storage::{default_large_write, own_large_write};
@@ -86,6 +86,7 @@ impl FileHttp {
         store: Arc<Store>,
         blocks: Arc<dyn FileBlockStore>,
         secret: [u8; 32],
+        grant_ttl_ms: u64,
         region: String,
         native_allocator: Option<Arc<NativeBodyAllocator>>,
     ) -> Result<Self, FileGrantError> {
@@ -105,7 +106,7 @@ impl FileHttp {
             multipart: MultipartRepository::new(store.clone()),
             lister: MultipartLister::new(store),
             blocks,
-            issuer: FileGrantIssuer::new(secret, FILE_GRANT_TTL_MS)?,
+            issuer: FileGrantIssuer::new(secret, grant_ttl_ms)?,
             responses: FileResponseBudget::new(super::file_body::MAX_RESPONSES)
                 .map_err(|_| FileGrantError::Invalid)?,
             uploads: FileUploadBudget::new(64).map_err(|_| FileGrantError::Invalid)?,

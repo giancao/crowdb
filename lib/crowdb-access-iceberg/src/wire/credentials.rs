@@ -51,8 +51,11 @@ impl From<FileCredentials> for LoadCredentialsResponse {
     }
 }
 
-/// Issuance time is rounded down to this window; a grant keeps at least `ttl - window` to live.
-pub const STABLE_WINDOW_MS: u64 = 900_000;
+/// Issuance time is rounded down to a window of half the grant's lifetime, so a grant keeps at
+/// least that half to live.
+const fn stable_window_ms(ttl_ms: u64) -> u64 {
+    ttl_ms / 2
+}
 
 fn window_nonce(issued_ms: u64) -> Result<OperationId, FileGrantError> {
     let mut digest = Sha256::new();
@@ -137,7 +140,11 @@ impl FileDelegationLimits {
             return Err(FileGrantError::Bounds);
         }
         // Requests in one window share a grant, so clients can reuse connections and caches.
-        let issued_ms = now_ms - now_ms % STABLE_WINDOW_MS;
+        let window_ms = stable_window_ms(self.ttl_ms);
+        if window_ms == 0 {
+            return Err(FileGrantError::Invalid);
+        }
+        let issued_ms = now_ms - now_ms % window_ms;
         let expires_ms = issued_ms
             .checked_add(self.ttl_ms)
             .ok_or(FileGrantError::Invalid)?;

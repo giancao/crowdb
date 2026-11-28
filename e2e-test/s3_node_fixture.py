@@ -7,7 +7,7 @@ import json
 import socket
 
 from allocation import node_data, start_node
-from diskio_config import diskio_arguments
+from diskio_config import WRITE_REQUEST_AGE_MS, diskio_arguments
 from fixture import Cluster, HTTP, wait
 from timeout_budget import scaled_timeout
 
@@ -137,6 +137,7 @@ http_advertise_addr = "{address}:7401"
 group0_mgmt_seeds = {json.dumps(self.origins)}
 catalog_refresh_interval_ms = 200
 rpc_workers = 1
+max_write_request_age_ms = {WRITE_REQUEST_AGE_MS}
 [balance]
 enabled = false
 target_partitions_per_owner = 1

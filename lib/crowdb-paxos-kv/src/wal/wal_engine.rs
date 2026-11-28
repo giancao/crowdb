@@ -434,7 +434,9 @@ impl WalEngine {
         journal_bytes_from(&self.backend, &disks, self.group_id, first, &active).await
     }
 
-    /// Seal all active segments (used during shutdown or forced rotation).
+    /// Seal all active segments and start new ones. An orderly shutdown ends
+    /// with this, so that every segment it leaves has a seal length; it also
+    /// serves a forced rotation.
     ///
     /// # Errors
     /// Returns IO error if sealing any segment fails.
@@ -455,10 +457,9 @@ impl WalEngine {
         Ok(())
     }
 
-    /// Durably flush all active segments (real `fsync`/`sync_all`). Used
-    /// during shutdown to persist WAL data to disk. Always durable —
-    /// even when `node.wal_skip_fsync` is set, the final shutdown flush persists
-    /// data so a restart can recover. Does NOT seal or rotate segments.
+    /// Durably flush all active segments (real `fsync`/`sync_all`), even when
+    /// `node.wal_skip_fsync` is set. Does NOT seal or rotate segments; an
+    /// orderly shutdown seals instead.
     ///
     /// # Errors
     /// Returns IO error if flushing any segment fails.

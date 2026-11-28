@@ -7,8 +7,10 @@ import threading
 import time
 from dataclasses import dataclass
 from contextlib import nullcontext
+from pathlib import Path
 
 from browser_batch import run_browser_batches
+from case_times import longest_first, previous_seconds
 from resource_dispatch import run_with_resources
 
 from fixture import Cluster
@@ -81,6 +83,8 @@ class Case:
     iceberg_gc: bool = False
     iceberg_gc_page_items: int | None = None
     iceberg_gc_interval_ms: int | None = 100
+    iceberg_file_grant_ttl_ms: int | None = None
+    iceberg_gc_retry_base_ms: int | None = None
     iceberg_gc_catalogs: tuple = ()
     iceberg_deferred_access: bool = False
     preserve_network: bool = False
@@ -373,14 +377,17 @@ ICEBERG_CASES = (
     Case("iceberg.files", "access_iceberg::file_http::cleanup::explicit_cleanup_rejects_a_retained_metadata_file", iceberg_deferred_access=True),
 
     Case("iceberg.sdk.rust", "access_iceberg::rust_sdk::official_rust_client_namespace_and_table_lifecycle", iceberg_deferred_access=True, client_timeout=600),
-    Case("iceberg.gc", "access_iceberg::gc::foreground::official_sdk_foreground_progresses_under_gc_backlog", iceberg_gc=True, iceberg_gc_page_items=1, iceberg_gc_interval_ms=None, client_timeout=180),
+    Case("iceberg.gc", "access_iceberg::gc::foreground::official_sdk_foreground_progresses_under_gc_backlog", iceberg_gc=True, iceberg_gc_page_items=1, iceberg_gc_interval_ms=None, iceberg_gc_retry_base_ms=200, client_timeout=180),
+    # These four leave the idle interval at the server's thirty minutes, so that progress
+    # comes from the work at hand and not from the timer, and take the next window after
+    # 200 ms where the server waits a second.
     # Keep the long SDK workload within its measured replay capacity while GC advances.
-    Case("iceberg.gc", "access_iceberg::gc::convergence::expired_inline_backlog_completes_with_foreground_progress", iceberg_gc=True, iceberg_gc_interval_ms=None, chunk_kv_replay_budget_bytes=1 << 30, client_timeout=3600),
-    Case("iceberg.gc", "access_iceberg::gc::notifications::mixed_external_and_tree_notifications_complete_without_reclaiming_live_ranges", iceberg_gc=True, iceberg_gc_page_items=1, iceberg_gc_interval_ms=None, client_timeout=600),
-    Case("iceberg.gc", "access_iceberg::gc::notifications::matrix::restarted_cleaners_finish_large_and_sparse_backlogs_beside_an_invalid_catalog", iceberg_gc=True, iceberg_gc_page_items=1, iceberg_gc_interval_ms=None, iceberg_gc_catalogs=("01010101010101010101010101010101",), client_timeout=900),
+    Case("iceberg.gc", "access_iceberg::gc::convergence::expired_inline_backlog_completes_with_foreground_progress", iceberg_gc=True, iceberg_gc_interval_ms=None, iceberg_gc_retry_base_ms=200, chunk_kv_replay_budget_bytes=1 << 30, client_timeout=3600),
+    Case("iceberg.gc", "access_iceberg::gc::notifications::mixed_external_and_tree_notifications_complete_without_reclaiming_live_ranges", iceberg_gc=True, iceberg_gc_page_items=1, iceberg_gc_interval_ms=None, iceberg_gc_retry_base_ms=200, client_timeout=600),
+    Case("iceberg.gc", "access_iceberg::gc::notifications::matrix::restarted_cleaners_finish_large_and_sparse_backlogs_beside_an_invalid_catalog", iceberg_gc=True, iceberg_gc_page_items=1, iceberg_gc_interval_ms=None, iceberg_gc_retry_base_ms=200, iceberg_gc_catalogs=("01010101010101010101010101010101",), client_timeout=900),
     Case("iceberg.sdk.rust", "access_iceberg::rust_sdk::official_rust_client_lost_reply_survives_native_storage_restart", iceberg_deferred_access=True, client_timeout=1200),
-    # Covers the 35-minute Clear grace, the Rust SDK timeout margin and fixture setup.
-    Case("iceberg.sdk.rust", "access_iceberg::rust_retired::official_rust_client_rejects_retired_native_catalog_after_full_grace", iceberg_deferred_access=True, client_timeout=40 * 60),
+    # Waits out a whole Clear grace, which the short file grant lifetime keeps to seconds.
+    Case("iceberg.sdk.rust", "access_iceberg::rust_retired::official_rust_client_rejects_retired_native_catalog_after_full_grace", iceberg_deferred_access=True, iceberg_file_grant_ttl_ms=4000, client_timeout=300),
     Case("iceberg.gc", "access_iceberg::gc::authenticated_gc_controls_survive_separate_processes", iceberg_gc=True),
     Case("iceberg.gc", "access_iceberg::gc::enabled_scheduler_admits_durable_purge_markers_once", iceberg_gc=True),
     Case("iceberg.gc", "access_iceberg::gc::enabled_scheduler_admits_and_advances_completed_clear", iceberg_gc=True, iceberg_gc_page_items=1),
@@ -711,6 +718,8 @@ def allocate_cluster(case, image, artifacts, bundle, data_root):
         return AccessIcebergCluster(image, artifacts, bundle, native_files=case.iceberg_native_files, catalog_lifecycle=case.iceberg_catalog_lifecycle,
                                     gc_worker=case.iceberg_gc, gc_page_items=case.iceberg_gc_page_items,
                                     gc_interval_ms=case.iceberg_gc_interval_ms,
+                                    file_grant_ttl_ms=case.iceberg_file_grant_ttl_ms,
+                                    gc_retry_base_ms=case.iceberg_gc_retry_base_ms,
                                     gc_catalogs=case.iceberg_gc_catalogs,
                                     deferred_access=case.iceberg_deferred_access,
                                     replay_budget_bytes=case.chunk_kv_replay_budget_bytes,
@@ -849,7 +858,9 @@ def run_cases(image, artifacts, bundle, slots, data_root=None, scope="all", case
     errors = run_with_resources([case for case in selected if not stable_network(case)],
                                 slots, run, resources, budget, stopped)
     if not stopped.is_set():
-        browsers = [case for case in selected if stable_network(case)]
+        # A batch lasts as long as its slowest case: batch the slow ones together.
+        browsers = longest_first([case for case in selected if stable_network(case)],
+                                 previous_seconds(Path(artifacts).parent, artifacts))
         errors.extend(run_browser_batches(browsers, slots, prepare, run, fail_fast=fail_fast,
                                           resources=resources, budget=budget))
     if errors:

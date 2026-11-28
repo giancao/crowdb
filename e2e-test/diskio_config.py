@@ -9,6 +9,11 @@ import json
 
 DATA = "/opt/crowdb/data"
 
+# The oldest write a test DiskIO admits, and how long a test Chunk-KV waits for the
+# writes of a killed owner to age out: five seconds where production has thirty.
+# The two must agree; a waiter with the smaller value would take over too early.
+WRITE_REQUEST_AGE_MS = 5000
+
 
 def diskio_arguments(data, bind, port=7200, o_direct=True, dummy_disk=None, disks=(),
                      fault_error_rate=None, fault_latency=None, group0=None, log=False):
@@ -18,7 +23,8 @@ def diskio_arguments(data, bind, port=7200, o_direct=True, dummy_disk=None, disk
     `(min ms, max ms)`; `group0` holds the keys of `[group0]`, with `node_id` moved to `[server]`.
     """
     group0 = dict(group0 or {})
-    server = {"bind_address": bind, "listen_port": port, "o_direct": o_direct}
+    server = {"bind_address": bind, "listen_port": port, "o_direct": o_direct,
+              "max_write_request_age_ms": WRITE_REQUEST_AGE_MS}
     if "node_id" in group0:
         server["node_id"] = group0.pop("node_id")
     if dummy_disk is not None:

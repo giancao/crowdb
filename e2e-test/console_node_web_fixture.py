@@ -157,7 +157,8 @@ class NodeWebCluster(Cluster):
             raise ValueError("journal damage needs an owned voter, a store and a group")
         super().control({"action": "stop", "node": node})
         # One byte of the first record of the newest segment that holds
-        # several records: valid frames follow the damage, so it is no torn tail.
+        # several records. The stop sealed it, so the byte is below a seal length:
+        # damage, where a segment a crash left would end at that record.
         script = ('my @s = sort grep { -s $_ > 400 } glob("$ARGV[0]/seg-*.ck"); die "no segment" unless @s; '
                   'open(my $f, "+<", $s[-1]) or die $!; binmode $f; seek($f, 40, 0); read($f, my $b, 1); '
                   'seek($f, 40, 0); print $f chr(ord($b) ^ 1); close $f or die $!; print $s[-1];')

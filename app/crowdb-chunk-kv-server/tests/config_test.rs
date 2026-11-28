@@ -260,3 +260,24 @@ fn metrics_interval_is_a_configuration_key() {
         toml::from_str("[metrics]\ninterval_secs = 5\n").expect("config parses");
     assert_eq!(config.metrics.interval_secs, 5);
 }
+
+#[test]
+fn the_write_request_age_is_the_protocol_ceiling_unless_named_within_it() {
+    let mut config = ChunkKvServerConfig::default();
+    assert_eq!(config.max_write_request_age_ms, 30_000);
+    config.instance_id = 1;
+    for accepted in [1, 5_000, 30_000] {
+        config.max_write_request_age_ms = accepted;
+        config.validate().unwrap();
+    }
+    for rejected in [0, 30_001] {
+        config.max_write_request_age_ms = rejected;
+        assert!(config
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("max_write_request_age_ms"));
+    }
+    let named: ChunkKvServerConfig = toml::from_str("max_write_request_age_ms = 5000\n").unwrap();
+    assert_eq!(named.max_write_request_age_ms, 5_000);
+}

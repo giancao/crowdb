@@ -242,11 +242,13 @@ pub async fn connect(
         diskio_connections_per_endpoint,
         diskio_rpc_workers,
         &ChunkKvRpcTransportConfig::default(),
+        FILE_GRANT_TTL_MS,
     )
     .await
 }
 
-/// Connects metadata through the configured fixed RPC data classes.
+/// Connects metadata through the configured fixed RPC data classes. A catalog this repository
+/// initializes or clears is bounded by `file_grant_ttl_ms` of delegated access.
 ///
 /// # Errors
 /// Returns a transport, discovery or storage configuration failure.
@@ -257,6 +259,7 @@ pub async fn connect_with_chunk_kv_config(
     diskio_connections_per_endpoint: usize,
     diskio_rpc_workers: u32,
     chunk_kv_rpc: &ChunkKvRpcTransportConfig,
+    file_grant_ttl_ms: u64,
 ) -> Result<(Arc<CatalogRepository>, Arc<RoutedCatalogStore>, ChunkIoClient), IcebergStorageError> {
     small_write.chunk_type = ChunkType::IcebergTableShared;
     let control = Arc::new(PaxosKvClient::new(KvConfig::new(seeds.clone())));
@@ -275,7 +278,7 @@ pub async fn connect_with_chunk_kv_config(
         store.clone(),
         ClearBounds {
             request_ms: 300_000,
-            delegated_access_ms: FILE_GRANT_TTL_MS,
+            delegated_access_ms: file_grant_ttl_ms,
             ..ClearBounds::default()
         },
     )?);

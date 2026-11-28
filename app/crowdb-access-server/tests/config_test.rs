@@ -61,6 +61,7 @@ fn tracked_access_configs_load_and_set_bounded_read_resources() {
     assert_eq!(config.iceberg.native_budget_bytes, Some(256 * 1024 * 1024));
     assert_eq!(config.s3.list_scan_bytes, Some(4 * 1024 * 1024));
     assert_eq!(config.iceberg.gc.kv_bytes, Some(64 * 1024 * 1024));
+    assert_eq!(config.iceberg.file_grant_ttl_ms, Some(1_800_000));
 }
 
 #[test]
@@ -243,4 +244,26 @@ fn dataset_reclaim_grace_is_configurable() {
     config.validate().unwrap();
     config.dataset.reclaim_grace_seconds = 0;
     assert!(config.validate().unwrap_err().contains("reclaim_grace_seconds"));
+}
+
+#[test]
+fn iceberg_file_grant_lifetime_is_thirty_minutes_unless_configured_within_bounds() {
+    let mut config = AccessConfig::default();
+    assert_eq!(config.iceberg_file_grant_ttl_ms(), 1_800_000);
+    for accepted in [1_000, 4_000, 1_800_000] {
+        config.iceberg.file_grant_ttl_ms = Some(accepted);
+        config.validate().unwrap();
+        assert_eq!(config.iceberg_file_grant_ttl_ms(), accepted);
+    }
+    for rejected in [0, 999, 1_800_001] {
+        config.iceberg.file_grant_ttl_ms = Some(rejected);
+        assert!(config.validate().unwrap_err().contains("file_grant_ttl_ms"));
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("access.toml");
+    std::fs::write(&path, "[iceberg]\nfile_grant_ttl_ms = 4000\n").unwrap();
+    let loaded: AccessConfig = load_from_file(&path).unwrap();
+    assert_eq!(loaded.iceberg_file_grant_ttl_ms(), 4_000);
+    std::fs::write(&path, "[iceberg]\nfile_grant_ttl_ms = 999\n").unwrap();
+    assert!(load_from_file::<AccessConfig>(&path).is_err());
 }

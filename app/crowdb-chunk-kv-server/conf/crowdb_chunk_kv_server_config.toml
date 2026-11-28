@@ -29,6 +29,10 @@ catalog_refresh_interval_ms = 5_000
 max_split_catchup_lag_records = 1_024
 # Deadline for draining admitted work and checkpointing during shutdown.
 shutdown_drain_timeout_ms = 30_000
+# How long this server lets the writes of a writer that lost its authority age
+# out before it takes over. Must not be less than max_write_request_age_ms of
+# any DiskIO in the cluster; thirty seconds is the most either may name.
+max_write_request_age_ms = 30_000
 
 [storage]
 # Paxos KV store containing the range catalog and durable root metadata.

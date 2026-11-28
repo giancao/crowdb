@@ -5,6 +5,7 @@
 
 use std::path::Path;
 
+use crowdb_access_iceberg::file::{FILE_GRANT_TTL_MS, MIN_FILE_GRANT_TTL_MS};
 use crowdb_chunk_client::{ChunkReadPolicy, SmallWritePolicy};
 use crowdb_common::config::{load_from_file, BaseConfig};
 use serde::{Deserialize, Serialize};
@@ -222,6 +223,8 @@ pub struct IcebergConfig {
     pub large_held_buffers: Option<usize>,
     pub large_chunk_preparation_depth: Option<usize>,
     pub large_mirror_copies: Option<u32>,
+    /// Lifetime of a delegated table file grant; thirty minutes when absent.
+    pub file_grant_ttl_ms: Option<u64>,
     pub gc: IcebergGcConfig,
 }
 
@@ -270,6 +273,11 @@ impl AccessConfig {
     #[must_use]
     pub fn iceberg_small_write(&self) -> &SmallWriteConfig {
         self.iceberg.small_write.as_ref().unwrap_or(&self.small_write)
+    }
+
+    #[must_use]
+    pub fn iceberg_file_grant_ttl_ms(&self) -> u64 {
+        self.iceberg.file_grant_ttl_ms.unwrap_or(FILE_GRANT_TTL_MS)
     }
 }
 
@@ -327,6 +335,15 @@ impl BaseConfig for AccessConfig {
         }
         if self.iceberg.native_budget_bytes == Some(0) {
             return Err("Iceberg native budget must be nonzero".into());
+        }
+        if self
+            .iceberg
+            .file_grant_ttl_ms
+            .is_some_and(|ttl| !(MIN_FILE_GRANT_TTL_MS..=FILE_GRANT_TTL_MS).contains(&ttl))
+        {
+            return Err(format!(
+                "iceberg.file_grant_ttl_ms must be between {MIN_FILE_GRANT_TTL_MS} and {FILE_GRANT_TTL_MS}"
+            ));
         }
         self.validate_dataset()?;
         if self.iceberg.ec_data == Some(0)

@@ -682,3 +682,91 @@ async fn disk_loss_failed_slot_not_indexed_after_flush_error() {
         "append after failed WAL must return an error (no silent recovery)"
     );
 }
+
+/// The slots a replay of `disk` reads, in order.
+async fn replayed_slots(backend: &Arc<IoBackend>, disk: &PathBuf) -> Vec<u64> {
+    replay_group(backend, std::slice::from_ref(disk), 1)
+        .await
+        .unwrap()
+        .records
+        .iter()
+        .map(|record| record.slot)
+        .collect()
+}
+
+/// A flush that fails is not yet a failed write: the batch is written again
+/// in a new segment, and the segment it failed in ends before the batch.
+#[cfg_attr(target_os = "macos", ignore = "per-write fsync is disabled on macOS")]
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_flush_is_retried_in_a_new_segment() {
+    use crowdb_paxos_kv::wal::segment_meta::load_segment_meta;
+    let device = MemBlockDevice::new();
+    let backend = Arc::new(IoBackend::MemBlock(device.clone()));
+    let disk = PathBuf::from("/wal-retry");
+    let wal = WalEngine::create(backend.clone(), test_config(vec![disk.clone()]), 1)
+        .await
+        .unwrap();
+    let first = wal.append(&write_entry(1, 1)).await.unwrap();
+
+    // One failure: the record lands at the start of the next segment.
+    device.controller().fail_segment_syncs(1);
+    let second = wal.append(&write_entry(1, 2)).await.unwrap();
+    assert!(!wal.is_failed());
+    assert_eq!((second.segment_id, second.file_offset), (first.segment_id + 1, 0));
+
+    // Three failures in a row are still within the retries.
+    device.controller().fail_segment_syncs(3);
+    let third = wal.append(&write_entry(1, 3)).await.unwrap();
+    assert!(!wal.is_failed());
+    assert_eq!((third.segment_id, third.file_offset), (second.segment_id + 3, 0));
+
+    wal.seal_all().await.unwrap();
+    drop(wal);
+    // Every record once: what a failed flush left in a segment is past the
+    // seal length that segment got when the writer left it.
+    assert_eq!(replayed_slots(&backend, &disk).await, [1, 2, 3]);
+    let meta = load_segment_meta(&backend, &disk.join("group1"), 1)
+        .await
+        .unwrap();
+    let left = |segment_id| *meta.sealed(segment_id).expect("sealed when the writer left it");
+    assert_eq!(
+        (
+            left(first.segment_id).record_count,
+            left(first.segment_id).max_slot
+        ),
+        (1, 1)
+    );
+    assert_eq!(
+        (
+            left(second.segment_id).record_count,
+            left(second.segment_id).max_slot
+        ),
+        (1, 2)
+    );
+    for empty in [second.segment_id + 1, second.segment_id + 2] {
+        assert_eq!((left(empty).seal_length, left(empty).record_count), (0, 0));
+    }
+}
+
+/// When the three retries fail too, the write fails and the WAL with it.
+#[cfg_attr(target_os = "macos", ignore = "per-write fsync is disabled on macOS")]
+#[tokio::test(flavor = "current_thread")]
+async fn a_flush_that_keeps_failing_fails_the_write_after_three_retries() {
+    let device = MemBlockDevice::new();
+    let backend = Arc::new(IoBackend::MemBlock(device.clone()));
+    let disk = PathBuf::from("/wal-retry-spent");
+    let wal = WalEngine::create(backend.clone(), test_config(vec![disk.clone()]), 1)
+        .await
+        .unwrap();
+    wal.append(&write_entry(1, 1)).await.unwrap();
+
+    device.controller().fail_segment_syncs(4);
+    assert!(wal.append(&write_entry(1, 2)).await.is_err());
+    assert!(wal.is_failed(), "the retries are spent");
+    assert!(wal.append(&write_entry(1, 3)).await.is_err());
+    drop(wal);
+    // The acknowledged record is there. The other one was written four times
+    // and never acknowledged; only the segment of the last try has no seal
+    // length, so a replay may still find it there, once.
+    assert_eq!(replayed_slots(&backend, &disk).await, [1, 2]);
+}

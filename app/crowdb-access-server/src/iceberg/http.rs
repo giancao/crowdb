@@ -12,6 +12,7 @@ use super::routes::{InstalledRoutes, Route};
 use crowdb_access_iceberg::catalog::{
     Capabilities, CatalogError, CatalogLifecycle, CatalogRepository, ManagementPrivilege, RootState,
 };
+use crowdb_access_iceberg::file::{FILE_GRANT_TTL_MS, MIN_FILE_GRANT_TTL_MS};
 use crowdb_access_iceberg::wire::{BearerAuthenticator, CatalogConfig, IcebergErrorResponse};
 use crowdb_access_s3::native_buffer::NativeBodyAllocator;
 use crowdb_chunk_client::LargeWritePolicy;
@@ -32,6 +33,7 @@ pub struct IcebergHttpService {
     tables: Option<super::table_read::TableHttp>,
     table_writes: Option<super::table_write::TableWrites>,
     table_credentials: Option<super::table_credentials::TableCredentials>,
+    file_grant_ttl_ms: u64,
     metrics: Arc<IcebergMetrics>,
 }
 
@@ -51,8 +53,27 @@ impl IcebergHttpService {
             tables: None,
             table_writes: None,
             table_credentials: None,
+            file_grant_ttl_ms: FILE_GRANT_TTL_MS,
             metrics: Arc::new(IcebergMetrics::default()),
         }
+    }
+
+    /// Sets the lifetime of the file grants this service issues and accepts. The file and table
+    /// routes take the lifetime in force when they are installed.
+    /// # Errors
+    /// Rejects a lifetime outside the supported range, and one given after those routes.
+    pub fn with_file_grant_ttl(
+        mut self,
+        ttl_ms: u64,
+    ) -> Result<Self, crowdb_access_iceberg::file::FileGrantError> {
+        if !(MIN_FILE_GRANT_TTL_MS..=FILE_GRANT_TTL_MS).contains(&ttl_ms)
+            || self.files.is_some()
+            || self.table_credentials.is_some()
+        {
+            return Err(crowdb_access_iceberg::file::FileGrantError::Invalid);
+        }
+        self.file_grant_ttl_ms = ttl_ms;
+        Ok(self)
     }
 
     #[must_use]
@@ -101,6 +122,7 @@ impl IcebergHttpService {
             store,
             blocks,
             self.authentication.namespace_token_key(),
+            self.file_grant_ttl_ms,
             region,
             native_allocator,
         )?));
@@ -198,6 +220,7 @@ impl IcebergHttpService {
         let config = super::table_credentials::TableFileConfig::new(
             endpoint,
             self.authentication.namespace_token_key(),
+            self.file_grant_ttl_ms,
         )?;
         self.tables
             .as_mut()
@@ -208,8 +231,12 @@ impl IcebergHttpService {
             .ok_or(crowdb_access_iceberg::error::ValidationError::Record)?
             .file_config = Some(config);
         self.table_credentials = Some(
-            super::table_credentials::TableCredentials::new(store, self.authentication.namespace_token_key())
-                .map_err(|_| crowdb_access_iceberg::error::ValidationError::Record)?,
+            super::table_credentials::TableCredentials::new(
+                store,
+                self.authentication.namespace_token_key(),
+                self.file_grant_ttl_ms,
+            )
+            .map_err(|_| crowdb_access_iceberg::error::ValidationError::Record)?,
         );
         Ok(self)
     }
