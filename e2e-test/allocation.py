@@ -72,15 +72,25 @@ def create_network(cluster):
         return loopback_subnet(cluster)
     # Record before allocation because a timed-out request may have succeeded.
     cluster.network_created = True
-    network_args, subnet = (), None
-    if cluster.advertise:
-        identity = uuid.UUID(cluster.run_id.removeprefix("crowdb-e2e-"))
-        subnet = ipaddress.ip_network(f"10.{identity.bytes[0]}.{identity.bytes[1]}.0/24")
+    create = ("network", "create", "--label", f"{LABEL}={cluster.run_id}")
+    if not cluster.advertise:
+        cluster.command(*create, cluster.run_id)
+        return None
+    # A subnet is two bytes of the run id, so two fixtures that run at once
+    # can draw the same one. The daemon refuses the second; it takes the next
+    # two bytes instead.
+    identity = uuid.UUID(cluster.run_id.removeprefix("crowdb-e2e-")).bytes
+    for first in range(0, len(identity), 2):
+        subnet = ipaddress.ip_network(f"10.{identity[first]}.{identity[first + 1]}.0/24")
         if subnet.num_addresses < cluster.node_count + 3:
             raise ValueError("fixture network cannot fit the advertised nodes")
-        network_args = ("--subnet", str(subnet))
-    cluster.command("network", "create", "--label", f"{LABEL}={cluster.run_id}", *network_args, cluster.run_id)
-    return subnet
+        try:
+            cluster.command(*create, "--subnet", str(subnet), cluster.run_id)
+            return subnet
+        except RuntimeError as error:
+            if "Pool overlaps" not in str(error) or first + 2 == len(identity):
+                raise
+    raise AssertionError("unreachable")
 
 
 def node_data(cluster, index, prepare_logs=True):

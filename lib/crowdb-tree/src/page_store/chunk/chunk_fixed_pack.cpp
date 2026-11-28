@@ -52,13 +52,15 @@ try {
     }
     size_t bytes = 0;
     for (const auto &item : inputs) {
-        const auto framed = chunk_framed_length(item.input.size(), purpose);
-        if (item.out == nullptr || !write_allocation_bound(item.input.size()) || framed > kMaxChunkPackBytes - bytes) {
+        const auto allocated = chunk_allocated_length(item.input.size(), purpose);
+        if (item.out == nullptr || !write_allocation_bound(item.input.size()) ||
+            allocated > kMaxChunkPackBytes - bytes) {
             return Status::invalid_argument("aggregate exceeds Chunk pack geometry");
         }
-        bytes += framed;
+        bytes += allocated;
     }
     auto framed = std::allocate_shared<ChunkPackWindow>(MetadataAllocator<ChunkPackWindow>(budget), budget);
+    // Zero filled: what follows a member up to its unit boundary is padding.
     framed->bytes.resize(bytes);
     size_t offset = 0;
     for (const auto &item : inputs) {
@@ -67,7 +69,7 @@ try {
         if (!status.ok()) {
             return status;
         }
-        offset += length;
+        offset += chunk_allocated_length(item.input.size(), purpose);
     }
     ChunkStageRecord reserved{.tree_id             = tree_,
                               .id                  = operation,
@@ -130,7 +132,7 @@ try {
             {.offset   = offset,
              .length   = static_cast<uint32_t>(item.input.size()),
              .checksum = fixed_pack_checksum(purpose, item.input, std::span(framed->bytes).subspan(offset, length))});
-        offset += length;
+        offset += chunk_allocated_length(item.input.size(), purpose);
     }
     status = catalog_->compare_stage(tree_, epoch_, reserved, writing);
     if (!status.ok()) {

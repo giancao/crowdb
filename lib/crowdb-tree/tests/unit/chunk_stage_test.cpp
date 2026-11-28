@@ -70,6 +70,32 @@ TEST(ChunkStage, ProvisionalIdentityAndReferencesNeverChangeDuringTransition)
     EXPECT_FALSE(validate_stage_record(ready).ok());
 }
 
+TEST(ChunkStage, MembersStartOnBitmapUnitsAndDoNotShareOne)
+{
+    auto record     = reserved();
+    record.revision = 3;
+    record.state    = ChunkStageState::Reloadable;
+    record.capacity = 3 * 4096;
+    // A member of one byte owns the whole first unit; the next starts on the second.
+    record.packs.push_back({.offset = 0, .length = 1, .checksum = 0});
+    record.packs.push_back({.offset = 4096, .length = 4097, .checksum = 0});
+    EXPECT_TRUE(validate_stage_record(record).ok());
+
+    auto unaligned            = record;
+    unaligned.packs[1].offset = 4000;
+    EXPECT_FALSE(validate_stage_record(unaligned).ok());
+
+    // The second member needs two units, so a third cannot start on the third unit.
+    auto shared = record;
+    shared.packs.push_back({.offset = 8192, .length = 1, .checksum = 0});
+    EXPECT_FALSE(validate_stage_record(shared).ok());
+
+    // The last member's units must fit in the chunk, not only its bytes.
+    auto beyond     = record;
+    beyond.capacity = 4096 + 4097;
+    EXPECT_FALSE(validate_stage_record(beyond).ok());
+}
+
 TEST(ChunkStage, OldCatalogKeepsIndependentStagingUnavailable)
 {
     RootCatalog catalog;

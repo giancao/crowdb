@@ -94,7 +94,7 @@ extern "C" void handle_allocate(uint64_t request_id, uint64_t /*unused*/, uint16
     const auto *request = flatbuffers::GetRoot<FBAllocateChunkRequest>(control);
     state->request_valid.store(request->chunk_id() != nullptr && request->write_granularity() == 1024U &&
                                    request->strip_count() == 4 && request->strip_type() == FBStripType_Mirror &&
-                                   request->copy_count() == 3 &&
+                                   request->copy_count() == 3 && request->bitmap_unit_bytes() == 4096U &&
                                    (request->chunk_type() == FBChunkType_BtreePage ||
                                     request->chunk_type() == crowdb::chunkdb::proto::FBChunkType_PageIndex) &&
                                    request->writer_epoch() == 17,

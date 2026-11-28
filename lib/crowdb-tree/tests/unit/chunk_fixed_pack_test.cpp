@@ -111,7 +111,9 @@ TEST(ChunkFixedPack, ReloadsFixedPackWithoutAManifestAndFallsBackFromCorruptMirr
     ASSERT_TRUE(store.read(output, credit, &loaded).ok());
     // The page's frames are stored as written; only their owner id names the chunk.
     EXPECT_EQ(std::vector<uint8_t>(loaded->bytes.begin(), loaded->bytes.end()), test_page::on_chunk(input, fixed));
-    EXPECT_EQ(catalog->record->capacity, input.size());
+    // The chunk holds the member and the padding up to its unit boundary.
+    EXPECT_EQ(catalog->record->capacity, chunk_allocated_length(input.size(), PagePurpose::kBtreePage));
+    EXPECT_EQ(catalog->record->capacity, 73'728U);
     loaded.reset();
     ++output.checksum;
     EXPECT_FALSE(store.read(output, credit, &loaded).ok());
@@ -169,6 +171,70 @@ TEST(ChunkFixedPack, AggregateFailurePublishesNoMemberAndRetainsTheExactStage)
         EXPECT_EQ(transport->allocations, 1U);
         EXPECT_EQ(output[0].length, 0U);
         EXPECT_EQ(output[1].length, 0U);
+    }
+}
+
+// Every member of a pack starts on a bitmap unit and owns whole units: its
+// frames, then zero padding. The stage records the offset and the length
+// without the padding, and the chunk is as large as the units add up to.
+TEST(ChunkFixedPack, MembersStartOnBitmapUnitsAndOwnWholeUnits)
+{
+    constexpr ChunkId index{uint64_t{3} << 56, 1};
+    for (const auto purpose : {PagePurpose::kBtreePage, PagePurpose::kPageIndex}) {
+        const auto          chunk     = purpose == PagePurpose::kBtreePage ? fixed : index;
+        auto                catalog   = std::make_shared<TestStageCatalog>();
+        auto                transport = std::make_shared<TestFixedTransport>(catalog);
+        ChunkFixedPackStore store(17, 1, 2, catalog, transport);
+        TestPackBudget      budget;
+        auto                credit = budget.bytes();
+        // Shorter than a unit, an exact number of units, and one that ends inside a unit.
+        const std::array<std::vector<uint8_t>, 3> members{
+            test_page::member_bytes(64, 1), test_page::member_bytes(8192, 2), test_page::member_bytes(70'000, 3)};
+        std::array<ChunkFixedPackRef, 3>          output;
+        std::array<ChunkFixedPackStore::Write, 3> inputs;
+        for (size_t at = 0; at < members.size(); ++at) {
+            inputs[at] = {.input = members[at], .out = &output[at]};
+        }
+        ASSERT_TRUE(store.write_many(operation, chunk, purpose, inputs, credit).ok());
+        if (!catalog->record.has_value()) {
+            FAIL() << "durable stage missing";
+            return;
+        }
+        const auto &record = *catalog->record;
+        ASSERT_EQ(record.packs.size(), members.size());
+
+        uint64_t next = 0;
+        for (size_t at = 0; at < members.size(); ++at) {
+            const auto framed = chunk_framed_length(members[at].size(), purpose);
+            EXPECT_EQ(output[at].offset, next) << at;
+            EXPECT_EQ(output[at].offset % kChunkBitmapUnitBytes, 0U) << at;
+            EXPECT_EQ(output[at].length, members[at].size()) << at;
+            EXPECT_EQ(record.packs[at].offset, output[at].offset) << at;
+            const auto allocated = chunk_allocated_length(members[at].size(), purpose);
+            EXPECT_EQ(allocated % kChunkBitmapUnitBytes, 0U) << at;
+            EXPECT_GE(allocated, framed) << at;
+            EXPECT_LT(allocated - framed, kChunkBitmapUnitBytes) << at;
+            // What follows the member's frames up to the next unit is zero.
+            std::vector<uint8_t> padding(allocated - framed, 0xFF);
+            if (!padding.empty()) {
+                ASSERT_TRUE(
+                    transport->read_mirror(chunk, 0, output[at].offset + framed, padding.data(), padding.size()).ok());
+                EXPECT_TRUE(std::all_of(padding.begin(), padding.end(), [](uint8_t byte) { return byte == 0; })) << at;
+            }
+            next += allocated;
+            std::shared_ptr<const ChunkPackWindow> loaded;
+            ASSERT_TRUE(store.read(output[at], credit, &loaded).ok()) << at;
+            if (purpose == PagePurpose::kPageIndex) {
+                EXPECT_TRUE(std::equal(members[at].begin(), members[at].end(), loaded->bytes.begin())) << at;
+            }
+            else {
+                EXPECT_EQ(std::vector<uint8_t>(loaded->bytes.begin(), loaded->bytes.end()),
+                          test_page::on_chunk(members[at], chunk))
+                    << at;
+            }
+        }
+        EXPECT_EQ(record.capacity, next);
+        catalog->record.reset();
     }
 }
 

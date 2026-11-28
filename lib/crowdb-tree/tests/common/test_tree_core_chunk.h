@@ -33,6 +33,12 @@ struct TestCoreChunk
     ~TestCoreChunk()
     {
         tree.reset();
+        // A worker can still be returning from the job that delivered the last
+        // result, with a pack pin or the runtime binding in hand. Wait for the
+        // pools before the backend checks that every pin was released.
+        if (config.runtime) {
+            config.runtime->drain_cpu();
+        }
         config.page_store_owner.reset();
         store.reset();
         config.runtime.reset();

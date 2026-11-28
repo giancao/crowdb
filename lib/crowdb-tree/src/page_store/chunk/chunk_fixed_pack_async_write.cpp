@@ -74,14 +74,15 @@ Status ChunkFixedPackStore::AsyncWrite::prepare(ChunkStageId operation, ChunkId 
         if (item.out == nullptr || item.input.empty() || item.input.size() > kMaxChunkPackBytes) {
             return Status::invalid_argument();
         }
-        const auto framed_bytes = chunk_framed_length(item.input.size(), purpose);
-        if (framed_bytes > kMaxChunkPackBytes - bytes) {
+        const auto allocated = chunk_allocated_length(item.input.size(), purpose);
+        if (allocated > kMaxChunkPackBytes - bytes) {
             return Status::invalid_argument("aggregate exceeds Chunk pack geometry");
         }
-        bytes += framed_bytes;
+        bytes += allocated;
     }
     inputs.assign(supplied.begin(), supplied.end());
     framed = reserved_shared<ChunkPackWindow>(budget, budget);
+    // Zero filled: what follows a member up to its unit boundary is padding.
     framed->bytes.resize(bytes);
     auto &reservation      = prepared_record(reserved);
     reservation.tree_id    = writer.tree_;
@@ -111,7 +112,7 @@ Status ChunkFixedPackStore::AsyncWrite::prepare(ChunkStageId operation, ChunkId 
             {.offset   = offset,
              .length   = static_cast<uint32_t>(item.input.size()),
              .checksum = fixed_pack_checksum(purpose, item.input, std::span(framed->bytes).subspan(offset, length))});
-        offset += length;
+        offset += chunk_allocated_length(item.input.size(), purpose);
     }
     final_record     = writing;
     auto &reloadable = prepared_record(final_record);

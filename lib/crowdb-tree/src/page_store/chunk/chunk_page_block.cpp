@@ -151,7 +151,7 @@ Status prepare_chunk_page_block(const std::shared_ptr<const PageChunkStoreDomain
 try {
     if (!domain || !domain->supported() || !metadata || out == nullptr || *out || stage.owner_epoch != domain->epoch ||
         detail::chunk_purpose(chunk) != purpose ||
-        detail::chunk_framed_length(length, purpose) > domain->max_chunk_bytes ||
+        detail::chunk_allocated_length(length, purpose) > domain->max_chunk_bytes ||
         !detail::ChunkFixedPackStore::write_allocation_bound(length)) {
         return Status::invalid_argument();
     }

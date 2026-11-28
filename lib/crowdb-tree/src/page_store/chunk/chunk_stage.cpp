@@ -2,6 +2,8 @@
 // Licensed under the Apache License, Version 2.0.
 #include "chunk_stage.h"
 
+#include "chunk_frame.h"
+
 #include <algorithm>
 
 namespace crowdb::tree::detail
@@ -19,13 +21,16 @@ Status validate_stage_record(const ChunkStageRecord &record)
         (record.state <= State::Reloadable && record.manifest_generation != 0)) {
         return Status::invalid_argument("invalid staged chunk identity, state, or geometry");
     }
-    uint64_t end = 0;
+    // Each member starts on a bitmap unit and owns whole units up to the next one.
+    const auto purpose = static_cast<PagePurpose>(record.purpose);
+    uint64_t   end     = 0;
     for (const auto &pack : record.packs) {
-        if (pack.length == 0 || pack.length > 256U * 1024U * 1024U || pack.offset < end ||
-            pack.offset > record.capacity || pack.length > record.capacity - pack.offset) {
+        if (pack.length == 0 || pack.length > kMaxChunkPackBytes || pack.offset % kChunkBitmapUnitBytes != 0 ||
+            pack.offset < end || pack.offset > record.capacity ||
+            chunk_allocated_length(pack.length, purpose) > record.capacity - pack.offset) {
             return Status::invalid_argument("invalid staged pack range");
         }
-        end = pack.offset + pack.length;
+        end = pack.offset + chunk_allocated_length(pack.length, purpose);
     }
     return Status::Ok();
 }

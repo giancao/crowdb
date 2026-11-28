@@ -94,7 +94,7 @@ class AllocationAccount final : public AllocationBudget
     void          leave() noexcept;
     bool          adopt_existing(const std::shared_ptr<ResourceBudget::Account> &source, BudgetClass category,
                                  size_t bytes) noexcept;
-    void          apply_release(size_t bytes) noexcept;
+    void          apply_release(size_t bytes, ResourceBudget::Wakeup *later) noexcept;
     void          apply_record(size_t kind, size_t bytes, bool acquired) noexcept;
     void          reopen(Hook hook, void *context) noexcept;
     void          destroy_control(void *storage, size_t bytes, size_t alignment) noexcept;

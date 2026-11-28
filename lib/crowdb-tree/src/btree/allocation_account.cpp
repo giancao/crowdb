@@ -83,14 +83,14 @@ bool AllocationAccount::claim(size_t bytes, bool ongoing) noexcept
     return false;
 }
 
-void AllocationAccount::apply_release(size_t bytes) noexcept
+void AllocationAccount::apply_release(size_t bytes, ResourceBudget::Wakeup *later) noexcept
 {
     if (bytes == 0) {
         return;
     }
     [[maybe_unused]] const auto old = allocated_.fetch_sub(bytes, std::memory_order_relaxed);
     assert(old >= bytes);
-    ResourceBudget::release_allocation(account_, category_, bytes);
+    ResourceBudget::release_allocation(account_, category_, bytes, later);
 }
 
 void AllocationAccount::release(size_t bytes) noexcept
@@ -100,7 +100,10 @@ void AllocationAccount::release(size_t bytes) noexcept
 
 void AllocationAccount::release(size_t bytes, Hook hook, void *context) noexcept
 {
-    const auto entered = ingress_.fetch_add(1, std::memory_order_acq_rel);
+    // A transfer waits for this access to end, so nothing in it may run a
+    // budget waiter's completion: the waiters are woken after leave().
+    ResourceBudget::Wakeup wakeup;
+    const auto             entered = ingress_.fetch_add(1, std::memory_order_acq_rel);
     if (hook != nullptr) {
         hook(context, Step::kReleaseEntered, 0);
     }
@@ -109,9 +112,10 @@ void AllocationAccount::release(size_t bytes, Hook hook, void *context) noexcept
         ingress_.fetch_or(kDirty, std::memory_order_release);
     }
     else {
-        apply_release(bytes);
+        apply_release(bytes, &wakeup);
     }
     leave();
+    wakeup.deliver();
 }
 
 void AllocationAccount::apply_record(size_t kind, size_t bytes, bool acquired) noexcept
@@ -148,6 +152,8 @@ void AllocationAccount::record_allocation(AllocationKind kind, size_t bytes, boo
 
 void AllocationAccount::reopen(Hook hook, void *context) noexcept
 {
+    // Woken on return, once the account accepts claims again.
+    ResourceBudget::Wakeup wakeup;
     for (;;) {
         ingress_.fetch_and(~kDirty, std::memory_order_acq_rel);
         for (size_t kind = 1; kind < kKinds; ++kind) {
@@ -166,7 +172,7 @@ void AllocationAccount::reopen(Hook hook, void *context) noexcept
                 ingress_.fetch_or(kDirty, std::memory_order_release);
             }
         }
-        apply_release(pending_release_.exchange(0, std::memory_order_acq_rel));
+        apply_release(pending_release_.exchange(0, std::memory_order_acq_rel), &wakeup);
         if (hook != nullptr) {
             hook(context, Step::kBeforeReopen, 0);
         }
@@ -221,7 +227,10 @@ Status AllocationAccount::rebind(std::shared_ptr<ResourceBudget::Account> accoun
     for (size_t kind = 0; kind < kKinds; ++kind) {
         physical[kind] = physical_[kind].load(std::memory_order_relaxed);
     }
-    const bool moved = ResourceBudget::transfer_allocation(account_, account, category_, allocated_.load(), physical);
+    // The waiters of the old account are woken after the reopen below.
+    ResourceBudget::Wakeup wakeup;
+    const bool             moved =
+        ResourceBudget::transfer_allocation(account_, account, category_, allocated_.load(), physical, &wakeup);
     if (moved) {
         account_ = std::move(account);
         domain_.store(ResourceBudget::allocation_domain(account_), std::memory_order_release);
@@ -230,6 +239,7 @@ Status AllocationAccount::rebind(std::shared_ptr<ResourceBudget::Account> accoun
         hook(context, Step::kTransferred, 0);
     }
     reopen(hook, context);
+    wakeup.deliver();
     return moved ? Status::Ok() : Status::resource_exhausted("new Tree cannot adopt backend metadata capacity");
 }
 } // namespace crowdb::tree::detail

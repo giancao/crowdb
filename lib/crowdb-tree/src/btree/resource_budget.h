@@ -52,6 +52,27 @@ class ResourceBudget
         std::array<size_t, static_cast<size_t>(AllocationKind::kCount)> physical{};
     };
 
+    // Budget waiters to wake once the caller has left a place where it must
+    // not run their completions. A release that is handed one records the
+    // host here instead of scanning the waiters itself; deliver(), or the
+    // destructor, scans once for everything recorded.
+    class Wakeup
+    {
+      public:
+        Wakeup() = default;
+        ~Wakeup();
+        Wakeup(const Wakeup &)            = delete;
+        Wakeup &operator=(const Wakeup &) = delete;
+        void    deliver() noexcept;
+
+      private:
+        friend class ResourceBudget;
+        friend class AllocationReservation;
+        void add(std::shared_ptr<State> state) noexcept;
+        // One scope touches the accounts of one host, at most of two.
+        std::array<std::shared_ptr<State>, 2> states_;
+    };
+
     class Account
     {
       public:
@@ -149,6 +170,8 @@ class ResourceBudget
         [[nodiscard]] std::optional<Credit> allocate(size_t amount) noexcept;
         [[nodiscard]] std::optional<Credit> split(size_t amount) noexcept;
         void                                release() noexcept;
+        // Returns the bytes and leaves the waiters to `later`.
+        void release(Wakeup *later) noexcept;
         // Call only after a raw allocation succeeds. The classified token
         // follows moves/splits and subtracts its bytes on final release.
         [[nodiscard]] bool mark_allocation(AllocationKind kind) noexcept;
@@ -265,17 +288,19 @@ class ResourceBudget
 
   private:
     friend class AllocationAccount;
-    static bool        claim_allocation(const std::shared_ptr<Account> &account, BudgetClass category, size_t bytes,
-                                        bool ongoing = false) noexcept;
-    static void        release_allocation(const std::shared_ptr<Account> &account, BudgetClass category,
-                                          size_t bytes) noexcept;
+    static bool claim_allocation(const std::shared_ptr<Account> &account, BudgetClass category, size_t bytes,
+                                 bool ongoing = false) noexcept;
+    // A caller that passes `later` wakes the budget waiters itself, after it
+    // has left the place where their completions must not run.
+    static void        release_allocation(const std::shared_ptr<Account> &account, BudgetClass category, size_t bytes,
+                                          Wakeup *later = nullptr) noexcept;
     static const void *allocation_domain(const std::shared_ptr<Account> &account) noexcept;
-    static bool
-    transfer_allocation(const std::shared_ptr<Account> &from, const std::shared_ptr<Account> &to, BudgetClass category,
-                        size_t                                                                 bytes,
-                        const std::array<size_t, static_cast<size_t>(AllocationKind::kCount)> &physical) noexcept;
-    static void            record_allocation(const std::shared_ptr<Account> &account, AllocationKind kind, size_t bytes,
-                                             bool acquired) noexcept;
+    static bool transfer_allocation(const std::shared_ptr<Account> &from, const std::shared_ptr<Account> &to,
+                                    BudgetClass category, size_t bytes,
+                                    const std::array<size_t, static_cast<size_t>(AllocationKind::kCount)> &physical,
+                                    Wakeup *later = nullptr) noexcept;
+    static void record_allocation(const std::shared_ptr<Account> &account, AllocationKind kind, size_t bytes,
+                                  bool acquired) noexcept;
     std::shared_ptr<State> state_;
 };
 

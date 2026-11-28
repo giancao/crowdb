@@ -8,9 +8,12 @@ mod common;
 use common::cluster::{seed_hardware, ChunkdbHarness, DiskdbServer, KvCluster, UNIT_SIZE_BYTES};
 use std::sync::Arc;
 
-use crowdb_chunkdb::lifecycle::{LifecycleError, LifecycleHandler};
+use crowdb_chunkdb::lifecycle::{
+    LifecycleError, LifecycleHandler, ReservationFence, ReservationUpdate, ReserveGroupSpec,
+};
 use crowdb_protocol::chunk_bitmap::{is_well_formed, BITMAP_UNIT_BYTES};
-use crowdb_protocol::chunkdb::rpc::{ChunkType, StripType};
+use crowdb_protocol::chunkdb::rpc::{ChunkType, StripReservationAction, StripType};
+use crowdb_protocol::common::ChunkId;
 
 #[tokio::test]
 async fn bitmap_types_allocate_and_append_zeroed_bitmaps_and_reject_mismatched_units() {
@@ -205,4 +208,105 @@ async fn cursor_advance_and_seal_mark_only_the_newly_confirmed_range() {
         .await
         .unwrap();
     assert!(advanced.strips[0].usage_bitmap.is_empty());
+}
+
+/// A reserved strip carries a zeroed bitmap while it is hidden. Confirming it
+/// marks the range from the previous cursor to the confirmed one: the rest of
+/// the old strip and the first units of the new one.
+#[tokio::test]
+async fn confirming_a_reserved_strip_marks_the_confirmed_range_in_both_strips() {
+    let cluster = KvCluster::start_pinned().await;
+    seed_hardware(&cluster.make_hardware_client()).await;
+    let _diskdb = DiskdbServer::start(&cluster).await;
+    let harness = ChunkdbHarness::start(&cluster).await;
+    let handler = &harness.handler;
+    let unit = u64::from(BITMAP_UNIT_BYTES);
+    let writer_epoch = 41;
+    let chunk = handler
+        .allocate_chunk(
+            None,
+            UNIT_SIZE_BYTES / 1024,
+            1,
+            StripType::Mirror,
+            0,
+            0,
+            3,
+            ChunkType::S3Shared,
+            writer_epoch,
+            30_000,
+        )
+        .await
+        .unwrap();
+    let id = chunk.id.unwrap();
+    let first_end = u64::from(chunk.strips[0].capacity) * 1024;
+    let group_id = ChunkId { high: 211, low: 1 };
+    let mut fence = ReservationFence {
+        expected_modify_ts: chunk.modify_ts,
+        writer_epoch,
+        lease_generation: 1,
+        lease_ms: 30_000,
+    };
+    let spec = ReserveGroupSpec {
+        reservation_offset_kb: None,
+        strip_size: 1,
+        strip_count: 1,
+        copy_count: 3,
+        conversion_data_num: 0,
+        conversion_code_num: 0,
+    };
+    let reserved = handler
+        .reserve_strip_group(&id, &group_id, fence, spec)
+        .await
+        .unwrap();
+    assert_eq!(reserved.chunk.strips.len(), 1);
+    let hidden = reserved.group.unwrap().strips[0].clone();
+    assert!(is_well_formed(
+        &hidden.usage_bitmap,
+        hidden.capacity,
+        BITMAP_UNIT_BYTES
+    ));
+    assert!(!hidden.usage_bitmap.is_empty());
+    assert!(hidden.usage_bitmap.iter().all(|byte| *byte == 0));
+
+    // Two units are confirmed in the first strip before the reserved one is used.
+    let advanced = handler
+        .advance_chunk_write(
+            &id,
+            writer_epoch,
+            reserved.chunk.modify_ts,
+            2 * unit,
+            None,
+            30_000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(advanced.strips[0].usage_bitmap[0], 0b0000_0011);
+
+    // The writer filled the first strip and three units of the reserved one.
+    let cursor = first_end + 3 * unit;
+    fence.expected_modify_ts = advanced.modify_ts;
+    let mut update = ReservationUpdate {
+        strip_sequence: hidden.strip_sequence,
+        action: StripReservationAction::Consume,
+        acknowledged_cursor: cursor,
+        closed_strip_sequence: Some(chunk.strips[0].strip_sequence),
+    };
+    handler
+        .mutate_strip_reservation(&id, &group_id, fence, update)
+        .await
+        .unwrap();
+    update.action = StripReservationAction::Confirm;
+    let confirmed = handler
+        .mutate_strip_reservation(&id, &group_id, fence, update)
+        .await
+        .unwrap()
+        .chunk;
+    assert_eq!(confirmed.strips.len(), 2);
+    assert_eq!(confirmed.acknowledged_cursor, cursor);
+    assert!(confirmed.strips[0].usage_bitmap.iter().all(|byte| *byte == 0xff));
+    assert_eq!(confirmed.strips[1].usage_bitmap[0], 0b0000_0111);
+    assert!(confirmed.strips[1].usage_bitmap[1..]
+        .iter()
+        .all(|byte| *byte == 0));
+    assert_eq!(harness.store.get_chunk(&id).await.unwrap(), confirmed);
 }

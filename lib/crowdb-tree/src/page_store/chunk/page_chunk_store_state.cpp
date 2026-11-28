@@ -69,7 +69,7 @@ PageWriteOperation::ReserveExtent PageChunkStoreState::reserve(const std::shared
     return [domain = domain, ids = ids, metadata,
             capacity = facade->options().max_chunk_bytes](uint64_t bytes, PageWriteOperation::ExtentComplete complete) {
         if (bytes == 0 || bytes > UINT32_MAX ||
-            detail::chunk_framed_length(bytes, PagePurpose::kBtreePage) > capacity) {
+            detail::chunk_allocated_length(bytes, PagePurpose::kBtreePage) > capacity) {
             complete(Status::resource_exhausted(), {});
             return;
         }

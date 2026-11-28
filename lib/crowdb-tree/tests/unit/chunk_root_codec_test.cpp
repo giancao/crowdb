@@ -163,7 +163,7 @@ TEST(ChunkStageCodec, OwnedEncodingAndDecodingRetainTheCallerAllocator)
         .chunk_high          = uint64_t{2}
                            << 56U,
         .chunk_low           = 1,
-        .capacity            = 128,
+        .capacity            = 4096,
         .manifest_generation = 0,
         .purpose             = 2,
         .state               = detail::ChunkStageState::Reloadable,

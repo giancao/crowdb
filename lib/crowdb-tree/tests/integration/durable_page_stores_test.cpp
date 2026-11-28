@@ -78,6 +78,8 @@ StoredPages chunk_pages(const test_chunk::TestCoreChunk &chunk)
         }
         const detail::ChunkId id(record.chunk_high, record.chunk_low);
         for (const auto &pack : record.packs) {
+            // A member of a pack starts on a bitmap unit of its chunk.
+            EXPECT_EQ(pack.offset % chunk.store->iu_size(), 0U);
             std::vector<uint8_t> bytes(pack.length);
             EXPECT_TRUE(chunk.backend.transport->read_mirror(id, 0, pack.offset, bytes.data(), bytes.size()).ok());
             StoredPages members;

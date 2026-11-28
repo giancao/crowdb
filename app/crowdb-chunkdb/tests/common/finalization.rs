@@ -29,11 +29,15 @@ pub struct TestFinalization {
     pub task: ChunkTaskValue,
     diskio: Vec<TestDiskio>,
     _diskdb: DiskdbServer,
-    _cluster: KvCluster,
+    cluster: KvCluster,
 }
 
 impl TestFinalization {
     pub async fn start(chunk_type: ChunkType) -> Self {
+        Self::start_with_strips(chunk_type, 1).await
+    }
+
+    pub async fn start_with_strips(chunk_type: ChunkType, strip_count: u32) -> Self {
         let cluster = KvCluster::start_pinned().await;
         let hardware = cluster.make_hardware_client();
         seed_hardware(&hardware).await;
@@ -51,7 +55,7 @@ impl TestFinalization {
             .allocate_chunk_owned(
                 None,
                 1024,
-                1,
+                strip_count,
                 StripType::Mirror,
                 0,
                 0,
@@ -87,8 +91,14 @@ impl TestFinalization {
             task,
             diskio,
             _diskdb: diskdb,
-            _cluster: cluster,
+            cluster,
         }
+    }
+
+    /// Replaces the lifecycle handler with a fresh one over the same stores,
+    /// which is what a restarted `ChunkDB` has.
+    pub async fn restart(&mut self) {
+        self.harness = ChunkdbHarness::start(&self.cluster).await;
     }
 
     pub fn reject_drains(&self, reject: bool) {
@@ -118,7 +128,12 @@ impl TestFinalization {
     }
 
     pub async fn write(&self, replica: usize, bytes: Vec<u8>) {
-        let strip = &self.chunk.strips[0];
+        self.write_strip(0, replica, bytes).await;
+    }
+
+    /// Writes `bytes` at the start of one replica of the given strip.
+    pub async fn write_strip(&self, strip: usize, replica: usize, bytes: Vec<u8>) {
+        let strip = &self.chunk.strips[strip];
         let Some(Strip::MirrorStrip(mirror)) = &strip.strip else {
             panic!("expected mirrors")
         };

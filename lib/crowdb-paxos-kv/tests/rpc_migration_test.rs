@@ -26,7 +26,7 @@ use crowdb_protocol::kv_client_fb::{
 use crowdb_rpc_ffi::{Buffer, RpcClient, RpcError, RpcServer};
 
 use common::logging::init_test_subscriber;
-use common::net_lock::lock;
+use common::net_lock::{lock, unique_port};
 
 /// Cluster handle — holds the net lock until dropped.
 struct CrowdbRpcCluster {
@@ -47,9 +47,15 @@ async fn start_crowdb_rpc_cluster_at(address: IpAddr) -> CrowdbRpcCluster {
     let leader_id: u64 = 1;
     let follower_id: u64 = 2;
 
-    let bind = SocketAddr::new(address, 0);
-    let leader_store = Arc::new(PxKvStore::new(leader_id, bind));
-    let follower_store = Arc::new(PxKvStore::new(follower_id, bind));
+    // The reconnect check restarts the follower on the port it had. A port
+    // the kernel picked could be taken in between, by another process or as
+    // the local port of one of this process's own connections; a reserved one
+    // cannot.
+    let leader_store = Arc::new(PxKvStore::new(leader_id, SocketAddr::new(address, unique_port())));
+    let follower_store = Arc::new(PxKvStore::new(
+        follower_id,
+        SocketAddr::new(address, unique_port()),
+    ));
 
     leader_store.start().await.expect("leader start");
     follower_store.start().await.expect("follower start");

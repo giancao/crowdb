@@ -32,8 +32,10 @@ class AllocationReservation : public AllocationBudget
     AllocationReservation(const AllocationReservation &)            = delete;
     AllocationReservation &operator=(const AllocationReservation &) = delete;
 
-    [[nodiscard]] bool   claim(size_t bytes) noexcept override;
-    void                 release(size_t bytes) noexcept override;
+    [[nodiscard]] bool claim(size_t bytes) noexcept override;
+    void               release(size_t bytes) noexcept override;
+    // Returns the bytes and leaves the budget waiters to `later`.
+    void                 release(size_t bytes, ResourceBudget::Wakeup *later) noexcept;
     void                 record_allocation(AllocationKind kind, size_t bytes, bool acquired) noexcept override;
     void                 seal() noexcept;
     [[nodiscard]] size_t available() const noexcept;

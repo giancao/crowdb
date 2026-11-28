@@ -3,6 +3,8 @@
 
 mod common;
 
+#[path = "finalization_test/bitmap.rs"]
+mod bitmap;
 #[path = "finalization_test/grouped.rs"]
 mod grouped;
 
@@ -15,7 +17,7 @@ use crowdb_chunkdb::{
 };
 use crowdb_protocol::{
     chunk_task::TASK_KIND_FINALIZE_CHUNK,
-    chunkdb::rpc::{ChunkState, ChunkType, StripType},
+    chunkdb::rpc::{ChunkState, ChunkType, DeleteChunkRangeRequest, StripType},
 };
 use std::sync::Arc;
 
@@ -257,6 +259,128 @@ async fn finalizer_recovers_padded_shared_objects_written_after_the_persisted_cu
     assert_eq!(current.acknowledged_cursor, 3 * 4096);
     assert_eq!(current.strips[0].usage_bitmap[0], 0b0000_0111);
     assert!(current.strips[0].usage_bitmap[1..].iter().all(|byte| *byte == 0));
+}
+
+/// Shared objects of `id` with the given payload sizes and fill bytes, each
+/// zero-padded to its 4 KiB bitmap units.
+fn padded_shared_objects(id: crowdb_protocol::common::ChunkId, objects: &[(usize, u8)]) -> Vec<u8> {
+    let mut image = Vec::new();
+    for (payload, fill) in objects {
+        let frame = crowdb_protocol::frame::encode_frame(
+            crowdb_protocol::frame::FrameType::S3Shared,
+            id,
+            &vec![*fill; *payload],
+            1,
+        )
+        .unwrap();
+        image.extend_from_slice(&frame);
+        image.resize(image.len().next_multiple_of(4096), 0);
+    }
+    image
+}
+
+/// A range retired before the crash stays retired: Finalize marks what was
+/// written after the persisted cursor and leaves the cleared units alone.
+#[tokio::test]
+async fn finalizer_keeps_a_retired_range_cleared_while_recovering_later_writes() {
+    let cluster = KvCluster::start_pinned().await;
+    let hardware = cluster.make_hardware_client();
+    seed_hardware(&hardware).await;
+    let _diskdb = DiskdbServer::start(&cluster).await;
+    let service = cluster.make_service_registry_client();
+    let mut diskio = Vec::new();
+    for index in 0..4 {
+        diskio.push(
+            common::diskio_stub::TestDiskio::start(
+                &service,
+                9000 + index,
+                100 + index,
+                10 + index,
+                1000 + index,
+            )
+            .await,
+        );
+    }
+    let harness = ChunkdbHarness::start(&cluster).await;
+    let io = Arc::new(ConversionDiskIo::connect(&service, &hardware).await.unwrap());
+    let chunk = harness
+        .handler
+        .allocate_chunk(
+            None,
+            1,
+            1,
+            StripType::Mirror,
+            0,
+            0,
+            3,
+            ChunkType::S3Shared,
+            1,
+            60_000,
+        )
+        .await
+        .unwrap();
+    let id = chunk.id.unwrap();
+    // Objects of one, two and one units.
+    let image = padded_shared_objects(id, &[(1000, 0x41), (5000, 0x42), (2000, 0x43)]);
+    assert_eq!(image.len(), 4 * 4096);
+    let strip = &chunk.strips[0];
+    let Some(crowdb_protocol::chunkdb::rpc::Strip::MirrorStrip(mirrors)) = &strip.strip else {
+        panic!("expected mirrors");
+    };
+    for segment in &mirrors.segments {
+        io.write_segment(
+            segment,
+            u64::from(strip.unit_kb) * 1024,
+            bytes::Bytes::from(image.clone()),
+        )
+        .await
+        .unwrap();
+    }
+    // The first two objects were confirmed, then the first one was retired.
+    // The third was written but its info update was lost.
+    let confirmed = harness
+        .handler
+        .advance_chunk_write(&id, 1, chunk.modify_ts, 3 * 4096, None, 60_000)
+        .await
+        .unwrap();
+    assert_eq!(confirmed.strips[0].usage_bitmap[0], 0b0000_0111);
+    harness
+        .handler
+        .delete_chunk_range(&DeleteChunkRangeRequest {
+            chunk_id: Some(id),
+            chunk_offset: 0,
+            chunk_size: 1000,
+            expected_modify_ts: 0,
+        })
+        .await
+        .unwrap();
+    let retired = harness.handler.query_chunk(&id).await.unwrap();
+    assert_eq!(retired.strips[0].usage_bitmap[0], 0b0000_0110);
+    let bindings = BindingCache::new();
+    bindings
+        .replace(default_binding_table(STORE_ID, DATA_GROUP_ID))
+        .unwrap();
+    let tasks = TaskStore::new(cluster.make_crowdb_client(), bindings);
+    let mut task = tasks
+        .get(&id, TASK_KIND_FINALIZE_CHUNK, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    task.eligible_at_ms = 0;
+    let finalizer = FinalizeChunkTaskHandler::new(Arc::clone(&harness.handler), io);
+    assert!(matches!(finalizer.execute(&task).await, TaskOutcome::Complete));
+    let current = harness.handler.query_chunk(&id).await.unwrap();
+    assert_eq!(current.state, ChunkState::Sealed as i32);
+    assert_eq!(current.acknowledged_cursor, 4 * 4096);
+    // Unit 0 stays retired, units 1 and 2 stay written, unit 3 is recovered.
+    assert_eq!(current.strips[0].usage_bitmap[0], 0b0000_1110);
+    assert!(current.strips[0].usage_bitmap[1..].iter().all(|byte| *byte == 0));
+    // The sealed record is what a restarted ChunkDB reads back.
+    assert_eq!(harness.store.get_chunk(&id).await.unwrap(), current);
+
+    // Running the task again changes nothing.
+    assert!(matches!(finalizer.execute(&task).await, TaskOutcome::Complete));
+    assert_eq!(harness.handler.query_chunk(&id).await.unwrap(), current);
 }
 
 /// Three Tree page frames of `id`, each zero-padded to its bitmap units: one

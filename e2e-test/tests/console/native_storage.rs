@@ -162,7 +162,7 @@ async fn wait_diskdb(context: &TestNativeContext) {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let instances = registry.read_all_diskdb_instances().await.unwrap();
-            let groups: BTreeSet<_> = instances
+            let owned: Vec<_> = instances
                 .iter()
                 .filter(|(_, value)| {
                     context
@@ -170,7 +170,7 @@ async fn wait_diskdb(context: &TestNativeContext) {
                         .iter()
                         .any(|address| value.rpc_endpoint == format!("{address}:7100"))
                 })
-                .flat_map(|(_, value)| {
+                .map(|(_, value)| {
                     value
                         .extra
                         .as_ref()
@@ -179,7 +179,16 @@ async fn wait_diskdb(context: &TestNativeContext) {
                         .unwrap_or_default()
                 })
                 .collect();
+            let groups: BTreeSet<_> = owned.iter().flatten().copied().collect();
+            // The placement monitor moves one group per tick until the owner
+            // counts differ by at most one. A group that still has to move is
+            // unloaded at its new owner for a moment, and a consumer deployed
+            // then is told to wait.
+            let counts = owned.iter().map(Vec::len);
+            let balanced =
+                owned.len() == 3 && counts.clone().max().unwrap_or(0) <= counts.min().unwrap_or(0) + 1;
             if groups == BTreeSet::from([1, 2, 3])
+                && balanced
                 && crowdb_console_shared::deployment::services::diskdb_storage_ready(context.kv.clone())
                     .await
                     .is_ok()

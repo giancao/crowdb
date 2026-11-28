@@ -97,7 +97,7 @@ try {
     if (!page_block || !page_block->domain || !complete ||
         !chunk_page_block_matches(*page_block, page_block->domain->page_store_id, input.size()) ||
         page_block->pack.stage.owner_epoch != page_block->domain->epoch ||
-        detail::chunk_framed_length(input.size(), page_block->pack.purpose) > page_block->domain->max_chunk_bytes) {
+        detail::chunk_allocated_length(input.size(), page_block->pack.purpose) > page_block->domain->max_chunk_bytes) {
         complete.complete(Status::invalid_argument("write requires one reserved Chunk pack"));
         return;
     }
@@ -167,7 +167,7 @@ void ChunkWriteQueue::start(size_t pipe) noexcept
     while (ordered != nullptr) {
         auto *item        = ordered;
         ordered           = ordered->next;
-        const auto length = detail::chunk_framed_length(item->input.size(), item->page_block->pack.purpose);
+        const auto length = detail::chunk_allocated_length(item->input.size(), item->page_block->pack.purpose);
         if (item->page_block->domain == domain && item->page_block->pack.purpose == purpose &&
             count < detail::kMaxStagePacks && length <= domain->max_chunk_bytes - bytes) {
             item->next = nullptr;

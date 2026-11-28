@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include <future>
+#include <thread>
 
 namespace crowdb::tree
 {
@@ -262,6 +263,12 @@ TEST(PublishedSnapshotEntriesRange, AsyncWindowKeepsTheFixedViewUntilALateReadCo
         ADD_FAILURE() << "read-only view lost the tombstone";
     }
     ASSERT_EQ(closed.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+    // The worker that delivered the close holds the view's runtime binding
+    // until its job returns. Destroyed there, the runtime would wait for its
+    // own worker to drain, so this thread keeps the last reference.
+    while (config.runtime.use_count() > 1) {
+        std::this_thread::yield();
+    }
 }
 } // namespace
 } // namespace crowdb::tree
