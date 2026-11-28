@@ -55,6 +55,9 @@ try {
     initialize_snapshot_changes(state, bootstrap.metadata);
     state.pending_handoff.reset();
     state.flush_admission_owner = 0;
+    if (state.mapping.empty()) {
+        state.min_page_id = kInvalidPageId;
+    }
     if (inherited) {
         state.sources = std::move(inherited);
     }

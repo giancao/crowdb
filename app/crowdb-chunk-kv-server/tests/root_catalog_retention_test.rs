@@ -49,12 +49,12 @@ fn now_ms() -> u64 {
 /// An empty root manifest of the current format: only the fields the commit
 /// time reader checks are set.
 fn manifest(commit_time_ms: u64) -> Vec<u8> {
-    let mut bytes = vec![0_u8; 244];
+    let mut bytes = vec![0_u8; 252];
     bytes[..8].copy_from_slice(&0x3354_4F4F_524B_4843_u64.to_le_bytes());
-    bytes[8..16].copy_from_slice(&3_u64.to_le_bytes());
+    bytes[8..16].copy_from_slice(&4_u64.to_le_bytes());
     bytes[232..240].copy_from_slice(&commit_time_ms.to_le_bytes());
-    let crc = crowdb_tree_ffi::crc32c(&bytes[..240]);
-    bytes[240..].copy_from_slice(&crc.to_le_bytes());
+    let crc = crowdb_tree_ffi::crc32c(&bytes[..248]);
+    bytes[248..].copy_from_slice(&crc.to_le_bytes());
     bytes
 }
 

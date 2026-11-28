@@ -290,6 +290,7 @@ CHUNK_CLIENT_CASES = (
     Case("chunk-client.small_flow", "chunk_client::small_flow::queue_pressure::small_write_scales_out_on_queued_object_count", chunkdb_storage=True, storage_backend="mem"),
     Case("chunk-client.small_flow", "chunk_client::small_flow::queue_pressure::small_write_carry_does_not_underflow_queue_pressure", chunkdb_storage=True, storage_backend="mem"),
     Case("chunk-client.small_flow", "chunk_client::small_flow::reclamation::reclaiming_a_small_object_retires_its_units_and_keeps_its_neighbours", chunkdb_storage=True, storage_backend="mem"),
+    Case("chunk-client.small_flow", "chunk_client::small_flow::interrupted_writer::finalizer_seals_what_an_interrupted_small_writer_left_and_marks_its_units", chunkdb_storage=True, storage_backend="mem"),
     Case("chunk-client.benchmark", "chunk_client::benchmark::small_write_benchmark_uses_real_metadata_and_null_disk", chunkdb_storage=True, storage_backend="null"),
     Case("chunk-client.benchmark", "chunk_client::benchmark::mixed_read_benchmark_prepares_and_verifies_real_frames", chunkdb_storage=True, storage_backend="mem"),
 

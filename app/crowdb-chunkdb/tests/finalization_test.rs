@@ -509,6 +509,166 @@ async fn finalizer_recovers_compressed_tree_frames_and_their_padding_after_the_p
     assert!(current.strips[0].usage_bitmap[1..].iter().all(|byte| *byte == 0));
 }
 
+/// A task claimed at the writer's deadline is sent back once, until writes the
+/// writer issued before that deadline can no longer land. The executor records
+/// that outcome by making the task due again when the window ends. The claim
+/// that follows finalizes the chunk; it does not wait for another window.
+///
+/// A claim takes the clock of its caller, so both claims happen at the time
+/// the task is due without waiting for it.
+#[tokio::test]
+async fn the_wait_for_old_writes_ends_after_one_window() {
+    use common::finalization::TestFinalization;
+    use crowdb_chunkdb::finalize::WAITING_FOR_OLD_WRITES;
+    use crowdb_chunkdb::task::{TaskExecutor, TaskManager};
+    use crowdb_protocol::chunk_task::ChunkTaskState;
+    use crowdb_protocol::timing::{DEFAULT_FINALIZER_SCANNER_MARGIN_MS, MAX_WRITE_CLOCK_SKEW_MS};
+    const WRITE_AGE_MS: u64 = 5_000;
+
+    let mut test = TestFinalization::start(ChunkType::S3Shared).await;
+    let id = test.chunk.id.unwrap();
+    let image = padded_shared_objects(id, &[(1000, 0x51)]);
+    for replica in 0..3 {
+        test.write(replica, image.clone()).await;
+    }
+    test.checkpoint(4096).await;
+    let tasks = test.tasks();
+    let manager = Arc::new(TaskManager::new(Arc::clone(&tasks), 97, 30_000));
+    // The handler waits the age it was given, not its ten-minute default.
+    let executor = TaskExecutor::new(
+        Arc::clone(&manager),
+        1,
+        vec![Arc::new(
+            FinalizeChunkTaskHandler::new(Arc::clone(&test.harness.handler), Arc::clone(&test.io))
+                .with_write_age(std::time::Duration::from_millis(WRITE_AGE_MS)),
+        )],
+    )
+    .unwrap();
+
+    let deadline = tasks
+        .get(&id, TASK_KIND_FINALIZE_CHUNK, &id)
+        .await
+        .unwrap()
+        .unwrap()
+        .eligible_at_ms;
+    let due = tasks.scan_finalize_due(deadline, 16).await.unwrap();
+    assert_eq!(due.len(), 1);
+    let claim = manager
+        .claim(&due[0], deadline)
+        .await
+        .unwrap()
+        .expect("the task is claimed at the writer's deadline");
+    executor.execute(claim).await.unwrap();
+    let waiting = tasks
+        .get(&id, TASK_KIND_FINALIZE_CHUNK, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(waiting.state, ChunkTaskState::RetryWait);
+    assert_eq!(waiting.last_error_code, WAITING_FOR_OLD_WRITES);
+    let window = WRITE_AGE_MS + MAX_WRITE_CLOCK_SKEW_MS + DEFAULT_FINALIZER_SCANNER_MARGIN_MS;
+    // The executor reads its clock after the handler did, so the task is due
+    // at the end of the window or a moment later.
+    assert!(
+        (deadline + window..deadline + window + 5_000).contains(&waiting.eligible_at_ms),
+        "due {} for a deadline of {deadline}",
+        waiting.eligible_at_ms
+    );
+    assert!(tasks
+        .scan_finalize_due(deadline + window - 1, 16)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(test.current().await.state, ChunkState::Active as i32);
+
+    let due = tasks.scan_finalize_due(waiting.eligible_at_ms, 16).await.unwrap();
+    assert_eq!(due.len(), 1);
+    let claim = manager
+        .claim(&due[0], waiting.eligible_at_ms)
+        .await
+        .unwrap()
+        .expect("the task is claimed again when the window ends");
+    executor.execute(claim).await.unwrap();
+    let sealed = test.current().await;
+    assert_eq!(sealed.state, ChunkState::Sealed as i32);
+    assert_eq!(sealed.acknowledged_cursor, 4096);
+    assert!(tasks.scan_finalize_due(u64::MAX, 16).await.unwrap().is_empty());
+}
+
+/// A task whose chunk query failed has already waited and is not held back
+/// again. A task whose claim expired without a recorded outcome may or may
+/// not have waited, so it waits one window, here the ten-minute default.
+#[tokio::test]
+async fn a_failed_chunk_query_does_not_wait_again_and_an_expired_claim_does() {
+    use common::finalization::TestFinalization;
+    use crowdb_chunkdb::finalize::{
+        CHUNK_QUERY_FAILED, DEFAULT_FINALIZE_WRITE_AGE_MS, WAITING_FOR_OLD_WRITES,
+    };
+    use crowdb_chunkdb::task::{TaskExecutor, TaskManager};
+    use crowdb_protocol::chunk_task::ChunkTaskState;
+    use crowdb_protocol::timing::{DEFAULT_FINALIZER_SCANNER_MARGIN_MS, MAX_WRITE_CLOCK_SKEW_MS};
+    // The code the task manager records for an expired claim.
+    const CLAIM_EXPIRED: u16 = 1;
+
+    for code in [CHUNK_QUERY_FAILED, CLAIM_EXPIRED] {
+        let mut test = TestFinalization::start(ChunkType::S3Shared).await;
+        let id = test.chunk.id.unwrap();
+        let image = padded_shared_objects(id, &[(1000, 0x51)]);
+        for replica in 0..3 {
+            test.write(replica, image.clone()).await;
+        }
+        test.checkpoint(4096).await;
+        let tasks = test.tasks();
+        let manager = Arc::new(TaskManager::new(Arc::clone(&tasks), 97, 30_000));
+        let executor = TaskExecutor::new(
+            Arc::clone(&manager),
+            1,
+            vec![Arc::new(FinalizeChunkTaskHandler::new(
+                Arc::clone(&test.harness.handler),
+                Arc::clone(&test.io),
+            ))],
+        )
+        .unwrap();
+        let deadline = tasks
+            .get(&id, TASK_KIND_FINALIZE_CHUNK, &id)
+            .await
+            .unwrap()
+            .unwrap()
+            .eligible_at_ms;
+        // Leave the task as that outcome leaves it: due at once, with the code.
+        let due = tasks.scan_finalize_due(deadline, 16).await.unwrap();
+        let claim = manager.claim(&due[0], deadline).await.unwrap().unwrap();
+        manager
+            .retry(&claim, deadline, deadline, code, "earlier outcome")
+            .await
+            .unwrap();
+
+        let due = tasks.scan_finalize_due(deadline, 16).await.unwrap();
+        assert_eq!(due.len(), 1);
+        let claim = manager.claim(&due[0], deadline).await.unwrap().unwrap();
+        executor.execute(claim).await.unwrap();
+        if code == CHUNK_QUERY_FAILED {
+            assert_eq!(test.current().await.state, ChunkState::Sealed as i32);
+            continue;
+        }
+        assert_eq!(test.current().await.state, ChunkState::Active as i32);
+        let waiting = tasks
+            .get(&id, TASK_KIND_FINALIZE_CHUNK, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(waiting.state, ChunkTaskState::RetryWait);
+        assert_eq!(waiting.last_error_code, WAITING_FOR_OLD_WRITES);
+        let window =
+            DEFAULT_FINALIZE_WRITE_AGE_MS + MAX_WRITE_CLOCK_SKEW_MS + DEFAULT_FINALIZER_SCANNER_MARGIN_MS;
+        assert!(
+            (deadline + window..deadline + window + 5_000).contains(&waiting.eligible_at_ms),
+            "due {} for a deadline of {deadline}",
+            waiting.eligible_at_ms
+        );
+    }
+}
+
 /// The finalize task of a new chunk is due one writer liveness after the
 /// allocation: fifteen minutes unless the handler was given another value.
 #[tokio::test]

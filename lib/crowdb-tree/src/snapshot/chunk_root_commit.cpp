@@ -50,6 +50,14 @@ try {
         !allocation_bound(pages->frames.size(), previous ? previous->indexes.size() : 0)) {
         return Status::invalid_argument();
     }
+    // A bound above a frame would let a reader of the manifest take that
+    // frame for unreachable, so such a root is not committed. The manifest
+    // names the lowest frame, whatever lower bound the captured root had.
+    if (!pages->frames.empty() && pages->min_page_id > pages->frames.begin()->first) {
+        return Status::invalid_argument("root min_page_id is above its lowest frame");
+    }
+    identity.min_page_id = pages->frames.empty() ? kInvalidPageId : pages->frames.begin()->first;
+
     auto result                = detail::reserved_shared<ChunkRootCommit>(metadata, ConstructionKey{}, metadata);
     result->window_            = std::move(window);
     result->pages_             = std::move(pages);

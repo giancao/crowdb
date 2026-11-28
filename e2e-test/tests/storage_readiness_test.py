@@ -128,13 +128,14 @@ class StorageReadinessTest(unittest.TestCase):
         retired = next(case for case in __import__("scenarios").ICEBERG_CASES if "rust_retired" in case.name)
         self.assertEqual(retired.iceberg_file_grant_ttl_ms, 4000)
 
-    def test_every_test_diskio_and_chunk_kv_name_the_same_write_request_age(self):
+    def test_every_test_diskio_chunk_kv_and_chunkdb_name_the_same_write_request_age(self):
         tomllib = __import__("tomllib")
         diskio_config = __import__("diskio_config")
         age = diskio_config.WRITE_REQUEST_AGE_MS
         overrides = Path(__import__("fixture").__file__).resolve().parent / "overrides"
         self.assertEqual(tomllib.loads((overrides / "diskio.toml").read_text())["server"]["max_write_request_age_ms"], age)
         self.assertEqual(tomllib.loads((overrides / "chunk-kv.toml").read_text())["max_write_request_age_ms"], age)
+        self.assertEqual(tomllib.loads((overrides / "chunkdb.toml").read_text())["lifecycle"]["finalize_write_age_ms"], age)
         with tempfile.TemporaryDirectory() as root:
             diskio_config.diskio_arguments(Path(root), "0.0.0.0")
             written = tomllib.loads((Path(root) / "diskio.toml").read_text())
@@ -142,6 +143,8 @@ class StorageReadinessTest(unittest.TestCase):
         for module in ("chunk_kv_fixture", "s3_node_fixture"):
             source = Path(__import__(module).__file__).read_text()
             self.assertIn("max_write_request_age_ms = {WRITE_REQUEST_AGE_MS}", source, module)
+        source = Path(__import__("chunkdb_fixture").__file__).read_text()
+        self.assertIn("finalize_write_age_ms = {WRITE_REQUEST_AGE_MS}", source)
 
     def test_iceberg_gc_cases_on_the_default_idle_interval_take_their_next_window_sooner(self):
         cases = __import__("scenarios").ICEBERG_CASES

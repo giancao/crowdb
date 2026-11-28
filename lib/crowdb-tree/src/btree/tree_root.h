@@ -308,8 +308,13 @@ struct TreeRoot
     std::shared_ptr<const PublishedSources> sources      = nullptr;
     uint64_t                                root_page_id = UINT64_MAX;
     uint64_t                                next_page_id = 0;
-    uint64_t                                generation   = 1;
-    uint64_t                                commit_seq   = 0;
+    // A lower bound of every PID reachable from this root: the mapped pages
+    // and the base and overflow frames they depend on. It may lie below the
+    // smallest reachable PID and never above it. kInvalidPageId only when no
+    // page is mapped.
+    uint64_t min_page_id = 0;
+    uint64_t generation  = 1;
+    uint64_t commit_seq  = 0;
     // Per-generation L1 layout and handoff ownership fence. Publishing only
     // a successor L0 catalog leaves a checkpoint's layout proof valid.
     uint64_t l1_seq                      = 0;

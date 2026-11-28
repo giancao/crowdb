@@ -209,6 +209,12 @@ void LocalRecoveryOperation::State::dependencies()
 
 void LocalRecoveryOperation::State::image_complete()
 {
+    // The record was checked against its root page alone; every frame is
+    // known here. A bound above one of them makes this root unusable.
+    if (!pages->frames.empty() && pages->min_page_id > pages->frames.begin()->first) {
+        reject(Status::corruption("root min_page_id is above its lowest frame"));
+        return;
+    }
     image->pages = std::move(pages);
     opened       = image;
     reference    = image;

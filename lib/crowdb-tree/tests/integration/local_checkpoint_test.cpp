@@ -250,7 +250,37 @@ TEST(LocalCheckpoint, EmptyCapturedViewCommitsAnEmptyDirectory)
     ASSERT_EQ(done.values.load(), 1U) << done.status.to_string();
     EXPECT_EQ(test.registry->durable_coverage(), 12U);
     EXPECT_EQ(test.operation->result().checkpoint->root.segdir_len, 20U);
+    EXPECT_EQ(test.operation->result().checkpoint->root.min_page_id, kInvalidPageId);
     // The empty directory and the root catalog.
     EXPECT_EQ(test.source.ledger->stats().protected_ranges, 2U);
+}
+
+// The record carries the lowest frame of the image whatever lower bound the
+// captured root had, and an image whose bound lies above a frame is refused.
+TEST(LocalCheckpoint, TheRecordNamesTheLowestFrameAndABoundAboveItIsNotWritten)
+{
+    TestCheckpoint test;
+    const auto     pages = test.materialize(std::string(3000, 'v'));
+    ASSERT_GE(pages->frames.size(), 2U);
+    const auto lowest = pages->frames.begin()->first;
+    EXPECT_EQ(pages->min_page_id, 0U);
+    auto raised         = std::make_shared<CapturedDurablePages>(*pages);
+    raised->min_page_id = lowest + 1;
+    ASSERT_TRUE(test.prepare(raised).ok());
+    {
+        Completion refused;
+        test.run(&refused);
+        EXPECT_EQ(refused.values.load(), 0U);
+        EXPECT_EQ(refused.errors.load(), 1U);
+        EXPECT_EQ(refused.status.code(), Code::kInvalidArgument);
+        EXPECT_EQ(test.registry->snapshot_sequence(), 0U);
+    }
+    test.operation.reset();
+    ASSERT_TRUE(test.prepare(pages).ok());
+    Completion done;
+    test.run(&done);
+    ASSERT_EQ(done.values.load(), 1U) << done.status.to_string();
+    EXPECT_EQ(test.operation->result().checkpoint->root.min_page_id, lowest);
+    EXPECT_EQ(test.registry->snapshot_sequence(), 1U);
 }
 } // namespace crowdb::tree

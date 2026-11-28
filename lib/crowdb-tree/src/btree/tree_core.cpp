@@ -109,6 +109,8 @@ std::shared_ptr<TreeRoot> TreeCore::State::empty_state(const std::shared_ptr<det
     initial->mapping      = initial->mapping.replace(std::span(&replacement, 1), copied, credit);
     initial->root_page_id = 0;
     initial->next_page_id = 1;
+    // The empty leaf is mapped at PID 0.
+    initial->min_page_id = 0;
     (void)apply_page_metrics(initial->stats, nullptr, &page->metrics);
     initial->stats.height = 1;
     return initial;

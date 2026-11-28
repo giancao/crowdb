@@ -24,6 +24,7 @@ pub(super) struct TestChunkdbOptions {
     pub repair_scan_interval_secs: u64,
     pub repair_max_concurrency: usize,
     pub repair_memory_bytes: usize,
+    pub writer_liveness_ms: u64,
 }
 impl Default for TestChunkdbOptions {
     fn default() -> Self {
@@ -37,6 +38,7 @@ impl Default for TestChunkdbOptions {
             repair_scan_interval_secs: 1,
             repair_max_concurrency: 4,
             repair_memory_bytes: 64 * 1024 * 1024,
+            writer_liveness_ms: 15 * 60 * 1_000,
         }
     }
 }
@@ -47,7 +49,7 @@ impl TestChunkdbOptions {
         "conversion_scan_interval_secs": self.conversion_scan_interval_secs, "conversion_max_bandwidth_mbps": self.conversion_max_bandwidth_mbps,
         "conversion_task_lease_secs": self.conversion_task_lease_secs, "repair_enabled": self.repair_enabled,
         "repair_scan_interval_secs": self.repair_scan_interval_secs, "repair_max_concurrency": self.repair_max_concurrency,
-        "repair_memory_bytes": self.repair_memory_bytes })
+        "repair_memory_bytes": self.repair_memory_bytes, "writer_liveness_ms": self.writer_liveness_ms })
     }
 }
 

@@ -32,6 +32,9 @@ std::shared_ptr<const TreeRoot> initial_state(const PublicationBootstrap &bootst
         throw std::invalid_argument("initial publication must be a completed state in this generation");
     }
     state->generation = generation;
+    if (state->mapping.empty()) {
+        state->min_page_id = kInvalidPageId;
+    }
     state->clear_merge_candidates(bootstrap.metadata);
     if (bootstrap.source_catalog) {
         const auto &catalog = *bootstrap.source_catalog;

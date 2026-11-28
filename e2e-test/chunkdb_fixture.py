@@ -8,7 +8,7 @@ import socket
 import time
 from allocation import node_data, start_node
 from diskdb_fixture import DiskdbCluster
-from diskio_config import diskio_arguments
+from diskio_config import WRITE_REQUEST_AGE_MS, diskio_arguments
 from fixture import HTTP, wait
 
 
@@ -93,7 +93,7 @@ class ChunkdbStorageCluster(ChunkdbCluster):
                             conversion_scan_interval_secs=1, conversion_max_bandwidth_mbps=50,
                             conversion_task_lease_secs=30, repair_enabled=True,
                             repair_scan_interval_secs=1, repair_max_concurrency=4,
-                            repair_memory_bytes=67108864)
+                            repair_memory_bytes=67108864, writer_liveness_ms=900000)
         self.storage_backend = storage_backend
         self.fault_rate = fault_rate
         self.diskio_process_exit = diskio_process_exit
@@ -112,6 +112,8 @@ cache_capacity = 10000
 sweep_chunk_lock_interval_secs = 60
 lock_hold_warn_threshold_ms = 1000
 layout_validity_ms = 1000
+writer_liveness_ms = {o["writer_liveness_ms"]}
+finalize_write_age_ms = {WRITE_REQUEST_AGE_MS}
 [conversion]
 enabled = {str(o["conversion_enabled"]).lower()}
 data_num = 8

@@ -32,6 +32,7 @@ struct ReadablePageCatalog
     std::optional<IndexSummary> root_summary;
     uint64_t                    root_page_id  = kInvalidPageId;
     uint64_t                    next_page_id  = 0;
+    uint64_t                    min_page_id   = 0; // no frame lies below it; kInvalidPageId only without frames
     uint64_t                    coverage      = 0;
     uint64_t                    generation    = 0;
     uint64_t                    page_store_id = 0;

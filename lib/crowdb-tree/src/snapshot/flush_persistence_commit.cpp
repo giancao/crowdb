@@ -119,6 +119,7 @@ struct FlushPersistence::Commit : std::enable_shared_from_this<Commit>
             catalog.generation      = view->generation;
             catalog.root_page_id    = view->root_page_id;
             catalog.next_page_id    = view->next_page_id;
+            catalog.min_page_id     = view->min_page_id;
             catalog.index_summaries = view->index_summaries;
             catalog.root_summary    = root_summary;
             catalog.page_store_id   = p.core->local_page_store()

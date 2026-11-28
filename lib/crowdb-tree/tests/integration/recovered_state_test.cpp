@@ -47,6 +47,105 @@ TEST(RecoveredState, BuildsColdMappingAndExactLeafMetricsThroughBoundedSteps)
     EXPECT_EQ(request->result().cell.value, Slice("two"));
 }
 
+// The traversal reaches every frame of the root it validates, so the lowest
+// PID it meets is the exact minimum of that root, whatever PID the root page
+// itself has.
+TEST(RecoveredState, GivesTheLowestReachedPidAsTheMinimumOfTheRoot)
+{
+    TestRecoveredGraph test;
+    test.pages->root_page_id = 9;
+    test.index(9, {4, 6}, {"m"}, std::pair{4, 6});
+    test.leaf(4, {
+                     {.key = "a", .slot = 2, .value = "one"}
+    });
+    test.leaf(6, {
+                     {.key = "z", .slot = 4, .value = "two"}
+    });
+    ASSERT_TRUE(test.prepare().ok());
+    Completion done;
+    test.run(&done);
+    ASSERT_EQ(done.values.load(), 1U) << done.status.to_string();
+    ASSERT_NE(test.operation->result().state, nullptr);
+    EXPECT_EQ(test.operation->result().state->min_page_id, 4U);
+    EXPECT_EQ(test.operation->result().state->next_page_id, 10U);
+}
+
+// A catalog may name a bound of its own. The traversal accepts one at or
+// below the lowest PID it reached and takes a higher one for corruption.
+TEST(RecoveredState, ACatalogBoundAboveAReachedPidIsCorruption)
+{
+    for (const uint64_t bound : {uint64_t{4}, uint64_t{5}}) {
+        TestRecoveredGraph test;
+        test.pages->root_page_id = 9;
+        test.pages->min_page_id  = bound;
+        test.index(9, {4, 6}, {"m"}, std::pair{4, 6});
+        test.leaf(4, {
+                         {.key = "a", .slot = 2, .value = "one"}
+        });
+        test.leaf(6, {
+                         {.key = "z", .slot = 4, .value = "two"}
+        });
+        ASSERT_TRUE(test.prepare().ok());
+        Completion done;
+        test.run(&done);
+        if (bound == 4) {
+            ASSERT_EQ(done.values.load(), 1U) << done.status.to_string();
+            EXPECT_EQ(test.operation->result().state->min_page_id, 4U);
+        }
+        else {
+            EXPECT_EQ(done.values.load(), 0U);
+            EXPECT_EQ(test.operation->result().status.code(), Code::kCorruption);
+        }
+    }
+}
+
+TEST(RecoveredState, ARootWithoutFramesReachesNoPid)
+{
+    TestRecoveredGraph test;
+    test.pages->root_page_id = kInvalidPageId;
+    ASSERT_TRUE(test.prepare().ok());
+    Completion done;
+    test.run(&done);
+    ASSERT_EQ(done.values.load(), 1U) << done.status.to_string();
+    ASSERT_NE(test.operation->result().state, nullptr);
+    EXPECT_TRUE(test.operation->result().state->mapping.empty());
+    EXPECT_EQ(test.operation->result().state->min_page_id, kInvalidPageId);
+}
+
+// A leaf names only the head of an overflow chain. The frames of the chain
+// are reached through the catalog and count like the leaf itself, so a chain
+// written under PIDs below its leaf lowers the minimum.
+TEST(RecoveredState, CountsAnOverflowChainBelowItsLeafInTheMinimumOfTheRoot)
+{
+    TestRecoveredGraph test;
+    const std::string  value(overflow_chunk_cap(4096) + 100, 'v');
+    test.pages->root_page_id = 5;
+    std::vector<uint8_t> leaf(4096);
+    LeafFrameBuilder     builder(leaf.data(), leaf.size());
+    const auto           cell = encode_overflow_cell_buf(4, 2, value.size());
+    ASSERT_TRUE(builder.try_append_sorted("key", Slice(cell)));
+    builder.finish(5);
+    test.add(5, leaf);
+    size_t written = 0;
+    for (uint64_t pid = 2; written != value.size(); ++pid) {
+        const auto           count = std::min<size_t>(value.size() - written, overflow_chunk_cap(4096));
+        const auto           next  = written + count == value.size() ? kInvalidPageId : pid + 1;
+        std::vector<uint8_t> frame(4096);
+        overflow_frame_build(frame.data(), frame.size(), pid, next,
+                             reinterpret_cast<const uint8_t *>(value.data() + written), count);
+        test.add(pid, frame);
+        written += count;
+    }
+    ASSERT_EQ(test.pages->frames.size(), 3U);
+    ASSERT_TRUE(test.prepare().ok());
+    Completion done;
+    test.run(&done);
+    ASSERT_EQ(done.values.load(), 1U) << done.status.to_string();
+    ASSERT_NE(test.operation->result().state, nullptr);
+    EXPECT_EQ(test.operation->result().state->min_page_id, 2U);
+    EXPECT_EQ(test.operation->result().state->next_page_id, 6U);
+}
+
 TEST(RecoveredState, RejectsMissingRepeatedCyclicAndUnevenTreeEdges)
 {
     for (size_t scenario = 0; scenario < 4; ++scenario) {

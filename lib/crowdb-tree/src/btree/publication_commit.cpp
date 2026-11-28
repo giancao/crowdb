@@ -428,6 +428,10 @@ PublicationResult PublicationCoordinator::commit(const PublicationTransaction &t
     }
     next->mapping        = next->mapping.replace(memberships, result.copied, transaction.metadata);
     const auto &previous = *current->state;
+    // What a transaction adds was either reachable from the previous root or
+    // took its PID at or above that root's PID authority, so the bound is
+    // carried or lowered and never raised while a page stays mapped.
+    next->min_page_id = next->mapping.empty() ? kInvalidPageId : std::min(previous.min_page_id, previous.next_page_id);
     if (!next->mapping.same_root(previous.mapping) || next->root_page_id != previous.root_page_id ||
         next->next_page_id != previous.next_page_id || next->coverage != previous.coverage ||
         next->gc_floor != previous.gc_floor || next->pending_handoff != previous.pending_handoff ||

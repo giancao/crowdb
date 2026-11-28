@@ -21,6 +21,7 @@ void RecoveredStateOperation::State::push(uint64_t pid, PageKeyRange range)
         finish(Status::corruption());
         return;
     }
+    building->min_page_id = std::min(building->min_page_id, pid);
     Path next;
     next.summary.live_counts_known = true;
     next.pid                       = pid;
@@ -208,6 +209,10 @@ void RecoveredStateOperation::State::verify_reachable()
             finish(Status::corruption("durable root summary disagrees with the reachable leaves"));
             return;
         }
+    }
+    if (captured->min_page_id > building->min_page_id) {
+        finish(Status::corruption("durable root min_page_id is above a reachable frame"));
+        return;
     }
     finish(Status::Ok());
 }

@@ -77,6 +77,69 @@ TEST(ChunkRootCodec, RoundTripKeepsRootSequenceAndWalDistinctFromPageGeneration)
     EXPECT_EQ(decode_chunk_root(bytes, 19, 7, &wrong_root).code(), Code::kCorruption);
 }
 
+// The bound is stored with the root, and a root whose bound lies above its
+// first frame, or that marks pages as absent, is neither written nor read.
+TEST(ChunkRootCodec, MinPageIdRoundTripsAndABoundAboveTheFirstFrameIsRejected)
+{
+    test_read::LoadCredits credits;
+    const auto             allocator = detail::ReservationAllocator<uint8_t>(credits.credits.reservation());
+    ChunkRootManifest      root(credits.credits.reservation());
+    root.identity              = test_identity();
+    root.identity.root_page_id = 7;
+    root.identity.min_page_id  = 3;
+    root.frame_count           = 2;
+    root.indexes.push_back({.first_page = 3, .last_page = 9, .frame_count = 2, .pack = test_index_pack(512)});
+    ChunkMetadataBytes bytes{allocator};
+    ASSERT_TRUE(encode_chunk_root(root, &bytes).ok());
+    EXPECT_EQ(bytes.size(), kChunkRootHeaderBytes + 4 + kChunkRootEntryBytes);
+    {
+        ChunkRootManifest decoded(credits.credits.reservation());
+        ASSERT_TRUE(decode_chunk_root(bytes, 19, 7, &decoded).ok());
+        EXPECT_EQ(decoded.identity.min_page_id, 3U);
+        EXPECT_EQ(decoded.identity.root_page_id, 7U);
+    }
+    // One above the first frame, above the root page, and the empty marker.
+    for (const uint64_t bound : {uint64_t{4}, uint64_t{8}, kInvalidPageId}) {
+        auto raised                 = root;
+        raised.identity.min_page_id = bound;
+        ChunkMetadataBytes refused{allocator};
+        EXPECT_EQ(encode_chunk_root(raised, &refused).code(), Code::kInvalidArgument) << bound;
+        auto stored = bytes;
+        chunk_codec::put(stored, chunk_codec::kRootMinPageIdWord, bound);
+        chunk_codec::seal(stored);
+        ChunkRootManifest decoded(credits.credits.reservation());
+        EXPECT_EQ(decode_chunk_root(stored, 19, 7, &decoded).code(), Code::kCorruption) << bound;
+    }
+    // A root without frames carries the empty marker and nothing else.
+    ChunkRootManifest empty(credits.credits.reservation());
+    empty.identity              = test_identity();
+    empty.identity.root_page_id = kInvalidPageId;
+    ChunkMetadataBytes refused{allocator};
+    EXPECT_EQ(encode_chunk_root(empty, &refused).code(), Code::kInvalidArgument);
+    empty.identity.min_page_id = kInvalidPageId;
+    ChunkMetadataBytes stored{allocator};
+    ASSERT_TRUE(encode_chunk_root(empty, &stored).ok());
+    {
+        ChunkRootManifest decoded(credits.credits.reservation());
+        ASSERT_TRUE(decode_chunk_root(stored, 19, 7, &decoded).ok());
+        EXPECT_EQ(decoded.identity.min_page_id, kInvalidPageId);
+    }
+    chunk_codec::put(stored, chunk_codec::kRootMinPageIdWord, 0);
+    chunk_codec::seal(stored);
+    ChunkRootManifest decoded(credits.credits.reservation());
+    EXPECT_EQ(decode_chunk_root(stored, 19, 7, &decoded).code(), Code::kCorruption);
+    // The previous format and its shorter header are not read.
+    auto older = bytes;
+    chunk_codec::put(older, 1, chunk_codec::kRootFormat - 1);
+    chunk_codec::seal(older);
+    ChunkRootManifest unread(credits.credits.reservation());
+    EXPECT_EQ(decode_chunk_root(older, 19, 7, &unread).code(), Code::kCorruption);
+    ChunkMetadataBytes shorter{allocator};
+    shorter.assign(bytes.begin(), bytes.begin() + 244);
+    chunk_codec::seal(shorter);
+    EXPECT_EQ(decode_chunk_root(shorter, 19, 7, &unread).code(), Code::kCorruption);
+}
+
 TEST(ChunkRootCodec, IndexValidatesExactNamespaceAndRejectsOversizedPackFields)
 {
     test_chunk::TestPageChunkStore  test;

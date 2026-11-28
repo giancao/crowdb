@@ -35,6 +35,7 @@ try {
     auto       &pages    = *result->pages_;
     pages.root_page_id   = identity.root_page_id;
     pages.next_page_id   = identity.next_page_id;
+    pages.min_page_id    = identity.min_page_id;
     pages.coverage       = identity.coverage;
     pages.root_summary   = result->root_.root_summary;
     pages.generation     = identity.page_generation;

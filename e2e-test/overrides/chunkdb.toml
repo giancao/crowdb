@@ -10,3 +10,9 @@ keepalive_interval_secs = 1
 keepalive_ttl_secs = 10
 ownership_suspect_after_secs = 10
 ownership_dead_after_secs = 15
+
+# How long the finalizer lets the writes of an abandoned writer age out after
+# the writer's deadline: the oldest write overrides/diskio.toml lets a DiskIO
+# admit, where production waits ten minutes.
+[lifecycle]
+finalize_write_age_ms = 5000

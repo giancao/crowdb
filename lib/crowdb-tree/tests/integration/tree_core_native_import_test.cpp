@@ -67,6 +67,35 @@ TEST_F(TreeCoreNativeImport, EmptyImportKeepsCoverageAndBuildsAUsableEmptyRoot)
     EXPECT_EQ(core->capture()->coverage, 18U);
 }
 
+// An import takes the lower bound of its root from the traversal that
+// validates the imported frames. A namespace that starts empty has its first
+// leaf at PID 0.
+TEST_F(TreeCoreNativeImport, ImportGivesTheLowestImportedPidAndAnEmptyNamespaceStartsAtZero)
+{
+    EXPECT_EQ(core->capture()->min_page_id, 0U);
+    const std::string value(9000, 'n');
+    auto              status = tree->install_snapshot_native(test_import::overflow_tree_at(5, 2, value), 5, 7, 6);
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    EXPECT_EQ(core->capture()->min_page_id, 2U);
+    EXPECT_EQ(tree->get_view("key").value().to_string(), value);
+    // A later root keeps the bound of the root it replaces.
+    ASSERT_TRUE(tree->put("next", "value").ok());
+    ASSERT_TRUE(tree->flush().ok());
+    EXPECT_EQ(core->capture()->min_page_id, 2U);
+
+    ASSERT_TRUE(tree->clear().ok());
+    EXPECT_EQ(core->capture()->min_page_id, 0U);
+
+    std::vector<NativeFrame> frames;
+    frames.push_back(test_import::inline_leaf(3));
+    status = tree->install_snapshot_native(std::move(frames), 3, 9, 4);
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    EXPECT_EQ(core->capture()->min_page_id, 3U);
+    status = install({}, 17);
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    EXPECT_EQ(core->capture()->min_page_id, 0U);
+}
+
 TEST_F(TreeCoreNativeImport, InvalidFrameAndGraphLeaveTheOldRootAndWriterUsable)
 {
     ASSERT_TRUE(tree->put("old", "value").ok());

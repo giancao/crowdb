@@ -101,6 +101,15 @@ impl TestFinalization {
         self.harness = ChunkdbHarness::start(&self.cluster).await;
     }
 
+    /// A task store over the same KV groups as the lifecycle handler.
+    pub fn tasks(&self) -> Arc<TaskStore> {
+        let bindings = BindingCache::new();
+        bindings
+            .replace(default_binding_table(STORE_ID, DATA_GROUP_ID))
+            .unwrap();
+        Arc::new(TaskStore::new(self.cluster.make_crowdb_client(), bindings))
+    }
+
     pub fn reject_drains(&self, reject: bool) {
         for diskio in &self.diskio {
             diskio.control.reject_drains.store(reject, Ordering::Relaxed);

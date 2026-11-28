@@ -47,6 +47,7 @@ Status CapturedWriteOperation::create(std::shared_ptr<const TreeRoot> captured, 
         auto pages          = detail::reserved_shared<CapturedDurablePages>(budget.bytes, budget.bytes);
         pages->root_page_id = captured->root_page_id;
         pages->next_page_id = captured->next_page_id;
+        pages->min_page_id  = captured->min_page_id;
         pages->coverage     = captured->coverage;
         pages->generation   = captured->generation;
         return create(std::move(stream), std::move(pages), std::move(store), std::move(runtime), std::move(lane),

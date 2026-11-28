@@ -77,7 +77,12 @@ impl PxRpcTransport {
 
     /// Returns a connection to the peer at `endpoint`, dialing its pool when
     /// there is none. Calls that arrive while one of them dials wait for it.
+    ///
+    /// A call waits for at most two dials of other calls and dials at most
+    /// once itself, so an unreachable peer fails it in bounded time however
+    /// many calls arrive beside it.
     pub(super) async fn connect_peer(&self, endpoint: &str) -> Result<SelectedConnection, PxReplicaError> {
+        let mut waited = false;
         loop {
             match self.dials.begin(endpoint) {
                 Ok(_dial) => {
@@ -93,6 +98,13 @@ impl PxRpcTransport {
                     if let Some(connection) = self.connections.get(endpoint) {
                         return Ok(connection);
                     }
+                    // That dial left nothing: it failed, or its call was
+                    // dropped. One more turn lets this call dial itself; a
+                    // second dial that leaves nothing is the peer's answer.
+                    if waited {
+                        return Err(rpc_error_to_px(RpcError::ConnectionClosed));
+                    }
+                    waited = true;
                 }
             }
         }
