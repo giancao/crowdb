@@ -2,8 +2,8 @@
 // Licensed under the Apache License, Version 2.0.
 
 use crowdb_protocol::chunk_bitmap::{
-    align_up, bit_count, carry_over, is_supported_unit, is_well_formed, mark_written, same_layout, set_range,
-    zeroed, BITMAP_UNIT_BYTES,
+    align_up, bit_count, carry_over, clear_range, is_supported_unit, is_well_formed, mark_written,
+    same_layout, set_range, zeroed, BITMAP_UNIT_BYTES,
 };
 use crowdb_protocol::chunkdb::rpc::{Chunk, ChunkStrip, ChunkType};
 
@@ -104,6 +104,29 @@ fn bitmap_chunk(unit_bytes: u32) -> Chunk {
         strips: vec![strip(0), strip(1)],
         ..Chunk::default()
     }
+}
+
+#[test]
+fn clear_range_clears_whole_units_across_strips_and_reports_whether_anything_changed() {
+    let mut chunk = bitmap_chunk(4096);
+    let strip = 1024 * 1024;
+    mark_written(&mut chunk, 0, 2 * strip);
+    // An end inside a unit clears that whole unit; the start is taken as given.
+    assert!(clear_range(&mut chunk, 2 * 4096, 2 * 4096 + 5000));
+    assert_eq!(chunk.strips[0].usage_bitmap[0], 0b1111_0011);
+    // A range across the strip boundary clears the units on both sides.
+    assert!(clear_range(&mut chunk, strip - 4096, strip + 4096));
+    assert_eq!(chunk.strips[0].usage_bitmap[31], 0b0111_1111);
+    assert_eq!(chunk.strips[1].usage_bitmap[0], 0b1111_1110);
+    // Clearing what is already clear changes nothing and says so.
+    let before = chunk.clone();
+    assert!(!clear_range(&mut chunk, 2 * 4096, 4 * 4096));
+    assert!(!clear_range(&mut chunk, 4096, 4096));
+    assert!(!clear_range(&mut chunk, 2 * strip, 3 * strip));
+    assert_eq!(chunk, before);
+
+    let mut plain = bitmap_chunk(0);
+    assert!(!clear_range(&mut plain, 0, strip));
 }
 
 #[test]

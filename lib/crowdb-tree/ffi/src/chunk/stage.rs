@@ -8,6 +8,8 @@ use crate::CtError;
 mod codec;
 pub(crate) use codec::{decode_stage_list, encode_stage_list};
 pub const MAX_STAGE_PACKS: usize = 1024;
+/// The bitmap unit of a Tree chunk: a stage member starts on one.
+pub const STAGE_UNIT_BYTES: u64 = 4096;
 pub const MAX_STAGE_SCAN: u32 = 64;
 pub const MAX_STAGE_BYTES: usize = 100 + 16 * MAX_STAGE_PACKS;
 
@@ -74,14 +76,23 @@ impl StageRecord {
         {
             return Err(CtError::InvalidArgument);
         }
+        // Each member starts on a bitmap unit and owns whole units up to the
+        // next one; the engine gives the bytes its frames and padding take.
         let mut end = 0;
         for pack in &self.packs {
             if pack.length == 0 || pack.length > 256 * 1024 * 1024 || pack.offset < end {
                 return Err(CtError::InvalidArgument);
             }
+            // SAFETY: a pure function of its two arguments.
+            let allocated = unsafe {
+                crate::sys::ct_chunk_stage_member_allocated_bytes(u64::from(pack.length), self.purpose)
+            };
+            if allocated == 0 || pack.offset % STAGE_UNIT_BYTES != 0 {
+                return Err(CtError::InvalidArgument);
+            }
             end = pack
                 .offset
-                .checked_add(u64::from(pack.length))
+                .checked_add(allocated)
                 .ok_or(CtError::InvalidArgument)?;
             if end > self.capacity {
                 return Err(CtError::InvalidArgument);

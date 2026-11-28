@@ -6,6 +6,9 @@
 
 mod common;
 
+#[path = "rpc_migration_test/peer_dial.rs"]
+mod peer_dial;
+
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 

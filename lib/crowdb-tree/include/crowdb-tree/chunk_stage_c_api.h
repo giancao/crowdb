@@ -35,6 +35,9 @@ ct_status ct_root_catalog_stage_load(ct_root_catalog *, uint64_t, ct_chunk_stage
 ct_status ct_root_catalog_stage_compare(ct_root_catalog *, uint64_t, uint64_t, const uint8_t *, size_t, const uint8_t *,
                                         size_t);
 ct_status ct_root_catalog_stage_list(ct_root_catalog *, uint64_t, const ct_chunk_stage_id *, uint32_t, ct_buf *);
+// Bytes a stage member of `length` logical bytes takes from its chunk: its
+// write frames, padded to whole bitmap units. Zero for an unknown purpose.
+uint64_t ct_chunk_stage_member_allocated_bytes(uint64_t length, uint32_t purpose);
 
 #ifdef __cplusplus
 }

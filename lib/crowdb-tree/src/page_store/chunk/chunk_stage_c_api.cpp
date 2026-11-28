@@ -3,6 +3,7 @@
 #include "crowdb-tree/chunk_stage_c_api.h"
 
 #include "chunk_c_api_internal.h"
+#include "chunk_frame.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -122,6 +123,14 @@ catch (const std::bad_alloc &) {
 }
 catch (...) {
     return code(Status::internal_error());
+}
+
+uint64_t ct_chunk_stage_member_allocated_bytes(uint64_t length, uint32_t purpose)
+{
+    if (purpose != 2 && purpose != 3) {
+        return 0;
+    }
+    return chunk_allocated_length(length, static_cast<PagePurpose>(purpose));
 }
 
 ct_status ct_root_catalog_stage_list(ct_root_catalog *catalog, uint64_t tree_id, const ct_chunk_stage_id *after,

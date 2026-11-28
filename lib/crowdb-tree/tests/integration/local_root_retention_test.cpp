@@ -303,7 +303,12 @@ TEST_P(LocalRootRetentionStore, TreeKeepsTheConfiguredRootsAcrossReopen)
         }
     }
     std::vector<snapshot::RootRecord> roots;
-    ASSERT_TRUE(snapshot::read_root_catalog(*store, store->iu_size(), &roots).ok());
+    snapshot::CommitRecord            record;
+    ASSERT_TRUE(snapshot::read_root_catalog(*store, store->iu_size(), &roots, &record).ok());
+    // Four flushes are four commits. The cleanup after a flush that retired a
+    // root starts none of its own, which would refuse the host's next flush;
+    // the retired root is released when the next flush commits.
+    EXPECT_EQ(record.commit_seq, 4U);
     ASSERT_EQ(roots.size(), 2U);
     EXPECT_EQ(roots[0].last_applied_slot, coverage[2]);
     EXPECT_EQ(roots[1].last_applied_slot, coverage[3]);

@@ -8,7 +8,7 @@ use crowdb_paxos_kv_client::ServiceRegistryClient;
 use crowdb_protocol::port::ports::DISKDB_HTTP_BASE;
 use reqwest::Method;
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, time::Duration};
+use std::time::Duration;
 
 mod media;
 
@@ -102,6 +102,11 @@ async fn groups(context: &TestNativeContext) {
             .await;
     }
     disk_group(context, 1).await;
+    // The placement monitor gives a group to the live DiskDB that has the
+    // fewest, lowest instance first, and afterwards moves groups until the
+    // counts are even. Each DiskDB is registered before the next one starts
+    // and before the groups of nodes 2 and 3 exist, so every DiskDB gets the
+    // group of its own node and no group is moved later.
     for node in 1..=3 {
         context
             .api(
@@ -111,10 +116,27 @@ async fn groups(context: &TestNativeContext) {
                 201,
             )
             .await;
+        wait_diskdb_registered(context, node).await;
     }
     for node in 2..=3 {
         disk_group(context, node).await;
     }
+}
+
+async fn wait_diskdb_registered(context: &TestNativeContext, node: usize) {
+    let registry = ServiceRegistryClient::from_shared(context.kv.clone());
+    let endpoint = format!("{}:7100", context.addresses[node - 1]);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let instances = registry.read_all_diskdb_instances().await.unwrap();
+            if instances.iter().any(|(_, value)| value.rpc_endpoint == endpoint) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|error| panic!("DiskDB at {endpoint} is registered: {error}"));
 }
 
 async fn verify_manual_metadata(context: &TestNativeContext) {
@@ -162,33 +184,21 @@ async fn wait_diskdb(context: &TestNativeContext) {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let instances = registry.read_all_diskdb_instances().await.unwrap();
-            let owned: Vec<_> = instances
-                .iter()
-                .filter(|(_, value)| {
-                    context
-                        .addresses
-                        .iter()
-                        .any(|address| value.rpc_endpoint == format!("{address}:7100"))
+            // The cases stop and restart the DiskDB of a node to reach the
+            // group of that node, so each DiskDB owns exactly its own group.
+            // A group that has to move is unloaded at its new owner for a
+            // moment, and a consumer deployed then is told to wait.
+            let own_groups = context.addresses.iter().zip(1_u64..).all(|(address, group)| {
+                instances.iter().any(|(_, value)| {
+                    value.rpc_endpoint == format!("{address}:7100")
+                        && value
+                            .extra
+                            .as_ref()
+                            .and_then(|extra| extra.diskdb.as_ref())
+                            .is_some_and(|extra| extra.owned_dg_ids == [group])
                 })
-                .map(|(_, value)| {
-                    value
-                        .extra
-                        .as_ref()
-                        .and_then(|extra| extra.diskdb.as_ref())
-                        .map(|extra| extra.owned_dg_ids.clone())
-                        .unwrap_or_default()
-                })
-                .collect();
-            let groups: BTreeSet<_> = owned.iter().flatten().copied().collect();
-            // The placement monitor moves one group per tick until the owner
-            // counts differ by at most one. A group that still has to move is
-            // unloaded at its new owner for a moment, and a consumer deployed
-            // then is told to wait.
-            let counts = owned.iter().map(Vec::len);
-            let balanced =
-                owned.len() == 3 && counts.clone().max().unwrap_or(0) <= counts.min().unwrap_or(0) + 1;
-            if groups == BTreeSet::from([1, 2, 3])
-                && balanced
+            });
+            if own_groups
                 && crowdb_console_shared::deployment::services::diskdb_storage_ready(context.kv.clone())
                     .await
                     .is_ok()

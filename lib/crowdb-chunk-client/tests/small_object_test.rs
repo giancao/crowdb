@@ -23,7 +23,9 @@ use crowdb_protocol::chunkdb::rpc::{
 };
 use crowdb_protocol::common::{ChunkId, DiskId};
 use crowdb_protocol::diskdb::rpc::Segment;
-use crowdb_protocol::frame::{parse_frame, MAX_FRAME_PAYLOAD_BYTES};
+use crowdb_protocol::frame::{
+    parse_frame, FramePrefixScanner, FrameScanConfig, FrameScanMode, FrameScanStop, MAX_FRAME_PAYLOAD_BYTES,
+};
 
 const MAX_SMALL: usize = MAX_FRAME_PAYLOAD_BYTES;
 
@@ -1006,6 +1008,114 @@ async fn two_copy_small_write_crosses_mirror_block_boundary() {
     }
     assert_eq!(allocator.snapshot().2, 2);
     client.shutdown_small_writes().await.unwrap();
+}
+
+/// An object that does not fit in what is left of a strip continues in the
+/// next strip of the same chunk: it still starts on a bitmap unit, its bytes
+/// are contiguous in the chunk, and the object after it starts on the next
+/// unit of the second strip.
+#[tokio::test]
+async fn small_object_that_crosses_a_strip_owns_whole_units_in_both_strips() {
+    const STRIP: u64 = 1024 * 1024;
+    const UNIT: u64 = 4096;
+    let (client, allocator, disk) = client(policy());
+    // Fifteen full frames of sixteen units and one object of eleven units
+    // leave five units at the end of the first strip.
+    let overhead = usize::try_from(frame_bytes(0)).unwrap();
+    let mut written = Vec::new();
+    for index in 0..16_usize {
+        let (value, payload) = if index < 15 {
+            (0x41, MAX_SMALL)
+        } else {
+            (0x44, 11 * 4096 - overhead)
+        };
+        let mut writer = client.prepare_small_write(payload).await.unwrap();
+        writer.on_data(Bytes::from(vec![value; payload])).await.unwrap();
+        written.push((writer.on_finish().await.unwrap().remove(0), vec![value; payload]));
+    }
+    let first = written[0].0.clone();
+    assert_eq!(first.offset, 0);
+    let filled = written.last().unwrap().0.clone();
+    assert_eq!(filled.offset + filled.length, STRIP - 5 * UNIT);
+    assert_eq!(filled.padding_length, 0);
+    // Eleven units: five in the first strip and six in the second.
+    let mut second = client.prepare_small_write(40 * 1024).await.unwrap();
+    second.on_data(Bytes::from(vec![0x42; 40 * 1024])).await.unwrap();
+    let second = second.on_finish().await.unwrap().remove(0);
+    let mut third = client.prepare_small_write(100).await.unwrap();
+    third.on_data(Bytes::from(vec![0x43; 100])).await.unwrap();
+    let third = third.on_finish().await.unwrap().remove(0);
+
+    assert_eq!(second.chunk_id, first.chunk_id);
+    assert_eq!(third.chunk_id, first.chunk_id);
+    assert_eq!(second.offset, STRIP - 5 * UNIT);
+    assert_eq!(second.length, frame_bytes(40 * 1024));
+    assert!(second.offset + second.length > STRIP);
+    assert_eq!(u64::from(second.padding_length), 11 * UNIT - second.length);
+    assert_eq!(third.offset, STRIP + 6 * UNIT);
+
+    let chunk_id = first.chunk_id.unwrap();
+    let base = chunk_id.low * 4096 * 4096;
+    let mut copies = HashMap::<u64, Vec<u8>>::new();
+    {
+        let writes = disk.writes.lock().unwrap();
+        for (disk_id, offset, data) in writes.iter() {
+            let relative = usize::try_from(offset - base).unwrap();
+            let copy = copies.entry(*disk_id).or_default();
+            copy.resize(copy.len().max(relative + data.len()), 0);
+            copy[relative..relative + data.len()].copy_from_slice(data);
+        }
+    }
+    assert_eq!(copies.len(), 3);
+    for copy in copies.values() {
+        let crossing = [
+            (second.clone(), vec![0x42; 40 * 1024]),
+            (third.clone(), vec![0x43; 100]),
+        ];
+        for (location, payload) in written.iter().chain(&crossing) {
+            let start = usize::try_from(location.offset).unwrap();
+            let end = start + usize::try_from(location.length).unwrap();
+            assert_eq!(
+                &parse_frame(&copy[start..end], chunk_id).unwrap().payload,
+                payload
+            );
+            let padded = end + usize::try_from(location.padding_length).unwrap();
+            assert!(copy[end..padded].iter().all(|byte| *byte == 0));
+        }
+        // The scan a finalizer runs over a bitmap chunk, with no confirmed
+        // cursor to start from, ends where the writer's last object ends.
+        let mut image = copy.clone();
+        image.resize(usize::try_from(2 * STRIP).unwrap(), 0);
+        let mut scanner = FramePrefixScanner::new(FrameScanConfig {
+            chunk_id,
+            mode: FrameScanMode::Ordinary,
+            physical_start: 0,
+            physical_limit: 2 * STRIP,
+            required_end: 0,
+            logical_start: 0,
+            max_append_bytes: 2 * STRIP,
+            align: u32::try_from(UNIT).unwrap(),
+        })
+        .unwrap();
+        let mut consumed = 0;
+        while consumed < image.len() && scanner.stop() == FrameScanStop::Running {
+            let window = (consumed + 64 * 1024).min(image.len());
+            consumed += scanner
+                .push(consumed as u64, &image[consumed..window], 16)
+                .unwrap()
+                .consumed;
+        }
+        assert_eq!(scanner.summary().physical_end, STRIP + 7 * UNIT);
+    }
+    client.shutdown_small_writes().await.unwrap();
+    // The confirmed cursor ends on the unit after the third object.
+    let chunks = allocator.repair_snapshot().4;
+    let chunk = chunks
+        .iter()
+        .find(|chunk| chunk.id == Some(chunk_id))
+        .expect("the chunk of the three objects");
+    assert_eq!(chunk.acknowledged_cursor, STRIP + 7 * UNIT);
+    assert!(chunk.strips.len() >= 2);
 }
 
 #[tokio::test]

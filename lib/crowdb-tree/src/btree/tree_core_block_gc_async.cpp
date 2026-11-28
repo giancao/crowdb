@@ -102,18 +102,10 @@ struct Cleanup : std::enable_shared_from_this<Cleanup>
         attempt.reset();
         operation.reset();
         if (!exclusion.owner) {
-            if (local->checkpoints->needs_root_retirement()) {
-                auto options                           = defaults(*core);
-                options.cause                          = TreeWorkCause::GarbageCollection;
-                options.metadata.retire_previous_roots = true;
-                const auto status                      = core->prepare_checkpoint(options, &operation);
-                if (!status.ok()) {
-                    return;
-                }
-                attempt.emplace(operation->sender(), shared_from_this());
-                stdexec::start(attempt->connected);
-                return;
-            }
+            // A root the last commit retired stays pinned by the other commit
+            // record until the next commit overwrites it. This cleanup starts
+            // no commit for that: it would run after the flush has returned
+            // and refuse a persistent flush the host issues meanwhile.
             if (!retirements_drained) {
                 core->publisher().reclaim();
                 binding->account()->when_retirements_drained({

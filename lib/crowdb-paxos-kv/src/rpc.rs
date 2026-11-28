@@ -25,6 +25,8 @@ pub(crate) mod snapshot_registry;
 pub(crate) use paxos_kv_rpc_service::{PaxosKvRpcForwarder, PaxosKvRpcService};
 #[allow(unused_imports)]
 pub(crate) use px_rpc_service::PxRpcService;
+#[cfg(feature = "test-util")]
+pub use px_rpc_transport::{PeerDial, PeerDials};
 pub use px_rpc_transport::{PxRpcTransport, ReplicaDestination};
 
 // Re-export the flatbuffer KV client request/response types so the

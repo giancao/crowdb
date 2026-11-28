@@ -54,7 +54,10 @@ struct LocalOpen : std::enable_shared_from_this<LocalOpen>
           binding(binding),
           local(std::move(local)),
           complete(std::move(complete)),
-          lifetime(binding->lifecycle_budget(), this->local->store)
+          lifetime(detail::reserved_construct<TreeOperationLifetime>(binding->lifecycle_budget(), [&](auto *storage) {
+              ::new (static_cast<void *>(storage))
+                  TreeOperationLifetime(binding->lifecycle_budget(), this->local->store);
+          }))
     {
         limits.max_frame_bytes = std::max(limits.max_frame_bytes, physical_frame_capacity(config));
         limits.max_blob_bytes =
@@ -117,7 +120,7 @@ struct LocalOpen : std::enable_shared_from_this<LocalOpen>
 
     void recover()
     {
-        auto status = lifetime.acquire(binding->lifecycle_budget(), &ticket);
+        auto status = lifetime->acquire(binding->lifecycle_budget(), &ticket);
         if (!status.ok()) {
             finish(std::move(status));
             return;
@@ -178,12 +181,12 @@ struct LocalOpen : std::enable_shared_from_this<LocalOpen>
         recovery.reset();
         store.reset();
         ticket.reset();
-        lifetime.close_async({.context = this,
-                              .complete_fn =
-                                  [](void *context, Status /*closed*/) noexcept {
-                                      static_cast<LocalOpen *>(context)->schedule(&LocalOpen::install);
-                                  },
-                              .owner = weak_from_this().lock()});
+        lifetime->close_async({.context = this,
+                               .complete_fn =
+                                   [](void *context, Status /*closed*/) noexcept {
+                                       static_cast<LocalOpen *>(context)->schedule(&LocalOpen::install);
+                                   },
+                               .owner = weak_from_this().lock()});
     }
 
     void install() noexcept
@@ -202,6 +205,13 @@ struct LocalOpen : std::enable_shared_from_this<LocalOpen>
             outcome = Status::internal_error();
         }
         local.reset();
+        // The host may drop its runtime once it observes the outcome. A worker
+        // left with the last reference would wait for its own pool to drain.
+        // The closed lifetime still owns the scheduled store, which holds the
+        // binding.
+        lifetime.reset();
+        binding.reset();
+        config    = {};
         auto done = std::move(complete);
         done(std::move(outcome), std::move(opened));
     }
@@ -210,7 +220,7 @@ struct LocalOpen : std::enable_shared_from_this<LocalOpen>
     std::shared_ptr<TreeRuntimeBinding>            binding;
     std::shared_ptr<LocalPageStoreState>           local;
     PageStore::RuntimeOpenComplete                 complete;
-    TreeOperationLifetime                          lifetime;
+    std::shared_ptr<TreeOperationLifetime>         lifetime;
     PageLoadBudget                                 budget;
     LocalRecoveryLimits                            limits;
     uint64_t                                       file_size = 0;

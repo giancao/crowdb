@@ -294,3 +294,5 @@ mod background_conversion;
 mod replica_repair;
 
 mod repair_exhaustion;
+
+mod reclamation;

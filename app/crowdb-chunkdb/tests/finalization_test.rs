@@ -508,3 +508,69 @@ async fn finalizer_recovers_compressed_tree_frames_and_their_padding_after_the_p
     assert_eq!(current.strips[0].usage_bitmap[0], 0b0000_1111);
     assert!(current.strips[0].usage_bitmap[1..].iter().all(|byte| *byte == 0));
 }
+
+/// The finalize task of a new chunk is due one writer liveness after the
+/// allocation: fifteen minutes unless the handler was given another value.
+#[tokio::test]
+async fn the_finalize_deadline_follows_the_configured_writer_liveness() {
+    use crowdb_chunkdb::lifecycle::{LifecycleHandler, DEFAULT_WRITER_LIVENESS_MS};
+
+    let cluster = KvCluster::start_pinned().await;
+    seed_hardware(&cluster.make_hardware_client()).await;
+    let _diskdb = DiskdbServer::start(&cluster).await;
+    let harness = ChunkdbHarness::start(&cluster).await;
+    let bindings = BindingCache::new();
+    bindings
+        .replace(default_binding_table(STORE_ID, DATA_GROUP_ID))
+        .unwrap();
+    let tasks = TaskStore::new(cluster.make_crowdb_client(), bindings);
+    let now_ms = || {
+        u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap()
+    };
+    let short = LifecycleHandler::new(
+        Arc::clone(&harness.store),
+        Arc::clone(&harness.allocator),
+        harness.topology.clone(),
+    )
+    .with_writer_liveness(std::time::Duration::from_secs(20));
+
+    for (handler, liveness_ms) in [
+        (harness.handler.as_ref(), DEFAULT_WRITER_LIVENESS_MS),
+        (&short, 20_000),
+    ] {
+        let before = now_ms();
+        let chunk = handler
+            .allocate_chunk(
+                None,
+                1024,
+                1,
+                StripType::Mirror,
+                0,
+                0,
+                3,
+                ChunkType::S3Shared,
+                19,
+                60_000,
+            )
+            .await
+            .unwrap();
+        let after = now_ms();
+        let id = chunk.id.unwrap();
+        let task = tasks
+            .get(&id, TASK_KIND_FINALIZE_CHUNK, &id)
+            .await
+            .unwrap()
+            .expect("a new chunk has its finalize task");
+        assert!(
+            (before + liveness_ms..=after + liveness_ms).contains(&task.eligible_at_ms),
+            "liveness {liveness_ms}: due {} after an allocation between {before} and {after}",
+            task.eligible_at_ms
+        );
+    }
+}

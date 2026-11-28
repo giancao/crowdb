@@ -337,3 +337,27 @@ fn metrics_interval_is_a_configuration_key() {
     let config: ChunkdbConfig = toml::from_str("[metrics]\ninterval_secs = 1\n").expect("config parses");
     assert_eq!(config.metrics.interval_secs, 1);
 }
+
+/// The writer liveness defaults to fifteen minutes. A value too short to leave
+/// the owner a window in which to renew before it refuses the writer is
+/// rejected.
+#[test]
+fn writer_liveness_defaults_and_keeps_a_renewal_window() {
+    use crowdb_chunkdb::lifecycle::{DEFAULT_WRITER_LIVENESS_MS, MIN_WRITER_LIVENESS_MS};
+
+    let mut config = ChunkdbConfig::default();
+    assert_eq!(config.lifecycle.writer_liveness_ms, DEFAULT_WRITER_LIVENESS_MS);
+    assert_eq!(DEFAULT_WRITER_LIVENESS_MS, 15 * 60 * 1_000);
+    config.validate().expect("the default liveness validates");
+
+    let named: ChunkdbConfig = toml::from_str("[lifecycle]\nwriter_liveness_ms = 20000\n").unwrap();
+    assert_eq!(named.lifecycle.writer_liveness_ms, 20_000);
+    assert_eq!(
+        named.lifecycle.layout_validity_ms,
+        config.lifecycle.layout_validity_ms
+    );
+    named.validate().expect("the shortest liveness validates");
+
+    config.lifecycle.writer_liveness_ms = MIN_WRITER_LIVENESS_MS - 1;
+    assert!(config.validate().is_err());
+}

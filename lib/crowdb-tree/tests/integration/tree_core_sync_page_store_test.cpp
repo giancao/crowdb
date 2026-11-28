@@ -73,6 +73,57 @@ TEST(TreeCoreSyncPageStore, AsyncLocalOpenLetsTheOnlyBackendWorkerRunWhileRecove
     EXPECT_EQ(recovered->capture()->coverage, 1U);
 }
 
+// The open delivers its outcome on a runtime worker, and the host may drop the
+// runtime as soon as it has seen it. The open therefore keeps no reference of
+// its own past that point: a worker left with the last one would wait for its
+// own pool to drain.
+TEST(TreeCoreSyncPageStore, AsyncLocalOpenHoldsNoRuntimeReferenceWhenItDeliversItsOutcome)
+{
+    Config config;
+    ASSERT_TRUE(TreeRuntime::create({.workers = 1, .backend_workers = 1}, &config.runtime).ok());
+    auto store              = std::make_shared<test_write::TestCheckpointStore>();
+    store->device           = std::make_shared<PageMemStore>(4096);
+    config.page_store       = store->device.get();
+    config.page_store_owner = store;
+    config.frame_bytes      = 4096;
+    {
+        std::shared_ptr<TreeCore> core;
+        ASSERT_TRUE(TreeCore::open(config, &core).ok());
+        ASSERT_TRUE(core->apply(1, Batch{.ops = {{.key = "a", .kind = OpKind::kPut, .value = "value"}}}).ok());
+        ASSERT_TRUE(core->checkpoint().ok());
+    }
+    config.async_page_store = store.get();
+
+    // A failed open leaves the host as the only holder of the runtime.
+    store->defer_read = [](PageAddr, void *, size_t, AsyncCompletion &done) {
+        done.complete(Status::io_error());
+        return true;
+    };
+    std::promise<std::pair<Status, long>> failure;
+    ASSERT_TRUE(TreeCore::open_local_async(config, [&](Status status, std::shared_ptr<TreeCore>) {
+                    failure.set_value({std::move(status), config.runtime.use_count()});
+                }).ok());
+    const auto [failed, holders] = failure.get_future().get();
+    EXPECT_FALSE(failed.ok());
+    EXPECT_EQ(holders, 1);
+
+    // After a successful one the tree holds the binding and the open does not:
+    // the worker that leaves the open releases nothing.
+    store->defer_read = {};
+    std::shared_ptr<TreeRuntimeBinding> probe;
+    ASSERT_TRUE(TreeRuntimeBinding::create(config.runtime, {}, &probe).ok());
+    std::promise<std::pair<std::shared_ptr<TreeCore>, long>> success;
+    const auto submitted = TreeCore::open_local_async(config, [&](Status status, std::shared_ptr<TreeCore> core) {
+        const long bindings = status.ok() ? core->binding().use_count() : -1;
+        success.set_value({std::move(core), bindings});
+    });
+    ASSERT_TRUE(submitted.ok()) << submitted.to_string();
+    const auto [core, at_delivery] = success.get_future().get();
+    ASSERT_TRUE(core);
+    probe->cpu()->drain();
+    EXPECT_EQ(core->binding().use_count(), at_delivery);
+}
+
 TEST(TreeCoreSyncPageStore, OwnedSynchronousBackendCheckpointsReopensAndOutlivesCore)
 {
     Config             config;

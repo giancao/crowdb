@@ -47,10 +47,24 @@ use super::state::{ChunkState, StateTransitionError};
 /// Default lock wait time for `LockPolicy::default()`.
 const DEFAULT_LOCK_WAIT: Duration = Duration::from_secs(10);
 const DEFAULT_LAYOUT_VALIDITY_MS: u64 = 30_000;
-const FINALIZE_CHUNK_LIVENESS_MS: u64 = 15 * 60 * 1_000;
-const FINALIZE_CHUNK_RENEWAL_MS: u64 = 12 * 60 * 1_000;
-const FINALIZE_CHUNK_SELF_FENCE_MS: u64 =
-    FINALIZE_CHUNK_LIVENESS_MS - MAX_WRITE_CLOCK_SKEW_MS - DEFAULT_SELF_FENCE_MARGIN_MS;
+/// How long an Active chunk stays with a writer that has stopped confirming,
+/// unless the configuration says otherwise.
+pub const DEFAULT_WRITER_LIVENESS_MS: u64 = 15 * 60 * 1_000;
+/// The shortest writer liveness that leaves the owner a renewal window: the
+/// renewal point, four fifths of the liveness, lies two fence allowances
+/// before the point at which the writer is refused.
+pub const MIN_WRITER_LIVENESS_MS: u64 = 10 * (MAX_WRITE_CLOCK_SKEW_MS + DEFAULT_SELF_FENCE_MARGIN_MS);
+
+/// The age of the last renewal from which a mutation renews the deadline.
+const fn liveness_renewal_ms(liveness_ms: u64) -> u64 {
+    liveness_ms / 5 * 4
+}
+
+/// The age of the last renewal from which the writer is refused, one clock
+/// skew and one margin before the finalizer may take the chunk.
+const fn liveness_self_fence_ms(liveness_ms: u64) -> u64 {
+    liveness_ms.saturating_sub(MAX_WRITE_CLOCK_SKEW_MS + DEFAULT_SELF_FENCE_MARGIN_MS)
+}
 
 /// Lifecycle error — maps to crowdb-rpc status codes in the service layer.
 #[derive(Debug, thiserror::Error)]
@@ -161,6 +175,7 @@ pub struct LifecycleHandler {
     failure_domain_priority: crate::selector::FailureDomainPriority,
     metrics: Option<Arc<ChunkdbMetrics>>,
     layout_validity_ms: u64,
+    writer_liveness_ms: u64,
     reservation_admission: Arc<admission::ReservationAdmission>,
     placement_tasks: Option<Arc<TaskStore>>,
     liveness_renewed_at: Cache<ChunkId, u64>,
@@ -220,6 +235,7 @@ impl LifecycleHandler {
             failure_domain_priority: crate::selector::FailureDomainPriority::default(),
             metrics: None,
             layout_validity_ms: DEFAULT_LAYOUT_VALIDITY_MS,
+            writer_liveness_ms: DEFAULT_WRITER_LIVENESS_MS,
             reservation_admission: Arc::new(admission::ReservationAdmission::new(u64::MAX, u64::MAX, None)),
             placement_tasks: None,
             liveness_renewed_at: Cache::new(4_096),
@@ -235,6 +251,16 @@ impl LifecycleHandler {
     #[must_use]
     pub fn with_layout_validity(mut self, duration: Duration) -> Self {
         self.layout_validity_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        self
+    }
+
+    /// Sets how long an Active chunk stays with a writer that has stopped
+    /// confirming. The finalize deadline is this far past the last renewal;
+    /// the renewal point and the point at which the writer is refused follow
+    /// from it.
+    #[must_use]
+    pub fn with_writer_liveness(mut self, duration: Duration) -> Self {
+        self.writer_liveness_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
         self
     }
 
@@ -433,7 +459,7 @@ impl LifecycleHandler {
             source_revision: chunk.writer_epoch,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
-            eligible_at_ms: now_ms.saturating_add(FINALIZE_CHUNK_LIVENESS_MS),
+            eligible_at_ms: now_ms.saturating_add(self.writer_liveness_ms),
             attempt: 0,
             max_attempts: u32::MAX,
             estimated_queue_bytes: 0,
@@ -564,12 +590,12 @@ impl LifecycleHandler {
         let renewed_at = self
             .liveness_renewed_at
             .get(chunk_id)
-            .unwrap_or_else(|| now_ms.saturating_sub(FINALIZE_CHUNK_RENEWAL_MS));
+            .unwrap_or_else(|| now_ms.saturating_sub(liveness_renewal_ms(self.writer_liveness_ms)));
         let liveness_age = now_ms.saturating_sub(renewed_at);
-        if liveness_age >= FINALIZE_CHUNK_SELF_FENCE_MS {
+        if liveness_age >= liveness_self_fence_ms(self.writer_liveness_ms) {
             return Err(LifecycleError::StateConflict);
         }
-        if liveness_age < FINALIZE_CHUNK_RENEWAL_MS {
+        if liveness_age < liveness_renewal_ms(self.writer_liveness_ms) {
             return Ok(now_ms);
         }
         let Some(tasks) = &self.placement_tasks else {
@@ -578,7 +604,7 @@ impl LifecycleHandler {
             ));
         };
         tasks
-            .renew_finalize_chunk(chunk_id, writer_epoch, now_ms, FINALIZE_CHUNK_LIVENESS_MS)
+            .renew_finalize_chunk(chunk_id, writer_epoch, now_ms, self.writer_liveness_ms)
             .await
             .map_err(|error| {
                 if matches!(error, crate::task::TaskStoreError::Authority) {

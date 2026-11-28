@@ -75,7 +75,30 @@ impl PxRpcTransport {
         transport
     }
 
+    /// Returns a connection to the peer at `endpoint`, dialing its pool when
+    /// there is none. Calls that arrive while one of them dials wait for it.
     pub(super) async fn connect_peer(&self, endpoint: &str) -> Result<SelectedConnection, PxReplicaError> {
+        loop {
+            match self.dials.begin(endpoint) {
+                Ok(_dial) => {
+                    // The call that held the dial before may have published
+                    // its connections just before it gave the dial up.
+                    if let Some(connection) = self.connections.get(endpoint) {
+                        return Ok(connection);
+                    }
+                    return self.dial_peer(endpoint).await;
+                }
+                Err(mut dialing) => {
+                    let _ = dialing.changed().await;
+                    if let Some(connection) = self.connections.get(endpoint) {
+                        return Ok(connection);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn dial_peer(&self, endpoint: &str) -> Result<SelectedConnection, PxReplicaError> {
         let (host, port) = parse_endpoint(endpoint).map_err(PxReplicaError::Internal)?;
         let port = match self.peer_listener_port(&host, port).await {
             Ok(port) => port,

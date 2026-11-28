@@ -87,3 +87,42 @@ fn transitions_keep_provisional_identity_and_never_treat_unknown_write_as_reclai
     });
     assert_eq!(complete.validate(), Err(CtError::InvalidArgument));
 }
+
+/// A stage member starts on a 4 KiB bitmap unit and owns whole units, so two
+/// members never share one and the last one fits its units in the chunk. The
+/// host applies the rule the engine applies when it reads the record back.
+#[test]
+fn members_start_on_bitmap_units_and_do_not_share_one() {
+    let pack = |offset, length| StagePack {
+        offset,
+        length,
+        checksum: 0,
+    };
+    let mut record = reserved();
+    record.state = StageState::Writing;
+    record.capacity = 3 * 4096;
+    record.packs = vec![pack(0, 64), pack(4096, 5000)];
+    assert!(record.validate().is_ok());
+
+    // A start inside a unit.
+    record.packs = vec![pack(0, 64), pack(4000, 64)];
+    assert_eq!(record.validate(), Err(CtError::InvalidArgument));
+    // A third member on a unit the second one still owns.
+    record.packs = vec![pack(0, 64), pack(4096, 5000), pack(2 * 4096, 64)];
+    assert_eq!(record.validate(), Err(CtError::InvalidArgument));
+    // A capacity that does not hold the whole units of the last member.
+    record.capacity = 4096 + 5000;
+    record.packs = vec![pack(0, 64), pack(4096, 5000)];
+    assert_eq!(record.validate(), Err(CtError::InvalidArgument));
+
+    // A page member is its own frames; an index member is wrapped in a frame,
+    // so one whose content nearly fills a unit takes two.
+    record.capacity = 3 * 4096;
+    record.packs = vec![pack(0, 4090), pack(4096, 64)];
+    assert!(record.validate().is_ok());
+    record.purpose = 3;
+    record.chunk_high = 3_u64 << 56;
+    assert_eq!(record.validate(), Err(CtError::InvalidArgument));
+    record.packs = vec![pack(0, 4090), pack(2 * 4096, 64)];
+    assert!(record.validate().is_ok());
+}

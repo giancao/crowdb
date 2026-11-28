@@ -92,12 +92,58 @@ async fn bitmap_types_allocate_and_append_zeroed_bitmaps_and_reject_mismatched_u
         .unwrap();
     assert_eq!(dedicated.bitmap_unit_bytes, 0);
     assert!(dedicated.strips.iter().all(|strip| strip.usage_bitmap.is_empty()));
+}
+
+/// The types without a bitmap allocate none, and a unit that does not belong
+/// to the type, either way round, is refused.
+#[tokio::test]
+async fn types_without_a_bitmap_allocate_none_and_mismatched_units_are_rejected() {
+    let cluster = KvCluster::start_pinned().await;
+    seed_hardware(&cluster.make_hardware_client()).await;
+    let _diskdb = DiskdbServer::start(&cluster).await;
+    let harness = ChunkdbHarness::start(&cluster).await;
+    let unit_kb = UNIT_SIZE_BYTES / 1024;
+    // A stream chunk names its owner.
+    for chunk_type in [
+        ChunkType::IcebergTableDedicated,
+        ChunkType::DatasetDedicated,
+        ChunkType::Stream,
+        ChunkType::Wal,
+    ] {
+        let plain = harness
+            .handler
+            .allocate_chunk_owned(
+                None,
+                unit_kb,
+                1,
+                StripType::Mirror,
+                0,
+                0,
+                3,
+                chunk_type,
+                17,
+                30_000,
+                owner_key(chunk_type),
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(plain.bitmap_unit_bytes, 0, "{chunk_type:?}");
+        assert!(plain.strips.iter().all(|strip| strip.usage_bitmap.is_empty()));
+    }
 
     for (chunk_type, unit) in [
         (ChunkType::S3Shared, 0),
         (ChunkType::BtreePage, 0),
+        (ChunkType::PageIndex, 0),
+        (ChunkType::IcebergTableShared, 0),
+        (ChunkType::DatasetShared, 0),
         (ChunkType::S3Shared, 16 * 1024),
         (ChunkType::S3Dedicated, BITMAP_UNIT_BYTES),
+        (ChunkType::IcebergTableDedicated, BITMAP_UNIT_BYTES),
+        (ChunkType::DatasetDedicated, BITMAP_UNIT_BYTES),
+        (ChunkType::Stream, BITMAP_UNIT_BYTES),
+        (ChunkType::Wal, BITMAP_UNIT_BYTES),
     ] {
         let result = harness
             .handler
@@ -112,7 +158,7 @@ async fn bitmap_types_allocate_and_append_zeroed_bitmaps_and_reject_mismatched_u
                 chunk_type,
                 17,
                 30_000,
-                Vec::new(),
+                owner_key(chunk_type),
                 unit,
             )
             .await;
@@ -120,6 +166,15 @@ async fn bitmap_types_allocate_and_append_zeroed_bitmaps_and_reject_mismatched_u
             matches!(result, Err(LifecycleError::InvalidRequest(_))),
             "{chunk_type:?} with unit {unit}"
         );
+    }
+}
+
+/// Stream and WAL chunks are allocated for a named stream.
+fn owner_key(chunk_type: ChunkType) -> Vec<u8> {
+    if matches!(chunk_type, ChunkType::Stream | ChunkType::Wal) {
+        crowdb_protocol::chunk_stream::StreamName::generate().chunk_owner_key()
+    } else {
+        Vec::new()
     }
 }
 

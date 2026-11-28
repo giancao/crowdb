@@ -7,6 +7,7 @@
 //! awaits `CallFuture`, and parses flatbuffer responses via the
 //! zero-copy `Ref` wrappers.
 
+mod dial;
 mod heartbeat;
 mod peer;
 
@@ -52,6 +53,7 @@ pub struct PxRpcTransport {
     server: Arc<RpcServer>,
     rpc: Arc<RpcClient>,
     connections: ConnectionPoolIndex,
+    dials: dial::PeerDials,
     peer_store: Option<Weak<PxKvStore>>,
     discover_peer_listener: bool,
     next_req_id: AtomicU64,
@@ -140,6 +142,7 @@ impl PxRpcTransport {
             server,
             rpc,
             connections: ConnectionPoolIndex::new(pool_size, None),
+            dials: dial::PeerDials::default(),
             peer_store,
             discover_peer_listener: false,
             next_req_id: AtomicU64::new(1),
@@ -1110,6 +1113,8 @@ use connection::{
 };
 
 pub use connection::ReplicaDestination;
+#[cfg(feature = "test-util")]
+pub use dial::{PeerDial, PeerDials};
 
 pub(crate) fn resolve_slot_to_fb(slot: SlotIndex, number: PxProposalNumber, durable: bool) -> FBResolveSlot {
     FBResolveSlot::new(

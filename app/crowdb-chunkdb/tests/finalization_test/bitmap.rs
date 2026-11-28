@@ -190,3 +190,61 @@ async fn finalizer_recovers_an_object_that_crosses_a_strip_boundary() {
     assert_eq!(sealed.strips[1].usage_bitmap[0], 0b0000_0011);
     assert!(sealed.strips[1].usage_bitmap[1..].iter().all(|byte| *byte == 0));
 }
+
+/// Objects whose frames end exactly on a unit carry no padding: Finalize
+/// walks from one frame straight into the next and marks one unit each.
+#[tokio::test]
+async fn finalizer_recovers_objects_that_fill_their_units_exactly() {
+    let test = TestFinalization::start(ChunkType::S3Shared).await;
+    let overhead = crowdb_protocol::frame::FRAME_HEADER_BYTES + crowdb_protocol::frame::FRAME_FOOTER_BYTES;
+    let payload = UNIT as usize - overhead;
+    let image = padded_shared_objects(test.chunk.id.unwrap(), &[(payload, 0xa1), (payload, 0xa2)]);
+    assert_eq!(image.len(), 2 * UNIT as usize);
+    write_to_every_replica(&test, &image).await;
+    let outcome = test.run().await;
+    assert!(matches!(outcome, TaskOutcome::Complete), "{outcome:?}");
+    let sealed = test.current().await;
+    assert_eq!(sealed.state, ChunkState::Sealed as i32);
+    assert_eq!(sealed.acknowledged_cursor, u64::from(2 * UNIT));
+    assert_eq!(first_bitmap_byte(&sealed), 0b0000_0011);
+}
+
+/// Padding that is not zero is not padding: no replica offers a prefix past
+/// the confirmed cursor, the chunk keeps its record, and the task is retried.
+#[tokio::test]
+async fn finalizer_retains_a_shared_chunk_whose_padding_is_not_zero() {
+    let mut test = TestFinalization::start(ChunkType::S3Shared).await;
+    let mut image = padded_shared_objects(test.chunk.id.unwrap(), &[(1000, 0xb1), (5000, 0xb2)]);
+    write_to_every_replica(&test, &image[..UNIT as usize]).await;
+    test.checkpoint(u64::from(UNIT)).await;
+    // The second object's padding holds a stray byte on every replica.
+    let last = image.len() - 1;
+    image[last] = 0x5a;
+    write_to_every_replica(&test, &image).await;
+    let outcome = test.run().await;
+    assert!(matches!(outcome, TaskOutcome::Retry { .. }), "{outcome:?}");
+    assert_eq!(test.current().await, test.chunk);
+    assert_eq!(first_bitmap_byte(&test.chunk), 0b0000_0001);
+}
+
+/// A restarted `ChunkDB` reads the units confirmed on a chunk that is still
+/// Active, and Finalize then seals at that cursor with the same bitmap.
+#[tokio::test]
+async fn a_restart_keeps_the_confirmed_units_of_an_active_chunk() {
+    let mut test = TestFinalization::start(ChunkType::S3Shared).await;
+    let image = padded_shared_objects(test.chunk.id.unwrap(), &[(1000, 0xc1), (5000, 0xc2)]);
+    write_to_every_replica(&test, &image).await;
+    test.checkpoint(u64::from(3 * UNIT)).await;
+    assert_eq!(first_bitmap_byte(&test.chunk), 0b0000_0111);
+
+    test.restart().await;
+    let reread = test.current().await;
+    assert_eq!(reread, test.chunk);
+    assert_eq!(reread.state, ChunkState::Active as i32);
+    let outcome = test.run().await;
+    assert!(matches!(outcome, TaskOutcome::Complete), "{outcome:?}");
+    let sealed = test.current().await;
+    assert_eq!(sealed.state, ChunkState::Sealed as i32);
+    assert_eq!(sealed.acknowledged_cursor, u64::from(3 * UNIT));
+    assert_eq!(first_bitmap_byte(&sealed), 0b0000_0111);
+}

@@ -1,7 +1,11 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
+use std::time::Duration;
+
 use super::native_context::TestNativeContext;
+use crowdb_protocol::chunk_bitmap::BITMAP_UNIT_BYTES;
+use crowdb_protocol::chunkdb::rpc::{Chunk, ChunkType};
 use serde_json::Value;
 
 async fn call(context: &TestNativeContext, method: &str, path: &str, body: Value) -> Value {
@@ -148,12 +152,67 @@ pub(super) async fn assert_native_locations(app: &TestNativeContext) {
         assert_eq!(detail["chunk"]["id_hex"], id);
         assert!(!detail["chunk"]["strips"].as_array().unwrap().is_empty());
     }
-    let id = first["locations"][0]["chunk_id"].as_str().unwrap();
     let chunkdb = crowdb_chunkdb_client::ChunkdbClient::new(
         crowdb_paxos_kv_client::ServiceRegistryClient::from_shared(app.kv.clone()),
         std::sync::Arc::new(crowdb_chunkdb_client::ChunkdbRpcTransport::new()),
     );
-    let chunk = chunkdb
+    let chunk = query_chunk(&chunkdb, &first["locations"][0]).await;
+    let physical = first["locations"][0]["length"]
+        .as_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert_ne!(physical % 1024, 0);
+    assert_eq!(chunk.acknowledged_cursor, physical);
+    // A part goes through the large writer: its chunk is Dedicated and has no bitmap.
+    assert_eq!(chunk.chunk_type, ChunkType::S3Dedicated as i32);
+    assert_eq!(chunk.bitmap_unit_bytes, 0);
+    assert!(chunk.strips.iter().all(|strip| strip.usage_bitmap.is_empty()));
+    s3_request(app, "PUT", &object, b"replacement".to_vec()).await;
+    let response = app
+        .http
+        .get(format!("{}{}", app.base, next_path))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 409);
+    // The replacement is below the small object limit: it lands in the shared
+    // pool, on a bitmap unit of a Shared chunk.
+    let replaced = call(app, "GET", inspect, Value::Null).await;
+    assert_eq!(replaced["logical_length"], "replacement".len().to_string());
+    let location = &replaced["locations"][0];
+    let offset = location["offset"].as_str().unwrap().parse::<u64>().unwrap();
+    let unit = u64::from(BITMAP_UNIT_BYTES);
+    assert_eq!(offset % unit, 0);
+    // The writer confirms the cursor after it returns the location, so the
+    // unit becomes valid in the chunk record shortly after the PUT.
+    let shared = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let chunk = query_chunk(&chunkdb, location).await;
+            if chunk.acknowledged_cursor > offset {
+                break chunk;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the shared chunk confirms the small object");
+    assert_eq!(shared.chunk_type, ChunkType::S3Shared as i32);
+    assert_eq!(shared.bitmap_unit_bytes, BITMAP_UNIT_BYTES);
+    let mut strip_start = 0;
+    let marked = shared.strips.iter().any(|strip| {
+        let strip_bytes = u64::from(strip.capacity) * 1024;
+        let inside = (strip_start..strip_start + strip_bytes).contains(&offset);
+        let bit = usize::try_from(offset.saturating_sub(strip_start) / unit).unwrap();
+        strip_start += strip_bytes;
+        inside && strip.usage_bitmap[bit / 8] >> (bit % 8) & 1 == 1
+    });
+    assert!(marked, "the unit of the small object is valid in its strip");
+}
+
+async fn query_chunk(chunkdb: &crowdb_chunkdb_client::ChunkdbClient, location: &Value) -> Chunk {
+    let id = location["chunk_id"].as_str().unwrap();
+    chunkdb
         .query_chunk(crowdb_protocol::chunkdb::rpc::QueryChunkRequest {
             chunk_id: Some(crowdb_protocol::common::ChunkId {
                 high: u64::from_str_radix(&id[..16], 16).unwrap(),
@@ -163,20 +222,5 @@ pub(super) async fn assert_native_locations(app: &TestNativeContext) {
         .await
         .unwrap()
         .chunk
-        .unwrap();
-    let physical = first["locations"][0]["length"]
-        .as_str()
         .unwrap()
-        .parse::<u64>()
-        .unwrap();
-    assert_ne!(physical % 1024, 0);
-    assert_eq!(chunk.acknowledged_cursor, physical);
-    s3_request(app, "PUT", &object, b"replacement".to_vec()).await;
-    let response = app
-        .http
-        .get(format!("{}{}", app.base, next_path))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status().as_u16(), 409);
 }

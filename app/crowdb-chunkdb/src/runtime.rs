@@ -101,7 +101,8 @@ impl RuntimeContext {
                     config.placement.failure_domain_priority,
                     allow_degraded_failure_domains,
                 )
-                .with_layout_validity(Duration::from_millis(config.lifecycle.layout_validity_ms)),
+                .with_layout_validity(Duration::from_millis(config.lifecycle.layout_validity_ms))
+                .with_writer_liveness(Duration::from_millis(config.lifecycle.writer_liveness_ms)),
         );
         handler.rebuild_reservation_admission().await?;
         recovery::recover(&handler, self.stop_rx.clone()).await?;

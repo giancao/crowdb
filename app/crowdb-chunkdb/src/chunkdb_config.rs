@@ -623,10 +623,20 @@ pub struct LifecycleConfig {
     /// Minimum lifetime of a retired strip layout before block reuse.
     #[serde(default = "default_layout_validity_ms")]
     pub layout_validity_ms: u64,
+    /// How long an Active chunk stays with a writer that has stopped
+    /// confirming. The finalizer takes the chunk this long after the last
+    /// renewal; a writer's mutation renews from four fifths of it and is
+    /// refused one clock skew and one fence margin before it runs out.
+    #[serde(default = "default_writer_liveness_ms")]
+    pub writer_liveness_ms: u64,
 }
 
 const fn default_layout_validity_ms() -> u64 {
     30_000
+}
+
+const fn default_writer_liveness_ms() -> u64 {
+    crate::lifecycle::DEFAULT_WRITER_LIVENESS_MS
 }
 
 impl Default for LifecycleConfig {
@@ -636,6 +646,7 @@ impl Default for LifecycleConfig {
             sweep_chunk_lock_interval_secs: 60,
             lock_hold_warn_threshold_ms: 1000,
             layout_validity_ms: default_layout_validity_ms(),
+            writer_liveness_ms: default_writer_liveness_ms(),
         }
     }
 }
@@ -650,6 +661,12 @@ impl LifecycleConfig {
         }
         if self.layout_validity_ms == 0 {
             return Err("lifecycle.layout_validity_ms must be > 0".into());
+        }
+        if self.writer_liveness_ms < crate::lifecycle::MIN_WRITER_LIVENESS_MS {
+            return Err(format!(
+                "lifecycle.writer_liveness_ms must be at least {}",
+                crate::lifecycle::MIN_WRITER_LIVENESS_MS
+            ));
         }
         Ok(())
     }
