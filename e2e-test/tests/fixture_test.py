@@ -150,6 +150,25 @@ class FixtureTest(unittest.TestCase):
                                          "--log-dir", "/opt/crowdb/data/log/kv", "--log"))
             self.assertNotIn("mounts", options)
 
+    def test_wired_nodes_get_their_groups_from_the_fixture_before_they_are_wired(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cluster = Cluster("image", directory, node_count=2, store_ids=(0, 0), groups=(0, 1))
+            calls, written = [], []
+
+            def start(_cluster, _index, data, *_args, **_options):
+                written.append((data / "kv.toml").read_text())
+                return "10.20.30.4"
+
+            with patch("fixture.create_network", return_value=None), patch("fixture.start_node", start), \
+                    patch("fixture.ready_nodes", lambda _origins, _stores, groups, *_: calls.append(("ready", groups))), \
+                    patch("fixture.create_groups", lambda _origins, _stores, groups, _: calls.append(("create", groups))), \
+                    patch("fixture.wire_nodes", lambda *args: calls.append(("wire", args[3]))):
+                cluster.start()
+                cluster.ready()
+            self.assertTrue(all("groups = []" in text.split("[node]")[1] for text in written))
+            self.assertEqual(calls, [("ready", ((), ())), ("create", (0, 1)), ("wire", (0, 1)),
+                                     ("ready", ((0, 1), (0, 1)))])
+
     def test_kv_node_keys_are_written_into_the_node_table(self):
         with tempfile.TemporaryDirectory() as directory:
             cluster = Cluster("image", directory, node_count=1, store_ids=(0,),

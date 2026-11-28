@@ -35,7 +35,12 @@ bool reserve_count(std::atomic<size_t> &counter, size_t amount, size_t maximum)
 std::optional<size_t> SourceWriteBudget::allocation_bound(WriteFootprint footprint) noexcept
 {
     const auto per_entry = Node::alloc_size(ConcurrentSkipList::kMaxHeight, 0) + CellVersion::allocation_bound();
+    // The reservation is bootstrapped from the credit it owns, so its control
+    // block is part of the grant. Without it the control block would be paid
+    // from tower bytes a node rarely uses, and a tall node would find its
+    // credit short.
     return detail::AllocationBound(EpochManager::participant_allocation_bytes())
+        .add(detail::shared_allocation_bound<detail::AllocationReservation>())
         .add_product(footprint.entries, per_entry)
         .add(footprint.key_bytes)
         .add(footprint.payload_bytes)

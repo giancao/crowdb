@@ -3,7 +3,7 @@
 
 import unittest
 
-from kv_topology import ready_nodes
+from kv_topology import create_groups, ready_nodes
 
 
 class TopologyTest(unittest.TestCase):
@@ -22,3 +22,17 @@ class TopologyTest(unittest.TestCase):
 
         ready_nodes(("existing", "joining"), ((0,), (2,)), ((1,), ()),
                     lambda origin, _path: profiles[origin], wait)
+
+    def test_groups_of_wired_nodes_are_created_without_an_election_driver(self):
+        sent = []
+        create_groups(("first", "second"), ((0,), (0, 3)), (0, 1),
+                      lambda origin, path, body: sent.append((origin, path, body)))
+        self.assertEqual([(origin, path) for origin, path, _ in sent], [
+            ("first", "/stores/0/groups"), ("first", "/stores/0/groups"),
+            ("second", "/stores/0/groups"), ("second", "/stores/0/groups"),
+            ("second", "/stores/3/groups"), ("second", "/stores/3/groups")])
+        self.assertEqual([body for _, _, body in sent[:2]], [
+            {"group_id": 0, "replica_id": 1, "start_election": False},
+            {"group_id": 1, "replica_id": 1, "start_election": False}])
+        self.assertTrue(all(body["replica_id"] == 2 and body["start_election"] is False
+                            for _, _, body in sent[2:]))

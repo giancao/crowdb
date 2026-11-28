@@ -17,7 +17,7 @@ from client import run_client
 from kv_node import arguments as kv_arguments
 from control import Control
 from fixture_result import CaseNotExecuted
-from kv_topology import ready_nodes, wire_nodes
+from kv_topology import create_groups, ready_nodes, wire_nodes
 
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -111,6 +111,10 @@ class Cluster:
         if wire_replicas and any(groups != self.groups_per_node[0] for groups in self.groups_per_node):
             raise ValueError("mixed group layouts require explicit test-controlled wiring")
         self.wire_replicas = wire_replicas
+        # Wired nodes get their groups from the fixture, without an election
+        # driver until they are wired: see `create_groups`.
+        self.deferred_groups = wire_replicas and node_count > 1
+        self.groups_created = False
         self.data_root = Path(data_root).resolve() / self.run_id if data_root else self.artifacts / "nodes"
         self.data_paths = []
         self.network_created = False
@@ -134,11 +138,16 @@ class Cluster:
             for index, name in enumerate(self.servers)]}, indent=2))
         if not self.wire_replicas:
             return self
+        if self.deferred_groups:
+            create_groups(self.origins, self.stores_per_node, self.groups, request)
+            self.groups_created = True
         wire_nodes(self.origins, self.addresses, self.stores_per_node, self.groups, request)
         return self
 
     def ready(self):
-        ready_nodes(self.origins, self.stores_per_node, self.groups_per_node, request, wait)
+        waiting = self.deferred_groups and not self.groups_created
+        groups = ((),) * self.node_count if waiting else self.groups_per_node
+        ready_nodes(self.origins, self.stores_per_node, groups, request, wait)
 
     def crash_restart(self):
         started = time.monotonic()

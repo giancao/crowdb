@@ -90,6 +90,16 @@ impl<'a> Held<'a> {
             change(&mut record);
             match self.ctx.operations().update(&self.snapshot, record).await {
                 Ok(written) => {
+                    if written.revision() <= self.snapshot.revision() {
+                        tracing::warn!(
+                            s = written.record().store_id,
+                            g = written.record().group_id,
+                            id = written.record().id,
+                            read_revision = self.snapshot.revision(),
+                            revision = written.revision(),
+                            "a write of a membership operation is not after the record it replaced"
+                        );
+                    }
                     self.snapshot = written;
                     return Ok(());
                 }
@@ -110,13 +120,39 @@ impl<'a> Held<'a> {
     /// to cancel.
     async fn read_again(&mut self) -> std::result::Result<(), Interrupted> {
         let (store_id, group_id) = (self.record().store_id, self.record().group_id);
-        let Ok(Some(now)) = self.ctx.operations().read(store_id, group_id).await else {
-            return Err(Interrupted::Lost);
+        let now = match self.ctx.operations().read(store_id, group_id).await {
+            Ok(Some(now)) => now,
+            Ok(None) => {
+                tracing::info!(
+                    s = store_id,
+                    g = group_id,
+                    "the record of a membership operation is gone"
+                );
+                return Err(Interrupted::Lost);
+            }
+            Err(error) => {
+                tracing::info!(s = store_id, g = group_id, %error, "the record of a membership operation was not read again");
+                return Err(Interrupted::Lost);
+            }
         };
         let mine = now.record().id == self.record().id
             && now.record().executor == self.record().executor
             && now.record().state == GroupOperationState::Running;
         if !mine {
+            // Said with what was found: an executor that stops here ends
+            // nothing, and the next one decides from this record.
+            tracing::info!(
+                s = store_id,
+                g = group_id,
+                id = self.record().id,
+                executor = self.record().executor,
+                revision = self.snapshot.revision(),
+                found_id = now.record().id,
+                found_executor = now.record().executor,
+                found_state = ?now.record().state,
+                found_revision = now.revision(),
+                "the record of a membership operation is no longer this executor's"
+            );
             return Err(Interrupted::Lost);
         }
         self.snapshot = now;
@@ -207,6 +243,15 @@ impl<'a> Held<'a> {
                 state = ?record.state,
                 error = record.error.as_deref().unwrap_or(""),
                 "membership operation ended"
+            );
+        } else {
+            let record = self.record();
+            tracing::info!(
+                s = record.store_id,
+                g = record.group_id,
+                id = record.id,
+                state = ?state,
+                "the end of a membership operation was not recorded: this executor no longer holds it"
             );
         }
     }
@@ -323,6 +368,19 @@ pub async fn execute(ctx: &MembershipContext, leads: &LeaderProbe, store_id: u64
     let Ok(snapshot) = ctx.operations().update(&found, taken).await else {
         return;
     };
+    // A write is a slot of Group 0 after the one it replaced. One that is
+    // not was answered without being written, and what is read next is the
+    // record as it was before.
+    if snapshot.revision() <= found.revision() {
+        tracing::warn!(
+            s = store_id,
+            g = group_id,
+            id = before.id,
+            read_revision = found.revision(),
+            revision = snapshot.revision(),
+            "the write that took a membership operation is not after the record it replaced"
+        );
+    }
     let mut held = Held { ctx, leads, snapshot };
     // An executor before this one may have ended anywhere, and may still
     // be at it: what it writes of the membership on what it read loses.
@@ -339,6 +397,9 @@ pub async fn execute(ctx: &MembershipContext, leads: &LeaderProbe, store_id: u64
         id = before.id,
         kind = ?before.kind,
         taken_over,
+        executor = held.record().executor,
+        read_revision = found.revision(),
+        revision = held.snapshot.revision(),
         "membership operation taken"
     );
     let outcome = carry_out(&mut held, taken_over).await;
@@ -347,7 +408,14 @@ pub async fn execute(ctx: &MembershipContext, leads: &LeaderProbe, store_id: u64
         Ok(Ended::Failed(error)) => held.end(GroupOperationState::Failed, Some(error)).await,
         Ok(Ended::Stopped(error)) => held.end(GroupOperationState::Stopped, Some(error)).await,
         Ok(Ended::Cancelled) => held.end(GroupOperationState::Cancelled, None).await,
-        Err(Interrupted::Lost | Interrupted::Cancel) => {}
+        Err(Interrupted::Lost | Interrupted::Cancel) => {
+            tracing::info!(
+                s = store_id,
+                g = group_id,
+                id = before.id,
+                "membership operation left: this executor no longer holds it"
+            );
+        }
     }
 }
 

@@ -80,7 +80,7 @@ async fn add_group(http: &Client, ips: &[String]) {
             &origin(ip),
             Method::POST,
             &format!("/stores/{index}/groups"),
-            json!({"group_id": 2, "replica_id": index + 1}),
+            json!({"group_id": 2, "replica_id": index + 1, "start_election": false}),
             201,
         )
         .await;

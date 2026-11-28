@@ -164,8 +164,11 @@ async fn an_operation_that_cannot_begin_fails_and_leaves_no_record_of_a_change()
     assert_eq!((members.epoch, replica_ids(&members)), (1, vec![1]));
 }
 
-/// Of two executors that take one operation, one holds it; the operation
-/// is carried out once.
+/// Of two executors that go at one operation, one ends it, and the group
+/// changes once. The second either loses the record to the first, or reads
+/// it after the first took it and takes it over: it then discards the
+/// replica the first began with and adds its own, so the member is the
+/// replica the operation names, whichever executor created it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn of_two_executors_one_holds_the_operation() {
     let fixture = single_member_group().await;
@@ -175,9 +178,10 @@ async fn of_two_executors_one_holds_the_operation() {
     tokio::join!(execute(ctx), execute(ctx));
     let ended = operation(ctx).await;
     assert_eq!(ended.state, GroupOperationState::Succeeded, "{ended:?}");
+    let added = ended.replica_id.expect("the operation names its replica");
     let members = record(ctx).await;
-    assert_eq!((members.epoch, replica_ids(&members)), (2, vec![1, 2]));
-    assert_eq!(replica_on(&node), Some((2, true)));
+    assert_eq!((members.epoch, replica_ids(&members)), (2, vec![1, added]));
+    assert_eq!(replica_on(&node), Some((added, true)));
 }
 
 /// The answer is to be held back; it is held back; it is let go.

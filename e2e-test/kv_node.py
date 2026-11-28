@@ -17,11 +17,13 @@ def arguments(cluster, index, address, data):
 
     The file holds the cluster's shared tunables and this node's `[node]` table:
     listeners, root, backends, the stores and groups created on the first start,
-    and the keys of `cluster.node_keys[index]`.
+    and the keys of `cluster.node_keys[index]`. A cluster that wires its nodes
+    names no group here: the fixture creates them before it wires them.
     """
+    groups = [] if cluster.deferred_groups else list(cluster.groups_per_node[index])
     node = {"root": f"{DATA}/kv", "management_port": 7000, "rpc_ports": list(range(7001, 7012)),
             "replica": index + 1, "kv_backend": "block", "wal_backend": "block-device",
-            "stores": list(cluster.stores_per_node[index]), "groups": list(cluster.groups_per_node[index])}
+            "stores": list(cluster.stores_per_node[index]), "groups": groups}
     if address:
         node["management_addr"] = node["management_advertise_addr"] = address
     node.update(cluster.node_keys[index])
