@@ -5,8 +5,7 @@
 
 use super::{
     extract_segments, reservation, seal_written_strips, unix_time_ms, CacheHint, Chunk, ChunkId, ChunkState,
-    LifecycleError, LifecycleHandler, LockPolicy, ProtoChunkState, Segment, StripCleanupIntent,
-    StripReservationState,
+    LifecycleError, LifecycleHandler, LockPolicy, ProtoChunkState, Segment, StripReservationState,
 };
 use crowdb_protocol::chunkdb::rpc::{ChunkStrip, ChunkType, StripReservationGroup};
 use std::collections::HashSet;
@@ -95,11 +94,10 @@ impl LifecycleHandler {
         chunk.sealed_ts_ms = now_ms;
         chunk.capacity = chunk.capacity.saturating_sub(trimmed_capacity);
         if let Some(operation_id) = cleanup_operation {
-            chunk.cleanup_intents.push(StripCleanupIntent {
-                operation_id: Some(operation_id),
-                retired_segments: unused_segments.clone(),
-                not_before_ms: now_ms,
-            });
+            // The writer may have issued writes into the trimmed strips, so
+            // they wait for the reuse time like any other retired segment.
+            self.retire_segments(chunk_id, &mut chunk, Some(operation_id), unused_segments)
+                .await?;
         }
         self.rollback_reserved_resources(&reservations.strips, reservations.parity, &reservations.groups)
             .await?;
@@ -110,6 +108,8 @@ impl LifecycleHandler {
         }
         seal_written_strips(&mut chunk, seal_length, now_ms);
         close_acknowledged_strips(&mut chunk, now_ms);
+        // Strips whose every unit was retired while the chunk was Active.
+        self.retire_empty_strips(chunk_id, &mut chunk).await?;
 
         self.store.put_chunk(&chunk).await?;
 
@@ -124,7 +124,7 @@ impl LifecycleHandler {
         Ok(chunk)
     }
 
-    async fn finish_seal_cleanup(&self, chunk: &mut Chunk) -> Result<(), LifecycleError> {
+    pub(super) async fn finish_seal_cleanup(&self, chunk: &mut Chunk) -> Result<(), LifecycleError> {
         let now_ms = unix_time_ms();
         let current_segments: HashSet<_> = chunk.strips.iter().flat_map(extract_segments).collect();
         let mut pending = Vec::new();

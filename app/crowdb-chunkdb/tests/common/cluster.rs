@@ -516,9 +516,35 @@ impl ChunkdbHarness {
         Self::start_with_disk_group_count(cluster, layout_validity, seeded_dg_ids().len()).await
     }
 
+    /// A handler whose retired blocks become reusable `layout_validity` plus
+    /// `stale_write_window` after they are retired, and whose finalizer waits
+    /// the same window after a writer's deadline.
+    pub async fn start_with_reuse_delays(
+        cluster: &KvCluster,
+        layout_validity: Duration,
+        stale_write_window: Duration,
+    ) -> Self {
+        Self::start_configured(
+            cluster,
+            layout_validity,
+            Some(stale_write_window),
+            seeded_dg_ids().len(),
+        )
+        .await
+    }
+
     pub async fn start_with_disk_group_count(
         cluster: &KvCluster,
         layout_validity: Duration,
+        expected_disk_groups: usize,
+    ) -> Self {
+        Self::start_configured(cluster, layout_validity, None, expected_disk_groups).await
+    }
+
+    async fn start_configured(
+        cluster: &KvCluster,
+        layout_validity: Duration,
+        stale_write_window: Option<Duration>,
         expected_disk_groups: usize,
     ) -> Self {
         let kv = cluster.make_crowdb_client();
@@ -547,15 +573,17 @@ impl ChunkdbHarness {
         pool.refresh_endpoints().await.expect("refresh endpoints");
         let allocator = Arc::new(ChunkAllocator::new(Arc::clone(&pool)));
 
-        let handler = Arc::new(
-            LifecycleHandler::new(Arc::clone(&store), Arc::clone(&allocator), topology.clone())
-                .with_layout_validity(layout_validity)
-                .with_locks(Arc::new(crowdb_chunkdb::lifecycle::ChunkLockMap::new(
-                    10_000,
-                    Arc::new(crowdb_chunkdb::metrics::LifecycleMetrics::new()),
-                    std::time::Duration::from_secs(60),
-                ))),
-        );
+        let mut handler = LifecycleHandler::new(Arc::clone(&store), Arc::clone(&allocator), topology.clone())
+            .with_layout_validity(layout_validity)
+            .with_locks(Arc::new(crowdb_chunkdb::lifecycle::ChunkLockMap::new(
+                10_000,
+                Arc::new(crowdb_chunkdb::metrics::LifecycleMetrics::new()),
+                std::time::Duration::from_secs(60),
+            )));
+        if let Some(window) = stale_write_window {
+            handler = handler.with_stale_write_window(window);
+        }
+        let handler = Arc::new(handler);
 
         Self {
             handler,

@@ -79,25 +79,7 @@ impl LifecycleHandler {
         mut guard: Option<ChunkGuard>,
     ) -> Result<Chunk, LifecycleError> {
         let current_state = ChunkState::from_proto(chunk.state);
-
-        // A Deleted record that still owns strips is a durable cleanup intent.
         if current_state == ChunkState::Deleted {
-            if chunk.strips.is_empty() {
-                return Ok(chunk);
-            }
-            let segments: Vec<_> = chunk.strips.iter().flat_map(extract_segments).collect();
-            self.allocator
-                .pool()
-                .free_blocks(segments)
-                .await
-                .map_err(LifecycleError::Cleanup)?;
-            chunk.strips.clear();
-            chunk.capacity = 0;
-            chunk.modify_ts = chunk.modify_ts.saturating_add(1);
-            self.store.put_chunk(&chunk).await?;
-            if let Some(ref mut g) = guard {
-                g.refresh(chunk.clone());
-            }
             return Ok(chunk);
         }
 
@@ -105,24 +87,18 @@ impl LifecycleHandler {
 
         self.retire_reservation_groups(chunk_id).await?;
 
-        // Publish Deleted before making any referenced block reusable.
+        // One mutation makes the chunk Deleted, takes every strip out of it
+        // and leaves the segments in a cleanup intent. They stay allocated
+        // until a write issued for the chunk can no longer be admitted, and
+        // the cleanup task of the chunk frees them then.
         let all_segments: Vec<_> = chunk.strips.iter().flat_map(extract_segments).collect();
         chunk.state = ProtoChunkState::Deleted as i32;
-        chunk.modify_ts = chunk.modify_ts.saturating_add(1);
-        self.store.put_chunk(&chunk).await?;
-
-        if let Some(ref mut g) = guard {
-            g.refresh(chunk.clone());
-        }
-        if !all_segments.is_empty() {
-            self.allocator
-                .pool()
-                .free_blocks(all_segments)
-                .await
-                .map_err(LifecycleError::Cleanup)?;
-        }
         chunk.strips.clear();
         chunk.capacity = 0;
+        if !all_segments.is_empty() {
+            self.retire_segments(chunk_id, &mut chunk, None, all_segments)
+                .await?;
+        }
         chunk.modify_ts = chunk.modify_ts.saturating_add(1);
         self.store.put_chunk(&chunk).await?;
         if let Some(ref mut g) = guard {

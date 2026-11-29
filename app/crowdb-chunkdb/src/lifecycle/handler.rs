@@ -20,8 +20,8 @@ use crowdb_protocol::chunk_task::{
     TASK_KIND_FINALIZE_CHUNK,
 };
 use crowdb_protocol::chunkdb::rpc::{
-    Chunk, ChunkState as ProtoChunkState, ChunkStrip, ChunkType, Strip, StripCleanupIntent,
-    StripReservationState, StripType as ProtoStripType,
+    Chunk, ChunkState as ProtoChunkState, ChunkStrip, ChunkType, Strip, StripReservationState,
+    StripType as ProtoStripType,
 };
 use crowdb_protocol::common::ChunkId;
 use crowdb_protocol::common::DiskId;
@@ -39,6 +39,7 @@ use crate::task::TaskStore;
 use crate::topology::TopologyCache;
 
 mod allocation;
+mod cleanup;
 mod deletion;
 
 use super::replacement::validate_replacement_geometry;
@@ -54,6 +55,9 @@ pub const DEFAULT_WRITER_LIVENESS_MS: u64 = 15 * 60 * 1_000;
 /// renewal point, four fifths of the liveness, lies two fence allowances
 /// before the point at which the writer is refused.
 pub const MIN_WRITER_LIVENESS_MS: u64 = 10 * (MAX_WRITE_CLOCK_SKEW_MS + DEFAULT_SELF_FENCE_MARGIN_MS);
+/// The oldest write this `ChunkDB` takes a `DiskIO` to still admit, unless the
+/// configuration names another age: ten minutes.
+pub const DEFAULT_WRITE_REQUEST_AGE_MS: u64 = 10 * 60 * 1_000;
 
 /// The age of the last renewal from which a mutation renews the deadline.
 const fn liveness_renewal_ms(liveness_ms: u64) -> u64 {
@@ -175,6 +179,7 @@ pub struct LifecycleHandler {
     failure_domain_priority: crate::selector::FailureDomainPriority,
     metrics: Option<Arc<ChunkdbMetrics>>,
     layout_validity_ms: u64,
+    stale_write_window_ms: u64,
     writer_liveness_ms: u64,
     reservation_admission: Arc<admission::ReservationAdmission>,
     placement_tasks: Option<Arc<TaskStore>>,
@@ -221,6 +226,23 @@ impl LifecycleHandler {
     pub fn layout_validity_ms(&self) -> u64 {
         self.layout_validity_ms
     }
+    /// How long after its issuer lost the authority to write a write can
+    /// still be admitted by a `DiskIO`: the write age plus the clock skew.
+    #[must_use]
+    pub fn stale_write_window_ms(&self) -> u64 {
+        self.stale_write_window_ms
+    }
+    /// When blocks retired at `retired_at_ms` may be handed to another owner.
+    /// A client stops issuing I/O against the retired layout one layout
+    /// validity later, and a `DiskIO` can admit what it issued until then for
+    /// one more stale write window. Nothing in a write names its allocation,
+    /// so only this time keeps a late write off reused blocks.
+    #[must_use]
+    pub fn reuse_not_before_ms(&self, retired_at_ms: u64) -> u64 {
+        retired_at_ms
+            .saturating_add(self.layout_validity_ms)
+            .saturating_add(self.stale_write_window_ms)
+    }
     #[must_use]
     pub fn new(store: Arc<ChunkStore>, allocator: Arc<ChunkAllocator>, topology: TopologyCache) -> Self {
         Self {
@@ -235,6 +257,7 @@ impl LifecycleHandler {
             failure_domain_priority: crate::selector::FailureDomainPriority::default(),
             metrics: None,
             layout_validity_ms: DEFAULT_LAYOUT_VALIDITY_MS,
+            stale_write_window_ms: DEFAULT_WRITE_REQUEST_AGE_MS + MAX_WRITE_CLOCK_SKEW_MS,
             writer_liveness_ms: DEFAULT_WRITER_LIVENESS_MS,
             reservation_admission: Arc::new(admission::ReservationAdmission::new(u64::MAX, u64::MAX, None)),
             placement_tasks: None,
@@ -251,6 +274,16 @@ impl LifecycleHandler {
     #[must_use]
     pub fn with_layout_validity(mut self, duration: Duration) -> Self {
         self.layout_validity_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        self
+    }
+
+    /// Sets the stale write window: the write age the `DiskIO` of the
+    /// cluster admit plus the clock skew. The finalizer waits it out after a
+    /// writer's deadline and block reuse after a layout's validity. It must
+    /// not be shorter than what any `DiskIO` the chunks reach still admits.
+    #[must_use]
+    pub fn with_stale_write_window(mut self, duration: Duration) -> Self {
+        self.stale_write_window_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
         self
     }
 
@@ -817,11 +850,8 @@ impl LifecycleHandler {
         chunk.modify_ts = chunk.modify_ts.saturating_add(1);
         chunk.last_strip_replacement = Some(operation_id);
         if retire_old_segments && !old_only.is_empty() {
-            chunk.cleanup_intents.push(StripCleanupIntent {
-                operation_id: Some(operation_id),
-                retired_segments: old_only,
-                not_before_ms: unix_time_ms().saturating_add(self.layout_validity_ms),
-            });
+            self.retire_segments(chunk_id, &mut chunk, Some(operation_id), old_only)
+                .await?;
         }
         // A failed response is ambiguous: the chunk update may already be
         // durable. Never free committed replacement blocks here because a
@@ -868,11 +898,8 @@ impl LifecycleHandler {
                 .copied()
                 .collect::<Vec<_>>();
             if retire_old_segments && !retired.is_empty() {
-                chunk.cleanup_intents.push(StripCleanupIntent {
-                    operation_id: Some(operation_id),
-                    retired_segments: retired,
-                    not_before_ms: unix_time_ms().saturating_add(self.layout_validity_ms),
-                });
+                self.retire_segments(chunk_id, chunk, Some(operation_id), retired)
+                    .await?;
             }
             chunk.modify_ts = chunk.modify_ts.saturating_add(1);
             chunk.last_strip_replacement = Some(operation_id);

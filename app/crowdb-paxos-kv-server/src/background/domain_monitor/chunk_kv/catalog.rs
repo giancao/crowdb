@@ -4,7 +4,7 @@
 //! Immutable chunk-KV range-catalog loading and transition cutover.
 
 use bytes::Bytes;
-use crowdb_paxos_kv::cluster::group_operations::KvGroupOperationError;
+use crowdb_paxos_kv::cluster::group_operations::{KvGroupMutation, KvGroupOperationError};
 use crowdb_protocol::chunk_kv::{
     AuthorityReleaseProof, ChunkKvRangeCatalogEntry, ChunkKvRangeCatalogHead, ChunkKvRangeCatalogPage,
     ChunkKvRangeCatalogPageRef, ChunkKvRangeCatalogPartitionState, SplitPhase, SplitTransition,
@@ -405,6 +405,7 @@ async fn publish(
     expected_head_revision: u64,
 ) -> Result<u64, String> {
     let generation = head.generation;
+    let head_path = ChunkKvRangeCatalogHeadKey.to_path();
     for page in pages.iter().filter(|page| page.generation == generation) {
         let path = ChunkKvRangeCatalogPageKey {
             generation: page.generation,
@@ -413,7 +414,7 @@ async fn publish(
         .to_path();
         let encoded = serde_json::to_vec(page).map_err(|error| error.to_string())?;
         match control
-            .compare_and_put(Bytes::from(path.clone()), Bytes::from(encoded), 0)
+            .compare_and_put(Bytes::from(path.clone()), Bytes::from(encoded.clone()), 0)
             .await
         {
             Ok(_) => {}
@@ -429,13 +430,13 @@ async fn publish(
                 )
                 .map_err(|error| error.to_string())?;
                 if stored != *page {
-                    return Err("immutable range catalog page conflicts".into());
+                    replace_abandoned_page(control, &head_path, expected_head_revision, path, encoded)
+                        .await?;
                 }
             }
             Err(error) => return Err(error.to_string()),
         }
     }
-    let head_path = ChunkKvRangeCatalogHeadKey.to_path();
     let encoded = serde_json::to_vec(&head).map_err(|error| error.to_string())?;
     match control
         .compare_and_put(
@@ -453,6 +454,46 @@ async fn publish(
             } else {
                 Err("range catalog head changed concurrently".into())
             }
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Replaces a page of the generation being published that another
+/// publication wrote before it failed to move the head.
+///
+/// A publication writes its pages before the head, so one that stops in
+/// between leaves pages of the next generation that no head names, and the
+/// publication that follows may be a different one. While the head keeps the
+/// revision this publication started from, it is still the previous
+/// generation and names no page of this one, so the stored page is such a
+/// leftover. The write is conditional on that revision: a head that moved
+/// may name the stored page, and then it stays as it is.
+async fn replace_abandoned_page(
+    control: &Group0ControlPlane,
+    head_path: &str,
+    expected_head_revision: u64,
+    path: String,
+    encoded: Vec<u8>,
+) -> Result<(), String> {
+    let replacement = [KvGroupMutation::Put {
+        key: Bytes::from(path.clone()),
+        value: Bytes::from(encoded),
+    }];
+    match control
+        .compare_and_batch(
+            &replacement,
+            Bytes::from(head_path.to_owned()),
+            expected_head_revision,
+        )
+        .await
+    {
+        Ok(_) => {
+            tracing::warn!(page = %path, "replaced a range catalog page an abandoned publication left");
+            Ok(())
+        }
+        Err(KvGroupOperationError::CompareFailed { .. }) => {
+            Err("range catalog head changed concurrently".into())
         }
         Err(error) => Err(error.to_string()),
     }
@@ -787,5 +828,102 @@ mod tests {
         entry.transition_id = None;
         assert_eq!(head.generation, 2);
         assert_eq!(pages[0].entries, vec![entry]);
+    }
+
+    /// Two publications start from the same head. The one that comes second
+    /// finds the page of the first under its key; the head has moved and
+    /// names that page, so it is not a leftover and stays as it is.
+    #[tokio::test]
+    async fn a_page_the_moved_head_names_is_not_replaced() {
+        use crowdb_paxos_kv::cluster::group::PxGroup;
+        use crowdb_paxos_kv::cluster::{PxKvStore, PxLocalReplica, PxLocalReplicaRole};
+
+        let store = std::sync::Arc::new(PxKvStore::new(0, "127.0.0.1:0".parse().unwrap()));
+        store.add_group(PxGroup::new(
+            0,
+            PxLocalReplica::new(1, PxLocalReplicaRole::Leader),
+        ));
+        let control = Group0ControlPlane::acquire(&store).await.unwrap();
+        let entry = ChunkKvRangeCatalogEntry {
+            partition_id: Id128 { high: 2, low: 1 },
+            range: KeyRange {
+                start: Vec::new(),
+                end: None,
+            },
+            owner: OwnerDescriptor {
+                instance_id: 3,
+                rpc_endpoint: "127.0.0.1:9003".into(),
+            },
+            owner_epoch: 4,
+            state: ChunkKvRangeCatalogPartitionState::Serving,
+            artifact: PartitionArtifact {
+                tree_id: 5,
+                stream_name: StreamName { high: 6, low: 7 },
+                tail_overlay: None,
+            },
+            transition_id: None,
+        };
+        let mut page = ChunkKvRangeCatalogPage {
+            generation: 1,
+            page_index: 0,
+            entries: vec![entry.clone()],
+            checksum: [0; 32],
+        };
+        page.seal().unwrap();
+        let mut head = ChunkKvRangeCatalogHead {
+            generation: 1,
+            previous_generation: None,
+            pages: vec![page_reference(&page).unwrap()],
+            checksum: [0; 32],
+        };
+        head.seal().unwrap();
+        let page_path = |generation| {
+            ChunkKvRangeCatalogPageKey {
+                generation,
+                page_index: 0,
+            }
+            .to_path()
+        };
+        control
+            .compare_and_put(
+                Bytes::from(page_path(1)),
+                Bytes::from(serde_json::to_vec(&page).unwrap()),
+                0,
+            )
+            .await
+            .unwrap();
+        control
+            .compare_and_put(
+                Bytes::from(ChunkKvRangeCatalogHeadKey.to_path()),
+                Bytes::from(serde_json::to_vec(&head).unwrap()),
+                0,
+            )
+            .await
+            .unwrap();
+        let start = load_current(&control).await.unwrap().unwrap();
+        let successor = |owner_epoch| {
+            let mut next = entry.clone();
+            next.owner_epoch = owner_epoch;
+            replace_one(head.clone(), vec![page.clone()], |_| true, vec![next]).unwrap()
+        };
+
+        let (first_head, first_pages) = successor(5);
+        publish(
+            &control,
+            first_head.clone(),
+            first_pages.clone(),
+            start.head_revision,
+        )
+        .await
+        .unwrap();
+        let (second_head, second_pages) = successor(6);
+        let error = publish(&control, second_head, second_pages, start.head_revision)
+            .await
+            .unwrap_err();
+
+        assert_eq!(error, "range catalog head changed concurrently");
+        let current = load_current(&control).await.unwrap().unwrap();
+        assert_eq!(current.head, first_head);
+        assert_eq!(current.pages, first_pages);
     }
 }

@@ -10,6 +10,6 @@ pub mod state;
 pub use handler::{
     AppendChunkOutcome, CacheHint, ChunkGuard, ChunkLockMap, LifecycleError, LifecycleHandler, LockPolicy,
     ReservationFence, ReservationMutation, ReservationRecovery, ReservationUpdate, ReserveGroupSpec,
-    DEFAULT_WRITER_LIVENESS_MS, MIN_WRITER_LIVENESS_MS,
+    DEFAULT_WRITER_LIVENESS_MS, DEFAULT_WRITE_REQUEST_AGE_MS, MIN_WRITER_LIVENESS_MS,
 };
 pub use state::{ChunkState, StateTransitionError};

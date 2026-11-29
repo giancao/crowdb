@@ -80,17 +80,17 @@ impl RuntimeContext {
                 Arc::clone(&workflow_metrics.placement),
             ));
             let mut task_handlers: Vec<Arc<dyn TaskHandler>> = vec![
-                Arc::new(
-                    FinalizeChunkTaskHandler::new(Arc::clone(&handler), Arc::clone(&io)).with_write_age(
-                        std::time::Duration::from_millis(config.lifecycle.finalize_write_age_ms),
-                    ),
-                ),
+                Arc::new(FinalizeChunkTaskHandler::new(
+                    Arc::clone(&handler),
+                    Arc::clone(&io),
+                )),
                 repair_task_handler,
                 placement_repair_task_handler,
                 Arc::new(RelocateSegmentTaskHandler::new(
                     Arc::clone(&handler),
                     Arc::clone(&task_manager),
                 )),
+                Arc::new(crate::cleanup::CleanupChunkTaskHandler::new(Arc::clone(&handler))),
             ];
             if config.deployment.mode != DeploymentMode::Local {
                 task_handlers.push(conversion_task_handler);

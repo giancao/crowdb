@@ -67,6 +67,7 @@ impl LifecycleHandler {
         if request.expected_modify_ts != 0 && chunk.modify_ts != request.expected_modify_ts {
             return Err(LifecycleError::StateConflict);
         }
+        self.retire_empty_strips(&id, &mut chunk).await?;
         chunk.modify_ts = chunk.modify_ts.saturating_add(1);
         self.store.put_chunk(&chunk).await.map_err(|error| {
             if let Some(guard) = &guard {

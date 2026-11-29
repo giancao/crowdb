@@ -65,8 +65,7 @@ impl RelocateSegmentTaskHandler {
                     .confirm_tentative_segments(vec![payload.target])
                     .await?;
                 if payload.source_free_not_before_ms == 0 {
-                    payload.source_free_not_before_ms =
-                        now_ms().saturating_add(self.lifecycle.layout_validity_ms());
+                    payload.source_free_not_before_ms = self.lifecycle.reuse_not_before_ms(now_ms());
                     self.checkpoint(task, &payload).await?;
                 }
                 if now_ms() < payload.source_free_not_before_ms {
@@ -97,8 +96,7 @@ impl RelocateSegmentTaskHandler {
                 }
                 payload.expected_modify_ts = Some(chunk.modify_ts);
                 payload.strip_index = Some(u32::try_from(strip_index).unwrap_or(u32::MAX));
-                payload.source_free_not_before_ms =
-                    now_ms().saturating_add(self.lifecycle.layout_validity_ms());
+                payload.source_free_not_before_ms = self.lifecycle.reuse_not_before_ms(now_ms());
                 self.checkpoint(task, &payload).await?;
                 self.lifecycle
                     .publish_relocation_chunk_strip_range(

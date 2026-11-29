@@ -28,48 +28,7 @@ async fn expired_lease_transfer_publishes_directly_from_serving_source() {
         ready.readiness_proof.as_mut().unwrap().artifact = ready.artifact.clone();
         ready.catchup_proof.as_mut().unwrap().artifact = ready.artifact.clone();
         ready.validate().unwrap();
-        let mut head: ChunkKvRangeCatalogHead =
-            get_json(&control, &ChunkKvRangeCatalogHeadKey.to_path()).await;
-        let mut page: ChunkKvRangeCatalogPage = get_json(
-            &control,
-            &ChunkKvRangeCatalogPageKey {
-                generation: head.pages[0].page_generation,
-                page_index: 0,
-            }
-            .to_path(),
-        )
-        .await;
-        page.entries[0].owner = ready.source.clone();
-        page.entries[0].owner_epoch = ready.source_epoch;
-        page.entries[0].artifact = ready.artifact.clone();
-        page.entries[0].transition_id = prior_marker;
-        page.generation += 1;
-        page.seal().unwrap();
-        head.previous_generation = Some(head.generation);
-        head.generation = page.generation;
-        head.pages[0].page_generation = page.generation;
-        head.pages[0].page_checksum = page.checksum;
-        head.seal().unwrap();
-        put_json(
-            &control,
-            ChunkKvRangeCatalogPageKey {
-                generation: page.generation,
-                page_index: 0,
-            }
-            .to_path(),
-            &page,
-        )
-        .await;
-        replace_json(&control, ChunkKvRangeCatalogHeadKey.to_path(), &head).await;
-        replace_json(
-            &control,
-            ChunkKvTransferKey {
-                transition_id: ready.transition_id,
-            }
-            .to_path(),
-            &ready,
-        )
-        .await;
+        let head = serving_source_before(&control, &ready, prior_marker).await;
         tick(&control).await.unwrap();
         let committed: TransferTransition = get_json(
             &control,
@@ -105,6 +64,111 @@ async fn expired_lease_transfer_publishes_directly_from_serving_source() {
         assert_eq!(page.entries[0].artifact, ready.artifact);
         assert_eq!(page.entries[0].owner, ready.target);
     }
+}
+
+/// Puts the catalog one generation on with the source of `ready` as the
+/// serving owner and stores `ready` as the transfer record, so the next tick
+/// publishes the transfer. Returns the head that tick starts from.
+async fn serving_source_before(
+    control: &Group0ControlPlane,
+    ready: &TransferTransition,
+    prior_marker: Option<Id128>,
+) -> ChunkKvRangeCatalogHead {
+    let mut head: ChunkKvRangeCatalogHead = get_json(control, &ChunkKvRangeCatalogHeadKey.to_path()).await;
+    let mut page: ChunkKvRangeCatalogPage = get_json(
+        control,
+        &ChunkKvRangeCatalogPageKey {
+            generation: head.pages[0].page_generation,
+            page_index: 0,
+        }
+        .to_path(),
+    )
+    .await;
+    page.entries[0].owner = ready.source.clone();
+    page.entries[0].owner_epoch = ready.source_epoch;
+    page.entries[0].artifact = ready.artifact.clone();
+    page.entries[0].transition_id = prior_marker;
+    page.generation += 1;
+    page.seal().unwrap();
+    head.previous_generation = Some(head.generation);
+    head.generation = page.generation;
+    head.pages[0].page_generation = page.generation;
+    head.pages[0].page_checksum = page.checksum;
+    head.seal().unwrap();
+    put_json(
+        control,
+        ChunkKvRangeCatalogPageKey {
+            generation: page.generation,
+            page_index: 0,
+        }
+        .to_path(),
+        &page,
+    )
+    .await;
+    replace_json(control, ChunkKvRangeCatalogHeadKey.to_path(), &head).await;
+    replace_json(
+        control,
+        ChunkKvTransferKey {
+            transition_id: ready.transition_id,
+        }
+        .to_path(),
+        ready,
+    )
+    .await;
+    head
+}
+
+/// A publication writes its pages before it moves the head. One that stopped
+/// in between left a page of the next generation that no head names, and the
+/// publication that comes next is a different one.
+#[tokio::test]
+async fn a_page_left_by_an_abandoned_publication_does_not_block_the_next_one() {
+    let (control, mut ready) = assert_ready_transfer_publication().await;
+    ready.release_proof = Some(AuthorityReleaseProof::LeaseExpired {
+        activation_not_before_ms: 2,
+    });
+    ready.target_artifact = ready.artifact.clone();
+    ready.readiness_proof.as_mut().unwrap().artifact = ready.artifact.clone();
+    ready.catchup_proof.as_mut().unwrap().artifact = ready.artifact.clone();
+    ready.validate().unwrap();
+    let head = serving_source_before(&control, &ready, None).await;
+    let next = ChunkKvRangeCatalogPageKey {
+        generation: head.generation + 1,
+        page_index: 0,
+    }
+    .to_path();
+    let mut abandoned: ChunkKvRangeCatalogPage = get_json(
+        &control,
+        &ChunkKvRangeCatalogPageKey {
+            generation: head.generation,
+            page_index: 0,
+        }
+        .to_path(),
+    )
+    .await;
+    abandoned.entries[0].owner_epoch += 7;
+    abandoned.generation = head.generation + 1;
+    abandoned.seal().unwrap();
+    put_json(&control, next.clone(), &abandoned).await;
+
+    tick(&control).await.unwrap();
+
+    let committed: TransferTransition = get_json(
+        &control,
+        &ChunkKvTransferKey {
+            transition_id: ready.transition_id,
+        }
+        .to_path(),
+    )
+    .await;
+    assert_eq!(committed.phase, TransferPhase::CatalogCommitted);
+    let published: ChunkKvRangeCatalogHead = get_json(&control, &ChunkKvRangeCatalogHeadKey.to_path()).await;
+    assert_eq!(published.generation, head.generation + 1);
+    let page: ChunkKvRangeCatalogPage = get_json(&control, &next).await;
+    assert_ne!(page, abandoned);
+    assert_eq!(page.entries[0].owner, ready.target);
+    assert_eq!(page.entries[0].owner_epoch, ready.target_epoch);
+    published.validate_pages(&[page]).unwrap();
 }
 
 #[tokio::test]

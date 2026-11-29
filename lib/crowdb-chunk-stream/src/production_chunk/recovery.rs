@@ -146,13 +146,17 @@ fn empty_sealed_tail(chunk: &Chunk, active: &ActiveChunkDescriptor) -> Result<Re
     })
 }
 
+/// A deleted stream chunk that was sealed without one acknowledged byte.
+///
+/// Its cleanup intents are not part of the proof: they keep the blocks of
+/// the retired strips allocated until their reuse time and say nothing about
+/// what the chunk held.
 pub(super) fn finalized_empty_chunk(chunk: &Chunk) -> bool {
     use crowdb_protocol::chunk_stream::StreamPurpose;
     chunk.state == ChunkState::Deleted as i32
         && chunk.sealed_ts_ms != 0
         && chunk.writer_epoch != 0
         && chunk.strips.is_empty()
-        && chunk.cleanup_intents.is_empty()
         && chunk.capacity == 0
         && chunk.sealed_length == 0
         && chunk.acknowledged_cursor == 0

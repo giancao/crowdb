@@ -58,6 +58,25 @@ use crowdb_protocol::diskdb::rpc::RelocationJournalPhase;
 
 const S3_DEDICATED: ChunkType = ChunkType::S3Dedicated;
 
+/// A stale write window far longer than any step of a test, for cases that
+/// check the stored reuse time and that nothing is freed before it. With the
+/// layout validity of one millisecond the reuse time lies this far ahead.
+const LONG_REUSE_WINDOW: Duration = Duration::from_secs(3_600);
+const LONG_REUSE_DELAY_MS: u64 = 3_600_001;
+/// A stale write window a case can wait out, longer than one task execution.
+const SHORT_REUSE_WINDOW: Duration = Duration::from_millis(300);
+const SHORT_REUSE_DELAY_MS: u64 = 301;
+
+fn wall_ms() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+}
+
 fn max_fragment_count<K: Eq + Hash>(counts: &HashMap<K, u32>) -> u32 {
     *counts.values().max().expect("segment count")
 }
@@ -294,7 +313,8 @@ async fn diskdb_refreshes_new_failure_domains_without_restart() {
     diskdb
         .refresh_disk_groups(&cluster, &new_disk_groups, &disk_groups, 32)
         .await;
-    let harness = ChunkdbHarness::start_with_layout_validity(&cluster, Duration::from_millis(1)).await;
+    let harness =
+        ChunkdbHarness::start_with_reuse_delays(&cluster, Duration::from_millis(1), Duration::ZERO).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while harness.topology.snapshot().healthy_disk_groups().len() < disk_groups.len() {
         assert!(
@@ -340,6 +360,7 @@ async fn assert_expanded_topology_converges_ec(data_num: u32, code_num: u32, req
             harness.topology.clone(),
         )
         .with_layout_validity(Duration::from_millis(1))
+        .with_stale_write_window(Duration::ZERO)
         .with_allow_unsafe_ec(true)
         .with_placement_policy(FailureDomainPriority::RackFirst, true),
     );
@@ -1057,7 +1078,8 @@ async fn placement_task_requeues_and_survives_scanner_replacement() {
             harness.topology.clone(),
         )
         .with_deployment_mode(DeploymentMode::Production)
-        .with_layout_validity(Duration::from_millis(1)),
+        .with_layout_validity(Duration::from_millis(1))
+        .with_stale_write_window(Duration::ZERO),
     );
     let chunk = handler
         .allocate_chunk(None, 1024, 1, StripType::Ec, 2, 1, 0, S3_DEDICATED, 17, 3_600_000)
@@ -1572,7 +1594,8 @@ async fn mirror_range_is_atomically_replaced_by_tentative_ec_strip() {
     let cluster = KvCluster::start_pinned().await;
     seed_hardware(&cluster.make_hardware_client()).await;
     let _diskdb = DiskdbServer::start(&cluster).await;
-    let harness = ChunkdbHarness::start_with_layout_validity(&cluster, Duration::from_millis(1)).await;
+    let harness =
+        ChunkdbHarness::start_with_reuse_delays(&cluster, Duration::from_millis(1), LONG_REUSE_WINDOW).await;
     let chunk = harness
         .handler
         .allocate_chunk(None, 1, 8, StripType::Mirror, 0, 0, 3, S3_DEDICATED, 0, 0)
@@ -1613,10 +1636,12 @@ async fn mirror_range_is_atomically_replaced_by_tentative_ec_strip() {
     assert_eq!(replacement.capacity, chunk.capacity);
     assert_eq!(replacement.chunk_offset, 0);
 
+    let before_publish_ms = wall_ms();
     let converted = coordinator
         .complete(chunk_id, prepared.task_id, 7001, 101)
         .await
         .expect("publish durable EC replacement");
+    let after_publish_ms = wall_ms();
     let mut durable_replacement = replacement.clone();
     let Some(Strip::EcStrip(ec)) = &mut durable_replacement.strip else {
         unreachable!();
@@ -1626,6 +1651,14 @@ async fn mirror_range_is_atomically_replaced_by_tentative_ec_strip() {
     assert_eq!(converted.last_strip_replacement, Some(prepared.operation_id));
     assert_eq!(converted.cleanup_intents.len(), 1);
     assert_eq!(converted.cleanup_intents[0].retired_segments.len(), 24);
+    // The retired mirrors stay allocated one layout validity and one stale
+    // write window after the publication.
+    let not_before_ms = converted.cleanup_intents[0].not_before_ms;
+    assert!(
+        (before_publish_ms + LONG_REUSE_DELAY_MS..=after_publish_ms + LONG_REUSE_DELAY_MS)
+            .contains(&not_before_ms),
+        "reusable at {not_before_ms}, published between {before_publish_ms} and {after_publish_ms}"
+    );
 
     let retry = coordinator
         .complete(chunk_id, prepared.task_id, 7001, 102)
@@ -1633,11 +1666,14 @@ async fn mirror_range_is_atomically_replaced_by_tentative_ec_strip() {
         .expect("idempotent task completion retry");
     assert_eq!(retry, converted);
 
+    // The layout validity has passed and the stale write window has not, so
+    // the mirrors are not freed. Freeing a due intent is covered by
+    // `chunkdb_restart_reconciles_expired_replacement_cleanup_intent`.
     tokio::time::sleep(Duration::from_millis(5)).await;
-    assert_eq!(harness.handler.reconcile_pending_chunks().await.unwrap(), 1);
-    let reclaimed = harness.handler.query_chunk(&chunk_id).await.unwrap();
-    assert_eq!(reclaimed.strips, vec![durable_replacement]);
-    assert!(reclaimed.cleanup_intents.is_empty());
+    assert_eq!(harness.handler.reconcile_pending_chunks().await.unwrap(), 0);
+    let retained = harness.handler.query_chunk(&chunk_id).await.unwrap();
+    assert_eq!(retained.strips, vec![durable_replacement]);
+    assert_eq!(retained.cleanup_intents, converted.cleanup_intents);
 }
 
 #[tokio::test]
@@ -1745,7 +1781,8 @@ async fn relocation_handoff_claims_publishes_and_defers_source_free() {
     let cluster = KvCluster::start_pinned().await;
     seed_hardware(&cluster.make_hardware_client()).await;
     let _diskdb = DiskdbServer::start(&cluster).await;
-    let harness = ChunkdbHarness::start_with_layout_validity(&cluster, Duration::from_millis(1)).await;
+    let harness =
+        ChunkdbHarness::start_with_reuse_delays(&cluster, Duration::from_millis(1), SHORT_REUSE_WINDOW).await;
     let chunk = harness
         .handler
         .allocate_chunk(None, 1, 1, StripType::Mirror, 0, 0, 3, S3_DEDICATED, 0, 0)
@@ -1859,15 +1896,42 @@ async fn relocation_handoff_claims_publishes_and_defers_source_free() {
         ))],
     )
     .unwrap();
-    for _ in 0..4 {
+    // The first execution publishes the target and records when the source
+    // may be freed: one layout validity and one stale write window later.
+    let ready = tasks.scan_ready(u64::MAX, 1).await.unwrap();
+    let claim = manager.claim(&ready[0], u64::MAX).await.unwrap().unwrap();
+    let before_publish_ms = wall_ms();
+    executor.execute(claim).await.unwrap();
+    let after_publish_ms = wall_ms();
+    let stored = tasks
+        .list_partition(&chunk_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|task| task.kind != TASK_KIND_FINALIZE_CHUNK)
+        .expect("the relocation task is still pending");
+    let payload: RelocateSegmentTaskPayload = serde_json::from_slice(&stored.payload).unwrap();
+    let source_free_ms = payload.source_free_not_before_ms;
+    assert!(
+        (before_publish_ms + SHORT_REUSE_DELAY_MS..=after_publish_ms + SHORT_REUSE_DELAY_MS)
+            .contains(&source_free_ms),
+        "source free at {source_free_ms}, published between {before_publish_ms} and {after_publish_ms}"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
         let ready = tasks.scan_ready(u64::MAX, 1).await.unwrap();
         if ready.is_empty() {
             break;
         }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the relocation task did not finish"
+        );
         let claim = manager.claim(&ready[0], u64::MAX).await.unwrap().unwrap();
         executor.execute(claim).await.unwrap();
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
+    assert!(wall_ms() >= source_free_ms);
     let response = ChunkdbRpcTransport::new()
         .send_relocate_segment_handoff(&endpoint, &request)
         .await
@@ -2041,7 +2105,8 @@ async fn cross_domain_rebalance_hands_one_safe_move_to_target_diskdb() {
     let cluster = KvCluster::start_pinned().await;
     seed_hardware(&cluster.make_hardware_client()).await;
     let diskdb = DiskdbServer::start(&cluster).await;
-    let harness = ChunkdbHarness::start_with_layout_validity(&cluster, Duration::from_millis(1)).await;
+    let harness =
+        ChunkdbHarness::start_with_reuse_delays(&cluster, Duration::from_millis(1), Duration::ZERO).await;
     let chunk = harness
         .handler
         .allocate_chunk(None, 1, 1, StripType::Mirror, 0, 0, 3, S3_DEDICATED, 0, 0)
@@ -2260,69 +2325,97 @@ async fn cross_domain_rebalance_hands_one_safe_move_to_target_diskdb() {
     );
 }
 
+/// A replaced segment stays allocated one layout validity and one stale write
+/// window after the publication. A restarted `ChunkDB` frees it once that
+/// time has passed and leaves it alone before.
 #[tokio::test]
 async fn chunkdb_restart_reconciles_expired_replacement_cleanup_intent() {
-    let cluster = KvCluster::start_pinned().await;
-    seed_hardware(&cluster.make_hardware_client()).await;
-    let _diskdb = DiskdbServer::start(&cluster).await;
-    let harness = ChunkdbHarness::start_with_layout_validity(&cluster, Duration::from_millis(1)).await;
-    let chunk = harness
-        .handler
-        .allocate_chunk(None, 1, 1, StripType::Mirror, 0, 0, 3, S3_DEDICATED, 0, 0)
-        .await
-        .unwrap();
-    let chunk_id = chunk.id.unwrap();
-    let old = chunk.strips[0].clone();
-    let Some(Strip::MirrorStrip(mut mirror)) = old.strip.clone() else {
-        panic!("expected mirror strip");
-    };
-    let failed = mirror.segments[0];
-    let replacement = harness
-        .handler
-        .allocate_replacement_segment(
-            &chunk_id,
-            &failed,
-            &mirror.segments[1..],
-            &[failed.disk_id.unwrap()],
-        )
-        .await
-        .unwrap();
-    mirror.segments[0] = replacement;
-    let mut installed = old.clone();
-    installed.strip = Some(Strip::MirrorStrip(mirror));
-    harness
-        .handler
-        .replace_chunk_strip_range(
-            &chunk_id,
-            chunk.modify_ts,
-            0,
-            std::slice::from_ref(&old),
-            std::slice::from_ref(&installed),
-            ChunkId { high: 31, low: 41 },
-        )
-        .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(5)).await;
+    for due in [true, false] {
+        let cluster = KvCluster::start_pinned().await;
+        seed_hardware(&cluster.make_hardware_client()).await;
+        let _diskdb = DiskdbServer::start(&cluster).await;
+        let (window, delay_ms) = if due {
+            (Duration::ZERO, 1)
+        } else {
+            (LONG_REUSE_WINDOW, LONG_REUSE_DELAY_MS)
+        };
+        let harness =
+            ChunkdbHarness::start_with_reuse_delays(&cluster, Duration::from_millis(1), window).await;
+        let chunk = harness
+            .handler
+            .allocate_chunk(None, 1, 1, StripType::Mirror, 0, 0, 3, S3_DEDICATED, 0, 0)
+            .await
+            .unwrap();
+        let chunk_id = chunk.id.unwrap();
+        let old = chunk.strips[0].clone();
+        let Some(Strip::MirrorStrip(mut mirror)) = old.strip.clone() else {
+            panic!("expected mirror strip");
+        };
+        let failed = mirror.segments[0];
+        let replacement = harness
+            .handler
+            .allocate_replacement_segment(
+                &chunk_id,
+                &failed,
+                &mirror.segments[1..],
+                &[failed.disk_id.unwrap()],
+            )
+            .await
+            .unwrap();
+        mirror.segments[0] = replacement;
+        let mut installed = old.clone();
+        installed.strip = Some(Strip::MirrorStrip(mirror));
+        let before_publish_ms = wall_ms();
+        harness
+            .handler
+            .replace_chunk_strip_range(
+                &chunk_id,
+                chunk.modify_ts,
+                0,
+                std::slice::from_ref(&old),
+                std::slice::from_ref(&installed),
+                ChunkId { high: 31, low: 41 },
+            )
+            .await
+            .unwrap();
+        let after_publish_ms = wall_ms();
+        let published = harness.handler.query_chunk(&chunk_id).await.unwrap();
+        assert_eq!(published.cleanup_intents.len(), 1);
+        let not_before_ms = published.cleanup_intents[0].not_before_ms;
+        assert!(
+            (before_publish_ms + delay_ms..=after_publish_ms + delay_ms).contains(&not_before_ms),
+            "reusable at {not_before_ms}, published between {before_publish_ms} and {after_publish_ms}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
 
-    let restarted = LifecycleHandler::new(
-        Arc::clone(&harness.store),
-        Arc::clone(&harness.allocator),
-        harness.topology.clone(),
-    )
-    .with_layout_validity(Duration::from_millis(1))
-    .with_locks(Arc::new(ChunkLockMap::new(
-        10_000,
-        Arc::new(LifecycleMetrics::new()),
-        Duration::from_secs(60),
-    )));
-    assert_eq!(restarted.reconcile_pending_chunks().await.unwrap(), 1);
-    let reconciled = restarted.query_chunk(&chunk_id).await.unwrap();
-    assert_eq!(reconciled.strips[0], installed);
-    assert!(reconciled.cleanup_intents.is_empty());
-    assert_eq!(
-        reconciled.last_strip_replacement,
-        Some(ChunkId { high: 31, low: 41 })
-    );
+        let restarted = LifecycleHandler::new(
+            Arc::clone(&harness.store),
+            Arc::clone(&harness.allocator),
+            harness.topology.clone(),
+        )
+        .with_layout_validity(Duration::from_millis(1))
+        .with_stale_write_window(window)
+        .with_locks(Arc::new(ChunkLockMap::new(
+            10_000,
+            Arc::new(LifecycleMetrics::new()),
+            Duration::from_secs(60),
+        )));
+        assert_eq!(
+            restarted.reconcile_pending_chunks().await.unwrap(),
+            u64::from(due)
+        );
+        let reconciled = restarted.query_chunk(&chunk_id).await.unwrap();
+        assert_eq!(reconciled.strips[0], installed);
+        if due {
+            assert!(reconciled.cleanup_intents.is_empty());
+        } else {
+            assert_eq!(reconciled.cleanup_intents, published.cleanup_intents);
+        }
+        assert_eq!(
+            reconciled.last_strip_replacement,
+            Some(ChunkId { high: 31, low: 41 })
+        );
+    }
 }
 
 #[tokio::test]
@@ -2471,9 +2564,10 @@ async fn chunkdb_cache_hit_on_second_query() {
         1,
         "sealing must drop and reclaim strips entirely beyond the written cursor"
     );
-    assert!(
-        sealed.cleanup_intents.is_empty(),
-        "unused strips must be reclaimed synchronously"
+    assert_eq!(
+        sealed.cleanup_intents.len(),
+        1,
+        "the unused strips wait for their reuse time in one cleanup intent"
     );
 
     // Check metrics — cache should have hits.
@@ -2666,9 +2760,14 @@ async fn assert_consumed_reservation_waits_for_reuse_grace(
         .recover_expired_reservation_group(
             chunk_id,
             group_id,
+            // One millisecond before a write issued under the lease can no
+            // longer be admitted: the layout validity and the stale write
+            // window after the lease deadline.
             retained
                 .lease_deadline_ms
-                .saturating_add(harness.handler.layout_validity_ms().saturating_sub(1)),
+                .saturating_add(harness.handler.layout_validity_ms())
+                .saturating_add(harness.handler.stale_write_window_ms())
+                .saturating_sub(1),
         )
         .await
         .unwrap();

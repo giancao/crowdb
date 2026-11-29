@@ -38,6 +38,20 @@ impl TestFinalization {
     }
 
     pub async fn start_with_strips(chunk_type: ChunkType, strip_count: u32) -> Self {
+        Self::start_configured(chunk_type, strip_count, None).await
+    }
+
+    /// One strip, with a lifecycle handler that waits `window` for the writes
+    /// of a writer that lost its authority.
+    pub async fn start_with_stale_write_window(chunk_type: ChunkType, window: std::time::Duration) -> Self {
+        Self::start_configured(chunk_type, 1, Some(window)).await
+    }
+
+    async fn start_configured(
+        chunk_type: ChunkType,
+        strip_count: u32,
+        window: Option<std::time::Duration>,
+    ) -> Self {
         let cluster = KvCluster::start_pinned().await;
         let hardware = cluster.make_hardware_client();
         seed_hardware(&hardware).await;
@@ -48,7 +62,13 @@ impl TestFinalization {
             diskio
                 .push(TestDiskio::start(&service, 9000 + index, 100 + index, 10 + index, 1000 + index).await);
         }
-        let harness = ChunkdbHarness::start(&cluster).await;
+        let harness = match window {
+            Some(window) => {
+                ChunkdbHarness::start_with_reuse_delays(&cluster, std::time::Duration::from_secs(30), window)
+                    .await
+            }
+            None => ChunkdbHarness::start(&cluster).await,
+        };
         let io = Arc::new(ConversionDiskIo::connect(&service, &hardware).await.unwrap());
         let chunk = harness
             .handler

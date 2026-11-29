@@ -32,6 +32,8 @@ struct TestRecovery {
     stop: tokio::sync::watch::Sender<bool>,
     id: ChunkId,
     persisted: Chunk,
+    /// The segments the deleted chunk had, now in its cleanup intent.
+    segments: Vec<crowdb_protocol::diskdb::rpc::Segment>,
 }
 
 impl TestRecovery {
@@ -57,7 +59,24 @@ impl TestRecovery {
             .await
             .unwrap();
         let id = persisted.id.unwrap();
+        // What a delete leaves: a Deleted chunk without strips whose segments
+        // wait in a cleanup intent. This one is already due.
+        let segments: Vec<_> = persisted
+            .strips
+            .iter()
+            .flat_map(|strip| match strip.strip.as_ref().unwrap() {
+                crowdb_protocol::chunkdb::rpc::Strip::MirrorStrip(mirror) => mirror.segments.clone(),
+                crowdb_protocol::chunkdb::rpc::Strip::EcStrip(_) => panic!("expected mirror"),
+            })
+            .collect();
         persisted.state = ChunkState::Deleted as i32;
+        persisted.strips.clear();
+        persisted.capacity = 0;
+        persisted.cleanup_intents = vec![crowdb_protocol::chunkdb::rpc::StripCleanupIntent {
+            operation_id: None,
+            retired_segments: segments.clone(),
+            not_before_ms: 0,
+        }];
         persisted.modify_ts += 1;
         harness.store.put_chunk(&persisted).await.unwrap();
         let guard = Arc::new(RangeGuard::new());
@@ -96,6 +115,7 @@ impl TestRecovery {
             stop,
             id,
             persisted,
+            segments,
         }
     }
 
@@ -136,27 +156,24 @@ async fn startup_waits_for_owner_then_completes_the_persisted_free() {
     let recovered = test.harness.store.get_chunk(&test.id).await.unwrap();
     assert!(recovered.strips.is_empty());
     assert_eq!(recovered.capacity, 0);
+    assert!(recovered.cleanup_intents.is_empty());
     let kv = test.cluster.make_ddb_kv_client();
-    for strip in &test.persisted.strips {
-        let crowdb_protocol::chunkdb::rpc::Strip::MirrorStrip(mirror) = strip.strip.as_ref().unwrap() else {
-            panic!("expected mirror")
-        };
-        for segment in &mirror.segments {
-            let records = kv
-                .read_zone_records((0, 1), &segment.disk_id.unwrap(), segment.zone_index)
-                .await
-                .unwrap();
-            assert!(
-                records
-                    .free
-                    .iter()
-                    .any(|record| record.key.unit_offset == segment.unit_offset
-                        && record.value.pre_allocation_ts == segment.allocation_ts
-                        && record.value.previous_owner == segment.owner_chunk
-                        && record.value.unit_count == segment.unit_count),
-                "recovery must persist the exact incarnation-qualified free fact"
-            );
-        }
+    assert_eq!(test.segments.len(), 3);
+    for segment in &test.segments {
+        let records = kv
+            .read_zone_records((0, 1), &segment.disk_id.unwrap(), segment.zone_index)
+            .await
+            .unwrap();
+        assert!(
+            records
+                .free
+                .iter()
+                .any(|record| record.key.unit_offset == segment.unit_offset
+                    && record.value.pre_allocation_ts == segment.allocation_ts
+                    && record.value.previous_owner == segment.owner_chunk
+                    && record.value.unit_count == segment.unit_count),
+            "recovery must persist the exact incarnation-qualified free fact"
+        );
     }
     test.stop.send(true).unwrap();
     for worker in runtime.handles {
@@ -190,12 +207,7 @@ async fn stopping_pending_startup_preserves_intents_without_admitting_requests()
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn malformed_durable_segment_is_terminal_instead_of_waiting_for_an_owner() {
     let mut test = TestRecovery::start().await;
-    let crowdb_protocol::chunkdb::rpc::Strip::MirrorStrip(mirror) =
-        test.persisted.strips[0].strip.as_mut().unwrap()
-    else {
-        panic!("expected mirror")
-    };
-    mirror.segments[0].disk_id = None;
+    test.persisted.cleanup_intents[0].retired_segments[0].disk_id = None;
     test.persisted.modify_ts += 1;
     test.harness.store.put_chunk(&test.persisted).await.unwrap();
     assert!(matches!(
@@ -209,17 +221,11 @@ async fn malformed_durable_segment_is_terminal_instead_of_waiting_for_an_owner()
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn startup_retains_retired_segment_intents_until_the_owner_returns() {
     let mut test = TestRecovery::start().await;
-    let crowdb_protocol::chunkdb::rpc::Strip::MirrorStrip(mirror) =
-        test.persisted.strips[0].strip.as_ref().unwrap()
-    else {
-        panic!("expected mirror")
-    };
     test.persisted.cleanup_intents = vec![crowdb_protocol::chunkdb::rpc::StripCleanupIntent {
         operation_id: Some(ChunkId { high: 31, low: 41 }),
-        retired_segments: mirror.segments.clone(),
+        retired_segments: test.segments.clone(),
         not_before_ms: 0,
     }];
-    test.persisted.strips.clear();
     test.persisted.state = ChunkState::Sealed as i32;
     test.persisted.modify_ts += 1;
     test.harness.store.put_chunk(&test.persisted).await.unwrap();

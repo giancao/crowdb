@@ -63,17 +63,6 @@ impl LifecycleHandler {
                         chunk.state = ProtoChunkState::Active as i32;
                         chunk.modify_ts = chunk.modify_ts.saturating_add(1);
                     }
-                    ChunkState::Deleted if !chunk.strips.is_empty() => {
-                        let segments = chunk.strips.iter().flat_map(extract_segments).collect();
-                        self.allocator
-                            .pool()
-                            .free_blocks_for_recovery(segments)
-                            .await
-                            .map_err(|error| recovery_error(&error, false))?;
-                        chunk.strips.clear();
-                        chunk.capacity = 0;
-                        chunk.modify_ts = chunk.modify_ts.saturating_add(1);
-                    }
                     _ => continue,
                 }
                 self.store.put_chunk(&chunk).await?;

@@ -6,8 +6,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crowdb_protocol::chunkdb::rpc::{
-    Chunk, ChunkStrip, EcState, EcStrip, Strip, StripCleanupIntent, StripReservationAction,
-    StripReservationGroup, StripReservationState, StripType,
+    Chunk, ChunkStrip, EcState, EcStrip, Strip, StripReservationAction, StripReservationGroup,
+    StripReservationState, StripType,
 };
 use crowdb_protocol::common::ChunkId;
 use crowdb_protocol::diskdb::rpc::Segment;
@@ -169,7 +169,7 @@ impl LifecycleHandler {
             return Ok(ReservationRecovery::Active);
         }
 
-        let reuse_not_before_ms = lease_deadline_ms.saturating_add(self.layout_validity_ms);
+        let reuse_not_before_ms = self.reuse_not_before_ms(lease_deadline_ms);
         let mut rollback = Vec::new();
         for index in 0..group.strips.len() {
             let state = StripReservationState::try_from(group.states[index])
@@ -183,8 +183,9 @@ impl LifecycleHandler {
                     if now_ms >= reuse_not_before_ms {
                         // Consume is durable before data I/O, so a crashed
                         // writer cannot prove the mirrors reached stable
-                        // storage. Keep its blocks allocated beyond the RPC
-                        // retry window before allowing physical reuse.
+                        // storage. Keep its blocks allocated until a write
+                        // it issued under the lease can no longer be admitted
+                        // before allowing physical reuse.
                         group.states[index] = StripReservationState::Cancelled as i32;
                         rollback.push(group.strips[index].clone());
                     }
@@ -537,11 +538,9 @@ impl LifecycleHandler {
         chunk.modify_ts = chunk.modify_ts.saturating_add(1);
         chunk.last_strip_replacement = group.group_id;
         if !retired_segments.is_empty() {
-            chunk.cleanup_intents.push(StripCleanupIntent {
-                operation_id: group.group_id,
-                retired_segments,
-                not_before_ms: super::unix_time_ms().saturating_add(self.layout_validity_ms),
-            });
+            let chunk_id = chunk.id.ok_or(LifecycleError::StateConflict)?;
+            self.retire_segments(&chunk_id, chunk, group.group_id, retired_segments)
+                .await?;
         }
         Ok(chunk.clone())
     }

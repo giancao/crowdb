@@ -4,7 +4,7 @@
 //! Finalization of abandoned Active chunks.
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crowdb_protocol::chunk_task::{ChunkTaskValue, FINALIZE_CHUNK_KIND_VERSION, TASK_KIND_FINALIZE_CHUNK};
 use crowdb_protocol::chunkdb::rpc::ChunkState;
@@ -16,35 +16,17 @@ use crate::task::{TaskHandler, TaskOutcome};
 
 mod scan;
 
-/// The write age the finalizer waits out unless the configuration names
-/// another: ten minutes.
-pub const DEFAULT_FINALIZE_WRITE_AGE_MS: u64 = 10 * 60 * 1_000;
-
 /// Executes durable liveness finalization after old requests have aged out.
 /// Grouped tails are recovered from complete content, independently of checkpoints.
 pub struct FinalizeChunkTaskHandler {
     lifecycle: Arc<LifecycleHandler>,
     io: Arc<ConversionDiskIo>,
-    write_age_ms: u64,
 }
 
 impl FinalizeChunkTaskHandler {
     #[must_use]
     pub fn new(lifecycle: Arc<LifecycleHandler>, io: Arc<ConversionDiskIo>) -> Self {
-        Self {
-            lifecycle,
-            io,
-            write_age_ms: DEFAULT_FINALIZE_WRITE_AGE_MS,
-        }
-    }
-
-    /// The age at which a write the writer issued before its deadline is
-    /// taken to be past admission by every `DiskIO`. It must not be less
-    /// than what any `DiskIO` the chunks reach still admits.
-    #[must_use]
-    pub fn with_write_age(mut self, age: Duration) -> Self {
-        self.write_age_ms = u64::try_from(age.as_millis()).unwrap_or(u64::MAX);
-        self
+        Self { lifecycle, io }
     }
 }
 
@@ -64,7 +46,7 @@ impl TaskHandler for FinalizeChunkTaskHandler {
 
 impl FinalizeChunkTaskHandler {
     async fn finalize(&self, task: &ChunkTaskValue) -> TaskOutcome {
-        if let Some(waiting) = wait_for_old_requests(task, self.write_age_ms) {
+        if let Some(waiting) = wait_for_old_requests(task, self.lifecycle.stale_write_window_ms()) {
             return waiting;
         }
         let chunk_id = task.partition_id;
@@ -105,9 +87,12 @@ impl FinalizeChunkTaskHandler {
         TaskOutcome::Complete
     }
 
+    /// The strips the seal trimmed wait in cleanup intents for their reuse
+    /// time. The Deleted record keeps those intents and the cleanup task of
+    /// the chunk frees them, so the deletion does not wait for them.
     async fn finish_empty_chunk(&self, chunk: &crowdb_protocol::chunkdb::rpc::Chunk) -> TaskOutcome {
-        if chunk.capacity != 0 || !chunk.strips.is_empty() || !chunk.cleanup_intents.is_empty() {
-            return retry(4, "waiting for empty sealed chunk physical cleanup");
+        if chunk.capacity != 0 || !chunk.strips.is_empty() {
+            return retry(4, "sealed empty chunk still has a layout");
         }
         let Some(id) = chunk.id else {
             return retry(4, "sealed chunk has no identity");
@@ -146,7 +131,7 @@ pub const CHUNK_QUERY_FAILED: u16 = 8;
 /// them has waited. Every other history waits one window from the current
 /// eligible time, which is never before the deadline: that covers a claim
 /// that expired before its outcome was recorded.
-fn wait_for_old_requests(task: &ChunkTaskValue, write_age_ms: u64) -> Option<TaskOutcome> {
+fn wait_for_old_requests(task: &ChunkTaskValue, stale_write_window_ms: u64) -> Option<TaskOutcome> {
     if matches!(
         task.last_error_code,
         2..=6 | WAITING_FOR_OLD_WRITES | CHUNK_QUERY_FAILED
@@ -155,8 +140,7 @@ fn wait_for_old_requests(task: &ChunkTaskValue, write_age_ms: u64) -> Option<Tas
     }
     let safe_at = task
         .eligible_at_ms
-        .saturating_add(write_age_ms)
-        .saturating_add(crowdb_protocol::timing::MAX_WRITE_CLOCK_SKEW_MS)
+        .saturating_add(stale_write_window_ms)
         .saturating_add(crowdb_protocol::timing::DEFAULT_FINALIZER_SCANNER_MARGIN_MS);
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)

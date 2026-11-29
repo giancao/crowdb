@@ -102,6 +102,8 @@ ownership_dead_after_secs = 15
 mode = "protected"
 allow_unsafe_ec = false
 allow_degraded_failure_domains = false
+[lifecycle]
+max_write_request_age_ms = {WRITE_REQUEST_AGE_MS}
 '''
         self.launch_service(index, ("server", "chunkdb", "--config", "/opt/crowdb/etc/e2e-service.toml",
                                    "--log-dir", "/opt/crowdb/data/log/chunkdb", "--log"), config,

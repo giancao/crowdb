@@ -362,28 +362,28 @@ fn writer_liveness_defaults_and_keeps_a_renewal_window() {
     assert!(config.validate().is_err());
 }
 
-/// The finalizer lets the writes of an abandoned writer age ten minutes unless
-/// the configuration names another age. Zero is rejected.
+/// The oldest write this `ChunkDB` takes a `DiskIO` to admit is ten minutes
+/// unless the configuration names another age. Zero is rejected.
 #[test]
-fn finalize_write_age_defaults_to_ten_minutes_and_is_not_zero() {
-    use crowdb_chunkdb::finalize::DEFAULT_FINALIZE_WRITE_AGE_MS;
+fn write_request_age_defaults_to_ten_minutes_and_is_not_zero() {
+    use crowdb_chunkdb::lifecycle::DEFAULT_WRITE_REQUEST_AGE_MS;
 
     let mut config = ChunkdbConfig::default();
     assert_eq!(
-        config.lifecycle.finalize_write_age_ms,
-        DEFAULT_FINALIZE_WRITE_AGE_MS
+        config.lifecycle.max_write_request_age_ms,
+        DEFAULT_WRITE_REQUEST_AGE_MS
     );
-    assert_eq!(DEFAULT_FINALIZE_WRITE_AGE_MS, 10 * 60 * 1_000);
+    assert_eq!(DEFAULT_WRITE_REQUEST_AGE_MS, 10 * 60 * 1_000);
     config.validate().expect("the default age validates");
 
-    let named: ChunkdbConfig = toml::from_str("[lifecycle]\nfinalize_write_age_ms = 5000\n").unwrap();
-    assert_eq!(named.lifecycle.finalize_write_age_ms, 5_000);
+    let named: ChunkdbConfig = toml::from_str("[lifecycle]\nmax_write_request_age_ms = 5000\n").unwrap();
+    assert_eq!(named.lifecycle.max_write_request_age_ms, 5_000);
     assert_eq!(
         named.lifecycle.writer_liveness_ms,
         config.lifecycle.writer_liveness_ms
     );
     named.validate().expect("a named age validates");
 
-    config.lifecycle.finalize_write_age_ms = 0;
+    config.lifecycle.max_write_request_age_ms = 0;
     assert!(config.validate().is_err());
 }

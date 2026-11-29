@@ -60,7 +60,12 @@ ownership_dead_after_secs = 15
         return {"ip": address, "rpc_port": 7302, "http_port": 7301, "instance_id": instance}
 
     def extra_config(self):
-        return ""
+        # Retired blocks are reusable after the layout validity plus the write
+        # age and one second of clock skew: seven seconds with these values.
+        return f'''[lifecycle]
+layout_validity_ms = 1000
+max_write_request_age_ms = {WRITE_REQUEST_AGE_MS}
+'''
 
     def crash_restart(self):
         started = time.monotonic()
@@ -113,7 +118,7 @@ sweep_chunk_lock_interval_secs = 60
 lock_hold_warn_threshold_ms = 1000
 layout_validity_ms = 1000
 writer_liveness_ms = {o["writer_liveness_ms"]}
-finalize_write_age_ms = {WRITE_REQUEST_AGE_MS}
+max_write_request_age_ms = {WRITE_REQUEST_AGE_MS}
 [conversion]
 enabled = {str(o["conversion_enabled"]).lower()}
 data_num = 8

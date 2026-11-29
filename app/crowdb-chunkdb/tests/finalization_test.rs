@@ -522,10 +522,16 @@ async fn the_wait_for_old_writes_ends_after_one_window() {
     use crowdb_chunkdb::finalize::WAITING_FOR_OLD_WRITES;
     use crowdb_chunkdb::task::{TaskExecutor, TaskManager};
     use crowdb_protocol::chunk_task::ChunkTaskState;
-    use crowdb_protocol::timing::{DEFAULT_FINALIZER_SCANNER_MARGIN_MS, MAX_WRITE_CLOCK_SKEW_MS};
-    const WRITE_AGE_MS: u64 = 5_000;
+    use crowdb_protocol::timing::DEFAULT_FINALIZER_SCANNER_MARGIN_MS;
+    // The lifecycle handler names the window; the finalizer does not wait
+    // its ten-minute default.
+    const STALE_WRITE_WINDOW_MS: u64 = 6_000;
 
-    let mut test = TestFinalization::start(ChunkType::S3Shared).await;
+    let mut test = TestFinalization::start_with_stale_write_window(
+        ChunkType::S3Shared,
+        std::time::Duration::from_millis(STALE_WRITE_WINDOW_MS),
+    )
+    .await;
     let id = test.chunk.id.unwrap();
     let image = padded_shared_objects(id, &[(1000, 0x51)]);
     for replica in 0..3 {
@@ -534,14 +540,13 @@ async fn the_wait_for_old_writes_ends_after_one_window() {
     test.checkpoint(4096).await;
     let tasks = test.tasks();
     let manager = Arc::new(TaskManager::new(Arc::clone(&tasks), 97, 30_000));
-    // The handler waits the age it was given, not its ten-minute default.
     let executor = TaskExecutor::new(
         Arc::clone(&manager),
         1,
-        vec![Arc::new(
-            FinalizeChunkTaskHandler::new(Arc::clone(&test.harness.handler), Arc::clone(&test.io))
-                .with_write_age(std::time::Duration::from_millis(WRITE_AGE_MS)),
-        )],
+        vec![Arc::new(FinalizeChunkTaskHandler::new(
+            Arc::clone(&test.harness.handler),
+            Arc::clone(&test.io),
+        ))],
     )
     .unwrap();
 
@@ -566,7 +571,7 @@ async fn the_wait_for_old_writes_ends_after_one_window() {
         .unwrap();
     assert_eq!(waiting.state, ChunkTaskState::RetryWait);
     assert_eq!(waiting.last_error_code, WAITING_FOR_OLD_WRITES);
-    let window = WRITE_AGE_MS + MAX_WRITE_CLOCK_SKEW_MS + DEFAULT_FINALIZER_SCANNER_MARGIN_MS;
+    let window = STALE_WRITE_WINDOW_MS + DEFAULT_FINALIZER_SCANNER_MARGIN_MS;
     // The executor reads its clock after the handler did, so the task is due
     // at the end of the window or a moment later.
     assert!(
@@ -601,9 +606,8 @@ async fn the_wait_for_old_writes_ends_after_one_window() {
 #[tokio::test]
 async fn a_failed_chunk_query_does_not_wait_again_and_an_expired_claim_does() {
     use common::finalization::TestFinalization;
-    use crowdb_chunkdb::finalize::{
-        CHUNK_QUERY_FAILED, DEFAULT_FINALIZE_WRITE_AGE_MS, WAITING_FOR_OLD_WRITES,
-    };
+    use crowdb_chunkdb::finalize::{CHUNK_QUERY_FAILED, WAITING_FOR_OLD_WRITES};
+    use crowdb_chunkdb::lifecycle::DEFAULT_WRITE_REQUEST_AGE_MS;
     use crowdb_chunkdb::task::{TaskExecutor, TaskManager};
     use crowdb_protocol::chunk_task::ChunkTaskState;
     use crowdb_protocol::timing::{DEFAULT_FINALIZER_SCANNER_MARGIN_MS, MAX_WRITE_CLOCK_SKEW_MS};
@@ -660,7 +664,7 @@ async fn a_failed_chunk_query_does_not_wait_again_and_an_expired_claim_does() {
         assert_eq!(waiting.state, ChunkTaskState::RetryWait);
         assert_eq!(waiting.last_error_code, WAITING_FOR_OLD_WRITES);
         let window =
-            DEFAULT_FINALIZE_WRITE_AGE_MS + MAX_WRITE_CLOCK_SKEW_MS + DEFAULT_FINALIZER_SCANNER_MARGIN_MS;
+            DEFAULT_WRITE_REQUEST_AGE_MS + MAX_WRITE_CLOCK_SKEW_MS + DEFAULT_FINALIZER_SCANNER_MARGIN_MS;
         assert!(
             (deadline + window..deadline + window + 5_000).contains(&waiting.eligible_at_ms),
             "due {} for a deadline of {deadline}",

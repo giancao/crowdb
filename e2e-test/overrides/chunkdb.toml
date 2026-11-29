@@ -11,8 +11,9 @@ keepalive_ttl_secs = 10
 ownership_suspect_after_secs = 10
 ownership_dead_after_secs = 15
 
-# How long the finalizer lets the writes of an abandoned writer age out after
-# the writer's deadline: the oldest write overrides/diskio.toml lets a DiskIO
-# admit, where production waits ten minutes.
+# The oldest write this ChunkDB takes a DiskIO to admit: the value of
+# overrides/diskio.toml, where production names ten minutes. The finalizer
+# waits it out after a writer's deadline and retired blocks stay allocated for
+# it after the layout validity.
 [lifecycle]
-finalize_write_age_ms = 5000
+max_write_request_age_ms = 5000

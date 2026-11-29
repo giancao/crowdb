@@ -629,13 +629,13 @@ pub struct LifecycleConfig {
     /// refused one clock skew and one fence margin before it runs out.
     #[serde(default = "default_writer_liveness_ms")]
     pub writer_liveness_ms: u64,
-    /// The write age the finalizer waits out after a writer's deadline: a
-    /// write issued before the deadline is taken to be past admission by
-    /// every `DiskIO` once it is this old. It must not be less than the
-    /// `max_write_request_age_ms` of any `DiskIO` of the cluster; a larger
-    /// value only seals later.
-    #[serde(default = "default_finalize_write_age_ms")]
-    pub finalize_write_age_ms: u64,
+    /// The oldest write this `ChunkDB` takes a `DiskIO` to still admit. The
+    /// finalizer waits it out after a writer's deadline, and blocks of a
+    /// retired layout stay allocated for it after the layout's validity. It
+    /// must not be less than the `max_write_request_age_ms` of any `DiskIO`
+    /// of the cluster; a larger value only seals and frees later.
+    #[serde(default = "default_max_write_request_age_ms")]
+    pub max_write_request_age_ms: u64,
 }
 
 const fn default_layout_validity_ms() -> u64 {
@@ -646,8 +646,8 @@ const fn default_writer_liveness_ms() -> u64 {
     crate::lifecycle::DEFAULT_WRITER_LIVENESS_MS
 }
 
-const fn default_finalize_write_age_ms() -> u64 {
-    crate::finalize::DEFAULT_FINALIZE_WRITE_AGE_MS
+const fn default_max_write_request_age_ms() -> u64 {
+    crate::lifecycle::DEFAULT_WRITE_REQUEST_AGE_MS
 }
 
 impl Default for LifecycleConfig {
@@ -658,7 +658,7 @@ impl Default for LifecycleConfig {
             lock_hold_warn_threshold_ms: 1000,
             layout_validity_ms: default_layout_validity_ms(),
             writer_liveness_ms: default_writer_liveness_ms(),
-            finalize_write_age_ms: default_finalize_write_age_ms(),
+            max_write_request_age_ms: default_max_write_request_age_ms(),
         }
     }
 }
@@ -680,8 +680,8 @@ impl LifecycleConfig {
                 crate::lifecycle::MIN_WRITER_LIVENESS_MS
             ));
         }
-        if self.finalize_write_age_ms == 0 {
-            return Err("lifecycle.finalize_write_age_ms must be > 0".into());
+        if self.max_write_request_age_ms == 0 {
+            return Err("lifecycle.max_write_request_age_ms must be > 0".into());
         }
         Ok(())
     }

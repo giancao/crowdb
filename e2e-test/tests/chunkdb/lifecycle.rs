@@ -41,7 +41,10 @@ async fn allocate_seal_delete_preserves_physical_placement_and_free_facts() {
     assert_eq!(sealed.acknowledged_cursor, 100 * 1024 - 17);
     assert_eq!(sealed.strips.len(), 1);
     assert_eq!(sealed.capacity, 1024);
-    assert!(sealed.cleanup_intents.is_empty());
+    // The two strips the seal trimmed wait for their reuse time.
+    assert_eq!(sealed.cleanup_intents.len(), 1);
+    let trimmed = sealed.cleanup_intents[0].retired_segments.clone();
+    assert_eq!(trimmed.len(), 6);
     let segments = match sealed.strips[0].strip.as_ref().unwrap() {
         Strip::MirrorStrip(mirror) => &mirror.segments,
         Strip::EcStrip(_) => panic!("expected mirror placement"),
@@ -54,7 +57,13 @@ async fn allocate_seal_delete_preserves_physical_placement_and_free_facts() {
         .unwrap();
     assert_eq!(deleted.state, ChunkState::Deleted as i32);
     assert!(deleted.strips.is_empty());
+    assert_eq!(deleted.cleanup_intents.len(), 2);
+    assert_eq!(&deleted.cleanup_intents[1].retired_segments, segments);
+    // The running ChunkDB frees both once the reuse time has passed: the
+    // layout validity and the write age of the fixture, seven seconds.
+    wait_cleaned(&client, id).await;
     assert_free_facts(segments).await;
+    assert_free_facts(&trimmed).await;
     let again = client
         .delete_chunk(DeleteChunkRequest { chunk_id: Some(id) })
         .await
@@ -186,6 +195,28 @@ async fn verify_range_notification(client: &ChunkdbClient) {
         .chunk
         .unwrap();
     assert_eq!(retired.state, ChunkState::Deleted as i32);
+}
+
+/// Waits until the cleanup task of the chunk has finished every cleanup
+/// intent, without a restart or another request that changes the chunk.
+async fn wait_cleaned(client: &ChunkdbClient, id: crowdb_protocol::common::ChunkId) -> Chunk {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let chunk = client
+            .query_chunk(QueryChunkRequest { chunk_id: Some(id) })
+            .await
+            .unwrap()
+            .chunk
+            .unwrap();
+        if chunk.cleanup_intents.is_empty() {
+            return chunk;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the retired segments were not freed: {chunk:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
 }
 
 async fn assert_free_facts(segments: &[crowdb_protocol::diskdb::rpc::Segment]) {

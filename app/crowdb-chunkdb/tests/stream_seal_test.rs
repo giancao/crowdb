@@ -134,7 +134,14 @@ async fn exact_seal_resumes_cleanup_after_block_owner_discovery_failure() {
     let cluster = KvCluster::start_pinned().await;
     seed_hardware(&cluster.make_hardware_client()).await;
     let _diskdb = DiskdbServer::start(&cluster).await;
-    let harness = ChunkdbHarness::start(&cluster).await;
+    // No reuse delay: the strips the seal trims are due at once, so the seal
+    // itself comes to free them.
+    let harness = ChunkdbHarness::start_with_reuse_delays(
+        &cluster,
+        std::time::Duration::ZERO,
+        std::time::Duration::ZERO,
+    )
+    .await;
     let chunk = harness
         .handler
         .allocate_chunk_owned(
