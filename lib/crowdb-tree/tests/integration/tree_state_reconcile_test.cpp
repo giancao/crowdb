@@ -34,7 +34,9 @@ TEST(TreeStateReconciliation, SparseColdMappingYieldsAndSkipsUnallocatedSubtrees
 {
     auto                    state = sparse_state();
     TreeStateReconciliation audit(state);
-    for (size_t steps = 0; steps < 1024 && !audit.complete(); ++steps) {
+    // The far page id sits under ten directory levels; a walk of one slot a
+    // step passes about fifteen hundred empty slots to reach it.
+    for (size_t steps = 0; steps < 4096 && !audit.complete(); ++steps) {
         const auto before = audit.visited_pages();
         const auto status = audit.step(1);
         ASSERT_TRUE(status.ok()) << status.to_string();
@@ -54,7 +56,7 @@ TEST(TreeStateReconciliation, AggregateCorruptionAndInvalidWorkBoundAreReported)
     EXPECT_EQ(audit.step(0).code(), Code::kInvalidArgument);
     EXPECT_FALSE(audit.complete());
     Status status;
-    for (size_t i = 0; i < 1024 && !audit.complete(); ++i) {
+    for (size_t i = 0; i < 4096 && !audit.complete(); ++i) {
         status = audit.step(1);
     }
     ASSERT_TRUE(audit.complete());

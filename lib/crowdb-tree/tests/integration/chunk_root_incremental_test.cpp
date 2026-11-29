@@ -50,6 +50,33 @@ std::shared_ptr<CapturedDurablePages> inherit(test_chunk::TestRootPageStore &tes
     pages->next_page_id  = source.next_page_id;
     return pages;
 }
+
+// Adds the page ids [first, last] that a later flush allocated.
+void append(CapturedDurablePages &pages, const CapturedDurablePages &source, uint64_t first, uint64_t last)
+{
+    for (auto pid = first; pid <= last; ++pid) {
+        pages.frames.insert_or_assign(pid, source.frames.at(pid));
+    }
+    pages.next_page_id = last + 1;
+}
+
+// How many entries the mapping segment at `ordinal` of `root` holds on storage.
+uint64_t stored_entries(test_chunk::TestRootPageStore &test, const ChunkRootManifest &root, size_t ordinal)
+{
+    detail::ChunkStageId pin;
+    detail::ChunkId      unused;
+    EXPECT_TRUE(test.ids->next(PagePurpose::kPageIndex, &pin, &unused).ok());
+    std::shared_ptr<const ChunkPageBlock> pack;
+    EXPECT_TRUE(
+        pin_chunk_page_block(test.domain, root.indexes[ordinal].pack, pin, test.credits.credits.reservation(), &pack)
+            .ok());
+    std::vector<uint8_t> bytes(pack->pack.length);
+    EXPECT_TRUE(read_chunk_page_block(*pack, bytes, test.credits.credits.reservation()).ok());
+    uint64_t count  = 0;
+    size_t   offset = 0;
+    EXPECT_TRUE(decode_chunk_mapping_segment_header(bytes, root.identity, ordinal, &count, &offset).ok());
+    return count;
+}
 } // namespace
 
 TEST(ChunkRootIncremental, TwoUpdatesInOneSegmentWriteItOnceAndReuseOtherSegments)
@@ -168,5 +195,77 @@ TEST(ChunkRootIncremental, OwnerTakeoverCommitsANewRootWhileReusingOldEpochPacks
     EXPECT_EQ(test.transport->writes, writes);
     EXPECT_EQ(takeover->manifest()->indexes[0].pack.stage, prior->indexes[0].pack.stage);
     EXPECT_EQ(test.catalog->begin_calls, 2U);
+}
+
+TEST(ChunkRootIncremental, PageIdsAllocatedLaterFillTheLastSegmentBeforeANewOneStarts)
+{
+    test_chunk::TestRootPageStore test(1024);
+    const auto                    source   = test.pages(140);
+    const auto                    original = test.pages(129);
+    const auto                    prior    = finish(test.commit(original))->manifest();
+    ASSERT_TRUE(prior);
+    ASSERT_EQ(prior->indexes.size(), 3U);
+    ASSERT_EQ(prior->indexes[2].frame_count, 1U);
+    auto pages = inherit(test, *original);
+    append(*pages, *source, 129, 139);
+    const auto operation = next(test, pages, original, prior);
+    ASSERT_TRUE(operation);
+    const auto root = operation->manifest();
+    ASSERT_TRUE(root);
+    // The eleven new page ids joined the segment that held one entry.
+    ASSERT_EQ(root->indexes.size(), 3U);
+    EXPECT_EQ(root->indexes[2].first_page, 128U);
+    EXPECT_EQ(root->indexes[2].last_page, 139U);
+    EXPECT_EQ(root->indexes[2].frame_count, 12U);
+    EXPECT_EQ(stored_entries(test, *root, 2), 12U);
+    EXPECT_NE(root->indexes[2].pack.stage, prior->indexes[2].pack.stage);
+    // The full segments before it are the previous root's own.
+    EXPECT_EQ(root->indexes[0].pack.stage, prior->indexes[0].pack.stage);
+    EXPECT_EQ(root->indexes[1].pack.stage, prior->indexes[1].pack.stage);
+    // The previous root keeps its own last segment.
+    EXPECT_EQ(prior->indexes[2].last_page, 128U);
+    EXPECT_EQ(stored_entries(test, *prior, 2), 1U);
+}
+
+TEST(ChunkRootIncremental, AFullLastSegmentIsReusedAndLaterPageIdsKeepFillingTheOneAfterIt)
+{
+    test_chunk::TestRootPageStore test(1024);
+    const auto                    source   = test.pages(133);
+    const auto                    original = test.pages(128);
+    const auto                    prior    = finish(test.commit(original))->manifest();
+    ASSERT_EQ(prior->indexes.size(), 2U);
+    auto second = inherit(test, *original);
+    append(*second, *source, 128, 130);
+    const auto grown = next(test, second, original, prior)->manifest();
+    ASSERT_EQ(grown->indexes.size(), 3U);
+    EXPECT_EQ(grown->indexes[1].pack.stage, prior->indexes[1].pack.stage);
+    EXPECT_EQ(grown->indexes[2].first_page, 128U);
+    EXPECT_EQ(grown->indexes[2].frame_count, 3U);
+    auto third = inherit(test, *second);
+    append(*third, *source, 131, 132);
+    const auto again = next(test, third, second, grown)->manifest();
+    // Two commits allocated pages; they share one segment.
+    ASSERT_EQ(again->indexes.size(), 3U);
+    EXPECT_EQ(again->indexes[2].last_page, 132U);
+    EXPECT_EQ(again->indexes[2].frame_count, 5U);
+    EXPECT_EQ(stored_entries(test, *again, 2), 5U);
+}
+
+TEST(ChunkRootIncremental, PageIdsBeyondTheCapacityOfTheLastSegmentStartANewOne)
+{
+    test_chunk::TestRootPageStore test(1024);
+    const auto                    source   = test.pages(134);
+    const auto                    original = test.pages(124);
+    const auto                    prior    = finish(test.commit(original))->manifest();
+    ASSERT_EQ(prior->indexes.size(), 2U);
+    ASSERT_EQ(prior->indexes[1].frame_count, 60U);
+    auto pages = inherit(test, *original);
+    append(*pages, *source, 124, 133);
+    const auto root = next(test, pages, original, prior)->manifest();
+    ASSERT_EQ(root->indexes.size(), 3U);
+    EXPECT_EQ(root->indexes[1].last_page, 127U);
+    EXPECT_EQ(root->indexes[1].frame_count, kChunkMappingSegmentEntryLimit);
+    EXPECT_EQ(root->indexes[2].first_page, 128U);
+    EXPECT_EQ(root->indexes[2].frame_count, 6U);
 }
 } // namespace crowdb::tree

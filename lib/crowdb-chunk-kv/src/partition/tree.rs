@@ -13,6 +13,15 @@ use crowdb_tree_ffi::{AsyncCrowdbtree, GetOutcome, ScanDirection, ScanOptions};
 
 use crate::{ChunkKvError, MutationOperation, Result, ScanEntry, ValueRevision};
 
+/// Progress of one finite tree-storage collection pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StorageCollection {
+    /// Another pass may find more work.
+    pub more: bool,
+    /// Roots the root catalog retired when the pass asked, before it swept.
+    pub roots_retired: u64,
+}
+
 #[async_trait]
 pub trait PartitionTree: Send + Sync {
     fn as_any(&self) -> &dyn Any;
@@ -213,13 +222,14 @@ pub trait PartitionTree: Send + Sync {
     async fn unpin_generation(&self, _transition: crate::TransitionId) -> Result<()> {
         Ok(())
     }
-    /// Continue one finite physical tree-storage collection pass, without
-    /// advancing root or WAL retention. Page stores without staging have no work here.
+    /// Continue one finite physical tree-storage collection pass. The pass
+    /// asks the root catalog to retire old roots before it sweeps; it does not
+    /// advance WAL retention. Page stores without staging have no work here.
     ///
     /// # Errors
     /// Returns a catalog authority or page store maintenance failure.
-    async fn collect_storage(&self) -> Result<bool> {
-        Ok(false)
+    async fn collect_storage(&self) -> Result<StorageCollection> {
+        Ok(StorageCollection::default())
     }
 
     /// Materializes one bounded pass of storage inherited from another tree.
@@ -650,16 +660,19 @@ impl PartitionTree for CrowdbPartitionTree {
             .map_err(map_tree_read_error)
     }
 
-    async fn collect_storage(&self) -> Result<bool> {
+    async fn collect_storage(&self) -> Result<StorageCollection> {
         let tree = crowdb_tree_ffi::AsyncCrowdbtree::from_handle(std::sync::Arc::clone(&self.tree));
         let report = match tree.collect_chunk_storage().await {
             Ok(report) => report,
             // Page stores other than page chunk stores have no Chunk storage to collect.
-            Err(crowdb_tree_ffi::CtError::NotSupported) => return Ok(false),
+            Err(crowdb_tree_ffi::CtError::NotSupported) => return Ok(StorageCollection::default()),
             Err(error) => return Err(map_tree_read_error(error)),
         };
         report.status.map_err(map_tree_read_error)?;
-        Ok(report.more)
+        Ok(StorageCollection {
+            more: report.more,
+            roots_retired: report.roots_retired,
+        })
     }
 
     fn last_applied_seq(&self) -> u64 {

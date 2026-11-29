@@ -112,7 +112,6 @@ void encode_root_record(const RootRecord &root, std::span<uint8_t, kRootRecordBy
     if (root.root_summary) {
         encode_index_summary(p + 92, 1, *root.root_summary);
     }
-    put(p + 128, root.min_page_id);
 }
 
 bool decode_root_record(std::span<const uint8_t, kRootRecordBytes> input, RootRecord *out)
@@ -139,7 +138,6 @@ bool decode_root_record(std::span<const uint8_t, kRootRecordBytes> input, RootRe
     out->summaries_crc     = get<uint32_t>(p + 84);
     out->segment_slots     = get<uint32_t>(p + 88);
     out->root_summary      = has_root_summary != 0 ? std::optional(root_summary) : std::nullopt;
-    out->min_page_id       = get<uint64_t>(p + 128);
     return out->snapshot_seq != 0;
 }
 

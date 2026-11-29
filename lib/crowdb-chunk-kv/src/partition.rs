@@ -34,6 +34,7 @@ use replay::{replay_suffix, validate_replay_record, ReplayState};
 pub use split::{PreparedSplit, PreparedSplitWriter, SplitHandoffStore, SplitWriterTarget};
 pub use tree::{
     CrowdbPartitionTree, InstalledSplit, PartitionTree, PreparedSplitOverlay, SplitOverlayLimits,
+    StorageCollection,
 };
 use worker_sender::WorkerSender;
 

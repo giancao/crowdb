@@ -12,8 +12,7 @@ bool valid_identity(const ChunkRootIdentity &id, uint64_t frames)
 {
     return id.tree != 0 && id.root_generation != 0 && id.owner_epoch != 0 && id.snapshot_sequence != 0 &&
            id.page_generation != 0 && id.gc_floor <= id.coverage && id.next_page_id <= MappingTable::kPageLimit &&
-           ((frames == 0 && id.root_page_id == kInvalidPageId && id.min_page_id == kInvalidPageId) ||
-            (frames != 0 && id.root_page_id < id.next_page_id && id.min_page_id <= id.root_page_id));
+           ((frames == 0 && id.root_page_id == kInvalidPageId) || (frames != 0 && id.root_page_id < id.next_page_id));
 }
 
 bool valid_indexes(const ChunkRootManifest &root)
@@ -31,9 +30,7 @@ bool valid_indexes(const ChunkRootManifest &root)
         count += entry.frame_count;
         previous = entry.last_page;
     }
-    // The directory is ordered, so its first entry starts at the lowest frame.
     return count == root.frame_count &&
-           (root.indexes.empty() || root.identity.min_page_id <= root.indexes.front().first_page) &&
            (!root.summaries || (chunk_codec::valid_pack(*root.summaries, PagePurpose::kPageIndex) &&
                                 root.summaries->length % snapshot::kIndexSummaryRecordBytes == 0 &&
                                 root.summaries->length / snapshot::kIndexSummaryRecordBytes < root.frame_count)) &&
@@ -85,7 +82,6 @@ try {
         pack(bytes.subspan(160, 72), *root.summaries);
     }
     put(bytes, kRootCommitTimeWord, id.commit_time_ms);
-    put(bytes, kRootMinPageIdWord, id.min_page_id);
     size_t offset = kChunkRootHeaderBytes;
     for (const auto &entry : root.indexes) {
         auto encoded = bytes.subspan(offset, kChunkRootEntryBytes);
@@ -128,7 +124,6 @@ try {
                                .gc_floor          = word(bytes, 8),
                                .root_page_id      = word(bytes, 9),
                                .next_page_id      = word(bytes, 10),
-                               .min_page_id       = word(bytes, kRootMinPageIdWord),
                                .wal_replay_offset = word(bytes, 11),
                                .commit_time_ms    = word(bytes, kRootCommitTimeWord)};
     out->frame_count        = word(bytes, 12);

@@ -137,7 +137,8 @@ bool SnapshotChanges::same_root(const SnapshotChanges &other) const noexcept
 
 size_t SnapshotChanges::change_allocation_bound() noexcept
 {
-    return detail::shared_allocation_bound<Leaf>() + (30 * detail::shared_allocation_bound<Branch>());
+    // One branch for each of the 64 bits of a page id at most.
+    return detail::shared_allocation_bound<Leaf>() + (64 * detail::shared_allocation_bound<Branch>());
 }
 
 std::optional<size_t> SnapshotChanges::initial_allocation_bound(size_t pages) noexcept

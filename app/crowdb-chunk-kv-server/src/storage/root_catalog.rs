@@ -344,6 +344,14 @@ impl RootCatalogStore for KvRootCatalogStore {
     ) -> crowdb_tree_ffi::chunk::CatalogFuture<'_, u64> {
         Box::pin(async move { Ok(self.reclaim_generations_async(tree_id, generation).await) })
     }
+    fn list_generations_async(
+        &self,
+        tree_id: u64,
+        after: u64,
+        limit: u32,
+    ) -> crowdb_tree_ffi::chunk::CatalogFuture<'_, Vec<u64>> {
+        Box::pin(self.list_generations(tree_id, after, limit))
+    }
     fn pin_generation(
         &self,
         _tree_id: u64,

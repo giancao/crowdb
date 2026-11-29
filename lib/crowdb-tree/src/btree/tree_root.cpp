@@ -236,7 +236,15 @@ void PublicationCoordinator::complete(PublicationRequest *request) noexcept
     TreeMetricsOperation commit_metrics(work_metrics_, TreeStage::PublishCommit, started_at);
     PublicationResult    result;
     try {
-        result = request->reconciliation ? reconcile(*request) : commit(request->transaction);
+        if (request->reconciliation) {
+            result = reconcile(*request);
+        }
+        else if (request->retained) {
+            result = retained(*request);
+        }
+        else {
+            result = commit(request->transaction);
+        }
     }
     catch (const std::bad_alloc &) {
         result.status = Status::resource_exhausted();

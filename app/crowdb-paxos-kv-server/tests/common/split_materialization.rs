@@ -117,6 +117,94 @@ async fn uncommitted_split_still_requires_both_published_assignments() {
     assert_eq!(current_catalog(&fixture.control).await.0, fixture.head);
 }
 
+/// The catalog commit does not finish a split: the child still reads through
+/// its parent until the catalog clears the split's markers. An owner whose
+/// heartbeat stopped therefore keeps both partitions, and its restart goes on
+/// with the split. Once the markers are gone the same stale owner loses a
+/// partition to a healthy instance.
+#[tokio::test]
+async fn a_stale_owner_keeps_both_sides_of_a_split_until_its_markers_are_cleared() {
+    let (control, split) = assert_chunk_kv_split_plan(2, u64::MAX).await;
+    let committed: SplitTransition = get_json(
+        &control,
+        &ChunkKvSplitKey {
+            transition_id: split.transition_id,
+        }
+        .to_path(),
+    )
+    .await;
+    assert_eq!(committed.phase, SplitPhase::CatalogCommitted);
+    let (head, page) = current_catalog(&control).await;
+    assert_eq!(page.entries.len(), 2);
+    for entry in &page.entries {
+        assert_eq!(entry.transition_id, Some(split.transition_id));
+        assert_eq!(entry.owner.instance_id, 1);
+    }
+    assert!(page.entries[1].artifact.tail_overlay.is_some());
+
+    // The owner's last heartbeat is far beyond the dead threshold and it holds
+    // no process lease; instance 2 is healthy and hosts nothing.
+    let mut stale = test_process::TestProcessLease::idle_instance(1, &page.entries[0].owner.rpc_endpoint);
+    stale.last_heartbeat_ms = 1;
+    replace_json(
+        &control,
+        InstanceKey {
+            service: "chunk-kv".into(),
+            instance_id: 1,
+        }
+        .to_path(),
+        &stale,
+    )
+    .await;
+    replace_json(
+        &control,
+        InstanceKey {
+            service: "chunk-kv".into(),
+            instance_id: 2,
+        }
+        .to_path(),
+        &test_process::TestProcessLease::idle_instance(2, "127.0.0.1:17002"),
+    )
+    .await;
+
+    tick(&control).await.unwrap();
+    tick(&control).await.unwrap();
+    assert_eq!(planned_transfers(&control).await, Vec::new());
+    assert_eq!(current_catalog(&control).await.0, head);
+
+    // The catalog releases the split: no marker and no overlay remain.
+    let mut released = TestMaterialization {
+        control,
+        split,
+        head,
+        page,
+    };
+    for entry in &mut released.page.entries {
+        entry.transition_id = None;
+        entry.artifact.tail_overlay = None;
+    }
+    released.publish_page().await;
+    tick(&released.control).await.unwrap();
+    let planned = planned_transfers(&released.control).await;
+    assert_eq!(planned.len(), 1);
+    assert_eq!(planned[0].source.instance_id, 1);
+    assert_eq!(planned[0].target.instance_id, 2);
+    assert!(matches!(
+        planned[0].release_proof,
+        Some(AuthorityReleaseProof::LeaseExpired { .. })
+    ));
+}
+
+async fn planned_transfers(control: &Group0ControlPlane) -> Vec<TransferTransition> {
+    control
+        .scan_all_prefix(Bytes::from(ChunkKvTransferKey::text_prefix_all()), 16)
+        .await
+        .unwrap()
+        .iter()
+        .map(|item| serde_json::from_slice(&item.value).unwrap())
+        .collect()
+}
+
 impl TestMaterialization {
     async fn transferred_parent() -> Self {
         let (control, split) = assert_chunk_kv_split_plan(2, u64::MAX).await;

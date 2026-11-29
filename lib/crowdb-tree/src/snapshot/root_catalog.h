@@ -13,11 +13,11 @@ namespace crowdb::tree::snapshot
 {
 constexpr uint32_t kCommitRecordMagic        = 0x52435443; // 'CTCR' little-endian
 constexpr uint32_t kRootCatalogMagic         = 0x54525443; // 'CTRT' little-endian
-constexpr uint32_t kFormatVersion            = 7;
+constexpr uint32_t kFormatVersion            = 8;
 constexpr uint64_t kCommitRecordSlotBytes    = 4096;
 constexpr size_t   kCommitRecordContentBytes = 32;
 constexpr size_t   kRootCatalogHeaderBytes   = 8;
-constexpr size_t   kRootRecordBytes          = 136;
+constexpr size_t   kRootRecordBytes          = 128;
 
 // One of the two alternating slots that holds the commit record of a sequence.
 constexpr uint64_t commit_record_slot(uint64_t commit_seq)
@@ -45,7 +45,6 @@ struct RootRecord
     uint64_t                    root_page_id      = 0;
     uint64_t                    last_applied_slot = 0;
     uint64_t                    next_page_id      = 0;
-    uint64_t                    min_page_id       = 0; // lowest PID of its frames, kInvalidPageId without frames
     uint64_t                    commit_time_ms    = 0; // committer's wall clock
     uint32_t                    segment_slots     = 0; // kMappingSegmentSize at persist time (format guard)
     uint64_t                    segdir_addr       = 0;

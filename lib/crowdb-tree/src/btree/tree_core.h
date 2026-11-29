@@ -27,6 +27,8 @@ struct LocalPageStoreState;
 class CheckpointPageStore;
 class CheckpointOperation;
 class ChunkCollectionOperation;
+class CollectionRound;
+struct CollectionRoundRoots;
 class LocalCompactionOperation;
 struct LocalCompactionOptions;
 class TreeApplyOperation;
@@ -85,6 +87,11 @@ class TreeCore : public std::enable_shared_from_this<TreeCore>
     // Prepare owns only input bytes and credit; arm fences its generation before
     // proposal.
     Status prepare_chunk_collection(std::shared_ptr<ChunkCollectionOperation> *out);
+    // One round of the independent collection on a Chunk page store. `mark`
+    // runs with the round's roots held; an empty one makes the round only
+    // retire, list and release.
+    Status prepare_collection_round(detail::InlineFunction<void(const CollectionRoundRoots &, AsyncCompletion)> mark,
+                                    std::shared_ptr<CollectionRound>                                           *out);
     Status prepare_apply(size_t count, const detail::InlineFunction<CoreWriteInput(size_t)> &read,
                          detail::BudgetClass category, size_t retained_metadata_bytes,
                          std::shared_ptr<TreeApplyOperation> *out, const ExternalValue *external = nullptr,

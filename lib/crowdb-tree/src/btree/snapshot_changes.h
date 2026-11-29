@@ -74,7 +74,7 @@ class SnapshotChanges
     using Owner = std::shared_ptr<const Node>;
 
   public:
-    static constexpr uint64_t                  kPageLimit = uint64_t{1} << 30;
+    static constexpr uint64_t                  kPageLimit = kInvalidPageId;
     [[nodiscard]] SnapshotChanges              replace(SnapshotPageChange                       change,
                                                        const std::shared_ptr<AllocationBudget> &metadata = {}) const;
     [[nodiscard]] const SnapshotPageChange    *get(uint64_t pid) const noexcept;

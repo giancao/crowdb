@@ -287,7 +287,6 @@ TEST(SnapshotMetadataDecode, RootRecordRoundTripsEveryField)
         .root_page_id      = 2,
         .last_applied_slot = 99,
         .next_page_id      = 9,
-        .min_page_id       = 1,
         .commit_time_ms    = 1'700'000'000'123,
         .segment_slots     = 1024,
         .segdir_addr       = 8192,
@@ -308,7 +307,6 @@ TEST(SnapshotMetadataDecode, RootRecordRoundTripsEveryField)
     EXPECT_EQ(output.root_page_id, 2U);
     EXPECT_EQ(output.last_applied_slot, 99U);
     EXPECT_EQ(output.next_page_id, 9U);
-    EXPECT_EQ(output.min_page_id, 1U);
     EXPECT_EQ(output.commit_time_ms, 1'700'000'000'123U);
     EXPECT_EQ(output.segment_slots, 1024U);
     EXPECT_EQ(output.segdir_addr, 8192U);
@@ -322,11 +320,9 @@ TEST(SnapshotMetadataDecode, RootRecordRoundTripsEveryField)
     EXPECT_EQ(output.summaries_crc, 77U);
     auto absent         = root;
     absent.root_summary = std::nullopt;
-    absent.min_page_id  = kInvalidPageId;
     encode_root_record(absent, bytes);
     ASSERT_TRUE(decode_root_record(bytes, &output));
     EXPECT_FALSE(output.root_summary);
-    EXPECT_EQ(output.min_page_id, kInvalidPageId);
     // Sequence zero and a set reserved field are not a root record.
     bytes[124] = 1;
     EXPECT_FALSE(decode_root_record(bytes, &output));

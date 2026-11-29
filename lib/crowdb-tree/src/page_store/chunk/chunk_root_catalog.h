@@ -11,6 +11,7 @@
 #include "crowdb-tree/c_api.h"
 #include "crowdb-tree/chunk_protection_async_c_api.h"
 #include "crowdb-tree/chunk_protection_c_api.h"
+#include "crowdb-tree/chunk_retention_async_c_api.h"
 #include "crowdb-tree/chunk_stage_async_c_api.h"
 #include "crowdb-tree/chunk_stage_c_api.h"
 #include "crowdb-tree/page_store/async_page_store.h"
@@ -123,6 +124,41 @@ class RootCatalog : public std::enable_shared_from_this<RootCatalog>
         return 0;
     }
 
+    // Asks the host to retire the roots below a generation that its policy
+    // lets go; `*retired` receives how many went.
+    virtual void submit_reclaim_before(uint64_t tree, uint64_t generation, uint64_t *retired,
+                                       AsyncCompletion completion)
+    {
+        if (retired == nullptr) {
+            completion.complete(Status::invalid_argument());
+            return;
+        }
+        *retired = reclaim_before(tree, generation);
+        completion.complete(Status::Ok());
+    }
+
+    // Lists the generations whose root the host still retains, ascending:
+    // those above `after`, at most `limit`. Fewer than `limit` ends the list.
+    virtual void submit_list_generations(uint64_t /*tree*/, uint64_t /*after*/, uint32_t /*limit*/,
+                                         std::vector<uint64_t> * /*out*/, AsyncCompletion completion) const
+    {
+        completion.complete(Status::not_supported());
+    }
+
+    // Pins a generation under an identity without entering the synchronous
+    // callback when the host offers that; unpin releases the identity.
+    virtual void submit_pin_generation(uint64_t tree, uint64_t transition_high, uint64_t transition_low,
+                                       uint64_t generation, AsyncCompletion completion)
+    {
+        completion.complete(pin_generation(tree, transition_high, transition_low, generation));
+    }
+
+    virtual void submit_unpin_generation(uint64_t tree, uint64_t transition_high, uint64_t transition_low,
+                                         AsyncCompletion completion)
+    {
+        completion.complete(unpin_generation(tree, transition_high, transition_low));
+    }
+
   private:
     std::atomic<bool> runtime_writer_claimed_{false};
 };
@@ -204,6 +240,16 @@ class CallbackRootCatalog final : public RootCatalog, public ChunkProtectionCata
     void submit_prune_pins(uint64_t tree, ChunkStageId stage, std::optional<ChunkStageId> after, uint32_t limit,
                            ChunkPinProgress *out, AsyncCompletion done) override;
 
+    Status bind_async_retention(const ct_root_catalog_retention_async_callbacks &callbacks);
+    void   submit_reclaim_before(uint64_t tree, uint64_t generation, uint64_t *retired,
+                                 AsyncCompletion completion) override;
+    void   submit_list_generations(uint64_t tree, uint64_t after, uint32_t limit, std::vector<uint64_t> *out,
+                                   AsyncCompletion completion) const override;
+    void   submit_pin_generation(uint64_t tree, uint64_t transition_high, uint64_t transition_low, uint64_t generation,
+                                 AsyncCompletion completion) override;
+    void   submit_unpin_generation(uint64_t tree, uint64_t transition_high, uint64_t transition_low,
+                                   AsyncCompletion completion) override;
+
     ~CallbackRootCatalog() override;
 
     uint64_t reclaim_before(uint64_t tree_id, uint64_t generation) override;
@@ -217,6 +263,7 @@ class CallbackRootCatalog final : public RootCatalog, public ChunkProtectionCata
     ct_root_catalog_protection_async_callbacks async_protection_{};
     ct_root_catalog_staging_callbacks          staging_{};
     ct_root_catalog_staging_async_callbacks    async_staging_{};
+    ct_root_catalog_retention_async_callbacks  async_retention_{};
     ct_root_catalog_callbacks                  callbacks_;
     void                                      *context_;
 };

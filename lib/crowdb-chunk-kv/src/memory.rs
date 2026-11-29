@@ -123,7 +123,7 @@ impl MemoryPartitionTree {
 
 #[async_trait]
 impl PartitionTree for MemoryPartitionTree {
-    async fn collect_storage(&self) -> Result<bool> {
+    async fn collect_storage(&self) -> Result<crate::StorageCollection> {
         self.collection_calls.fetch_add(1, Ordering::AcqRel);
         if self.fail_collection.load(Ordering::Acquire) {
             return Err(crate::ChunkKvError::MaintenanceDegraded(
@@ -136,7 +136,10 @@ impl PartitionTree for MemoryPartitionTree {
                 Some(value.saturating_sub(1))
             })
             .expect("collection update always succeeds");
-        Ok(previous > 1)
+        Ok(crate::StorageCollection {
+            more: previous > 1,
+            roots_retired: 0,
+        })
     }
 
     fn as_any(&self) -> &dyn std::any::Any {

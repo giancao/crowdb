@@ -5,6 +5,21 @@
 
 namespace crowdb::tree
 {
+uint64_t ChunkRootCommit::segment_end(const ChunkMappingSegmentRef *previous, uint64_t first) const noexcept
+{
+    if (previous == nullptr) {
+        return UINT64_MAX;
+    }
+    if (first < previous->first_page) {
+        return previous->first_page - 1;
+    }
+    // A segment keeps the range it had, so one whose entries did not change is
+    // reused. The last segment has no upper end: page ids allocated since the
+    // previous root fill it before a new segment starts. Without this every
+    // commit that allocates a page would add a segment that never fills.
+    return previous == &previous_->indexes.back() ? UINT64_MAX : previous->last_page;
+}
+
 bool ChunkRootCommit::unchanged(std::span<const DurableCapturedFrame *const> frames,
                                 const ChunkMappingSegmentRef                &index) const
 {

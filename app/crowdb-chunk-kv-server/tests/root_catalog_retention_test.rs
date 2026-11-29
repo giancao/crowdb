@@ -49,12 +49,14 @@ fn now_ms() -> u64 {
 /// An empty root manifest of the current format: only the fields the commit
 /// time reader checks are set.
 fn manifest(commit_time_ms: u64) -> Vec<u8> {
-    let mut bytes = vec![0_u8; 252];
+    // A header of 240 bytes, format 5, the commit time in its last word,
+    // then the checksum.
+    let mut bytes = vec![0_u8; 244];
     bytes[..8].copy_from_slice(&0x3354_4F4F_524B_4843_u64.to_le_bytes());
-    bytes[8..16].copy_from_slice(&4_u64.to_le_bytes());
+    bytes[8..16].copy_from_slice(&5_u64.to_le_bytes());
     bytes[232..240].copy_from_slice(&commit_time_ms.to_le_bytes());
-    let crc = crowdb_tree_ffi::crc32c(&bytes[..248]);
-    bytes[248..].copy_from_slice(&crc.to_le_bytes());
+    let crc = crowdb_tree_ffi::crc32c(&bytes[..240]);
+    bytes[240..].copy_from_slice(&crc.to_le_bytes());
     bytes
 }
 
@@ -183,4 +185,140 @@ async fn zero_duration_leaves_the_count_and_the_callers_watermark() {
     let single = open(&metadata, 1, 0).await;
     assert_eq!(single.reclaim_before_async(42, 8).await.unwrap(), 3);
     assert_eq!(retained(&single, 8).await, vec![8]);
+}
+
+/// A collection asks the catalog which roots it still keeps. The answer is
+/// the generations from the reclaim floor to the current one, in order and
+/// in pages.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lists_the_generations_it_still_keeps_in_order_and_in_pages() {
+    let metadata = metadata::TestMetadata::start().await;
+    let store = open(&metadata, 3, 0).await;
+    assert_eq!(
+        store.list_generations_async(42, 0, 16).await.unwrap(),
+        Vec::<u64>::new()
+    );
+    publish(&store, &[now_ms(); 8]).await;
+    assert_eq!(
+        store.list_generations_async(42, 0, 16).await.unwrap(),
+        (1..=8).collect::<Vec<u64>>()
+    );
+
+    assert_eq!(store.reclaim_before_async(42, 8).await.unwrap(), 5);
+    assert_eq!(
+        store.list_generations_async(42, 0, 16).await.unwrap(),
+        vec![6, 7, 8]
+    );
+    assert_eq!(retained(&store, 8).await, vec![6, 7, 8]);
+    // Pages: a full page may have more behind it, a short one ends the list.
+    assert_eq!(store.list_generations_async(42, 0, 2).await.unwrap(), vec![6, 7]);
+    assert_eq!(store.list_generations_async(42, 7, 2).await.unwrap(), vec![8]);
+    assert_eq!(
+        store.list_generations_async(42, 8, 2).await.unwrap(),
+        Vec::<u64>::new()
+    );
+    // A cursor below the floor starts at the floor.
+    assert_eq!(
+        store.list_generations_async(42, 2, 16).await.unwrap(),
+        vec![6, 7, 8]
+    );
+}
+
+/// A pinned generation stops the reclamation below it, so it and everything
+/// above it stay listed until the pin goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pinned_generation_stays_listed_until_its_pin_is_released() {
+    let metadata = metadata::TestMetadata::start().await;
+    let store = open(&metadata, 3, 0).await;
+    publish(&store, &[now_ms(); 8]).await;
+    store.pin_generation_async(42, 7, 9, 3).await.unwrap();
+
+    assert_eq!(store.reclaim_before_async(42, 8).await.unwrap(), 2);
+    assert_eq!(
+        store.list_generations_async(42, 0, 16).await.unwrap(),
+        vec![3, 4, 5, 6, 7, 8]
+    );
+
+    store.unpin_generation_async(42, 7, 9).await.unwrap();
+    assert_eq!(store.reclaim_before_async(42, 8).await.unwrap(), 3);
+    assert_eq!(
+        store.list_generations_async(42, 0, 16).await.unwrap(),
+        vec![6, 7, 8]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn listing_rejects_another_tree_and_an_empty_page() {
+    let metadata = metadata::TestMetadata::start().await;
+    let store = open(&metadata, 3, 0).await;
+    publish(&store, &[now_ms(); 2]).await;
+    assert_eq!(
+        store.list_generations_async(43, 0, 16).await,
+        Err(crowdb_tree_ffi::CtError::InvalidArgument)
+    );
+    assert_eq!(
+        store.list_generations_async(42, 0, 0).await,
+        Err(crowdb_tree_ffi::CtError::InvalidArgument)
+    );
+}
+
+/// A collection round through the native catalog on the real store: it
+/// retires what the policy lets go, lists the rest and pins the oldest, and
+/// that pin keeps later reclamation off everything the round listed until
+/// the round ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_round_pins_what_it_listed_until_it_ends() {
+    let metadata = metadata::TestMetadata::start().await;
+    let store = open(&metadata, 3, 0).await;
+    publish(&store, &[now_ms(); 8]).await;
+    let catalog = crowdb_tree_ffi::ChunkRootCatalog::open_callback(store.clone()).unwrap();
+
+    let roots = catalog.retain_roots(42, 8, (70, 80)).await.unwrap();
+    assert_eq!(roots.retired, 5);
+    assert_eq!(roots.generations, vec![6, 7, 8]);
+    assert!(roots.pinned);
+
+    // Four more roots: without the round's pin the policy would let 6..=9 go.
+    for generation in 9..=12 {
+        store
+            .publish(42, generation - 1, 1, generation, &manifest(now_ms()))
+            .await
+            .unwrap();
+    }
+    assert_eq!(store.reclaim_before_async(42, 12).await.unwrap(), 0);
+    assert_eq!(
+        store.list_generations_async(42, 0, 16).await.unwrap(),
+        (6..=12).collect::<Vec<u64>>()
+    );
+
+    catalog.release_roots(42, (70, 80)).await.unwrap();
+    assert_eq!(store.reclaim_before_async(42, 12).await.unwrap(), 4);
+    assert_eq!(
+        store.list_generations_async(42, 0, 16).await.unwrap(),
+        vec![10, 11, 12]
+    );
+}
+
+/// A round that never ended, in a process that died for example, leaves its
+/// pin behind. The next round under the same identity releases it first:
+/// otherwise the host would retire nothing past the old pin, now and later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_next_round_releases_the_pin_an_unfinished_round_left() {
+    let metadata = metadata::TestMetadata::start().await;
+    let store = open(&metadata, 3, 0).await;
+    publish(&store, &[now_ms(); 8]).await;
+    let catalog = crowdb_tree_ffi::ChunkRootCatalog::open_callback(store.clone()).unwrap();
+    let unfinished = catalog.retain_roots(42, 8, (70, 80)).await.unwrap();
+    assert_eq!(unfinished.generations, vec![6, 7, 8]);
+    for generation in 9..=12 {
+        store
+            .publish(42, generation - 1, 1, generation, &manifest(now_ms()))
+            .await
+            .unwrap();
+    }
+
+    let roots = catalog.retain_roots(42, 12, (70, 80)).await.unwrap();
+    assert_eq!(roots.retired, 4);
+    assert_eq!(roots.generations, vec![10, 11, 12]);
+    assert!(roots.pinned);
 }

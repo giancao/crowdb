@@ -125,12 +125,6 @@ void LocalCheckpointOperation::State::begin()
         finish(Status::invalid_argument());
         return;
     }
-    // A bound above a frame would let a reader of the record take that frame
-    // for unreachable, so such an image is not written.
-    if (!pages.frames.empty() && pages.min_page_id > pages.frames.begin()->first) {
-        finish(Status::invalid_argument("root min_page_id is above its lowest frame"));
-        return;
-    }
     auto status = registry->begin(pages.coverage, pages.generation, &commit_seq);
     if (!status.ok()) {
         finish(std::move(status));
@@ -149,7 +143,6 @@ void LocalCheckpointOperation::State::begin()
     root.root_page_id      = pages.root_page_id;
     root.last_applied_slot = pages.coverage;
     root.next_page_id      = pages.next_page_id;
-    root.min_page_id       = pages.frames.empty() ? kInvalidPageId : pages.frames.begin()->first;
     root.segment_slots     = kMappingSegmentSize;
     position               = pages.frames.begin();
     stage                  = Stage::Segment;

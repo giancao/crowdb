@@ -73,4 +73,32 @@ TEST(TreeCoreChunkIncremental, OneLeafChangeReusesOtherIndexPacksAndOldReader)
     EXPECT_EQ(test.backend.transport->writes, writes);
     EXPECT_EQ(held.value().to_string(), large);
 }
+
+TEST(TreeCoreChunkIncremental, PagesOfALaterFlushJoinTheLastMappingSegment)
+{
+    test_chunk::TestCoreChunk test(1024);
+    ASSERT_TRUE(test.open().ok());
+    ASSERT_TRUE(test.put(1, "small").ok());
+    ASSERT_TRUE(test.tree->flush_with_persistent().ok());
+    ChunkRootManifest prior(test.backend.credits.credits.reservation());
+    ASSERT_TRUE(decode_chunk_root(test.backend.catalog->committed_manifest, 19, 1, &prior).ok());
+    ASSERT_EQ(prior.indexes.size(), 1U);
+    const std::string large(20000, 'v');
+    ASSERT_TRUE(test.tree->apply(2, Batch{.ops = {{.key = "other", .kind = OpKind::kPut, .value = large}}}).ok());
+    const auto status = test.tree->flush_with_persistent();
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    ChunkRootManifest current(test.backend.credits.credits.reservation());
+    ASSERT_TRUE(decode_chunk_root(test.backend.catalog->committed_manifest, 19, 2, &current).ok());
+    // The second flush allocated pages, and they fit in the segment the
+    // first root already had.
+    ASSERT_GT(current.frame_count, prior.frame_count);
+    ASSERT_LE(current.frame_count, kChunkMappingSegmentEntryLimit);
+    EXPECT_EQ(current.indexes.size(), 1U);
+    EXPECT_EQ(current.indexes[0].frame_count, current.frame_count);
+    test.tree.reset();
+    const auto reopened = test.open();
+    ASSERT_TRUE(reopened.ok()) << reopened.to_string();
+    EXPECT_EQ(test.tree->get_view("key").value().to_string(), "small");
+    EXPECT_EQ(test.tree->get_view("other").value().to_string(), large);
+}
 } // namespace crowdb::tree

@@ -69,6 +69,14 @@ struct TestCollectionCore
     {
         return TreeCoreAccess::get(*tree)->prepare_chunk_collection(out);
     }
+
+    // This fixture's catalog commits no root. A test that needs the store to
+    // have persisted some sets the generation the store reports.
+    void persisted(uint64_t generation) const
+    {
+        auto backend = std::dynamic_pointer_cast<PageChunkStoreState>(TreeCoreAccess::get(*tree)->page_chunk_store());
+        backend->root_generation.store(generation, std::memory_order_release);
+    }
 };
 } // namespace
 
@@ -96,6 +104,66 @@ TEST(ChunkCollectionOperation, SingleIoCoreCollectionDeletesOnlyAfterPinsLeave)
     EXPECT_EQ(test.transport->drains, 1U);
     EXPECT_EQ(test.transport->deletions, 1U);
     EXPECT_FALSE(test.catalog->record);
+}
+
+TEST(ChunkCollectionOperation, TheHostIsAskedToRetireOldRootsBeforeTheSweeps)
+{
+    TestCollectionCore test;
+    ASSERT_TRUE(test.open().ok());
+    test.persisted(7);
+    test.catalog->record                             = detail::test_collector_stage();
+    test.catalog->retired_roots                      = 3;
+    const auto                                before = test.catalog->sweep_lookups;
+    std::shared_ptr<ChunkCollectionOperation> operation;
+    ASSERT_TRUE(test.prepare(&operation).ok());
+    const auto status = detail::wait_snapshot_operation(operation);
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    // One request, bounded by the generation the store has persisted, before
+    // the first lookup of a sweep.
+    EXPECT_EQ(test.catalog->retire_requests, (std::vector<uint64_t>{7}));
+    EXPECT_EQ(test.catalog->lookups_before_retirement, before);
+    EXPECT_EQ(operation->result().roots_retired, 3U);
+    // The sweeps still ran after it.
+    EXPECT_GT(test.catalog->sweep_lookups, before);
+    EXPECT_EQ(operation->result().stages_removed, 1U);
+    EXPECT_EQ(test.transport->deletions, 1U);
+}
+
+TEST(ChunkCollectionOperation, ATreeThatNeverPersistedARootAsksForNoRetirement)
+{
+    TestCollectionCore test;
+    ASSERT_TRUE(test.open().ok());
+    test.catalog->record = detail::test_collector_stage();
+    std::shared_ptr<ChunkCollectionOperation> operation;
+    ASSERT_TRUE(test.prepare(&operation).ok());
+    ASSERT_TRUE(detail::wait_snapshot_operation(operation).ok());
+    EXPECT_TRUE(test.catalog->retire_requests.empty());
+    EXPECT_EQ(operation->result().roots_retired, 0U);
+    EXPECT_EQ(operation->result().stages_removed, 1U);
+}
+
+TEST(ChunkCollectionOperation, AFailedRetirementEndsTheOperationBeforeAnySweepAndReturnsItsAdmission)
+{
+    TestCollectionCore test;
+    ASSERT_TRUE(test.open().ok());
+    test.persisted(7);
+    test.catalog->record                             = detail::test_collector_stage();
+    test.catalog->retirement                         = Status::unavailable();
+    const auto                                before = test.catalog->sweep_lookups;
+    std::shared_ptr<ChunkCollectionOperation> failed;
+    ASSERT_TRUE(test.prepare(&failed).ok());
+    EXPECT_EQ(detail::wait_snapshot_operation(failed).code(), Code::kUnavailable);
+    EXPECT_EQ(test.catalog->sweep_lookups, before);
+    EXPECT_EQ(test.transport->deletions, 0U);
+    EXPECT_TRUE(test.catalog->record);
+
+    // The failed operation gave the gate back while its handle is still held.
+    test.catalog->retirement = Status::Ok();
+    std::shared_ptr<ChunkCollectionOperation> next;
+    ASSERT_TRUE(test.prepare(&next).ok());
+    EXPECT_TRUE(detail::wait_snapshot_operation(next).ok());
+    EXPECT_EQ(test.catalog->retire_requests, (std::vector<uint64_t>{7, 7}));
+    EXPECT_EQ(test.transport->deletions, 1U);
 }
 
 TEST(ChunkCollectionOperation, CancelBeforeStartKeepsStageAndReturnsItsAdmission)

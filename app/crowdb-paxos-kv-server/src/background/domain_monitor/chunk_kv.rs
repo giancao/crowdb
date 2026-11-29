@@ -101,12 +101,32 @@ async fn plan_dead_owner_transfer(
     // A split may already have durable child authority even while the old
     // parent remains published. A competing transfer cannot infer its recovery
     // boundary from the parent catalog entry alone.
+    //
+    // The catalog commit does not finish a split: the child still reads
+    // through its parent until the catalog clears the split's markers. Both
+    // sides keep their owner until then, and the owner's restart continues
+    // the split.
+    let marked: HashSet<_> = catalog
+        .pages
+        .iter()
+        .flat_map(|page| &page.entries)
+        .filter_map(|entry| entry.transition_id)
+        .collect();
     for (split, _) in read_splits(control).await? {
-        if !matches!(split.phase, SplitPhase::CatalogCommitted | SplitPhase::Aborted) {
-            transitioning_partitions.insert(split.parent_id);
-            transitioning_partitions.insert(split.child.partition_id);
-            busy_owners.insert(split.parent_owner.instance_id);
-            busy_owners.insert(split.child.owner.instance_id);
+        match split.phase {
+            SplitPhase::Aborted => {}
+            SplitPhase::CatalogCommitted => {
+                if marked.contains(&split.transition_id) {
+                    transitioning_partitions.insert(split.parent_id);
+                    transitioning_partitions.insert(split.child.partition_id);
+                }
+            }
+            _ => {
+                transitioning_partitions.insert(split.parent_id);
+                transitioning_partitions.insert(split.child.partition_id);
+                busy_owners.insert(split.parent_owner.instance_id);
+                busy_owners.insert(split.child.owner.instance_id);
+            }
         }
     }
     let healthy_before = now_ms.saturating_sub(descriptor.suspect_after_ms);

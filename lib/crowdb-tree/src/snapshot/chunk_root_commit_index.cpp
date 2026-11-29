@@ -25,12 +25,9 @@ Status ChunkRootCommit::index()
             previous = &previous_->indexes[previous_index_];
         }
     }
-    size_t   count = 0;
-    auto     next  = page_;
-    uint64_t last  = UINT64_MAX;
-    if (previous != nullptr) {
-        last = page_->first < previous->first_page ? previous->first_page - 1 : previous->last_page;
-    }
+    size_t     count = 0;
+    auto       next  = page_;
+    const auto last  = segment_end(previous, page_->first);
     while (next != pages_->frames.end() && count < frames.size() && next->first <= last) {
         if (next->first != next->second.page_id) {
             return fail(Status::corruption("Chunk checkpoint page identity mismatch"));

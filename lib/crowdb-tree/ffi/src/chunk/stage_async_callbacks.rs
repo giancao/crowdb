@@ -20,7 +20,14 @@ impl BlobReply {
             active: true,
         }
     }
-    pub(super) fn finish(mut self, result: Result<Option<Vec<u8>>, CtError>) {
+    pub(super) fn finish(self, result: Result<Option<Vec<u8>>, CtError>) {
+        self.reply(result, -1);
+    }
+    /// Completes a list: no blob is the empty list, not a missing object.
+    pub(super) fn finish_list(self, result: Result<Option<Vec<u8>>, CtError>) {
+        self.reply(result, 0);
+    }
+    fn reply(mut self, result: Result<Option<Vec<u8>>, CtError>, absent: i32) {
         self.active = false;
         let (status, data, length) = match result {
             Ok(Some(bytes)) => {
@@ -28,7 +35,7 @@ impl BlobReply {
                 let length = bytes.len();
                 (0, Box::into_raw(bytes).cast::<u8>().cast_const(), length)
             }
-            Ok(None) => (-1, std::ptr::null(), 0),
+            Ok(None) => (absent, std::ptr::null(), 0),
             Err(error) => (error_code(error), std::ptr::null(), 0),
         };
         unsafe { (self.complete)(self.context as *mut c_void, status, data, length) };

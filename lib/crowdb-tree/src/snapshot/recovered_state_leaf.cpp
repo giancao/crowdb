@@ -103,7 +103,6 @@ void RecoveredStateOperation::State::dependency_step()
             return;
         }
         reached.insert(top.chain_pid);
-        building->min_page_id = std::min(building->min_page_id, top.chain_pid);
         top.chain_bytes -= frame.overflow_bytes;
         top.chain_pid = frame.next_overflow;
         if (top.chain_bytes == 0) {

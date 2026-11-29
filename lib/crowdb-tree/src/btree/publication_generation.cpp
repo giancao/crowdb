@@ -55,9 +55,6 @@ try {
     initialize_snapshot_changes(state, bootstrap.metadata);
     state.pending_handoff.reset();
     state.flush_admission_owner = 0;
-    if (state.mapping.empty()) {
-        state.min_page_id = kInvalidPageId;
-    }
     if (inherited) {
         state.sources = std::move(inherited);
     }
@@ -81,6 +78,9 @@ try {
     if (page_cache_) {
         prepared->residency = page_cache_->residency()->prepare_replacement(state.mapping, bootstrap.metadata);
     }
+    // A replacement generation is published with its own mapping, whatever
+    // root its candidate was copied from. Taken once the mapping is final.
+    state.published                      = state.mapping;
     prepared->root                       = Root::create(prepared->state, bootstrap.metadata);
     prepared->root->checkpoint_allocator = prepared->checkpoint;
     *out                                 = std::move(prepared);
@@ -101,6 +101,7 @@ void PublicationCoordinator::install_replacement(std::shared_ptr<Replacement> re
     checkpoint_ = std::move(replacement->checkpoint);
     auto *next  = std::exchange(replacement->root, nullptr);
     auto *old   = root_.exchange(next, std::memory_order_acq_rel);
+    record_published(*next->state);
     PageCacheResidency::publish(std::move(replacement->residency));
 
     old->state->retirement.mark();

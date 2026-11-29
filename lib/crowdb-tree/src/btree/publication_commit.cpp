@@ -428,10 +428,6 @@ PublicationResult PublicationCoordinator::commit(const PublicationTransaction &t
     }
     next->mapping        = next->mapping.replace(memberships, result.copied, transaction.metadata);
     const auto &previous = *current->state;
-    // What a transaction adds was either reachable from the previous root or
-    // took its PID at or above that root's PID authority, so the bound is
-    // carried or lowered and never raised while a page stays mapped.
-    next->min_page_id = next->mapping.empty() ? kInvalidPageId : std::min(previous.min_page_id, previous.next_page_id);
     if (!next->mapping.same_root(previous.mapping) || next->root_page_id != previous.root_page_id ||
         next->next_page_id != previous.next_page_id || next->coverage != previous.coverage ||
         next->gc_floor != previous.gc_floor || next->pending_handoff != previous.pending_handoff ||
@@ -443,6 +439,17 @@ PublicationResult PublicationCoordinator::commit(const PublicationTransaction &t
         ++next->l1_seq;
     }
     prepare_snapshot_changes(transaction, *current->state, *next);
+    // A root that changes the mapping is a publication of its own; one that
+    // does not keeps coming from the mapping its predecessor published. Set
+    // before any copy of `next` is made, so the copies carry it.
+    const bool remapped = !next->mapping.same_root(current->state->mapping);
+    if (remapped) {
+        next->published = next->mapping;
+    }
+    // A root that only starts from another page of the same mapping reaches
+    // other pages, so it is recorded with its own root page.
+    const bool recorded = remapped || next->root_page_id != current->state->root_page_id;
+    reserve_published(recorded ? 1 : 0);
     auto                                                     snapshot = checkpoint_artifact(next, transaction);
     std::optional<CheckpointPendingMetrics::PreparedCapture> prepared_capture;
     if (snapshot) {
@@ -492,6 +499,9 @@ PublicationResult PublicationCoordinator::commit(const PublicationTransaction &t
     }
     next->checkpoint_pending_since_ns = checkpoint_->pending.oldest_since_ns();
     auto *old                         = root_.exchange(replacement, std::memory_order_acq_rel);
+    if (recorded) {
+        record_published(*next);
+    }
     record_work(work_metrics_, TreeWorkCounter::CowMetadataCopyBytes, result.copied.bytes);
     if (residency) {
         PageCacheResidency::publish(std::move(residency));
@@ -504,5 +514,63 @@ PublicationResult PublicationCoordinator::commit(const PublicationTransaction &t
     old->state->retirement.mark();
     epoch_.defer(old);
     return result;
+}
+
+namespace
+{
+// Spare room kept beyond the next record, for install_replacement, which
+// cannot allocate.
+constexpr size_t kPublishedSpare = 4;
+} // namespace
+
+void PublicationCoordinator::reserve_published(size_t additional)
+{
+    std::erase_if(published_, [](const Published &published) { return published.mapping.expired(); });
+    try {
+        published_.reserve(published_.size() + additional + kPublishedSpare);
+    }
+    catch (const std::bad_alloc &) {
+        // The spare is a convenience; this publication only needs its own slot.
+        if (published_.capacity() - published_.size() < additional) {
+            throw;
+        }
+    }
+}
+
+void PublicationCoordinator::record_published(const TreeRoot &root) noexcept
+{
+    if (root.published.empty()) {
+        return;
+    }
+    if (published_.size() == published_.capacity()) {
+        published_lost_ = true;
+        return;
+    }
+    published_.push_back({.mapping = root.published.observe(), .root_page_id = root.root_page_id});
+}
+
+PublicationResult PublicationCoordinator::retained(const PublicationRequest &request)
+{
+    const auto &transaction = request.transaction;
+    if (request.reconciliation || transaction.record || !transaction.pages.empty() || transaction.root_page_id ||
+        transaction.sources || transaction.coverage || !transaction.required_installs.empty() ||
+        transaction.checkpoint || transaction.handoff || transaction.flush_admission || transaction.next_page_id ||
+        transaction.merge_pair || transaction.summary || transaction.index_summaries) {
+        return {.status = Status::invalid_argument("retained mappings require a standalone request")};
+    }
+    if (published_lost_) {
+        return {.status = Status::resource_exhausted("a published mapping was not recorded")};
+    }
+    std::erase_if(published_, [](const Published &published) { return published.mapping.expired(); });
+    auto &roots = request.retained->roots;
+    roots.clear();
+    roots.reserve(published_.size());
+    for (const auto &published : published_) {
+        // An owner may let go between the sweep above and this lock.
+        if (auto mapping = published.mapping.lock(); !mapping.empty()) {
+            roots.push_back({.mapping = std::move(mapping), .root_page_id = published.root_page_id});
+        }
+    }
+    return {.status = Status::Ok(), .commit_seq = root_.load(std::memory_order_acquire)->state->commit_seq};
 }
 } // namespace crowdb::tree

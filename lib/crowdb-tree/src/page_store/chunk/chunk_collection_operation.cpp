@@ -12,9 +12,11 @@ struct ChunkCollectionOperation::State : std::enable_shared_from_this<State>
     std::shared_ptr<PageChunkStoreState> page_store_state;
     PageLoadBudget                       budget;
     detail::ChunkCollectionProgress      progress;
-    size_t                               steps     = 0;
-    bool                                 owns_gate = false;
-    AsyncCompletion                      completion;
+    size_t                               steps = 0;
+    // The first step asks the host to retire old roots; the sweeps follow.
+    bool            retiring  = true;
+    bool            owns_gate = false;
+    AsyncCompletion completion;
 
     ~State()
     {
@@ -47,6 +49,17 @@ struct ChunkCollectionOperation::State : std::enable_shared_from_this<State>
         done.complete(std::move(status));
     }
 
+    static void retirement_asked(void *raw, Status status)
+    {
+        auto &self    = *static_cast<State *>(raw);
+        self.retiring = false;
+        if (!status.ok()) {
+            self.release_gate();
+        }
+        auto done = std::exchange(self.completion, {});
+        done.complete(std::move(status));
+    }
+
     void submit_step(bool stopped, AsyncCompletion complete)
     {
         if (stopped) {
@@ -56,6 +69,23 @@ struct ChunkCollectionOperation::State : std::enable_shared_from_this<State>
         }
         completion         = std::move(complete);
         const auto &domain = *page_store_state->domain;
+        if (retiring) {
+            // A stage leaves only after every root that references it has
+            // left. Nothing else on a running Tree asks the host to let old
+            // roots go, so the collection asks before it sweeps; the host's
+            // retention policy and pins decide how many leave.
+            const auto current = page_store_state->root_generation.load(std::memory_order_acquire);
+            if (current != 0) {
+                domain.catalog->submit_reclaim_before(domain.tree, current, &progress.roots_retired,
+                                                      {.context     = this,
+                                                       .complete_fn = &retirement_asked,
+                                                       .owner       = shared_from_this(),
+                                                       .allocations = budget.bytes});
+                return;
+            }
+            // Nothing was ever persisted, so the store keeps no root.
+            retiring = false;
+        }
         page_store_state->collector.submit_step(
             domain.catalog, domain.transport, domain.tree, domain.epoch, budget.bytes, &progress,
             domain.physical_registry,
@@ -64,7 +94,9 @@ struct ChunkCollectionOperation::State : std::enable_shared_from_this<State>
 
     [[nodiscard]] bool done() const noexcept
     {
-        return steps == 8 || !progress.more;
+        // The retirement request is not a sweep step: at least one sweep step
+        // runs after it, and it does not count against the eight.
+        return steps == 8 || (steps != 0 && !progress.more);
     }
 };
 

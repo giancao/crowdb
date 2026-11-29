@@ -147,6 +147,67 @@ impl KvRootCatalogStore {
         .await
     }
 
+    /// The generations whose root this catalog still holds, ascending: those
+    /// above `after`, at most `limit`. A root is held exactly while its
+    /// manifest record exists: publication writes the manifest in one batch
+    /// with the authority and reclamation deletes it in one batch with the
+    /// floor. Reclamation stops below the lowest pin, so the pinned
+    /// generations are among the records.
+    pub(super) async fn list_generations(
+        &self,
+        tree_id: u64,
+        after: u64,
+        limit: u32,
+    ) -> Result<Vec<u64>, CtError> {
+        if tree_id != self.tree_id || limit == 0 {
+            return Err(CtError::InvalidArgument);
+        }
+        let authority = self
+            .get(&catalog_key(self.tree_id, b"authority", 0))
+            .await
+            .map_err(|_| CtError::Unavailable)?;
+        // No authority record: nothing was ever published for this tree.
+        let Some((authority, _)) = authority else {
+            return Ok(Vec::new());
+        };
+        let (epoch, _) = decode_authority(&authority).ok_or(CtError::Corruption)?;
+        if epoch != self.owner_epoch {
+            return Err(CtError::Unavailable);
+        }
+        // Manifest keys end in the big-endian generation, so they scan in
+        // generation order.
+        let cursor = catalog_key(self.tree_id, b"manifest", after);
+        let prefix = &cursor[..cursor.len() - std::mem::size_of::<u64>()];
+        let scanned = self
+            .kv
+            .scan(
+                self.store_id,
+                self.group_id,
+                prefix,
+                &cursor,
+                &[],
+                limit,
+                ReadMode::Linearizable,
+                None,
+                true,
+                None,
+            )
+            .await
+            .map_err(|_| CtError::Unavailable)?;
+        if scanned.timed_out {
+            return Err(CtError::Unavailable);
+        }
+        scanned
+            .items
+            .iter()
+            .map(|(key, _)| {
+                key.get(prefix.len()..)
+                    .and_then(decode_u64)
+                    .ok_or(CtError::Corruption)
+            })
+            .collect()
+    }
+
     pub(super) async fn reclaim_generations_async(&self, tree_id: u64, generation: u64) -> u64 {
         if tree_id != self.tree_id || generation <= 1 {
             return 0;

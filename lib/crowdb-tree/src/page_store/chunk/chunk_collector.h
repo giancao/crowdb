@@ -7,6 +7,8 @@ namespace crowdb::tree::detail
 {
 struct ChunkCollectionProgress
 {
+    // Roots the host let go when the operation asked, before its sweeps.
+    uint64_t roots_retired          = 0;
     uint64_t candidates_examined    = 0;
     uint64_t reference_windows      = 0;
     uint64_t stages_examined        = 0;

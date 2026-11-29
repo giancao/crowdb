@@ -124,8 +124,15 @@ class MappingTable
     struct Directory;
 
   public:
-    static constexpr uint64_t kFanout    = 64;
-    static constexpr uint64_t kPageLimit = uint64_t{1} << 30;
+    static constexpr uint64_t kFanout = 64;
+    // A page id is any 64-bit value but kInvalidPageId.
+    static constexpr uint64_t kPageLimit = kInvalidPageId;
+    // The directory starts with four levels, which cover page ids below
+    // 2^30, and gains a level on top when a page id needs it. Ten levels
+    // cover every page id.
+    static constexpr unsigned kMinRootShift       = 24;
+    static constexpr unsigned kMaxRootShift       = 60;
+    static constexpr size_t   kMaxDirectoryLevels = kMaxRootShift / 6;
 
     struct CopyStats
     {
@@ -181,12 +188,50 @@ class MappingTable
         return root_ == other.root_;
     }
 
-    // Input must be strictly increasing by PID and within kPageLimit.
+    // Names one mapping without keeping its pages. lock() returns that
+    // mapping while some owner still holds it and an empty one afterwards.
+    class Observer
+    {
+      public:
+        Observer() = default;
+
+        [[nodiscard]] MappingTable lock() const noexcept
+        {
+            MappingTable mapping;
+            mapping.root_ = root_.lock();
+            return mapping;
+        }
+
+        [[nodiscard]] bool expired() const noexcept
+        {
+            return root_.expired();
+        }
+
+      private:
+        friend class MappingTable;
+        std::weak_ptr<const Directory> root_;
+    };
+
+    [[nodiscard]] Observer observe() const noexcept
+    {
+        Observer observer;
+        observer.root_ = root_;
+        return observer;
+    }
+
+    // Input must be strictly increasing by PID and below kPageLimit.
     [[nodiscard]] MappingTable replace(std::span<const PageReplacement> replacements, CopyStats &copied,
                                        const std::shared_ptr<AllocationBudget> &metadata = {}) const;
 
   private:
-    struct MappingSegment
+    // What a directory slot refers to: a directory one level down or, at the
+    // lowest level, a mapping segment.
+    struct Node
+    {
+        CopyBounds bounds;
+    };
+
+    struct MappingSegment : Node
     {
 
         bool retire_step() noexcept
@@ -197,10 +242,9 @@ class MappingTable
         std::array<std::shared_ptr<const PageEntry>, kFanout> pages;
         std::array<uint64_t, kFanout>                         candidate_since_ns{};
         std::array<uint64_t, kFanout>                         writeback_since_ns{};
-        CopyBounds                                            bounds;
     };
 
-    struct Directory
+    struct Directory : Node
     {
 
         bool retire_step() noexcept
@@ -208,13 +252,19 @@ class MappingTable
             return true;
         }
 
-        std::array<std::shared_ptr<const Directory>, kFanout>      children;
-        std::array<std::shared_ptr<const MappingSegment>, kFanout> segments;
-        CopyBounds                                                 bounds;
+        // Page id bits [shift, shift + 6) select the slot. Slots refer to
+        // directories above shift 6 and to mapping segments at shift 6.
+        unsigned                                         shift = 6;
+        std::array<std::shared_ptr<const Node>, kFanout> slots;
     };
 
-    static void visit_directory(const Directory &directory, unsigned shift, uint64_t prefix, void *context,
-                                Visitor visitor);
+    // Whether a directory whose top level uses `shift` reaches `page_id`.
+    [[nodiscard]] static constexpr bool covers(unsigned shift, uint64_t page_id) noexcept
+    {
+        return shift + 6 >= 64 || (page_id >> (shift + 6)) == 0;
+    }
+
+    static void visit_directory(const Directory &directory, uint64_t prefix, void *context, Visitor visitor);
     static std::shared_ptr<const Directory>
     replace_directory(const std::shared_ptr<const Directory> &old, unsigned shift,
                       std::span<const PageReplacement> replacements, CopyStats &copied,
@@ -301,20 +351,23 @@ struct TreeRoot
 
     explicit TreeRoot(std::shared_ptr<AllocationBudget> metadata = {}, uint64_t source_floor = 0);
 
-    MappingTable                            mapping;
+    MappingTable mapping;
+    // The mapping of the publication this root comes from: its own when the
+    // coordinator published it, and the published root's in every copy made
+    // from it, however far down a chain of copies. A copy starts with exactly
+    // these pages and afterwards takes in only pages allocated later or the
+    // same frames read back, so the published mappings that live roots hold
+    // are every older page an in-memory view can still read. Empty for a
+    // root that was never published and comes from none.
+    MappingTable                            published;
     SnapshotChanges                         snapshot_changes;
     SnapshotChanges                         snapshot_changes_since_capture;
     std::shared_ptr<const SnapshotBaseline> snapshot_baseline;
     std::shared_ptr<const PublishedSources> sources      = nullptr;
     uint64_t                                root_page_id = UINT64_MAX;
     uint64_t                                next_page_id = 0;
-    // A lower bound of every PID reachable from this root: the mapped pages
-    // and the base and overflow frames they depend on. It may lie below the
-    // smallest reachable PID and never above it. kInvalidPageId only when no
-    // page is mapped.
-    uint64_t min_page_id = 0;
-    uint64_t generation  = 1;
-    uint64_t commit_seq  = 0;
+    uint64_t                                generation   = 1;
+    uint64_t                                commit_seq   = 0;
     // Per-generation L1 layout and handoff ownership fence. Publishing only
     // a successor L0 catalog leaves a checkpoint's layout proof valid.
     uint64_t l1_seq                      = 0;
@@ -453,6 +506,26 @@ struct PublicationResult
 
 class PublicationLane;
 
+// One publication that some in-memory root still comes from: its mapping and
+// the page its tree starts from. A walk of what the root can reach starts at
+// that page and resolves every page id in that mapping.
+struct RetainedRoot
+{
+    MappingTable mapping;
+    uint64_t     root_page_id = kInvalidPageId;
+};
+
+// The answer to PublicationRequest::retained: every such publication, oldest
+// first; the last one is the current root. Holding the answer keeps those
+// pages. A publication that moved the root page without changing the mapping
+// is an entry of its own, and the earlier entry stays for as long as the
+// shared mapping is held, whichever root holds it: the answer may name a
+// root page nobody starts from any more, never miss one somebody does.
+struct RetainedMappings
+{
+    std::vector<RetainedRoot> roots;
+};
+
 struct PublicationRequest
 {
     explicit PublicationRequest(const std::shared_ptr<AllocationBudget> &metadata = {})
@@ -467,6 +540,9 @@ struct PublicationRequest
     // The fixed view must still be current; diagnostics never publish a root.
     std::shared_ptr<TreeStateReconciliation> reconciliation       = nullptr;
     size_t                                   reconciliation_slots = 64;
+    // A standalone request that asks the serial owner which published
+    // mappings in-memory roots still hold. It publishes no root.
+    std::shared_ptr<RetainedMappings> retained = nullptr;
 
     PublicationTransaction                          transaction;
     detail::InlineFunction<void(PublicationResult)> on_done;
@@ -624,9 +700,14 @@ class PublicationCoordinator
     static std::shared_ptr<const TreeRoot> prepare_complete_view(const Root &current, const TreeRoot &next,
                                                                  const std::shared_ptr<AllocationBudget> &metadata);
     PublicationResult                      commit(const PublicationTransaction &transaction);
-    void                                   drain() noexcept;
-    void                                   complete(PublicationRequest *request) noexcept;
-    void                                   enqueue(const std::shared_ptr<PublicationRequest> &request);
+    PublicationResult                      retained(const PublicationRequest &request);
+    // Serial owner only. Drops the published mappings nobody holds any more
+    // and keeps room to record `additional` more without allocating.
+    void reserve_published(size_t additional);
+    void record_published(const TreeRoot &root) noexcept;
+    void drain() noexcept;
+    void complete(PublicationRequest *request) noexcept;
+    void enqueue(const std::shared_ptr<PublicationRequest> &request);
 
     std::array<std::atomic<uint64_t>, kMaintenanceSlots> maintenance_times_{};
     std::atomic<uint64_t>                                maintenance_scan_pid_{0};
@@ -649,6 +730,20 @@ class PublicationCoordinator
     std::atomic<bool>                 running_{false};
     std::atomic<PublicationRequest *> incoming_{nullptr};
     std::atomic<Root *>               root_{nullptr};
+
+    // The mappings of the roots this coordinator published, in publication
+    // order, without holding them. Written by the serial owner of publication
+    // and by install_replacement, which runs with ingress fenced and idle.
+    struct Published
+    {
+        MappingTable::Observer mapping;
+        uint64_t               root_page_id = kInvalidPageId;
+    };
+
+    std::vector<Published> published_;
+    // A record that could not be taken without allocating inside a no-throw
+    // step. The registry is then incomplete and no longer answers.
+    bool published_lost_ = false;
     // Retired roots may still contain allocator-backed checkpoint sets when
     // epoch destruction drains them, so this resource must outlive the epoch.
     std::pmr::memory_resource *const       checkpoint_upstream_;

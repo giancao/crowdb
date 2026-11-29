@@ -457,6 +457,104 @@ async fn chunk_catalog_keeps_a_single_root_when_one_is_configured() {
     assert_retained_root_history(1).await;
 }
 
+/// Nothing here asks for retirement except the partition's own maintenance.
+/// With one retained root and no minimum age, its storage pass lets every
+/// root but the newest go and deletes a page chunk only they referenced,
+/// while the partition keeps serving. Afterwards only the newest generation
+/// still opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn partition_maintenance_alone_retires_old_roots_and_deletes_their_page_chunks() {
+    const ROUNDS: u64 = 4;
+    let stack = TestRuntimeStack::start().await;
+    let host = storage(&stack.cluster, &stack.io, &stack.process).await;
+    let bootstrap = BootstrapPartitionConfig {
+        partition_id: Id128 { high: 17, low: 18 },
+        tree_id: 42,
+        stream_name: StreamName { high: 19, low: 20 },
+        owner_epoch: 1,
+        metadata_group_id: 1,
+    };
+    // The production path: it records the completed recovery the catalog
+    // requires before it lets a writer collect.
+    let partition = host.bootstrap_partition(&bootstrap).await.unwrap();
+    partition.activate_recovered(1).unwrap();
+    let mut generations = Vec::new();
+    for sequence in 1..=ROUNDS {
+        partition
+            .mutate(
+                1,
+                RequestId {
+                    client_high: 99,
+                    client_low: 1,
+                    client_sequence: sequence,
+                },
+                MutationOperation::Put {
+                    key: b"key".to_vec(),
+                    value: vec![u8::try_from(sequence).unwrap(); 20_000],
+                },
+            )
+            .await
+            .unwrap();
+        generations.push(partition.checkpoint(1).await.unwrap().root_manifest_generation);
+    }
+    assert!(
+        generations.windows(2).all(|pair| pair[0] < pair[1]),
+        "{generations:?}"
+    );
+    let deleted_page_chunks = |chunks: &[crowdb_protocol::chunkdb::rpc::Chunk]| {
+        chunks
+            .iter()
+            .filter(|chunk| {
+                chunk.chunk_type == ChunkType::BtreePage as i32
+                    && chunk.state == ChunkState::Deleted as i32
+                    && chunk.strips.is_empty()
+            })
+            .count()
+    };
+    let before = stack.harness.store.list_chunks(None, 100).await.unwrap();
+    assert_eq!(deleted_page_chunks(&before), 0);
+
+    for _ in 0..64 {
+        if !partition.maintain_serving_metadata(1).await.unwrap() {
+            break;
+        }
+    }
+
+    let after = stack.harness.store.list_chunks(None, 100).await.unwrap();
+    assert!(deleted_page_chunks(&after) > 0, "{after:?}");
+    let newest = *generations.last().unwrap();
+    // The count the Tree's pass reports reaches the partition's metrics:
+    // every generation below the newest, the one bootstrap persisted included.
+    assert_eq!(partition.metrics().snapshot().retired_tree_roots, newest - 1);
+    assert_eq!(
+        partition.get(1, b"key", None).await.unwrap().unwrap().value,
+        vec![u8::try_from(ROUNDS).unwrap(); 20_000]
+    );
+    partition.suspend_for_shutdown(1).await.unwrap();
+    tokio::task::spawn_blocking(move || drop(partition))
+        .await
+        .unwrap();
+    host.drain_pin_releases().await;
+    drop(host);
+
+    for generation in generations {
+        let value = root_value(&stack, 1, generation).await;
+        if generation < newest {
+            assert_eq!(
+                value,
+                Err("internal partition invariant failed: tree read failed: NotFound".into()),
+                "generation {generation}"
+            );
+        } else {
+            assert_eq!(
+                value,
+                Ok((20_000, u8::try_from(ROUNDS).unwrap())),
+                "generation {generation}"
+            );
+        }
+    }
+}
+
 async fn runtime_tree_config(host: &ChunkKvStorage, tree_id: u64) -> Config {
     let pages = host
         .open_durable_tree_page_store(

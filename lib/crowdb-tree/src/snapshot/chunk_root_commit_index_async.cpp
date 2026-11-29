@@ -121,11 +121,8 @@ struct ChunkRootCommit::IndexFlow : std::enable_shared_from_this<IndexFlow>
                 previous = &root->previous_->indexes[root->previous_index_];
             }
         }
-        auto     next = root->page_;
-        uint64_t last = UINT64_MAX;
-        if (previous != nullptr) {
-            last = next->first < previous->first_page ? previous->first_page - 1 : previous->last_page;
-        }
+        auto       next = root->page_;
+        const auto last = root->segment_end(previous, next->first);
         while (next != root->pages_->frames.end() && job->count < job->frames.size() && next->first <= last) {
             if (next->first != next->second.page_id) {
                 return Status::corruption("Chunk checkpoint page identity mismatch");

@@ -14,6 +14,8 @@ pub use runtime::ChunkRuntimeOptions;
 pub mod protection;
 mod protection_async_callbacks;
 mod protection_callbacks;
+mod retention_async_callbacks;
+pub use retention_async_callbacks::RetainedRoots;
 pub mod stage;
 mod stage_async_callbacks;
 mod stage_callbacks;
@@ -105,6 +107,12 @@ pub trait RootCatalogStore: Send + Sync + 'static {
     /// Prunes retained root history without using the synchronous callback.
     /// Callback stores that support history pruning on the async path override this.
     fn reclaim_before_async(&self, _tree_id: u64, _generation: u64) -> CatalogFuture<'_, u64> {
+        Box::pin(async { Err(CtError::NotSupported) })
+    }
+    /// Lists the generations whose root this store still retains, pinned
+    /// ones included, in ascending order: those above `after` (zero starts
+    /// from the oldest), at most `limit`. Fewer than `limit` ends the list.
+    fn list_generations_async(&self, _tree_id: u64, _after: u64, _limit: u32) -> CatalogFuture<'_, Vec<u64>> {
         Box::pin(async { Err(CtError::NotSupported) })
     }
     fn pin_generation(
@@ -216,6 +224,14 @@ impl ChunkRootCatalog {
                 sys::ct_callback_root_catalog_set_protection_async_v1(
                     catalog.ptr.as_ptr(),
                     &protection_async_callbacks::callbacks(),
+                )
+            })?;
+        }
+        if supports_staging {
+            check(unsafe {
+                sys::ct_callback_root_catalog_set_retention_async_v1(
+                    catalog.ptr.as_ptr(),
+                    &retention_async_callbacks::callbacks(),
                 )
             })?;
         }

@@ -32,9 +32,6 @@ std::shared_ptr<const TreeRoot> initial_state(const PublicationBootstrap &bootst
         throw std::invalid_argument("initial publication must be a completed state in this generation");
     }
     state->generation = generation;
-    if (state->mapping.empty()) {
-        state->min_page_id = kInvalidPageId;
-    }
     state->clear_merge_candidates(bootstrap.metadata);
     if (bootstrap.source_catalog) {
         const auto &catalog = *bootstrap.source_catalog;
@@ -62,6 +59,9 @@ std::shared_ptr<const TreeRoot> initial_state(const PublicationBootstrap &bootst
         state->snapshot_baseline = bootstrap.initial->snapshot_baseline;
         state->snapshot_changes  = {};
     }
+    // The first root is a publication like any later one. Taken once the
+    // mapping is final.
+    state->published = state->mapping;
     return state;
 }
 } // namespace
@@ -109,7 +109,8 @@ PublicationCoordinator::PublicationCoordinator(size_t queue_capacity, uint64_t g
     if (queue_capacity == 0 || (page_cache_ && !page_cache_->residency())) {
         throw std::invalid_argument("publication needs queue capacity and a cache with residency metrics");
     }
-    auto  initial   = initial_state(bootstrap, generation);
+    auto initial = initial_state(bootstrap, generation);
+    reserve_published(1);
     auto  residency = page_cache_ && !initial->mapping.empty()
                         ? page_cache_->residency()->prepare_initial(initial->mapping, bootstrap.metadata)
                         : nullptr;
@@ -120,6 +121,7 @@ PublicationCoordinator::PublicationCoordinator(size_t queue_capacity, uint64_t g
     }
     root->checkpoint_allocator = checkpoint_;
     root_.store(root, std::memory_order_release);
+    record_published(*root->state);
     if (residency) {
         PageCacheResidency::publish(std::move(residency));
     }

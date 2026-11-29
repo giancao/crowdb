@@ -91,14 +91,17 @@ class ChunkRootCommit : public std::enable_shared_from_this<ChunkRootCommit>
     using References = std::set<detail::ChunkStageId, std::less<>, detail::ReservationAllocator<detail::ChunkStageId>>;
     void   submit_index(bool stopped, std::shared_ptr<ScheduledPageStore> store, AsyncCompletion complete) noexcept;
     Status query_loaded(Status status, const std::optional<detail::ChunkCandidateStatus> &current);
-    AsyncCompletion    step_reply(AsyncCompleteFn callback);
-    void               complete_step(Status status);
-    Status             advance();
-    Status             index();
-    Status             prepare_summaries();
-    Status             install_summaries();
-    [[nodiscard]] bool unchanged(std::span<const DurableCapturedFrame *const> frames,
-                                 const ChunkMappingSegmentRef                &index) const;
+    AsyncCompletion step_reply(AsyncCompleteFn callback);
+    void            complete_step(Status status);
+    Status          advance();
+    Status          index();
+    Status          prepare_summaries();
+    Status          install_summaries();
+    // The highest page id the segment starting at `first` may take, given the
+    // segment of the previous root that `first` falls in or before.
+    [[nodiscard]] uint64_t segment_end(const ChunkMappingSegmentRef *previous, uint64_t first) const noexcept;
+    [[nodiscard]] bool     unchanged(std::span<const DurableCapturedFrame *const> frames,
+                                     const ChunkMappingSegmentRef                &index) const;
     Status reuse_index(const ChunkMappingSegmentRef &index, std::shared_ptr<const ChunkPageBlock> *page_block);
     Status write_index(std::span<const DurableCapturedFrame *const> frames,
                        std::shared_ptr<const ChunkPageBlock>       *page_block);

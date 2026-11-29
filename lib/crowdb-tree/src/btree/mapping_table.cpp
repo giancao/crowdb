@@ -131,26 +131,27 @@ std::optional<uint64_t> MappingTable::oldest_writeback_page() const noexcept
 
 size_t MappingTable::path_copy_bound() noexcept
 {
-    return (4 * detail::shared_allocation_bound<Directory>()) + detail::shared_allocation_bound<MappingSegment>();
+    // The directory of a tree is as tall as its highest page id needs. The
+    // bound is for the tallest one, so it holds without knowing the tree.
+    return (kMaxDirectoryLevels * detail::shared_allocation_bound<Directory>()) +
+           detail::shared_allocation_bound<MappingSegment>();
 }
 
 std::shared_ptr<const PageEntry> MappingTable::get(uint64_t page_id) const
 {
-    if (page_id >= kPageLimit) {
+    const auto *directory = root_.get();
+    if (page_id >= kPageLimit || directory == nullptr || !covers(directory->shift, page_id)) {
         return {};
     }
-    auto directory = root_;
-    for (unsigned shift : {24U, 18U, 12U}) {
-        if (!directory) {
+    for (auto shift = directory->shift; shift > 6; shift -= 6) {
+        const auto &child = directory->slots[(page_id >> shift) & (kFanout - 1)];
+        if (!child) {
             return {};
         }
-        directory = directory->children[(page_id >> shift) & 63];
+        directory = static_cast<const Directory *>(child.get());
     }
-    if (!directory) {
-        return {};
-    }
-    const auto &segment = directory->segments[(page_id >> 6) & 63];
-    return segment ? segment->pages[page_id & 63] : nullptr;
+    const auto &segment = directory->slots[(page_id >> 6) & (kFanout - 1)];
+    return segment ? static_cast<const MappingSegment &>(*segment).pages[page_id & (kFanout - 1)] : nullptr;
 }
 
 std::shared_ptr<const MappingTable::Directory>
@@ -159,6 +160,7 @@ MappingTable::replace_directory(const std::shared_ptr<const Directory> &old, uns
                                 const std::shared_ptr<AllocationBudget> &metadata, uint64_t now_ns)
 {
     auto next = old ? detail::reserved_shared<Directory>(metadata, *old) : detail::reserved_shared<Directory>(metadata);
+    next->shift = shift;
     ++copied.directories;
     copied.bytes += sizeof(Directory);
     while (!replacements.empty()) {
@@ -169,13 +171,13 @@ MappingTable::replace_directory(const std::shared_ptr<const Directory> &old, uns
         }
         auto group = replacements.first(count);
         if (shift > 6) {
-            next->children[index] =
-                replace_directory(next->children[index], shift - 6, group, copied, metadata, now_ns);
+            next->slots[index] = replace_directory(std::static_pointer_cast<const Directory>(next->slots[index]),
+                                                   shift - 6, group, copied, metadata, now_ns);
         }
         else {
-            auto segment = next->segments[index]
-                             ? detail::reserved_shared<MappingSegment>(metadata, *next->segments[index])
-                             : detail::reserved_shared<MappingSegment>(metadata);
+            auto segment = next->slots[index] ? detail::reserved_shared<MappingSegment>(
+                                                    metadata, static_cast<const MappingSegment &>(*next->slots[index]))
+                                              : detail::reserved_shared<MappingSegment>(metadata);
             ++copied.segments;
             copied.bytes += sizeof(MappingSegment);
             for (const auto &replacement : group) {
@@ -218,28 +220,21 @@ MappingTable::replace_directory(const std::shared_ptr<const Directory> &old, uns
             for (const auto since : segment->candidate_since_ns) {
                 segment->bounds.candidate_since_ns = oldest_time(segment->bounds.candidate_since_ns, since);
             }
-            const bool empty      = std::none_of(segment->pages.begin(), segment->pages.end(),
-                                                 [](const auto &page) { return static_cast<bool>(page); });
-            next->segments[index] = empty ? nullptr : std::move(segment);
+            const bool empty   = std::none_of(segment->pages.begin(), segment->pages.end(),
+                                              [](const auto &page) { return static_cast<bool>(page); });
+            next->slots[index] = empty ? nullptr : std::move(segment);
         }
         replacements = replacements.subspan(count);
     }
     next->bounds = {};
-    for (const auto &child : next->children) {
-        if (child) {
-            include_bounds(next->bounds, child->bounds);
+    bool used    = false;
+    for (const auto &slot : next->slots) {
+        if (slot) {
+            include_bounds(next->bounds, slot->bounds);
+            used = true;
         }
     }
-    for (const auto &segment : next->segments) {
-        if (segment) {
-            include_bounds(next->bounds, segment->bounds);
-        }
-    }
-    const bool has_children = std::any_of(next->children.begin(), next->children.end(),
-                                          [](const auto &child) { return static_cast<bool>(child); });
-    const bool has_segments = std::any_of(next->segments.begin(), next->segments.end(),
-                                          [](const auto &segment) { return static_cast<bool>(segment); });
-    return has_children || has_segments ? std::move(next) : nullptr;
+    return used ? std::move(next) : nullptr;
 }
 
 MappingTable MappingTable::replace(std::span<const PageReplacement> replacements, CopyStats &copied,
@@ -255,9 +250,27 @@ MappingTable MappingTable::replace(std::span<const PageReplacement> replacements
         previous = replacement.page_id;
     }
     auto result = *this;
-    if (!replacements.empty()) {
-        result.root_ = replace_directory(root_, 24, replacements, copied, metadata, tree_metrics_now_ns());
+    if (replacements.empty()) {
+        return result;
     }
+    // The directory grows upward until it reaches the highest page id of the
+    // batch. A level added on top holds the directory so far in its first
+    // slot, so every page id keeps its path.
+    auto root  = root_;
+    auto shift = root ? root->shift : kMinRootShift;
+    while (!covers(shift, previous)) {
+        shift += 6;
+    }
+    while (root && root->shift < shift) {
+        auto parent      = detail::reserved_shared<Directory>(metadata);
+        parent->shift    = root->shift + 6;
+        parent->bounds   = root->bounds;
+        parent->slots[0] = std::move(root);
+        ++copied.directories;
+        copied.bytes += sizeof(Directory);
+        root = std::move(parent);
+    }
+    result.root_ = replace_directory(root, shift, replacements, copied, metadata, tree_metrics_now_ns());
     return result;
 }
 } // namespace crowdb::tree

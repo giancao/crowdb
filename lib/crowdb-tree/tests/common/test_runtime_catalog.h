@@ -17,8 +17,7 @@ class TestRuntimeCatalog final : public TestRootCatalog
         current_generation = 0;
     }
 
-    std::shared_ptr<AllocationBudget>                 budget;
-    std::map<std::pair<uint64_t, uint64_t>, uint64_t> pins;
+    std::shared_ptr<AllocationBudget> budget;
 
     std::map<detail::ChunkStageId, std::set<detail::ChunkStageId>> stage_pins;
     bool (*before_root_load)(void *) = nullptr;

@@ -231,62 +231,6 @@ TEST(LocalRecovery, CorruptDirectoryOrSegmentDropsThatRootAndOpensTheNewestValid
     }
 }
 
-// A record that puts its own root page below the bound, or that marks a root
-// with pages as empty, is not a usable root.
-// The older root is only retained, so its frames are never loaded and the
-// record alone shows the fault.
-TEST(LocalRecovery, ARecordWhoseMinPageIdExcludesItsRootPageIsDropped)
-{
-    for (const bool older : {false, true}) {
-        for (const uint64_t bound : {uint64_t{1}, kInvalidPageId}) {
-            TestRecovery test;
-            test.checkpoint("first");
-            const auto first = test.root;
-            test.checkpoint("second");
-            if (older) {
-                test.root = first;
-            }
-            ASSERT_EQ(test.root.root_page_id, 0U);
-            EXPECT_EQ(test.root.min_page_id, 0U);
-            test.root.min_page_id = bound;
-            test.write_root();
-            const auto status = recover(test);
-            ASSERT_TRUE(status.ok()) << status.to_string();
-            const auto &result = test.operation->result();
-            ASSERT_EQ(result.roots->roots.size(), 1U);
-            EXPECT_EQ(result.roots->roots[0]->root.snapshot_seq, older ? 2U : 1U);
-            EXPECT_EQ(result.latest->min_page_id, 0U);
-            test.original.expect_read(older ? "second" : "first");
-        }
-    }
-}
-
-// A root without pages carries the empty marker; any other value is refused.
-TEST(LocalRecovery, AnEmptyRootMustCarryTheEmptyMinPageId)
-{
-    for (const bool damaged : {false, true}) {
-        TestRecovery test;
-        auto         pages = std::make_shared<CapturedDurablePages>(test.original.source.credits.credits.reservation());
-        pages->coverage    = 12;
-        ASSERT_TRUE(test.original.prepare(pages).ok());
-        Completion done;
-        test.original.run(&done);
-        ASSERT_EQ(done.values.load(), 1U) << done.status.to_string();
-        test.root = test.original.operation->result().checkpoint->root;
-        ASSERT_EQ(test.root.root_page_id, kInvalidPageId);
-        ASSERT_EQ(test.root.min_page_id, kInvalidPageId);
-        if (damaged) {
-            test.root.min_page_id = 0;
-            test.write_root();
-            expect_corruption(test);
-            continue;
-        }
-        const auto status = recover(test);
-        ASSERT_TRUE(status.ok()) << status.to_string();
-        EXPECT_EQ(test.operation->result().latest->min_page_id, kInvalidPageId);
-    }
-}
-
 TEST(LocalRecovery, EveryRootCorruptIsCorruptionRatherThanAnEmptyStore)
 {
     TestRecovery test;

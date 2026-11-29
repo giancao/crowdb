@@ -86,10 +86,8 @@ Status RecoveredStateOperation::create_readable(std::shared_ptr<const ReadablePa
         state->limits   = limits;
         state->path.reserve(limits.max_depth);
         state->building = detail::reserved_shared<TreeRoot>(metadata, metadata, state->captured->coverage);
-        state->building->root_page_id = state->captured->root_page_id;
-        state->building->next_page_id = state->captured->next_page_id;
-        // Every frame the traversal reaches lowers it to the exact minimum.
-        state->building->min_page_id     = kInvalidPageId;
+        state->building->root_page_id    = state->captured->root_page_id;
+        state->building->next_page_id    = state->captured->next_page_id;
         state->building->generation      = state->captured->generation == 0 ? 1 : state->captured->generation;
         state->building->coverage        = state->captured->coverage;
         state->building->index_summaries = state->captured->index_summaries;

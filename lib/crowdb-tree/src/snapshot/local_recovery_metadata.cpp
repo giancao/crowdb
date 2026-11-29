@@ -208,9 +208,7 @@ void LocalRecoveryOperation::State::begin_root(const snapshot::RootRecord &recor
     opening     = open;
     if (record.segment_slots != kMappingSegmentSize ||
         record.next_page_id > kMappingSegmentSize * kMaxMappingSegments || record.segdir_len < 20 ||
-        (record.segdir_len - 20) % 32 != 0 ||
-        (record.root_page_id == kInvalidPageId ? record.min_page_id != kInvalidPageId
-                                               : record.min_page_id > record.root_page_id)) {
+        (record.segdir_len - 20) % 32 != 0) {
         reject(Status::corruption("invalid root record"));
         return;
     }
@@ -223,7 +221,6 @@ void LocalRecoveryOperation::State::begin_root(const snapshot::RootRecord &recor
         pages                = detail::reserved_shared<CapturedDurablePages>(budget.bytes, budget.bytes);
         pages->root_page_id  = record.root_page_id;
         pages->next_page_id  = record.next_page_id;
-        pages->min_page_id   = record.min_page_id;
         pages->coverage      = record.last_applied_slot;
         pages->root_summary  = record.root_summary;
         pages->generation    = record.snapshot_seq;

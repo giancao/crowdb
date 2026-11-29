@@ -15,10 +15,12 @@ pub(super) struct MetadataReclaim {
 impl Partition {
     /// Reclaims one bounded batch of retired WAL chunk records.
     ///
-    /// The current records still map the complete retained WAL, so existing
-    /// tree checkpoints and retry history remain recoverable. This does not
-    /// trim WAL bytes or advance tree retention. Transition pins retain their
-    /// exact record generations and suppress maintenance.
+    /// The current records still map the complete retained WAL, so the tree
+    /// roots the catalog retains and retry history remain recoverable. This
+    /// does not trim WAL bytes. The tree's storage pass asks the root catalog
+    /// to retire old roots before it collects; the catalog's retention policy
+    /// and pins decide how many leave. Transition pins retain their exact
+    /// record generations and suppress maintenance.
     ///
     /// Returns true when another batch may remain. Callers revisit other
     /// hosted partitions before continuing backlog work.
@@ -54,7 +56,8 @@ impl Partition {
             .store(Some(Arc::new(MetadataReclaim { generation, pending })));
         // Keep the two finite cursors independent. A tree error leaves the
         // completed WAL metadata watermark intact and does not authorize trim.
-        let tree_pending = self.tree.collect_storage().await?;
-        Ok(pending || tree_pending)
+        let tree = self.tree.collect_storage().await?;
+        self.metrics.retire_tree_roots(tree.roots_retired);
+        Ok(pending || tree.more)
     }
 }

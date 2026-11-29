@@ -10,7 +10,7 @@ inline constexpr size_t kChunkMappingSegmentEntryLimit  = 64;
 inline constexpr size_t kChunkPageEntryReferenceLimit   = 4096;
 inline constexpr size_t kChunkMappingSegmentHeaderBytes = 48;
 inline constexpr size_t kChunkPageEntryBytes            = 128;
-inline constexpr size_t kChunkRootHeaderBytes           = 248;
+inline constexpr size_t kChunkRootHeaderBytes           = 240;
 inline constexpr size_t kChunkRootEntryBytes            = 96;
 inline constexpr size_t kChunkMappingSegmentWindowBytes =
     kChunkMappingSegmentHeaderBytes + 4 +
@@ -27,9 +27,6 @@ struct ChunkRootIdentity
     uint64_t gc_floor          = 0;
     uint64_t root_page_id      = kInvalidPageId;
     uint64_t next_page_id      = 0;
-    // The lowest PID among this root's frames, kInvalidPageId without frames.
-    // A reader relies only on no frame being below it. The commit fills it.
-    uint64_t min_page_id       = 0;
     uint64_t wal_replay_offset = 0;
     // Committer's wall clock; the age of this root for retention. Zero is
     // stamped when the manifest is encoded.

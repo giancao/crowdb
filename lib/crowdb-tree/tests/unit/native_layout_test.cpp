@@ -116,14 +116,18 @@ TEST(NativeLayout, RejectsConflictingAliasesAndStopsAtTheDependencyStepLimit)
     EXPECT_EQ(conflicting.step().code(), Code::kCorruption);
 }
 
-TEST(NativeLayout, BoundRejectsCountAndNamespaceOverflow)
+TEST(NativeLayout, BoundRejectsACountTooLargeToReserve)
 {
     TestNativeLayout    test;
     NativeLayoutPlanner planner(test.view, {.max_frames = 1, .max_dependency_steps = 1}, {}, 7, 9);
     EXPECT_EQ(planner.accept(test.page(0, 1)).code(), Code::kResourceExhausted);
     EXPECT_EQ(planner.frame_count(), 0U);
-    EXPECT_FALSE(NativeLayoutPlanner::allocation_bound(UINT64_MAX, {}));
-    EXPECT_FALSE(NativeLayoutPlanner::allocation_bound(1, {.max_frames = UINT64_MAX}));
+    // Every 64-bit value but kInvalidPageId is a page id, so no next page id
+    // is outside the namespace. What is rejected is a count of frames whose
+    // reservation does not fit.
+    EXPECT_FALSE(NativeLayoutPlanner::allocation_bound(UINT64_MAX, {.max_frames = UINT64_MAX}));
+    EXPECT_TRUE(NativeLayoutPlanner::allocation_bound(UINT64_MAX, {}));
+    EXPECT_TRUE(NativeLayoutPlanner::allocation_bound(1, {.max_frames = UINT64_MAX}));
     EXPECT_FALSE(NativeLayoutPlanner::allocation_bound(1, {.max_frames = 0}));
 }
 } // namespace

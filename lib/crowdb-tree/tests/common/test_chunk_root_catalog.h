@@ -4,8 +4,11 @@
 #include "common/test_stage_catalog.h"
 #include "page_store/chunk/chunk_pin_release.h"
 
+#include <algorithm>
 #include <functional>
 #include <map>
+#include <string>
+#include <vector>
 
 namespace crowdb::tree::test_chunk
 {
@@ -42,6 +45,13 @@ class TestRootCatalog : public detail::TestStageCatalog, public detail::ChunkPro
     bool                                                                fail_query            = false;
     bool                                                                delete_before_acquire = false;
     std::function<bool(AsyncCompletion)>                                after_root_load_async;
+    // Retention as a host keeps it. Retirement is a prefix that stops below
+    // the lowest pin and leaves the newest `retain_newest` roots.
+    size_t                                            retain_newest = 3;
+    std::map<std::pair<uint64_t, uint64_t>, uint64_t> pins;
+    mutable std::vector<std::string>                  retention_calls;
+    // Takes the completion of an unpin and answers it later when it returns true.
+    std::function<bool(AsyncCompletion)> hold_unpin;
 
     detail::ChunkProtectionCatalog *protection() noexcept override
     {
@@ -77,6 +87,8 @@ class TestRootCatalog : public detail::TestStageCatalog, public detail::ChunkPro
         next->checksum              = checksum;
         next->expected_checksum     = expected_checksum;
         next->after_root_load_async = after_root_load_async;
+        next->retain_newest         = retain_newest;
+        next->pins                  = pins;
         return next;
     }
 
@@ -292,6 +304,76 @@ class TestRootCatalog : public detail::TestStageCatalog, public detail::ChunkPro
                       detail::ChunkPinProgress * /*unused*/) override
     {
         return Status::not_supported();
+    }
+
+    // Every generation whose root is still kept, ascending.
+    [[nodiscard]] std::vector<uint64_t> generations() const
+    {
+        std::vector<uint64_t> kept;
+        for (const auto &[generation, root] : retained_roots) {
+            // The first commit files the empty predecessor under zero.
+            if (generation != 0) {
+                kept.push_back(generation);
+            }
+        }
+        if (current_generation != 0) {
+            kept.push_back(current_generation);
+        }
+        return kept;
+    }
+
+    uint64_t reclaim_before(uint64_t /*tree*/, uint64_t generation) override
+    {
+        retention_calls.push_back("retire below " + std::to_string(generation));
+        auto bound = generation;
+        for (const auto &[identity, pinned] : pins) {
+            bound = std::min(bound, pinned);
+        }
+        uint64_t retired = 0;
+        for (auto oldest = retained_roots.upper_bound(0);
+             oldest != retained_roots.end() && oldest->first < bound && generations().size() > retain_newest;
+             oldest = retained_roots.upper_bound(0)) {
+            retained_roots.erase(oldest);
+            ++retired;
+        }
+        return retired;
+    }
+
+    void submit_list_generations(uint64_t /*tree*/, uint64_t after, uint32_t limit, std::vector<uint64_t> *out,
+                                 AsyncCompletion completion) const override
+    {
+        retention_calls.push_back("list after " + std::to_string(after));
+        out->clear();
+        for (const auto generation : generations()) {
+            if (generation > after && out->size() < limit) {
+                out->push_back(generation);
+            }
+        }
+        completion.complete(Status::Ok());
+    }
+
+    Status pin_generation(uint64_t /*tree*/, uint64_t high, uint64_t low, uint64_t generation) override
+    {
+        retention_calls.push_back("pin " + std::to_string(generation));
+        // One identity names one generation, as the host has it.
+        const auto [at, inserted] = pins.try_emplace({high, low}, generation);
+        return inserted || at->second == generation ? Status::Ok() : Status::invalid_argument();
+    }
+
+    Status unpin_generation(uint64_t /*tree*/, uint64_t high, uint64_t low) override
+    {
+        retention_calls.emplace_back("unpin");
+        pins.erase({high, low});
+        return Status::Ok();
+    }
+
+    void submit_unpin_generation(uint64_t tree, uint64_t high, uint64_t low, AsyncCompletion completion) override
+    {
+        auto status = unpin_generation(tree, high, low);
+        if (hold_unpin && hold_unpin(completion)) {
+            return;
+        }
+        completion.complete(std::move(status));
     }
 
   private:
