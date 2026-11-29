@@ -431,6 +431,9 @@ CONSOLE_OPERATION_CASES = (
          service_overrides=(("chunk-kv", "[storage]\nstream_chunk_capacity_bytes = 1048576\n"),), client_timeout=480),
     Case("console.native.recovery", "console::native_recovery::all_typed_restarts_preserve_objects_and_keep_one_live_process", native_client=True),
     Case("console.native.load", "console::native_load::production_load_keeps_heartbeats_and_durable_bytes_across_owner_restart", native_client=True),
+    # The product keeps three roots for an hour. One root and five seconds let the roots the balance leaves behind retire within the case.
+    Case("console.native.retention", "console::native_retention::maintenance_retires_old_roots_and_deletes_their_tree_chunks", native_client=True,
+         service_overrides=(("chunk-kv", "[tree.tuning]\nmin_retained_roots = 1\nroot_retention_duration_ms = 5000\n"),)),
     Case("console.native.inspection", "console::native_browser::page_layout_and_iceberg_inspection", native_client=True, native_disk_gib=(80, 256, 256), client_timeout=3840),
     Case("console.native.inspection", "console::native_browser::catalog_resource_navigation", native_client=True, native_disk_gib=(80, 256, 256), client_timeout=360),
     Case("console.native.browser.ownership", "console::native_browser::chunk_ownership_scope", native_client=True, client_timeout=360),

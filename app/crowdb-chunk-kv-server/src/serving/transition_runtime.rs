@@ -133,11 +133,14 @@ impl TransitionProcessor {
                 .persist_transfer_transition(machine.transition(), revision)
                 .await?;
         }
-        if (machine.transition().target.instance_id == self.instance_id
-            && machine.transition().phase == TransferPhase::CatalogCommitted)
-            || (machine.transition().source.instance_id == self.instance_id
-                && machine.transition().phase == TransferPhase::Aborted)
-        {
+        if matches!(
+            machine.transition().phase,
+            TransferPhase::CatalogCommitted | TransferPhase::Aborted
+        ) {
+            // The pin is keyed by this transition, not by who holds the
+            // partition. The instance the record names may be gone before it
+            // releases; whichever instance hosts the partition now does it,
+            // or the pin would stop that tree's roots from ever retiring.
             self.executor
                 .release_transfer_generation_pin(machine.transition())
                 .await?;
@@ -158,6 +161,18 @@ impl TransitionProcessor {
         mut revision: u64,
     ) -> Result<(), MonitorError> {
         let mut machine = SplitStateMachine::restore(transition)?;
+        if matches!(
+            machine.transition().phase,
+            SplitPhase::CatalogCommitted | SplitPhase::Aborted
+        ) {
+            // Both pins are keyed by this split. Whichever instance hosts a
+            // side releases its pin, not only the owner the record names: a
+            // side may have moved after that owner went away. A committed
+            // split keeps them until its child is independent.
+            self.executor
+                .release_split_generation_pin(machine.transition())
+                .await?;
+        }
         if machine.transition().parent_owner.instance_id != self.instance_id {
             return Ok(());
         }
@@ -186,15 +201,7 @@ impl TransitionProcessor {
                 .persist_split_transition(machine.transition(), revision)
                 .await?;
         }
-        if machine.transition().phase == SplitPhase::CatalogCommitted {
-            self.executor
-                .release_split_generation_pin(machine.transition())
-                .await?;
-        }
         if machine.transition().phase == SplitPhase::Aborted {
-            self.executor
-                .release_split_generation_pin(machine.transition())
-                .await?;
             self.executor.abort_split(machine.transition(), revision).await?;
         }
         Ok(())

@@ -64,6 +64,54 @@ void flip(PageStore &device, uint64_t address)
 }
 } // namespace
 
+// A persistent round that finds nothing changed writes nothing, unless a
+// retained root has expired since: then it commits a catalog without it, so a
+// tree nobody writes to still lets its old roots and their WAL prefix go.
+TEST(LocalRootRetention, AnUnchangedPersistentRoundRetiresARootThatExpiredSinceTheLastCommit)
+{
+    TestCheckpoint test({.min_retained_roots = 2, .root_retention_duration_ms = 100});
+    commit(test, "one", 10, 1000);
+    commit(test, "two", 11, 1010);
+    const auto pages = test.materialize("three", 12);
+    ASSERT_TRUE(test.prepare(pages, {.commit_time_ms = 1020}).ok());
+    Completion third;
+    test.run(&third);
+    ASSERT_EQ(third.values.load(), 1U) << third.status.to_string();
+    EXPECT_EQ(test.registry->retained_roots(), 3U);
+    const auto sequence        = test.registry->snapshot_sequence();
+    const auto unchanged_round = [&](uint64_t time) {
+        ASSERT_TRUE(test.prepare(pages, {.commit_time_ms = time}).ok());
+        Completion done;
+        test.run(&done);
+        ASSERT_EQ(done.values.load(), 1U) << done.status.to_string();
+    };
+
+    // The oldest root is 50 ms old: nothing to retire, nothing written.
+    auto events = test.store->events.size();
+    unchanged_round(1050);
+    EXPECT_EQ(test.store->events.size(), events);
+    EXPECT_EQ(test.registry->retained_roots(), 3U);
+
+    // It is 105 ms old now. A new catalog, its barrier, the commit record and
+    // its barrier; the unchanged root gets no record and keeps its sequence.
+    unchanged_round(1105);
+    EXPECT_EQ(test.store->events.size(), events + 4);
+    EXPECT_EQ(test.registry->retained_roots(), 2U);
+    EXPECT_EQ(test.registry->oldest_retained_coverage(), 11U);
+    EXPECT_EQ(test.registry->durable_coverage(), 12U);
+    EXPECT_EQ(test.registry->snapshot_sequence(), sequence);
+    std::vector<snapshot::RootRecord> roots;
+    ASSERT_TRUE(snapshot::read_root_catalog(*test.store->device, 4096, &roots).ok());
+    EXPECT_EQ(sequences(roots), (std::vector<uint64_t>{2, 3}));
+    test.expect_read("three");
+
+    // The count keeps the remaining two however old they get.
+    events = test.store->events.size();
+    unchanged_round(9000);
+    EXPECT_EQ(test.store->events.size(), events);
+    EXPECT_EQ(test.registry->retained_roots(), 2U);
+}
+
 TEST(LocalRootRetention, RetiresOnlyRootsBeyondTheCountThatAreAlsoOlderThanTheDuration)
 {
     const RootRetentionPolicy policy{.min_retained_roots = 2, .root_retention_duration_ms = 100};

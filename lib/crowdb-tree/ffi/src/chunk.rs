@@ -614,3 +614,20 @@ pub fn chunk_root_manifest_commit_time_ms(manifest: &[u8]) -> Option<u64> {
     } != 0)
         .then_some(commit_time_ms)
 }
+
+/// The epoch of the writer that committed an encoded Chunk root manifest, and
+/// the root's durable coverage (the last applied slot it contains), in that
+/// order. `None` under the same conditions as the commit time.
+#[must_use]
+pub fn chunk_root_manifest_frontier(manifest: &[u8]) -> Option<(u64, u64)> {
+    let (mut owner_epoch, mut coverage) = (0, 0);
+    (unsafe {
+        sys::ct_chunk_root_manifest_frontier(
+            manifest.as_ptr(),
+            manifest.len(),
+            &mut owner_epoch,
+            &mut coverage,
+        )
+    } != 0)
+        .then_some((owner_epoch, coverage))
+}

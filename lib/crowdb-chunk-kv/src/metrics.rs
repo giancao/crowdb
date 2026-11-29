@@ -24,6 +24,7 @@ pub struct PartitionMetrics {
     reclaimed_journal_bytes: AtomicU64,
     reclaimed_tree_bytes: AtomicU64,
     retired_tree_roots: AtomicU64,
+    removed_tree_stages: AtomicU64,
     reclaimed_stream_metadata_records: AtomicU64,
     split_begins: AtomicU64,
     split_entries_examined: AtomicU64,
@@ -69,6 +70,9 @@ pub struct PartitionMetricsSnapshot {
     pub reclaimed_tree_bytes: u64,
     /// Roots the catalog retired when periodic storage collection asked.
     pub retired_tree_roots: u64,
+    /// Tree stages periodic storage collection removed after their physical
+    /// deletion was acknowledged.
+    pub removed_tree_stages: u64,
     pub reclaimed_stream_metadata_records: u64,
     pub split_begins: u64,
     pub split_entries_examined: u64,
@@ -115,6 +119,7 @@ impl PartitionMetrics {
             reclaimed_journal_bytes: self.reclaimed_journal_bytes.load(Ordering::Relaxed),
             reclaimed_tree_bytes: self.reclaimed_tree_bytes.load(Ordering::Relaxed),
             retired_tree_roots: self.retired_tree_roots.load(Ordering::Relaxed),
+            removed_tree_stages: self.removed_tree_stages.load(Ordering::Relaxed),
             reclaimed_stream_metadata_records: self.reclaimed_stream_metadata_records.load(Ordering::Relaxed),
             split_begins: self.split_begins.load(Ordering::Relaxed),
             split_entries_examined: self.split_entries_examined.load(Ordering::Relaxed),
@@ -211,8 +216,11 @@ impl PartitionMetrics {
         self.reclaimed_tree_bytes.fetch_add(tree, Ordering::Relaxed);
     }
 
-    pub(crate) fn retire_tree_roots(&self, roots: u64) {
-        self.retired_tree_roots.fetch_add(roots, Ordering::Relaxed);
+    pub(crate) fn collect_tree_storage(&self, roots_retired: u64, stages_removed: u64) {
+        self.retired_tree_roots
+            .fetch_add(roots_retired, Ordering::Relaxed);
+        self.removed_tree_stages
+            .fetch_add(stages_removed, Ordering::Relaxed);
     }
 
     pub(crate) fn split_begin(&self) {

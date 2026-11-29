@@ -152,8 +152,10 @@ void LocalCheckpointOperation::State::finish_segments()
                             image->root.inner_count == previous->root.inner_count;
         if (unchanged) {
             // An unchanged root adds no root record. A new catalog alone is
-            // committed when that releases roots the previous commit retired.
-            if (limits.retire_previous_roots && registry->needs_root_retirement()) {
+            // committed when that releases roots the previous commit retired,
+            // or when a retained root has expired: while nothing changes the
+            // tree, no other commit would apply the policy to it.
+            if ((limits.retire_previous_roots && registry->needs_root_retirement()) || retires_roots()) {
                 begin_catalog();
             }
             else {
@@ -269,6 +271,16 @@ void LocalCheckpointOperation::State::directory_window()
     std::ranges::fill(window->bytes.subspan(written, bytes - written), uint8_t{0});
     directory_offset += bytes;
     io(false, address, bytes, Stage::DirectoryWritten);
+}
+
+bool LocalCheckpointOperation::State::retires_roots() const
+{
+    const auto &current = registry->current_;
+    if (!current) {
+        return false;
+    }
+    const auto now = limits.commit_time_ms != 0 ? limits.commit_time_ms : detail::durable_write_time_ms();
+    return registry->policy().retired(current->roots, now) != 0;
 }
 
 void LocalCheckpointOperation::State::begin_catalog()

@@ -68,6 +68,10 @@ Status decode_chunk_root(std::span<const uint8_t> bytes, uint64_t tree, uint64_t
 // Commit time of an encoded root manifest of the current format, read without
 // decoding its directory. False when the bytes are not such a manifest.
 [[nodiscard]] bool chunk_root_commit_time(std::span<const uint8_t> bytes, uint64_t *commit_time_ms) noexcept;
+// The epoch of the writer that committed such a manifest and its durable
+// coverage, read the same way.
+[[nodiscard]] bool chunk_root_frontier(std::span<const uint8_t> bytes, uint64_t *owner_epoch,
+                                       uint64_t *coverage) noexcept;
 Status encode_chunk_mapping_segment(const ChunkRootIdentity &identity, uint64_t ordinal,
                                     std::span<const DurableCapturedFrame *const> frames, ChunkMetadataBytes *out);
 

@@ -10,6 +10,8 @@ namespace crowdb::tree::chunk_codec
 inline constexpr uint64_t kRootMagic  = 0x33544F4F524B4843ULL;
 inline constexpr uint64_t kRootFormat = 5;
 // Word index of the commit time, after the summary and summaries reference.
+inline constexpr size_t   kRootOwnerEpochWord = 4;
+inline constexpr size_t   kRootCoverageWord   = 7;
 inline constexpr size_t   kRootCommitTimeWord = 29;
 inline constexpr uint64_t kIndexMagic         = 0x335845444E494843ULL;
 

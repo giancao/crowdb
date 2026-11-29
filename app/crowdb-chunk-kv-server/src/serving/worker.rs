@@ -170,7 +170,9 @@ impl TransitionExecutor {
     }
 
     /// Idempotently releases a transfer's exact-root pin after durable
-    /// transition evidence no longer requires its overlay.
+    /// transition evidence no longer requires its overlay. The pin belongs to
+    /// the transition, so the instance that hosts the partition releases it
+    /// whether or not the transition names it.
     ///
     /// # Errors
     ///
@@ -183,6 +185,14 @@ impl TransitionExecutor {
         let Some(partition) = self.service.hosted_partition(transition.partition_id) else {
             return Ok(());
         };
+        // A committed transfer leaves its source a fenced handle of the old
+        // epoch, which reconciliation is about to drop. The release is left
+        // to the target or a later owner.
+        if transition.phase == TransferPhase::CatalogCommitted
+            && partition.snapshot().ownership_epoch < transition.target_epoch
+        {
+            return Ok(());
+        }
         partition
             .release_generation_pin(crowdb_chunk_kv::TransitionId {
                 high: transition.transition_id.high,

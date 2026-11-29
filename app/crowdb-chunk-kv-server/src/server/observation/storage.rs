@@ -28,6 +28,7 @@ pub(super) fn tree(observation: Result<TreeObservation>) -> Value {
     let maintenance = json!({
         "checkpoints":stats.checkpoints.to_string(),
         "reclaimed_tree_bytes":stats.reclaimed_tree_bytes.to_string(),
+        "retired_tree_roots":stats.retired_tree_roots.to_string(),
         "reclaimed_journal_bytes":stats.reclaimed_journal_bytes.to_string(),
         "split_pages_reused":stats.split_pages_reused.to_string(),
         "split_pages_rebuilt":stats.split_pages_rebuilt.to_string(),

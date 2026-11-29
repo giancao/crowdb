@@ -137,6 +137,15 @@ int ct_chunk_root_manifest_commit_time_ms(const uint8_t *manifest, size_t length
     return crowdb::tree::chunk_root_commit_time({manifest, length}, out_commit_time_ms) ? 1 : 0;
 }
 
+int ct_chunk_root_manifest_frontier(const uint8_t *manifest, size_t length, uint64_t *out_owner_epoch,
+                                    uint64_t *out_coverage)
+{
+    if (manifest == nullptr || out_owner_epoch == nullptr || out_coverage == nullptr) {
+        return 0;
+    }
+    return crowdb::tree::chunk_root_frontier({manifest, length}, out_owner_epoch, out_coverage) ? 1 : 0;
+}
+
 uint64_t ct_root_catalog_reclaim_before(ct_root_catalog *catalog, uint64_t tree_id, uint64_t generation)
 {
     if (catalog == nullptr || catalog->catalog == nullptr) {

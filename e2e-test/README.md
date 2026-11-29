@@ -125,6 +125,7 @@ The other native scopes reuse three formal nodes with all 18 typed services:
 - `console.native.recovery`: every typed service restart, the live authority leader, old/new container PIDs, exact inventory and durable object bytes.
 - `console.native.browser.s3`: host-browser multipart upload, HEAD, preview, physical placement/navigation and deletion.
 - `console.native.load`: production 32-MiB Chunk-KV load, heartbeat/lease bounds, retained-byte scale and exact data after owner restart.
+- `console.native.retention`: with a one-root, five-second retention override, the owners' periodic maintenance retires the roots the count balance leaves behind and ChunkDB deletes the Tree chunks only they referenced; every record stays readable.
 
 Disk capacities are declared per fixture and recorded with endpoints; mounted sparse files and public deployment use the same values. No image rebuild or server test mode is needed for a capacity profile.
 

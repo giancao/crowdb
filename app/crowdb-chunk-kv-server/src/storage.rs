@@ -409,8 +409,11 @@ impl ChunkKvStorage {
                 entry.owner_epoch
             ))
         })?;
-        let (page_store, catalog) = self.open_assignment_tree(entry, record.metadata_group_id).await?;
-        if let Some(overlay) = &entry.artifact.tail_overlay {
+        let (page_store, catalog, materialized) =
+            self.open_assignment_tree(entry, record.metadata_group_id).await?;
+        // A materialized overlay is recovered like an assignment without one:
+        // from the newest root and this partition's own WAL.
+        if let Some(overlay) = entry.artifact.tail_overlay.as_ref().filter(|_| !materialized) {
             let parent_stream = self
                 .streams
                 .open_read_only_current(overlay.source_stream_name, self.metadata_store_id)

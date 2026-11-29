@@ -88,24 +88,14 @@ impl ChunkKvStorage {
         Ok((store, catalog))
     }
 
+    /// Opens the tree of a catalog assignment. The flag tells whether an
+    /// overlay the entry carries was already materialized: then the newest
+    /// root was opened, and the overlay must not be replayed.
     pub(super) async fn open_assignment_tree(
         &self,
         entry: &crowdb_protocol::chunk_kv::ChunkKvRangeCatalogEntry,
         metadata_group_id: u64,
-    ) -> Result<(Arc<PageStore>, Arc<KvRootCatalogStore>), StorageRuntimeError> {
-        let open_generation = entry
-            .artifact
-            .tail_overlay
-            .as_ref()
-            .map_or(0, |overlay| overlay.base_root_manifest_generation);
-        let options = ChunkRuntimeOptions {
-            tree_id: entry.artifact.tree_id,
-            owner_epoch: entry.owner_epoch,
-            open_generation,
-            iu_size: 0,
-            mirror_copies: 0,
-            max_chunk_bytes: 0,
-        };
+    ) -> Result<(Arc<PageStore>, Arc<KvRootCatalogStore>, bool), StorageRuntimeError> {
         let catalog = KvRootCatalogStore::for_assignment(
             self.kv.clone(),
             self.metadata_store_id,
@@ -118,6 +108,21 @@ impl ChunkKvStorage {
             error
         })?;
         let catalog = self.bind_catalog(catalog)?;
+        let materialized = Self::overlay_materialized(entry, &catalog).await?;
+        let open_generation = entry
+            .artifact
+            .tail_overlay
+            .as_ref()
+            .filter(|_| !materialized)
+            .map_or(0, |overlay| overlay.base_root_manifest_generation);
+        let options = ChunkRuntimeOptions {
+            tree_id: entry.artifact.tree_id,
+            owner_epoch: entry.owner_epoch,
+            open_generation,
+            iu_size: 0,
+            mirror_copies: 0,
+            max_chunk_bytes: 0,
+        };
         let page_store = self.open_tree_page_store(
             options,
             Arc::new(
@@ -135,7 +140,38 @@ impl ChunkKvStorage {
                 tracing::warn!(tree_id = entry.artifact.tree_id, error = %error, "assignment writer registration failed");
                 StorageRuntimeError::Tree(error.to_string())
             })?;
-        Ok((page_store, catalog))
+        Ok((page_store, catalog, materialized))
+    }
+
+    /// Whether a serving entry's overlay is already contained in the newest
+    /// root of its tree. The owner checkpoints the materialized tree before
+    /// the catalog drops the overlay; an owner that restarts in between finds
+    /// that root in the catalog. A tree opened at the older base could not
+    /// persist another root, so recovery starts from the newest one.
+    ///
+    /// A transfer keeps the tree, so its source may have left roots there
+    /// too; those replay from the source's WAL and do not count. A split
+    /// child's tree has only ever had the child's writers.
+    async fn overlay_materialized(
+        entry: &crowdb_protocol::chunk_kv::ChunkKvRangeCatalogEntry,
+        catalog: &KvRootCatalogStore,
+    ) -> Result<bool, StorageRuntimeError> {
+        let Some(overlay) = entry.artifact.tail_overlay.as_ref() else {
+            return Ok(false);
+        };
+        if entry.state != crowdb_protocol::chunk_kv::ChunkKvRangeCatalogPartitionState::Serving {
+            return Ok(false);
+        }
+        let newest = catalog
+            .newest_root()
+            .await
+            .map_err(|error| StorageRuntimeError::Tree(error.to_string()))?;
+        let same_tree = overlay.source_partition_id == entry.partition_id;
+        Ok(newest.is_some_and(|(generation, owner_epoch, coverage)| {
+            generation > overlay.base_root_manifest_generation
+                && coverage >= overlay.cutover_seq
+                && (!same_tree || owner_epoch > overlay.source_epoch)
+        }))
     }
 
     pub(super) async fn complete_tree_recovery(

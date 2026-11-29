@@ -20,6 +20,7 @@ impl ChunkKvService {
         let catalog = self.catalog.load_full();
         let partitions = self.partitions.load_full();
         let mut completed = Vec::new();
+        let mut first_error = None;
         for entry in &catalog.entries {
             if entry.owner.instance_id != self.instance_id
                 || entry.state != ChunkKvRangeCatalogPartitionState::Serving
@@ -37,28 +38,45 @@ impl ChunkKvService {
             if partition.snapshot().lifecycle != crowdb_chunk_kv::PartitionLifecycle::Serving {
                 continue;
             }
-            if !partition
-                .materialize_split_ownership(entry.owner_epoch)
-                .await?
-                .complete
-            {
-                continue;
+            // One partition that cannot finish does not hold back the others.
+            match self.materialize_split_overlay(entry, partition).await {
+                Ok(true) => completed.push(entry.partition_id),
+                Ok(false) => {}
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
             }
-            let checkpoint = partition.checkpoint(entry.owner_epoch).await?;
-            let Some(overlay) = entry.artifact.tail_overlay.as_ref() else {
-                continue;
-            };
-            if checkpoint.applied_seq < overlay.cutover_seq {
-                return Err(ChunkKvError::ApplyStateUnknown);
-            }
-            self.independently_recoverable.rcu(|current| {
-                let mut next = (**current).clone();
-                next.insert((entry.partition_id, entry.owner_epoch));
-                Arc::new(next)
-            });
-            completed.push(entry.partition_id);
         }
-        Ok(completed)
+        first_error.map_or(Ok(completed), Err)
+    }
+
+    /// One pass for one overlay entry; true once its checkpoint no longer
+    /// depends on the source's suffix.
+    async fn materialize_split_overlay(
+        &self,
+        entry: &crowdb_protocol::chunk_kv::ChunkKvRangeCatalogEntry,
+        partition: &crowdb_chunk_kv::Partition,
+    ) -> Result<bool, ChunkKvError> {
+        if !partition
+            .materialize_split_ownership(entry.owner_epoch)
+            .await?
+            .complete
+        {
+            return Ok(false);
+        }
+        let checkpoint = partition.checkpoint(entry.owner_epoch).await?;
+        let Some(overlay) = entry.artifact.tail_overlay.as_ref() else {
+            return Ok(false);
+        };
+        if checkpoint.applied_seq < overlay.cutover_seq {
+            return Err(ChunkKvError::ApplyStateUnknown);
+        }
+        self.independently_recoverable.rcu(|current| {
+            let mut next = (**current).clone();
+            next.insert((entry.partition_id, entry.owner_epoch));
+            Arc::new(next)
+        });
+        Ok(true)
     }
 
     /// Reclaims a bounded extent metadata batch for each independently recoverable owner.

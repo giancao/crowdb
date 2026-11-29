@@ -69,12 +69,14 @@ struct LocalCheckpointOperation::State : std::enable_shared_from_this<State>
     void        prepare_summaries();
     void        summaries_window();
     void        begin_catalog();
-    void        catalog_window();
-    void        commit_record();
-    void        reserve(uint64_t length, Stage next);
-    void        io(bool barrier, uint64_t address, size_t bytes, Stage next, bool commit = false);
-    void        event(Status status) noexcept;
-    void        finish(Status status) noexcept;
+    // The policy retires a root of the current catalog at this commit's time.
+    [[nodiscard]] bool retires_roots() const;
+    void               catalog_window();
+    void               commit_record();
+    void               reserve(uint64_t length, Stage next);
+    void               io(bool barrier, uint64_t address, size_t bytes, Stage next, bool commit = false);
+    void               event(Status status) noexcept;
+    void               finish(Status status) noexcept;
 
     PageLoadBudget                                  budget;
     LocalCheckpointLimits                           limits;

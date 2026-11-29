@@ -109,3 +109,68 @@ async fn metadata_maintenance_requires_a_live_independent_assignment() {
         reclaimed
     );
 }
+
+/// An assignment that still reads through a tail overlay opens at the
+/// overlay's base root after a restart or a failover. Maintenance, the only
+/// caller that asks the root catalog to retire roots, does not reach such a
+/// partition, and resumes once the catalog drops the overlay.
+#[tokio::test]
+async fn metadata_maintenance_waits_until_an_assignment_no_longer_reads_through_an_overlay() {
+    let fixture = serving_fixture::TestServingLease::start().await;
+    let service = fixture.service;
+    let partition = fixture.partition;
+    let store = fixture.store;
+    write(&partition, 1).await;
+    install_grant(&service, 1);
+    let reads = store.record_load_count();
+    assert!(!service.maintain_serving_metadata().await.unwrap());
+    assert!(store.record_load_count() > reads);
+
+    let (mut head, mut page) = catalog(
+        Id128 { high: 1, low: 2 },
+        partition.snapshot().stream_name,
+        EPOCH,
+        2,
+        Some(1),
+    );
+    page.entries[0].artifact.tail_overlay = Some(TailOverlayArtifact {
+        source_partition_id: Id128 { high: 1, low: 2 },
+        source_epoch: EPOCH - 1,
+        source_stream_name: StreamName { high: 40, low: 41 },
+        source_stream_generation: 1,
+        replay_offset: 0,
+        cutover_offset: 1,
+        base_tree_manifest: 1,
+        base_root_manifest_generation: 1,
+        base_applied_seq: 1,
+        cutover_seq: 1,
+        target_stream_start_seq: 2,
+    });
+    page.seal().unwrap();
+    head.pages[0].page_checksum = page.checksum;
+    head.seal().unwrap();
+    service
+        .install_catalog_and_reconcile(&head, &[page], &[])
+        .await
+        .unwrap();
+    install_grant(&service, 2);
+    write(&partition, 2).await;
+    let reads = store.record_load_count();
+    assert!(!service.maintain_serving_metadata().await.unwrap());
+    assert_eq!(store.record_load_count(), reads);
+
+    let (head, page) = catalog(
+        Id128 { high: 1, low: 2 },
+        partition.snapshot().stream_name,
+        EPOCH,
+        3,
+        Some(2),
+    );
+    service
+        .install_catalog_and_reconcile(&head, &[page], &[])
+        .await
+        .unwrap();
+    install_grant(&service, 3);
+    assert!(!service.maintain_serving_metadata().await.unwrap());
+    assert!(store.record_load_count() > reads);
+}

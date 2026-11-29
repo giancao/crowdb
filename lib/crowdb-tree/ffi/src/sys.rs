@@ -335,6 +335,12 @@ extern "C" {
         length: usize,
         out_commit_time_ms: *mut u64,
     ) -> c_int;
+    pub fn ct_chunk_root_manifest_frontier(
+        manifest: *const u8,
+        length: usize,
+        out_owner_epoch: *mut u64,
+        out_coverage: *mut u64,
+    ) -> c_int;
     pub fn ct_root_catalog_reclaim_before(
         catalog: *mut ct_root_catalog,
         tree_id: u64,

@@ -68,6 +68,11 @@ Status MaintenanceBuilder::merge_inner_pair(const MaintenancePathEntry &ancestor
     if (!status.ok()) {
         return status;
     }
+    if (output.pids.size() != 1) {
+        // The parent below keeps one child for the pair. A second output
+        // would enter the mapping without belonging to the tree.
+        return Status::internal_error("accepted inner merge split again");
+    }
     status = replace(right_pid, {});
     if (!status.ok()) {
         return status;
@@ -77,6 +82,10 @@ Status MaintenanceBuilder::merge_inner_pair(const MaintenancePathEntry &ancestor
     reduced.separators.erase(reduced.separators.begin() + static_cast<ptrdiff_t>(left_index));
     MaintenanceChildren parents(options.metadata);
     status = partition_inner(ancestor.pid, parent->level, reduced, &parents);
+    if (status.ok() && parents.pids.size() != 1) {
+        // Nothing above links a second parent page into the tree.
+        status = Status::internal_error("inner merge parent split after losing a child");
+    }
     if (status.ok()) {
         ++inner_merges_;
     }

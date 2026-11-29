@@ -273,6 +273,12 @@ impl ChunkKvService {
             result.materialization_duration_us = result
                 .materialization_duration_us
                 .saturating_add(metrics.materialization_duration_us);
+            result.retired_tree_roots = result
+                .retired_tree_roots
+                .saturating_add(metrics.retired_tree_roots);
+            result.removed_tree_stages = result
+                .removed_tree_stages
+                .saturating_add(metrics.removed_tree_stages);
         }
         for session in self.local_split_sessions.load().values() {
             let metrics = session.dispatcher.metrics().snapshot();

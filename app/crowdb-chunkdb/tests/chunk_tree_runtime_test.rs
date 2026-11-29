@@ -525,7 +525,14 @@ async fn partition_maintenance_alone_retires_old_roots_and_deletes_their_page_ch
     let newest = *generations.last().unwrap();
     // The count the Tree's pass reports reaches the partition's metrics:
     // every generation below the newest, the one bootstrap persisted included.
-    assert_eq!(partition.metrics().snapshot().retired_tree_roots, newest - 1);
+    let collected = partition.metrics().snapshot();
+    assert_eq!(collected.retired_tree_roots, newest - 1);
+    // A stage is one chunk; the page chunks are the ones this test tells
+    // apart from the stages that held index and summary packs.
+    assert!(
+        usize::try_from(collected.removed_tree_stages).unwrap() >= deleted_page_chunks(&after),
+        "{collected:?}"
+    );
     assert_eq!(
         partition.get(1, b"key", None).await.unwrap().unwrap().value,
         vec![u8::try_from(ROUNDS).unwrap(); 20_000]
@@ -552,6 +559,135 @@ async fn partition_maintenance_alone_retires_old_roots_and_deletes_their_page_ch
                 "generation {generation}"
             );
         }
+    }
+}
+
+/// One pseudo-random step; the measurement needs repeatable keys and values
+/// that do not compress.
+fn next_random(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+async fn put_random_value(
+    partition: &Partition,
+    sequence: &mut u64,
+    random: &mut u64,
+    key: u64,
+    bytes: usize,
+) {
+    *sequence += 1;
+    let mut value = Vec::with_capacity(bytes + 8);
+    while value.len() < bytes {
+        value.extend_from_slice(&next_random(random).to_le_bytes());
+    }
+    value.truncate(bytes);
+    partition
+        .mutate(
+            1,
+            RequestId {
+                client_high: 99,
+                client_low: 1,
+                client_sequence: *sequence,
+            },
+            MutationOperation::Put {
+                key: format!("key-{key:08}").into_bytes(),
+                value,
+            },
+        )
+        .await
+        .unwrap();
+}
+
+/// A measurement, not a contract; run it by name with `--ignored --nocapture`.
+/// One partition holds a fixed set of keys. Every round overwrites some of
+/// them, checkpoints, and runs maintenance until nothing is left to do. The
+/// catalog keeps one root with no minimum age, so whatever a collection that
+/// frees whole stages can free is freed. `ratio` is the Tree storage still
+/// allocated over the same data right after its first checkpoint: what stages
+/// with only some live pages, and the allocation unit of a stage, keep.
+///
+/// Each workload runs on a stack of its own and stays short: nothing renews
+/// the process lease of this fixture, and its WAL writer goes stale about
+/// twenty seconds after the stack starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measurement: prints the Tree storage that partly live stages keep allocated"]
+async fn measure_tree_storage_kept_by_partly_live_stages() {
+    const KEYS: u64 = 4_000;
+    const VALUE_BYTES: usize = 500;
+    const ROUNDS: u64 = 20;
+    // Keys overwritten a round, and the width of the key range they fall in.
+    for (updates, range) in [
+        (2_u64, KEYS),
+        (10, KEYS),
+        (50, KEYS),
+        (500, KEYS),
+        (50, KEYS / 10),
+    ] {
+        let stack = TestRuntimeStack::start().await;
+        let started = Instant::now();
+        let host = storage(&stack.cluster, &stack.io, &stack.process).await;
+        let bootstrap = BootstrapPartitionConfig {
+            partition_id: Id128 { high: 17, low: 18 },
+            tree_id: 42,
+            stream_name: StreamName { high: 19, low: 20 },
+            owner_epoch: 1,
+            metadata_group_id: 1,
+        };
+        let partition = host.bootstrap_partition(&bootstrap).await.unwrap();
+        partition.activate_recovered(1).unwrap();
+        let mut sequence = 0;
+        let mut random = 0x9E37_79B9_7F4A_7C15_u64;
+        for key in 0..KEYS {
+            put_random_value(&partition, &mut sequence, &mut random, key, VALUE_BYTES).await;
+        }
+        let mut first = 0;
+        for round in 0..=ROUNDS {
+            for _ in 0..if round == 0 { 0 } else { updates } {
+                let key = next_random(&mut random) % range;
+                put_random_value(&partition, &mut sequence, &mut random, key, VALUE_BYTES).await;
+            }
+            partition.checkpoint(1).await.unwrap();
+            let mut passes = 0;
+            while partition.maintain_serving_metadata(1).await.unwrap() {
+                passes += 1;
+                assert!(passes < 1_024, "maintenance did not finish");
+            }
+            let allocated = partition.estimated_bytes().unwrap();
+            if round == 0 {
+                first = allocated;
+            }
+            if round % 4 == 0 {
+                let chunks = stack.harness.store.list_chunks(None, 100_000).await.unwrap();
+                let live = |kind: ChunkType| {
+                    chunks
+                        .iter()
+                        .filter(|chunk| {
+                            chunk.chunk_type == kind as i32 && chunk.state != ChunkState::Deleted as i32
+                        })
+                        .count()
+                };
+                let metrics = partition.metrics().snapshot();
+                let hundredths = (allocated * 100 + first / 2) / first;
+                println!(
+                    "updates={updates} range={range} round={round} allocated={allocated} ratio={}.{:02} page_chunks={} index_chunks={} retired_roots={} removed_stages={} elapsed_ms={}",
+                    hundredths / 100,
+                    hundredths % 100,
+                    live(ChunkType::BtreePage),
+                    live(ChunkType::PageIndex),
+                    metrics.retired_tree_roots,
+                    metrics.removed_tree_stages,
+                    started.elapsed().as_millis(),
+                );
+            }
+        }
+        partition.suspend_for_shutdown(1).await.unwrap();
+        tokio::task::spawn_blocking(move || drop(partition))
+            .await
+            .unwrap();
+        host.drain_pin_releases().await;
     }
 }
 
@@ -760,6 +896,138 @@ async fn child_of_a_live_split_collects_its_tree_storage_without_a_restart() {
     child.suspend_for_shutdown(1).await.unwrap();
     retained.suspend_for_shutdown(2).await.unwrap();
     tokio::task::spawn_blocking(move || drop((child, retained, parent)))
+        .await
+        .unwrap();
+    host.drain_pin_releases().await;
+}
+
+/// The catalog entry of a committed split's child while it still reads
+/// through its parent: the overlay names the base root and the parent's tail.
+fn split_child_entry_with_overlay(
+    transition: &crowdb_protocol::chunk_kv::SplitTransition,
+    base: &crowdb_chunk_kv::PreparedSplitWriterArtifact,
+) -> crowdb_protocol::chunk_kv::ChunkKvRangeCatalogEntry {
+    use crowdb_protocol::chunk_kv::{
+        ChunkKvRangeCatalogEntry, ChunkKvRangeCatalogPartitionState, PartitionArtifact, TailOverlayArtifact,
+    };
+    ChunkKvRangeCatalogEntry {
+        partition_id: transition.child.partition_id,
+        range: transition.child.range.clone(),
+        owner: transition.child.owner.clone(),
+        owner_epoch: transition.child.owner_epoch,
+        state: ChunkKvRangeCatalogPartitionState::Serving,
+        artifact: PartitionArtifact {
+            tail_overlay: Some(TailOverlayArtifact {
+                source_partition_id: transition.parent_id,
+                source_epoch: base.parent_epoch,
+                source_stream_name: base.parent_stream_name,
+                source_stream_generation: base.parent_stream_generation,
+                replay_offset: base.parent_replay_offset,
+                cutover_offset: base.parent_cutover_offset,
+                base_tree_manifest: base.tree_manifest,
+                base_root_manifest_generation: base.root_manifest_generation,
+                base_applied_seq: base.base_applied_seq,
+                cutover_seq: base.applied_seq,
+                target_stream_start_seq: base.child_stream_start_seq,
+            }),
+            ..transition.child.artifact.clone()
+        },
+        transition_id: Some(transition.transition_id),
+    }
+}
+
+/// The owner of a split child copies what the child inherited, checkpoints,
+/// and only then does the catalog drop the child's overlay. Here the owner
+/// restarts in between: the entry it recovers still names the overlay and its
+/// base root, while the catalog already holds the newer root. Recovery starts
+/// from that root, without the overlay, and the child goes on checkpointing;
+/// opened at the base it could never persist another root.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_split_child_restarted_after_its_materialization_checkpoint_keeps_checkpointing() {
+    use crowdb_chunk_kv_server::Group0ControlStore;
+
+    let stack = TestRuntimeStack::start().await;
+    let host = storage(&stack.cluster, &stack.io, &stack.process).await;
+    let bootstrap = BootstrapPartitionConfig {
+        partition_id: Id128 { high: 17, low: 18 },
+        tree_id: 42,
+        stream_name: StreamName { high: 19, low: 20 },
+        owner_epoch: 1,
+        metadata_group_id: 1,
+    };
+    let put = |sequence, key: &[u8], fill| {
+        (
+            RequestId {
+                client_high: 99,
+                client_low: 1,
+                client_sequence: sequence,
+            },
+            MutationOperation::Put {
+                key: key.to_vec(),
+                value: vec![fill; 20_000],
+            },
+        )
+    };
+    let parent = host.bootstrap_partition(&bootstrap).await.unwrap();
+    parent.activate_recovered(1).unwrap();
+    for (sequence, key) in [(1, b"a"), (2, b"z")] {
+        let (request, operation) = put(sequence, key, b'v');
+        parent.mutate(1, request, operation).await.unwrap();
+    }
+    parent.checkpoint(1).await.unwrap();
+    let transition = live_split_transition(&bootstrap);
+    Group0ControlStore::from_client(stack.cluster.make_crowdb_client())
+        .persist_split_transition(&transition, 0)
+        .await
+        .unwrap();
+    let prepared = host.prepare_split(&parent, &transition, 8).await.unwrap();
+    let artifact = prepared.artifact.clone();
+    let child = prepared.child.open_warmed(PartitionConfig::default()).unwrap();
+    parent.complete_local_split_handoff(&artifact).await.unwrap();
+
+    let mut passes = 0;
+    while !child.materialize_split_ownership(1).await.unwrap().complete {
+        passes += 1;
+        assert!(passes < 1_024, "materialization did not finish");
+    }
+    let materialized = child.checkpoint(1).await.unwrap();
+    assert!(materialized.root_manifest_generation > artifact.child.root_manifest_generation);
+    assert!(materialized.applied_seq >= artifact.cutover_seq);
+    // One record that only the child's own WAL holds.
+    let (request, operation) = put(3, b"zz", b'w');
+    child.mutate(1, request, operation).await.unwrap();
+
+    let retained = parent.split_ingress().unwrap().retained_parent();
+    child.suspend_for_shutdown(1).await.unwrap();
+    retained.suspend_for_shutdown(2).await.unwrap();
+    tokio::task::spawn_blocking(move || drop((child, retained, parent)))
+        .await
+        .unwrap();
+    host.drain_pin_releases().await;
+    drop(host);
+
+    // The catalog was not republished: the child still reads through its parent.
+    let entry = split_child_entry_with_overlay(&transition, &artifact.child);
+    let host = storage(&stack.cluster, &stack.io, &stack.process).await;
+    let recovered = host.recover_partition(&entry).await.unwrap();
+    assert!(
+        !recovered.is_prepared_split_child(),
+        "the child was recovered at its base, through the overlay"
+    );
+    recovered.activate_recovered(1).unwrap();
+    for (key, fill) in [(b"z".as_slice(), b'v'), (b"zz", b'w')] {
+        assert_eq!(
+            recovered.get(1, key, None).await.unwrap().unwrap().value,
+            vec![fill; 20_000]
+        );
+    }
+    let (request, operation) = put(4, b"zzz", b'x');
+    recovered.mutate(1, request, operation).await.unwrap();
+    let next = recovered.checkpoint(1).await.unwrap();
+    assert!(next.root_manifest_generation > materialized.root_manifest_generation);
+
+    recovered.suspend_for_shutdown(1).await.unwrap();
+    tokio::task::spawn_blocking(move || drop(recovered))
         .await
         .unwrap();
     host.drain_pin_releases().await;

@@ -117,10 +117,10 @@ try {
     }
     out->identity           = {.tree              = tree,
                                .root_generation   = word(bytes, 3),
-                               .owner_epoch       = word(bytes, 4),
+                               .owner_epoch       = word(bytes, kRootOwnerEpochWord),
                                .snapshot_sequence = word(bytes, 5),
                                .page_generation   = word(bytes, 6),
-                               .coverage          = word(bytes, 7),
+                               .coverage          = word(bytes, kRootCoverageWord),
                                .gc_floor          = word(bytes, 8),
                                .root_page_id      = word(bytes, 9),
                                .next_page_id      = word(bytes, 10),
@@ -172,6 +172,18 @@ bool chunk_root_commit_time(std::span<const uint8_t> bytes, uint64_t *commit_tim
         return false;
     }
     *commit_time_ms = word(bytes, kRootCommitTimeWord);
+    return true;
+}
+
+bool chunk_root_frontier(std::span<const uint8_t> bytes, uint64_t *owner_epoch, uint64_t *coverage) noexcept
+{
+    using namespace chunk_codec;
+    if (owner_epoch == nullptr || coverage == nullptr || bytes.size() > detail::kMaxCandidateManifestBytes ||
+        !verified(bytes, kChunkRootHeaderBytes) || word(bytes, 0) != kRootMagic || word(bytes, 1) != kRootFormat) {
+        return false;
+    }
+    *owner_epoch = word(bytes, kRootOwnerEpochWord);
+    *coverage    = word(bytes, kRootCoverageWord);
     return true;
 }
 } // namespace crowdb::tree

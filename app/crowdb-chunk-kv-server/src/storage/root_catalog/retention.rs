@@ -69,6 +69,31 @@ impl KvRootCatalogStore {
         Ok((key, value, revision))
     }
 
+    /// The newest root the catalog holds: its generation, the epoch of the
+    /// writer that committed it, and its durable coverage. `None` before the
+    /// first root, or when its manifest is absent or unreadable.
+    pub(in super::super) async fn newest_root(&self) -> Result<Option<(u64, u64, u64)>, CtError> {
+        let Some((authority, _)) = self
+            .get(&catalog_key(self.tree_id, b"authority", 0))
+            .await
+            .map_err(|_| CtError::Unavailable)?
+        else {
+            return Ok(None);
+        };
+        let (_, generation) = decode_authority(&authority).ok_or(CtError::Corruption)?;
+        if generation == 0 {
+            return Ok(None);
+        }
+        let manifest = self
+            .get(&catalog_key(self.tree_id, b"manifest", generation))
+            .await
+            .map_err(|_| CtError::Unavailable)?;
+        Ok(manifest.and_then(|(bytes, _)| {
+            crowdb_tree_ffi::chunk::chunk_root_manifest_frontier(&bytes)
+                .map(|(owner_epoch, coverage)| (generation, owner_epoch, coverage))
+        }))
+    }
+
     pub(super) async fn retain_generation(
         &self,
         tree_id: u64,

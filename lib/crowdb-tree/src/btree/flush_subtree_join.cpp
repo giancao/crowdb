@@ -435,16 +435,18 @@ Status FlushBatch::State::Subtree::prepare_root()
         }
         const auto child = page->inner->children.front();
         // Root deletions belong to the original task that owns that PID.
+        bool owned  = false;
         auto remove = [&](auto &&self, Subtree &task) -> Status {
             if (task.pid == root ||
                 (task.builder && task.builder->lookup(root) != task.builder->view->mapping.get(root))) {
+                owned = true;
                 task.prepare_builder();
                 return task.builder->replace(root, {});
             }
             for (auto &next : task.children) {
                 if (next != nullptr) {
                     auto status = self(self, *next);
-                    if (!status.ok()) {
+                    if (!status.ok() || owned) {
                         return status;
                     }
                 }
@@ -454,6 +456,11 @@ Status FlushBatch::State::Subtree::prepare_root()
         auto removed = remove(remove, *this);
         if (!removed.ok()) {
             return removed;
+        }
+        if (!owned) {
+            // Moving the root below a page nobody removes would leave that
+            // page in the mapping without belonging to the tree.
+            return Status::internal_error("flush root contraction found no task owning the old root");
         }
         root = child;
     }

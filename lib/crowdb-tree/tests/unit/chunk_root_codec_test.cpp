@@ -69,6 +69,14 @@ TEST(ChunkRootCodec, RoundTripKeepsRootSequenceAndWalDistinctFromPageGeneration)
         chunk_codec::put(damaged, 1, chunk_codec::kRootFormat - 1);
         chunk_codec::seal(damaged);
         EXPECT_FALSE(chunk_root_commit_time(damaged, &commit_time));
+        // So are the writer's epoch and the coverage, under the same rule.
+        uint64_t epoch    = 0;
+        uint64_t coverage = 0;
+        EXPECT_FALSE(chunk_root_frontier(damaged, &epoch, &coverage));
+        ASSERT_TRUE(chunk_root_frontier(bytes, &epoch, &coverage));
+        EXPECT_EQ(epoch, decoded.identity.owner_epoch);
+        EXPECT_EQ(coverage, 15U);
+        EXPECT_FALSE(chunk_root_frontier(bytes, nullptr, &coverage));
     }
     ChunkRootManifest wrong_root(credits.credits.reservation());
     EXPECT_EQ(decode_chunk_root(bytes, 19, 8, &wrong_root).code(), Code::kCorruption);

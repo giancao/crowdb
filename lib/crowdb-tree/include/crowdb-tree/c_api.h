@@ -271,7 +271,11 @@ uint64_t  ct_root_catalog_reclaim_before(ct_root_catalog *catalog, uint64_t tree
 // Commit time (committer's wall clock, milliseconds) of an encoded Chunk root
 // manifest. Returns 1 and stores it when the bytes are a manifest of the
 // current format with a valid checksum; 0 otherwise.
-int       ct_chunk_root_manifest_commit_time_ms(const uint8_t *manifest, size_t length, uint64_t *out_commit_time_ms);
+int ct_chunk_root_manifest_commit_time_ms(const uint8_t *manifest, size_t length, uint64_t *out_commit_time_ms);
+// The epoch of the writer that committed such a manifest, and its durable
+// coverage: the last applied slot its root contains. Same return convention.
+int       ct_chunk_root_manifest_frontier(const uint8_t *manifest, size_t length, uint64_t *out_owner_epoch,
+                                          uint64_t *out_coverage);
 ct_status ct_root_catalog_pin_generation(ct_root_catalog *catalog, uint64_t tree_id, uint64_t transition_high,
                                          uint64_t transition_low, uint64_t generation);
 ct_status ct_root_catalog_unpin_generation(ct_root_catalog *catalog, uint64_t tree_id, uint64_t transition_high,

@@ -20,6 +20,8 @@ pub struct StorageCollection {
     pub more: bool,
     /// Roots the root catalog retired when the pass asked, before it swept.
     pub roots_retired: u64,
+    /// Stages the pass removed after their physical deletion was acknowledged.
+    pub stages_removed: u64,
 }
 
 #[async_trait]
@@ -672,6 +674,7 @@ impl PartitionTree for CrowdbPartitionTree {
         Ok(StorageCollection {
             more: report.more,
             roots_retired: report.roots_retired,
+            stages_removed: report.stages_removed,
         })
     }
 

@@ -35,6 +35,8 @@ pub struct MemoryPartitionTree {
     collection_backlog: AtomicU64,
     collection_calls: AtomicU64,
     fail_collection: AtomicBool,
+    unpin_calls: AtomicU64,
+    last_unpinned: [AtomicU64; 2],
 }
 
 impl Default for MemoryPartitionTree {
@@ -57,6 +59,8 @@ impl Default for MemoryPartitionTree {
             collection_backlog: AtomicU64::new(0),
             collection_calls: AtomicU64::new(0),
             fail_collection: AtomicBool::new(false),
+            unpin_calls: AtomicU64::new(0),
+            last_unpinned: [AtomicU64::new(0), AtomicU64::new(0)],
         }
     }
 }
@@ -74,6 +78,19 @@ impl MemoryPartitionTree {
     #[must_use]
     pub fn collection_calls_for_tests(&self) -> u64 {
         self.collection_calls.load(Ordering::Acquire)
+    }
+
+    /// How many generation pins were released on this tree, and the
+    /// transition of the last one.
+    #[must_use]
+    pub fn unpinned_for_tests(&self) -> (u64, crate::TransitionId) {
+        (
+            self.unpin_calls.load(Ordering::Acquire),
+            crate::TransitionId {
+                high: self.last_unpinned[0].load(Ordering::Acquire),
+                low: self.last_unpinned[1].load(Ordering::Acquire),
+            },
+        )
     }
 
     #[must_use]
@@ -123,6 +140,13 @@ impl MemoryPartitionTree {
 
 #[async_trait]
 impl PartitionTree for MemoryPartitionTree {
+    async fn unpin_generation(&self, transition: crate::TransitionId) -> Result<()> {
+        self.last_unpinned[0].store(transition.high, Ordering::Release);
+        self.last_unpinned[1].store(transition.low, Ordering::Release);
+        self.unpin_calls.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
     async fn collect_storage(&self) -> Result<crate::StorageCollection> {
         self.collection_calls.fetch_add(1, Ordering::AcqRel);
         if self.fail_collection.load(Ordering::Acquire) {
@@ -138,7 +162,7 @@ impl PartitionTree for MemoryPartitionTree {
             .expect("collection update always succeeds");
         Ok(crate::StorageCollection {
             more: previous > 1,
-            roots_retired: 0,
+            ..Default::default()
         })
     }
 
@@ -323,6 +347,8 @@ impl PartitionTree for MemoryPartitionTree {
             collection_backlog: AtomicU64::new(0),
             collection_calls: AtomicU64::new(0),
             fail_collection: AtomicBool::new(false),
+            unpin_calls: AtomicU64::new(0),
+            last_unpinned: [AtomicU64::new(0), AtomicU64::new(0)],
         };
         Ok((applied, applied, Arc::new(snapshot)))
     }
@@ -369,6 +395,8 @@ impl PartitionTree for MemoryPartitionTree {
             collection_backlog: AtomicU64::new(0),
             collection_calls: AtomicU64::new(0),
             fail_collection: AtomicBool::new(false),
+            unpin_calls: AtomicU64::new(0),
+            last_unpinned: [AtomicU64::new(0), AtomicU64::new(0)],
         };
         Ok((Arc::new(rebuilt), stats))
     }

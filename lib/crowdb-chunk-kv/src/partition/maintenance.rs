@@ -57,7 +57,8 @@ impl Partition {
         // Keep the two finite cursors independent. A tree error leaves the
         // completed WAL metadata watermark intact and does not authorize trim.
         let tree = self.tree.collect_storage().await?;
-        self.metrics.retire_tree_roots(tree.roots_retired);
+        self.metrics
+            .collect_tree_storage(tree.roots_retired, tree.stages_removed);
         Ok(pending || tree.more)
     }
 }

@@ -167,6 +167,29 @@ async fn materialized_split_half_recovers_while_sibling_keeps_the_transition_mar
     }
 }
 
+/// A child whose materialized tree was checkpointed before its owner
+/// restarted is recovered from that root and carries no overlay artifact,
+/// while the catalog still names the overlay. The committed split proves the
+/// assignment all the same, and the child starts serving as an ordinary
+/// recovered writer.
+#[tokio::test]
+async fn committed_split_activates_a_child_recovered_from_a_root_that_contains_its_overlay() {
+    let transition = transition();
+    let published = entry(&transition, false);
+    assert!(published.artifact.tail_overlay.is_some());
+    let mut without_overlay = published.clone();
+    without_overlay.artifact.tail_overlay = None;
+    let partition = recovered(&without_overlay).await;
+    assert!(!partition.is_prepared_split_child());
+    let service = ChunkKvService::new(test_process::TestProcess::authority(1), 4).unwrap();
+    install(&service, &published, &partition);
+    assert_eq!(partition.lifecycle(), PartitionLifecycle::Prepared);
+    service
+        .activate_recovered_split_partition(published.partition_id, 2, &transition)
+        .unwrap();
+    assert_eq!(partition.lifecycle(), PartitionLifecycle::Serving);
+}
+
 #[tokio::test]
 async fn materialized_catalog_replaces_unactivated_overlay_with_independent_recovery() {
     let transition = transition();

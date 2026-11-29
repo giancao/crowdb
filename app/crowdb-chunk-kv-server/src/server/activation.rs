@@ -86,7 +86,9 @@ impl ChunkKvService {
         }
         let partitions = self.partitions.load();
         let partition = partitions.get(&partition_id).ok_or(ChunkKvError::OutOfRange)?;
-        if artifact.tail_overlay.is_none() {
+        // A writer recovered from a root that already contains the overlay
+        // carries no overlay artifact; it is an ordinary recovered assignment.
+        if artifact.tail_overlay.is_none() || !partition.is_prepared_split_child() {
             partition.activate_recovered(owner_epoch)
         } else {
             partition.activate_recovered_overlay(owner_epoch)
@@ -177,10 +179,14 @@ impl ChunkKvService {
                 "committed transfer does not prove this serving assignment".into(),
             ));
         }
-        self.partitions
-            .load()
-            .get(&partition_id)
-            .ok_or(ChunkKvError::OutOfRange)?
-            .activate_recovered_overlay(owner_epoch)
+        let partitions = self.partitions.load();
+        let partition = partitions.get(&partition_id).ok_or(ChunkKvError::OutOfRange)?;
+        // See the split case: a target recovered from a root that already
+        // contains the overlay carries no overlay artifact.
+        if partition.is_prepared_split_child() {
+            partition.activate_recovered_overlay(owner_epoch)
+        } else {
+            partition.activate_recovered(owner_epoch)
+        }
     }
 }

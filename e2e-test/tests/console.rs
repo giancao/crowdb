@@ -51,6 +51,7 @@ mod native_disk_lifecycle;
 mod native_disk_usage;
 mod native_load;
 mod native_recovery;
+mod native_retention;
 mod native_s3;
 mod native_storage;
 mod native_timing;
