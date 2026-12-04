@@ -27,7 +27,8 @@ impl TestSystemBootstrap {
             config_root: root.path().join("config"),
             ..PaxosKvConfig::for_tests()
         };
-        let registry = Arc::new(PaxosKvStoreRegistry::with_config(config));
+        let registry =
+            Arc::new(PaxosKvStoreRegistry::with_config(config).with_metrics_registry(Arc::default()));
         let (origin, server) = Self::serve(&registry).await;
         Self {
             _root: root,
@@ -49,7 +50,10 @@ impl TestSystemBootstrap {
 
     pub async fn restart(&mut self) {
         self.server.abort();
-        self.registry = Arc::new(PaxosKvStoreRegistry::with_config(self.registry.config.clone()));
+        self.registry = Arc::new(
+            PaxosKvStoreRegistry::with_config(self.registry.config.clone())
+                .with_metrics_registry(Arc::default()),
+        );
         (self.origin, self.server) = Self::serve(&self.registry).await;
     }
 

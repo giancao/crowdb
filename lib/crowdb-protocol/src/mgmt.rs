@@ -305,6 +305,41 @@ pub struct SystemBootstrapIdentity {
     pub configuration_digest: String,
 }
 
+/// Local evidence for resuming an already chosen Group 0 install without a leader.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemInstallEvidence {
+    pub bootstrap: SystemBootstrapIdentity,
+    pub replica_id: u64,
+    pub epoch: u64,
+    pub boundary: u64,
+    pub members: Vec<RemoteReplicaInfo>,
+    pub applied_membership: Option<crate::kv_membership::GroupMembership>,
+    pub durable_slot: u64,
+}
+
+impl SystemInstallEvidence {
+    /// Compare the same persisted participant state at evidence collection and installation.
+    ///
+    /// # Errors
+    /// Returns a serialization error if evidence cannot be encoded.
+    pub fn fingerprint(&self) -> Result<String, serde_json::Error> {
+        use sha2::{Digest, Sha256};
+        Ok(format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&(
+                &self.bootstrap,
+                self.replica_id,
+                self.epoch,
+                self.boundary,
+                &self.members,
+                &self.applied_membership
+            ))?)
+        ))
+    }
+}
+
+pub const SYSTEM_INSTALL_CONDITION: &str = "x-crowdb-system-install-condition";
+
 /// Reserve bootstrap ownership without creating stores or starting elections.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]

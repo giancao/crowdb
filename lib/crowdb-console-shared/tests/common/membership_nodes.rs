@@ -24,6 +24,7 @@ use crate::default_metadata::TestDefaultMetadata;
 /// A node that hosts store 0 and no group, registered in Group 0.
 pub struct TestNode {
     pub store: Arc<PxKvStore>,
+    pub registry: Arc<PaxosKvStoreRegistry>,
     pub client: ServerClient,
     server: tokio::task::JoinHandle<()>,
     _root: crowdb_test_harness::test_dirs::TestDir,
@@ -35,14 +36,23 @@ impl TestNode {
     }
 
     /// As [`Self::start`], with the management router passed through `layer`.
-    pub async fn start_layered(ctx: &OpContext, node: u64, layer: impl Fn(Router) -> Router) -> Self {
+    pub async fn start_layered(ctx: &OpContext, node: u64, layer: impl FnOnce(Router) -> Router) -> Self {
+        Self::start_with_tree(ctx, node, "mem-block", layer).await
+    }
+
+    pub async fn start_with_tree(
+        ctx: &OpContext,
+        node: u64,
+        kind: &str,
+        layer: impl FnOnce(Router) -> Router,
+    ) -> Self {
         let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("replica-join-node");
         let config = PaxosKvConfig {
             config_root: root.path().join("config"),
             data_root: root.path().join("data"),
             wal_root: root.path().join("wal"),
             wal_backend: "file".into(),
-            crowtree_store_kind: "mem-block".into(),
+            crowtree_store_kind: kind.into(),
             ..PaxosKvConfig::for_tests()
         };
         let registry = Arc::new(PaxosKvStoreRegistry::with_config(config));
@@ -57,13 +67,17 @@ impl TestNode {
         registry.add_store(0, &store);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
-        let router = layer(mgmt::router(AppState::new(registry)));
+        let router = layer(mgmt::router(AppState::with_authority(
+            Arc::clone(&registry),
+            ctx.kv_arc().clone(),
+        )));
         let server = tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
         });
         register(ctx, node, &origin).await;
         Self {
             store,
+            registry,
             client: ServerClient::new(origin).unwrap(),
             server,
             _root: root,

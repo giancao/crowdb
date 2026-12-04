@@ -13,6 +13,8 @@
 //! An operation is Group 0's: the console that submitted it may stop, and
 //! so may the leader of Group 0 that carries it out.
 
+mod peer_partition;
+
 use super::web_replicas::{assert_each_replica_holds, group_on, put};
 use super::web_voters::setup;
 use crate::common::management::request;
@@ -552,6 +554,146 @@ async fn assert_group_zero_votes(servers: &[ServerClient], record: &GroupMembers
     }
 }
 
+/// Group 0 elects between installs. Wait on its authoritative record for
+/// the exact next epoch the bound Web accepted.
+async fn system_epoch(ctx: &OpContext, epoch: u64) -> GroupMembership {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Ok(Some(current)) = ctx.membership().read(0, 0).await {
+                let record = current.record();
+                assert!(record.epoch <= epoch, "{record:?}");
+                if record.epoch == epoch && record.installation == GroupMembershipState::Ready {
+                    return record.clone();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("Group 0 finishes the requested install")
+}
+
+async fn change_system_member_through_web(
+    http: &reqwest::Client,
+    base: &str,
+    ctx: &OpContext,
+    servers: &[ServerClient],
+    before: &GroupMembership,
+) {
+    let member = before.members.iter().find(|m| m.node_id == 4).unwrap();
+    let path = "/api/stores/0/groups/0/replicas";
+    let url = format!("{base}{path}/{}", member.replica_id);
+    let refused = http
+        .delete(&url)
+        .query(&[("unreachable", "true")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 409);
+    assert!(refused
+        .text()
+        .await
+        .unwrap()
+        .contains("Group 0 changes its own members"));
+    assert_eq!(&ready_of(ctx, 0, 0).await, before);
+    let removed = http.delete(&url).send().await.unwrap();
+    assert!(
+        matches!(removed.status().as_u16(), 202 | 204),
+        "{}",
+        removed.text().await.unwrap()
+    );
+    let smaller = system_epoch(ctx, before.epoch + 1).await;
+    assert_eq!(smaller.members.len(), before.members.len() - 1);
+    assert!(smaller.members.iter().all(|m| m.node_id != 4));
+    assert_group_zero_votes(servers, &smaller).await;
+
+    let addition = request(http, base, Method::POST, path, json!({"node_id":4}), 202).await;
+    let replacement = addition["replica_id"].as_u64().unwrap();
+    let final_record = system_epoch(ctx, smaller.epoch + 1).await;
+    assert!(replacement > member.replica_id);
+    assert_eq!(final_record.members.len(), before.members.len());
+    assert!(final_record
+        .members
+        .iter()
+        .any(|m| m.replica_id == replacement && m.node_id == 4));
+    assert_group_zero_votes(servers, &final_record).await;
+    assert!(ctx
+        .membership_ops()
+        .operations()
+        .read(0, 0)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+/// The healthy Group 0 majority accepts another write while the fourth
+/// voter is quarantined. Replace it through the bound Web, then read that
+/// exact revision directly from the new voting identity.
+async fn replace_damaged_system_voter(
+    http: &reqwest::Client,
+    base: &str,
+    ctx: &OpContext,
+    servers: &[ServerClient],
+) {
+    let before = ready_of(ctx, 0, 0).await;
+    let previous = before.members.iter().find(|member| member.node_id == 4).unwrap();
+    let key = b"test/group-zero/damaged-witness";
+    ctx.kv().put(0, 0, key, &[0x41; 1024], None).await.unwrap();
+    crate::common::control::request(json!({"action":"damage-journal", "node":3, "store":0, "group":0})).await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if servers[3].topology().await.is_ok_and(|stores| {
+                stores.iter().any(|store| {
+                    store.store_id == 0
+                        && store
+                            .damaged_groups
+                            .iter()
+                            .any(|group| group.group_id == 0 && group.replica_id == previous.replica_id)
+                })
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("node reports the quarantined system voter");
+    let ack = ctx
+        .kv()
+        .put(0, 0, key, b"chosen by the surviving majority", None)
+        .await
+        .unwrap();
+    let response = http
+        .post(format!(
+            "{base}/api/stores/0/groups/0/replicas/{}/replace",
+            previous.replica_id
+        ))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.text().await.unwrap();
+    assert!(status.is_success(), "{status}: {body}");
+    let after = system_epoch(ctx, before.epoch + 2).await;
+    assert_group_zero_votes(servers, &after).await;
+    let new = after.members.iter().find(|member| member.node_id == 4).unwrap();
+    assert!(before
+        .members
+        .iter()
+        .all(|member| member.replica_id < new.replica_id));
+    let direct = crowdb_paxos_kv_client::PaxosKvRpcTransport::new();
+    let read = direct
+        .send_get(&new.endpoint, key, 1, 0, 0, ReadMode::MinSlot, ack.revision)
+        .await
+        .unwrap();
+    assert!(
+        read.ok
+            && read.revision == ack.revision
+            && read.value.as_ref() == b"chosen by the surviving majority",
+        "{read:?}"
+    );
+}
+
 /// Group 0 changes its own members. It spans every node of the cluster:
 /// the replica on the last node is removed, and the node gets a replica of
 /// Group 0 again, under another id. While its members install an epoch
@@ -605,6 +747,8 @@ async fn group_zero_loses_and_gains_a_member() {
     assert_eq!(grown.epoch, shrunk.epoch + 1);
     assert_eq!(grown.members.len(), first.len(), "{grown:?}");
     assert_group_zero_votes(&servers, &grown).await;
+    change_system_member_through_web(&http, &base, &ctx, &servers, &grown).await;
+    replace_damaged_system_voter(&http, &base, &ctx, &servers).await;
 
     let store = json!({"store_id":STORE,"nodes":[1]});
     request(&http, &base, Method::POST, "/api/stores", store, 201).await;
@@ -1345,4 +1489,218 @@ async fn a_change_that_waits_for_a_frozen_node_is_completed_without_it() {
     assert_eq!(shown["membership_state"], "ready", "{shown}");
     assert_eq!(shown["replicas"].as_array().unwrap().len(), 2, "{shown}");
     assert_eq!(shown["state"], "healthy", "{shown}");
+}
+
+async fn wait_for_installed_members(servers: &[ServerClient], group: u64, ready: &GroupMembership) {
+    tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            let mut settled = true;
+            for (server, node) in servers.iter().zip(1u64..) {
+                let stores = server.topology().await.unwrap();
+                let local = stores
+                    .iter()
+                    .filter(|s| s.store_id == STORE)
+                    .flat_map(|s| &s.groups)
+                    .find(|g| g.group_id == group);
+                let actual = local.map(|g| (g.local_replica_id, g.membership_epoch, g.local_replica.voting));
+                let desired = ready
+                    .members
+                    .iter()
+                    .find(|m| m.node_id == node)
+                    .map(|m| (m.replica_id, ready.epoch, true));
+                settled &= actual == desired;
+            }
+            if settled {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the returned node is reconciled by the cleanup worker");
+}
+
+async fn wait_for_frozen_member(
+    context: &crowdb_paxos_kv_client::membership_ops::MembershipContext,
+    group: u64,
+    operation_id: u64,
+) -> GroupOperation {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let now = context.operations().read(STORE, group).await.unwrap().unwrap();
+            assert_eq!(now.record().id, operation_id);
+            assert!(!submission::at_rest(now.record().state), "{:?}", now.record());
+            if now.record().waiting.contains("no answer") {
+                break now.record().clone();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the original executor reports the frozen node")
+}
+
+async fn write_witness(kv: &PaxosKvClient, group: u64) {
+    let written = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if kv.put(STORE, group, b"witness", b"chosen", None).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    written.expect("the original configuration acknowledges a witness");
+}
+
+/// Start at the durable Installing cut before an executor has claimed a
+/// removal. This avoids racing docker pause against individual install RPCs.
+async fn frozen_removal(
+    ctx: &OpContext,
+    servers: &[ServerClient],
+    kv: &PaxosKvClient,
+    group: u64,
+    frozen: u64,
+    removed_node: u64,
+    supersede: bool,
+) {
+    let before = ready_of(ctx, STORE, group).await;
+    assert!(before.boundary_slot.is_none());
+    let replica = |node| {
+        before
+            .members
+            .iter()
+            .find(|m| m.node_id == node)
+            .unwrap()
+            .replica_id
+    };
+    let remove_kind = |id, unreachable| GroupOperationKind::RemoveReplica {
+        replica_id: id,
+        unreachable,
+    };
+    let requested: Vec<_> = before
+        .members
+        .iter()
+        .filter(|m| m.node_id != removed_node)
+        .cloned()
+        .collect();
+    write_witness(kv, group).await;
+    servers[index_of(removed_node)]
+        .step_down(
+            STORE,
+            group,
+            &crowdb_protocol::mgmt::StepDownRequest {
+                reason: "removal at the Installing cut".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let installing = ctx
+        .membership()
+        .begin_change(STORE, group, before.epoch, requested)
+        .await
+        .unwrap();
+    control_until("pause", frozen, "paused").await;
+    let context = ctx.membership_ops();
+    let original = submission::submit(&context, STORE, group, remove_kind(replica(removed_node), false))
+        .await
+        .unwrap();
+    let waiting = wait_for_frozen_member(&context, group, original.id).await;
+    assert_eq!(
+        ctx.membership()
+            .read(STORE, group)
+            .await
+            .unwrap()
+            .unwrap()
+            .record(),
+        installing.record()
+    );
+    let id = if supersede {
+        submission::submit(&context, STORE, group, remove_kind(replica(frozen), true))
+            .await
+            .unwrap()
+            .id
+    } else {
+        control_until("unpause", frozen, "running").await;
+        original.id
+    };
+    let ended = tokio::time::timeout(
+        Duration::from_secs(35),
+        submission::follow(&context, STORE, group, id, Duration::from_millis(50), |_| {}),
+    )
+    .await
+    .expect("the removal finishes")
+    .unwrap();
+    assert_eq!(ended.state, GroupOperationState::Succeeded, "{ended:?}");
+    if supersede {
+        assert!(ended.id > original.id);
+        control_until("unpause", frozen, "running").await;
+    } else {
+        assert_eq!(ended.executor, waiting.executor);
+    }
+    let ready = ready_of(ctx, STORE, group).await;
+    assert_eq!(
+        ready.epoch,
+        installing.record().epoch + u64::from(supersede && frozen != removed_node)
+    );
+    let expected: Vec<_> = before
+        .members
+        .iter()
+        .filter(|m| m.node_id != removed_node && !(supersede && m.node_id == frozen))
+        .cloned()
+        .collect();
+    assert_eq!(ready.members, expected);
+    wait_for_installed_members(servers, group, &ready).await;
+    let read = kv
+        .get(STORE, group, b"witness", ReadMode::Linearizable, None)
+        .await
+        .unwrap();
+    assert!(matches!(read, GetOutcome::Found { value, .. } if value.as_ref() == b"chosen"));
+}
+
+#[tokio::test]
+#[ignore = "requires four owned release KV nodes"]
+async fn a_frozen_staying_or_removed_member_returns_or_is_removed_without_its_node() {
+    let (http, base, ips) = setup(4);
+    let servers: Vec<_> = ips
+        .iter()
+        .map(|ip| ServerClient::new(format!("http://{ip}:7000")).unwrap())
+        .collect();
+    let leader = group_zero_leader(&servers).await;
+    let others: Vec<_> = (1..=4).filter(|n| *n != leader).collect();
+    let frozen = others[0];
+    let survivors = [leader, others[1], others[2]];
+    let ctx = context_through(&ips, &survivors);
+    let kv = PaxosKvClient::new(ClientConfig::new(
+        survivors
+            .iter()
+            .map(|n| format!("http://{}:7000", ips[index_of(*n)]))
+            .collect(),
+    ));
+    request(
+        &http,
+        &base,
+        Method::POST,
+        "/api/stores",
+        json!({"store_id":STORE,"nodes":[1,2,3,4]}),
+        201,
+    )
+    .await;
+    for (group, removed, supersede) in [
+        (71, others[1], false),
+        (72, frozen, false),
+        (73, others[1], true),
+        (74, frozen, true),
+    ] {
+        request(
+            &http,
+            &base,
+            Method::POST,
+            "/api/stores/7/groups",
+            json!({"group_id":group,"replica_id":1,"nodes":[1,2,3,4]}),
+            201,
+        )
+        .await;
+        frozen_removal(&ctx, &servers, &kv, group, frozen, removed, supersede).await;
+    }
 }

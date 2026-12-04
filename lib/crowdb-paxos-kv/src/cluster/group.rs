@@ -284,6 +284,8 @@ pub struct PxGroup {
     /// in between. Set via `set_election_gate_for_tests`.
     #[cfg(feature = "test-util")]
     pub(crate) election_gate: parking_lot::Mutex<Option<super::group_tests::ElectionGate>>,
+    #[cfg(feature = "test-util")]
+    pub(crate) resolve_fetch_gate: parking_lot::Mutex<Option<super::group_tests::ResolveFetchGate>>,
     /// Test-only gate that holds the next coalescer round open until the
     /// test releases it, so concurrent ops deterministically join the
     /// pending batch. Consumed by the first round that runs after this call.
@@ -449,6 +451,8 @@ impl PxGroup {
             readindex_round_gate: parking_lot::Mutex::new(None),
             #[cfg(feature = "test-util")]
             election_gate: parking_lot::Mutex::new(None),
+            #[cfg(feature = "test-util")]
+            resolve_fetch_gate: parking_lot::Mutex::new(None),
             #[cfg(feature = "test-util")]
             coalesce_round_gate: parking_lot::Mutex::new(None),
             #[cfg(feature = "test-util")]

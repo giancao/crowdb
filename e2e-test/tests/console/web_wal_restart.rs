@@ -121,16 +121,42 @@ async fn restart_1node_1group() {
 #[tokio::test]
 #[ignore = "requires separately owned release KV containers"]
 async fn restart_3node_1group() {
-    restart_recovery(
-        "restart-3n-1g",
-        &[GroupSpec {
-            store_id: 10,
-            group_id: 1,
-            replica_id: 1000,
-            nodes: vec![1, 2, 3],
-            n_puts: REPLAY_PUTS,
-            deleted_keys: vec![1, 10, 20, 30, 40, 50],
-        }],
+    let group = GroupSpec {
+        store_id: 10,
+        group_id: 1,
+        replica_id: 1000,
+        nodes: vec![1, 2, 3],
+        n_puts: REPLAY_PUTS,
+        deleted_keys: vec![1, 10, 20, 30, 40, 50],
+    };
+    restart_recovery("restart-3n-1g", std::slice::from_ref(&group)).await;
+    let cluster = setup_cluster();
+    let (sid, gid) = (group.store_id, group.group_id);
+    // Kill every node immediately after a put and a delete have been
+    // acknowledged. There is no flush or convergence wait before the signal.
+    http::kv_put(&cluster.client, &cluster.base, sid, gid, "k1", "new").await;
+    http::kv_delete(&cluster.client, &cluster.base, sid, gid, "k2").await;
+    assert_eq!(crate::common::control::node("kill-voters", 0).await["nodes"], 3);
+    cluster.restart_all().await;
+    let mut expected = group.expected();
+    expected.insert("k1".into(), Some("new".into()));
+    expected.insert("k2".into(), None);
+    http::wait_for_group_leader(
+        &cluster.client,
+        &cluster.base,
+        sid,
+        gid,
+        3,
+        super::web_voters::RECOVERY,
+    )
+    .await;
+    state::wait_for_kv_state(
+        &cluster.client,
+        &cluster.base,
+        sid,
+        gid,
+        &expected,
+        super::web_voters::RECOVERY,
     )
     .await;
 }

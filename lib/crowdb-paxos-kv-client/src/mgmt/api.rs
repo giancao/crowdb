@@ -137,7 +137,7 @@ impl ServerClient {
     /// # Errors
     /// Transport / non-2xx status codes surface as `Error::UpstreamRpc`.
     pub async fn remove_group(&self, sid: u64, gid: u64) -> Result<()> {
-        self.delete_path_with_epoch(&format!("/stores/{sid}/groups/{gid}"), None, None)
+        self.delete_with_conditions(&format!("/stores/{sid}/groups/{gid}"), None, None, None)
             .await
     }
 
@@ -148,8 +148,33 @@ impl ServerClient {
     /// Returns an upstream error; a node that holds no group, or another
     /// replica of it, answers not found.
     pub async fn remove_replica(&self, sid: u64, gid: u64, replica_id: u64) -> Result<()> {
-        self.delete_path_with_epoch(&format!("/stores/{sid}/groups/{gid}"), None, Some(replica_id))
-            .await
+        self.delete_with_conditions(
+            &format!("/stores/{sid}/groups/{gid}"),
+            None,
+            Some(replica_id),
+            None,
+        )
+        .await
+    }
+
+    /// Delete the exact replica while Group 0 still owns the specified deletion.
+    ///
+    /// # Errors
+    /// A stale revision, node failure, or absent replica returns an upstream error.
+    pub async fn remove_replica_for_deletion(
+        &self,
+        sid: u64,
+        gid: u64,
+        replica_id: u64,
+        revision: u64,
+    ) -> Result<()> {
+        self.delete_with_conditions(
+            &format!("/stores/{sid}/groups/{gid}"),
+            None,
+            Some(replica_id),
+            Some(revision),
+        )
+        .await
     }
 
     /// Remove the group of one replica that a membership change took out:
@@ -165,10 +190,11 @@ impl ServerClient {
         replica_id: u64,
         epoch: u64,
     ) -> Result<()> {
-        self.delete_path_with_epoch(
+        self.delete_with_conditions(
             &format!("/stores/{sid}/groups/{gid}"),
             Some((epoch, None)),
             Some(replica_id),
+            None,
         )
         .await
     }
@@ -251,9 +277,10 @@ impl ServerClient {
         rid: u64,
         install: Option<(u64, Option<u64>)>,
     ) -> Result<()> {
-        self.delete_path_with_epoch(
+        self.delete_with_conditions(
             &format!("/stores/{sid}/groups/{gid}/remotes/{rid}"),
             install,
+            None,
             None,
         )
         .await
@@ -376,11 +403,25 @@ impl ServerClient {
         body: &B,
         install: Option<(u64, Option<u64>)>,
     ) -> Result<()> {
+        self.post_install(path, body, install, None).await
+    }
+
+    pub(crate) async fn post_install<B: serde::Serialize + ?Sized>(
+        &self,
+        path: &str,
+        body: &B,
+        install: Option<(u64, Option<u64>)>,
+        condition: Option<&str>,
+    ) -> Result<()> {
         let url = format!("{}{path}", self.base_url());
         let cid = crate::corr_id::current_or_new();
         let started = std::time::Instant::now();
         let request = self.inner().post(&url).header(crate::corr_id::HEADER, &cid);
         let request = install_headers(request, install);
+        let request = match condition {
+            Some(value) => request.header(crowdb_protocol::mgmt::SYSTEM_INSTALL_CONDITION, value),
+            None => request,
+        };
         let resp = request.json(body).send().await.map_err(|e| {
             log_ops_http(
                 &cid,
@@ -409,14 +450,15 @@ impl ServerClient {
     }
 
     async fn delete_path(&self, path: &str) -> Result<()> {
-        self.delete_path_with_epoch(path, None, None).await
+        self.delete_with_conditions(path, None, None, None).await
     }
 
-    async fn delete_path_with_epoch(
+    async fn delete_with_conditions(
         &self,
         path: &str,
         install: Option<(u64, Option<u64>)>,
         replica_id: Option<u64>,
+        deletion: Option<u64>,
     ) -> Result<()> {
         let url = format!("{}{path}", self.base_url());
         let cid = crate::corr_id::current_or_new();
@@ -425,6 +467,10 @@ impl ServerClient {
         let request = install_headers(request, install);
         let request = match replica_id {
             Some(replica_id) => request.header("x-crowdb-replica-id", replica_id),
+            None => request,
+        };
+        let request = match deletion {
+            Some(revision) => request.header("x-crowdb-deletion-revision", revision),
             None => request,
         };
         let resp = request.send().await.map_err(|e| {

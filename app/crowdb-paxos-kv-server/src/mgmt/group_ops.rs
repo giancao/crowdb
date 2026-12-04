@@ -501,6 +501,24 @@ pub(super) async fn remove_group(
         .ok_or_else(|| err_json(StatusCode::NOT_FOUND, format!("store {sid} not found")))?;
 
     let membership = store.membership_guard(gid).lock_owned().await;
+    if let Some(header) = headers.get("x-crowdb-deletion-revision") {
+        let revision = header
+            .to_str()
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .ok_or_else(|| err_json(StatusCode::BAD_REQUEST, "invalid deletion revision"))?;
+        let replica = headers
+            .get("x-crowdb-replica-id")
+            .and_then(|h| h.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .ok_or_else(|| {
+                err_json(
+                    StatusCode::BAD_REQUEST,
+                    "a deletion revision requires a replica id",
+                )
+            })?;
+        verify_deletion(&state, sid, gid, replica, revision).await?;
+    }
     // Load the group only after serializing membership changes. Otherwise a
     // request that waited behind a prior mutation could retain an old Arc and
     // then remove or overwrite the newly published topology.
@@ -1342,4 +1360,43 @@ async fn remove_wal_and_engine_dirs(
     crate::recovery::startup::remove_group_dirs(&state.wal_backend, &state.config, sid, gid)
         .await
         .map_err(|error| err_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
+}
+
+async fn verify_deletion(
+    state: &RegistryArc,
+    sid: u64,
+    gid: u64,
+    replica: u64,
+    revision: u64,
+) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+    use crowdb_paxos_kv_client::{Error, GroupOperationClient};
+    if let Some(seeds) = crate::background::discovery::load(&state.config.config_root)
+        .await
+        .map_err(|e| err_json(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?
+    {
+        state.authority.set_mgmt_seeds(seeds);
+    }
+    if let Some(store) = state.get_store(0) {
+        if let Some(group) = store.get_group(0) {
+            // Bootstrap members can have no management seeds. A follower knows
+            // the leader's native address; a local request can also be redirected.
+            if let Some(endpoint) = group
+                .leader_endpoint()
+                .or_else(|| store.listen_addr().map(|addr| addr.to_string()))
+            {
+                state.authority.seed_leader(0, 0, endpoint);
+            }
+        }
+    }
+    GroupOperationClient::from_shared(state.authority.clone())
+        .verify_deletion(sid, gid, replica, revision)
+        .await
+        .map_err(|e| {
+            let status = if matches!(e, Error::OperationConflict { .. }) {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            err_json(status, e.to_string())
+        })
 }

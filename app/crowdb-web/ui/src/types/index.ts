@@ -175,6 +175,7 @@ export interface GroupView {
   group_id: GroupId;
   leader?: ReplicaId;
   replicas: ReplicaView[];
+  voting_replica_ids?: ReplicaId[];
   state: GroupHealth;
   read_state?: ReadState;
   membership_epoch?: number;

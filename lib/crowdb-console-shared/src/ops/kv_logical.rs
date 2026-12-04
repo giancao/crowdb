@@ -11,7 +11,7 @@
 use std::collections::HashSet;
 
 use crowdb_paxos_kv_client::membership_ops::{self, already_absent};
-use crowdb_protocol::key::{KvGroupKey, KvGroupOperationKey, KvReplicaKey, KvStoreKey};
+use crowdb_protocol::key::{KvReplicaKey, KvStoreKey};
 use crowdb_protocol::mgmt::{AddGroupInitialRole, AddGroupRequest, AddStoreRequest};
 
 use crate::clients::http::ServerClient;
@@ -194,8 +194,16 @@ pub async fn remove_store(ctx: &OpContext, store_id: u64) -> Result<()> {
             id: store_id.to_string(),
         })?;
     let groups = ctx.sysmd().list_groups_in_store(store_id).await?;
-    let replicas = ctx.sysmd().list_replicas_in_store(store_id).await?;
     let mut node_ids = store.node_ids;
+    let group_ids: HashSet<_> = groups.iter().map(|group| group.group_id).collect();
+    let mut deletions = Vec::with_capacity(groups.len());
+    let operations = ctx.membership_ops().operations();
+    for group in groups {
+        let deletion = operations.begin_deletion(store_id, group.group_id, None).await?;
+        node_ids.extend(deletion.replicas().map(|(node, _)| node));
+        deletions.push(deletion);
+    }
+    let replicas = ctx.sysmd().list_replicas_in_store(store_id).await?;
     node_ids.extend(replicas.iter().map(|replica| replica.node_id));
     node_ids.sort_unstable();
     node_ids.dedup();
@@ -207,9 +215,14 @@ pub async fn remove_store(ctx: &OpContext, store_id: u64) -> Result<()> {
             }
         }
     }
+    // A successful store deletion confirms every local replica on its node.
+    for deletion in &mut deletions {
+        let removed: Vec<_> = deletion.remaining().collect();
+        operations.confirm_removals(deletion, removed).await?;
+    }
     // Keep parent records until all node deletions and child cleanup succeed,
     // so a failed cleanup can be retried using the remaining authority.
-    for replica in replicas {
+    for replica in replicas.into_iter().filter(|r| !group_ids.contains(&r.group_id)) {
         membership_ops::remove(
             &ctx.membership_ops(),
             KvReplicaKey {
@@ -220,18 +233,8 @@ pub async fn remove_store(ctx: &OpContext, store_id: u64) -> Result<()> {
         )
         .await?;
     }
-    for group in groups {
-        // A group of the same id that is created later starts from its
-        // own first membership.
-        remove_membership(ctx, store_id, group.group_id).await?;
-        membership_ops::remove(
-            &ctx.membership_ops(),
-            KvGroupKey {
-                store_id,
-                group_id: group.group_id,
-            },
-        )
-        .await?;
+    for deletion in deletions {
+        operations.finish_deletion(&deletion).await?;
     }
     membership_ops::remove(&ctx.membership_ops(), KvStoreKey { store_id }).await?;
     Ok(())
@@ -435,6 +438,28 @@ pub async fn add_group(
 /// # Errors
 /// Returns [`Error::Validation`] if removing group 0 in store 0.
 pub async fn remove_group(ctx: &OpContext, store_id: u64, group_id: u64) -> Result<()> {
+    remove_group_if(ctx, store_id, group_id, None).await
+}
+
+/// Remove the group only if this replica still constitutes its entire membership.
+///
+/// # Errors
+/// Returns a conflict if a concurrent membership change has won.
+pub async fn remove_last_replica(
+    ctx: &OpContext,
+    store_id: u64,
+    group_id: u64,
+    replica_id: u64,
+) -> Result<()> {
+    remove_group_if(ctx, store_id, group_id, Some(replica_id)).await
+}
+
+async fn remove_group_if(
+    ctx: &OpContext,
+    store_id: u64,
+    group_id: u64,
+    last_replica: Option<u64>,
+) -> Result<()> {
     if store_id == 0 && group_id == 0 {
         return Err(Error::Validation {
             field: "group_id".into(),
@@ -448,42 +473,36 @@ pub async fn remove_group(ctx: &OpContext, store_id: u64, group_id: u64) -> Resu
             id: format!("{store_id}/{group_id}"),
         });
     }
-    let replicas = ctx.sysmd().list_replicas_in_group(store_id, group_id).await?;
+    let operations = ctx.membership_ops().operations();
+    let mut deletion = operations
+        .begin_deletion(store_id, group_id, last_replica)
+        .await?;
     crate::deployment::preparation::retire_group(ctx, store_id, group_id).await?;
-    let node_ids: Vec<u64> = replicas.iter().map(|r| r.node_id).collect();
-    for nid in &node_ids {
-        let client = server_client(ctx, *nid).await?;
-        if let Err(error) = client.remove_group(store_id, group_id).await {
+    let outstanding: Vec<_> = deletion.remaining().collect();
+    for (node_id, replica_id) in outstanding {
+        let client = server_client(ctx, node_id)
+            .await
+            .map_err(|error| Error::Conflict {
+                kind: "group deletion waiting for replica cleanup".into(),
+                id: format!("{store_id}/{group_id} replica {replica_id} on node {node_id}: {error}"),
+            })?;
+        if let Err(error) = client
+            .remove_replica_for_deletion(store_id, group_id, replica_id, deletion.revision())
+            .await
+        {
             if !already_absent(&error) {
-                return Err(error);
+                return Err(Error::Conflict {
+                    kind: "group deletion waiting for replica cleanup".into(),
+                    id: format!("{store_id}/{group_id} replica {replica_id} on node {node_id}: {error}"),
+                });
             }
         }
+        operations
+            .confirm_removals(&mut deletion, [(node_id, replica_id)])
+            .await?;
     }
-    for replica in replicas {
-        membership_ops::remove(
-            &ctx.membership_ops(),
-            KvReplicaKey {
-                store_id,
-                group_id,
-                replica_id: replica.replica_id,
-            },
-        )
-        .await?;
-    }
-    remove_membership(ctx, store_id, group_id).await?;
-    membership_ops::remove(&ctx.membership_ops(), KvGroupKey { store_id, group_id }).await
-}
-
-/// Delete what Group 0 holds of the membership of a group that is being
-/// removed: its membership record with the ids it gave out, and the record
-/// of its last membership operation. The group's own record goes after
-/// them: a removal that stopped here is repeated from it.
-async fn remove_membership(ctx: &OpContext, store_id: u64, group_id: u64) -> Result<()> {
-    ctx.membership()
-        .remove(store_id, group_id)
-        .await
-        .map_err(Error::from)?;
-    membership_ops::remove(&ctx.membership_ops(), KvGroupOperationKey { store_id, group_id }).await
+    operations.finish_deletion(&deletion).await?;
+    Ok(())
 }
 
 /// List groups in a store from group-0 sysdata.
@@ -566,7 +585,7 @@ pub async fn remove_replica_reporting(
     let replicas = ctx.sysmd().list_replicas_in_group(store_id, group_id).await?;
     if let [last] = replicas.as_slice() {
         if last.replica_id == replica_id {
-            return remove_group(ctx, store_id, group_id).await;
+            return remove_last_replica(ctx, store_id, group_id, replica_id).await;
         }
     }
     membership_ops::remove_replica_reporting(&ctx.membership_ops(), store_id, group_id, replica_id, progress)

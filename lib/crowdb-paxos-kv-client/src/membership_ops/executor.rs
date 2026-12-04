@@ -16,7 +16,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crowdb_protocol::kv_membership::{
-    ChangeStep, GroupMembershipState, GroupOperation, GroupOperationKind, GroupOperationState,
+    ChangeStep, GroupMembership, GroupMembershipState, GroupOperation, GroupOperationKind,
+    GroupOperationState,
 };
 use tokio::sync::watch;
 
@@ -273,7 +274,7 @@ fn not_found(error: &Error) -> bool {
 /// the member on a node, and whether a change is recorded as begun.
 struct Standing {
     members: Vec<(u64, u64)>,
-    installing: bool,
+    installing: Option<GroupMembership>,
 }
 
 impl Standing {
@@ -286,7 +287,7 @@ impl Standing {
                     .iter()
                     .map(|replica| (replica.replica_id, replica.node_id))
                     .collect(),
-                installing: false,
+                installing: None,
             });
         };
         let record = recorded.record();
@@ -296,7 +297,8 @@ impl Standing {
                 .iter()
                 .map(|member| (member.replica_id, member.node_id))
                 .collect(),
-            installing: matches!(record.installation, GroupMembershipState::Installing { .. }),
+            installing: matches!(record.installation, GroupMembershipState::Installing { .. })
+                .then(|| record.clone()),
         })
     }
 
@@ -454,11 +456,21 @@ async fn carry_out(held: &mut Held<'_>, taken_over: bool) -> std::result::Result
                 ..
             }
         );
-        if standing.installing && held.record().cancel_requested {
+        if let Some(record) = standing.installing.as_ref().filter(|_| !without_node) {
+            let operation = held.record();
+            if let Err(error) = super::submission::check_recorded_install(
+                record,
+                operation.kind,
+                operation.node_id.zip(operation.replica_id),
+            ) {
+                return Ok(Ended::Failed(error.to_string()));
+            }
+        }
+        if standing.installing.is_some() && held.record().cancel_requested {
             // A recorded change only goes forward: a cancel comes too late.
             held.write(|record| record.cancel_requested = false).await?;
         }
-        if standing.installing && !without_node {
+        if standing.installing.is_some() && !without_node {
             let finished = held
                 .run(|ctx, report| async move {
                     finish_recorded_change(ctx, store_id, group_id, progress(&report)).await
@@ -515,7 +527,7 @@ async fn carry_out(held: &mut Held<'_>, taken_over: bool) -> std::result::Result
 /// Group 0 does not tell: nothing is rolled back on that.
 async fn not_recorded(ctx: &MembershipContext, store_id: u64, group_id: u64) -> Option<Standing> {
     match Standing::settled(ctx, store_id, group_id).await {
-        Ok(now) if !now.installing => Some(now),
+        Ok(now) if now.installing.is_none() => Some(now),
         Ok(_) => None,
         Err(error) => {
             tracing::warn!(s = store_id, g = group_id, %error, "whether a change is recorded was not read");

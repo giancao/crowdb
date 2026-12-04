@@ -11,7 +11,9 @@
 
 use std::time::Duration;
 
-use crowdb_protocol::kv_membership::{GroupOperation, GroupOperationKind, GroupOperationState};
+use crowdb_protocol::kv_membership::{
+    GroupMembership, GroupMembershipState, GroupOperation, GroupOperationKind, GroupOperationState,
+};
 
 use super::{
     check_add_replica, check_remove_replica, check_remove_unreachable_replica, check_replace_damaged_replica,
@@ -34,6 +36,38 @@ pub async fn in_progress(
         .filter(|record| record.state.in_progress()))
 }
 
+/// An interrupted install belongs to the operation that moves that member.
+/// A replacement may already be installing its allocated new identity.
+pub(super) fn check_recorded_install(
+    record: &GroupMembership,
+    kind: GroupOperationKind,
+    replacement: Option<(u64, u64)>,
+) -> Result<()> {
+    if record.installation == GroupMembershipState::Ready {
+        return Ok(());
+    }
+    if super::change_of(record).is_some_and(|change| match kind {
+        GroupOperationKind::AddReplica { node_id } => change.adds && change.node_id == node_id,
+        GroupOperationKind::RemoveReplica { replica_id, .. } => {
+            !change.adds && change.replica_id == replica_id
+        }
+        GroupOperationKind::ReplaceReplica { replica_id } => replacement.is_some_and(|(node_id, new_id)| {
+            change.node_id == node_id
+                && if change.adds {
+                    change.replica_id == new_id
+                } else {
+                    change.replica_id == replica_id
+                }
+        }),
+    }) {
+        return Ok(());
+    }
+    Err(Error::Conflict {
+        kind: "another membership change is installing".into(),
+        id: format!("{}/{} epoch {}", record.store_id, record.group_id, record.epoch),
+    })
+}
+
 /// Check `kind` and record it as the operation of the group.
 ///
 /// # Errors
@@ -48,6 +82,7 @@ pub async fn submit(
     if store_id == 0 && group_id == 0 {
         return Err(crate::operation::group_zero().into());
     }
+    let active = in_progress(ctx, store_id, group_id).await?;
     if let GroupOperationKind::RemoveReplica {
         replica_id,
         unreachable: true,
@@ -61,12 +96,15 @@ pub async fn submit(
     }
     // Told before the checks: what they read is changing under an
     // operation in progress.
-    if let Some(current) = in_progress(ctx, store_id, group_id).await? {
+    if let Some(current) = active {
         return Err(Error::KvClient(crate::Error::OperationConflict {
             store_id,
             group_id,
             reason: format!("operation {} is in progress", current.id),
         }));
+    }
+    if let Some(recorded) = ctx.membership().read(store_id, group_id).await? {
+        check_recorded_install(recorded.record(), kind, None)?;
     }
     match kind {
         GroupOperationKind::AddReplica { node_id } => {
@@ -170,6 +208,7 @@ pub async fn follow(
                     id: format!("{id} of group {store_id}/{group_id}"),
                 });
             }
+            Err(error @ crate::Error::OperationConflict { .. }) => return Err(error.into()),
             Err(error) => seen(Followed::Unread(&error)),
         }
         tokio::time::sleep(every).await;

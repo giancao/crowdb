@@ -12,7 +12,7 @@ import { buildStatusSubmenu } from './status';
 import { MEMBERSHIP_CHANGE_HINT, damagedReplicaDeleteWarning, unreachableReplicaDeleteWarning } from '../utils/entityDisplay';
 import type { MenuContext } from './context';
 import { isAuxiliaryKind, serviceNames, serviceInstanceLabel, type AuxiliaryKind } from '../services/client';
-export function useClusterMenus({ onAddNodeCandidate, onManageNodeStorage, managementAuthorized, draftEditable, clusterInitialized = true, domain, physicalActive, modules, requestDelete, runMutation, diskdbNodeIds, allServers, setDialog, damagedReplicas, unreachableReplicas, changingGroups, stoppedGroups, cancellableGroups }: MenuContext) {
+export function useClusterMenus({ onAddNodeCandidate, onManageNodeStorage, managementAuthorized, draftEditable, clusterInitialized = true, domain, physicalActive, modules, requestDelete, runMutation, diskdbNodeIds, allServers, setDialog, groups, damagedReplicas, unreachableReplicas, changingGroups, stoppedGroups, cancellableGroups }: MenuContext) {
   /** Build per-layer context menu items for a normalized target. */
   return useCallback(
     (t: MenuTarget): MenuItemOrSeparator[] => {
@@ -337,9 +337,15 @@ export function useClusterMenus({ onAddNodeCandidate, onManageNodeStorage, manag
               const remove = async () => {
                 await runMutation('Delete Replica', `${storeId}/${groupId}/${t.id}`, () => removeReplica(String(storeId), String(groupId), t.id, unreachable ? { unreachable: true } : undefined));
               };
-              // A damaged replica is not replaced by its deletion; the confirmation says so.
-              if (unreachable) requestDelete('Replica', t.id, remove, unreachableReplicaDeleteWarning(t.id));
-              else if (damaged) requestDelete('Replica', t.id, remove, damagedReplicaDeleteWarning(t.id));
+              const voters = groups?.find(g => String(g.store_id) === String(storeId) && String(g.group_id) === String(groupId))?.voting_replica_ids;
+              const warnings: string[] = [];
+              if (unreachable) warnings.push(unreachableReplicaDeleteWarning(t.id));
+              else if (damaged) warnings.push(damagedReplicaDeleteWarning(t.id));
+              if (voters?.some(id => String(id) === String(t.id)) && (voters.length === 2 || voters.length === 3)) {
+                const remaining = voters.length - 1;
+                warnings.push(`After removal: ${remaining} ${remaining === 1 ? 'voter' : 'voters'} remaining. Tolerated voter failures: 0.`);
+              }
+              if (warnings.length) requestDelete('Replica', t.id, remove, warnings.join(' '));
               else requestDelete('Replica', t.id, remove);
             },
           });
@@ -347,7 +353,7 @@ export function useClusterMenus({ onAddNodeCandidate, onManageNodeStorage, manag
       }
       return storageLifecycleMenu(items, t, onManageNodeStorage);
     },
-    [onAddNodeCandidate, onManageNodeStorage, managementAuthorized, draftEditable, clusterInitialized, domain, physicalActive, modules, requestDelete, runMutation, diskdbNodeIds, allServers, buildStatusSubmenu, damagedReplicas, unreachableReplicas, changingGroups, stoppedGroups, cancellableGroups, setDialog],
+    [onAddNodeCandidate, onManageNodeStorage, managementAuthorized, draftEditable, clusterInitialized, domain, physicalActive, modules, requestDelete, runMutation, diskdbNodeIds, allServers, buildStatusSubmenu, groups, damagedReplicas, unreachableReplicas, changingGroups, stoppedGroups, cancellableGroups, setDialog],
   );
 
 }

@@ -711,6 +711,14 @@ async fn a_non_voting_replica_without_an_operation_is_cleaned_up() {
     assert_eq!(replica_on(&nodes[0]), Some((2, true)));
     assert!(fixture.stores[0].get_group(0).is_some());
     assert_eq!(clean(&context).await, []);
+    // The second pass confirmed the old identity absent. Losing that node
+    // later must not hold up deletion of the two remaining voters.
+    let offline = tokio::net::TcpSocket::new_v4().unwrap();
+    offline.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    membership_nodes::register(ctx, 9, &format!("http://{}", offline.local_addr().unwrap())).await;
+    crowdb_console_shared::ops::kv_logical::remove_group(ctx, 0, 1)
+        .await
+        .unwrap();
 }
 
 /// The group of a member that a completed change took out is deleted from
@@ -760,4 +768,280 @@ async fn the_group_of_a_member_that_a_change_took_out_is_cleaned_up() {
     assert_eq!(replica_on(&node), None);
     assert!(fixture.stores[0].get_group(1).is_some());
     assert_eq!(clean(&context).await, []);
+}
+
+/// A change can outlive the console that recorded it before operation
+/// records were used. Only a request for that member resumes its install.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_orphan_install_is_resumed_only_by_its_matching_operation() {
+    use crowdb_paxos_kv_client::membership_ops::{add_replica, remove_replica, submission};
+    let answer = Arc::new(AtomicU16::new(0));
+    let fixture = single_member_group_layered(installs_answered_with(&answer)).await;
+    let ctx = &fixture.authority.ctx;
+    let target = TestNode::start(ctx, 7).await;
+    let membership = ctx.membership_ops();
+    let remove = GroupOperationKind::RemoveReplica {
+        replica_id: 2,
+        unreachable: false,
+    };
+    for kind in [ADD_ON_7, remove] {
+        answer.store(StatusCode::CONFLICT.as_u16(), Ordering::SeqCst);
+        match kind {
+            GroupOperationKind::AddReplica { .. } => {
+                add_replica(&membership, 0, 1, 7).await.unwrap_err();
+            }
+            _ => {
+                remove_replica(&membership, 0, 1, 2).await.unwrap_err();
+            }
+        }
+        let installing = record(ctx).await;
+        assert!(matches!(
+            installing.installation,
+            GroupMembershipState::Installing { .. }
+        ));
+        let before = membership
+            .operations()
+            .read(0, 1)
+            .await
+            .unwrap()
+            .map(|op| op.revision());
+        assert!(submission::submit(&membership, 0, 1, ADD_ON_9).await.is_err());
+        assert_eq!(
+            membership
+                .operations()
+                .read(0, 1)
+                .await
+                .unwrap()
+                .map(|op| op.revision()),
+            before
+        );
+        assert_eq!(record(ctx).await, installing);
+
+        // A submission racing the membership read still cannot complete the wrong install.
+        submit(ctx, ADD_ON_9).await;
+        execute(ctx).await;
+        assert_eq!(operation(ctx).await.state, GroupOperationState::Failed);
+        assert_eq!(record(ctx).await, installing);
+
+        answer.store(0, Ordering::SeqCst);
+        let requested = submission::submit(&membership, 0, 1, kind).await.unwrap();
+        execute(ctx).await;
+        let ended = operation(ctx).await;
+        assert_eq!(
+            (ended.id, ended.state),
+            (requested.id, GroupOperationState::Succeeded),
+            "{ended:?}"
+        );
+        let completed = record(ctx).await;
+        assert_eq!(completed.epoch, installing.epoch);
+        assert_eq!(completed.members, installing.members);
+        assert_eq!(completed.installation, GroupMembershipState::Ready);
+        assert_eq!(
+            replica_on(&target),
+            if kind == ADD_ON_7 { Some((2, true)) } else { None }
+        );
+        execute(ctx).await;
+        assert_eq!(record(ctx).await, completed);
+    }
+}
+
+async fn restart_damaged_member(target: &TestNode) {
+    use crowdb_paxos_kv::cluster::PaxosKvServer;
+    use crowdb_paxos_kv::paxos::roles::{PxBallot, PxPrepareReply};
+    use crowdb_paxos_kv_server::recovery::restore::{load_local_groups, LocalGroup};
+    let endpoint = target.store.listen_addr().unwrap();
+    {
+        let group = target.store.get_group(1).unwrap();
+        let local = group.local_replica();
+        let promise = local
+            .handle_prepare(1024, PxBallot::new(1, 3), local.current_term_snapshot() + 1)
+            .await
+            .unwrap();
+        assert!(matches!(promise, PxPrepareReply::Promised { .. }), "{promise:?}");
+        local.wal().unwrap().seal_all().await.unwrap();
+    }
+    target.store.shutdown(Duration::from_secs(5)).await;
+    let path = target
+        .registry
+        .config
+        .wal_root
+        .join("store0/group1/seg-0000001.ck");
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[40] ^= 1;
+    std::fs::write(path, &bytes).unwrap();
+    target.registry.set_port_pool(vec![endpoint.port()]);
+    load_local_groups(
+        &[LocalGroup {
+            store_id: 0,
+            group_id: 1,
+        }],
+        &target.registry,
+    )
+    .await
+    .unwrap();
+    assert_eq!(target.registry.damaged_group(0, 1).unwrap().replica_id, 3);
+}
+
+/// Interrupt a real replacement at the join request, after the old voter
+/// was removed. The successor reads that same operation and completes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_is_taken_over_between_removal_and_join() {
+    use axum::response::IntoResponse;
+    use crowdb_paxos_kv_client::membership_ops::{cleanup, submission};
+    let fixture = single_member_group().await;
+    let ctx = &fixture.authority.ctx;
+    let _survivor = TestNode::start(ctx, 7).await;
+    let pause = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gate = (pause.clone(), entered.clone(), release.clone());
+    let target = TestNode::start_layered(ctx, 9, move |router| {
+        router.layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let (pause, entered, release) = gate.clone();
+                async move {
+                    if request.uri().path() == "/stores/0/groups/1/join"
+                        && pause.swap(false, Ordering::SeqCst)
+                    {
+                        entered.notify_one();
+                        release.notified().await;
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    next.run(request).await
+                }
+            },
+        ))
+    })
+    .await;
+    let context = ctx.membership_ops();
+    for kind in [ADD_ON_7, ADD_ON_9] {
+        submit(ctx, kind).await;
+        execute(ctx).await;
+        assert_eq!(operation(ctx).await.state, GroupOperationState::Succeeded);
+    }
+    restart_damaged_member(&target).await;
+    let replace = GroupOperationKind::ReplaceReplica { replica_id: 3 };
+    let submitted = submission::submit(&context, 0, 1, replace).await.unwrap();
+    pause.store(true, Ordering::SeqCst);
+    let leads = Arc::new(AtomicBool::new(true));
+    let (first, probe) = (ctx.membership_ops(), while_set(&leads));
+    let worker = tokio::spawn(async move { executor::execute(&first, &probe, 0, 1).await });
+    tokio::time::timeout(Duration::from_secs(30), entered.notified())
+        .await
+        .expect("executor reaches replacement join");
+    let halfway = record(ctx).await;
+    assert_eq!(halfway.installation, GroupMembershipState::Ready);
+    assert_eq!(replica_ids(&halfway), [1, 2]);
+    let operations = context.operations();
+    let old = operations.read(0, 1).await.unwrap().unwrap();
+    assert_eq!(old.record().id, submitted.id);
+    assert_eq!(old.record().state, GroupOperationState::Running);
+    leads.store(false, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .unwrap()
+        .unwrap();
+    release.notify_one();
+    execute(ctx).await;
+    let ended = operations.read(0, 1).await.unwrap().unwrap();
+    let final_record = ended.record();
+    assert_eq!(
+        (final_record.id, final_record.state),
+        (submitted.id, GroupOperationState::Succeeded),
+        "{final_record:?}"
+    );
+    assert_ne!(final_record.executor, old.record().executor);
+    assert!(ended.revision() > old.revision());
+    assert!(operations.update(&old, old.record().clone()).await.is_err());
+    let new_id = final_record.replica_id.unwrap();
+    assert!(new_id > 3);
+    let ready = record(ctx).await;
+    assert_eq!(ready.epoch, halfway.epoch + 1);
+    assert_eq!(ready.installation, GroupMembershipState::Ready);
+    assert_eq!(replica_ids(&ready), [1, 2, new_id]);
+    let store = target.registry.get_store(0).unwrap();
+    let group = store.get_group(1).unwrap();
+    assert_eq!(
+        (group.local_replica().id, group.local_replica().voting),
+        (new_id, true)
+    );
+    assert!(target.registry.damaged_group(0, 1).is_none());
+    assert!(cleanup::clean(&context).await.is_empty());
+    store.shutdown(Duration::from_secs(5)).await;
+}
+
+/// Both orders contend in Group 0. A failed rollback on an offline node
+/// remains part of deletion even after another operation replaces the Add.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removing_a_group_while_its_unpublished_replica_is_offline() {
+    use crowdb_console_shared::error::Error;
+    use crowdb_console_shared::ops::kv_logical::remove_group;
+    use crowdb_paxos_kv_client::membership_ops::submission;
+    let fixture = single_member_group().await;
+    let ctx = &fixture.authority.ctx;
+    let AdditionUnderWay {
+        nodes,
+        executor,
+        leads,
+        hold,
+    } = addition_under_way(ctx).await;
+    let current = operation(ctx).await;
+    assert_eq!(current.replica_id, Some(3));
+    let offline = tokio::net::TcpSocket::new_v4().unwrap();
+    offline.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    membership_nodes::register(ctx, 9, &format!("http://{}", offline.local_addr().unwrap())).await;
+    assert!(matches!(
+        remove_group(ctx, 0, 1).await,
+        Err(Error::KvClient(
+            crowdb_paxos_kv_client::Error::OperationConflict { .. }
+        ))
+    ));
+    assert_eq!(operation(ctx).await.id, current.id);
+    assert_eq!(replica_on(&nodes[0]), Some((2, true)));
+    let context = ctx.membership_ops();
+    let ops = context.operations();
+    ops.cancel(0, 1).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), executor)
+        .await
+        .unwrap()
+        .unwrap();
+    hold.store(RELEASED, Ordering::SeqCst);
+    leads.store(false, Ordering::SeqCst);
+    assert_eq!(operation(ctx).await.state, GroupOperationState::Cancelled);
+    assert_eq!(replica_on(&nodes[1]), Some((3, false)));
+    // Another completed membership operation must not erase the earlier allocation.
+    let next = TestNode::start(ctx, 11).await;
+    submit(ctx, GroupOperationKind::AddReplica { node_id: 11 }).await;
+    execute(ctx).await;
+    assert_eq!(operation(ctx).await.state, GroupOperationState::Succeeded);
+    assert!(remove_group(ctx, 0, 1).await.is_err());
+    assert!(ctx.membership().read(0, 1).await.unwrap().is_some());
+    assert!(matches!(
+        submission::submit(&context, 0, 1, ADD_ON_7).await,
+        Err(Error::KvClient(
+            crowdb_paxos_kv_client::Error::OperationConflict { .. }
+        ))
+    ));
+    assert!(ops
+        .supersede(
+            0,
+            1,
+            GroupOperationKind::RemoveReplica {
+                replica_id: 1,
+                unreachable: true
+            }
+        )
+        .await
+        .is_err());
+    // Node 7 already acknowledged its replica's deletion. Its subsequent
+    // outage must not make the retry wait for it again.
+    membership_nodes::register(ctx, 7, &format!("http://{}", offline.local_addr().unwrap())).await;
+    membership_nodes::register(ctx, 9, nodes[1].client.base_url()).await;
+    remove_group(ctx, 0, 1).await.unwrap();
+    for node in [&nodes[0], &nodes[1], &next] {
+        assert_eq!(replica_on(node), None);
+    }
+    assert!(ops.read(0, 1).await.unwrap().is_none());
+    assert!(ctx.membership().read(0, 1).await.unwrap().is_none());
+    assert!(ctx.sysmd().get_group(0, 1).await.unwrap().is_none());
 }

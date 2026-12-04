@@ -54,7 +54,7 @@ pub use hardware::{
 };
 pub use membership::{GroupMembershipClient, GroupMembershipSnapshot};
 pub use metrics::{ClientMetrics, ClientMetricsSnapshot, LeaderChangeEpisode, WindowLatencySnapshot};
-pub use operation::{GroupOperationClient, GroupOperationSnapshot};
+pub use operation::{GroupDeletion, GroupOperationClient, GroupOperationSnapshot};
 pub use service::registry::DEFAULT_REGISTRATION_TTL_MS;
 pub use service::{
     DomainMonitorClient, ServiceDiscoveryClient, ServiceRegistryClient, StreamProcessAuthority,

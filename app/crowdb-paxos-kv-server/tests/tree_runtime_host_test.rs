@@ -250,6 +250,7 @@ async fn configured_intervals_restore_sealed_wal_and_quarantine_an_active_vote(
     wal.seal_all().await?;
     drop(first);
     drop(registry);
+    assert_missing_disk_rejects_startup(&cfg)?;
     let registry = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             match PaxosKvStoreRegistry::try_with_config(cfg.clone()) {
@@ -261,6 +262,7 @@ async fn configured_intervals_restore_sealed_wal_and_quarantine_an_active_vote(
     .await??;
     let restored = start(&registry).await?;
     assert_eq!(restored.local_replica().current_term_snapshot(), 7);
+    assert_eq!(restored.local_replica().voted_for(), Some(28));
     restored
         .local_replica()
         .wal()
@@ -284,6 +286,22 @@ async fn configured_intervals_restore_sealed_wal_and_quarantine_an_active_vote(
     );
     assert_eq!(scan_backend_groups(&registry).await?.len(), 1);
     assert!(!cfg.wal_root.join("store1/group11").exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+fn assert_missing_disk_rejects_startup(cfg: &PaxosKvConfig) -> std::io::Result<()> {
+    // Boot with the original configuration but one physical medium absent.
+    // The registry must fail before it can publish a voting replica.
+    let medium = &cfg.node.local_intervals[1].path;
+    let offline = medium.with_file_name("disconnected");
+    std::fs::rename(medium, &offline)?;
+    let failed = PaxosKvStoreRegistry::try_with_config(cfg.clone())
+        .err()
+        .expect("missing interval");
+    assert_eq!(failed.kind(), std::io::ErrorKind::NotFound, "{failed}");
+    assert!(!medium.exists());
+    std::fs::rename(offline, medium)?;
     Ok(())
 }
 

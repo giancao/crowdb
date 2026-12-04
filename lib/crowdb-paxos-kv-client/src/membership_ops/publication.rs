@@ -190,7 +190,11 @@ pub fn replica_value(store_id: u64, group_id: u64, replica_id: u64, node_id: u64
     }
 }
 
-pub async fn replica(ctx: &MembershipContext, value: &ReplicaValue) -> Result<()> {
+pub(super) async fn replica(
+    ctx: &MembershipContext,
+    value: &ReplicaValue,
+    installing: &crate::GroupMembershipSnapshot,
+) -> Result<()> {
     let store_key = KvStoreKey {
         store_id: value.store_id,
     }
@@ -231,6 +235,27 @@ pub async fn replica(ctx: &MembershipContext, value: &ReplicaValue) -> Result<()
             if store.node_ids.contains(&value.node_id) {
                 return Ok(());
             }
+        }
+        // Read the authority after both projections. A coordinator that
+        // publishes this missing projection before Ready also changes the
+        // store revision, fencing the conditional batch below. A delayed
+        // publisher cannot re-create a replica removed in a later epoch.
+        let current = ctx.membership().read(value.store_id, value.group_id).await?;
+        if !current
+            .as_ref()
+            .is_some_and(|current| current.record() == installing.record())
+        {
+            if current.is_some_and(|current| {
+                current.record().installation == crowdb_protocol::kv_membership::GroupMembershipState::Ready
+                    && current.record().epoch == installing.record().epoch
+                    && current.record().members == installing.record().members
+            }) {
+                return Ok(());
+            }
+            return Err(Error::Conflict {
+                kind: "superseded replica publication".into(),
+                id: replica_key,
+            });
         }
         if !store.node_ids.contains(&value.node_id) {
             store.node_ids.push(value.node_id);

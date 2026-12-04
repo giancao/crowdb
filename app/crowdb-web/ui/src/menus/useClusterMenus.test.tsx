@@ -11,13 +11,14 @@ import * as api from '../api';
 
 vi.mock('../api', () => ({ removeReplica: vi.fn(), removeGroup: vi.fn(), cancelMembershipChange: vi.fn(), retryMembershipChange: vi.fn() }));
 
-function menus(damagedReplicas: Set<string>, changingGroups = new Set<string>(), operations: { stopped?: Set<string>; cancellable?: Set<string>; unreachable?: Set<string> } = {}) {
+function menus(damagedReplicas: Set<string>, changingGroups = new Set<string>(), operations: { stopped?: Set<string>; cancellable?: Set<string>; unreachable?: Set<string>; voters?: string[] } = {}) {
   const setDialog = vi.fn();
   const requestDelete = vi.fn();
   const runMutation = vi.fn(async (_action: string, _target: string, operation: () => Promise<unknown>) => { await operation(); });
   const context = {
     managementAuthorized: true, domain: Domain.KV, physicalActive: false,
     modules: undefined, setDialog, requestDelete, runMutation,
+    groups: [{ store_id: 1, group_id: 5, voting_replica_ids: operations.voters }],
     diskdbNodeIds: new Set<number>(), capacityUsage: null, damagedReplicas, changingGroups,
     stoppedGroups: operations.stopped, cancellableGroups: operations.cancellable, unreachableReplicas: operations.unreachable,
   } as unknown as MenuContext;
@@ -43,6 +44,16 @@ describe('replica and group membership menus', () => {
     expect(update({})).toEqual({ replaceReplica: { storeId: '1', groupId: '5', replicaId: '2', nodeId: '7' } });
   });
 
+  it.each([[['1', '2', '3'], '2 voters'], [['1', '2'], '1 voter']])(
+    'reports remaining voters and tolerance in the existing confirmation', (ids, expected) => {
+      const { replica, requestDelete } = menus(new Set(), new Set(), { voters: ids as string[], unreachable: new Set(['1:5:2']) });
+      void replica('2')[0].onSelect?.();
+      expect(requestDelete.mock.calls[0][3]).toContain('without its node');
+      expect(requestDelete.mock.calls[0][3]).toContain(`After removal: ${expected} remaining. Tolerated voter failures: 0.`);
+      void replica('9')[0].onSelect?.();
+      expect(requestDelete.mock.calls[1]).toHaveLength(3);
+    },
+  );
   it('warns in the delete confirmation of a damaged replica that it is not replaced', () => {
     const { replica, requestDelete } = menus(new Set(['1:5:2']));
     void replica('2')[1].onSelect?.();

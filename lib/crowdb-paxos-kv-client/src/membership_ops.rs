@@ -17,6 +17,7 @@ mod publication;
 mod replica;
 mod replica_join;
 mod replica_rollback;
+pub mod resume_system;
 pub mod submission;
 
 pub use change_progress::{no_progress, ChangeProgress, ChangeStep, ProgressLines};

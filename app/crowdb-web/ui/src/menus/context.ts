@@ -34,6 +34,7 @@ export interface MenuContext {
   diskdbNodeIds: Set<number>;
   allServers?: import('../api').ServerSummary[];
   capacityUsage: CapacityUsageResponse | null;
+  groups?: readonly import('../types').GroupView[];
   /** Replicas their node reports as damaged, as `store:group:replica`. */
   damagedReplicas?: Set<string>;
   /** Members whose node does not answer, as `store:group:replica`. Group 0 has none here: its members change by hand. */

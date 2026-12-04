@@ -376,6 +376,9 @@ pub struct GroupView {
     pub store_id: StoreId,
     pub group_id: GroupId,
     pub replicas: Vec<ReplicaView>,
+    /// Voting members named by Group 0, including members whose nodes are offline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voting_replica_ids: Option<Vec<ReplicaId>>,
     #[serde(default)]
     pub state: GroupHealth,
     /// Read-path state gauges from the leader node; `None` until the
@@ -521,6 +524,7 @@ mod tests {
             }],
             state: GroupHealth::Healthy,
             read_state: None,
+            voting_replica_ids: None,
             membership_epoch: None,
             membership_state: None,
             change: None,

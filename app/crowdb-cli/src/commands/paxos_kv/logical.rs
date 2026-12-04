@@ -402,44 +402,14 @@ async fn replica_verb(cli: &Cli, verb: ReplicaVerb) -> Result<ExitCode, ExitCode
             replica_id,
             unreachable,
         } => {
-            let store_id = parse_id(&store, "store")?;
-            let group_id = parse_id(&group, "group")?;
-            let rid = parse_id(&replica_id, "replica")?;
-            if unreachable && by_this_command(store_id, group_id) {
-                eprintln!(
-                    "error: remove replica: a member of Group 0 is not removed without its node: \
-                     Group 0 changes its own members by hand"
-                );
-                return Ok(ExitCode::from(2));
-            }
-            let ctx = authority_context(cli).await?;
-            let kind = GroupOperationKind::RemoveReplica {
-                replica_id: rid,
+            remove_replica_command(
+                cli,
+                parse_id(&store, "store")?,
+                parse_id(&group, "group")?,
+                parse_id(&replica_id, "replica")?,
                 unreachable,
-            };
-            // The last replica of a group goes with its group, unless it
-            // is to go without its node: that is refused, a group keeps a
-            // majority of its members.
-            if unreachable
-                || (!by_this_command(store_id, group_id)
-                    && !last_replica(&ctx, store_id, group_id, rid).await)
-            {
-                return Ok(submit_and_follow(&ctx, "remove replica", store_id, group_id, kind).await);
-            }
-            // Group 0, and the last replica of a group, whose removal
-            // deletes the group: neither is a recorded operation.
-            let progress = progress_to_stderr();
-            let removed = kv_logical::remove_replica_reporting(&ctx, store_id, group_id, rid, &progress);
-            Ok(match removed.await {
-                Ok(()) => {
-                    println!("removed replica {rid} from group {group_id} in store {store_id}");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("error: remove replica: {e}");
-                    ExitCode::from(2)
-                }
-            })
+            )
+            .await
         }
         ReplicaVerb::Cancel { store, group } => {
             let store_id = parse_id(&store, "store")?;
@@ -467,6 +437,71 @@ async fn replica_verb(cli: &Cli, verb: ReplicaVerb) -> Result<ExitCode, ExitCode
             ))
         }
     }
+}
+
+async fn remove_replica_command(
+    cli: &Cli,
+    store_id: u64,
+    group_id: u64,
+    rid: u64,
+    unreachable: bool,
+) -> Result<ExitCode, ExitCode> {
+    if unreachable && by_this_command(store_id, group_id) {
+        eprintln!(
+            "error: remove replica: a member of Group 0 is not removed without its node: \
+                     Group 0 changes its own members by hand"
+        );
+        return Ok(ExitCode::from(2));
+    }
+    let ctx = if unreachable {
+        crate::commands::unreachable_member_context(cli).await?
+    } else {
+        authority_context(cli).await?
+    };
+    let replicas = ctx
+        .sysmd()
+        .list_replicas_in_group(store_id, group_id)
+        .await
+        .map_err(|error| {
+            eprintln!("error: read membership of group {group_id} in store {store_id}: {error}");
+            ExitCode::from(2)
+        })?;
+    let last = matches!(replicas.as_slice(), [member] if member.replica_id == rid);
+    if replicas.iter().any(|r| r.replica_id == rid && r.voting) {
+        let remaining = replicas
+            .iter()
+            .filter(|r| r.voting && r.replica_id != rid)
+            .count();
+        if matches!(remaining, 1 | 2) {
+            let noun = if remaining == 1 { "voter" } else { "voters" };
+            eprintln!("After removal: {remaining} {noun} remaining. Tolerated voter failures: 0.");
+        }
+    }
+    let kind = GroupOperationKind::RemoveReplica {
+        replica_id: rid,
+        unreachable,
+    };
+    if unreachable || (!by_this_command(store_id, group_id) && !last) {
+        return Ok(submit_and_follow(&ctx, "remove replica", store_id, group_id, kind).await);
+    }
+    // Group 0, and the last replica of a group, whose removal
+    // deletes the group: neither is a recorded operation.
+    let progress = progress_to_stderr();
+    let removed = if by_this_command(store_id, group_id) {
+        kv_logical::remove_replica_reporting(&ctx, store_id, group_id, rid, &progress).await
+    } else {
+        kv_logical::remove_last_replica(&ctx, store_id, group_id, rid).await
+    };
+    Ok(match removed {
+        Ok(()) => {
+            println!("removed replica {rid} from group {group_id} in store {store_id}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: remove replica: {e}");
+            ExitCode::from(2)
+        }
+    })
 }
 
 /// Ask for the operation of the group to be cancelled and follow it to
@@ -497,13 +532,6 @@ async fn cancel_and_follow(ctx: &OpContext, store_id: u64, group_id: u64) -> Exi
             ExitCode::from(2)
         }
     }
-}
-
-/// Whether `replica_id` is the only replica Group 0 records for the group.
-/// A read that fails says no: the removal is submitted and its check tells.
-async fn last_replica(ctx: &OpContext, store_id: u64, group_id: u64, replica_id: u64) -> bool {
-    let replicas = ctx.sysmd().list_replicas_in_group(store_id, group_id).await;
-    replicas.is_ok_and(|replicas| matches!(replicas.as_slice(), [last] if last.replica_id == replica_id))
 }
 
 /// Record `kind` as the operation of the group and follow it until it is

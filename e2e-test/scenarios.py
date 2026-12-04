@@ -36,7 +36,7 @@ from console_fixture import ConsoleCluster
 from console_shell_fixture import ShellBrowserCluster
 from console_discovery_browser_fixture import DiscoveryBrowserCluster
 from console_cli_fixture import CliContainerCluster
-from console_cli_target import CliAttachedCluster
+from console_cli_target import CliAttachedCluster, CliMembershipCluster
 from oci_reference_fixture import OciReferenceCluster
 from console_native_fixture import NativeConsoleCluster
 from console_node_web_fixture import NodeWebCluster, NODE_MEMORY_MIB
@@ -452,6 +452,8 @@ CONSOLE_OPERATION_CASES = (
     Case("console.browser.node", "console::browser_node::replica_navigation", native_browser="cross-jumps between views and shows local + remote replicas"),
     Case("console.browser.node", "console::browser_node::store_navigation", native_browser="physical node with store shows cross-jump to logical store"),
     Case("console.browser.logical", "console::browser_logical::create", native_browser="creates stores, groups and replicas through the UI against a real deployed server"),
+    Case("console.browser.logical", "console::browser_logical::replica_recovery", stores=(0, 0, 0),
+         shell_browser="confirms replacement of a damaged voter and removal of an unreachable voter"),
     Case("console.browser.logical", "console::browser_logical::delete", native_browser="deletes a replica and a group through the UI and verifies the real backend"),
     Case("console.browser.inspector", "console::browser_inspector::activity", shell_browser="records mutations and async operations, and clear empties the log", spare_node=True),
     Case("console.browser.inspector", "console::browser_inspector::selection", shell_browser="clears stale properties when the domain changes"),
@@ -462,6 +464,13 @@ CONSOLE_OPERATION_CASES = (
     Case("console.cli.container", "console::cli_container::plain_docker_target_attachment", cli_replay="attachment"),
     Case("console.cli.container", "console::cli_container::observation_round_trip", cli_replay="observation"),
     Case("console.cli.container", "console::cli_container::hardware_round_trip", cli_replay="hardware"),
+    Case("console.cli.container", "console::cli_container::unreachable_member", cli_replay="unreachable"),
+    Case("console.cli.container", "console::cli_container::group_zero_survivor", cli_replay="group-zero-survivor"),
+    Case("console.cli.container", "console::cli_container::healthy_migration", cli_replay="healthy-migration"),
+    Case("console.cli.container", "console::cli_container::frozen_system_leader", cli_replay="frozen-leader"),
+    Case("console.cli.container", "console::cli_container::stopped_system_follower", cli_replay="stopped-follower"),
+    Case("console.cli.container", "console::cli_container::group_deletion", cli_replay="group-deletion"),
+    Case("console.cli.container", "console::cli_container::recorded_install", cli_replay="recorded-install"),
     Case("console.cli.container", "console::cli_container::logical_round_trip", cli_replay="logical"),
     Case("console.cli.container", "console::cli_container::data_round_trip", cli_replay="data"),
     Case("console.cli.container", "console::cli_container::disk_round_trip", cli_replay="disk"),
@@ -489,6 +498,8 @@ CONSOLE_OPERATION_CASES = (
     Case("console.web.wal", "console::web_reconfiguration::an_addition_is_completed_when_the_leader_of_group_zero_stops", stores=(0, 0, 0, 0, 0), client_timeout=300, preserve_network=True),
     Case("console.web.wal", "console::web_reconfiguration::an_addition_waits_for_group_zero_and_its_group_does_not", stores=(0, 0, 0, 0, 0), client_timeout=300),
     Case("console.web.wal", "console::web_reconfiguration::a_member_whose_node_stopped_is_removed_and_the_group_gets_another", stores=(0, 0, 0, 0), client_timeout=300, preserve_network=True),
+    Case("console.web.wal", "console::web_reconfiguration::peer_partition::the_isolated_leader_loses_its_lease_and_is_removed", stores=(0, 0, 0), client_timeout=180),
+    Case("console.web.wal", "console::web_reconfiguration::a_frozen_staying_or_removed_member_returns_or_is_removed_without_its_node", stores=(0, 0, 0, 0), client_timeout=300),
     Case("console.web.wal", "console::web_reconfiguration::a_change_that_waits_for_a_frozen_node_is_completed_without_it", stores=(0, 0, 0, 0), client_timeout=300),
     Case("console.web.wal", "console::web_replicas::replica_add_remove_wires_peers_bidirectionally", stores=(0, 0)),
     Case("console.web.wal", "console::web_kv_service::deleting_a_kv_server_deletes_its_replicas_within_what_their_groups_tolerate", stores=(0, 0, 0), client_timeout=300),
@@ -608,9 +619,9 @@ def case_nodes(case):
     if case.native_browser or case.native_client:
         return len(case.native_disk_gib)
     if case.cli_replay:
-        return 3
+        return 4 if case.cli_replay in ("unreachable", "recorded-install", "group-deletion", "healthy-migration", "frozen-leader", "stopped-follower", "group-zero-survivor") else 3
     if case.shell_browser:
-        return 1 + case.spare_node
+        return len(case.stores) + case.spare_node
     if case.s3_node_fault:
         return 14
     if case.scope in ("console.web.wal", "console.web.catalog", "console.web.hash-slots"):
@@ -650,11 +661,13 @@ def case_resources(case, node_cpus):
     # CPU shares allow nodes to borrow idle capacity; memory remains a hard bound.
     if case.scope == "console.browser.discovery":
         return 1.5, 3072
+    if case.cli_replay in ("unreachable", "recorded-install", "group-deletion", "healthy-migration", "frozen-leader", "stopped-follower", "group-zero-survivor"):
+        return 1.5, case_nodes(case) * NODE_MEMORY_MIB + 512
     if case.cli_replay or case.native_browser or case.native_client:
         count = case_nodes(case)
         return 1.5, 2048 * count + 512
     if case.shell_browser:
-        return 1.5, 2560 + case.spare_node * NODE_MEMORY_MIB
+        return 1.5, 2560 + (case_nodes(case) - 1) * NODE_MEMORY_MIB
     if case.scope == "iceberg.manual.tpc":
         return 1.5, (case_nodes(case) + 1) * 512 + 8192
     if case.scope == "deployment.listeners":
@@ -691,12 +704,14 @@ def allocate_cluster(case, image, artifacts, bundle, data_root):
                                     service_overrides=case.service_overrides,
                                     data_root=data_root)
     if case.cli_replay:
+        if case.cli_replay in ("unreachable", "recorded-install", "group-deletion", "healthy-migration", "frozen-leader", "stopped-follower", "group-zero-survivor"):
+            return CliMembershipCluster(image, artifacts, bundle, data_root=data_root)
         if case.cli_replay in ("attachment", "observation", "hardware", "logical", "data", "disk"):
             return CliAttachedCluster(image, artifacts, bundle, data_root=data_root)
         return CliContainerCluster(image, artifacts, bundle, checkpoint=case.cli_replay, data_root=data_root,
                                    service_overrides=case.service_overrides)
     if case.shell_browser:
-        return ShellBrowserCluster(image, artifacts, bundle, spare=case.spare_node,
+        return ShellBrowserCluster(image, artifacts, bundle, voters=len(case.stores), spare=case.spare_node,
                                    stage=case.node_stage, data_root=data_root)
     if case.scope == "console.web.wal":
         return NodeWebCluster(image, artifacts, len(case.stores), data_root=data_root,
@@ -828,7 +843,10 @@ def run_cases(image, artifacts, bundle, slots, data_root=None, scope="all", case
                 else:
                     cluster.browser(case.native_browser, config=config)
             elif case.shell_browser:
-                cluster.browser(case.shell_browser)
+                if case.name == "console::browser_logical::replica_recovery":
+                    cluster.recovery_browser(case.shell_browser)
+                else:
+                    cluster.browser(case.shell_browser)
             elif case.scope == "deployment.browser":
                 cluster.browser()
             elif case.console_browser:

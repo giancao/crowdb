@@ -91,6 +91,11 @@ async fn delete(
 /// read are passed over: the next pass looks again.
 pub async fn clean(ctx: &MembershipContext) -> Vec<Leftover> {
     let mut cleaned = Vec::new();
+    // Pin operation revisions before observing the nodes. A later attempt or
+    // a recreated group must not consume evidence for an earlier allocation.
+    let operations = ctx.operations();
+    let candidates = operations.cleanup_candidates().await.unwrap_or_default();
+    let mut reported = std::collections::BTreeMap::new();
     let Ok(nodes) = ctx.kv_server_nodes().await else {
         return cleaned;
     };
@@ -123,6 +128,32 @@ pub async fn clean(ctx: &MembershipContext) -> Vec<Leftover> {
                     }
                 }
             }
+        }
+        if !candidates.is_empty() {
+            reported.insert(node_id, stores);
+        }
+    }
+    for snapshot in candidates {
+        let record = snapshot.record();
+        let still_possible = |node, replica| {
+            reported.get(&node).map_or(true, |stores| {
+                stores
+                    .iter()
+                    .filter(|s| s.store_id == record.store_id)
+                    .any(|store| {
+                        store
+                            .groups
+                            .iter()
+                            .any(|g| g.group_id == record.group_id && g.local_replica_id == replica)
+                            || store
+                                .damaged_groups
+                                .iter()
+                                .any(|g| g.group_id == record.group_id && g.replica_id == replica)
+                    })
+            })
+        };
+        if let Err(error) = operations.confirm_absence(&snapshot, still_possible).await {
+            tracing::debug!(%error,"replica cleanup confirmation will be checked again");
         }
     }
     cleaned

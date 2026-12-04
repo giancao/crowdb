@@ -111,6 +111,15 @@ enum Domain {
 
 #[derive(Subcommand, Debug)]
 enum PaxosKvVerb {
+    /// Finish the specified interrupted Group 0 install using every participant's KV management origin.
+    ResumeGroupZero {
+        #[arg(long)]
+        cluster_id: String,
+        #[arg(long)]
+        epoch: u64,
+        #[arg(long, required = true)]
+        kv_node: Vec<String>,
+    },
     #[command(subcommand)]
     Store(StoreVerb),
     #[command(subcommand)]
@@ -249,6 +258,28 @@ async fn dispatch(mut cli: Cli) -> ExitCode {
     match command {
         Domain::Cluster { verb } => run_cluster_verb(&cli, verb).await,
         Domain::PaxosKv { verb } => match verb {
+            PaxosKvVerb::ResumeGroupZero {
+                cluster_id,
+                epoch,
+                kv_node,
+            } => {
+                match crowdb_paxos_kv_client::membership_ops::resume_system::resume(
+                    &cluster_id,
+                    epoch,
+                    &kv_node,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        println!("Group 0 epoch {epoch} Ready");
+                        ExitCode::SUCCESS
+                    }
+                    Err(error) => {
+                        eprintln!("error: {error}");
+                        ExitCode::from(2)
+                    }
+                }
+            }
             PaxosKvVerb::Store(sv) => run_store_verb(&cli, sv).await,
             PaxosKvVerb::Group(gv) => run_group_verb(&cli, gv).await,
             PaxosKvVerb::Replica(rv) => run_replica_verb(&cli, rv).await,

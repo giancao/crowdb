@@ -70,7 +70,7 @@ pub(crate) async fn remove(
     let replicas = ctx.sysmd().list_replicas_in_group(store_id, group_id).await?;
     if let ([last], false) = (replicas.as_slice(), unreachable) {
         if last.replica_id == replica_id {
-            kv_logical::remove_group(ctx, store_id, group_id).await?;
+            kv_logical::remove_last_replica(ctx, store_id, group_id, replica_id).await?;
             return Ok(Removal::Done);
         }
     }
@@ -134,7 +134,12 @@ pub(crate) async fn change(
     group_id: u64,
     members: &[(u64, NodeId)],
 ) -> Result<Option<GroupChange>> {
-    let recorded = ctx.membership_ops().operations().read(store_id, group_id).await?;
+    let recorded = match ctx.membership_ops().operations().read(store_id, group_id).await {
+        // A deletion holds the slot but is not a membership change. The
+        // group view remains readable so the operator can retry removal.
+        Err(crowdb_paxos_kv_client::Error::OperationConflict { .. }) => return Ok(None),
+        result => result?,
+    };
     Ok(recorded.map(|recorded| {
         GroupChange::of_operation(recorded.record(), |replica_id| {
             members

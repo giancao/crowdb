@@ -286,7 +286,7 @@ function AppContent({ apiPrefix = '/api', modules, onEvent }: CrowdbConsoleProps
     .filter((replica) => isDamagedReplica(replica))
     .map((replica) => `${group.store_id}:${group.group_id}:${replica.replica_id}`))), [groups]);
 
-  const menuContext = { onAddNodeCandidate: openNodeCandidates, onManageNodeStorage: openNodeStorage, managementAuthorized, draftEditable, clusterInitialized, domain: activeDomain, physicalActive: activeDomain === Domain.Cluster, modules, requestDelete, runMutation, diskdbNodeIds, allServers, setDialog, capacityUsage, damagedReplicas, unreachableReplicas, changingGroups, stoppedGroups, cancellableGroups };
+  const menuContext = { onAddNodeCandidate: openNodeCandidates, onManageNodeStorage: openNodeStorage, managementAuthorized, draftEditable, clusterInitialized, domain: activeDomain, physicalActive: activeDomain === Domain.Cluster, modules, requestDelete, runMutation, diskdbNodeIds, allServers, setDialog, capacityUsage, groups, damagedReplicas, unreachableReplicas, changingGroups, stoppedGroups, cancellableGroups };
   const buildMenuItems = useClusterMenus(menuContext);
   const buildCapacityMenuItems = useCapacityMenus(menuContext);
 

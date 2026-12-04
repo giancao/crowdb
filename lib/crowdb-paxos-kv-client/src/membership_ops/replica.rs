@@ -508,7 +508,7 @@ pub async fn run_add_replica(
         store_id,
         group_id,
         promoting,
-        || record_replica(ctx, store_id, group_id, new_rid, node_id),
+        || record_replica(ctx, &installing, new_rid, node_id),
     )
     .await?;
     replica_join::finish_change(ctx, &installing, &member_clients, promoting).await?;
@@ -576,7 +576,7 @@ async fn resume_addition(
         store_id,
         group_id,
         promoting,
-        || record_replica(ctx, store_id, group_id, new_rid, node_id),
+        || record_replica(ctx, &installing, new_rid, node_id),
     )
     .await?;
     replica_join::finish_change(ctx, &installing, &member_clients, promoting).await?;
@@ -608,16 +608,15 @@ async fn change_not_begun(ctx: &MembershipContext, rollback: &ReplicaRollback<'_
 }
 
 /// Record a new replica in group-0 sysdata.
-async fn record_replica(
+pub(super) async fn record_replica(
     ctx: &MembershipContext,
-    store_id: u64,
-    group_id: u64,
+    installing: &GroupMembershipSnapshot,
     replica_id: u64,
     node_id: u64,
 ) -> Result<()> {
-    let value = publication::replica_value(store_id, group_id, replica_id, node_id);
-    publication::replica(ctx, &value).await?;
-    Ok(())
+    let record = installing.record();
+    let value = publication::replica_value(record.store_id, record.group_id, replica_id, node_id);
+    publication::replica(ctx, &value, installing).await
 }
 
 /// The replica id a node holds for a group it does not run because the
@@ -1344,7 +1343,7 @@ async fn finish_without(
             store_id,
             group_id,
             report,
-            || record_replica(ctx, store_id, group_id, added.replica_id, added.node_id),
+            || record_replica(ctx, installing, added.replica_id, added.node_id),
         )
         .await?;
         return replica_join::finish_change(ctx, installing, &clients, report).await;

@@ -268,6 +268,14 @@ impl PxGroup {
             if fetched.is_empty() {
                 break;
             }
+            #[cfg(feature = "test-util")]
+            {
+                let gate = self.resolve_fetch_gate.lock().take();
+                if let Some(gate) = gate {
+                    let _ = gate.received.send(());
+                    let _ = gate.release.await;
+                }
+            }
             round.proven += fetched.len() as u64;
             round.fetched += fetched.len() as u64;
             for entry in fetched {

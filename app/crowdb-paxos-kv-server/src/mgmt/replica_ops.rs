@@ -75,11 +75,53 @@ pub(super) async fn add_remote_replicas(
     headers: HeaderMap,
     Json(remotes): Json<Vec<RemoteReplicaInfo>>,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
+    if headers.contains_key(crowdb_protocol::mgmt::SYSTEM_INSTALL_CONDITION) {
+        if (sid, gid) != (0, 0) {
+            return Err(err_json(
+                StatusCode::BAD_REQUEST,
+                "install evidence applies only to Group 0",
+            ));
+        }
+        return super::system_bootstrap::begin(&state)?
+            .run(async move { apply_add(state, (sid, gid), headers, remotes).await })
+            .await;
+    }
+    apply_add(state, (sid, gid), headers, remotes).await
+}
+
+async fn verify_install_condition(
+    state: &RegistryArc,
+    store: &crowdb_paxos_kv::cluster::px_kv_store::PxKvStore,
+    headers: &HeaderMap,
+) -> Result<(), super::system_bootstrap::ManagementError> {
+    if let Some(condition) = headers.get(crowdb_protocol::mgmt::SYSTEM_INSTALL_CONDITION) {
+        let current = super::system_bootstrap::read_install_evidence(state, store).await?;
+        let digest = current
+            .fingerprint()
+            .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let boundary = check_boundary_slot(headers, current.boundary)?.unwrap_or(0);
+        if current.durable_slot < boundary || condition.as_bytes() != digest.as_bytes() {
+            return Err(err_json(
+                StatusCode::CONFLICT,
+                "Group 0 identity, membership or applied evidence changed; collect evidence again",
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn apply_add(
+    state: RegistryArc,
+    (sid, gid): (u64, u64),
+    headers: HeaderMap,
+    remotes: Vec<RemoteReplicaInfo>,
+) -> Result<StatusCode, super::system_bootstrap::ManagementError> {
     let store = state
         .get_store(sid)
         .ok_or_else(|| err_json(StatusCode::NOT_FOUND, format!("store {sid} not found")))?;
-    let membership_guard = store.membership_guard(gid);
-    let _membership_guard = membership_guard.lock().await;
+    let guard = store.membership_guard(gid);
+    let _membership = guard.lock().await;
+    verify_install_condition(&state, &store, &headers).await?;
     // Resolve the group after taking the membership guard. A concurrent
     // membership mutation may have published a replacement while this
     // request was waiting; continuing with the earlier Arc would apply the

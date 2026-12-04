@@ -33,6 +33,10 @@ impl Fixture {
         let client = PaxosKvClient::new(ClientConfig::new(vec![]));
         client.seed_leader(0, 0, store.listen_addr().unwrap().to_string());
         let client = Arc::new(client);
+        let metadata = crowdb_paxos_kv_client::CrowdbSysmdClient::from_shared(Arc::clone(&client));
+        for group in [2, 3] {
+            metadata.add_group(1, group).await.unwrap();
+        }
         Self {
             store,
             operations: GroupOperationClient::from_shared(Arc::clone(&client)),
@@ -194,4 +198,26 @@ async fn a_fenced_membership_record_refuses_a_change_begun_on_an_earlier_reading
     let lost = fixture.membership.complete(&installing, None).await;
     assert!(matches!(lost, Err(Error::MembershipConflict { .. })), "{lost:?}");
     fixture.membership.complete(&fenced, None).await.unwrap();
+}
+
+/// Fresh groups have no operation key. A delete and an Add from independent
+/// callers must still compete on the first write. A deleted group cannot
+/// acquire a new operation until it is created again.
+#[tokio::test]
+async fn the_first_membership_submission_and_deletion_have_one_winner() {
+    let fixture = Fixture::start().await;
+    let ops = &fixture.operations;
+    let (added, deleted) = tokio::join!(ops.submit(1, 2, ADD), ops.begin_deletion(1, 2, None));
+    assert_ne!(added.is_ok(), deleted.is_ok());
+    if let Ok(deletion) = deleted {
+        assert!(refused(&added));
+        assert!(refused(&ops.supersede(1, 2, ADD).await));
+        ops.finish_deletion(&deletion).await.unwrap();
+        assert!(refused(&ops.submit(1, 2, ADD).await));
+    } else {
+        assert_eq!(
+            ops.read(1, 2).await.unwrap().unwrap().record(),
+            added.unwrap().record()
+        );
+    }
 }

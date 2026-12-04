@@ -138,6 +138,8 @@ mod journal_scan_resolve;
 
 #[path = "group_test/leader_restart_test.rs"]
 mod leader_restart;
+#[path = "group_test/restart_quorum_test.rs"]
+mod restart_quorum;
 
 #[path = "group_test/journal_failure_test.rs"]
 mod journal_failure;

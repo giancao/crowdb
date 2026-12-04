@@ -2,18 +2,48 @@
 # Licensed under the Apache License, Version 2.0.
 """Web on admitted release nodes that run only KV."""
 
+from contextlib import ExitStack
+import ipaddress
 import json
 import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 
 from allocation import LABEL, create_network, node_data, start_node
+from console_cli_io_fault import OwnedNetfilter
 from console_native_policy import accept as accept_policy
 from fixture import Cluster, HTTP, wait
 from profiles.setup_choices import diskless_setup
 
 LISTENERS = {"http_port": 7000, "rpc_port": 7001}
 NODE_MEMORY_MIB = 768
+
+
+class PeerPartition(OwnedNetfilter):
+    """Drop TCP from the other voters while the host can still probe both sides."""
+
+    def __init__(self, cluster, node):
+        self.cluster = cluster
+        self.node = node
+        self._prepare_tools()
+        with ExitStack() as cleanup:
+            for peer in cluster.addresses[:cluster.voters]:
+                if peer == cluster.addresses[node]:
+                    continue
+                for chain, direction in (("INPUT", "-s"), ("OUTPUT", "-d")):
+                    rule = ("-p", "tcp", direction, str(ipaddress.ip_address(peer)), "-j", "DROP")
+                    self.command("-I", chain, "1", *rule)
+                    cleanup.callback(self.command, "-D", chain, *rule)
+                    self.command("-C", chain, *rule)
+            self.cleanup = cleanup.pop_all()
+
+    def command(self, *args):
+        name = self.cluster.servers[self.node]
+        info = json.loads(self.cluster.command("inspect", name))[0]
+        if (info["Config"]["Labels"].get(LABEL) != self.cluster.run_id or
+                info["HostConfig"]["NetworkMode"] != self.cluster.run_id):
+            raise ValueError("peer partition requires the fixture's owned bridge node")
+        return self._run(info["Id"], *args)
 
 
 class NodeWebCluster(Cluster):
@@ -175,15 +205,32 @@ class NodeWebCluster(Cluster):
 
     def control(self, body):
         action = body.get("action")
+        if action == "partition-voter":
+            index = body.get("node")
+            if type(index) is not int or not 0 <= index < self.voters or getattr(self, "partition", None):
+                raise ValueError("peer partition requires one owned voter")
+            self.partition = PeerPartition(self, index)
+            return {"partitioned": index}
+        if action == "rejoin-voter":
+            if not getattr(self, "partition", None) or body.get("node") != self.partition.node:
+                raise ValueError("voter has no matching peer partition")
+            self.partition.cleanup.close()
+            self.partition = None
+            return {"rejoined": body["node"]}
         if action == "damage-journal":
             return self.damage_journal(body)
-        if action not in ("stop-voters", "start-voters"):
+        if action not in ("stop-voters", "start-voters", "kill-voters"):
             return super().control(body)
         if type(body.get("node")) is not int or body["node"] != 0:
             raise ValueError("voter-group action requires its owned first node")
         for index in range(self.voters):
             super().control({"action": "status", "node": index})
         names = self.servers[:self.voters]
-        args = ("stop", "--time", "10") if action == "stop-voters" else ("start",)
-        self.command(*args, *names)
+        commands = {"stop-voters": ("stop", "--time", "10"), "start-voters": ("start",),
+                    "kill-voters": ("kill", "--signal", "KILL")}
+        self.command(*commands[action], *names)
+        if action == "kill-voters":
+            for index in range(self.voters):
+                state = super().control({"action": "status", "node": index})
+                assert not state["Running"] and state["ExitCode"] == 137, state
         return {"nodes": self.voters}

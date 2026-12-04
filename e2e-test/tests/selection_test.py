@@ -50,7 +50,7 @@ class SelectionTest(unittest.TestCase):
 
     def test_console_operations_combines_host_client_scopes(self):
         cases = json.loads(self.invoke("--list", "--scope", "console.operations"))
-        self.assertEqual(len(cases), 153)
+        self.assertEqual(len(cases), 163)
         self.assertEqual(sum(case["scope"] == "console.managed" for case in cases), 2)
         exact = json.loads(self.invoke("--list", "--scope", "console.operations", "--case", cases[0]["case"]))
         self.assertEqual(exact, [cases[0]])
@@ -73,14 +73,15 @@ class SelectionTest(unittest.TestCase):
                 self.invoke("--partition", "console-api", *arguments)
             self.assertEqual(raised.exception.code, 2)
 
-    def test_cli_container_replay_reserves_three_complete_nodes(self):
+    def test_cli_container_replay_reserves_its_nodes_and_host_client(self):
         from scenarios import CONSOLE_OPERATION_CASES, case_nodes, case_resources
         cases = [case for case in CONSOLE_OPERATION_CASES if case.cli_replay]
-        self.assertEqual({case.cli_replay for case in cases}, {"bound", "storage", "terminal-writer", "attachment", "observation", "hardware", "logical", "data", "disk"})
+        self.assertEqual({case.cli_replay for case in cases}, {"bound", "storage", "terminal-writer", "attachment", "observation", "hardware", "logical", "data", "disk", "unreachable", "recorded-install", "group-deletion", "healthy-migration", "frozen-leader", "stopped-follower", "group-zero-survivor"})
         for case in cases:
-            self.assertEqual(case_nodes(case), 3)
-            self.assertEqual(case_resources(case, 0.25), (1.5, 6656))
-            self.assertEqual(case_resources(case, 2), (1.5, 6656))
+            count, memory = (4, 3584) if case.cli_replay in ("unreachable", "recorded-install", "group-deletion", "healthy-migration", "frozen-leader", "stopped-follower", "group-zero-survivor") else (3, 6656)
+            self.assertEqual(case_nodes(case), count)
+            self.assertEqual(case_resources(case, 0.25), (1.5, memory))
+            self.assertEqual(case_resources(case, 2), (1.5, memory))
 
     def test_remote_browser_flows_reserve_each_server_node_and_host_client(self):
         from scenarios import CONSOLE_OPERATION_CASES, case_nodes, case_resources
@@ -111,8 +112,8 @@ class SelectionTest(unittest.TestCase):
                           ["dataset.http", "dataset.http", "dataset.http", "dataset.sdk", "dataset.sdk"])
         self.assertTrue(all(case["nodes"] == 13 for case in dataset))
         console = json.loads(self.invoke("--list", "--layer", "console"))
-        self.assertEqual(len(console), 153)
-        wal_nodes = {"remove_leader_from_five_node_group_elects_new_leader": 6,
+        self.assertEqual(len(console), 159)
+        wal_nodes = {"the_isolated_leader_loses_its_lease_and_is_removed": 4, "remove_leader_from_five_node_group_elects_new_leader": 6,
                      "quorum_grows_and_shrinks_while_the_group_is_written": 6,
                      "group_zero_loses_and_gains_a_member": 5,
                      "the_leader_of_group_zero_is_removed": 5,
@@ -121,12 +122,15 @@ class SelectionTest(unittest.TestCase):
                      "an_addition_waits_for_group_zero_and_its_group_does_not": 6,
                      "a_member_whose_node_stopped_is_removed_and_the_group_gets_another": 5,
                      "a_change_that_waits_for_a_frozen_node_is_completed_without_it": 5,
+                     "a_frozen_staying_or_removed_member_returns_or_is_removed_without_its_node": 5,
                      "remove_unreachable_leader_retains_group0_membership": 6, "replica_add_remove_wires_peers_bidirectionally": 3, "deleting_a_kv_server_deletes_its_replicas_within_what_their_groups_tolerate": 4, "damaged_replica_is_reported_and_replaced": 4, "damaged_replica_is_replaced_while_the_group_is_written": 4, "damaged_replica_is_deleted_and_a_replica_added_back": 4, "add_replica_finishes_a_replacement_stopped_after_its_first_step": 4, "add_replica_completes_while_the_group_is_written": 4, "a_replica_left_catching_up_is_deleted_and_its_node_gets_a_replica": 3, "an_addition_that_fails_after_it_started_is_reported_by_the_group": 4, "restart_3node_1group": 4, "restart_5node_1group": 6,
                      "restart_5node_2group": 6, "restart_6node_2group_overlap": 7, "restart_1node_1group": 2,
                      "a_node_admitted_after_bootstrap_is_reached_at_its_own_kv_ports": 2}
         for case in console:
             if case["case"] == "console::cli_container::pending_free_accounting":
                 self.assertEqual(case["nodes"], 1)
+            elif case["case"] in ("console::cli_container::unreachable_member", "console::cli_container::recorded_install", "console::cli_container::group_deletion"):
+                self.assertEqual(case["nodes"], 4)
             elif case["scope"] == "console.native.browser.six-node":
                 self.assertEqual(case["nodes"], 6)
             elif case["case"].endswith("independent_subsets"):

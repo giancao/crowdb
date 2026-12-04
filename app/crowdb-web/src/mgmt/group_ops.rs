@@ -413,6 +413,11 @@ fn project_group(
     joining: Vec<Joining>,
     membership: Option<&crowdb_paxos_kv_client::GroupMembershipSnapshot>,
 ) -> GroupView {
+    let voting_replica_ids = members
+        .iter()
+        .filter(|m| m.voting)
+        .map(|m| m.replica_id)
+        .collect();
     let mut replicas = Vec::with_capacity(members.len());
     let mut observed = 0usize;
     let mut read_state = None;
@@ -487,6 +492,7 @@ fn project_group(
         replicas,
         state,
         read_state,
+        voting_replica_ids: Some(voting_replica_ids),
         membership_epoch: membership.as_ref().map(|value| value.record().epoch),
         membership_state: membership
             .as_ref()

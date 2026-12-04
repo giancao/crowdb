@@ -3,8 +3,12 @@
 
 #[path = "common/group_creation.rs"]
 mod common;
+#[path = "group_creation/damaged_system_quorum.rs"]
+mod damaged_system_quorum;
 #[path = "common/system_bootstrap.rs"]
 mod system_bootstrap;
+#[path = "group_creation/system_install_requests.rs"]
+mod system_install_requests;
 
 use common::{request, TestGroupCreation};
 use crowdb_paxos_kv::cluster::group::ProposeResult;
@@ -426,7 +430,10 @@ fn identity(store: &PxKvStore) -> (bool, u64, u64) {
 /// it a voter in the next epoch. Each state survives a restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_joining_replica_does_not_vote_until_an_install_names_it() {
-    let fixture = TestGroupCreation::start(false).await;
+    let fixture = TestGroupCreation::start_configured(false, |config| {
+        config.crowtree_store_kind = "block".into();
+    })
+    .await;
     let config = fixture.registry.config.clone();
     let source = source_member().await;
     let source_endpoint = source.listen_addr().unwrap().to_string();
@@ -483,14 +490,19 @@ async fn a_joining_replica_does_not_vote_until_an_install_names_it() {
     assert_eq!(identity(&fixture.store), (false, 2, 1));
 
     // Restarted before its promotion, the replica is the same non-voting
-    // member. The Tree of this fixture lives in memory, so only the
-    // identity is compared across a restart.
+    // member and retains the imported Tree beyond the installed boundary.
     // The fixture stays: it owns the node's directories.
     fixture.store.shutdown(Duration::from_secs(5)).await;
     let registry = restart(&config).await;
     let store = registry.get_store(0).unwrap();
     assert_eq!(identity(&store), (false, 2, 1));
     assert_eq!(store.get_group(1).unwrap().remote_replica_info().len(), 1);
+    let restored = store.get_group(1).unwrap();
+    assert_eq!(restored.local_replica().contiguous_applied(), 2);
+    assert_eq!(
+        restored.local_replica().learner.engine_get(b"key").await,
+        Some((2, b"two".to_vec()))
+    );
     let management = common::serve(&registry).await;
 
     // The install of the next epoch names the replica itself.
@@ -518,14 +530,35 @@ async fn a_joining_replica_does_not_vote_until_an_install_names_it() {
     );
     assert_eq!(identity(&store), (true, 3, 2));
 
-    // Restarted after its promotion, the replica votes.
     store.shutdown(Duration::from_secs(5)).await;
     drop(management);
-    let registry = restart(&config).await;
+    assert_promoted_after_restart(&config).await;
+    source.shutdown(Duration::from_secs(2)).await;
+}
+
+/// The installed epoch, its boundary, and its covered values reopen together.
+async fn assert_promoted_after_restart(config: &PaxosKvConfig) {
+    let registry = restart(config).await;
     let store = registry.get_store(0).unwrap();
     assert_eq!(identity(&store), (true, 3, 2));
+    let restored = store.get_group(1).unwrap();
+    let replica = restored.local_replica();
+    assert_eq!(replica.contiguous_applied(), 2);
+    assert_eq!(
+        replica.learner.engine_get(b"key").await,
+        Some((2, b"two".to_vec()))
+    );
+    assert_eq!(
+        replica
+            .on_prepare(
+                2,
+                crowdb_paxos_kv::paxos::roles::PxBallot::new(1, 8),
+                replica.current_term_snapshot()
+            )
+            .await,
+        crowdb_paxos_kv::paxos::roles::PxPrepareReply::Decided { slot: 2 }
+    );
     store.shutdown(Duration::from_secs(5)).await;
-    source.shutdown(Duration::from_secs(2)).await;
 }
 
 /// A join that stops before the replica is published leaves an identity

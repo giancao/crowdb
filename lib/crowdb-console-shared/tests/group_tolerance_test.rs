@@ -27,6 +27,7 @@ fn group(replicas: Vec<ReplicaView>) -> GroupView {
         replicas,
         state: GroupHealth::Healthy,
         read_state: None,
+        voting_replica_ids: None,
         membership_epoch: None,
         membership_state: None,
         change: None,

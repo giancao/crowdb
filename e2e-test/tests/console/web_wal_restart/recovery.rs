@@ -18,7 +18,7 @@ pub(super) struct GroupSpec {
 }
 
 impl GroupSpec {
-    fn expected(&self) -> BTreeMap<String, Option<String>> {
+    pub(super) fn expected(&self) -> BTreeMap<String, Option<String>> {
         (1..=self.n_puts)
             .map(|i| {
                 let key = format!("k{i}");

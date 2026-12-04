@@ -18,6 +18,11 @@ pub enum ElectionGatePoint {
     BeforeLeader,
 }
 
+pub(crate) struct ResolveFetchGate {
+    pub received: tokio::sync::oneshot::Sender<()>,
+    pub release: tokio::sync::oneshot::Receiver<()>,
+}
+
 pub(crate) struct ElectionGate {
     point: ElectionGatePoint,
     entered: tokio::sync::oneshot::Sender<()>,
@@ -187,6 +192,24 @@ impl PxGroup {
     /// [`Self::resolve_step`].
     pub async fn resolve_step_for_tests(&self) -> crate::cluster::group_resolve::ResolveStep {
         self.resolve_step(0).await
+    }
+
+    /// Suspend a fetched reply before the requesting learner can stage it.
+    pub fn hold_resolve_fetch_for_tests(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (received, ready) = tokio::sync::oneshot::channel();
+        let (resume, release) = tokio::sync::oneshot::channel();
+        *self.resolve_fetch_gate.lock() = Some(ResolveFetchGate { received, release });
+        (ready, resume)
+    }
+
+    /// Payload bytes still waiting for ordered apply.
+    pub fn staged_bytes_for_tests(&self) -> usize {
+        self.local_replica().learner.staged_bytes()
     }
 
     /// One resolve round over `start..=end`. Wraps the internal

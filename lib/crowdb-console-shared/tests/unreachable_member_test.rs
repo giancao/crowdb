@@ -553,3 +553,232 @@ async fn a_removal_that_waits_for_the_removed_node_is_ended_without_it() {
     assert_eq!((cleaned[0].replica_id, cleaned[0].node_id), (3, 9));
     assert_eq!(replica_on(&nine.store), None);
 }
+
+/// The same executor finishes the recorded change when a member that stays,
+/// or the member being removed, answers its outstanding install again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_returning_member_completes_the_original_install() {
+    let fixture = single_member_group_layered(|router| router).await;
+    let ctx = &fixture.authority.ctx;
+    let response = Arc::new(AtomicU16::new(0));
+    let seven = TestNode::start_layered(ctx, 7, installs_answered_with(&response)).await;
+    let nine = TestNode::start(ctx, 9).await;
+    add_on(ctx, 7).await;
+    let initial = record(ctx).await;
+    for kind in [
+        GroupOperationKind::AddReplica { node_id: 9 },
+        GroupOperationKind::RemoveReplica {
+            replica_id: 2,
+            unreachable: false,
+        },
+    ] {
+        response.store(StatusCode::SERVICE_UNAVAILABLE.as_u16(), Ordering::SeqCst);
+        let submitted = submission::submit(&ctx.membership_ops(), 0, 1, kind)
+            .await
+            .unwrap();
+        let waiting = waiting_for_a_node(ctx).await;
+        let installing = record(ctx).await;
+        let holder = operation(ctx).await;
+        assert_eq!(holder.id, submitted.id);
+        assert!(holder.waiting.contains("replica 2"), "{holder:?}");
+        response.store(0, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(30), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        let ended = operation(ctx).await;
+        assert_eq!(ended.state, GroupOperationState::Succeeded, "{ended:?}");
+        assert_eq!((ended.id, ended.executor), (submitted.id, holder.executor));
+        let ready = record(ctx).await;
+        assert_eq!(ready.installation, GroupMembershipState::Ready);
+        assert_eq!(
+            (ready.epoch, ready.members),
+            (installing.epoch, installing.members)
+        );
+    }
+    let after = record(ctx).await;
+    assert_eq!(
+        (after.epoch, replica_ids(&after)),
+        (initial.epoch + 2, vec![1, 3])
+    );
+    assert_eq!(replica_on(&seven.store), None);
+    assert_eq!(replica_on(&nine.store), Some((3, true)));
+}
+
+/// Roll one live voter back to a retained root below the installed boundary.
+/// The operator removes that old identity and adds the node after the two
+/// healthy voters have kept the chosen suffix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_voter_below_its_boundary_is_removed_and_rejoins_from_its_peers() {
+    async fn write_root(stores: &[&Arc<PxKvStore>], target: &TestNode, value: &'static [u8]) -> u64 {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !put(leader_among(stores).await, value).await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            loop {
+                let group = target.store.get_group(1).unwrap();
+                if group
+                    .local_replica()
+                    .learner
+                    .engine_get(b"key")
+                    .await
+                    .is_some_and(|(_, held)| held == value)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("both voters hold the chosen value");
+        target.client.flush(0, 1, true).await.unwrap().unwrap()
+    }
+    let fixture = single_member_group_layered(|router| router).await;
+    let ctx = &fixture.authority.ctx;
+    let target = TestNode::start_with_tree(ctx, 7, "block", |router| router).await;
+    let peer = TestNode::start(ctx, 9).await;
+    add_on(ctx, 7).await;
+    let first_pair = [&fixture.stores[0], &target.store];
+    let coverage = write_root(&first_pair, &target, b"old").await;
+    let root = target
+        .client
+        .list_local_roots(0, 1, 2)
+        .await
+        .unwrap()
+        .into_iter()
+        .rfind(|root| root.last_applied_slot == coverage)
+        .unwrap();
+    let latest = write_root(&first_pair, &target, b"chosen suffix").await;
+    assert!(latest > coverage);
+    // Install a subsequent epoch on replica 2 that carries the new boundary.
+    add_on(ctx, 9).await;
+    let remove = |replica_id| GroupOperationKind::RemoveReplica {
+        replica_id,
+        unreachable: false,
+    };
+    let removed = carry_out(ctx, remove(3)).await;
+    assert_eq!(removed.state, GroupOperationState::Succeeded, "{removed:?}");
+    add_on(ctx, 9).await;
+    let boundary = target.store.get_group(1).unwrap().membership_boundary_slot();
+    assert!(boundary >= latest);
+    target
+        .client
+        .check_local_root(0, 1, 2, root.snapshot_seq)
+        .await
+        .unwrap();
+    target
+        .client
+        .set_latest_local_root(0, 1, 2, root.snapshot_seq)
+        .await
+        .unwrap();
+    {
+        let behind = target.store.get_group(1).unwrap();
+        assert_eq!(behind.local_replica().contiguous_applied(), coverage);
+        assert_eq!(behind.membership_boundary_slot(), boundary);
+        assert!(behind
+            .status()
+            .messages
+            .iter()
+            .any(|msg| msg.contains("needs a snapshot")));
+        assert!(!behind.leader_read_ready());
+    }
+    let removed = carry_out(ctx, remove(2)).await;
+    assert_eq!(removed.state, GroupOperationState::Succeeded, "{removed:?}");
+    assert!(target.store.get_group(1).is_none());
+    let added = carry_out(ctx, GroupOperationKind::AddReplica { node_id: 7 }).await;
+    assert_eq!(added.state, GroupOperationState::Succeeded, "{added:?}");
+    let new_id = added.replica_id.unwrap();
+    assert!(new_id > 4);
+    let group = target.store.get_group(1).unwrap();
+    assert_eq!(
+        (group.local_replica().id, group.local_replica().voting),
+        (new_id, true)
+    );
+    assert!(group.local_replica().contiguous_applied() >= boundary);
+    assert_eq!(
+        group.local_replica().learner.engine_get(b"key").await.unwrap().1,
+        b"chosen suffix"
+    );
+    assert_eq!(replica_ids(&record(ctx).await), [1, 4, new_id]);
+    assert_eq!(replica_on(&peer.store), Some((4, true)));
+}
+
+/// The first two voters accept X and the other three choose Y. Removing two
+/// of Y's original acceptors leaves a majority that originally accepted X.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_removals_preserve_a_value_chosen_by_the_original_five() {
+    use crowdb_paxos_kv::cluster::group_operations::encode_mutations;
+    use crowdb_paxos_kv::paxos::roles::{PxAcceptReply, PxBallot, PxLogEntry};
+
+    let fixture = single_member_group_layered(|router| router).await;
+    let ctx = &fixture.authority.ctx;
+    let mut nodes = Vec::new();
+    for id in [7, 9, 11, 13] {
+        nodes.push(TestNode::start(ctx, id).await);
+        add_on(ctx, id).await;
+    }
+    let mut stores = vec![&fixture.stores[0]];
+    stores.extend(nodes.iter().map(|node| &node.store));
+    let initial = record(ctx).await;
+    assert_eq!(replica_ids(&initial), [1, 2, 3, 4, 5]);
+    let leader = leader_among(&stores).await;
+    let group = leader.get_group(1).unwrap();
+    let term = group.local_replica().current_term_snapshot();
+    let slot = group.local_replica().accepted_log_tip().1 + 1;
+    let accepted = |term, proposer, value: &'static [u8]| PxLogEntry {
+        slot,
+        term,
+        ballot: PxBallot::new(0, proposer),
+        payload: encode_mutations(&[KvGroupMutation::Put {
+            key: b"overlap".as_slice().into(),
+            value: value.into(),
+        }])
+        .into(),
+    };
+    let old = accepted(term, group.local_replica().id, b"X");
+    let chosen = accepted(term + 1, 3, b"Y");
+    for (index, store) in stores.iter().enumerate() {
+        let group = store.get_group(1).unwrap();
+        let entry = if index < 2 { &old } else { &chosen };
+        assert!(matches!(
+            group.local_replica().on_accept(entry).await,
+            PxAcceptReply::Accepted { .. }
+        ));
+    }
+    for store in &stores {
+        let group = store.get_group(1).unwrap();
+        group.local_replica().on_chosen_notice(slot, chosen.number());
+    }
+    for id in [5, 4] {
+        let ended = carry_out(
+            ctx,
+            GroupOperationKind::RemoveReplica {
+                replica_id: id,
+                unreachable: false,
+            },
+        )
+        .await;
+        assert_eq!(ended.state, GroupOperationState::Succeeded, "{ended:?}");
+        let removed = stores.pop().unwrap();
+        assert!(removed.get_group(1).is_none());
+        let ready = record(ctx).await;
+        assert_eq!(ready.epoch, initial.epoch + 6 - id);
+        assert_eq!(ready.installation, GroupMembershipState::Ready);
+        assert_eq!(replica_ids(&ready), (1..id).collect::<Vec<_>>());
+        assert!(ready.boundary_slot.is_some_and(|boundary| boundary >= slot));
+        tokio::time::timeout(Duration::from_secs(15), async {
+            for store in &stores {
+                let group = store.get_group(1).unwrap();
+                while group.local_replica().contiguous_applied() < slot {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert_eq!(
+                    group.local_replica().learner.engine_get(b"overlap").await,
+                    Some((slot, b"Y".to_vec()))
+                );
+            }
+        })
+        .await
+        .expect("each surviving Tree contains the original chosen value");
+    }
+}

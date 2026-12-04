@@ -235,6 +235,7 @@ impl MonitorCache {
             replicas,
             state,
             read_state,
+            voting_replica_ids: None,
             membership_epoch: None,
             membership_state: None,
             change: None,

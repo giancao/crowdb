@@ -108,6 +108,10 @@ pub async fn persisted_port_for_store(config_root: &std::path::Path, store_id: u
 pub fn router(state: RegistryArc) -> Router {
     Router::new()
         .route("/health", get(system_init::health_check))
+        .route(
+            "/system/install-evidence",
+            get(system_bootstrap::install_evidence),
+        )
         .route("/system/init", post(system_init::system_init))
         .route("/system/join", post(system_join::join))
         .route("/system/prepare", post(system_bootstrap::prepare))

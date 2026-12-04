@@ -1236,3 +1236,77 @@ async fn a_replay_tells_journal_damage_from_a_read_error() {
     let error = replay_group(&backend, &disks, 1).await.unwrap_err();
     assert!(journal_damage(&error).is_none(), "{error}");
 }
+
+/// Two sealed segments both end at slot 8. A cold reader must inspect
+/// both for the highest accepted proposal, even when its Tree covers 8.
+/// The vote-only segment contributes its vote from its seal alone.
+#[tokio::test]
+async fn a_cold_reader_visits_both_tip_candidates_and_preserves_the_sealed_vote() {
+    use crowdb_paxos_kv::wal::replay::replay_group_after;
+    const ROOT: &str = "CROWDB_TEST_COLD_TIP_JOURNAL";
+    if let Some(root) = std::env::var_os(ROOT) {
+        let disks = [PathBuf::from(root)];
+        let backend = Arc::new(IoBackend::File);
+        let replay = replay_group_after(&backend, &disks, 1, 8).await.unwrap();
+        // The final rotation also created empty active segment 5.
+        assert_eq!(replay.max_segment_id, 5);
+        assert_eq!(replay.unread_segments, [1, 4]);
+        assert_eq!((replay.current_term, replay.voted_for), (9, Some(3)));
+        let entries: Vec<_> = replay
+            .records
+            .iter()
+            .filter_map(WALRecord::to_log_entry)
+            .collect();
+        assert_eq!(
+            entries,
+            [accepted_record(8, 7, PxBallot::new(0, 2), "chosen")
+                .to_log_entry()
+                .unwrap()]
+        );
+        // Selecting a root before slot 1 requires the corrupt segment too.
+        assert_eq!(
+            replay_group_after(&backend, &disks, 1, 0)
+                .await
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        return;
+    }
+    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("cold-tip-segments");
+    let wal = WalEngine::create(Arc::new(IoBackend::File), config(root.path()), 1)
+        .await
+        .unwrap();
+    for record in [
+        accepted_record(1, 1, PxBallot::new(0, 1), "first"),
+        accepted_record(2, 1, PxBallot::new(0, 1), "second"),
+    ] {
+        wal.append(&record).await.unwrap();
+    }
+    wal.seal_all().await.unwrap();
+    for (term, value) in [(3, "old"), (7, "chosen")] {
+        wal.append(&accepted_record(8, term, PxBallot::new(0, 2), value))
+            .await
+            .unwrap();
+        wal.seal_all().await.unwrap();
+    }
+    wal.append(&WALRecord::from_vote_granted(1, 9, 3)).await.unwrap();
+    wal.seal_all().await.unwrap();
+    drop(wal);
+    damage(root.path(), 1);
+    let status = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "scan_test::a_cold_reader_visits_both_tip_candidates_and_preserves_the_sealed_vote",
+        ])
+        .env(ROOT, root.path())
+        .output()
+        .await
+        .unwrap();
+    let output = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        status.status.success() && output.contains("1 passed"),
+        "{output}\n{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+}

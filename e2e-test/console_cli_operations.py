@@ -6,8 +6,10 @@ import json
 import signal
 import subprocess
 import time
+import urllib.error
+import urllib.request
 
-from fixture import request, wait
+from fixture import HTTP, request, wait
 
 
 def observation(cluster):
@@ -285,3 +287,259 @@ def data(cluster):
         cluster.invoke("paxos-kv", "data", "delete", "--store", "0", "--group", "0", "--key", prefix + suffix)
         assert "not found" in cluster.invoke("paxos-kv", "data", "get", "--store", "0", "--group", "0",
                                              "--key", prefix + suffix, endpoint=cluster.endpoint(1))
+
+
+def unreachable_member(cluster):
+    """Freeze one voter, remove it by CLI, and observe cleanup when its node returns."""
+    store, group = "9", "90"
+    args = ("--store", store, "--group", group)
+    cluster.invoke("paxos-kv", "store", "add", "--id", store, "--nodes", "1,2,4")
+    cluster.invoke("paxos-kv", "group", "add", *args, "--replica-id", "900", "--nodes", "1,2,4")
+    cluster.invoke("paxos-kv", "data", "put", *args, "--key", "witness", "--value", "chosen")
+
+    def membership():
+        [record] = group_zero(cluster, "/kv/members/9/90")
+        return record
+
+    def local_groups():
+        return [g for s in request(cluster.origins[3], "/topology")["stores"] if s["store_id"] == 9
+                for g in s.get("groups", []) if g["group_id"] == 90]
+
+    [target] = local_groups()
+    replica = target["local_replica_id"]
+    before = membership()
+    cluster.invoke("paxos-kv", "replica", "remove", "--store", "0", "--group", "0",
+                   "--replica-id", "1", "--unreachable", expected_exit=2)
+    cluster.control({"action": "pause", "node": 3})
+    try:
+        removed = cluster.invoke("paxos-kv", "replica", "remove", *args, "--replica-id", str(replica), "--unreachable")
+        assert removed.strip() == f"removed replica {replica} from group 90 in store 9", removed
+        assert "2 voters remaining. Tolerated voter failures: 0." in cluster.last_stderr
+        after = membership()
+        assert after["epoch"] == before["epoch"] + 1 and after["installation"]["state"] == "ready", after
+        assert after["members"] == [m for m in before["members"] if m["replica_id"] != replica], after
+        [operation] = group_zero(cluster, "/kv/operation/9/90")
+        assert operation["state"] == "succeeded" and operation["kind"]["remove_replica"]["unreachable"], operation
+        assert "chosen" in cluster.invoke("paxos-kv", "data", "get", *args, "--key", "witness")
+    finally:
+        cluster.control({"action": "unpause", "node": 3})
+    wait(local_groups, lambda groups: not groups, "the returned voter is removed from its node", seconds=60)
+    assert membership() == after
+
+
+def group_deletion(cluster):
+    """A Web deletion waits for an offline former voter and resumes via CLI."""
+    group = ("--store", "9", "--group", "92")
+    cluster.invoke("paxos-kv", "store", "add", "--id", "9", "--nodes", "1,2,4")
+    cluster.invoke("paxos-kv", "group", "add", *group, "--replica-id", "920", "--nodes", "1,2,4")
+    path = "/api/stores/9/groups/92"
+    [before] = group_zero(cluster, "/kv/members/9/92")
+    [old] = [m for m in before["members"] if m["node_id"] == 4]
+    cluster.control({"action": "pause", "node": 3})
+    try:
+        cluster.invoke("paxos-kv", "replica", "remove", *group, "--replica-id", str(old["replica_id"]), "--unreachable")
+        [ready] = group_zero(cluster, "/kv/members/9/92")
+        url = f"http://{cluster.addresses[0]}:6135" + path
+        try:
+            with HTTP.open(urllib.request.Request(url, method="DELETE"), timeout=30) as response:
+                raise AssertionError(f"offline replica deletion returned {response.status}")
+        except urllib.error.HTTPError as error:
+            body = json.load(error)
+            assert error.code == 409 and "waiting for replica cleanup" in body["error"], (error.code, body)
+        assert group_zero(cluster, "/kv/members/9/92") == [ready]
+        view = cluster.api(path)
+        assert view["group_id"] == 92 and view["membership_epoch"] == ready["epoch"], view
+        cluster.invoke("paxos-kv", "replica", "add", *group, "--node", "3", expected_exit=2)
+        [claim] = group_zero(cluster, "/kv/operation/9/92")
+        assert [4, old["replica_id"]] in claim["deleting_replicas"]
+        assert [4, old["replica_id"]] not in claim["confirmed"]
+    finally:
+        cluster.control({"action": "unpause", "node": 3})
+    cluster.invoke("paxos-kv", "group", "remove", *group)
+    for prefix in ("/kv/group/9/92", "/kv/members/9/92", "/kv/operation/9/92", "/kv/next_replica/9/92", "/kv/replica/9/92/"):
+        assert not group_zero(cluster, prefix), prefix
+    for origin in cluster.origins:
+        for store in request(origin, "/topology")["stores"]:
+            if store["store_id"] == 9:
+                assert all(g["group_id"] != 92 for field in ("groups", "damaged_groups")
+                           for g in store.get(field, [])), (origin, store)
+
+
+def recorded_install(cluster):
+    """Resume ordinary Add/Remove through CLI from a durable Installing record with no operation."""
+    group = ("--store", "9", "--group", "91")
+    system = ("--store", "0", "--group", "0")
+    membership_key = "/kv/members/9/91"
+    operation_key = "/kv/operation/9/91"
+    cluster.invoke("paxos-kv", "store", "add", "--id", "9", "--nodes", "1,2,4")
+    cluster.invoke("paxos-kv", "group", "add", *group, "--replica-id", "910", "--nodes", "1,2")
+    cluster.invoke("paxos-kv", "data", "put", *group, "--key", "witness", "--value", "chosen")
+    [pair] = group_zero(cluster, membership_key)
+    add = ("paxos-kv", "replica", "add", *group, "--node", "4")
+    cluster.invoke(*add)
+    [trio] = group_zero(cluster, membership_key)
+    [joined] = [member for member in trio["members"] if member["node_id"] == 4]
+    remove = ("paxos-kv", "replica", "remove", *group, "--replica-id", str(joined["replica_id"]))
+    target = cluster.origins[3]
+
+    def check_resume(before, members, wrong, matching):
+        # Recreate the coordinator's durable cut in this private fixture.
+        # The Add has physically installed everywhere; Remove has not installed yet.
+        cluster.invoke("paxos-kv", "data", "delete", *system, "--key", operation_key)
+        installing = dict(before, epoch=before["epoch"] + 1, members=members,
+                          installation={"state": "installing", "previous_members": before["members"]})
+        cluster.invoke("paxos-kv", "data", "put", *system, "--key", membership_key,
+                       "--value", json.dumps(installing, separators=(",", ":")))
+        cluster.invoke(*wrong, expected_exit=2)
+        assert group_zero(cluster, membership_key) == [installing]
+        assert not group_zero(cluster, operation_key)
+        cluster.invoke(*matching)
+        [ready] = group_zero(cluster, membership_key)
+        assert ready["members"] == members and ready["epoch"] == installing["epoch"], ready
+        assert ready["installation"]["state"] == "ready", ready
+        [operation] = group_zero(cluster, operation_key)
+        assert operation["state"] == "succeeded", operation
+        cluster.invoke(*matching, expected_exit=2)
+        assert group_zero(cluster, membership_key) == [ready]
+        return ready
+
+    cluster.invoke("paxos-kv", "data", "delete", *system, "--key", f"/kv/replica/9/91/{joined['replica_id']}")
+    grown = check_resume(pair, trio["members"], ("paxos-kv", "replica", "add", *group, "--node", "3"), add)
+    request(target, "/stores/9/groups/91/step-down", {"reason": "resume removal at the Installing cut"})
+    check_resume(grown, pair["members"], ("paxos-kv", "replica", "remove", *group, "--replica-id", "910"), remove)
+    local = [g for s in request(target, "/topology")["stores"] if s["store_id"] == 9
+             for g in s.get("groups", []) if g["group_id"] == 91]
+    assert not local, local
+    assert "chosen" in cluster.invoke("paxos-kv", "data", "get", *group, "--key", "witness")
+
+
+def healthy_migration(cluster):
+    group = ("--store", "9", "--group", "93")
+    key = "/kv/members/9/93"
+    cluster.invoke("paxos-kv", "store", "add", "--id", "9", "--nodes", "1,2,3,4")
+    cluster.invoke("paxos-kv", "group", "add", *group, "--replica-id", "930", "--nodes", "1,2,3")
+    cluster.invoke("paxos-kv", "data", "put", *group, "--key", "witness", "--value", "chosen")
+    [before] = group_zero(cluster, key)
+    assert before["installation"]["state"] == "ready"
+    # Fail the first addition before the target can catch up. The old voters
+    # retain authority and the confirmed witness throughout that interruption.
+    target = cluster.node_ids.index(4)
+    cluster.control({"action": "pause", "node": target})
+    try:
+        cluster.invoke("paxos-kv", "replica", "add", *group, "--node", "4", expected_exit=2)
+        assert group_zero(cluster, key) == [before]
+        assert "chosen" in cluster.invoke("paxos-kv", "data", "get", *group, "--key", "witness")
+    finally:
+        cluster.control({"action": "unpause", "node": target})
+    pending = group_zero(cluster, "/kv/operation/9/93")
+    if pending and pending[0]["state"] == "stopped":
+        cluster.invoke("paxos-kv", "replica", "retry", *group)
+    else:
+        cluster.invoke("paxos-kv", "replica", "add", *group, "--node", "4")
+    [grown] = group_zero(cluster, key)
+    assert grown["installation"]["state"] == "ready" and grown["epoch"] == before["epoch"] + 1, grown
+    assert {m["node_id"] for m in grown["members"] if m["voting"]} == {1, 2, 3, 4}, grown
+    for index, old_node in enumerate([1, 2, 3]):
+        old = next(m["replica_id"] for m in grown["members"] if m["node_id"] == old_node)
+        cluster.invoke("paxos-kv", "replica", "remove", *group, "--replica-id", str(old))
+        if index:
+            remaining = "2 voters" if index == 1 else "1 voter"
+            assert f"{remaining} remaining. Tolerated voter failures: 0." in cluster.last_stderr
+        [ready] = group_zero(cluster, key)
+        assert ready["installation"]["state"] == "ready" and ready["epoch"] == grown["epoch"] + index + 1, ready
+        assert {m["node_id"] for m in ready["members"] if m["voting"]} == set(range(old_node + 1, 5)), ready
+        assert "chosen" in cluster.invoke("paxos-kv", "data", "get", *group, "--key", "witness")
+
+
+def system_member_fault(cluster, *, leader):
+    group = ("--store", "9", "--group", "94")
+    cluster.invoke("paxos-kv", "store", "add", "--id", "9", "--nodes", "1,2,3")
+    cluster.invoke("paxos-kv", "group", "add", *group, "--replica-id", "940", "--nodes", "1,2,3")
+    cluster.invoke("paxos-kv", "data", "put", *group, "--key", "witness", "--value", "chosen")
+
+    def local(index, store, gid):
+        return next(g for s in request(cluster.origins[index], "/topology")["stores"] if s["store_id"] == store
+                    for g in s["groups"] if g["group_id"] == gid)
+
+    system = [local(i, 0, 0) for i in range(3)]
+    victim = next(i for i, g in enumerate(system) if g["leader_id"] and (g["local_replica_id"] == g["leader_id"]) == leader)
+    replica = local(victim, 9, 94)["local_replica_id"]
+    live = [i for i in range(3) if i != victim]
+    web = [f"http://{cluster.addresses[i]}:6135" for i in live]
+    identity = request(web[0], "/api/cluster/target")["cluster_id"]
+    witness_path = "/api/stores/9/groups/94/kv/get?key=witness"
+    witness = request(web[0], witness_path)
+    assert witness["value_utf8"] == "chosen", witness
+    if leader:
+        cluster.control({"action": "pause", "node": victim})
+    else:
+        cluster.command("stop", "--time", "2", cluster.servers[victim])
+    try:
+        for origin in web:
+            wait(lambda: request(origin, "/api/cluster/target"), lambda row: row["cluster_id"] == identity,
+                 "healthy Web confirms the bound UUID", seconds=60)
+        cluster.invoke("paxos-kv", "replica", "remove", *group, "--replica-id", str(replica), "--unreachable", endpoint=web[0])
+        assert "2 voters remaining. Tolerated voter failures: 0." in cluster.last_stderr
+        survivors = [local(i, 9, 94) for i in live]
+        voters = {g["local_replica_id"] for g in survivors}
+        assert len(voters) == 2 and replica not in voters
+        for g in survivors:
+            assert {g["local_replica_id"]} | {r["id"] for r in g["remotes"] if r["voting"]} == voters, g
+        after = cluster.api(witness_path, node=live[0])
+        assert after["value_utf8"] == witness["value_utf8"] and after["revision"] == witness["revision"], after
+    finally:
+        if leader:
+            cluster.control({"action": "unpause", "node": victim})
+        else:
+            cluster.command("start", cluster.servers[victim])
+        wait(lambda: request(cluster.origins[victim], "/topology"), lambda row: bool(row["stores"]),
+             "restored former voter", seconds=60)
+    [ready] = group_zero(cluster, "/kv/members/9/94")
+    assert ready["installation"]["state"] == "ready" and len(ready["members"]) == 2, ready
+    assert all(m["replica_id"] != replica for m in ready["members"]), ready
+    assert "chosen" in cluster.invoke("paxos-kv", "data", "get", *group, "--key", "witness")
+
+
+def group_zero_survivor(cluster):
+    """A direct retry at the original epoch cannot turn a survivor into a new quorum."""
+    system = ("--store", "0", "--group", "0")
+    origins = cluster.origins[:3]
+    cluster_id = cluster.api("/api/cluster/target")["cluster_id"]
+    # Bootstrap alone predates the first complete membership record.
+    old = request(origins[2], "/system/install-evidence")["replica_id"]
+    cluster.invoke("paxos-kv", "replica", "remove", *system, "--replica-id", str(old))
+    cluster.invoke("paxos-kv", "replica", "add", *system, "--node", str(cluster.node_ids[2]))
+    [ready] = group_zero(cluster, "/kv/members/0/0")
+    assert ready["installation"]["state"] == "ready" and sum(m["voting"] for m in ready["members"]) == 3, ready
+    cluster.invoke("paxos-kv", "data", "put", *system, "--key", "witness", "--value", "confirmed")
+
+    def resume(participants, expected):
+        args = [str(cluster.bundle / "crowdb-cli"), "paxos-kv", "resume-group-zero",
+                "--cluster-id", cluster_id, "--epoch", str(ready["epoch"])]
+        for origin in participants:
+            args.extend(["--kv-node", origin])
+        result = subprocess.run(args, env=cluster.environment(), capture_output=True, text=True, timeout=45)
+        with (cluster.artifacts / "group-zero-resume.log").open("a") as log:
+            log.write(f"{len(participants)} origins, exit {result.returncode}\n{result.stdout}{result.stderr}")
+        assert result.returncode == expected, (result.stdout, result.stderr)
+        return result
+
+    assert "Ready" in resume(origins, 0).stdout
+    def hosted_group(origin):
+        return next(g for s in request(origin, "/topology")["stores"] if s["store_id"] == 0
+                    for g in s["groups"] if g["group_id"] == 0)
+    system_groups = [hosted_group(origin) for origin in origins]
+    index = next(i for i, g in enumerate(system_groups) if g["leader_id"] and g["local_replica_id"] != g["leader_id"])
+    before = request(origins[index], "/system/install-evidence")
+    stopped = [node for i, node in enumerate(cluster.servers[:3]) if i != index]
+    cluster.command("stop", "--time", "1", *stopped)
+    try:
+        assert "complete set of participants" in resume([origins[index]], 2).stderr
+        resume(origins, 2)
+        after = request(origins[index], "/system/install-evidence")
+        assert (after["epoch"], after["members"]) == (before["epoch"], before["members"])
+    finally:
+        cluster.command("start", *stopped)
+        for origin in origins:
+            wait(lambda: request(origin, "/topology"), lambda row: bool(row["stores"]), "returning voter", seconds=60)
+    assert "confirmed" in cluster.invoke("paxos-kv", "data", "get", *system, "--key", "witness")

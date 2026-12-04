@@ -63,7 +63,10 @@ impl TestDefaultMetadata {
             registry.add_store(0, &store);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let origin = format!("http://{}", listener.local_addr().unwrap());
-            let router = layer(mgmt::router(AppState::new(registry)));
+            let router = layer(mgmt::router(AppState::with_authority(
+                registry,
+                authority.ctx.kv_arc().clone(),
+            )));
             servers.push(tokio::spawn(async move {
                 axum::serve(listener, router).await.unwrap();
             }));

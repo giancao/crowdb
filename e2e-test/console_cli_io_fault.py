@@ -11,23 +11,8 @@ import shutil
 import subprocess
 
 
-class DiskIoOutage:
-    def __init__(self, cluster):
-        self.cluster = cluster
-        self.chain = "CROWDB_E2E_" + hashlib.sha256(cluster.run_id.encode()).hexdigest()[:12]
-        self.nodes = []
-        for index, name in enumerate(cluster.servers):
-            policy = cluster.read_owned("node-policy.json", index)
-            services = [service for service in policy["setup"]["services"]
-                        if service["kind"] == "diskio" and service["enabled"]]
-            if len(services) != 1:
-                raise ValueError("fault needs one accepted DiskIO listener per owned node")
-            port = services[0]["listeners"]["rpc_port"]
-            if type(port) is not int or not 0 < port < 65536:
-                raise ValueError("invalid owned DiskIO listener")
-            self.nodes.append((name, port))
-        if len(self.nodes) != 3:
-            raise ValueError("terminal writer fault requires three owned nodes")
+class OwnedNetfilter:
+    """Netfilter helper bound to a fixture-verified container network namespace."""
 
     def _prepare_tools(self):
         binary = shutil.which("iptables-nft")
@@ -52,18 +37,39 @@ class DiskIoOutage:
                  for path in self.tools.rglob("*") if path.is_file()}
         (self.cluster.artifacts / "fault-network-tools.json").write_text(json.dumps(files, indent=2))
 
-    def _command(self, node, *arguments):
-        name, _port = node
-        info = self.cluster.inspect_owned(name)
-        if info["HostConfig"]["NetworkMode"] != "crowdb-" + self.cluster.run_id:
-            raise ValueError("fault must remain inside the owned CLI bridge namespace")
+    def _run(self, container_id, *arguments):
         root = "/run/crowdb-netfilter"
-        return self.cluster.command("run", "--rm", "--network", "container:" + info["Id"],
+        return self.cluster.command("run", "--rm", "--network", "container:" + container_id,
             "--cap-drop", "ALL", "--cap-add", "NET_ADMIN", "--memory", "64m", "--pids-limit", "32",
             "--cpu-shares", "1024", "--label", "org.crowdb.e2e.run=" + self.cluster.run_id,
             "--mount", f"type=bind,source={self.tools.resolve()},target={root},readonly",
             "--env", f"XTABLES_LIBDIR={root}/xtables", "--entrypoint", f"{root}/{self.loader}",
             self.cluster.image, "--library-path", root, f"{root}/iptables-nft", "-w", "2", *arguments)
+
+class DiskIoOutage(OwnedNetfilter):
+    def __init__(self, cluster):
+        self.cluster = cluster
+        self.chain = "CROWDB_E2E_" + hashlib.sha256(cluster.run_id.encode()).hexdigest()[:12]
+        self.nodes = []
+        for index, name in enumerate(cluster.servers):
+            policy = cluster.read_owned("node-policy.json", index)
+            services = [service for service in policy["setup"]["services"]
+                        if service["kind"] == "diskio" and service["enabled"]]
+            if len(services) != 1:
+                raise ValueError("fault needs one accepted DiskIO listener per owned node")
+            port = services[0]["listeners"]["rpc_port"]
+            if type(port) is not int or not 0 < port < 65536:
+                raise ValueError("invalid owned DiskIO listener")
+            self.nodes.append((name, port))
+        if len(self.nodes) != 3:
+            raise ValueError("terminal writer fault requires three owned nodes")
+
+    def _command(self, node, *arguments):
+        name, _port = node
+        info = self.cluster.inspect_owned(name)
+        if info["HostConfig"]["NetworkMode"] != "crowdb-" + self.cluster.run_id:
+            raise ValueError("fault must remain inside the owned CLI bridge namespace")
+        return self._run(info["Id"], *arguments)
 
     def __enter__(self):
         self._prepare_tools()

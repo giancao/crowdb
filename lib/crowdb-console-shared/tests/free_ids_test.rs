@@ -51,9 +51,23 @@ async fn the_ids_a_console_offers_are_accepted_also_after_a_deletion() {
     submission::submit(&context, store, 1, GroupOperationKind::AddReplica { node_id: 9 })
         .await
         .unwrap();
+    // The store cannot erase a group whose Add is already admitted.
+    assert!(matches!(
+        kv_logical::remove_store(ctx, store).await,
+        Err(crowdb_console_shared::error::Error::KvClient(
+            crowdb_paxos_kv_client::Error::OperationConflict { .. }
+        ))
+    ));
+    assert!(ctx.sysmd().get_store(store).await.unwrap().is_some());
     executor::execute(&context, &leads, store, 1).await;
     let added = context.operations().read(store, 1).await.unwrap().unwrap();
     assert_eq!(added.record().state, GroupOperationState::Succeeded, "{added:?}");
+    // A stale last-replica decision must not delete both current members.
+    assert!(kv_logical::remove_last_replica(ctx, store, 1, 1).await.is_err());
+    assert_eq!(
+        ctx.sysmd().list_replicas_in_group(store, 1).await.unwrap().len(),
+        2
+    );
     // The next group does not take the id of a group that is there, nor
     // its first replica the id of a replica of the store.
     let second = group_as_offered(ctx, store, 7).await;
@@ -68,8 +82,71 @@ async fn the_ids_a_console_offers_are_accepted_also_after_a_deletion() {
     // So does a store: the store offered next is the one that was deleted,
     // and so is its first group, whose members had changed.
     kv_logical::remove_store(ctx, store).await.unwrap();
+    assert!(context.operations().read(store, 1).await.unwrap().is_none());
+    assert!(ctx.membership().read(store, 1).await.unwrap().is_none());
     assert_eq!(kv_logical::free_ids(ctx, None).await.unwrap().store_id, store);
     kv_logical::add_store(ctx, store, &[7]).await.unwrap();
     let rebuilt = group_as_offered(ctx, store, 7).await;
     assert_eq!((rebuilt.group_id, rebuilt.replica_id), (Some(1), Some(1)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delayed_delete_cannot_remove_a_group_recreated_with_the_same_ids() {
+    use axum::extract::Request;
+    use axum::middleware::{from_fn, Next};
+    use crowdb_paxos_kv::cluster::PaxosKvServer;
+    use crowdb_paxos_kv_client::{GetOutcome, ReadMode};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    let fixture = single_member_group().await;
+    let ctx = &fixture.authority.ctx;
+    let arrived = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let first = Arc::new(AtomicBool::new(true));
+    let node = TestNode::start_layered(ctx, 7, |router| {
+        router.layer(from_fn({
+            let arrived = arrived.clone();
+            let release = release.clone();
+            move |req: Request, next: Next| {
+                let hold = req.method() == axum::http::Method::DELETE
+                    && req.uri().path() == "/stores/0/groups/55"
+                    && first.swap(false, Ordering::Relaxed);
+                let (arrived, release) = (arrived.clone(), release.clone());
+                async move {
+                    if hold {
+                        arrived.notify_one();
+                        release.notified().await;
+                    }
+                    next.run(req).await
+                }
+            }
+        }))
+    })
+    .await;
+    kv_logical::add_group(ctx, 0, 55, 551, &[7]).await.unwrap();
+    let (old, ()) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        tokio::join!(kv_logical::remove_group(ctx, 0, 55), async {
+            arrived.notified().await;
+            kv_logical::remove_group(ctx, 0, 55).await.unwrap();
+            kv_logical::add_group(ctx, 0, 55, 551, &[7]).await.unwrap();
+            ctx.kv()
+                .seed_leader(0, 55, node.store.listen_addr().unwrap().to_string());
+            ctx.kv().put(0, 55, b"generation", b"new", None).await.unwrap();
+            release.notify_one();
+        })
+    })
+    .await
+    .unwrap();
+    assert!(old.is_err());
+    assert!(
+        matches!(ctx.kv().get(0,55,b"generation",ReadMode::Linearizable,None).await.unwrap(),
+        GetOutcome::Found {value,..} if value.as_ref()==b"new")
+    );
+    assert!(node.store.get_group(55).is_some());
+    assert_eq!(
+        ctx.sysmd().list_replicas_in_group(0, 55).await.unwrap()[0].replica_id,
+        551
+    );
 }

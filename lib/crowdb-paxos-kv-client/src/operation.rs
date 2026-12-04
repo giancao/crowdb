@@ -9,6 +9,10 @@
 //! in progress and a party that lost a write knows that another holds the
 //! record.
 
+mod deletion;
+pub use deletion::GroupDeletion;
+use deletion::{Admission, Locations, Record};
+
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -24,6 +28,7 @@ use crate::{Error, GetOutcome, PaxosKvClient, ReadMode, Result, ScanOutcome};
 pub struct GroupOperationSnapshot {
     record: GroupOperation,
     revision: u64,
+    unconfirmed: Locations,
 }
 
 impl GroupOperationSnapshot {
@@ -87,22 +92,10 @@ impl GroupOperationClient {
     /// # Errors
     /// Returns transport and decoding errors.
     pub async fn read(&self, store_id: u64, group_id: u64) -> Result<Option<GroupOperationSnapshot>> {
-        let key = KvGroupOperationKey { store_id, group_id }.to_path();
-        let GetOutcome::Found { value, revision } = self
-            .kv
-            .get(0, 0, key.as_bytes(), ReadMode::Linearizable, None)
+        self.stored(store_id, group_id)
             .await?
-        else {
-            return Ok(None);
-        };
-        let record: GroupOperation = decode(&key, &value)?;
-        if record.store_id != store_id || record.group_id != group_id {
-            return Err(Error::SysdataDecode {
-                key,
-                reason: "operation identity differs from key".into(),
-            });
-        }
-        Ok(Some(GroupOperationSnapshot { record, revision }))
+            .map(|stored| deletion::membership(store_id, group_id, stored))
+            .transpose()
     }
 
     /// The operation of every group that has one, in progress or ended.
@@ -110,6 +103,40 @@ impl GroupOperationClient {
     /// # Errors
     /// Returns transport and decoding errors.
     pub async fn list(&self) -> Result<Vec<GroupOperation>> {
+        self.membership_records()
+            .await
+            .map(|rows| rows.into_iter().map(|(record, _)| record).collect())
+    }
+
+    pub(crate) async fn cleanup_candidates(&self) -> Result<Vec<GroupOperationSnapshot>> {
+        let mut candidates = Vec::new();
+        for (operation, pending) in self.membership_records().await? {
+            if !pending.is_empty() && !operation.state.in_progress() {
+                if let Some(snapshot) = self.read(operation.store_id, operation.group_id).await? {
+                    if !snapshot.record.state.in_progress() && !snapshot.unconfirmed.is_empty() {
+                        candidates.push(snapshot);
+                    }
+                }
+            }
+        }
+        Ok(candidates)
+    }
+
+    pub(crate) async fn confirm_absence(
+        &self,
+        snapshot: &GroupOperationSnapshot,
+        present: impl Fn(u64, u64) -> bool,
+    ) -> Result<()> {
+        let mut pending = snapshot.unconfirmed.clone();
+        pending.retain(|&(node, replica)| present(node, replica));
+        if pending != snapshot.unconfirmed {
+            self.write(snapshot.record.clone(), pending, snapshot.revision, None)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn membership_records(&self) -> Result<Vec<(GroupOperation, Locations)>> {
         let prefix = KvGroupOperationKey::prefix_all();
         let mut records = Vec::new();
         let mut start_after: Vec<u8> = Vec::new();
@@ -130,7 +157,14 @@ impl GroupOperationClient {
                 )
                 .await?;
             for (key, value) in &items {
-                records.push(decode(&String::from_utf8_lossy(key), value)?);
+                if let Record::Membership {
+                    operation,
+                    unconfirmed_replicas,
+                } = decode(&String::from_utf8_lossy(key), value)?
+                {
+                    let pending = deletion::placements(&operation, unconfirmed_replicas);
+                    records.push((operation, pending));
+                }
             }
             match items.last() {
                 Some((last, _)) if truncated => start_after = last.to_vec(),
@@ -154,6 +188,7 @@ impl GroupOperationClient {
         if store_id == 0 && group_id == 0 {
             return Err(group_zero());
         }
+        let group = self.admission(store_id, group_id).await?;
         let previous = self.read(store_id, group_id).await?;
         if previous
             .as_ref()
@@ -161,7 +196,7 @@ impl GroupOperationClient {
         {
             return Err(conflict(store_id, group_id, "an operation is in progress"));
         }
-        self.record((store_id, group_id), previous, kind).await
+        self.record((store_id, group_id), previous, kind, &group).await
     }
 
     /// Record an operation for the group over the one it has in progress,
@@ -183,6 +218,7 @@ impl GroupOperationClient {
         if store_id == 0 && group_id == 0 {
             return Err(group_zero());
         }
+        let group = self.admission(store_id, group_id).await?;
         let previous = self.read(store_id, group_id).await?;
         let in_progress = previous
             .as_ref()
@@ -194,7 +230,7 @@ impl GroupOperationClient {
                 "an operation is in progress and its change is not recorded yet: cancel it first",
             ));
         }
-        self.record((store_id, group_id), previous, kind).await
+        self.record((store_id, group_id), previous, kind, &group).await
     }
 
     /// Write the record of a new operation of the group over `previous`.
@@ -203,6 +239,7 @@ impl GroupOperationClient {
         (store_id, group_id): (u64, u64),
         previous: Option<GroupOperationSnapshot>,
         kind: GroupOperationKind,
+        group: &Admission,
     ) -> Result<GroupOperationSnapshot> {
         let now = now_unix_ms();
         let record = GroupOperation {
@@ -228,8 +265,44 @@ impl GroupOperationClient {
             updated_unix_ms: now,
             finished_unix_ms: None,
         };
-        self.write(record, previous.map_or(0, |previous| previous.revision))
-            .await
+        let before = previous.as_ref().map(|op| op.revision);
+        let mut pending = previous.map_or_else(Locations::new, |op| op.unconfirmed);
+        if let GroupOperationKind::RemoveReplica {
+            replica_id,
+            unreachable: true,
+        } = kind
+        {
+            let membership = crate::GroupMembershipClient::from_shared(self.kv.clone())
+                .read(store_id, group_id)
+                .await?;
+            if let Some(current) = membership {
+                let record = current.record();
+                let previous = match &record.installation {
+                    GroupMembershipState::Installing { previous_members } => previous_members.as_slice(),
+                    GroupMembershipState::Ready => &[],
+                };
+                if let Some(member) = record
+                    .members
+                    .iter()
+                    .chain(previous)
+                    .find(|m| m.replica_id == replica_id)
+                {
+                    pending.insert((member.node_id, replica_id));
+                }
+            } else if let Some(replica) = crate::CrowdbSysmdClient::from_shared(self.kv.clone())
+                .get_replica(store_id, group_id, replica_id)
+                .await?
+            {
+                pending.insert((replica.node_id, replica_id));
+            }
+        }
+        self.write(
+            record,
+            pending,
+            before.unwrap_or(0),
+            before.is_none().then_some(group),
+        )
+        .await
     }
 
     /// Write `record` over the record `current` was read as. `record` keeps
@@ -248,7 +321,20 @@ impl GroupOperationClient {
             return Err(conflict(store_id, group_id, "an update names another operation"));
         }
         record.updated_unix_ms = now_unix_ms();
-        self.write(record, current.revision).await
+        let mut pending = current.unconfirmed.clone();
+        if matches!(
+            record.kind,
+            GroupOperationKind::AddReplica { .. } | GroupOperationKind::ReplaceReplica { .. }
+        ) {
+            if let Some(location) = record.node_id.zip(record.replica_id) {
+                if record.state == GroupOperationState::Succeeded {
+                    pending.remove(&location);
+                } else if record.replica_id != current.record.replica_id {
+                    pending.insert(location);
+                }
+            }
+        }
+        self.write(record, pending, current.revision, None).await
     }
 
     /// Ask for the operation in progress to be cancelled. Its executor
@@ -312,26 +398,24 @@ impl GroupOperationClient {
         ))
     }
 
-    async fn write(&self, record: GroupOperation, expected_revision: u64) -> Result<GroupOperationSnapshot> {
-        let (store_id, group_id) = (record.store_id, record.group_id);
-        let key = KvGroupOperationKey { store_id, group_id }.to_path();
-        let payload = serde_json::to_vec(&record).map_err(|error| Error::SysdataDecode {
-            key: key.clone(),
-            reason: error.to_string(),
-        })?;
-        let outcome = self
-            .kv
-            .put_cas(0, 0, key.as_bytes(), &payload, expected_revision)
-            .await
-            .map_err(|error| match error {
-                Error::CasFailed { .. } | Error::CasBusy => {
-                    conflict(store_id, group_id, "the record changed meanwhile")
-                }
-                other => other,
-            })?;
+    async fn write(
+        &self,
+        record: GroupOperation,
+        unconfirmed: Locations,
+        expected_revision: u64,
+        first: Option<&Admission>,
+    ) -> Result<GroupOperationSnapshot> {
+        let row = Record::Membership {
+            operation: record.clone(),
+            unconfirmed_replicas: Some(unconfirmed.clone()),
+        };
+        let revision = self
+            .write_record(record.store_id, record.group_id, &row, expected_revision, first)
+            .await?;
         Ok(GroupOperationSnapshot {
             record,
-            revision: outcome.revision,
+            revision,
+            unconfirmed,
         })
     }
 }

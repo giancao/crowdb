@@ -77,6 +77,36 @@ pub enum SnapshotVerb {
     },
 }
 
+/// Group 0 seeds establish the cluster identity. A migrated business group
+/// may have no voters on those nodes; discover its servers in the same registry.
+async fn data_context(
+    cli: &Cli,
+    store_id: u64,
+    group_id: u64,
+) -> Result<crowdb_console_shared::ops::OpContext, ExitCode> {
+    let ctx = authority_context(cli).await?;
+    if (store_id, group_id) != (0, 0) {
+        if let (Some(target), Ok(instances)) = (&cli.target, ctx.sysmd().read_all_kv_server_instances().await)
+        {
+            let mut seeds = target.identity.group0_management_endpoints.clone();
+            for (_, instance) in instances {
+                if instance
+                    .extra
+                    .as_ref()
+                    .and_then(|extra| extra.kv_server.as_ref())
+                    .is_some_and(|kv| kv.node_id.is_some())
+                    && !instance.rpc_endpoint.is_empty()
+                    && !seeds.contains(&instance.rpc_endpoint)
+                {
+                    seeds.push(instance.rpc_endpoint);
+                }
+            }
+            ctx.kv().set_mgmt_seeds(seeds);
+        }
+    }
+    Ok(ctx)
+}
+
 #[allow(clippy::too_many_lines)]
 pub async fn run_paxos_kv_data_verb(cli: &Cli, verb: PaxosKvDataVerb) -> ExitCode {
     match verb {
@@ -90,7 +120,7 @@ pub async fn run_paxos_kv_data_verb(cli: &Cli, verb: PaxosKvDataVerb) -> ExitCod
                 Ok(ids) => ids,
                 Err(c) => return c,
             };
-            let ctx = match authority_context(cli).await {
+            let ctx = match data_context(cli, store_id, group_id).await {
                 Ok(c) => c,
                 Err(c) => return c,
             };
@@ -119,7 +149,7 @@ pub async fn run_paxos_kv_data_verb(cli: &Cli, verb: PaxosKvDataVerb) -> ExitCod
                 Ok(ids) => ids,
                 Err(c) => return c,
             };
-            let ctx = match authority_context(cli).await {
+            let ctx = match data_context(cli, store_id, group_id).await {
                 Ok(c) => c,
                 Err(c) => return c,
             };
@@ -147,7 +177,7 @@ pub async fn run_paxos_kv_data_verb(cli: &Cli, verb: PaxosKvDataVerb) -> ExitCod
                 Ok(ids) => ids,
                 Err(c) => return c,
             };
-            let ctx = match authority_context(cli).await {
+            let ctx = match data_context(cli, store_id, group_id).await {
                 Ok(c) => c,
                 Err(c) => return c,
             };
@@ -174,7 +204,7 @@ pub async fn run_paxos_kv_data_verb(cli: &Cli, verb: PaxosKvDataVerb) -> ExitCod
                 Ok(ids) => ids,
                 Err(c) => return c,
             };
-            let ctx = match authority_context(cli).await {
+            let ctx = match data_context(cli, store_id, group_id).await {
                 Ok(c) => c,
                 Err(c) => return c,
             };
@@ -211,7 +241,7 @@ async fn run_snapshot_verb(cli: &Cli, verb: SnapshotVerb) -> ExitCode {
                 Ok(ids) => ids,
                 Err(c) => return c,
             };
-            let ctx = match authority_context(cli).await {
+            let ctx = match data_context(cli, store_id, group_id).await {
                 Ok(c) => c,
                 Err(c) => return c,
             };
@@ -231,7 +261,7 @@ async fn run_snapshot_verb(cli: &Cli, verb: SnapshotVerb) -> ExitCode {
                 Ok(ids) => ids,
                 Err(c) => return c,
             };
-            let ctx = match authority_context(cli).await {
+            let ctx = match data_context(cli, store_id, group_id).await {
                 Ok(c) => c,
                 Err(c) => return c,
             };
@@ -260,7 +290,7 @@ async fn run_snapshot_verb(cli: &Cli, verb: SnapshotVerb) -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            let ctx = match authority_context(cli).await {
+            let ctx = match data_context(cli, store_id, group_id).await {
                 Ok(c) => c,
                 Err(c) => return c,
             };

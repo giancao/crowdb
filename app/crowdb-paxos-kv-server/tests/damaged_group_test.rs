@@ -178,6 +178,53 @@ async fn a_group_with_a_damaged_journal_is_set_aside_and_the_others_start() {
     store.shutdown(Duration::from_secs(2)).await;
 }
 
+/// A missing seal index can be rebuilt from healthy frames without removing
+/// the replica or discarding any accepted value.
+#[tokio::test]
+async fn a_repairable_seal_index_keeps_its_voting_identity_and_records() {
+    use crowdb_paxos_kv::wal::scan::{repair_group, RepairMode};
+    use crowdb_paxos_kv::wal::segment_meta::SEGMENT_META_FILE;
+    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("repairable-group-index");
+    let config = config(root.path(), "file");
+    let registry = Arc::new(PaxosKvStoreRegistry::with_config(config.clone()));
+    journal(&registry.wal_backend, &config, 1).await;
+    let disk = store_wal_root(&config.wal_root, 0);
+    let metadata = disk.join("group1").join(SEGMENT_META_FILE);
+    let segment = segment(&config, 1, 1);
+    let before = std::fs::read(&segment).unwrap();
+    std::fs::remove_file(&metadata).unwrap();
+    let repaired = repair_group(&registry.wal_backend, &[disk], 1, RepairMode::Partial)
+        .await
+        .unwrap();
+    assert!(repaired.entries_written > 0);
+    assert!(metadata.is_file());
+    assert_eq!(std::fs::read(&segment).unwrap(), before);
+    load_local_groups(
+        &[LocalGroup {
+            store_id: 0,
+            group_id: 1,
+        }],
+        &registry,
+    )
+    .await
+    .unwrap();
+    assert!(registry.damaged_group(0, 1).is_none());
+    let store = registry.get_store(0).unwrap();
+    let group = store.get_group(1).unwrap();
+    assert_eq!(
+        (group.local_replica().id, group.local_replica().voting),
+        (7, true)
+    );
+    for slot in 1..=3 {
+        let entry = group.local_replica().accepted_at(slot).await.unwrap();
+        assert_eq!(
+            entry.payload.to_bytes().as_ref(),
+            encode_put_payload(b"key", format!("value-{slot}").as_bytes())
+        );
+    }
+    store.shutdown(Duration::from_secs(2)).await;
+}
+
 /// A journal that cannot be read is not damaged: the restore fails as it
 /// did before, and nothing is listed.
 #[tokio::test]
@@ -569,11 +616,35 @@ async fn the_creation_ownership_follows_the_replacing_replica() {
 /// replica the node records without a journal of its own is not.
 #[tokio::test]
 async fn a_replica_whose_journal_was_set_aside_is_given_up_after_a_crash() {
+    archive_across_restart("file").await;
+}
+
+#[tokio::test]
+async fn block_device_archive_survives_restart_without_affecting_a_sibling() {
+    archive_across_restart("block-device").await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn uring_archive_survives_restart_without_affecting_a_sibling() {
+    if let Err(error) = IoBackend::uring() {
+        eprintln!("io_uring unavailable: {error}");
+        return;
+    }
+    archive_across_restart("uring").await;
+}
+
+async fn archive_across_restart(wal_backend: &str) {
     let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("damaged-group-crash");
-    let config = config(root.path(), "file");
-    let backend = Arc::new(IoBackend::File);
-    journal(&backend, &config, 1).await;
-    let registry = Arc::new(PaxosKvStoreRegistry::with_config(config.clone()));
+    let config = config(root.path(), wal_backend);
+    let registry = Arc::new(PaxosKvStoreRegistry::try_with_config(config.clone()).unwrap());
+    let backend = registry.wal_backend.clone();
+    for group in [1, 2] {
+        journal(&backend, &config, group).await;
+    }
+    flip(&segment(&config, 1, 1), 40);
+    let damaged_bytes = std::fs::read(segment(&config, 1, 1)).unwrap();
+    let sibling = std::fs::read(segment(&config, 2, 1)).unwrap();
     let node = NodeConfigStore::new(&config.config_root);
     let members = |replica_id| crowdb_paxos_kv::cluster::PxGroupConfig {
         group_id: 1,
@@ -592,12 +663,33 @@ async fn a_replica_whose_journal_was_set_aside_is_given_up_after_a_crash() {
         .await
         .unwrap()
         .expect("the journal is renamed");
-    assert!(aside.join("seg-0000001.ck").exists());
+    drop(backend);
+    drop(registry);
+    let registry = PaxosKvStoreRegistry::try_with_config(config.clone()).unwrap();
+    let backend = &registry.wal_backend;
+    assert_eq!(
+        std::fs::read(aside.join("seg-0000001.ck")).unwrap(),
+        damaged_bytes
+    );
+    assert_eq!(std::fs::read(segment(&config, 2, 1)).unwrap(), sibling);
+    let history =
+        crowdb_paxos_kv::wal::replay::replay_group(backend, &[store_wal_root(&config.wal_root, 0)], 2)
+            .await
+            .unwrap();
+    assert_eq!(
+        history
+            .records
+            .iter()
+            .filter_map(WALRecord::to_log_entry)
+            .map(|e| e.slot)
+            .collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
     assert_eq!(set_aside(&config), [aside]);
     assert_eq!(replica_to_give_up(&registry, 0, 1).await.unwrap(), Some(7));
     // Nothing is left to rename the second time.
     assert_eq!(
-        set_journal_aside(&backend, &config.wal_root, 0, 1, 7)
+        set_journal_aside(backend, &config.wal_root, 0, 1, 7)
             .await
             .unwrap(),
         None

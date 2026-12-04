@@ -5,6 +5,7 @@
 import { test, expect } from '../fixtures/realBackend';
 import { apiContext, addGroup, createStore } from '../fixtures/localSetup';
 import { step } from '../fixtures/stepTimer';
+import { containerControl } from '../fixtures/containerControl';
 import { javascriptErrors } from '../fixtures/javascriptErrors';
 
 test.describe('kv cluster · store + group CRUD', () => {
@@ -255,4 +256,72 @@ test.describe('kv cluster · store + group CRUD', () => {
       await groupApi.dispose();
     }
   });
+});
+
+test('confirms replacement of a damaged voter and removal of an unreachable voter', async ({ page, baseURL }) => {
+  const api = await apiContext(baseURL!);
+  const path = '/api/stores/7/groups/70';
+  const aside = page.getByRole('complementary', { name: 'Cluster tree sidebar' });
+  const group = async () => {
+    const response = await api.get(path);
+    expect(response.ok(), await response.text()).toBeTruthy();
+    return response.json();
+  };
+  const witness = async () => {
+    const response = await api.get(path + '/kv/get?key=witness');
+    expect(response.ok(), await response.text()).toBeTruthy();
+    expect((await response.json()).value_utf8).toBe('chosen');
+  };
+  try {
+    await page.goto('/');
+    await page.getByTestId('domain-kv').click();
+    // Replica 3 also exists in Group 0. Scope the menu to the business group.
+    const groupItem = aside.getByTestId('tree-node-G-7-70');
+    const lost = groupItem.getByText('LR-3', { exact: true });
+    await expect(groupItem.getByTestId('replica-damaged')).toBeVisible();
+    await lost.click({ button: 'right' });
+    await page.getByRole('menuitem', { name: 'Replace Damaged Replica…' }).click();
+    const replace = page.getByRole('dialog', { name: 'Replace damaged replica 3?' });
+    await expect(replace).toContainText('The damaged journal is kept');
+    await replace.getByRole('button', { name: 'Replace Replica', exact: true }).click();
+    await expect.poll(async () => {
+      const result = await group();
+      return result.state === 'healthy' && result.replicas.some((r: {replica_id: number, state: string}) =>
+        r.replica_id === 4 && r.state === 'running');
+    }, { timeout: 30_000, intervals: [100] }).toBe(true);
+    await witness();
+    const control = process.env.CROWDB_E2E_CONTROL;
+    await containerControl(control, { action: 'pause', node: 2 });
+    try {
+      const returned = groupItem.getByText('LR-4', { exact: true });
+      await expect.poll(async () => (await group()).replicas.find((r: {replica_id: number}) => r.replica_id === 4)?.state,
+        { timeout: 10_000, intervals: [100] }).toBe('unknown');
+      await returned.click({ button: 'right' });
+      await page.getByRole('menuitem', { name: 'Delete Replica', exact: true }).click();
+      const remove = page.getByRole('dialog', { name: 'Delete Replica' });
+      await expect(remove).toContainText('The node of replica 4 does not answer.');
+      await expect(remove).toContainText('2 voters remaining. Tolerated voter failures: 0.');
+      await remove.getByRole('button', { name: 'Cancel' }).click();
+      expect((await group()).replicas).toHaveLength(3);
+      await returned.click({ button: 'right' });
+      await page.getByRole('menuitem', { name: 'Delete Replica', exact: true }).click();
+      const request = page.waitForRequest(r => r.method() === 'DELETE' && r.url().endsWith('/replicas/4?unreachable=true'));
+      await remove.getByRole('button', { name: 'Delete Replica' }).click();
+      await request;
+      await expect.poll(async () => (await group()).replicas.map((r: {replica_id: number}) => r.replica_id).sort(),
+        { timeout: 30_000, intervals: [100] }).toEqual([1, 2]);
+      await witness();
+    } finally {
+      await containerControl(control, { action: 'unpause', node: 2 });
+    }
+    await expect(page.getByRole('dialog', {name:'Delete Replica'})).toBeHidden({timeout:30_000});
+    await groupItem.getByText('LR-1', { exact: true }).click({ button: 'right' });
+    await page.getByRole('menuitem', { name: 'Delete Replica', exact: true }).click();
+    const shrink = page.getByRole('dialog', { name: 'Delete Replica' });
+    await expect(shrink).toContainText('1 voter remaining. Tolerated voter failures: 0.');
+    await shrink.getByRole('button', { name: 'Cancel' }).click();
+    expect((await group()).replicas).toHaveLength(2);
+  } finally {
+    await api.dispose();
+  }
 });
