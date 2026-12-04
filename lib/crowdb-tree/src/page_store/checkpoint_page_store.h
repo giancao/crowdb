@@ -58,6 +58,13 @@ class CheckpointPageStore
         complete.complete(Status::Ok());
     }
 
+    // A checkpoint has finished installing in memory what it wrote for the
+    // root it committed, or a store has opened with a root. `left_behind`
+    // pages kept the place an older root lists.
+    virtual void pages_installed(uint64_t /*left_behind*/) noexcept
+    {
+    }
+
     [[nodiscard]] virtual uint64_t              page_store_identity() const noexcept                     = 0;
     [[nodiscard]] virtual uint64_t              incarnation() const noexcept                             = 0;
     [[nodiscard]] virtual uint64_t              requested_wal_offset() const noexcept                    = 0;

@@ -76,6 +76,7 @@ struct TestCollectionCore
     {
         auto backend = std::dynamic_pointer_cast<PageChunkStoreState>(TreeCoreAccess::get(*tree)->page_chunk_store());
         backend->root_generation.store(generation, std::memory_order_release);
+        backend->pages_installed(0);
     }
 };
 } // namespace

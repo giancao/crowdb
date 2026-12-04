@@ -37,8 +37,9 @@ Status ChunkRootCommit::index()
     }
     std::shared_ptr<const ChunkPageBlock> page_block;
     const auto                            selected = std::span(frames).first(count);
-    auto status = previous != nullptr && unchanged(selected, *previous) ? reuse_index(*previous, &page_block)
-                                                                        : write_index(selected, &page_block);
+    auto status = previous != nullptr && unchanged(selected, *previous)
+                    ? reuse_index(*previous, &page_block)
+                    : write_index(selected, takes_over(previous, selected), &page_block);
     if (!status.ok()) {
         return fail(std::move(status));
     }

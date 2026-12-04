@@ -601,6 +601,115 @@ async fn partition_maintenance_alone_retires_old_roots_and_marks_their_pages_del
     }
 }
 
+/// A retired root's pages are cleared one by one. Every round overwrites one
+/// key and writes another that stays, so the batches hold pages of both: the
+/// kept values keep their stages referenced, and the overwritten ones still
+/// have to go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn maintenance_clears_the_pages_a_retired_root_dropped_while_their_stages_stay() {
+    const ROUNDS: u64 = 5;
+    const VALUE_BYTES: usize = 20_000;
+    let stack = TestRuntimeStack::start().await;
+    let host = storage(&stack.cluster, &stack.io, &stack.process).await;
+    let bootstrap = BootstrapPartitionConfig {
+        partition_id: Id128 { high: 17, low: 18 },
+        tree_id: 42,
+        stream_name: StreamName { high: 19, low: 20 },
+        owner_epoch: 1,
+        metadata_group_id: 1,
+    };
+    let partition = host.bootstrap_partition(&bootstrap).await.unwrap();
+    partition.activate_recovered(1).unwrap();
+    let mut sequence = 0;
+    let mut newest = 0;
+    for round in 1..=ROUNDS {
+        let fill = u8::try_from(round).unwrap();
+        for (key, value) in [
+            (b"key".to_vec(), vec![fill; VALUE_BYTES]),
+            (
+                format!("keep-{round}").into_bytes(),
+                vec![100 + fill; VALUE_BYTES],
+            ),
+        ] {
+            sequence += 1;
+            partition
+                .mutate(
+                    1,
+                    RequestId {
+                        client_high: 99,
+                        client_low: 1,
+                        client_sequence: sequence,
+                    },
+                    MutationOperation::Put { key, value },
+                )
+                .await
+                .unwrap();
+        }
+        newest = partition.checkpoint(1).await.unwrap().root_manifest_generation;
+    }
+    let cleared_page_units = |chunks: &[crowdb_protocol::chunkdb::rpc::Chunk]| {
+        chunks
+            .iter()
+            .filter(|chunk| chunk.chunk_type == ChunkType::BtreePage as i32)
+            .map(cleared_units)
+            .sum::<u64>()
+    };
+    let before = stack.harness.store.list_chunks(None, 100).await.unwrap();
+    assert_eq!(cleared_page_units(&before), 0);
+
+    for _ in 0..64 {
+        if !partition.maintain_serving_metadata(1).await.unwrap() {
+            break;
+        }
+    }
+
+    let after = stack.harness.store.list_chunks(None, 100).await.unwrap();
+    let unit = after
+        .iter()
+        .find(|chunk| chunk.chunk_type == ChunkType::BtreePage as i32)
+        .map(|chunk| u64::from(chunk.bitmap_unit_bytes))
+        .unwrap();
+    // The root of every round but the last was retired, and its successor
+    // had dropped that round's value of the overwritten key: at least the
+    // units its bytes took.
+    let dropped_values = (ROUNDS - 1) * (VALUE_BYTES as u64).div_ceil(unit);
+    assert!(
+        cleared_page_units(&after) >= dropped_values,
+        "{} cleared, {dropped_values} expected: {after:?}",
+        cleared_page_units(&after)
+    );
+    let collected = partition.metrics().snapshot();
+    assert_eq!(collected.retired_tree_roots, newest - 1);
+    // Everything the newest root lists is still there.
+    assert_eq!(
+        partition.get(1, b"key", None).await.unwrap().unwrap().value,
+        vec![u8::try_from(ROUNDS).unwrap(); VALUE_BYTES]
+    );
+    for round in 1..=ROUNDS {
+        assert_eq!(
+            partition
+                .get(1, format!("keep-{round}").as_bytes(), None)
+                .await
+                .unwrap()
+                .unwrap()
+                .value,
+            vec![100 + u8::try_from(round).unwrap(); VALUE_BYTES],
+            "round {round}"
+        );
+    }
+    partition.suspend_for_shutdown(1).await.unwrap();
+    tokio::task::spawn_blocking(move || drop(partition))
+        .await
+        .unwrap();
+    host.drain_pin_releases().await;
+    drop(host);
+    // A fresh open reads the newest root from storage, not from memory.
+    assert_eq!(
+        root_value(&stack, 1, newest).await,
+        Ok((VALUE_BYTES, u8::try_from(ROUNDS).unwrap()))
+    );
+}
+
 /// What the chunks of one kind that still exist hold.
 #[derive(Default)]
 struct KindUsage {

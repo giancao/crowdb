@@ -208,6 +208,9 @@ pub(super) fn callbacks() -> sys::ct_root_catalog_retention_async_callbacks {
         list_generations: Some(list_generations),
         pin_generation: Some(pin_generation),
         unpin_generation: Some(unpin_generation),
+        retired_roots: Some(retired_roots),
+        load_retiring_root: Some(load_retiring_root),
+        forget_roots: Some(forget_roots),
     }
 }
 
@@ -335,6 +338,90 @@ unsafe extern "C" fn unpin_generation(
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             runtime.spawn(async move {
                 let result = store.unpin_generation_async(tree, high, low).await;
+                reply.finish(result);
+            })
+        }));
+        0
+    }))
+    .unwrap_or(-6)
+}
+
+unsafe extern "C" fn retired_roots(
+    context: *mut c_void,
+    tree: u64,
+    complete: sys::ct_catalog_blob_complete,
+    completion_context: *mut c_void,
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(context) = context.cast::<CatalogContext>().as_ref() else {
+            return -2;
+        };
+        let Some(runtime) = context.runtime.as_ref() else {
+            return -8;
+        };
+        let store = context.store.clone();
+        let reply = BlobReply::new(completion_context, complete);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            runtime.spawn(async move {
+                let result = store.retired_roots_async(tree).await;
+                reply.finish_list(result.map(|(first, end)| encode(&[first, end])));
+            })
+        }));
+        0
+    }))
+    .unwrap_or(-6)
+}
+
+unsafe extern "C" fn load_retiring_root(
+    context: *mut c_void,
+    tree: u64,
+    generation: u64,
+    complete: sys::ct_catalog_blob_complete,
+    completion_context: *mut c_void,
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(context) = context.cast::<CatalogContext>().as_ref() else {
+            return -2;
+        };
+        let Some(runtime) = context.runtime.as_ref() else {
+            return -8;
+        };
+        let store = context.store.clone();
+        let reply = BlobReply::new(completion_context, complete);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            runtime.spawn(async move {
+                let result = store.load_retiring_root_async(tree, generation).await;
+                reply.finish(result);
+            })
+        }));
+        0
+    }))
+    .unwrap_or(-6)
+}
+
+unsafe extern "C" fn forget_roots(
+    context: *mut c_void,
+    tree: u64,
+    before: u64,
+    complete: sys::ct_catalog_count_complete,
+    completion_context: *mut c_void,
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(context) = context.cast::<CatalogContext>().as_ref() else {
+            return -2;
+        };
+        let Some(runtime) = context.runtime.as_ref() else {
+            return -8;
+        };
+        let store = context.store.clone();
+        let reply = CountReply {
+            context: completion_context as usize,
+            complete,
+            active: true,
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            runtime.spawn(async move {
+                let result = store.forget_roots_async(tree, before).await;
                 reply.finish(result);
             })
         }));

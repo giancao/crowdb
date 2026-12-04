@@ -418,6 +418,11 @@ void CheckpointOperation::State::finish_rebase(Status status)
         reconcile(std::move(status));
     }
     else {
+        // The root is committed. A page the rebase skipped still reads the
+        // place the root before it lists.
+        if (chunk && status.ok()) {
+            chunk->pages_installed(report.rebase_deferred);
+        }
         finish(Status::Ok());
     }
 }

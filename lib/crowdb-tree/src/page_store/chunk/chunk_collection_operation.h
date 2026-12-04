@@ -3,6 +3,7 @@
 #pragma once
 #include "chunk_collector.h"
 #include "chunk_protocol_operation.h"
+#include "snapshot/chunk_root_retirement.h"
 
 namespace crowdb::tree
 {
@@ -20,7 +21,9 @@ class ChunkCollectionOperation
     [[nodiscard]] static size_t                          allocation_bound() noexcept;
     [[nodiscard]] detail::CallbackSender                 sender() noexcept;
     [[nodiscard]] const detail::ChunkCollectionProgress &result() const noexcept;
-    void                                                 request_stop() noexcept;
+    // What retiring roots cleared in this collection.
+    [[nodiscard]] ChunkRootRetirementResult retirement() const noexcept;
+    void                                    request_stop() noexcept;
 
   private:
     explicit ChunkCollectionOperation(std::shared_ptr<State> state) : state_(std::move(state))

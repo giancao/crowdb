@@ -20,7 +20,9 @@ struct ct_root_catalog_retention_async_callbacks
     uint32_t version;
     uint32_t struct_bytes;
     // Retires roots below the generation as far as the host's retention
-    // policy, pins and authority allow, and completes with how many went.
+    // policy, pins and authority allow, and completes with how many went. A
+    // retired root can no longer be opened, pinned or listed; the host keeps
+    // its manifest and what it references until forget_roots.
     ct_status (*reclaim_before)(void *, uint64_t, uint64_t, ct_catalog_count_complete, void *);
     // Lists the generations whose root the host still retains, pinned ones
     // included, in ascending order: those above the third argument (zero
@@ -34,6 +36,19 @@ struct ct_root_catalog_retention_async_callbacks
     // until the same identity is unpinned. One identity pins one generation.
     ct_status (*pin_generation)(void *, uint64_t, uint64_t, uint64_t, uint64_t, ct_catalog_status_complete, void *);
     ct_status (*unpin_generation)(void *, uint64_t, uint64_t, uint64_t, ct_catalog_status_complete, void *);
+    // Reports the roots that are retired and not forgotten: the generations
+    // from the first value up to, not including, the second. The blob is the
+    // two values, little-endian 64-bit each; equal values mean there is none.
+    ct_status (*retired_roots)(void *, uint64_t, ct_catalog_blob_complete, void *);
+    // Loads the manifest of the generation in the third argument for the
+    // one who clears what a retired root leaves behind: any root that is
+    // not forgotten, retired or kept. No blob means there is no such root.
+    ct_status (*load_retiring_root)(void *, uint64_t, uint64_t, ct_catalog_blob_complete, void *);
+    // Forgets the retired roots below the generation: deletes their
+    // manifests and releases what they referenced. Completes with the
+    // generation below which no retired root is left; it is lower than
+    // asked when one call cannot carry everything, and the caller repeats.
+    ct_status (*forget_roots)(void *, uint64_t, uint64_t, ct_catalog_count_complete, void *);
 };
 
 // Initialization only, before exposing this catalog to a Tree. OK transfers

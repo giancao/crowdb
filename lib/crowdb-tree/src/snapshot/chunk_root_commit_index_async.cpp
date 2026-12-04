@@ -140,7 +140,8 @@ struct ChunkRootCommit::IndexFlow : std::enable_shared_from_this<IndexFlow>
             job->previous = *previous;
         }
         else {
-            status = encode_chunk_mapping_segment(root->root_.identity, jobs.size(), selected, &job->bytes);
+            status = encode_chunk_mapping_segment(root->root_.identity, jobs.size(), selected,
+                                                  root->replaced_places(takes_over(previous, selected)), &job->bytes);
             if (status.ok()) {
                 status =
                     prepare_chunk_page_block(root->domain_, job->pin, chunk, static_cast<uint32_t>(job->bytes.size()),

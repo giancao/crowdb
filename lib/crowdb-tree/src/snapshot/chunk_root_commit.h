@@ -104,20 +104,36 @@ class ChunkRootCommit : public std::enable_shared_from_this<ChunkRootCommit>
     [[nodiscard]] bool     unchanged(std::span<const DurableCapturedFrame *const> frames,
                                      const ChunkMappingSegmentRef                &index) const;
     Status reuse_index(const ChunkMappingSegmentRef &index, std::shared_ptr<const ChunkPageBlock> *page_block);
-    Status write_index(std::span<const DurableCapturedFrame *const> frames,
-                       std::shared_ptr<const ChunkPageBlock>       *page_block);
-    Status checksum();
-    Status confirm();
-    Status dependencies();
-    Status begin();
-    Status prepare();
-    Status finish_candidate(bool commit);
-    Status query();
-    Status release();
-    Status fail(Status status);
-    Status finish(Status status, bool uncertain = false);
-    Status query_result(const detail::ChunkCandidateStatus &current);
-    void   accepted_window();
+    // `previous` is the segment of the previous root this one takes over
+    // from, if any.
+    Status write_index(std::span<const DurableCapturedFrame *const> frames, const ChunkMappingSegmentRef *previous,
+                       std::shared_ptr<const ChunkPageBlock> *page_block);
+
+    // `previous` if the segment that starts with `frames` takes over from it:
+    // its first page lies in the range `previous` had.
+    [[nodiscard]] static const ChunkMappingSegmentRef *
+    takes_over(const ChunkMappingSegmentRef *previous, std::span<const DurableCapturedFrame *const> frames) noexcept
+    {
+        return previous != nullptr && !frames.empty() && frames.front()->page_id >= previous->first_page &&
+                       frames.front()->page_id <= previous->last_page
+                 ? previous
+                 : nullptr;
+    }
+
+    // The places `previous` listed that this root no longer lists.
+    [[nodiscard]] ChunkPageMarks replaced_places(const ChunkMappingSegmentRef *previous) const;
+    Status                       checksum();
+    Status                       confirm();
+    Status                       dependencies();
+    Status                       begin();
+    Status                       prepare();
+    Status                       finish_candidate(bool commit);
+    Status                       query();
+    Status                       release();
+    Status                       fail(Status status);
+    Status                       finish(Status status, bool uncertain = false);
+    Status                       query_result(const detail::ChunkCandidateStatus &current);
+    void                         accepted_window();
 
     AsyncCompletion                             step_completion_;
     std::shared_ptr<IndexFlow>                  index_flow_;

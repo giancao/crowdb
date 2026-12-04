@@ -4,6 +4,7 @@
 
 #include "btree/allocation_bound.h"
 #include "page_chunk_store_state.h"
+#include "snapshot/chunk_root_retirement.h"
 
 namespace crowdb::tree
 {
@@ -13,10 +14,14 @@ struct ChunkCollectionOperation::State : std::enable_shared_from_this<State>
     PageLoadBudget                       budget;
     detail::ChunkCollectionProgress      progress;
     size_t                               steps = 0;
-    // The first step asks the host to retire old roots; the sweeps follow.
-    bool            retiring  = true;
-    bool            owns_gate = false;
-    AsyncCompletion completion;
+    // The first step asks the host to retire old roots. The roots it retired
+    // stay stored until the retirement has cleared what they leave behind
+    // and had the host forget them; the sweeps follow.
+    enum class Phase : uint8_t { kRetire, kRetirement, kSweep };
+    Phase                                phase = Phase::kRetire;
+    std::shared_ptr<ChunkRootRetirement> retirement;
+    bool                                 owns_gate = false;
+    AsyncCompletion                      completion;
 
     ~State()
     {
@@ -49,15 +54,26 @@ struct ChunkCollectionOperation::State : std::enable_shared_from_this<State>
         done.complete(std::move(status));
     }
 
+    // Ends one step that is not a sweep. A failure ends the collection.
+    void advance(Phase next, Status status)
+    {
+        phase = next;
+        if (!status.ok()) {
+            release_gate();
+        }
+        auto done = std::exchange(completion, {});
+        done.complete(std::move(status));
+    }
+
     static void retirement_asked(void *raw, Status status)
     {
-        auto &self    = *static_cast<State *>(raw);
-        self.retiring = false;
-        if (!status.ok()) {
-            self.release_gate();
-        }
-        auto done = std::exchange(self.completion, {});
-        done.complete(std::move(status));
+        static_cast<State *>(raw)->advance(Phase::kRetirement, std::move(status));
+    }
+
+    static void retirement_stepped(void *raw, Status status)
+    {
+        auto &self = *static_cast<State *>(raw);
+        self.advance(self.retirement->done() ? Phase::kSweep : Phase::kRetirement, std::move(status));
     }
 
     void submit_step(bool stopped, AsyncCompletion complete)
@@ -69,22 +85,47 @@ struct ChunkCollectionOperation::State : std::enable_shared_from_this<State>
         }
         completion         = std::move(complete);
         const auto &domain = *page_store_state->domain;
-        if (retiring) {
+        const auto  then   = [this](AsyncCompleteFn next) {
+            return AsyncCompletion{
+                .context = this, .complete_fn = next, .owner = shared_from_this(), .allocations = budget.bytes};
+        };
+        if (phase == Phase::kRetire) {
             // A stage leaves only after every root that references it has
             // left. Nothing else on a running Tree asks the host to let old
             // roots go, so the collection asks before it sweeps; the host's
-            // retention policy and pins decide how many leave.
+            // retention policy and pins decide how many leave. It never asks
+            // past the root the Tree's own pages in memory have caught up
+            // with: a page that still reads the place an older root lists
+            // keeps that root, the way a reader's generation pin does.
             const auto current = page_store_state->root_generation.load(std::memory_order_acquire);
-            if (current != 0) {
-                domain.catalog->submit_reclaim_before(domain.tree, current, &progress.roots_retired,
-                                                      {.context     = this,
-                                                       .complete_fn = &retirement_asked,
-                                                       .owner       = shared_from_this(),
-                                                       .allocations = budget.bytes});
+            const auto bound =
+                std::min(current, page_store_state->caught_up_generation.load(std::memory_order_acquire));
+            if (bound != 0) {
+                domain.catalog->submit_reclaim_before(domain.tree, bound, &progress.roots_retired,
+                                                      then(&retirement_asked));
                 return;
             }
-            // Nothing was ever persisted, so the store keeps no root.
-            retiring = false;
+            // Nothing was ever persisted, so the store keeps no root; or the
+            // store has roots and may only finish what an earlier collection
+            // retired.
+            phase = current == 0 ? Phase::kSweep : Phase::kRetirement;
+        }
+        if (phase == Phase::kRetirement) {
+            // Also goes through the roots an earlier collection retired and
+            // did not get to forget. The references a retired root holds are
+            // released when the host forgets it; the stage sweep below then
+            // finds the stages that lost their last root.
+            if (!retirement) {
+                auto status = ChunkRootRetirement::create(
+                    page_store_state->domain, page_store_state->caught_up_generation.load(std::memory_order_acquire),
+                    budget.bytes, &retirement);
+                if (!status.ok()) {
+                    advance(Phase::kSweep, std::move(status));
+                    return;
+                }
+            }
+            retirement->submit_step(false, then(&retirement_stepped));
+            return;
         }
         page_store_state->collector.submit_step(
             domain.catalog, domain.transport, domain.tree, domain.epoch, budget.bytes, &progress,
@@ -103,7 +144,8 @@ struct ChunkCollectionOperation::State : std::enable_shared_from_this<State>
 size_t ChunkCollectionOperation::allocation_bound() noexcept
 {
     return detail::shared_allocation_bound<State>() + detail::shared_allocation_bound<ChunkCollectionOperation>() +
-           ChunkProtocolOperation::allocation_bound() + detail::ChunkCollector::allocation_bound();
+           detail::shared_allocation_bound<ChunkRootRetirement>() + ChunkProtocolOperation::allocation_bound() +
+           detail::ChunkCollector::allocation_bound();
 }
 
 Status ChunkCollectionOperation::create(std::shared_ptr<PageChunkStoreState>        page_store_state,
@@ -146,6 +188,11 @@ detail::CallbackSender ChunkCollectionOperation::sender() noexcept
 const detail::ChunkCollectionProgress &ChunkCollectionOperation::result() const noexcept
 {
     return state_->progress;
+}
+
+ChunkRootRetirementResult ChunkCollectionOperation::retirement() const noexcept
+{
+    return state_->retirement ? state_->retirement->result() : ChunkRootRetirementResult{};
 }
 
 void ChunkCollectionOperation::request_stop() noexcept

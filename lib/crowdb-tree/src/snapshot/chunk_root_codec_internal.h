@@ -14,6 +14,10 @@ inline constexpr size_t   kRootOwnerEpochWord = 4;
 inline constexpr size_t   kRootCoverageWord   = 7;
 inline constexpr size_t   kRootCommitTimeWord = 29;
 inline constexpr uint64_t kIndexMagic         = 0x335845444E494843ULL;
+// Format 2 adds the marks: their count and a flag word in the header, and the
+// marks themselves between the header and the entries.
+inline constexpr uint64_t kIndexFormat       = 2;
+inline constexpr uint64_t kIndexMarksUnknown = 1;
 
 inline uint64_t word(std::span<const uint8_t> input, size_t index)
 {

@@ -82,9 +82,12 @@ TEST(ChunkCollectionCAbi, TypedReportSurvivesTreeDrainAndRejectsWrongVersion)
     ASSERT_EQ(test.open(), 0);
     test.catalog->record        = detail::test_collector_stage();
     test.catalog->retired_roots = 3;
-    // A store that has persisted a root asks the host to retire older ones.
-    std::dynamic_pointer_cast<PageChunkStoreState>(TreeCoreAccess::get(*c_api_tree(test.tree))->page_chunk_store())
-        ->root_generation.store(7, std::memory_order_release);
+    // A store that has persisted a root, and whose pages in memory have
+    // caught up with it, asks the host to retire older ones.
+    const auto state =
+        std::dynamic_pointer_cast<PageChunkStoreState>(TreeCoreAccess::get(*c_api_tree(test.tree))->page_chunk_store());
+    state->root_generation.store(7, std::memory_order_release);
+    state->pages_installed(0);
     ct_future *future = nullptr;
     ASSERT_EQ(ct_chunk_collect_async(test.tree, &future), 0);
     std::unique_ptr<ct_future, decltype(&ct_future_free)> handle(future, &ct_future_free);

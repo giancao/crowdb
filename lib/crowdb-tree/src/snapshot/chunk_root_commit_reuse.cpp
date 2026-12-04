@@ -55,11 +55,59 @@ Status ChunkRootCommit::reuse_index(const ChunkMappingSegmentRef          &index
     return status.ok() ? pin_chunk_page_block(domain_, index.pack, pin, metadata_, page_block) : status;
 }
 
+// A segment that takes over from one of the previous root says which places
+// that one listed and this root no longer lists: pages written elsewhere
+// since, and pages that left the tree. The previous root's entries are in the
+// baseline. Marks free storage, so they are only derived from a baseline that
+// holds exactly what `previous` recorded; otherwise the segment says that its
+// writer could not tell.
+ChunkPageMarks ChunkRootCommit::replaced_places(const ChunkMappingSegmentRef *previous) const
+{
+    ChunkPageMarks marks;
+    if (!previous_) {
+        // `create` keeps the previous root and the baseline together or
+        // neither. Only the first root of a tree has nothing before it.
+        marks.known = root_.identity.root_generation == 1;
+        return marks;
+    }
+    if (previous == nullptr) {
+        return marks; // Takes over from nothing.
+    }
+    uint64_t listed = 0;
+    uint64_t first  = 0;
+    uint64_t last   = 0;
+    for (auto old = baseline_->frames.lower_bound(previous->first_page);
+         old != baseline_->frames.end() && old->first <= previous->last_page; ++old) {
+        const auto &frame = old->second;
+        if (listed == marks.places.size() || !frame.page_block ||
+            frame.page_block->storage != PageBlockStorage::kChunkPack || !frame.page_block->chunk) {
+            return {.known = false};
+        }
+        first = listed == 0 ? old->first : first;
+        last  = old->first;
+        ++listed;
+        const auto &place = frame.page_block->chunk->pack;
+        const auto  now   = pages_->frames.find(old->first);
+        if (now != pages_->frames.end() && now->second.page_block && now->second.page_block->chunk &&
+            now->second.page_block->chunk->pack.chunk == place.chunk &&
+            now->second.page_block->chunk->pack.offset == place.offset) {
+            continue;
+        }
+        marks.places[marks.count++] = {.chunk = place.chunk, .offset = place.offset, .length = place.length};
+    }
+    if (listed != previous->frame_count || first != previous->first_page || last != previous->last_page) {
+        return {.known = false};
+    }
+    return marks;
+}
+
 Status ChunkRootCommit::write_index(std::span<const DurableCapturedFrame *const> frames,
+                                    const ChunkMappingSegmentRef                *previous,
                                     std::shared_ptr<const ChunkPageBlock>       *page_block)
 {
     ChunkMetadataBytes bytes{detail::ReservationAllocator<uint8_t>(window_)};
-    auto               status = encode_chunk_mapping_segment(root_.identity, root_.indexes.size(), frames, &bytes);
+    auto               status =
+        encode_chunk_mapping_segment(root_.identity, root_.indexes.size(), frames, replaced_places(previous), &bytes);
     if (!status.ok()) {
         return status;
     }

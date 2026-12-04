@@ -24,6 +24,12 @@ pub struct ct_root_catalog_retention_async_callbacks {
     pub unpin_generation: Option<
         unsafe extern "C" fn(*mut c_void, u64, u64, u64, ct_catalog_status_complete, *mut c_void) -> i32,
     >,
+    pub retired_roots:
+        Option<unsafe extern "C" fn(*mut c_void, u64, ct_catalog_blob_complete, *mut c_void) -> i32>,
+    pub load_retiring_root:
+        Option<unsafe extern "C" fn(*mut c_void, u64, u64, ct_catalog_blob_complete, *mut c_void) -> i32>,
+    pub forget_roots:
+        Option<unsafe extern "C" fn(*mut c_void, u64, u64, ct_catalog_count_complete, *mut c_void) -> i32>,
 }
 
 pub type ct_catalog_generations_complete = unsafe extern "C" fn(*mut c_void, i32, *const u64, usize);

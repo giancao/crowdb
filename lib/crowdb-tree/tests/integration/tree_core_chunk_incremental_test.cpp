@@ -1,10 +1,18 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
+#include "common/test_chunk_segments.h"
 #include "common/test_tree_core_chunk.h"
 #include "snapshot/chunk_root_codec.h"
 
+#include <set>
+#include <tuple>
+
 namespace crowdb::tree
 {
+using test_chunk::Place;
+using test_chunk::stored_segments;
+using test_chunk::StoredSegment;
+
 TEST(TreeCoreChunkIncremental, UnchangedCheckpointHasZeroWritesAndSameSequenceAfterReopen)
 {
     test_chunk::TestCoreChunk test;
@@ -106,6 +114,83 @@ TEST(TreeCoreChunkIncremental, PagesOfALaterFlushJoinTheLastMappingSegment)
     ASSERT_TRUE(reopened.ok()) << reopened.to_string();
     EXPECT_EQ(test.tree->get_view("key").value().to_string(), "small");
     EXPECT_EQ(test.tree->get_view("other").value().to_string(), large);
+}
+
+// What retiring a root relies on: for a segment of the older root that the
+// newer root replaced, the marks of the replacement are exactly the places
+// the older segment listed and the newer root does not.
+TEST(TreeCoreChunkIncremental, AReplacedSegmentIsFollowedByOneThatMarksExactlyThePlacesTheNewRootDropped)
+{
+    test_chunk::TestCoreChunk test(4096);
+    ASSERT_TRUE(test.open().ok());
+    std::vector<StoredSegment> prior;
+    size_t                     marked = 0;
+    size_t                     gone   = 0;
+    for (uint64_t generation = 1; generation <= 5; ++generation) {
+        if (generation == 4) {
+            test.tree.reset();
+            const auto reopened = test.open();
+            ASSERT_TRUE(reopened.ok()) << reopened.to_string();
+        }
+        // The large value takes about a hundred and fifty overflow pages over
+        // three segments; replacing it drops all of them.
+        Status status;
+        if (generation % 2 == 1) {
+            status = test.put(generation, std::string(600000 + generation, static_cast<char>('a' + generation)));
+        }
+        else {
+            const Batch batch{.ops = {{.key = "other", .kind = OpKind::kPut, .value = "small"}}};
+            status = test.tree->apply(generation, batch);
+        }
+        ASSERT_TRUE(status.ok()) << status.to_string();
+        const auto flushed = test.tree->flush_with_persistent();
+        ASSERT_TRUE(flushed.ok()) << flushed.to_string();
+        const auto      current = stored_segments(test, generation);
+        std::set<Place> listed;
+        for (const auto &segment : current) {
+            listed.insert(segment.places.begin(), segment.places.end());
+            // Only the first root of the tree has nothing before it, and
+            // every later one had the entries of the root before it, also
+            // the one written after the reopen.
+            if (segment.written_by == generation) {
+                EXPECT_TRUE(segment.known);
+            }
+            if (generation == 1) {
+                EXPECT_TRUE(segment.marks.empty());
+            }
+        }
+        for (const auto &old : prior) {
+            const auto same = std::ranges::find_if(current, [&](const auto &now) { return now.self == old.self; });
+            if (same != current.end()) {
+                EXPECT_LT(same->written_by, generation);
+                continue; // The newer root reuses this segment.
+            }
+            std::set<Place> dropped;
+            std::ranges::set_difference(old.places, listed, std::inserter(dropped, dropped.end()));
+            const auto follows = std::ranges::count_if(
+                current, [&](const auto &now) { return now.first >= old.first && now.first <= old.last; });
+            ASSERT_LE(follows, 1);
+            if (follows == 0) {
+                // No segment took over: the newer root lists none of its pages.
+                EXPECT_EQ(dropped, old.places);
+                ++gone;
+                continue;
+            }
+            const auto next = std::ranges::find_if(
+                current, [&](const auto &now) { return now.first >= old.first && now.first <= old.last; });
+            EXPECT_EQ(next->written_by, generation);
+            EXPECT_TRUE(next->known);
+            EXPECT_EQ(next->marks, dropped);
+            marked += dropped.size();
+        }
+        prior = current;
+    }
+    // Both ways a place leaves a root were exercised: replacing the large
+    // value empties the first segment into marks, and the later segments go
+    // with nothing taking over.
+    EXPECT_GT(marked, kChunkMappingSegmentEntryLimit / 2);
+    EXPECT_GT(gone, 0U);
+    EXPECT_EQ(test.tree->get_view("other").value().to_string(), "small");
 }
 
 TEST(TreeCoreChunkIncremental, CheckpointsShareOpenChunksWhichCloseSealsAndAReopenedWriterStartsNewOnes)

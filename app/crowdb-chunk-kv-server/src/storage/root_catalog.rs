@@ -264,6 +264,13 @@ impl RootCatalogStore for KvRootCatalogStore {
                 return Err(crowdb_tree_ffi::CtError::InvalidArgument);
             }
             let key = object_key(tree_id, object);
+            // A retired root is still stored until the Tree has cleared what
+            // it leaves behind, but nobody may open it any more.
+            if let RootCatalogObject::Manifest(generation) = object {
+                if self.retired(generation).await? {
+                    return Ok(None);
+                }
+            }
             // Exact generations can be reclaimed by another catalog instance.
             // A cached descriptor must not resurrect an absent durable root.
             let value = self
@@ -351,6 +358,23 @@ impl RootCatalogStore for KvRootCatalogStore {
         limit: u32,
     ) -> crowdb_tree_ffi::chunk::CatalogFuture<'_, Vec<u64>> {
         Box::pin(self.list_generations(tree_id, after, limit))
+    }
+    fn retired_roots_async(&self, tree_id: u64) -> crowdb_tree_ffi::chunk::CatalogFuture<'_, (u64, u64)> {
+        Box::pin(self.retired_roots(tree_id))
+    }
+    fn load_retiring_root_async(
+        &self,
+        tree_id: u64,
+        generation: u64,
+    ) -> crowdb_tree_ffi::chunk::CatalogFuture<'_, Option<Vec<u8>>> {
+        Box::pin(self.load_retiring_root(tree_id, generation))
+    }
+    fn forget_roots_async(
+        &self,
+        tree_id: u64,
+        before: u64,
+    ) -> crowdb_tree_ffi::chunk::CatalogFuture<'_, u64> {
+        Box::pin(self.forget_roots(tree_id, before))
     }
     fn pin_generation(
         &self,

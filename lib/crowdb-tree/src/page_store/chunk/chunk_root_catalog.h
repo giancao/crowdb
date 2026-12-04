@@ -137,6 +137,34 @@ class RootCatalog : public std::enable_shared_from_this<RootCatalog>
         completion.complete(Status::Ok());
     }
 
+    // The roots the host retired and has not forgotten: the generations
+    // [*first, *end). They can no longer be opened or pinned; their manifests
+    // and references stay until submit_forget_roots. A host without this
+    // entry answers not supported and forgets a root as it retires it.
+    virtual void submit_retired_roots(uint64_t /*tree*/, uint64_t * /*first*/, uint64_t * /*end*/,
+                                      AsyncCompletion completion) const
+    {
+        completion.complete(Status::not_supported());
+    }
+
+    // The manifest of a root that is not forgotten, retired or kept. Not
+    // found when there is no such root.
+    virtual void submit_load_retiring_root(uint64_t /*tree*/, uint64_t /*generation*/, ChunkRootBytes * /*out*/,
+                                           AsyncCompletion completion) const
+    {
+        completion.complete(Status::not_supported());
+    }
+
+    // Forgets the retired roots below `before`: their manifests go and what
+    // they referenced is released. `*floor` receives the generation below
+    // which no retired root is left, lower than `before` when one call could
+    // not carry everything.
+    virtual void submit_forget_roots(uint64_t /*tree*/, uint64_t /*before*/, uint64_t * /*floor*/,
+                                     AsyncCompletion completion)
+    {
+        completion.complete(Status::not_supported());
+    }
+
     // Lists the generations whose root the host still retains, ascending:
     // those above `after`, at most `limit`. Fewer than `limit` ends the list.
     virtual void submit_list_generations(uint64_t /*tree*/, uint64_t /*after*/, uint32_t /*limit*/,
@@ -249,6 +277,10 @@ class CallbackRootCatalog final : public RootCatalog, public ChunkProtectionCata
                                  AsyncCompletion completion) override;
     void   submit_unpin_generation(uint64_t tree, uint64_t transition_high, uint64_t transition_low,
                                    AsyncCompletion completion) override;
+    void submit_retired_roots(uint64_t tree, uint64_t *first, uint64_t *end, AsyncCompletion completion) const override;
+    void submit_load_retiring_root(uint64_t tree, uint64_t generation, ChunkRootBytes *out,
+                                   AsyncCompletion completion) const override;
+    void submit_forget_roots(uint64_t tree, uint64_t before, uint64_t *floor, AsyncCompletion completion) override;
 
     ~CallbackRootCatalog() override;
 

@@ -213,6 +213,11 @@ struct FlushPersistence::Commit : std::enable_shared_from_this<Commit>
             // The checkpoint still owns publication, so a later ordinary
             // flush cannot publish before this reset.
             owner->preparation_->core->publisher().note_persistent_flush();
+            // This round installed every page it wrote when it published
+            // its capture, before the root was committed.
+            if (const auto store = owner->preparation_->core->page_chunk_store()) {
+                store->pages_installed(0);
+            }
             if (auto *diagnostics = owner->preparation_->options.diagnostics) {
                 diagnostics->written_frames.store(owner->report_.written_frames, std::memory_order_release);
                 diagnostics->total_written_frames.fetch_add(owner->report_.written_frames, std::memory_order_relaxed);

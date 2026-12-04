@@ -89,6 +89,8 @@ class TestRootCatalog : public detail::TestStageCatalog, public detail::ChunkPro
         next->after_root_load_async = after_root_load_async;
         next->retain_newest         = retain_newest;
         next->pins                  = pins;
+        next->keep_retired          = keep_retired;
+        next->retired_manifests     = retired_manifests;
         return next;
     }
 
@@ -334,10 +336,72 @@ class TestRootCatalog : public detail::TestStageCatalog, public detail::ChunkPro
         for (auto oldest = retained_roots.upper_bound(0);
              oldest != retained_roots.end() && oldest->first < bound && generations().size() > retain_newest;
              oldest = retained_roots.upper_bound(0)) {
+            if (keep_retired) {
+                retired_manifests.insert(*oldest);
+            }
             retained_roots.erase(oldest);
             ++retired;
         }
         return retired;
+    }
+
+    // A host that retires in two steps: a retired root can no longer be
+    // opened, and its manifest stays until the Tree asks to forget it.
+    bool                                     keep_retired = false;
+    std::map<uint64_t, std::vector<uint8_t>> retired_manifests;
+    std::vector<uint64_t>                    forget_requests;
+    Status                                   forget_failure;
+
+    void submit_retired_roots(uint64_t /*tree*/, uint64_t *first, uint64_t *end,
+                              AsyncCompletion completion) const override
+    {
+        if (!keep_retired) {
+            completion.complete(Status::not_supported());
+            return;
+        }
+        // Nothing retired: an empty range at the oldest root that is kept.
+        const auto kept = generations();
+        *first          = kept.empty() ? 0 : kept.front();
+        *end            = *first;
+        if (!retired_manifests.empty()) {
+            *first = retired_manifests.begin()->first;
+            *end   = retired_manifests.rbegin()->first + 1;
+        }
+        completion.complete(Status::Ok());
+    }
+
+    void submit_load_retiring_root(uint64_t /*tree*/, uint64_t generation, detail::ChunkRootBytes *out,
+                                   AsyncCompletion completion) const override
+    {
+        const std::vector<uint8_t> *bytes = nullptr;
+        if (const auto retired = retired_manifests.find(generation); retired != retired_manifests.end()) {
+            bytes = &retired->second;
+        }
+        else if (const auto kept = retained_roots.find(generation); generation != 0 && kept != retained_roots.end()) {
+            bytes = &kept->second;
+        }
+        else if (generation != 0 && generation == current_generation) {
+            bytes = &committed_manifest;
+        }
+        if (bytes == nullptr) {
+            completion.complete(Status::not_found());
+            return;
+        }
+        out->assign(bytes->begin(), bytes->end());
+        completion.complete(Status::Ok());
+    }
+
+    void submit_forget_roots(uint64_t /*tree*/, uint64_t before, uint64_t *floor, AsyncCompletion completion) override
+    {
+        forget_requests.push_back(before);
+        if (!forget_failure.ok()) {
+            completion.complete(forget_failure);
+            return;
+        }
+        const auto end = retired_manifests.empty() ? before : retired_manifests.rbegin()->first + 1;
+        retired_manifests.erase(retired_manifests.begin(), retired_manifests.lower_bound(before));
+        *floor = std::min(before, end);
+        completion.complete(Status::Ok());
     }
 
     void submit_list_generations(uint64_t /*tree*/, uint64_t after, uint32_t limit, std::vector<uint64_t> *out,

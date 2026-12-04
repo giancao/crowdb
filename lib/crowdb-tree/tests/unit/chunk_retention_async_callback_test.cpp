@@ -82,6 +82,41 @@ struct TestRetention : test_protection::TestProtection
                     self.status_complete    = done;
                     self.completion_context = context;
                     return 0;
+                },
+                .retired_roots =
+                    +[](void *raw, uint64_t tree, ct_catalog_blob_complete done, void *context) -> ct_status {
+                    auto &self = *static_cast<TestRetention *>(raw);
+                    if (self.rejection != 0) {
+                        return self.rejection;
+                    }
+                    self.tree               = tree;
+                    self.list_complete      = done;
+                    self.completion_context = context;
+                    return 0;
+                },
+                .load_retiring_root = +[](void *raw, uint64_t tree, uint64_t generation, ct_catalog_blob_complete done,
+                                          void *context) -> ct_status {
+                    auto &self = *static_cast<TestRetention *>(raw);
+                    if (self.rejection != 0) {
+                        return self.rejection;
+                    }
+                    self.tree               = tree;
+                    self.generation         = generation;
+                    self.list_complete      = done;
+                    self.completion_context = context;
+                    return 0;
+                },
+                .forget_roots = +[](void *raw, uint64_t tree, uint64_t before, ct_catalog_count_complete done,
+                                    void *context) -> ct_status {
+                    auto &self = *static_cast<TestRetention *>(raw);
+                    if (self.rejection != 0) {
+                        return self.rejection;
+                    }
+                    self.tree               = tree;
+                    self.generation         = before;
+                    self.count_complete     = done;
+                    self.completion_context = context;
+                    return 0;
                 }};
     }
 
@@ -311,6 +346,78 @@ TEST(ChunkRetentionAsyncCallback, ACatalogWithoutTheTableUsesTheSynchronousRecla
     catalog->submit_list_generations(42, 0, 4, &result, reply.callback());
     EXPECT_EQ(reply.calls, 2U);
     EXPECT_EQ(reply.status.code(), Code::kNotSupported);
+    // Such a host forgets a root as it retires it and has nothing to report.
+    uint64_t       first = 0;
+    uint64_t       end   = 0;
+    ChunkRootBytes root;
+    catalog->submit_retired_roots(42, &first, &end, reply.callback());
+    EXPECT_EQ(reply.status.code(), Code::kNotSupported);
+    catalog->submit_load_retiring_root(42, 3, &root, reply.callback());
+    EXPECT_EQ(reply.status.code(), Code::kNotSupported);
+    catalog->submit_forget_roots(42, 3, &first, reply.callback());
+    EXPECT_EQ(reply.status.code(), Code::kNotSupported);
+    EXPECT_EQ(reply.calls, 5U);
+}
+
+TEST(ChunkRetentionAsyncCallback, RetiredRootsAreReportedLoadedAndForgotten)
+{
+    TestRetention context;
+    auto          catalog = context.open();
+    TestReply     reply;
+    uint64_t      first = 0;
+    uint64_t      end   = 0;
+    // The range arrives as two values.
+    catalog->submit_retired_roots(42, &first, &end, reply.callback());
+    EXPECT_EQ(context.tree, 42U);
+    EXPECT_EQ(reply.calls, 0U);
+    context.reply({3, 7});
+    ASSERT_EQ(reply.calls, 1U);
+    ASSERT_TRUE(reply.status.ok()) << reply.status.to_string();
+    EXPECT_EQ(first, 3U);
+    EXPECT_EQ(end, 7U);
+    // One value, three values, or an end before the start is not a range.
+    for (const auto &bad : {
+             std::vector<uint64_t>{3},
+             std::vector<uint64_t>{3, 7, 9},
+             std::vector<uint64_t>{7, 3}
+    }) {
+        catalog->submit_retired_roots(42, &first, &end, reply.callback());
+        context.reply(bad);
+        EXPECT_EQ(reply.status.code(), Code::kCorruption);
+    }
+    catalog->submit_retired_roots(42, &first, &end, reply.callback());
+    context.list_complete(context.completion_context, 0, nullptr, 0);
+    EXPECT_EQ(reply.status.code(), Code::kCorruption);
+    EXPECT_EQ(first, 3U);
+    EXPECT_EQ(end, 7U);
+    EXPECT_EQ(reply.calls, 5U);
+
+    // A manifest arrives as the host stored it; no blob means no such root.
+    ChunkRootBytes root;
+    catalog->submit_load_retiring_root(42, 5, &root, reply.callback());
+    EXPECT_EQ(context.generation, 5U);
+    context.blob = {1, 2, 3, 4, 5};
+    context.list_complete(context.completion_context, 0, context.blob.data(), context.blob.size());
+    ASSERT_TRUE(reply.status.ok()) << reply.status.to_string();
+    EXPECT_EQ(root, (ChunkRootBytes{1, 2, 3, 4, 5}));
+    catalog->submit_load_retiring_root(42, 6, &root, reply.callback());
+    context.list_complete(context.completion_context, 0, nullptr, 0);
+    EXPECT_EQ(reply.status.code(), Code::kNotFound);
+    catalog->submit_load_retiring_root(42, 0, &root, reply.callback());
+    EXPECT_EQ(reply.status.code(), Code::kInvalidArgument);
+    EXPECT_EQ(context.generation, 6U);
+
+    // Forgetting reports where the host got to, which may be short of the ask.
+    uint64_t floor = 0;
+    catalog->submit_forget_roots(42, 7, &floor, reply.callback());
+    EXPECT_EQ(context.generation, 7U);
+    context.count_complete(context.completion_context, 0, 5);
+    ASSERT_TRUE(reply.status.ok()) << reply.status.to_string();
+    EXPECT_EQ(floor, 5U);
+    context.rejection = static_cast<ct_status>(Code::kUnavailable);
+    catalog->submit_forget_roots(42, 7, &floor, reply.callback());
+    EXPECT_EQ(reply.status.code(), Code::kUnavailable);
+    EXPECT_EQ(floor, 5U);
 }
 
 TEST(ChunkRetentionAsyncCallback, TheTableBindsOnceAndOnlyWhenItIsComplete)
@@ -324,6 +431,9 @@ TEST(ChunkRetentionAsyncCallback, TheTableBindsOnceAndOnlyWhenItIsComplete)
     EXPECT_NE(ct_callback_root_catalog_set_retention_async_v1(&handle, &partial), 0);
     partial                  = callbacks;
     partial.unpin_generation = nullptr;
+    EXPECT_NE(ct_callback_root_catalog_set_retention_async_v1(&handle, &partial), 0);
+    partial              = callbacks;
+    partial.forget_roots = nullptr;
     EXPECT_NE(ct_callback_root_catalog_set_retention_async_v1(&handle, &partial), 0);
     partial         = callbacks;
     partial.version = 2;

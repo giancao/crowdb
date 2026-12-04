@@ -284,6 +284,8 @@ struct ChunkOpen : std::enable_shared_from_this<ChunkOpen>
         page_store_state->max_frame_bytes = recovery->max_frame_bytes();
         page_store_state->max_blob_bytes  = recovery->max_blob_bytes();
         page_store_state->recovered(identity, recovery->take_manifest());
+        // Every page the store now holds is the one this root lists.
+        page_store_state->pages_installed(0);
         finish(Status::Ok());
     }
 

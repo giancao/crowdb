@@ -290,6 +290,9 @@ async fn generation_pin_and_live_pin_both_prevent_pack_deletion() {
     catalog.unpin_generation_async(42, 1, 99).await.unwrap();
     catalog.unpin_generation_async(42, 1, 99).await.unwrap();
     assert_eq!(catalog.reclaim_before_async(42, 4).await, Ok(2));
+    // Retiring leaves the candidates as they are; forgetting the roots
+    // releases what they referenced.
+    assert_eq!(store.forget_roots_async(42, u64::MAX).await, Ok(3));
     assert_eq!(
         protection
             .load_manifest_candidate_async(42, plan.id)

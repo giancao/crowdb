@@ -104,9 +104,32 @@ pub trait RootCatalogStore: Send + Sync + 'static {
     fn reclaim_before(&self, _tree_id: u64, _generation: u64) -> u64 {
         0
     }
-    /// Prunes retained root history without using the synchronous callback.
-    /// Callback stores that support history pruning on the async path override this.
+    /// Retires root history without using the synchronous callback: the
+    /// roots it lets go can no longer be opened, pinned or listed, and stay
+    /// stored until `forget_roots_async`. Returns how many it retired.
+    /// Callback stores that support retirement on the async path override this.
     fn reclaim_before_async(&self, _tree_id: u64, _generation: u64) -> CatalogFuture<'_, u64> {
+        Box::pin(async { Err(CtError::NotSupported) })
+    }
+    /// The roots that are retired and not forgotten: generations from the
+    /// first value up to, not including, the second.
+    fn retired_roots_async(&self, _tree_id: u64) -> CatalogFuture<'_, (u64, u64)> {
+        Box::pin(async { Err(CtError::NotSupported) })
+    }
+    /// The manifest of a root that is not forgotten, retired or kept, for
+    /// the Tree to work out what a retired root leaves behind.
+    fn load_retiring_root_async(
+        &self,
+        _tree_id: u64,
+        _generation: u64,
+    ) -> CatalogFuture<'_, Option<Vec<u8>>> {
+        Box::pin(async { Err(CtError::NotSupported) })
+    }
+    /// Forgets the retired roots below `before`: deletes their manifests and
+    /// releases what they referenced. Returns the generation below which no
+    /// retired root is left, lower than `before` when one call cannot carry
+    /// everything.
+    fn forget_roots_async(&self, _tree_id: u64, _before: u64) -> CatalogFuture<'_, u64> {
         Box::pin(async { Err(CtError::NotSupported) })
     }
     /// Lists the generations whose root this store still retains, pinned

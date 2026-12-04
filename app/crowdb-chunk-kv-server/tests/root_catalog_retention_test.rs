@@ -262,6 +262,65 @@ async fn listing_rejects_another_tree_and_an_empty_page() {
     );
 }
 
+/// Retiring a root and forgetting it are two steps: in between it cannot be
+/// opened, pinned or listed, and the Tree still reads its manifest to clear
+/// what it leaves behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retired_root_stays_stored_until_it_is_forgotten() {
+    let metadata = metadata::TestMetadata::start().await;
+    let store = open(&metadata, 3, 0).await;
+    publish(&store, &[now_ms(); 8]).await;
+    assert_eq!(store.retired_roots_async(42).await.unwrap(), (1, 1));
+    assert_eq!(store.forget_roots_async(42, u64::MAX).await.unwrap(), 1);
+
+    assert_eq!(store.reclaim_before_async(42, 8).await.unwrap(), 5);
+    assert_eq!(store.retired_roots_async(42).await.unwrap(), (1, 6));
+    assert_eq!(retained(&store, 8).await, vec![6, 7, 8]);
+    assert_eq!(
+        store.list_generations_async(42, 0, 16).await.unwrap(),
+        vec![6, 7, 8]
+    );
+    assert_eq!(
+        store.pin_generation_async(42, 1, 1, 5).await,
+        Err(crowdb_tree_ffi::CtError::NotFound)
+    );
+    // Retired or kept, a root that is not forgotten can be read for retirement.
+    for generation in 1..=8 {
+        assert!(store
+            .load_retiring_root_async(42, generation)
+            .await
+            .unwrap()
+            .is_some());
+    }
+    assert_eq!(store.load_retiring_root_async(42, 9).await.unwrap(), None);
+
+    // Forgetting goes as far as asked and never past the retired roots.
+    assert_eq!(store.forget_roots_async(42, 3).await.unwrap(), 3);
+    assert_eq!(store.retired_roots_async(42).await.unwrap(), (3, 6));
+    assert_eq!(store.load_retiring_root_async(42, 2).await.unwrap(), None);
+    assert!(store.load_retiring_root_async(42, 3).await.unwrap().is_some());
+    assert_eq!(store.forget_roots_async(42, u64::MAX).await.unwrap(), 6);
+    assert_eq!(store.retired_roots_async(42).await.unwrap(), (6, 6));
+    assert!(store.load_retiring_root_async(42, 6).await.unwrap().is_some());
+    assert_eq!(retained(&store, 8).await, vec![6, 7, 8]);
+
+    // The next retirement starts where the last one stopped, whether or not
+    // the earlier roots were forgotten in between.
+    for generation in 9..=11 {
+        store
+            .publish(42, generation - 1, 1, generation, &manifest(now_ms()))
+            .await
+            .unwrap();
+    }
+    assert_eq!(store.reclaim_before_async(42, 11).await.unwrap(), 3);
+    assert_eq!(store.reclaim_before_async(42, 11).await.unwrap(), 0);
+    assert_eq!(store.retired_roots_async(42).await.unwrap(), (6, 9));
+    assert_eq!(
+        store.retired_roots_async(43).await,
+        Err(crowdb_tree_ffi::CtError::InvalidArgument)
+    );
+}
+
 /// A collection round through the native catalog on the real store: it
 /// retires what the policy lets go, lists the rest and pins the oldest, and
 /// that pin keeps later reclamation off everything the round listed until

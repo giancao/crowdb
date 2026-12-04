@@ -123,9 +123,9 @@ std::optional<size_t> ChunkRootCommit::allocation_bound(size_t frames, size_t pr
 
 std::optional<size_t> ChunkRootCommit::window_allocation_bound(size_t stored_references) noexcept
 {
-    const auto refs = std::min(stored_references, kChunkMappingSegmentEntryLimit * kChunkPageEntryReferenceLimit);
-    const auto bytes =
-        kChunkMappingSegmentHeaderBytes + 4 + (kChunkMappingSegmentEntryLimit * kChunkPageEntryBytes) + (16 * refs);
+    const auto refs  = std::min(stored_references, kChunkMappingSegmentEntryLimit * kChunkPageEntryReferenceLimit);
+    const auto bytes = kChunkMappingSegmentHeaderBytes + 4 + (kChunkMappingSegmentEntryLimit * kChunkPageMarkBytes) +
+                       (kChunkMappingSegmentEntryLimit * kChunkPageEntryBytes) + (16 * refs);
     return detail::AllocationBound(bytes).add(detail::ChunkFixedPackStore::write_allocation_bound(bytes)).value();
 }
 

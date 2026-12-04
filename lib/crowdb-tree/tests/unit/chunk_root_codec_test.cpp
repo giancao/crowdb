@@ -111,7 +111,7 @@ TEST(ChunkRootCodec, IndexValidatesExactNamespaceAndRejectsOversizedPackFields)
                                       .summary         = {}};
     const DurableCapturedFrame *frames[]{&frame};
     ChunkMetadataBytes          bytes{detail::ReservationAllocator<uint8_t>(test.credits.credits.reservation())};
-    ASSERT_TRUE(encode_chunk_mapping_segment(test_identity(), 2, frames, &bytes).ok());
+    ASSERT_TRUE(encode_chunk_mapping_segment(test_identity(), 2, frames, {}, &bytes).ok());
     uint64_t count  = 0;
     size_t   offset = 0;
     EXPECT_EQ(decode_chunk_mapping_segment_header(bytes, test_identity(), 3, &count, &offset).code(),
@@ -127,6 +127,107 @@ TEST(ChunkRootCodec, IndexValidatesExactNamespaceAndRejectsOversizedPackFields)
     chunk_codec::seal(bytes);
     ASSERT_TRUE(decode_chunk_mapping_segment_header(bytes, test_identity(), 2, &count, &offset).ok());
     EXPECT_EQ(decode_chunk_page_entry(bytes, &offset, &parsed).code(), Code::kCorruption);
+}
+
+TEST(ChunkRootCodec, AMappingSegmentCarriesTheMarksOfTheSegmentItTookOverFrom)
+{
+    test_chunk::TestPageChunkStore  test;
+    std::shared_ptr<ChunkPageBlock> pack;
+    ASSERT_TRUE(test.prepare(8192, &pack).ok());
+    auto page_block           = detail::reserved_shared<PageBlockRef>(test.credits.credits.reservation());
+    page_block->page_store_id = 17;
+    page_block->length        = 8192;
+    page_block->owner         = pack;
+    page_block->chunk         = pack;
+    page_block->storage       = PageBlockStorage::kChunkPack;
+    auto refs                 = detail::reserved_shared<StoredOverflowReferences>(
+        test.credits.credits.reservation(),
+        detail::ReservationAllocator<StoredOverflowReference>(test.credits.credits.reservation()));
+    DurableCapturedFrame        frame{.page_id         = 0,
+                                      .type            = page_type::kLeafBase,
+                                      .frame_bytes     = 4096,
+                                      .logical_bytes   = 4132,
+                                      .next_overflow   = kInvalidPageId,
+                                      .overflow_bytes  = 0,
+                                      .page_block      = page_block,
+                                      .stored_overflow = refs,
+                                      .summary         = {}};
+    const DurableCapturedFrame *frames[]{&frame};
+    const auto                  budget = test.credits.credits.reservation();
+    const auto                  encode = [&](const ChunkPageMarks &marks, ChunkMetadataBytes *out) {
+        return encode_chunk_mapping_segment(test_identity(), 2, frames, marks, out);
+    };
+    const detail::ChunkId page_chunk(uint64_t{2} << 56U, 77);
+    ChunkPageMarks        marks;
+    marks.places[marks.count++] = {.chunk = page_chunk, .offset = 0, .length = 8192};
+    marks.places[marks.count++] = {.chunk = page_chunk, .offset = 3 * 4096, .length = 100};
+    ChunkMetadataBytes bytes{detail::ReservationAllocator<uint8_t>(budget)};
+    ASSERT_TRUE(encode(marks, &bytes).ok());
+
+    // The entries follow the marks and decode as before.
+    uint64_t count  = 0;
+    size_t   offset = 0;
+    ASSERT_TRUE(decode_chunk_mapping_segment_header(bytes, test_identity(), 2, &count, &offset).ok());
+    EXPECT_EQ(offset, kChunkMappingSegmentHeaderBytes + (2 * kChunkPageMarkBytes));
+    ChunkPageEntry parsed;
+    ASSERT_TRUE(decode_chunk_page_entry(bytes, &offset, &parsed).ok());
+    EXPECT_EQ(parsed.page_id, 0U);
+    EXPECT_EQ(offset + 4, bytes.size());
+    ChunkPageMarks decoded;
+    uint64_t       written_by = 0;
+    ASSERT_TRUE(decode_chunk_page_marks(bytes, &written_by, &decoded).ok());
+    EXPECT_EQ(written_by, test_identity().root_generation);
+    EXPECT_TRUE(decoded.known);
+    ASSERT_EQ(decoded.count, 2U);
+    EXPECT_EQ(decoded.places[0], marks.places[0]);
+    EXPECT_EQ(decoded.places[1], marks.places[1]);
+
+    // A segment that takes over from nothing lists no place; one whose writer
+    // did not have the older entries says that it could not tell.
+    ChunkMetadataBytes none{detail::ReservationAllocator<uint8_t>(budget)};
+    ASSERT_TRUE(encode({}, &none).ok());
+    ASSERT_TRUE(decode_chunk_page_marks(none, &written_by, &decoded).ok());
+    EXPECT_TRUE(decoded.known);
+    EXPECT_EQ(decoded.count, 0U);
+    ChunkMetadataBytes unknown{detail::ReservationAllocator<uint8_t>(budget)};
+    ASSERT_TRUE(encode({.known = false}, &unknown).ok());
+    ASSERT_TRUE(decode_chunk_page_marks(unknown, &written_by, &decoded).ok());
+    EXPECT_FALSE(decoded.known);
+    EXPECT_EQ(decoded.count, 0U);
+
+    // What the encoder refuses: places without knowing, a place outside a
+    // page chunk, off a bitmap unit, or without a length.
+    ChunkMetadataBytes refused{detail::ReservationAllocator<uint8_t>(budget)};
+    auto               bad = marks;
+    bad.known              = false;
+    EXPECT_EQ(encode(bad, &refused).code(), Code::kInvalidArgument);
+    bad                 = marks;
+    bad.places[0].chunk = detail::ChunkId(uint64_t{3} << 56U, 77);
+    EXPECT_EQ(encode(bad, &refused).code(), Code::kInvalidArgument);
+    bad                  = marks;
+    bad.places[1].offset = 100;
+    EXPECT_EQ(encode(bad, &refused).code(), Code::kInvalidArgument);
+    bad                  = marks;
+    bad.places[0].length = 0;
+    EXPECT_EQ(encode(bad, &refused).code(), Code::kInvalidArgument);
+    EXPECT_TRUE(refused.empty());
+
+    // What the decoder refuses: more marks than a segment may hold, the flag
+    // together with places, a place off a unit, and the older format.
+    const auto damage = [&](size_t word, uint64_t value) {
+        auto damaged = bytes;
+        chunk_codec::put(damaged, word, value);
+        chunk_codec::seal(damaged);
+        return damaged;
+    };
+    for (const auto &damaged : {damage(6, kChunkMappingSegmentEntryLimit + 1), damage(7, 1), damage(1, 1),
+                                damage((kChunkMappingSegmentHeaderBytes / 8) + 2, 100)}) {
+        EXPECT_EQ(decode_chunk_page_marks(damaged, &written_by, &decoded).code(), Code::kCorruption);
+    }
+    EXPECT_EQ(decode_chunk_mapping_segment_header(damage(1, 1), test_identity(), 2, &count, &offset).code(),
+              Code::kCorruption);
+    EXPECT_EQ(decode_chunk_mapping_segment_header(damage(7, 1), test_identity(), 2, &count, &offset).code(),
+              Code::kCorruption);
 }
 
 TEST(ChunkRuntimeIds, PurposeAndCounterShareOneNamespaceWithoutReusingOperations)

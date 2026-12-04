@@ -3,6 +3,8 @@
 #include "btree/allocation_bound.h"
 #include "snapshot/chunk_root_codec_internal.h"
 
+#include <algorithm>
+
 namespace crowdb::tree
 {
 namespace
@@ -22,6 +24,25 @@ bool valid_frame(const ChunkPageEntry &frame)
     return (frame.type == page_type::kLeafBase || frame.type == page_type::kInnerBase) &&
            frame.next_overflow == kInvalidPageId && frame.overflow_bytes == 0 &&
            (frame.type != page_type::kInnerBase || frame.stored_reference_words.empty());
+}
+
+// A mark names a page frame of a page chunk.
+bool valid_mark(const ChunkPageMark &mark)
+{
+    return detail::chunk_purpose(mark.chunk) == PagePurpose::kBtreePage && mark.length != 0 &&
+           mark.length <= detail::kMaxChunkPackBytes && mark.offset % detail::kChunkBitmapUnitBytes == 0 &&
+           mark.offset <= UINT64_MAX - detail::chunk_framed_length(mark.length, PagePurpose::kBtreePage);
+}
+
+// The mark count and flag of a verified segment: within the limit, no mark
+// when the writer could not tell, and the marks fit before the entries.
+bool valid_marks_header(std::span<const uint8_t> bytes)
+{
+    using namespace chunk_codec;
+    const auto count = word(bytes, 6);
+    const auto flags = word(bytes, 7);
+    return count <= kChunkMappingSegmentEntryLimit && (flags == 0 || (flags == kIndexMarksUnknown && count == 0)) &&
+           bytes.size() >= kChunkMappingSegmentHeaderBytes + (count * kChunkPageMarkBytes) + 4;
 }
 
 Status frame_size(const DurableCapturedFrame &frame, const ChunkRootIdentity &identity, size_t *bytes)
@@ -59,15 +80,18 @@ Status frame_size(const DurableCapturedFrame &frame, const ChunkRootIdentity &id
 } // namespace
 
 Status encode_chunk_mapping_segment(const ChunkRootIdentity &identity, uint64_t ordinal,
-                                    std::span<const DurableCapturedFrame *const> frames, ChunkMetadataBytes *out)
+                                    std::span<const DurableCapturedFrame *const> frames, const ChunkPageMarks &marks,
+                                    ChunkMetadataBytes *out)
 try {
     using namespace chunk_codec;
     if (out == nullptr || !out->empty() || identity.tree == 0 || identity.root_generation == 0 || frames.empty() ||
-        frames.size() > kChunkMappingSegmentEntryLimit) {
+        frames.size() > kChunkMappingSegmentEntryLimit || marks.count > marks.places.size() ||
+        (!marks.known && marks.count != 0) || !std::ranges::all_of(marks.span(), valid_mark)) {
         return Status::invalid_argument();
     }
-    size_t   size     = kChunkMappingSegmentHeaderBytes + 4;
-    uint64_t previous = 0;
+    const size_t marks_bytes = marks.count * kChunkPageMarkBytes;
+    size_t       size        = kChunkMappingSegmentHeaderBytes + marks_bytes + 4;
+    uint64_t     previous    = 0;
     for (size_t i = 0; i < frames.size(); ++i) {
         if (frames[i] == nullptr || frames[i]->page_id >= identity.next_page_id ||
             (i != 0 && frames[i]->page_id <= previous)) {
@@ -83,11 +107,19 @@ try {
     }
     out->resize(size);
     auto           bytes = std::span(*out);
-    const uint64_t header[]{kIndexMagic, 1, identity.tree, identity.root_generation, ordinal, frames.size()};
+    const uint64_t header[]{kIndexMagic, kIndexFormat,  identity.tree, identity.root_generation,
+                            ordinal,     frames.size(), marks.count,   marks.known ? 0U : kIndexMarksUnknown};
     for (size_t i = 0; i < std::size(header); ++i) {
         put(bytes, i, header[i]);
     }
     size_t offset = kChunkMappingSegmentHeaderBytes;
+    for (const auto &mark : marks.span()) {
+        const uint64_t words[]{mark.chunk.high, mark.chunk.low, mark.offset, mark.length};
+        for (size_t i = 0; i < std::size(words); ++i) {
+            put(bytes.subspan(offset, kChunkPageMarkBytes), i, words[i]);
+        }
+        offset += kChunkPageMarkBytes;
+    }
     for (const auto *frame : frames) {
         auto           record = bytes.subspan(offset, kChunkPageEntryBytes);
         const uint64_t words[]{frame->page_id,       static_cast<uint32_t>(frame->type),
@@ -123,14 +155,48 @@ Status decode_chunk_mapping_segment_header(std::span<const uint8_t> bytes, const
         return Status::invalid_argument();
     }
     if (bytes.size() > kChunkMappingSegmentWindowBytes || !verified(bytes, kChunkMappingSegmentHeaderBytes) ||
-        word(bytes, 0) != kIndexMagic || word(bytes, 1) != 1 || word(bytes, 2) != identity.tree ||
+        word(bytes, 0) != kIndexMagic || word(bytes, 1) != kIndexFormat || word(bytes, 2) != identity.tree ||
         word(bytes, 3) == 0 || word(bytes, 3) > identity.root_generation ||
         (word(bytes, 3) == identity.root_generation && word(bytes, 4) != ordinal) || word(bytes, 5) == 0 ||
-        word(bytes, 5) > kChunkMappingSegmentEntryLimit) {
+        word(bytes, 5) > kChunkMappingSegmentEntryLimit || !valid_marks_header(bytes)) {
         return Status::corruption("Chunk index checksum, format or identity mismatch");
     }
     *count  = word(bytes, 5);
-    *offset = kChunkMappingSegmentHeaderBytes;
+    *offset = kChunkMappingSegmentHeaderBytes + (word(bytes, 6) * kChunkPageMarkBytes);
+    return Status::Ok();
+}
+
+Status decode_chunk_page_marks(std::span<const uint8_t> bytes, uint64_t *generation, ChunkPageMarks *out)
+{
+    using namespace chunk_codec;
+    if (generation == nullptr || out == nullptr) {
+        return Status::invalid_argument();
+    }
+    if (bytes.size() > kChunkMappingSegmentWindowBytes || !verified(bytes, kChunkMappingSegmentHeaderBytes) ||
+        word(bytes, 0) != kIndexMagic || word(bytes, 1) != kIndexFormat || word(bytes, 3) == 0 ||
+        !valid_marks_header(bytes)) {
+        return Status::corruption("Chunk index marks are malformed");
+    }
+    ChunkPageMarks marks;
+    marks.known = word(bytes, 7) == 0;
+    marks.count = word(bytes, 6);
+    for (size_t index = 0; index < marks.count; ++index) {
+        const auto record =
+            bytes.subspan(kChunkMappingSegmentHeaderBytes + (index * kChunkPageMarkBytes), kChunkPageMarkBytes);
+        if (word(record, 3) > UINT32_MAX) {
+            return Status::corruption("Chunk index mark exceeds its encoded width");
+        }
+        marks.places[index] = {
+            .chunk  = {word(record, 0), word(record, 1)},
+            .offset = word(record, 2),
+            .length = static_cast<uint32_t>(word(record, 3))
+        };
+        if (!valid_mark(marks.places[index])) {
+            return Status::corruption("Chunk index mark is invalid");
+        }
+    }
+    *generation = word(bytes, 3);
+    *out        = marks;
     return Status::Ok();
 }
 

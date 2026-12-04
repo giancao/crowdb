@@ -28,8 +28,15 @@ struct PageChunkStoreState final : CheckpointPageStore
     std::shared_ptr<const void>                           checkpoint_roles;
     std::atomic<std::shared_ptr<const ChunkRootManifest>> committed_root;
     std::atomic<uint64_t>                                 root_generation{0};
-    std::atomic<bool>                                     collection_active{false};
-    detail::ChunkCollector                                collector;
+    // The newest root that the pages this process holds in memory have
+    // caught up with: none of them still reads a place that root dropped.
+    // Roots are retired only below it, so retiring never clears a place the
+    // Tree itself reads. It moves when a checkpoint has installed in memory
+    // everything it wrote; a page the install skipped keeps its older place
+    // until a later checkpoint writes it again.
+    std::atomic<uint64_t>  caught_up_generation{0};
+    std::atomic<bool>      collection_active{false};
+    detail::ChunkCollector collector;
 
     [[nodiscard]] bool                  supported() const noexcept override;
     [[nodiscard]] PageBlockStatsSampler page_block_sampler() const noexcept override;
@@ -60,6 +67,7 @@ struct PageChunkStoreState final : CheckpointPageStore
     Status prepare_checkpoint(PageStoreCheckpointInput input, std::shared_ptr<PageStoreCheckpoint> *out) override;
     void   close_writer() noexcept override;
     void   submit_close_writer(AsyncCompletion complete) noexcept override;
+    void   pages_installed(uint64_t left_behind) noexcept override;
     void   recovered(const ChunkRootIdentity &identity, std::shared_ptr<const ChunkRootManifest> root = {}) noexcept;
     void   completed(const ChunkRootCommit &operation) noexcept;
     [[nodiscard]] ChunkRootIdentity next_identity(const TreeRoot &view) const noexcept;

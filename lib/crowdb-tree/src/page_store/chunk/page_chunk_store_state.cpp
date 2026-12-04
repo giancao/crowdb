@@ -45,6 +45,13 @@ void PageChunkStoreState::recovered(const ChunkRootIdentity                 &ide
     facade->committed(identity.root_generation, identity.wal_replay_offset);
 }
 
+void PageChunkStoreState::pages_installed(uint64_t left_behind) noexcept
+{
+    if (left_behind == 0) {
+        caught_up_generation.store(root_generation.load(std::memory_order_acquire), std::memory_order_release);
+    }
+}
+
 void PageChunkStoreState::completed(const ChunkRootCommit &operation) noexcept
 {
     if (operation.committed()) {

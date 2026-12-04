@@ -20,15 +20,19 @@ struct RetentionCallback
     AsyncCompletion                    completion;
     uint64_t                          *retired     = nullptr;
     std::vector<uint64_t>             *generations = nullptr;
-    uint64_t                           after       = 0;
-    uint32_t                           limit       = 0;
-    uint64_t                           count       = 0;
-    const uint8_t                     *blob        = nullptr;
-    size_t                             length      = 0;
-    ct_status                          reply       = 0;
-    ct_status                          submission  = 0;
-    std::atomic<unsigned>              events{0};
-    std::atomic<bool>                  reported{false};
+    // The two ends of the retired range, or the manifest of one root.
+    uint64_t             *first      = nullptr;
+    uint64_t             *end        = nullptr;
+    ChunkRootBytes       *root       = nullptr;
+    uint64_t              after      = 0;
+    uint32_t              limit      = 0;
+    uint64_t              count      = 0;
+    const uint8_t        *blob       = nullptr;
+    size_t                length     = 0;
+    ct_status             reply      = 0;
+    ct_status             submission = 0;
+    std::atomic<unsigned> events{0};
+    std::atomic<bool>     reported{false};
 
     explicit RetentionCallback(AsyncCompletion done) : completion(std::move(done))
     {
@@ -87,10 +91,37 @@ struct RetentionCallback
             *retired = count;
             return status;
         }
+        const size_t width = sizeof(uint64_t);
+        if (blob == nullptr && length != 0) {
+            return Status::corruption();
+        }
+        if (root != nullptr) {
+            if (blob == nullptr) {
+                return Status::not_found();
+            }
+            root->assign(blob, blob + length);
+            return status;
+        }
+        if (first != nullptr) {
+            if (length != 2 * width) {
+                return Status::corruption();
+            }
+            uint64_t ends[2]{};
+            for (size_t byte = 0; byte < 2 * width; ++byte) {
+                ends[byte / width] |= static_cast<uint64_t>(blob[byte]) << (8 * (byte % width));
+            }
+            // A range that ends before it starts would make the caller walk
+            // roots the host never retired.
+            if (ends[1] < ends[0]) {
+                return Status::corruption();
+            }
+            *first = ends[0];
+            *end   = ends[1];
+            return status;
+        }
         if (generations == nullptr) {
             return status;
         }
-        const size_t width = sizeof(uint64_t);
         if (length % width != 0 || length / width > limit || (blob == nullptr && length != 0)) {
             return Status::corruption();
         }
@@ -146,7 +177,9 @@ Status CallbackRootCatalog::bind_async_retention(const ct_root_catalog_retention
 {
     if (async_retention_.version != 0 || callbacks.version != 1 || callbacks.struct_bytes != sizeof(callbacks) ||
         callbacks.reclaim_before == nullptr || callbacks.list_generations == nullptr ||
-        callbacks.pin_generation == nullptr || callbacks.unpin_generation == nullptr) {
+        callbacks.pin_generation == nullptr || callbacks.unpin_generation == nullptr ||
+        callbacks.retired_roots == nullptr || callbacks.load_retiring_root == nullptr ||
+        callbacks.forget_roots == nullptr) {
         return Status::invalid_argument();
     }
     async_retention_ = callbacks;
@@ -252,6 +285,85 @@ try {
     call->callback_owner = call;
     call->submitted(async_retention_.unpin_generation(context_, tree, transition_high, transition_low,
                                                       &RetentionCallback::finished, call.get()));
+}
+catch (const std::bad_alloc &) {
+    completion.complete(Status::resource_exhausted());
+}
+catch (...) {
+    completion.complete(Status::internal_error());
+}
+void CallbackRootCatalog::submit_retired_roots(uint64_t tree, uint64_t *first, uint64_t *end,
+                                               AsyncCompletion completion) const
+try {
+    if (async_retention_.version == 0) {
+        completion.complete(Status::not_supported());
+        return;
+    }
+    if (tree == 0 || first == nullptr || end == nullptr) {
+        completion.complete(Status::invalid_argument());
+        return;
+    }
+    auto call            = reserved_shared<RetentionCallback>(completion.allocations, completion);
+    call->catalog        = shared_from_this();
+    call->callbacks      = callbacks_;
+    call->context        = context_;
+    call->first          = first;
+    call->end            = end;
+    call->callback_owner = call;
+    call->submitted(async_retention_.retired_roots(context_, tree, &RetentionCallback::listed, call.get()));
+}
+catch (const std::bad_alloc &) {
+    completion.complete(Status::resource_exhausted());
+}
+catch (...) {
+    completion.complete(Status::internal_error());
+}
+
+void CallbackRootCatalog::submit_load_retiring_root(uint64_t tree, uint64_t generation, ChunkRootBytes *out,
+                                                    AsyncCompletion completion) const
+try {
+    if (async_retention_.version == 0) {
+        completion.complete(Status::not_supported());
+        return;
+    }
+    if (tree == 0 || generation == 0 || out == nullptr) {
+        completion.complete(Status::invalid_argument());
+        return;
+    }
+    auto call            = reserved_shared<RetentionCallback>(completion.allocations, completion);
+    call->catalog        = shared_from_this();
+    call->callbacks      = callbacks_;
+    call->context        = context_;
+    call->root           = out;
+    call->callback_owner = call;
+    call->submitted(
+        async_retention_.load_retiring_root(context_, tree, generation, &RetentionCallback::listed, call.get()));
+}
+catch (const std::bad_alloc &) {
+    completion.complete(Status::resource_exhausted());
+}
+catch (...) {
+    completion.complete(Status::internal_error());
+}
+
+void CallbackRootCatalog::submit_forget_roots(uint64_t tree, uint64_t before, uint64_t *floor,
+                                              AsyncCompletion completion)
+try {
+    if (async_retention_.version == 0) {
+        completion.complete(Status::not_supported());
+        return;
+    }
+    if (tree == 0 || floor == nullptr) {
+        completion.complete(Status::invalid_argument());
+        return;
+    }
+    auto call            = reserved_shared<RetentionCallback>(completion.allocations, completion);
+    call->catalog        = shared_from_this();
+    call->callbacks      = callbacks_;
+    call->context        = context_;
+    call->retired        = floor;
+    call->callback_owner = call;
+    call->submitted(async_retention_.forget_roots(context_, tree, before, &RetentionCallback::counted, call.get()));
 }
 catch (const std::bad_alloc &) {
     completion.complete(Status::resource_exhausted());
