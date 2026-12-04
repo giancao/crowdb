@@ -129,7 +129,7 @@ void PageWriteOperation::State::submit_write()
     }
     auto chunk = extent.chunk.lock();
     if (static_cast<bool>(chunk) != limits.chunk_backed ||
-        (chunk && (extent.address != 0 || !chunk_page_block_matches(*chunk, extent.page_store_id, extent.length)))) {
+        (chunk && !chunk_page_block_matches(*chunk, extent.page_store_id, extent.length))) {
         finish(Status::invalid_argument("backend reservation differs from its admitted storage capability"));
         return;
     }

@@ -506,21 +506,46 @@ pub struct DeleteChunkResponse {
     pub chunk: Option<Chunk>,
 }
 
-#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
-/// Exact half-open byte range `[chunk_offset, chunk_offset + chunk_size)`.
+/// The most ranges one `DeleteChunkRangeRequest` may carry.
+pub const MAX_DELETE_CHUNK_RANGES: usize = 4096;
+
+/// Exact half-open byte range `[offset, offset + size)` of one chunk.
 /// Both fields are independent u32 byte values; no KiB conversion or rounding applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ChunkRange {
+    pub offset: u32,
+    pub size: u32,
+}
+
+/// Ranges of one chunk to retire. Every call persists the chunk record, so a
+/// caller with several ranges of a chunk sends them together: they are
+/// validated as a whole and cleared by one metadata mutation.
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct DeleteChunkRangeRequest {
     pub chunk_id: Option<ChunkId>,
-    pub chunk_offset: u32,
-    pub chunk_size: u32,
+    pub ranges: Vec<ChunkRange>,
     /// Optional layout precondition. Zero lets ChunkDB qualify its current layout.
     pub expected_modify_ts: u64,
 }
 
+impl DeleteChunkRangeRequest {
+    /// A request for the single range `[offset, offset + size)`.
+    #[must_use]
+    pub fn one(chunk_id: ChunkId, offset: u32, size: u32) -> Self {
+        Self {
+            chunk_id: Some(chunk_id),
+            ranges: vec![ChunkRange { offset, size }],
+            expected_modify_ts: 0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct DeleteChunkRangeResponse {
-    /// True only after physical resources for the requested range are released.
+    /// True only after physical resources for the requested ranges are released.
     pub reclaimed: bool,
+    /// The chunk record after the call.
+    pub chunk: Option<Chunk>,
 }
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]

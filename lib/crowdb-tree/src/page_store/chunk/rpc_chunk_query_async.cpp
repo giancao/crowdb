@@ -37,6 +37,12 @@ void RpcChunkTransport::Impl::submit_query_remote(ChunkId chunk, const std::shar
                                                       ? UINT64_MAX
                                                       : now + response->layout_validity_ms();
                             owner->cache(remote);
+                            // The cached entry also holds what only this
+                            // process knows: its lease and what it wrote.
+                            RemoteChunk merged;
+                            if (owner->cached(chunk, &merged) && merged.modify_ts == remote.modify_ts) {
+                                remote = std::move(merged);
+                            }
                         }
                     }
                 }

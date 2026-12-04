@@ -309,11 +309,17 @@ async fn runtime_host_recovers_root_wal_pair_and_collects_real_allocations() {
         }
     }
     let after = stack.harness.store.list_chunks(None, 100).await.unwrap();
-    assert!(after
-        .iter()
-        .any(|chunk| chunk.chunk_type == ChunkType::BtreePage as i32
-            && chunk.state == ChunkState::Deleted as i32
-            && chunk.strips.is_empty()));
+    // The pages only the retired roots listed are marked deleted in the page
+    // chunk the first writer filled and sealed on close. The chunk stays: it
+    // still holds the pages of the newest root.
+    assert!(
+        after
+            .iter()
+            .any(|chunk| chunk.chunk_type == ChunkType::BtreePage as i32
+                && chunk.state == ChunkState::Sealed as i32
+                && cleared_units(chunk) > 0),
+        "{after:?}"
+    );
     assert_eq!(recovered.snapshot().applied_seq, frontier.applied_seq);
     assert_eq!(
         recovered.snapshot().journal_durable_offset,
@@ -324,6 +330,31 @@ async fn runtime_host_recovers_root_wal_pair_and_collects_real_allocations() {
         .await
         .unwrap();
     reopened_host.drain_pin_releases().await;
+}
+
+/// Bitmap units of a chunk that its writer confirmed and a range deletion
+/// cleared afterwards.
+fn cleared_units(chunk: &crowdb_protocol::chunkdb::rpc::Chunk) -> u64 {
+    let unit = u64::from(chunk.bitmap_unit_bytes);
+    if unit == 0 {
+        return 0;
+    }
+    let cursor = chunk.acknowledged_cursor.div_ceil(unit) * unit;
+    chunk
+        .strips
+        .iter()
+        .map(|strip| {
+            let start = u64::from(strip.chunk_offset) * 1024;
+            let end = start + u64::from(strip.capacity) * 1024;
+            let confirmed = (cursor.clamp(start, end) - start) / unit;
+            let live: u64 = strip
+                .usage_bitmap
+                .iter()
+                .map(|byte| u64::from(byte.count_ones()))
+                .sum();
+            confirmed.saturating_sub(live)
+        })
+        .sum()
 }
 
 /// Opens the root stored as `generation` on a host of its own and reads the
@@ -459,11 +490,11 @@ async fn chunk_catalog_keeps_a_single_root_when_one_is_configured() {
 
 /// Nothing here asks for retirement except the partition's own maintenance.
 /// With one retained root and no minimum age, its storage pass lets every
-/// root but the newest go and deletes a page chunk only they referenced,
-/// while the partition keeps serving. Afterwards only the newest generation
-/// still opens.
+/// root but the newest go and marks the pages only they listed deleted in
+/// the open page chunks, while the partition keeps serving. Afterwards only
+/// the newest generation still opens.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn partition_maintenance_alone_retires_old_roots_and_deletes_their_page_chunks() {
+async fn partition_maintenance_alone_retires_old_roots_and_marks_their_pages_deleted() {
     const ROUNDS: u64 = 4;
     let stack = TestRuntimeStack::start().await;
     let host = storage(&stack.cluster, &stack.io, &stack.process).await;
@@ -501,18 +532,23 @@ async fn partition_maintenance_alone_retires_old_roots_and_deletes_their_page_ch
         generations.windows(2).all(|pair| pair[0] < pair[1]),
         "{generations:?}"
     );
-    let deleted_page_chunks = |chunks: &[crowdb_protocol::chunkdb::rpc::Chunk]| {
+    // The writer appends every checkpoint's pages to the page chunks it keeps
+    // open, so the retired roots' pages show as cleared units of those chunks.
+    let cleared_page_units = |chunks: &[crowdb_protocol::chunkdb::rpc::Chunk]| {
         chunks
             .iter()
-            .filter(|chunk| {
-                chunk.chunk_type == ChunkType::BtreePage as i32
-                    && chunk.state == ChunkState::Deleted as i32
-                    && chunk.strips.is_empty()
-            })
-            .count()
+            .filter(|chunk| chunk.chunk_type == ChunkType::BtreePage as i32)
+            .map(cleared_units)
+            .sum::<u64>()
     };
     let before = stack.harness.store.list_chunks(None, 100).await.unwrap();
-    assert_eq!(deleted_page_chunks(&before), 0);
+    assert_eq!(cleared_page_units(&before), 0);
+    let page_chunks = before
+        .iter()
+        .filter(|chunk| chunk.chunk_type == ChunkType::BtreePage as i32)
+        .count();
+    // Two write pipes: at most two page chunks for the four checkpoints.
+    assert!((1..=2).contains(&page_chunks), "{before:?}");
 
     for _ in 0..64 {
         if !partition.maintain_serving_metadata(1).await.unwrap() {
@@ -521,18 +557,21 @@ async fn partition_maintenance_alone_retires_old_roots_and_deletes_their_page_ch
     }
 
     let after = stack.harness.store.list_chunks(None, 100).await.unwrap();
-    assert!(deleted_page_chunks(&after) > 0, "{after:?}");
+    assert!(cleared_page_units(&after) > 0, "{after:?}");
+    // No chunk was deleted for it: the open chunks hold the newest root too.
+    assert!(
+        after
+            .iter()
+            .filter(|chunk| chunk.chunk_type == ChunkType::BtreePage as i32)
+            .all(|chunk| chunk.state == ChunkState::Active as i32),
+        "{after:?}"
+    );
     let newest = *generations.last().unwrap();
     // The count the Tree's pass reports reaches the partition's metrics:
     // every generation below the newest, the one bootstrap persisted included.
     let collected = partition.metrics().snapshot();
     assert_eq!(collected.retired_tree_roots, newest - 1);
-    // A stage is one chunk; the page chunks are the ones this test tells
-    // apart from the stages that held index and summary packs.
-    assert!(
-        usize::try_from(collected.removed_tree_stages).unwrap() >= deleted_page_chunks(&after),
-        "{collected:?}"
-    );
+    assert!(collected.removed_tree_stages > 0, "{collected:?}");
     assert_eq!(
         partition.get(1, b"key", None).await.unwrap().unwrap().value,
         vec![u8::try_from(ROUNDS).unwrap(); 20_000]
@@ -560,6 +599,46 @@ async fn partition_maintenance_alone_retires_old_roots_and_deletes_their_page_ch
             );
         }
     }
+}
+
+/// What the chunks of one kind that still exist hold.
+#[derive(Default)]
+struct KindUsage {
+    /// Bytes their writer confirmed.
+    confirmed: u64,
+    /// Confirmed bytes no range deletion has cleared.
+    live: u64,
+    /// Strips that lie wholly below the cursor.
+    closed_strips: u64,
+    /// Closed strips without a live unit: what a reclaim of emptied strips
+    /// would give back.
+    empty_strips: u64,
+}
+
+fn kind_usage(chunks: &[crowdb_protocol::chunkdb::rpc::Chunk], kind: ChunkType) -> KindUsage {
+    let mut usage = KindUsage::default();
+    for chunk in chunks {
+        if chunk.chunk_type != kind as i32 || chunk.state == ChunkState::Deleted as i32 {
+            continue;
+        }
+        let unit = u64::from(chunk.bitmap_unit_bytes).max(1);
+        let cursor = chunk.acknowledged_cursor.div_ceil(unit) * unit;
+        usage.confirmed += cursor;
+        for strip in &chunk.strips {
+            let set: u64 = strip
+                .usage_bitmap
+                .iter()
+                .map(|byte| u64::from(byte.count_ones()))
+                .sum();
+            usage.live += set * unit;
+            let end = (u64::from(strip.chunk_offset) + u64::from(strip.capacity)) * 1024;
+            if end <= cursor {
+                usage.closed_strips += 1;
+                usage.empty_strips += u64::from(set == 0);
+            }
+        }
+    }
+    usage
 }
 
 /// One pseudo-random step; the measurement needs repeatable keys and values
@@ -601,13 +680,79 @@ async fn put_random_value(
         .unwrap();
 }
 
+/// One writer keeps a page chunk open per write pipe and appends strips to it
+/// as its checkpoints need them. Five checkpoints of two megabytes each land
+/// in at most two page chunks, several times what a chunk is allocated with
+/// for its first batch, and every byte of them lies below a cursor `ChunkDB`
+/// persisted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn page_chunks_of_one_writer_grow_by_appended_strips() {
+    const KEYS: u64 = 400;
+    const VALUE_BYTES: usize = 5_000;
+    const ROUNDS: u64 = 5;
+    let stack = TestRuntimeStack::start().await;
+    let host = storage(&stack.cluster, &stack.io, &stack.process).await;
+    let bootstrap = BootstrapPartitionConfig {
+        partition_id: Id128 { high: 17, low: 18 },
+        tree_id: 42,
+        stream_name: StreamName { high: 19, low: 20 },
+        owner_epoch: 1,
+        metadata_group_id: 1,
+    };
+    let partition = host.bootstrap_partition(&bootstrap).await.unwrap();
+    partition.activate_recovered(1).unwrap();
+    let mut sequence = 0;
+    let mut random = 0x9E37_79B9_7F4A_7C15_u64;
+    for _ in 0..ROUNDS {
+        for key in 0..KEYS {
+            put_random_value(&partition, &mut sequence, &mut random, key, VALUE_BYTES).await;
+        }
+        partition.checkpoint(1).await.unwrap();
+    }
+    let chunks = stack.harness.store.list_chunks(None, 1_000).await.unwrap();
+    let pages: Vec<_> = chunks
+        .iter()
+        .filter(|chunk| chunk.chunk_type == ChunkType::BtreePage as i32)
+        .collect();
+    assert!((1..=2).contains(&pages.len()), "{pages:?}");
+    assert!(
+        pages.iter().all(|chunk| chunk.state == ChunkState::Active as i32),
+        "{pages:?}"
+    );
+    let confirmed: u64 = pages.iter().map(|chunk| chunk.acknowledged_cursor).sum();
+    let written = ROUNDS * KEYS * u64::try_from(VALUE_BYTES).unwrap();
+    assert!(confirmed >= written, "confirmed={confirmed} written={written}");
+    let capacity: u64 = pages.iter().map(|chunk| u64::from(chunk.capacity) * 1024).sum();
+    assert!(capacity >= confirmed, "capacity={capacity} confirmed={confirmed}");
+    assert!(pages.iter().any(|chunk| chunk.strips.len() > 1), "{pages:?}");
+    for key in [0, KEYS / 2, KEYS - 1] {
+        let value = partition
+            .get(1, format!("key-{key:08}").as_bytes(), None)
+            .await
+            .unwrap()
+            .unwrap()
+            .value;
+        assert_eq!(value.len(), VALUE_BYTES, "key {key}");
+    }
+    partition.suspend_for_shutdown(1).await.unwrap();
+    tokio::task::spawn_blocking(move || drop(partition))
+        .await
+        .unwrap();
+    host.drain_pin_releases().await;
+}
+
 /// A measurement, not a contract; run it by name with `--ignored --nocapture`.
 /// One partition holds a fixed set of keys. Every round overwrites some of
 /// them, checkpoints, and runs maintenance until nothing is left to do. The
 /// catalog keeps one root with no minimum age, so whatever a collection that
-/// frees whole stages can free is freed. `ratio` is the Tree storage still
-/// allocated over the same data right after its first checkpoint: what stages
-/// with only some live pages, and the allocation unit of a stage, keep.
+/// marks whole stages deleted can mark is marked. `ratio` is the Tree storage
+/// still allocated over the same data right after its first checkpoint. The
+/// writer appends to chunks it keeps open, and `ChunkDB` gives back no strip
+/// of an open chunk, so `allocated` only grows here. The other numbers tell
+/// what marking has reached and what a reclaim of emptied strips could give
+/// back: `confirmed` bytes the writer wrote, `live` those of them not marked
+/// deleted (which stages with only some live pages keep), and how many of the
+/// strips that are full hold no live unit at all.
 ///
 /// Each workload runs on a stack of its own and stays short: nothing renews
 /// the process lease of this fixture, and its WAL writer goes stale about
@@ -671,12 +816,20 @@ async fn measure_tree_storage_kept_by_partly_live_stages() {
                 };
                 let metrics = partition.metrics().snapshot();
                 let hundredths = (allocated * 100 + first / 2) / first;
+                let pages = kind_usage(&chunks, ChunkType::BtreePage);
+                let index = kind_usage(&chunks, ChunkType::PageIndex);
                 println!(
-                    "updates={updates} range={range} round={round} allocated={allocated} ratio={}.{:02} page_chunks={} index_chunks={} retired_roots={} removed_stages={} elapsed_ms={}",
+                    "updates={updates} range={range} round={round} allocated={allocated} ratio={}.{:02} page_chunks={} index_chunks={} page_confirmed={} page_live={} page_closed_strips={} page_empty_strips={} index_confirmed={} index_live={} retired_roots={} removed_stages={} elapsed_ms={}",
                     hundredths / 100,
                     hundredths % 100,
                     live(ChunkType::BtreePage),
                     live(ChunkType::PageIndex),
+                    pages.confirmed,
+                    pages.live,
+                    pages.closed_strips,
+                    pages.empty_strips,
+                    index.confirmed,
+                    index.live,
                     metrics.retired_tree_roots,
                     metrics.removed_tree_stages,
                     started.elapsed().as_millis(),

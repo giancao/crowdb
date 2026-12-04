@@ -13,6 +13,8 @@
 #include <atomic>
 #include <cstdint>
 #include <future>
+#include <mutex>
+#include <utility>
 #include <vector>
 
 namespace crowdb::tree::detail
@@ -34,6 +36,9 @@ template <auto Submit, class Transport, class... Args> Status await_chunk_rpc(Tr
 }
 
 enum class TestSealReply : uint8_t { Exact, Active, WrongCursor };
+// What the service answers a range deletion with: the chunk record after the
+// mutation, a deleted chunk, a missing chunk, or a record of another chunk.
+enum class TestRangeReply : uint8_t { Record, Deleted, NotFound, OtherChunk };
 
 struct TestChunkRouteService
 {
@@ -53,6 +58,29 @@ struct TestChunkRouteService
     std::atomic<uint32_t> deletes{0};
     std::atomic<bool>     fence_missing{false};
     bool                  unfinished_delete = false;
+    // Range deletions: the requests seen, and the record version, which each
+    // accepted one moves on as ChunkDB does.
+    std::atomic<uint32_t> range_deletes{0};
+    std::atomic<uint64_t> modify_ts{3};
+    std::atomic<uint64_t> advance_modify_ts{0};
+    TestRangeReply        range_reply = TestRangeReply::Record;
+    // Appends: the strips of the chunk, what the last request carried, and
+    // how many requests to answer as made from a stale record.
+    std::atomic<uint32_t> strip_count{1};
+    std::atomic<uint32_t> appends{0};
+    std::atomic<uint64_t> append_modify_ts{0};
+    std::atomic<uint32_t> append_strip_size{0};
+    std::atomic<uint32_t> append_strip_count{0};
+    std::atomic<uint32_t> stale_appends{0};
+    // How many cursor advances to answer as made from a stale record, and
+    // which placement the strips are on: another value is other segments.
+    std::atomic<uint32_t> stale_advances{0};
+    std::atomic<uint32_t> placement{0};
+    // The strip a cursor advance closed, and how long a queried layout holds.
+    std::atomic<uint32_t>                      advance_closed{0};
+    std::atomic<uint64_t>                      layout_validity_ms{0};
+    std::mutex                                 range_mutex;
+    std::vector<std::pair<uint32_t, uint32_t>> ranges;
 
     static void handle(uint64_t request_id, uint64_t /*unused*/, uint16_t message, const uint8_t *control,
                        uint32_t length, const uint8_t * /*unused*/, uint32_t /*unused*/, void *connection, void *frame,
@@ -68,7 +96,10 @@ struct TestChunkRouteService
         using namespace crowdb::chunkdb::proto;
         using namespace crowdb::rpc::proto;
         flatbuffers::Verifier verifier(control, length);
-        uint64_t              low = 100 + parity;
+        uint64_t              low          = 100 + parity;
+        bool                  appended     = false;
+        uint32_t              added_strips = 0;
+        bool                  stale        = false;
         if (message == FBMsgType_EAllocateChunkRequest) {
             if (!verifier.VerifyBuffer<FBAllocateChunkRequest>(nullptr)) {
                 return;
@@ -94,9 +125,59 @@ struct TestChunkRouteService
             if (!verifier.VerifyBuffer<FBAdvanceChunkWriteRequest>(nullptr)) {
                 return;
             }
-            low = flatbuffers::GetRoot<FBAdvanceChunkWriteRequest>(control)->chunk_id()->low();
-            acknowledged.store(flatbuffers::GetRoot<FBAdvanceChunkWriteRequest>(control)->acknowledged_cursor());
+            const auto *request = flatbuffers::GetRoot<FBAdvanceChunkWriteRequest>(control);
+            low                 = request->chunk_id()->low();
+            advance_modify_ts.store(request->expected_modify_ts());
             advances.fetch_add(1);
+            stale = stale_advances.load() != 0;
+            if (stale) {
+                // Another change moved the record on first.
+                stale_advances.fetch_sub(1);
+                modify_ts.fetch_add(1);
+            }
+            else {
+                acknowledged.store(request->acknowledged_cursor());
+                advance_closed.store(request->closed_strip_sequence());
+            }
+        }
+        else if (message == FBMsgType_EAppendChunkRequest) {
+            if (!verifier.VerifyBuffer<FBAppendChunkRequest>(nullptr)) {
+                return;
+            }
+            const auto *request = flatbuffers::GetRoot<FBAppendChunkRequest>(control);
+            low                 = request->chunk_id()->low();
+            append_modify_ts.store(request->modify_ts());
+            append_strip_size.store(request->strip_size());
+            append_strip_count.store(request->strip_count());
+            appends.fetch_add(1);
+            // Another change moved the record on, or this append does.
+            modify_ts.fetch_add(1);
+            appended = stale_appends.load() == 0;
+            if (appended) {
+                added_strips = request->strip_count();
+                strip_count.fetch_add(added_strips);
+            }
+            else {
+                stale_appends.fetch_sub(1);
+            }
+        }
+        else if (message == FBMsgType_EDeleteChunkRangeRequest) {
+            if (!verifier.VerifyBuffer<FBDeleteChunkRangeRequest>(nullptr)) {
+                return;
+            }
+            const auto *request = flatbuffers::GetRoot<FBDeleteChunkRangeRequest>(control);
+            low                 = request->chunk_id()->low();
+            {
+                const std::scoped_lock lock(range_mutex);
+                ranges.clear();
+                if (request->ranges() != nullptr) {
+                    for (const auto *range : *request->ranges()) {
+                        ranges.emplace_back(range->offset(), range->size());
+                    }
+                }
+            }
+            range_deletes.fetch_add(1);
+            modify_ts.fetch_add(1);
         }
         else if (message == FBMsgType_EDeleteChunkRequest) {
             if (!verifier.VerifyBuffer<FBDeleteChunkRequest>(nullptr)) {
@@ -121,20 +202,54 @@ struct TestChunkRouteService
         flatbuffers::FlatBufferBuilder builder;
         const bool                     is_seal = message == FBMsgType_ESealChunkRequest;
         const auto cursor = acknowledged.load() + uint64_t{is_seal && seal_reply == TestSealReply::WrongCursor};
-        const auto chunk  = make_chunk(
-            builder, low, cursor, sealed.load() && (!is_seal || seal_reply != TestSealReply::Active), mirror_copies);
+        const auto chunk =
+            make_chunk(builder, low, cursor, sealed.load() && (!is_seal || seal_reply != TestSealReply::Active),
+                       mirror_copies, modify_ts.load(), strip_count.load(), placement.load());
         uint16_t response_type = 0;
         if (message == FBMsgType_EAllocateChunkRequest) {
             builder.Finish(CreateFBAllocateChunkResponse(builder, request_id, 0, code, 0, 0, 0, chunk));
             response_type = FBMsgType_EAllocateChunkResponse;
         }
         else if (message == FBMsgType_EQueryChunkRequest) {
-            builder.Finish(CreateFBQueryChunkResponse(builder, request_id, 0, code, 0, 0, 0, chunk, 0));
+            builder.Finish(
+                CreateFBQueryChunkResponse(builder, request_id, 0, code, 0, 0, 0, chunk, layout_validity_ms.load()));
             response_type = FBMsgType_EQueryChunkResponse;
         }
+        else if (message == FBMsgType_EAppendChunkRequest) {
+            // A stale append gets the current record and no strip.
+            flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<FBChunkStrip>>> added;
+            if (appended) {
+                std::vector<flatbuffers::Offset<FBChunkStrip>> strips;
+                for (uint32_t sequence = strip_count.load() - added_strips; sequence < strip_count.load(); ++sequence) {
+                    strips.push_back(make_strip(builder, low, sequence, mirror_copies, placement.load()));
+                }
+                added = builder.CreateVector(strips);
+            }
+            // Like ChunkDB: the whole record only when the append was stale.
+            builder.Finish(CreateFBAppendChunkResponse(builder, request_id, 0, code, 0, 0, 0, modify_ts.load(), added,
+                                                       appended ? flatbuffers::Offset<FBChunk>() : chunk));
+            response_type = FBMsgType_EAppendChunkResponse;
+        }
         else if (message == FBMsgType_EAdvanceChunkWriteRequest) {
-            builder.Finish(CreateFBAdvanceChunkWriteResponse(builder, request_id, 0, code, 0, 0, 0, chunk));
+            builder.Finish(CreateFBAdvanceChunkWriteResponse(
+                builder, request_id, 0, stale && code == FBChunkdbRetCode_Success ? FBChunkdbRetCode_Aborted : code, 0,
+                0, 0, chunk));
             response_type = FBMsgType_EAdvanceChunkWriteResponse;
+        }
+        else if (message == FBMsgType_EDeleteChunkRangeRequest) {
+            const FBInt128 id(0x0200'0000'0000'0042ULL,
+                              low + (uint64_t{range_reply == TestRangeReply::OtherChunk} * 2));
+            const auto record = range_reply == TestRangeReply::Record
+                                  ? chunk
+                                  : CreateFBChunk(builder, &id, modify_ts.load(), FBChunkState_Deleted, 1, 2, 0, 0, 0,
+                                                  FBChunkType_BtreePage, 17, 0);
+            const auto reply_code = code == FBChunkdbRetCode_Success && range_reply == TestRangeReply::NotFound
+                                      ? FBChunkdbRetCode_NotFound
+                                      : code;
+            builder.Finish(CreateFBDeleteChunkRangeResponse(
+                builder, request_id, 0, reply_code, 0, 0, 0, false,
+                reply_code == FBChunkdbRetCode_Success ? record : flatbuffers::Offset<FBChunk>()));
+            response_type = FBMsgType_EDeleteChunkRangeResponse;
         }
         else if (message == FBMsgType_EDeleteChunkRequest) {
             const FBInt128 id(0x0200'0000'0000'0042ULL, low);
@@ -152,27 +267,44 @@ struct TestChunkRouteService
                                                             builder.GetSize(), nullptr, 0, response_type, request_id));
     }
 
-    static flatbuffers::Offset<crowdb::chunkdb::proto::FBChunk> make_chunk(flatbuffers::FlatBufferBuilder &builder,
-                                                                           uint64_t low, uint64_t acknowledged_bytes,
-                                                                           bool is_sealed, uint32_t copies = 1)
+    // Every strip of the chunk holds this much; a strip is one allocation unit.
+    static constexpr uint32_t kStripKb = 256U * 1024U;
+
+    static flatbuffers::Offset<crowdb::chunkdb::proto::FBChunkStrip> make_strip(flatbuffers::FlatBufferBuilder &builder,
+                                                                                uint64_t low, uint32_t sequence,
+                                                                                uint32_t copies, uint32_t placement = 0)
     {
         using namespace crowdb::chunkdb::proto;
-        const crowdb::rpc::proto::FBInt128 id(0x0200'0000'0000'0042ULL, low);
-        const crowdb::rpc::proto::FBInt128 disk(9, 10);
-        if (is_sealed && acknowledged_bytes == 0) {
-            return CreateFBChunk(builder, &id, 3, FBChunkState_Sealed, 1, 2, 0, 0, 0, FBChunkType_BtreePage, 17, 0);
-        }
+        const crowdb::rpc::proto::FBInt128            id(0x0200'0000'0000'0042ULL, low);
+        const crowdb::rpc::proto::FBInt128            disk(9, 10);
         std::vector<crowdb::diskdb::proto::FBSegment> segments;
         segments.reserve(copies);
         for (uint32_t index = 0; index < copies; ++index) {
-            segments.emplace_back(disk, id, index, 1, 2, 4096);
+            segments.emplace_back(disk, id, index + (uint64_t{placement} * 16), 1, 2, 4096);
         }
         const auto mirror = CreateFBMirrorStrip(builder, builder.CreateVectorOfStructs(segments));
-        const auto strip  = CreateFBChunkStrip(builder, 0, 0, 256U * 1024U, 256U * 1024U, 1, 0, 0, FBStripType_Mirror,
-                                               FBStripBody_FBMirrorStrip, mirror.Union());
-        const auto strips = builder.CreateVector(std::vector<flatbuffers::Offset<FBChunkStrip>>{strip});
-        return CreateFBChunk(builder, &id, 3, is_sealed ? FBChunkState_Sealed : FBChunkState_Active, 1, 0, 256U * 1024U,
-                             0, strips, FBChunkType_BtreePage, 17, acknowledged_bytes);
+        return CreateFBChunkStrip(builder, sequence * kStripKb, sequence, kStripKb, kStripKb, 1, 0, 0,
+                                  FBStripType_Mirror, FBStripBody_FBMirrorStrip, mirror.Union());
+    }
+
+    static flatbuffers::Offset<crowdb::chunkdb::proto::FBChunk>
+    make_chunk(flatbuffers::FlatBufferBuilder &builder, uint64_t low, uint64_t acknowledged_bytes, bool is_sealed,
+               uint32_t copies = 1, uint64_t version = 3, uint32_t strips = 1, uint32_t placement = 0)
+    {
+        using namespace crowdb::chunkdb::proto;
+        const crowdb::rpc::proto::FBInt128 id(0x0200'0000'0000'0042ULL, low);
+        if (is_sealed && acknowledged_bytes == 0) {
+            return CreateFBChunk(builder, &id, version, FBChunkState_Sealed, 1, 2, 0, 0, 0, FBChunkType_BtreePage, 17,
+                                 0);
+        }
+        std::vector<flatbuffers::Offset<FBChunkStrip>> layout;
+        layout.reserve(strips);
+        for (uint32_t sequence = 0; sequence < strips; ++sequence) {
+            layout.push_back(make_strip(builder, low, sequence, copies, placement));
+        }
+        return CreateFBChunk(builder, &id, version, is_sealed ? FBChunkState_Sealed : FBChunkState_Active, 1, 0,
+                             strips * kStripKb, 0, builder.CreateVector(layout), FBChunkType_BtreePage, 17,
+                             acknowledged_bytes);
     }
 };
 
@@ -199,7 +331,8 @@ struct TestChunkRouteFixture
             static_cast<void>(crowdb_rpc_server_listen(service.server, "127.0.0.1", 0));
             for (auto message :
                  {FBMsgType_EAllocateChunkRequest, FBMsgType_EQueryChunkRequest, FBMsgType_EAdvanceChunkWriteRequest,
-                  FBMsgType_ESealChunkRequest, FBMsgType_EDeleteChunkRequest}) {
+                  FBMsgType_ESealChunkRequest, FBMsgType_EDeleteChunkRequest, FBMsgType_EDeleteChunkRangeRequest,
+                  FBMsgType_EAppendChunkRequest}) {
                 crowdb_rpc_server_register_handler(service.server, message, TestChunkRouteService::handle, &service,
                                                    nullptr);
             }

@@ -57,6 +57,7 @@ async fn ready(store: &dyn RootCatalogStore, low: u64) -> StageRecord {
         chunk_high: 2_u64 << 56,
         chunk_low: low,
         capacity: 4096,
+        offset: 0,
         purpose: 2,
         state: StageState::Reserved,
         manifest_generation: 0,
@@ -382,17 +383,30 @@ async fn abort_releases_only_prepared_windows_and_fixed_identity_cannot_be_reall
         last = value;
     }
     store.compare_stage_async(42, 1, Some(&last), None).await.unwrap();
-    let duplicate = StageRecord {
-        id: id(999),
+    // The chunk stays claimed by the writer that created it after its stage
+    // is gone. Another writer cannot name it; the same writer can.
+    let stranger = StageRecord {
+        id: StageId {
+            operation_high: 101,
+            ..id(999)
+        },
         revision: 1,
         state: StageState::Reserved,
         packs: vec![],
-        ..last
+        ..last.clone()
     };
     assert_eq!(
-        store.compare_stage_async(42, 1, None, Some(&duplicate)).await,
+        store.compare_stage_async(42, 1, None, Some(&stranger)).await,
         Err(CtError::Unavailable)
     );
+    let again = StageRecord {
+        id: id(999),
+        ..stranger
+    };
+    store
+        .compare_stage_async(42, 1, None, Some(&again))
+        .await
+        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

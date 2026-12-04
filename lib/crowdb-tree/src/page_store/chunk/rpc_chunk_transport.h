@@ -33,20 +33,28 @@ class RpcChunkTransport final : public ChunkTransport
 
     void submit_query_chunk(ChunkId id, ChunkLayout *out, ChunkTransportCompletion completion) const override;
 
-    void submit_verify_fixed_read_fence(ChunkId id, uint32_t mirrors, ChunkIoContext context,
-                                        ChunkTransportCompletion completion) const override;
-    void submit_read_fixed_mirror(ChunkId id, uint32_t mirror, uint64_t offset, uint8_t *data, size_t length,
-                                  ChunkIoContext context, ChunkTransportCompletion completion) const override;
-    void submit_drain_fixed_chunk(ChunkId id, ChunkTransportCompletion completion) const override;
-    void submit_inspect_fixed_allocation(ChunkId id, uint64_t epoch, ChunkAllocationIdentity *out,
-                                         ChunkTransportCompletion completion) const override;
-    void submit_delete_chunk(ChunkId id, ChunkTransportCompletion completion) override;
+    void   submit_verify_fixed_read_fence(ChunkId id, uint32_t mirrors, ChunkIoContext context,
+                                          ChunkTransportCompletion completion) const override;
+    void   submit_read_fixed_mirror(ChunkId id, uint32_t mirror, uint64_t offset, uint8_t *data, size_t length,
+                                    ChunkIoContext context, ChunkTransportCompletion completion) const override;
+    void   submit_drain_fixed_chunk(ChunkId id, ChunkTransportCompletion completion) const override;
+    void   submit_inspect_fixed_allocation(ChunkId id, uint64_t epoch, ChunkAllocationIdentity *out,
+                                           ChunkTransportCompletion completion) const override;
+    void   submit_delete_chunk(ChunkId id, ChunkTransportCompletion completion) override;
+    void   submit_append_strips(ChunkId id, uint64_t bytes, ChunkTransportCompletion completion) override;
+    Status record_written(ChunkId id, uint64_t boundary) override;
+    void submit_verify_fixed_read_fence_from(ChunkId id, uint64_t from_offset, uint32_t mirrors, ChunkIoContext context,
+                                             ChunkTransportCompletion completion) const override;
+    void submit_delete_chunk_ranges(ChunkId id, std::span<const ChunkByteRange> ranges, bool *chunk_deleted,
+                                    ChunkTransportCompletion completion) override;
     void submit_advance_write(ChunkId id, uint64_t expected, uint64_t acknowledged,
                               ChunkTransportCompletion completion) override;
     void submit_seal_chunk(ChunkId id, uint64_t epoch, uint64_t acknowledged,
                            ChunkTransportCompletion completion) override;
 
     [[nodiscard]] bool valid() const;
+    // Renews the lease of an open chunk now instead of when its timer is due.
+    void renew_liveness_for_tests(ChunkId id) const;
 
   private:
     struct Impl;

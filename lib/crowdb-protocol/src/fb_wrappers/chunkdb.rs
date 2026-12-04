@@ -274,7 +274,6 @@ impl<'a> FBDeleteChunkResponseRef<'a> {
 // ── FBDeleteChunkRangeResponseRef ────────────────────────────────
 
 /// Zero-copy view over an `FBDeleteChunkRangeResponse` control buffer.
-/// This response has no `chunk` field (range delete returns no data).
 pub struct FBDeleteChunkRangeResponseRef<'a> {
     root: Option<FBDeleteChunkRangeResponse<'a>>,
 }
@@ -282,6 +281,9 @@ pub struct FBDeleteChunkRangeResponseRef<'a> {
 impl<'a> FBDeleteChunkRangeResponseRef<'a> {
     pub fn reclaimed(&self) -> bool {
         self.root.is_some_and(|r| r.reclaimed())
+    }
+    pub fn chunk(&self) -> Option<FBChunk<'a>> {
+        self.root.and_then(|r| r.chunk())
     }
     pub fn new(buf: &'a [u8]) -> Self {
         Self {

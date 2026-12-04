@@ -167,6 +167,7 @@ class TestRootCatalog : public detail::TestStageCatalog, public detail::ChunkPro
                                                .chunk_high          = next->chunk_high,
                                                .chunk_low           = next->chunk_low,
                                                .capacity            = next->capacity,
+                                               .offset              = next->offset,
                                                .manifest_generation = next->manifest_generation,
                                                .purpose             = next->purpose,
                                                .state               = next->state,

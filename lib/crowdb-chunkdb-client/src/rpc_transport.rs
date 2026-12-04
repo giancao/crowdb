@@ -582,12 +582,17 @@ impl ChunkdbRpcTransport {
         let conn = self.conn_for(rpc_endpoint)?;
         let mut builder = FlatBufferBuilder::new();
         let chunk_id_off = req.chunk_id.as_ref().map(|id| FBInt128::new(id.high, id.low));
+        let ranges: Vec<_> = req
+            .ranges
+            .iter()
+            .map(|range| crowdb_protocol::chunkdb_fb::FBChunkRange::new(range.offset, range.size))
+            .collect();
+        let ranges = builder.create_vector(&ranges);
         let args = FBDeleteChunkRangeRequestArgs {
             id: req_id,
             rpc_create_nano: 0,
             chunk_id: chunk_id_off.as_ref(),
-            chunk_offset: req.chunk_offset,
-            chunk_size: req.chunk_size,
+            ranges: Some(ranges),
             expected_modify_ts: req.expected_modify_ts,
         };
         let fb_req = FBDeleteChunkRangeRequest::create(&mut builder, &args);
@@ -604,6 +609,7 @@ impl ChunkdbRpcTransport {
         check_ret_code(r.ret_code(), r.error_msg())?;
         Ok(DeleteChunkRangeResponse {
             reclaimed: r.reclaimed(),
+            chunk: r.chunk().map(|fb_chunk| parse_fb_chunk(&fb_chunk)).transpose()?,
         })
     }
 

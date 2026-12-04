@@ -38,16 +38,15 @@ pub async fn reclaim_location(allocator: &dyn ChunkAllocator, location: &Locatio
             Err(error) => Err(error),
         };
     }
-    let request = DeleteChunkRangeRequest {
-        chunk_id: Some(chunk_id),
-        chunk_offset: u32::try_from(location.offset)
+    // ChunkDB qualifies the current immutable chunk identity and logical
+    // extent, then conditions retirement on its own atomic layout read.
+    let request = DeleteChunkRangeRequest::one(
+        chunk_id,
+        u32::try_from(location.offset)
             .map_err(|_| IoError::MetadataConflict("range offset exceeds protocol".into()))?,
-        chunk_size: u32::try_from(location.length)
+        u32::try_from(location.length)
             .map_err(|_| IoError::MetadataConflict("range length exceeds protocol".into()))?,
-        // ChunkDB qualifies the current immutable chunk identity and logical
-        // extent, then conditions retirement on its own atomic layout read.
-        expected_modify_ts: 0,
-    };
+    );
     match allocator.delete_chunk_range(request).await {
         Ok(_) | Err(IoError::ChunkNotFound(_)) => Ok(ReclaimOutcome::Accepted),
         Err(IoError::Unsupported(_) | IoError::MetadataConflict(_)) => Ok(ReclaimOutcome::Deferred),

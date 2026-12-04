@@ -89,16 +89,18 @@ TEST(TreeCoreChunkWriteback, ColdUncommittedPacksStayReadableButReopenUsesTheDur
     EXPECT_EQ(test.store->durable_wal_offset(), 4096U);
 }
 
-TEST(TreeCoreChunkWriteback, PendingAllocationSerializesCheckpointsAndCancellationKeepsNewerApply)
+TEST(TreeCoreChunkWriteback, PendingWriteSerializesCheckpointsAndCancellationKeepsNewerApply)
 {
     test_chunk::TestCoreChunk test;
     ASSERT_TRUE(test.open().ok());
     ASSERT_TRUE(test.put(1, "committed").ok());
     ASSERT_TRUE(test.tree->flush_with_persistent().ok());
     ASSERT_TRUE(test.put(2, std::string(12000, 's')).ok());
-    auto gate                                 = std::make_shared<TestPendingAllocation>();
-    auto entered                              = gate->entered.get_future();
-    test.backend.transport->before_allocate   = [gate] { gate->wait(); };
+    auto gate    = std::make_shared<TestPendingAllocation>();
+    auto entered = gate->entered.get_future();
+    // The batch goes behind the first checkpoint's in the open chunk, so it
+    // allocates nothing; its mirror write is what stays pending.
+    test.backend.transport->before_write      = [gate] { gate->wait(); };
     auto                                *core = TreeCoreAccess::get(*test.tree);
     std::shared_ptr<CheckpointOperation> writeback;
     ASSERT_TRUE(core->prepare_writeback(&writeback).ok());
@@ -131,8 +133,8 @@ TEST(TreeCoreChunkWriteback, PendingAllocationSerializesCheckpointsAndCancellati
     EXPECT_EQ(test.backend.catalog->commit_calls, 2U);
     EXPECT_EQ(test.tree->durable_coverage(), 3U);
     writeback.reset();
-    test.backend.transport->before_allocate = {};
-    const auto committed                    = test.tree->flush_with_persistent();
+    test.backend.transport->before_write = {};
+    const auto committed                 = test.tree->flush_with_persistent();
     ASSERT_TRUE(committed.ok()) << committed.to_string();
     EXPECT_EQ(test.tree->durable_coverage(), 3U);
     test.tree.reset();

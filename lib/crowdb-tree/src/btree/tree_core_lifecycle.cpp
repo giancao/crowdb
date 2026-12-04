@@ -127,6 +127,17 @@ void TreeCore::State::retirements_drained(void *context, Status /*status*/) noex
 {
     auto &self = *static_cast<State *>(context);
     if (self.chunk) {
+        // The page store seals what its writer left open.
+        self.chunk->submit_close_writer({.context = &self, .complete_fn = &State::writer_closed});
+        return;
+    }
+    writer_closed(context, Status::Ok());
+}
+
+void TreeCore::State::writer_closed(void *context, Status /*status*/) noexcept
+{
+    auto &self = *static_cast<State *>(context);
+    if (self.chunk) {
         self.chunk->close_writer();
     }
     self.publisher->reclaim();

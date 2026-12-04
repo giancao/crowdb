@@ -155,6 +155,10 @@ void RpcChunkTransport::submit_write_fixed_mirror(ChunkId id, uint32_t mirror, u
         completion.complete(Status::unavailable("tree chunk liveness authority has self-fenced"));
         return;
     }
+    if (chunk.replaced) {
+        completion.complete(Status::unavailable("tree chunk layout was replaced under its writer"));
+        return;
+    }
     impl_->submit_write(std::move(chunk), mirror, offset, data, length, std::move(completion), context);
 }
 } // namespace crowdb::tree::detail

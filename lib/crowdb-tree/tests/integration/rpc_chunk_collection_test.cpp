@@ -58,9 +58,15 @@ struct TestChunkCollectionService
             builder.Finish(CreateFBQueryChunkResponse(builder, id, 0, FBChunkdbRetCode_Success, 0, 0, 0, chunk, 0));
             response = FBMsgType_EQueryChunkResponse;
         }
-        else if (message == FBMsgType_EDeleteChunkRequest) {
-            ASSERT_TRUE(verifier.VerifyBuffer<FBDeleteChunkRequest>(nullptr));
-            EXPECT_TRUE(flatbuffers::GetRoot<FBDeleteChunkRequest>(control)->fence_missing());
+        else if (message == FBMsgType_EDeleteChunkRangeRequest) {
+            // The stage's range is all the chunk holds: marking it deleted
+            // leaves the chunk without a strip, and ChunkDB deletes it.
+            ASSERT_TRUE(verifier.VerifyBuffer<FBDeleteChunkRangeRequest>(nullptr));
+            const auto *ranges = flatbuffers::GetRoot<FBDeleteChunkRangeRequest>(control)->ranges();
+            ASSERT_NE(ranges, nullptr);
+            ASSERT_EQ(ranges->size(), 1U);
+            EXPECT_EQ(ranges->Get(0)->offset(), 0U);
+            EXPECT_EQ(ranges->Get(0)->size(), 4096U);
             ++deletes;
             if (!deleted.exchange(true)) {
                 ++physical_deletes;
@@ -68,8 +74,11 @@ struct TestChunkCollectionService
             if (lose_delete.exchange(false)) {
                 return;
             }
-            builder.Finish(CreateFBDeleteChunkResponse(builder, id, 0, FBChunkdbRetCode_NotFound));
-            response = FBMsgType_EDeleteChunkResponse;
+            const auto chunk = CreateFBChunk(builder, &chunk_id, 2, FBChunkState_Deleted, 123, 0, 0, 0, 0,
+                                             FBChunkType_BtreePage, epoch.load(), 0);
+            builder.Finish(
+                CreateFBDeleteChunkRangeResponse(builder, id, 0, FBChunkdbRetCode_Success, 0, 0, 0, false, chunk));
+            response = FBMsgType_EDeleteChunkRangeResponse;
         }
         else {
             namespace dio = crowdb::diskio::proto;
@@ -99,7 +108,7 @@ class RpcChunkCollection : public ::testing::Test
     {
         service.server = fixture.services[0].server;
         for (const auto message :
-             {crowdb::rpc::proto::FBMsgType_EQueryChunkRequest, crowdb::rpc::proto::FBMsgType_EDeleteChunkRequest,
+             {crowdb::rpc::proto::FBMsgType_EQueryChunkRequest, crowdb::rpc::proto::FBMsgType_EDeleteChunkRangeRequest,
               crowdb::rpc::proto::FBMsgType_EDiskWriteRequest}) {
             crowdb_rpc_server_register_handler(service.server, message, TestChunkCollectionService::handle, &service,
                                                nullptr);
@@ -160,7 +169,7 @@ TEST_F(RpcChunkCollection, PhysicalReceiptCountsRoundedSegmentsAcrossAllMirrors)
     EXPECT_NE(receipt.physical_bytes, catalog->record->capacity);
 }
 
-TEST_F(RpcChunkCollection, LostDeleteReplyAndDurableDeletingNotFoundConverge)
+TEST_F(RpcChunkCollection, ALostRangeDeletionReplyConvergesOnTheNextPass)
 {
     test_chunk::TestPhysicalHost host;
     service.lose_delete.store(true);
@@ -200,7 +209,7 @@ TEST_F(RpcChunkCollection, ANewPhysicalOwnerCannotBeDeletedByAnOldStage)
     EXPECT_EQ(catalog->record->state, ChunkStageState::Deleting);
 }
 
-TEST_F(RpcChunkCollection, PhysicalAllocationRemainsCountedUntilActualDeleteAcknowledgement)
+TEST_F(RpcChunkCollection, PhysicalAllocationRemainsCountedUntilTheChunkIsSeenGone)
 {
     test_chunk::TestPhysicalHost           host;
     std::shared_ptr<ChunkPhysicalRegistry> registry;

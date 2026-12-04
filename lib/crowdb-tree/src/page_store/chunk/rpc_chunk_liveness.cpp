@@ -108,36 +108,7 @@ void RpcChunkTransport::Impl::renew_due_liveness() const
             now + (kLivenessSelfFenceMs - kLivenessRenewalMs) < chunk.self_fence_deadline_ms) {
             continue;
         }
-        const uint64_t                 request_id = next_request_id();
-        const FBInt128                 id(chunk.layout.chunk_id.high, chunk.layout.chunk_id.low);
-        flatbuffers::FlatBufferBuilder builder;
-        builder.Finish(crowdb::chunkdb::proto::CreateFBAdvanceChunkWriteRequest(
-            builder, request_id, monotonic_nanos(), &id, chunk.owner_epoch, chunk.modify_ts,
-            chunk.layout.acknowledged_bytes, std::numeric_limits<uint32_t>::max(), options.writer_lease_ms));
-        submit_chunkdb<crowdb::chunkdb::proto::FBAdvanceChunkWriteResponse>(
-            chunk.layout.chunk_id, request_id, crowdb::rpc::proto::FBMsgType_EAdvanceChunkWriteRequest,
-            {builder.GetBufferPointer(), builder.GetSize()}, {},
-            [owner = shared_from_this(), chunk](Status status, RpcResult result) {
-                try {
-                    const auto *response =
-                        status.ok()
-                            ? verified_response<crowdb::chunkdb::proto::FBAdvanceChunkWriteResponse>(result.control)
-                            : nullptr;
-                    RemoteChunk renewed;
-                    if (response != nullptr && chunkdb_status(response->ret_code(), response->error_msg()).ok() &&
-                        parse_chunk(response->chunk(), &renewed).ok()) {
-                        renewed.self_fence_deadline_ms = monotonic_millis() + kLivenessSelfFenceMs;
-                        owner->cache(std::move(renewed));
-                    }
-                    else {
-                        owner->fence_liveness(chunk);
-                    }
-                }
-                catch (...) {
-                    CRB_LOG_ERROR(
-                        "Chunk liveness response could not update its cache; existing fence deadline remains active");
-                }
-            });
+        renew_liveness(chunk.layout.chunk_id);
     }
 }
 } // namespace crowdb::tree::detail

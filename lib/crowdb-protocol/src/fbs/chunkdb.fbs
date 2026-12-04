@@ -431,12 +431,19 @@ table FBDeleteChunkResponse {
 
 // ── DeleteChunkRange ─────────────────────────────────────────────
 
+// One byte range of a chunk: [offset, offset + size).
+struct FBChunkRange {
+    offset:uint32;
+    size:uint32;
+}
+
 table FBDeleteChunkRangeRequest {
     id:uint64;
     rpc_create_nano:uint64;
     chunk_id:crowdb.rpc.proto.FBInt128;
-    chunk_offset:uint32;
-    chunk_size:uint32;
+    // Ranges of this one chunk. They are validated together and cleared by
+    // one metadata mutation; one invalid range rejects them all.
+    ranges:[FBChunkRange];
     // Zero lets ChunkDB qualify and atomically fence the current layout.
     expected_modify_ts:uint64;
 }
@@ -449,6 +456,9 @@ table FBDeleteChunkRangeResponse {
     range_start:uint32;
     range_end:uint32;
     reclaimed:bool = false;
+    // The chunk record after the call. A writer that still appends to the
+    // chunk takes its next modify_ts from here.
+    chunk:FBChunk;
 }
 
 // ── Replacement Allocation + Fenced Range Swap ─────────────────

@@ -32,6 +32,14 @@ class TestFixedTransport final : public ChunkTransport
     bool                                          unknown_delete      = false;
     bool                                          physically_deleted  = false;
     size_t                                        deletions           = 0;
+    // Range deletions: how many were asked for, the ranges of the last one,
+    // and whether marking them leaves the chunk with a strip.
+    size_t                                        range_deletions = 0;
+    std::vector<ChunkByteRange>                   last_ranges;
+    bool                                          ranges_leave_chunk = false;
+    bool                                          fail_range_delete  = false;
+    std::function<void()>                         before_range_delete;
+    std::function<bool(ChunkTransportCompletion)> after_range_delete_async;
 
     [[nodiscard]] Status drain_fixed_chunk(ChunkId /*unused*/) const override
     {
@@ -71,6 +79,33 @@ class TestFixedTransport final : public ChunkTransport
         ++deletions;
         physically_deleted = true;
         return unknown_delete ? Status::unavailable() : Status::Ok();
+    }
+
+    Status delete_chunk_ranges(ChunkId /*id*/, std::span<const ChunkByteRange> ranges, bool *chunk_deleted) override
+    {
+        ++range_deletions;
+        last_ranges.assign(ranges.begin(), ranges.end());
+        if (before_range_delete) {
+            before_range_delete();
+        }
+        if (fail_range_delete) {
+            return Status::unavailable();
+        }
+        physically_deleted = physically_deleted || !ranges_leave_chunk;
+        if (chunk_deleted != nullptr) {
+            *chunk_deleted = !ranges_leave_chunk;
+        }
+        return unknown_delete ? Status::unavailable() : Status::Ok();
+    }
+
+    void submit_delete_chunk_ranges(ChunkId chunk, std::span<const ChunkByteRange> ranges, bool *chunk_deleted,
+                                    ChunkTransportCompletion complete) override
+    {
+        auto status = delete_chunk_ranges(chunk, ranges, chunk_deleted);
+        if (status.ok() && after_range_delete_async && after_range_delete_async(complete)) {
+            return;
+        }
+        complete.complete(std::move(status));
     }
 
     bool fixed_staging_supported() const noexcept override
@@ -135,6 +170,16 @@ class TestFixedTransport final : public ChunkTransport
     Status seal_chunk(ChunkId id, uint64_t epoch, uint64_t bytes) override
     {
         return memory.seal_chunk(id, epoch, bytes);
+    }
+
+    Status append_strips(ChunkId id, uint64_t bytes) override
+    {
+        return memory.append_strips(id, bytes);
+    }
+
+    Status record_written(ChunkId id, uint64_t boundary) override
+    {
+        return memory.record_written(id, boundary);
     }
 };
 } // namespace crowdb::tree::detail

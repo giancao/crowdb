@@ -13,7 +13,8 @@ Status validate_stage_record(const ChunkStageRecord &record)
     using State = ChunkStageState;
     if (record.tree_id == 0 || record.id.owner_epoch == 0 ||
         (record.id.operation_high == 0 && record.id.operation_low == 0) || record.revision == 0 ||
-        record.capacity == 0 || record.capacity > UINT32_MAX || (record.purpose != 2 && record.purpose != 3) ||
+        record.capacity == 0 || record.capacity > UINT32_MAX || record.offset % kChunkBitmapUnitBytes != 0 ||
+        record.offset > UINT32_MAX - record.capacity || (record.purpose != 2 && record.purpose != 3) ||
         record.chunk_high >> 56 != record.purpose || record.packs.size() > kMaxStagePacks ||
         record.state < State::Reserved || record.state > State::Reclaimed ||
         ((record.state == State::Reloadable || record.state == State::Referenced) && record.packs.empty()) ||
@@ -23,11 +24,12 @@ Status validate_stage_record(const ChunkStageRecord &record)
     }
     // Each member starts on a bitmap unit and owns whole units up to the next one.
     const auto purpose = static_cast<PagePurpose>(record.purpose);
-    uint64_t   end     = 0;
+    // ... and lies inside the range of the chunk that the stage owns.
+    uint64_t end = record.offset;
     for (const auto &pack : record.packs) {
         if (pack.length == 0 || pack.length > kMaxChunkPackBytes || pack.offset % kChunkBitmapUnitBytes != 0 ||
-            pack.offset < end || pack.offset > record.capacity ||
-            chunk_allocated_length(pack.length, purpose) > record.capacity - pack.offset) {
+            pack.offset < end || pack.offset - record.offset > record.capacity ||
+            chunk_allocated_length(pack.length, purpose) > record.capacity - (pack.offset - record.offset)) {
             return Status::invalid_argument("invalid staged pack range");
         }
         end = pack.offset + chunk_allocated_length(pack.length, purpose);
@@ -51,9 +53,9 @@ Status validate_stage_transition(const std::optional<ChunkStageRecord> &expected
     const auto &old   = *expected;
     const auto &value = *next;
     if (old.tree_id != value.tree_id || old.id != value.id || old.chunk_high != value.chunk_high ||
-        old.chunk_low != value.chunk_low || old.capacity != value.capacity || old.purpose != value.purpose ||
-        old.revision == UINT64_MAX || value.revision != old.revision + 1 || value.packs.size() < old.packs.size() ||
-        !std::equal(old.packs.begin(), old.packs.end(), value.packs.begin()) ||
+        old.chunk_low != value.chunk_low || old.capacity != value.capacity || old.offset != value.offset ||
+        old.purpose != value.purpose || old.revision == UINT64_MAX || value.revision != old.revision + 1 ||
+        value.packs.size() < old.packs.size() || !std::equal(old.packs.begin(), old.packs.end(), value.packs.begin()) ||
         (value.packs != old.packs && old.state != State::Reserved && old.state != State::Writing) ||
         value.manifest_generation < old.manifest_generation) {
         return Status::invalid_argument("staged transition changes immutable identity or refs");

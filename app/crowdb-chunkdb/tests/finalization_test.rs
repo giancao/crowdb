@@ -17,7 +17,7 @@ use crowdb_chunkdb::{
 };
 use crowdb_protocol::{
     chunk_task::TASK_KIND_FINALIZE_CHUNK,
-    chunkdb::rpc::{ChunkState, ChunkType, DeleteChunkRangeRequest, StripType},
+    chunkdb::rpc::{ChunkRange, ChunkState, ChunkType, DeleteChunkRangeRequest, StripType},
 };
 use std::sync::Arc;
 
@@ -348,8 +348,10 @@ async fn finalizer_keeps_a_retired_range_cleared_while_recovering_later_writes()
         .handler
         .delete_chunk_range(&DeleteChunkRangeRequest {
             chunk_id: Some(id),
-            chunk_offset: 0,
-            chunk_size: 1000,
+            ranges: vec![ChunkRange {
+                offset: 0,
+                size: 1000,
+            }],
             expected_modify_ts: 0,
         })
         .await

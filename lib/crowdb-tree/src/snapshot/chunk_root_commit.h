@@ -77,6 +77,7 @@ class ChunkRootCommit : public std::enable_shared_from_this<ChunkRootCommit>
         Summaries,
         Dependencies,
         Checksum,
+        Confirm,
         Begin,
         Prepare,
         Commit,
@@ -106,6 +107,7 @@ class ChunkRootCommit : public std::enable_shared_from_this<ChunkRootCommit>
     Status write_index(std::span<const DurableCapturedFrame *const> frames,
                        std::shared_ptr<const ChunkPageBlock>       *page_block);
     Status checksum();
+    Status confirm();
     Status dependencies();
     Status begin();
     Status prepare();

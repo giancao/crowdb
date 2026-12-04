@@ -81,6 +81,7 @@ try {
     domain->catalog           = catalog_;
     domain->transport         = transport_;
     domain->physical_registry = physical_registry_;
+    domain->append            = std::allocate_shared<ChunkAppendTargets>(MetadataAllocator<ChunkAppendTargets>(budget));
     *out                      = std::move(domain);
     return Status::Ok();
 }

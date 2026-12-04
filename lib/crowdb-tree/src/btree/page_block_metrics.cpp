@@ -22,6 +22,21 @@ void PageBlockMetricExtent::activate(const std::shared_ptr<TreeResourceMetrics> 
     }
 }
 
+void PageBlockMetricExtent::resize(uint64_t capacity) noexcept
+{
+    if (!allocated_.load(std::memory_order_acquire) || capacity == capacity_) {
+        return;
+    }
+    if (const auto metrics = metrics_.lock()) {
+        const bool changed = capacity > capacity_
+                               ? metrics->add(TreeResourceMetric::AllocatedPageBlockBytes, capacity - capacity_)
+                               : metrics->remove(TreeResourceMetric::AllocatedPageBlockBytes, capacity_ - capacity);
+        assert(changed);
+        (void)changed;
+    }
+    capacity_ = capacity;
+}
+
 void PageBlockMetricExtent::mark_deleted() noexcept
 {
     if (allocated_.exchange(false, std::memory_order_acq_rel)) {

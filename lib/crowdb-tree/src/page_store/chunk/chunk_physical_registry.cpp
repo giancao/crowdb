@@ -145,10 +145,8 @@ void ChunkPhysicalRegistry::State::apply(Request &request)
                                                                  request.stage, request.chunk);
             found      = packs.emplace(identity, std::move(owner)).first;
         }
-        if (found->second->stage != request.stage) {
-            request.status = Status::corruption("physical Chunk identity already belongs to another stage");
-            return;
-        }
+        // The key is the chunk and its writer's epoch. That writer puts its
+        // stages into the chunk one after another; they share this entry.
         request.pack = found->second;
         return;
     }
@@ -159,7 +157,7 @@ void ChunkPhysicalRegistry::State::apply(Request &request)
         return;
     }
     auto &pack = *found->second;
-    if (pack.stage != request.stage || (request.pack && request.pack != found->second)) {
+    if (request.pack && request.pack != found->second) {
         request.status = Status::corruption("physical receipt stage incarnation changed");
         return;
     }
@@ -172,9 +170,7 @@ void ChunkPhysicalRegistry::State::apply(Request &request)
     if (request.receipt) {
         const auto &receipt = *request.receipt;
         if (receipt.chunk != pack.chunk || receipt.owner_epoch != pack.stage.owner_epoch || receipt.created_ms == 0 ||
-            receipt.physical_bytes == 0 ||
-            (pack.receipt && (pack.receipt->created_ms != receipt.created_ms ||
-                              pack.receipt->physical_bytes != receipt.physical_bytes))) {
+            receipt.physical_bytes == 0 || (pack.receipt && pack.receipt->created_ms != receipt.created_ms)) {
             request.status = Status::corruption("physical allocation receipt differs from its registered incarnation");
             return;
         }
@@ -183,6 +179,12 @@ void ChunkPhysicalRegistry::State::apply(Request &request)
         if (!pack.receipt && request.receipt) {
             pack.receipt = request.receipt;
             pack.physical.activate(page_block_metrics, request.receipt->physical_bytes);
+        }
+        else if (request.receipt) {
+            // The same allocation with another size: its writer appended
+            // strips, or ChunkDB reclaimed strips that range deletions emptied.
+            pack.receipt = request.receipt;
+            pack.physical.resize(request.receipt->physical_bytes);
         }
     }
     else {

@@ -4,8 +4,8 @@
 use crowdb_chunkdb_client::{ChunkdbClient, ChunkdbClientError, ChunkdbRpcTransport};
 use crowdb_paxos_kv_client::{GetOutcome, ReadMode, ServiceRegistryClient};
 use crowdb_protocol::chunkdb::rpc::{
-    AllocateChunkRequest, Chunk, ChunkState, ChunkType, DeleteChunkRangeRequest, DeleteChunkRequest,
-    QueryChunkRequest, SealChunkRequest, Strip, StripType,
+    AllocateChunkRequest, Chunk, ChunkRange, ChunkState, ChunkType, DeleteChunkRangeRequest,
+    DeleteChunkRequest, QueryChunkRequest, SealChunkRequest, Strip, StripType,
 };
 use crowdb_protocol::key::{BinaryKey, FreeBlockKey};
 use std::sync::Arc;
@@ -85,14 +85,13 @@ async fn allocate_seal_delete_preserves_physical_placement_and_free_facts() {
 async fn verify_deleted_notification(client: &ChunkdbClient, deleted: &Chunk) {
     let request = DeleteChunkRangeRequest {
         chunk_id: deleted.id,
-        chunk_offset: 0,
-        chunk_size: 1,
+        ranges: vec![ChunkRange { offset: 0, size: 1 }],
         expected_modify_ts: deleted.modify_ts,
     };
     assert!(matches!(
         client
             .delete_chunk_range(DeleteChunkRangeRequest {
-                chunk_size: 0,
+                ranges: vec![ChunkRange { offset: 0, size: 0 }],
                 ..request.clone()
             })
             .await,
@@ -160,8 +159,10 @@ async fn verify_range_notification(client: &ChunkdbClient) {
         client
             .delete_chunk_range(DeleteChunkRangeRequest {
                 chunk_id: Some(id),
-                chunk_offset: 134,
-                chunk_size: 234,
+                ranges: vec![ChunkRange {
+                    offset: 134,
+                    size: 234,
+                }],
                 expected_modify_ts: sealed.modify_ts,
             })
             .await,
@@ -170,8 +171,10 @@ async fn verify_range_notification(client: &ChunkdbClient) {
     assert_eq!(query().await, sealed);
     let request = DeleteChunkRangeRequest {
         chunk_id: Some(id),
-        chunk_offset: unit,
-        chunk_size: 234,
+        ranges: vec![ChunkRange {
+            offset: unit,
+            size: 234,
+        }],
         expected_modify_ts: sealed.modify_ts,
     };
     // Other units of the chunk stay valid: the strip is not reclaimed.
@@ -188,6 +191,27 @@ async fn verify_range_notification(client: &ChunkdbClient) {
     // Repeating the notification finds the units already clear and is a no-op.
     assert!(!client.delete_chunk_range(request).await.unwrap().reclaimed);
     assert_eq!(query().await, retired_range);
+    // Two ranges of the chunk travel in one request and are cleared by one
+    // mutation; the reply carries the record that mutation left. They empty
+    // the last strip, so the same mutation deletes the chunk.
+    let reply = client
+        .delete_chunk_range(DeleteChunkRangeRequest {
+            chunk_id: Some(id),
+            ranges: vec![
+                ChunkRange { offset: 0, size: 1 },
+                ChunkRange {
+                    offset: 0,
+                    size: unit,
+                },
+            ],
+            expected_modify_ts: retired_range.modify_ts,
+        })
+        .await
+        .unwrap();
+    let emptied = query().await;
+    assert_eq!(emptied.modify_ts, retired_range.modify_ts + 1);
+    assert_eq!(emptied.state, ChunkState::Deleted as i32);
+    assert_eq!(reply.chunk, Some(emptied));
     let retired = client
         .delete_chunk(DeleteChunkRequest { chunk_id: Some(id) })
         .await

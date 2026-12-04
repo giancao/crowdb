@@ -186,6 +186,8 @@ Status ChunkRootCommit::advance()
         return dependencies();
     case Stage::Checksum:
         return checksum();
+    case Stage::Confirm:
+        return confirm();
     case Stage::Begin:
         return begin();
     case Stage::Prepare:

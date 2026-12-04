@@ -24,6 +24,9 @@ struct PageChunkStoreDomain
     std::shared_ptr<detail::RootCatalog>    catalog;
     std::shared_ptr<detail::ChunkTransport> transport;
     std::shared_ptr<ChunkPhysicalRegistry>  physical_registry;
+    // The chunks this writer keeps open and appends its batches to. Without
+    // it every batch allocates, fills and seals a chunk of its own.
+    std::shared_ptr<detail::ChunkAppendTargets> append;
 
     [[nodiscard]] bool supported() const noexcept;
 };
@@ -84,4 +87,16 @@ Status read_chunk_page_block(const ChunkPageBlock &page_block, std::span<uint8_t
                              const std::shared_ptr<AllocationBudget> &budget);
 Status write_chunk_page_block(ChunkPageBlock &page_block, std::span<const uint8_t> input,
                               const std::shared_ptr<AllocationBudget> &budget);
+
+// Brings ChunkDB's cursor of every chunk the writer of `domain` wrote into up
+// to what it wrote, with one advance per chunk for all the batches since the
+// last one. A root is published only after this, so every position a
+// committed root lists lies below a cursor ChunkDB has persisted.
+Status confirm_chunk_writes(const PageChunkStoreDomain &domain);
+void   submit_confirm_chunk_writes(const std::shared_ptr<const PageChunkStoreDomain> &domain,
+                                   const std::shared_ptr<AllocationBudget> &budget, AsyncCompletion complete);
+// Seals the chunks the writer keeps open where their writing stopped, and
+// deletes one nothing was written into. A chunk this fails for is left to
+// ChunkDB's finalizer, so the completion always reports Ok.
+void submit_close_chunk_writes(const std::shared_ptr<const PageChunkStoreDomain> &domain, AsyncCompletion complete);
 } // namespace crowdb::tree

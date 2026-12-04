@@ -12,9 +12,11 @@ struct RpcChunkTransport::Impl::AsyncFence : std::enable_shared_from_this<AsyncF
     ChunkIoContext              context;
     uint32_t                    mirrors = 0;
     bool                        drain   = false;
-    std::atomic<size_t>         remaining{1};
-    std::atomic<bool>           failed{false};
-    Status                      failure;
+    // Strips that start below it are left out: they were fenced before.
+    uint64_t            from_offset = 0;
+    std::atomic<size_t> remaining{1};
+    std::atomic<bool>   failed{false};
+    Status              failure;
 
     void completed(Status status)
     {
@@ -108,6 +110,9 @@ struct RpcChunkTransport::Impl::AsyncFence : std::enable_shared_from_this<AsyncF
         try {
             if (status.ok()) {
                 for (const auto &strip : remote.strips) {
+                    if (strip.chunk_offset < from_offset) {
+                        continue;
+                    }
                     const auto count = drain ? strip.mirrors.size() : mirrors;
                     if (count > strip.mirrors.size()) {
                         status = Status::invalid_argument("Chunk fence mirror count exceeds layout");
@@ -131,16 +136,24 @@ struct RpcChunkTransport::Impl::AsyncFence : std::enable_shared_from_this<AsyncF
 
 void RpcChunkTransport::submit_verify_fixed_read_fence(ChunkId id, uint32_t mirrors, ChunkIoContext context,
                                                        ChunkTransportCompletion completion) const
+{
+    submit_verify_fixed_read_fence_from(id, 0, mirrors, context, std::move(completion));
+}
+
+void RpcChunkTransport::submit_verify_fixed_read_fence_from(ChunkId id, uint64_t from_offset, uint32_t mirrors,
+                                                            ChunkIoContext           context,
+                                                            ChunkTransportCompletion completion) const
 try {
     if (context.created_ms == 0 || mirrors == 0 || mirrors > kMaxMirrorCopies) {
         completion.complete(Status::invalid_argument());
         return;
     }
-    auto state        = reserved_shared<Impl::AsyncFence>(completion.allocations);
-    state->owner      = impl_;
-    state->completion = completion;
-    state->context    = context;
-    state->mirrors    = mirrors;
+    auto state         = reserved_shared<Impl::AsyncFence>(completion.allocations);
+    state->owner       = impl_;
+    state->completion  = completion;
+    state->context     = context;
+    state->mirrors     = mirrors;
+    state->from_offset = from_offset;
     Impl::RemoteChunk remote;
     if (impl_->cached_valid(id, &remote)) {
         state->loaded(Status::Ok(), std::move(remote));

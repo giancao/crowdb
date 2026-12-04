@@ -1040,22 +1040,40 @@ impl ChunkdbRpcService {
                 );
                 return;
             };
+            // One more than the limit is enough for the handler to reject the
+            // request without copying an oversized vector.
+            let ranges = fb_req.ranges().map_or_else(Vec::new, |ranges| {
+                ranges
+                    .iter()
+                    .take(crowdb_protocol::chunkdb::rpc::MAX_DELETE_CHUNK_RANGES + 1)
+                    .map(|range| crowdb_protocol::chunkdb::rpc::ChunkRange {
+                        offset: range.offset(),
+                        size: range.size(),
+                    })
+                    .collect()
+            });
             let result = handler
                 .delete_chunk_range(&crowdb_protocol::chunkdb::rpc::DeleteChunkRangeRequest {
                     chunk_id: Some(chunk_id),
-                    chunk_offset: fb_req.chunk_offset(),
-                    chunk_size: fb_req.chunk_size(),
+                    ranges,
                     expected_modify_ts: fb_req.expected_modify_ts(),
                 })
                 .await;
-            let (code, message, range_start, range_end, reclaimed) = match result {
+            let (code, message, range_start, range_end, reclaimed, chunk) = match result {
                 Ok(result) => {
                     request.mark_success();
-                    (FBChunkdbRetCode::Success, None, 0, 0, result.reclaimed)
+                    (
+                        FBChunkdbRetCode::Success,
+                        None,
+                        0,
+                        0,
+                        result.reclaimed,
+                        result.chunk,
+                    )
                 }
                 Err(error) => {
                     let (code, message, start, end) = map_error(&error);
-                    (code, Some(message), start, end, false)
+                    (code, Some(message), start, end, false, None)
                 }
             };
             let ctrl = build_delete_range_response(
@@ -1066,6 +1084,7 @@ impl ChunkdbRpcService {
                 range_start,
                 range_end,
                 reclaimed,
+                chunk.as_ref(),
             );
             submit_fb_response(
                 &server,

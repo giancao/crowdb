@@ -16,6 +16,8 @@ struct RpcChunkTransport::Impl::AsyncRead : std::enable_shared_from_this<AsyncRe
     size_t                      consumed = 0;
     ChunkIoContext              context;
     ChunkTransportCompletion    completion;
+    // The layout came from the cache and may be older than the cursor.
+    bool from_cache = false;
 
     void finish(Status status)
     {
@@ -30,7 +32,18 @@ struct RpcChunkTransport::Impl::AsyncRead : std::enable_shared_from_this<AsyncRe
             return;
         }
         chunk = std::move(remote);
-        if (offset > chunk.layout.acknowledged_bytes || length > chunk.layout.acknowledged_bytes - offset) {
+        // A chunk need not be sealed to be read: the valid length is the
+        // persisted cursor, or what this process wrote into its own chunk.
+        const auto readable = chunk.readable_bytes();
+        if (offset > readable || length > readable - offset) {
+            if (std::exchange(from_cache, false)) {
+                // The writer may have advanced the cursor since the cached look.
+                owner->submit_query_remote(chunk.layout.chunk_id, completion.allocations,
+                                           [self = shared_from_this()](Status status, RemoteChunk fresh) {
+                                               self->loaded(std::move(status), std::move(fresh));
+                                           });
+                return;
+            }
             finish(Status::unavailable("tree chunk RPC read exceeds acknowledged cursor"));
             return;
         }
@@ -137,6 +150,7 @@ try {
     state->completion = completion;
     Impl::RemoteChunk remote;
     if (impl_->cached_valid(id, &remote)) {
+        state->from_cache = true;
         state->loaded(Status::Ok(), std::move(remote));
     }
     else {

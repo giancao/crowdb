@@ -14,7 +14,7 @@ namespace crowdb::tree::detail
 {
 inline constexpr size_t   kMaxStagePacks = 1024;
 inline constexpr uint32_t kMaxStageScan  = 64;
-inline constexpr size_t   kMaxStageBytes = 100 + (16 * kMaxStagePacks);
+inline constexpr size_t   kMaxStageBytes = 108 + (16 * kMaxStagePacks);
 
 struct ChunkStageId
 {
@@ -35,12 +35,15 @@ struct ChunkStagePack
 
 struct ChunkStageRecord
 {
-    uint64_t                                                       tree_id = 0;
-    ChunkStageId                                                   id;
-    uint64_t                                                       revision            = 0;
-    uint64_t                                                       chunk_high          = 0;
-    uint64_t                                                       chunk_low           = 0;
-    uint64_t                                                       capacity            = 0;
+    uint64_t     tree_id = 0;
+    ChunkStageId id;
+    uint64_t     revision   = 0;
+    uint64_t     chunk_high = 0;
+    uint64_t     chunk_low  = 0;
+    uint64_t     capacity   = 0;
+    // The stage owns `[offset, offset + capacity)` of its chunk. A chunk that
+    // several stages write one after another gives each its own range.
+    uint64_t                                                       offset              = 0;
     uint64_t                                                       manifest_generation = 0;
     uint32_t                                                       purpose             = 0;
     ChunkStageState                                                state               = ChunkStageState::Reserved;

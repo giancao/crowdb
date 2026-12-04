@@ -12,6 +12,37 @@
 
 namespace crowdb::tree::detail
 {
+uint64_t MemoryChunkTransport::Chunk::written_units() const noexcept
+{
+    return (layout.acknowledged_bytes + kChunkBitmapUnitBytes - 1) / kChunkBitmapUnitBytes;
+}
+
+uint64_t MemoryChunkTransport::Chunk::live_units() const noexcept
+{
+    const auto gone =
+        static_cast<uint64_t>(std::count_if(cleared.begin(), cleared.end(), [](uint8_t unit) { return unit != 0; }));
+    return written_units() - std::min(written_units(), gone);
+}
+
+void MemoryChunkTransport::Chunk::delete_when_empty()
+{
+    if (!layout.sealed || written_units() == 0 || live_units() != 0) {
+        return;
+    }
+    deleted                 = true;
+    layout.logical_capacity = 0;
+    for (auto &mirror : mirrors) {
+        mirror = {};
+    }
+}
+
+const MemoryChunkTransport::Chunk *MemoryChunkTransport::find(const Chunks &chunks, ChunkId chunk_id) const noexcept
+{
+    const auto found = std::find_if(chunks.begin(), chunks.end(),
+                                    [chunk_id](const Chunk &chunk) { return chunk.layout.chunk_id == chunk_id; });
+    return found == chunks.end() ? nullptr : &*found;
+}
+
 template <typename Mutation> Status MemoryChunkTransport::mutate(ChunkId chunk_id, Mutation mutation)
 {
     if (unavailable_.load(std::memory_order_acquire)) {
@@ -55,7 +86,10 @@ Status MemoryChunkTransport::allocate_mirror_chunk(uint64_t logical_capacity, ui
         next->push_back({
             .layout      = {.chunk_id = allocated, .logical_capacity = logical_capacity},
             .owner_epoch = owner_epoch,
-            .mirrors     = {}
+            .mirrors     = {},
+            .cleared     = {},
+            .deleted     = false,
+            .written     = 0
         });
         if (chunks_.compare_exchange_weak(current, next, std::memory_order_release, std::memory_order_acquire)) {
             *chunk_id = allocated;
@@ -72,6 +106,9 @@ Status MemoryChunkTransport::write_mirror(ChunkId chunk_id, uint32_t mirror_inde
         return Status::invalid_argument("chunk mirror write arguments are invalid");
     }
     return mutate(chunk_id, [mirror_index, offset, data, length](Chunk &chunk) {
+        if (chunk.deleted) {
+            return Status::unavailable("chunk is deleted");
+        }
         if (chunk.layout.sealed) {
             return Status::invalid_argument("sealed chunk cannot be written");
         }
@@ -93,8 +130,20 @@ Status MemoryChunkTransport::write_mirror(ChunkId chunk_id, uint32_t mirror_inde
 Status MemoryChunkTransport::advance_write(ChunkId chunk_id, uint64_t expected_bytes, uint64_t acknowledged_bytes)
 {
     return mutate(chunk_id, [expected_bytes, acknowledged_bytes](Chunk &chunk) {
-        if (chunk.layout.sealed || chunk.layout.acknowledged_bytes != expected_bytes ||
-            acknowledged_bytes < expected_bytes || acknowledged_bytes > chunk.layout.logical_capacity) {
+        if (chunk.deleted) {
+            return Status::unavailable("chunk is deleted");
+        }
+        if (acknowledged_bytes < expected_bytes) {
+            return Status::invalid_argument("chunk acknowledged cursor is invalid");
+        }
+        // Already there, by an earlier advance or by the seal.
+        if (chunk.layout.acknowledged_bytes >= acknowledged_bytes) {
+            return Status::Ok();
+        }
+        if (chunk.layout.sealed) {
+            return Status::unavailable("chunk was sealed below the cursor asked for");
+        }
+        if (acknowledged_bytes > chunk.layout.logical_capacity) {
             return Status::invalid_argument("chunk acknowledged cursor is invalid");
         }
         chunk.layout.acknowledged_bytes = acknowledged_bytes;
@@ -117,9 +166,10 @@ Status MemoryChunkTransport::read_mirror(ChunkId chunk_id, uint32_t mirror_index
     }
     const auto found = std::find_if(chunks->begin(), chunks->end(),
                                     [chunk_id](const Chunk &chunk) { return chunk.layout.chunk_id == chunk_id; });
-    if (found == chunks->end() || offset > found->layout.acknowledged_bytes ||
-        length > found->layout.acknowledged_bytes - offset || offset > found->mirrors[mirror_index].size() ||
-        length > found->mirrors[mirror_index].size() - offset) {
+    // The writer's own record of what it wrote counts before the cursor does.
+    const uint64_t readable = found == chunks->end() ? 0 : std::max(found->layout.acknowledged_bytes, found->written);
+    if (found == chunks->end() || found->deleted || offset > readable || length > readable - offset ||
+        offset > found->mirrors[mirror_index].size() || length > found->mirrors[mirror_index].size() - offset) {
         return Status::unavailable("chunk mirror range is not acknowledged");
     }
     if (length != 0) {
@@ -145,6 +195,9 @@ Status MemoryChunkTransport::query_chunk(ChunkId chunk_id, ChunkLayout *layout) 
     if (found == chunks->end()) {
         return Status::unavailable("chunk does not exist");
     }
+    if (found->deleted) {
+        return Status::unavailable("chunk is deleted");
+    }
     *layout = found->layout;
     return Status::Ok();
 }
@@ -152,12 +205,114 @@ Status MemoryChunkTransport::query_chunk(ChunkId chunk_id, ChunkLayout *layout) 
 Status MemoryChunkTransport::seal_chunk(ChunkId chunk_id, uint64_t owner_epoch, uint64_t acknowledged_bytes)
 {
     return mutate(chunk_id, [owner_epoch, acknowledged_bytes](Chunk &chunk) {
-        if (chunk.owner_epoch != owner_epoch || chunk.layout.acknowledged_bytes != acknowledged_bytes) {
+        if (chunk.deleted || chunk.owner_epoch != owner_epoch ||
+            chunk.layout.acknowledged_bytes != acknowledged_bytes) {
             return Status::unavailable("chunk seal is fenced by owner epoch or cursor");
         }
         chunk.layout.sealed = true;
+        // A seal also reclaims what range deletions emptied while it was open.
+        chunk.delete_when_empty();
         return Status::Ok();
     });
+}
+
+Status MemoryChunkTransport::delete_chunk_ranges(ChunkId chunk_id, std::span<const ChunkByteRange> ranges,
+                                                 bool *chunk_deleted)
+{
+    if (chunk_deleted != nullptr) {
+        *chunk_deleted = false;
+    }
+    if (ranges.empty() || ranges.size() > kMaxChunkRangesPerDelete) {
+        return Status::invalid_argument("chunk range deletion needs between one range and the limit");
+    }
+    if (unavailable_.load(std::memory_order_acquire)) {
+        return Status::unavailable("chunk transport is unavailable");
+    }
+    if (const auto chunks = chunks_.load(std::memory_order_acquire);
+        chunks == nullptr || find(*chunks, chunk_id) == nullptr) {
+        // No chunk of this identity holds anything to mark.
+        if (chunk_deleted != nullptr) {
+            *chunk_deleted = true;
+        }
+        return Status::Ok();
+    }
+    return mutate(chunk_id, [ranges, chunk_deleted](Chunk &chunk) {
+        if (chunk.deleted) {
+            if (chunk_deleted != nullptr) {
+                *chunk_deleted = true;
+            }
+            return Status::Ok();
+        }
+        const uint64_t unit = kChunkBitmapUnitBytes;
+        // Every range is checked before any unit changes.
+        for (const auto &range : ranges) {
+            if (range.length == 0 || range.offset % unit != 0 || range.length > UINT64_MAX - range.offset) {
+                return Status::invalid_argument("chunk range is empty or off a bitmap unit boundary");
+            }
+            if ((range.offset + range.length + unit - 1) / unit > chunk.written_units()) {
+                return Status::unavailable("chunk range is not acknowledged");
+            }
+        }
+        chunk.cleared.resize(chunk.written_units(), 0);
+        for (const auto &range : ranges) {
+            const auto first = range.offset / unit;
+            const auto last  = (range.offset + range.length + unit - 1) / unit;
+            std::fill(chunk.cleared.begin() + static_cast<std::ptrdiff_t>(first),
+                      chunk.cleared.begin() + static_cast<std::ptrdiff_t>(last), uint8_t{1});
+        }
+        chunk.delete_when_empty();
+        if (chunk_deleted != nullptr) {
+            *chunk_deleted = chunk.deleted;
+        }
+        return Status::Ok();
+    });
+}
+
+Status MemoryChunkTransport::append_strips(ChunkId chunk_id, uint64_t bytes)
+{
+    if (bytes == 0) {
+        return Status::invalid_argument("chunk append needs a size");
+    }
+    return mutate(chunk_id, [bytes](Chunk &chunk) {
+        const uint64_t unit  = kChunkBitmapUnitBytes;
+        const uint64_t added = ((bytes + unit - 1) / unit) * unit;
+        if (chunk.deleted || chunk.layout.sealed) {
+            return Status::unavailable("only an open chunk grows");
+        }
+        if (added > UINT64_MAX - chunk.layout.logical_capacity) {
+            return Status::resource_exhausted("chunk append exceeds capacity");
+        }
+        chunk.layout.logical_capacity += added;
+        return Status::Ok();
+    });
+}
+
+Status MemoryChunkTransport::record_written(ChunkId chunk_id, uint64_t boundary)
+{
+    return mutate(chunk_id, [boundary](Chunk &chunk) {
+        if (chunk.deleted || chunk.layout.sealed) {
+            return Status::unavailable("only an open chunk is written");
+        }
+        if (boundary > chunk.layout.logical_capacity) {
+            return Status::invalid_argument("written boundary exceeds the chunk");
+        }
+        chunk.written = std::max(chunk.written, boundary);
+        return Status::Ok();
+    });
+}
+
+uint64_t MemoryChunkTransport::live_units(ChunkId chunk_id) const
+{
+    const auto  chunks = chunks_.load(std::memory_order_acquire);
+    const auto *chunk  = chunks == nullptr ? nullptr : find(*chunks, chunk_id);
+    return chunk == nullptr || chunk->deleted ? 0 : chunk->live_units();
+}
+
+bool MemoryChunkTransport::deleted(ChunkId chunk_id) const
+{
+    const auto  chunks = chunks_.load(std::memory_order_acquire);
+    const auto *chunk  = chunks == nullptr ? nullptr : find(*chunks, chunk_id);
+    return chunk != nullptr && chunk->deleted;
 }
 
 void MemoryChunkTransport::corrupt_mirror(ChunkId chunk_id, uint32_t mirror_index, uint64_t offset)

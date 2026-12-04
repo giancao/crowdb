@@ -122,6 +122,42 @@ TEST(ChunkPhysicalRegistry, ChangedIncarnationCannotRemoveAnotherPhysicalAllocat
     EXPECT_EQ(host.registry->page_block_metrics()->snapshot().allocated_page_block_bytes, 0U);
 }
 
+// A writer puts its stages into one chunk, appends strips to it while it is
+// open, and ChunkDB reclaims the strips that range deletions emptied.
+TEST(ChunkPhysicalRegistry, StagesOfOneWriterShareAChunkWhoseSizeFollowsItsLayout)
+{
+    TestPhysicalHost host;
+    const auto allocated = [&] { return host.registry->page_block_metrics()->snapshot().allocated_page_block_bytes; };
+    auto       first     = host.prepare();
+    ASSERT_TRUE(host.registry->observe(first, TestPhysicalHost::receipt, host.budget).ok());
+    // The next batch of the same writer is another stage of the same chunk.
+    auto later = TestPhysicalHost::stage;
+    ++later.operation_low;
+    std::shared_ptr<ChunkPhysicalPack> second;
+    ASSERT_TRUE(host.registry->prepare(later, TestPhysicalHost::chunk, host.budget, &second).ok());
+    EXPECT_EQ(first, second);
+    EXPECT_EQ(allocated(), 8192U);
+
+    auto grown           = TestPhysicalHost::receipt;
+    grown.physical_bytes = 3 * 8192;
+    ASSERT_TRUE(host.registry->observe(second, grown, host.budget).ok());
+    EXPECT_EQ(allocated(), 3U * 8192U);
+    auto shrunk           = grown;
+    shrunk.physical_bytes = 8192;
+    ASSERT_TRUE(host.registry->observe(first, shrunk, host.budget).ok());
+    EXPECT_EQ(allocated(), 8192U);
+
+    // Another allocation under the same identity is still refused.
+    auto other = shrunk;
+    ++other.created_ms;
+    EXPECT_EQ(host.registry->observe(first, other, host.budget).code(), Code::kCorruption);
+    EXPECT_EQ(allocated(), 8192U);
+
+    // Either stage can report that the chunk is gone.
+    ASSERT_TRUE(host.registry->deleted(later, TestPhysicalHost::chunk, shrunk, host.budget).ok());
+    EXPECT_EQ(allocated(), 0U);
+}
+
 TEST(ChunkPhysicalRegistry, SingleBackendWorkerWaitsOnlyOnTheIndependentHostRetirementLane)
 {
     TestPhysicalHost     host;

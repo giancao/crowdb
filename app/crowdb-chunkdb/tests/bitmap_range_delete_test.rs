@@ -7,14 +7,23 @@ mod common;
 
 use common::cluster::{seed_hardware, ChunkdbHarness, DiskdbServer, KvCluster, UNIT_SIZE_BYTES};
 use crowdb_chunkdb::lifecycle::LifecycleError;
-use crowdb_protocol::chunkdb::rpc::{ChunkType, DeleteChunkRangeRequest, StripType};
+use crowdb_protocol::chunkdb::rpc::{
+    ChunkRange, ChunkType, DeleteChunkRangeRequest, StripType, MAX_DELETE_CHUNK_RANGES,
+};
 use crowdb_protocol::common::ChunkId;
 
 fn range(id: ChunkId, offset: u32, size: u32) -> DeleteChunkRangeRequest {
+    DeleteChunkRangeRequest::one(id, offset, size)
+}
+
+/// One request for several `(offset, size)` ranges of a chunk.
+fn ranges(id: ChunkId, ranges: &[(u32, u32)]) -> DeleteChunkRangeRequest {
     DeleteChunkRangeRequest {
         chunk_id: Some(id),
-        chunk_offset: offset,
-        chunk_size: size,
+        ranges: ranges
+            .iter()
+            .map(|&(offset, size)| ChunkRange { offset, size })
+            .collect(),
         expected_modify_ts: 0,
     }
 }
@@ -118,6 +127,110 @@ async fn range_delete_clears_whole_units_of_confirmed_ranges_and_is_idempotent()
     let cleared = harness.store.get_chunk(&id).await.unwrap();
     assert_eq!(cleared.strips[0].usage_bitmap[1], 0b0000_0001);
     assert_eq!(cleared.acknowledged_cursor, sealed.acknowledged_cursor);
+}
+
+/// Every call persists the chunk record, so a caller sends the ranges of one
+/// chunk together.
+#[tokio::test]
+async fn ranges_of_one_request_are_validated_together_and_cleared_by_one_mutation() {
+    let cluster = KvCluster::start_pinned().await;
+    seed_hardware(&cluster.make_hardware_client()).await;
+    let _diskdb = DiskdbServer::start(&cluster).await;
+    let harness = ChunkdbHarness::start(&cluster).await;
+    let handler = &harness.handler;
+    let chunk = handler
+        .allocate_chunk(
+            None,
+            UNIT_SIZE_BYTES / 1024,
+            1,
+            StripType::Mirror,
+            0,
+            0,
+            3,
+            ChunkType::S3Shared,
+            17,
+            30_000,
+        )
+        .await
+        .unwrap();
+    let id = chunk.id.unwrap();
+    // Sixteen units are confirmed.
+    let advanced = handler
+        .advance_chunk_write(&id, 17, chunk.modify_ts, 16 * 4096, None, 30_000)
+        .await
+        .unwrap();
+    assert_eq!(advanced.strips[0].usage_bitmap[..2], [0xFF, 0xFF]);
+
+    // Units 0, 2, 3 and 9, with an overlap and a repeat: one mutation, and
+    // the reply carries the record it left.
+    let reply = handler
+        .delete_chunk_range(&ranges(
+            id,
+            &[
+                (0, 4096),
+                (2 * 4096, 2 * 4096),
+                (3 * 4096, 4096),
+                (0, 4096),
+                (9 * 4096, 1),
+            ],
+        ))
+        .await
+        .unwrap();
+    let cleared = harness.store.get_chunk(&id).await.unwrap();
+    assert_eq!(cleared.modify_ts, advanced.modify_ts + 1);
+    assert_eq!(cleared.strips[0].usage_bitmap[..2], [0b1111_0010, 0b1111_1101]);
+    assert_eq!(reply.chunk.as_ref(), Some(&cleared));
+
+    // One invalid range rejects the request before any bit changes, whatever
+    // the valid range next to it would have cleared.
+    for bad in [(100, 4096), (5 * 4096, 0)] {
+        assert!(matches!(
+            handler
+                .delete_chunk_range(&ranges(id, &[(5 * 4096, 4096), bad]))
+                .await,
+            Err(LifecycleError::InvalidRequest(_))
+        ));
+    }
+    assert!(matches!(
+        handler
+            .delete_chunk_range(&ranges(id, &[(5 * 4096, 4096), (16 * 4096, 4096)]))
+            .await,
+        Err(LifecycleError::StateConflict)
+    ));
+    // So do a request without a range and one over the limit.
+    assert!(matches!(
+        handler.delete_chunk_range(&ranges(id, &[])).await,
+        Err(LifecycleError::InvalidRequest(_))
+    ));
+    let too_many = vec![(5 * 4096, 4096); MAX_DELETE_CHUNK_RANGES + 1];
+    assert!(matches!(
+        handler.delete_chunk_range(&ranges(id, &too_many)).await,
+        Err(LifecycleError::InvalidRequest(_))
+    ));
+    assert_eq!(harness.store.get_chunk(&id).await.unwrap(), cleared);
+
+    // A request that changes no bit writes nothing and still returns the record.
+    let reply = handler
+        .delete_chunk_range(&ranges(id, &[(0, 4096), (2 * 4096, 4096)]))
+        .await
+        .unwrap();
+    assert_eq!(reply.chunk.as_ref(), Some(&cleared));
+    assert_eq!(harness.store.get_chunk(&id).await.unwrap(), cleared);
+
+    // The layout precondition is judged once for the whole request.
+    let mut fenced = ranges(id, &[(5 * 4096, 4096), (6 * 4096, 4096)]);
+    fenced.expected_modify_ts = advanced.modify_ts;
+    assert!(matches!(
+        handler.delete_chunk_range(&fenced).await,
+        Err(LifecycleError::StateConflict)
+    ));
+    assert_eq!(harness.store.get_chunk(&id).await.unwrap(), cleared);
+    fenced.expected_modify_ts = cleared.modify_ts;
+    let reply = handler.delete_chunk_range(&fenced).await.unwrap();
+    let last = harness.store.get_chunk(&id).await.unwrap();
+    assert_eq!(last.modify_ts, cleared.modify_ts + 1);
+    assert_eq!(last.strips[0].usage_bitmap[0], 0b1001_0010);
+    assert_eq!(reply.chunk, Some(last));
 }
 
 #[tokio::test]

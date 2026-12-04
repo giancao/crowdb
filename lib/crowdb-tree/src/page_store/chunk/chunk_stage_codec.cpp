@@ -4,10 +4,18 @@
 #include "crowdb-common/crc32c.h"
 #include "crowdb-tree/maptable/frame_page.h"
 
+#include <iterator>
+
 namespace crowdb::tree::detail
 {
 namespace
 {
+// Version 2 added the start of the stage's range in its chunk. The header is
+// magic, version, ten 64-bit fields, purpose, state, pack count and a zero
+// word; pack records follow and a CRC ends the record.
+constexpr uint32_t kStageVersion     = 2;
+constexpr size_t   kStageHeaderBytes = 104;
+
 template <class Bytes> Status encode_record(const ChunkStageRecord &record, Bytes *out)
 {
     if (out == nullptr) {
@@ -17,23 +25,24 @@ template <class Bytes> Status encode_record(const ChunkStageRecord &record, Byte
     if (!status.ok()) {
         return status;
     }
-    out->assign(100 + (16 * record.packs.size()), 0);
+    out->assign(kStageHeaderBytes + 4 + (16 * record.packs.size()), 0);
     auto *data = out->data();
     frame_put_u32(data, 0, 0x47535443);
-    frame_put_u32(data, 4, 1);
-    const uint64_t values[] = {record.tree_id,          record.id.owner_epoch, record.id.operation_high,
-                               record.id.operation_low, record.revision,       record.chunk_high,
-                               record.chunk_low,        record.capacity,       record.manifest_generation};
-    for (size_t i = 0; i < 9; ++i) {
+    frame_put_u32(data, 4, kStageVersion);
+    const uint64_t values[] = {
+        record.tree_id,  record.id.owner_epoch,     record.id.operation_high, record.id.operation_low,
+        record.revision, record.chunk_high,         record.chunk_low,         record.capacity,
+        record.offset,   record.manifest_generation};
+    for (size_t i = 0; i < std::size(values); ++i) {
         frame_put_u64(data, 8 + (i * 8), values[i]);
     }
-    frame_put_u32(data, 80, record.purpose);
-    frame_put_u32(data, 84, static_cast<uint32_t>(record.state));
-    frame_put_u32(data, 88, static_cast<uint32_t>(record.packs.size()));
+    frame_put_u32(data, 88, record.purpose);
+    frame_put_u32(data, 92, static_cast<uint32_t>(record.state));
+    frame_put_u32(data, 96, static_cast<uint32_t>(record.packs.size()));
     for (size_t i = 0; i < record.packs.size(); ++i) {
-        frame_put_u64(data, 96 + (16 * i), record.packs[i].offset);
-        frame_put_u32(data, 104 + (16 * i), record.packs[i].length);
-        frame_put_u32(data, 108 + (16 * i), record.packs[i].checksum);
+        frame_put_u64(data, kStageHeaderBytes + (16 * i), record.packs[i].offset);
+        frame_put_u32(data, kStageHeaderBytes + 8 + (16 * i), record.packs[i].length);
+        frame_put_u32(data, kStageHeaderBytes + 12 + (16 * i), record.packs[i].checksum);
     }
     frame_put_u32(data, out->size() - 4, common::crc32c(data, out->size() - 4));
     return Status::Ok();
@@ -54,16 +63,17 @@ Status encode_stage_record_owned(const ChunkStageRecord &record, ChunkStageBytes
 Status decode_stage_record(std::span<const uint8_t> bytes, ChunkStageRecord *out)
 {
     const auto *data = bytes.data();
-    if (out == nullptr || bytes.size() < 100 || bytes.size() > kMaxStageBytes || frame_u32(data, 0) != 0x47535443) {
+    if (out == nullptr || bytes.size() < kStageHeaderBytes + 4 || bytes.size() > kMaxStageBytes ||
+        frame_u32(data, 0) != 0x47535443) {
         return Status::corruption("invalid stage record header");
     }
-    if (frame_u32(data, 4) != 1) {
+    if (frame_u32(data, 4) != kStageVersion) {
         return Status::not_supported("stage record version");
     }
-    const auto count = frame_u32(data, 88);
-    const auto state = frame_u32(data, 84);
-    if (state < 1 || state > 7 || count > kMaxStagePacks || bytes.size() != 100 + (16 * count) ||
-        frame_u32(data, 92) != 0 || common::crc32c(data, bytes.size() - 4) != frame_u32(data, bytes.size() - 4)) {
+    const auto count = frame_u32(data, 96);
+    const auto state = frame_u32(data, 92);
+    if (state < 1 || state > 7 || count > kMaxStagePacks || bytes.size() != kStageHeaderBytes + 4 + (16 * count) ||
+        frame_u32(data, 100) != 0 || common::crc32c(data, bytes.size() - 4) != frame_u32(data, bytes.size() - 4)) {
         return Status::corruption("invalid stage record checksum or length");
     }
     ChunkStageRecord record{
@@ -75,16 +85,17 @@ Status decode_stage_record(std::span<const uint8_t> bytes, ChunkStageRecord *out
         .chunk_high          = frame_u64(data, 48),
         .chunk_low           = frame_u64(data, 56),
         .capacity            = frame_u64(data, 64),
-        .manifest_generation = frame_u64(data, 72),
-        .purpose             = frame_u32(data, 80),
+        .offset              = frame_u64(data, 72),
+        .manifest_generation = frame_u64(data, 80),
+        .purpose             = frame_u32(data, 88),
         .state               = static_cast<ChunkStageState>(state),
         .packs               = decltype(ChunkStageRecord::packs)(out->packs.get_allocator())
     };
     record.packs.reserve(count);
     for (size_t i = 0; i < count; ++i) {
-        record.packs.push_back({.offset   = frame_u64(data, 96 + (16 * i)),
-                                .length   = frame_u32(data, 104 + (16 * i)),
-                                .checksum = frame_u32(data, 108 + (16 * i))});
+        record.packs.push_back({.offset   = frame_u64(data, kStageHeaderBytes + (16 * i)),
+                                .length   = frame_u32(data, kStageHeaderBytes + 8 + (16 * i)),
+                                .checksum = frame_u32(data, kStageHeaderBytes + 12 + (16 * i))});
     }
     if (!validate_stage_record(record).ok()) {
         return Status::corruption("invalid stage record fields");

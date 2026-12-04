@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::cluster::{seed_hardware, ChunkdbHarness, DiskdbServer, KvCluster};
+use common::cluster::{seed_hardware, ChunkdbHarness, DiskdbServer, KvCluster, UNIT_SIZE_BYTES};
 use crowdb_chunkdb::lifecycle::{LifecycleError, LifecycleHandler};
 use crowdb_protocol::chunk_stream::StreamName;
 use crowdb_protocol::chunkdb::rpc::{ChunkState, ChunkType, StripType};
@@ -58,6 +58,62 @@ async fn stream_and_wal_seal_cannot_shorten_a_persisted_byte_cursor() {
         assert_eq!(sealed.state, ChunkState::Sealed as i32);
         assert_eq!(sealed.acknowledged_cursor, 17);
         assert!(sealed.modify_ts > advanced.modify_ts);
+    }
+}
+
+/// The persisted cursor is the valid length a reader of an unsealed chunk
+/// goes by, so no seal may cut below it. Tree chunks stay open across many
+/// checkpoints and are read meanwhile.
+#[tokio::test]
+async fn no_chunk_type_can_be_sealed_below_its_persisted_cursor() {
+    let cluster = KvCluster::start_pinned().await;
+    seed_hardware(&cluster.make_hardware_client()).await;
+    let _diskdb = DiskdbServer::start(&cluster).await;
+    let harness = ChunkdbHarness::start(&cluster).await;
+    for purpose in [
+        ChunkType::BtreePage,
+        ChunkType::PageIndex,
+        ChunkType::S3Shared,
+        ChunkType::S3Dedicated,
+    ] {
+        let chunk = harness
+            .handler
+            .allocate_chunk(
+                None,
+                UNIT_SIZE_BYTES / 1024,
+                1,
+                StripType::Mirror,
+                0,
+                0,
+                2,
+                purpose,
+                9,
+                60_000,
+            )
+            .await
+            .unwrap();
+        let id = chunk.id.unwrap();
+        let advanced = harness
+            .handler
+            .advance_chunk_write(&id, 9, chunk.modify_ts, 2 * 4096, None, 60_000)
+            .await
+            .unwrap();
+        for below in [0, 4096, 2 * 4096 - 1] {
+            let error = harness.handler.seal_chunk_bytes(&id, below).await.unwrap_err();
+            assert!(
+                matches!(error, LifecycleError::InvalidRequest(_)),
+                "{purpose:?} at {below}: {error}"
+            );
+        }
+        assert_eq!(
+            harness.handler.query_chunk(&id).await.unwrap(),
+            advanced,
+            "{purpose:?}: a rejected seal must not change the chunk"
+        );
+        // At the cursor or above it the seal goes through.
+        let sealed = harness.handler.seal_chunk_bytes(&id, 3 * 4096).await.unwrap();
+        assert_eq!(sealed.state, ChunkState::Sealed as i32, "{purpose:?}");
+        assert_eq!(sealed.acknowledged_cursor, 3 * 4096, "{purpose:?}");
     }
 }
 

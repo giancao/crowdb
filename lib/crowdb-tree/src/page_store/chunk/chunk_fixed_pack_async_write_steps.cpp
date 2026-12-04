@@ -129,8 +129,9 @@ try {
         return;
     }
     self.writer.transport_->submit_write_fixed_mirror(
-        {write.chunk_high, write.chunk_low}, mirror.index, 0, self.framed->bytes.data(), self.framed->bytes.size(),
-        self.context, {.complete_fn = &Mirror::written, .context = raw, .allocations = self.budget});
+        {write.chunk_high, write.chunk_low}, mirror.index, write.offset, self.framed->bytes.data(),
+        self.framed->bytes.size(), self.context,
+        {.complete_fn = &Mirror::written, .context = raw, .allocations = self.budget});
 }
 catch (const std::bad_alloc &) {
     done(context, CallbackSignal::kError, Status::resource_exhausted());
@@ -140,6 +141,66 @@ void ChunkFixedPackStore::AsyncWrite::Mirror::written(void *raw, Status status)
 {
     auto &mirror = *static_cast<Mirror *>(raw);
     mirror.complete(mirror.context, status.ok() ? CallbackSignal::kValue : CallbackSignal::kError, std::move(status));
+}
+
+// A new chunk is allocated with the strips this batch needs; an open one gets
+// more strips when the batch does not fit behind what it holds.
+void ChunkFixedPackStore::AsyncWrite::extend(void *raw, CallbackComplete done, void *context)
+try {
+    auto       &self        = *static_cast<AsyncWrite *>(raw);
+    const auto &reservation = prepared_record(self.reserved);
+    self.begin(done, context);
+    self.admission.accept();
+    auto complete        = self.transport_completion();
+    complete.complete_fn = &AsyncWrite::allocated;
+    if (self.place.allocate != 0) {
+        self.writer.transport_->submit_allocate_fixed_chunk(self.place.chunk, self.place.allocate, self.writer.epoch_,
+                                                            static_cast<PagePurpose>(reservation.purpose),
+                                                            std::move(complete));
+    }
+    else if (self.place.grow != 0) {
+        self.writer.transport_->submit_append_strips(self.place.chunk, self.place.grow, std::move(complete));
+    }
+    else {
+        completed(raw, Status::Ok());
+    }
+}
+catch (const std::bad_alloc &) {
+    done(context, CallbackSignal::kError, Status::resource_exhausted());
+}
+
+// Only strips that were not there before need the read fence.
+void ChunkFixedPackStore::AsyncWrite::fence_new(void *raw, CallbackComplete done, void *context)
+try {
+    auto &self = *static_cast<AsyncWrite *>(raw);
+    self.begin(done, context);
+    if (self.place.allocate != 0) {
+        self.writer.transport_->submit_verify_fixed_read_fence(self.place.chunk, self.writer.mirrors_, self.context,
+                                                               self.transport_completion());
+    }
+    else if (self.place.grow != 0) {
+        self.writer.transport_->submit_verify_fixed_read_fence_from(
+            self.place.chunk, self.place.fence_from, self.writer.mirrors_, self.context, self.transport_completion());
+    }
+    else {
+        completed(raw, Status::Ok());
+    }
+}
+catch (const std::bad_alloc &) {
+    done(context, CallbackSignal::kError, Status::resource_exhausted());
+}
+
+// The writer reads the batch back from here on. ChunkDB's cursor follows
+// later, once for all the batches written since it last moved.
+void ChunkFixedPackStore::AsyncWrite::mark_written(void *raw, CallbackComplete done, void *context)
+try {
+    auto &self = *static_cast<AsyncWrite *>(raw);
+    self.begin(done, context);
+    completed(raw,
+              self.writer.transport_->record_written(self.place.chunk, self.place.base + self.framed->bytes.size()));
+}
+catch (const std::bad_alloc &) {
+    done(context, CallbackSignal::kError, Status::resource_exhausted());
 }
 
 void ChunkFixedPackStore::AsyncWrite::advance(void *raw, CallbackComplete done, void *context)

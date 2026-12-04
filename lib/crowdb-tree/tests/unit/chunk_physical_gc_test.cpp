@@ -26,7 +26,7 @@ ChunkStageRecord retired()
             .packs               = {}};
 }
 
-TEST(ChunkPhysicalGc, LostDeleteReplyKeepsPhysicalChargeUntilDeletingNotFoundRetryAcknowledges)
+TEST(ChunkPhysicalGc, ALostRangeDeletionReplyKeepsThePhysicalChargeUntilTheRetrySeesTheChunkGone)
 {
     TestPhysicalHost host;
     auto             catalog = std::make_shared<TestStageCatalog>();
@@ -50,8 +50,25 @@ TEST(ChunkPhysicalGc, LostDeleteReplyKeepsPhysicalChargeUntilDeletingNotFoundRet
     ASSERT_TRUE(result.status.ok()) << result.status.to_string();
     EXPECT_TRUE(result.stage_removed);
     EXPECT_TRUE(result.deletion_acknowledged);
-    EXPECT_EQ(transport.deletions, 2U);
+    EXPECT_EQ(transport.range_deletions, 2U);
+    EXPECT_EQ(transport.deletions, 0U);
     EXPECT_EQ(host.registry->page_block_metrics()->snapshot().allocated_page_block_bytes, 0U);
+}
+
+TEST(ChunkPhysicalGc, AChunkThatKeepsOtherStagesKeepsItsPhysicalCharge)
+{
+    TestPhysicalHost host;
+    auto             catalog = std::make_shared<TestStageCatalog>();
+    catalog->record          = retired();
+    TestFixedTransport transport(catalog);
+    transport.ranges_leave_chunk = true;
+    const auto result =
+        reclaim_retired_stage(*catalog, transport, 17, 1, TestPhysicalHost::stage, host.budget, host.registry);
+    ASSERT_TRUE(result.status.ok()) << result.status.to_string();
+    EXPECT_TRUE(result.stage_removed);
+    EXPECT_FALSE(result.deletion_acknowledged);
+    // The ledger entry is the chunk's, and the chunk is still there.
+    EXPECT_EQ(host.registry->page_block_metrics()->snapshot().allocated_page_block_bytes, 8192U);
 }
 
 TEST(ChunkPhysicalGc, ReusedChunkEpochCannotAuthorizeDeleteOrRemoveItsPhysicalCharge)
@@ -172,7 +189,7 @@ TEST(ChunkPhysicalGc, RejectedStageReturnsAllPreallocatedRegistryMetadataWithout
     credit->reject = false;
 }
 
-TEST(ChunkPhysicalGc, DurableReclaimedReceiptEndsObservationBeforeInterruptedMetadataEraseRetries)
+TEST(ChunkPhysicalGc, AReclaimedStageIsErasedWithoutTouchingTheLedgerOfItsChunk)
 {
     TestPhysicalHost host;
     auto             pack = host.prepare();
@@ -189,6 +206,9 @@ TEST(ChunkPhysicalGc, DurableReclaimedReceiptEndsObservationBeforeInterruptedMet
     ASSERT_TRUE(result.status.ok()) << result.status.to_string();
     EXPECT_TRUE(result.stage_removed);
     EXPECT_EQ(transport.deletions, 0U);
-    EXPECT_EQ(host.registry->page_block_metrics()->snapshot().allocated_page_block_bytes, 0U);
+    EXPECT_EQ(transport.range_deletions, 0U);
+    // Reclaimed says the stage's range is marked deleted. Whether the chunk
+    // went with it was recorded when the range was marked.
+    EXPECT_EQ(host.registry->page_block_metrics()->snapshot().allocated_page_block_bytes, 8192U);
 }
 } // namespace crowdb::tree

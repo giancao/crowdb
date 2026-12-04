@@ -102,7 +102,7 @@ TEST(ChunkCollectionCAbi, TypedReportSurvivesTreeDrainAndRejectsWrongVersion)
     EXPECT_EQ(result.roots_retired, 3U);
     EXPECT_EQ(result.stages_removed, 1U);
     EXPECT_EQ(result.logical_capacity_bytes, 4096U);
-    EXPECT_EQ(test.transport->deletions, 1U);
+    EXPECT_EQ(test.transport->range_deletions, 1U);
 }
 
 TEST(ChunkCollectionCAbi, DroppedFutureRetainsAcceptedDeleteThroughClose)
@@ -112,7 +112,7 @@ TEST(ChunkCollectionCAbi, DroppedFutureRetainsAcceptedDeleteThroughClose)
     test.catalog->record = detail::test_collector_stage();
     std::latch entered(1);
     std::latch release(1);
-    test.transport->before_drain = [&] {
+    test.transport->before_range_delete = [&] {
         entered.count_down();
         release.wait();
     };
@@ -123,7 +123,7 @@ TEST(ChunkCollectionCAbi, DroppedFutureRetainsAcceptedDeleteThroughClose)
     release.count_down();
     ct_close(test.tree);
     test.tree = nullptr;
-    EXPECT_EQ(test.transport->deletions, 1U);
+    EXPECT_EQ(test.transport->range_deletions, 1U);
     EXPECT_FALSE(test.catalog->record);
 }
 } // namespace crowdb::tree

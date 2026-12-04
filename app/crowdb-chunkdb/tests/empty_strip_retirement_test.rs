@@ -19,7 +19,7 @@ use crowdb_chunkdb::routing::{default_binding_table, BindingCache};
 use crowdb_chunkdb::task::{TaskExecutor, TaskManager, TaskStore};
 use crowdb_protocol::chunk_task::{ChunkTaskState, TASK_KIND_CLEANUP_CHUNK};
 use crowdb_protocol::chunkdb::rpc::{
-    Chunk, ChunkState, ChunkType, DeleteChunkRangeRequest, Strip, StripType,
+    Chunk, ChunkRange, ChunkState, ChunkType, DeleteChunkRangeRequest, Strip, StripType,
 };
 use crowdb_protocol::common::ChunkId;
 use crowdb_protocol::diskdb::rpc::Segment;
@@ -136,8 +136,7 @@ impl TestRetirement {
         self.handler
             .delete_chunk_range(&DeleteChunkRangeRequest {
                 chunk_id: Some(id),
-                chunk_offset: offset,
-                chunk_size: size,
+                ranges: vec![ChunkRange { offset, size }],
                 expected_modify_ts: 0,
             })
             .await

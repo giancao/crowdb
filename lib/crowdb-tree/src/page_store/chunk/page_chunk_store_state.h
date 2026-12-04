@@ -59,6 +59,7 @@ struct PageChunkStoreState final : CheckpointPageStore
     [[nodiscard]] size_t                reservation_allocation_bound() const noexcept override;
     Status prepare_checkpoint(PageStoreCheckpointInput input, std::shared_ptr<PageStoreCheckpoint> *out) override;
     void   close_writer() noexcept override;
+    void   submit_close_writer(AsyncCompletion complete) noexcept override;
     void   recovered(const ChunkRootIdentity &identity, std::shared_ptr<const ChunkRootManifest> root = {}) noexcept;
     void   completed(const ChunkRootCommit &operation) noexcept;
     [[nodiscard]] ChunkRootIdentity next_identity(const TreeRoot &view) const noexcept;

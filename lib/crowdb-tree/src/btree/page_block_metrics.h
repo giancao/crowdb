@@ -23,6 +23,8 @@ class PageBlockMetricExtent
     // Ends the physical observation after an authoritative Delete acknowledgement.
     void mark_deleted() noexcept;
     void activate(const std::shared_ptr<TreeResourceMetrics> &metrics, uint64_t capacity) noexcept;
+    // Follows an allocation that grew or shrank while it stays observed.
+    void resize(uint64_t capacity) noexcept;
 
   private:
     std::weak_ptr<TreeResourceMetrics> metrics_;

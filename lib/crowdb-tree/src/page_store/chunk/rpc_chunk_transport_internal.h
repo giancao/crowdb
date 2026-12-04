@@ -119,6 +119,8 @@ struct RpcChunkTransport::Impl : std::enable_shared_from_this<Impl>
     struct AsyncWrite;
     struct AsyncRead;
     struct AsyncFence;
+    struct AsyncAppend;
+    struct AsyncAdvance;
     struct ChunkdbCall;
 
     struct Segment
@@ -134,17 +136,69 @@ struct RpcChunkTransport::Impl : std::enable_shared_from_this<Impl>
         uint64_t             chunk_offset = 0;
         uint64_t             capacity     = 0;
         uint32_t             unit_kb      = 0;
+        uint32_t             sequence     = 0;
         std::vector<Segment> mirrors;
     };
 
     struct RemoteChunk
     {
-        ChunkLayout        layout;
-        uint64_t           owner_epoch            = 0;
-        uint64_t           modify_ts              = 0;
-        uint64_t           valid_until_ms         = 0;
-        uint64_t           self_fence_deadline_ms = 0;
+        ChunkLayout layout;
+        uint64_t    owner_epoch            = 0;
+        uint64_t    modify_ts              = 0;
+        uint64_t    valid_until_ms         = 0;
+        uint64_t    self_fence_deadline_ms = 0;
+        // Local to the writer of an open chunk: every mirror holds the bytes
+        // below it. ChunkDB's cursor in `layout` may lag behind.
+        uint64_t written_bytes = 0;
+        // Local to the writer of an open chunk: ChunkDB moved a strip to other
+        // segments. What was written since the last cursor advance is not on
+        // them, so the writer neither advances nor writes this chunk again.
+        bool               replaced = false;
         std::vector<Strip> strips;
+
+        // The bytes a read may ask for.
+        [[nodiscard]] uint64_t readable_bytes() const noexcept
+        {
+            return std::max(layout.acknowledged_bytes, written_bytes);
+        }
+
+        // Whether `next` keeps every strip it shares with this record on the
+        // same segments.
+        [[nodiscard]] bool same_placement(const RemoteChunk &next) const noexcept
+        {
+            const auto same = [](const Segment &a, const Segment &b) {
+                return a.disk_high == b.disk_high && a.disk_low == b.disk_low && a.unit_offset == b.unit_offset &&
+                       a.zone_index == b.zone_index;
+            };
+            for (const auto &strip : strips) {
+                const auto other = std::find_if(next.strips.begin(), next.strips.end(), [&strip](const Strip &item) {
+                    return item.chunk_offset == strip.chunk_offset;
+                });
+                if (other == next.strips.end()) {
+                    continue;
+                }
+                if (other->capacity != strip.capacity ||
+                    !std::equal(strip.mirrors.begin(), strip.mirrors.end(), other->mirrors.begin(),
+                                other->mirrors.end(), same)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        // The last strip that lies wholly below `cursor`; a cursor advance
+        // closes the strips up to it. No such strip gives the wire's "none".
+        [[nodiscard]] uint32_t closed_strip_sequence(uint64_t cursor) const noexcept
+        {
+            uint32_t closed = std::numeric_limits<uint32_t>::max();
+            for (const auto &strip : strips) {
+                if (strip.chunk_offset + strip.capacity > cursor) {
+                    break;
+                }
+                closed = strip.sequence;
+            }
+            return closed;
+        }
     };
 
     using RemoteChunks   = std::vector<RemoteChunk>;
@@ -239,28 +293,40 @@ struct RpcChunkTransport::Impl : std::enable_shared_from_this<Impl>
             return Status::Ok();
         }
         for (const auto *wire_strip : *chunk->strips()) {
-            const auto *mirror = wire_strip == nullptr ? nullptr : wire_strip->strip_body_as_FBMirrorStrip();
-            if (wire_strip == nullptr || wire_strip->strip_type() != FBStripType_Mirror || mirror == nullptr ||
-                mirror->segments() == nullptr || mirror->segments()->empty() || wire_strip->unit_kb() == 0) {
-                return Status::corruption("ChunkDB returned a non-mirror tree chunk layout");
+            Strip strip;
+            auto  status = parse_strip(wire_strip, &strip);
+            if (!status.ok()) {
+                return status;
             }
-            Strip strip{.chunk_offset = static_cast<uint64_t>(wire_strip->chunk_offset()) * 1024,
-                        .capacity     = static_cast<uint64_t>(wire_strip->capacity()) * 1024,
-                        .unit_kb      = wire_strip->unit_kb(),
-                        .mirrors      = {}};
-            strip.mirrors.reserve(mirror->segments()->size());
-            for (size_t index = 0; index < mirror->segments()->size(); ++index) {
-                const auto *segment = mirror->segments()->Get(index);
-                strip.mirrors.push_back({
-                    .disk_high   = segment->disk_id().high(),
-                    .disk_low    = segment->disk_id().low(),
-                    .unit_offset = segment->unit_offset(),
-                    .zone_index  = segment->zone_index(),
-                });
-            }
-            parsed.strips.push_back(strip);
+            parsed.strips.push_back(std::move(strip));
         }
         *out = std::move(parsed);
+        return Status::Ok();
+    }
+
+    static Status parse_strip(const crowdb::chunkdb::proto::FBChunkStrip *wire_strip, Strip *out)
+    {
+        const auto *mirror = wire_strip == nullptr ? nullptr : wire_strip->strip_body_as_FBMirrorStrip();
+        if (wire_strip == nullptr || wire_strip->strip_type() != FBStripType_Mirror || mirror == nullptr ||
+            mirror->segments() == nullptr || mirror->segments()->empty() || wire_strip->unit_kb() == 0) {
+            return Status::corruption("ChunkDB returned a non-mirror tree chunk layout");
+        }
+        Strip strip{.chunk_offset = static_cast<uint64_t>(wire_strip->chunk_offset()) * 1024,
+                    .capacity     = static_cast<uint64_t>(wire_strip->capacity()) * 1024,
+                    .unit_kb      = wire_strip->unit_kb(),
+                    .sequence     = wire_strip->strip_sequence(),
+                    .mirrors      = {}};
+        strip.mirrors.reserve(mirror->segments()->size());
+        for (size_t index = 0; index < mirror->segments()->size(); ++index) {
+            const auto *segment = mirror->segments()->Get(index);
+            strip.mirrors.push_back({
+                .disk_high   = segment->disk_id().high(),
+                .disk_low    = segment->disk_id().low(),
+                .unit_offset = segment->unit_offset(),
+                .zone_index  = segment->zone_index(),
+            });
+        }
+        *out = std::move(strip);
         return Status::Ok();
     }
 
@@ -284,7 +350,15 @@ struct RpcChunkTransport::Impl : std::enable_shared_from_this<Impl>
                 if (chunk.self_fence_deadline_ms == 0) {
                     chunk.self_fence_deadline_ms = found->self_fence_deadline_ms;
                 }
-                *found = chunk;
+                // A record ChunkDB returned for a mutation carries neither a
+                // layout validity nor what this writer wrote.
+                if (chunk.valid_until_ms == 0) {
+                    chunk.valid_until_ms = found->valid_until_ms;
+                }
+                chunk.written_bytes = std::max(chunk.written_bytes, found->written_bytes);
+                chunk.replaced      = found->replaced || (found->self_fence_deadline_ms != 0 && !found->layout.sealed &&
+                                                          !chunk.layout.sealed && !found->same_placement(chunk));
+                *found              = chunk;
             }
             if (chunks.compare_exchange_weak(current, next, std::memory_order_release, std::memory_order_acquire)) {
                 if (chunk.self_fence_deadline_ms != 0 && !chunk.layout.sealed) {
@@ -293,6 +367,94 @@ struct RpcChunkTransport::Impl : std::enable_shared_from_this<Impl>
                 return;
             }
         }
+    }
+
+    // Takes the chunk record a successful range deletion returned. The
+    // mutation moved the record's version, and a writer of this chunk
+    // advances its cursor from the cached version, so the reply replaces it.
+    static Status range_deletion_applied(const Impl &owner, ChunkId id, const FBChunk *chunk, bool *chunk_deleted)
+    {
+        if (chunk == nullptr || chunk->id() == nullptr || chunk->id()->high() != id.high ||
+            chunk->id()->low() != id.low) {
+            return Status::corruption("ChunkDB range deletion returned another chunk");
+        }
+        if (chunk->state() == crowdb::chunkdb::proto::FBChunkState_Deleted) {
+            // The ranges emptied its last strip, or it was deleted before.
+            owner.forget(id);
+            if (chunk_deleted != nullptr) {
+                *chunk_deleted = true;
+            }
+            return Status::Ok();
+        }
+        RemoteChunk updated;
+        RemoteChunk known;
+        auto        status = parse_chunk(chunk, &updated);
+        if (status.ok() && owner.cached(id, &known)) {
+            // The reply grants no layout validity of its own.
+            updated.valid_until_ms = known.valid_until_ms;
+            owner.cache(std::move(updated));
+        }
+        return status;
+    }
+
+    // Adds the strips an append returned to the cached open chunk. ChunkDB
+    // answers a successful append with the new strips and the version it
+    // left, not with the whole record. `capacity` receives the chunk's
+    // capacity afterwards.
+    [[nodiscard]] Status note_appended(ChunkId id, const std::vector<Strip> &added, uint64_t version,
+                                       uint64_t *capacity) const
+    {
+        auto current = chunks.load(std::memory_order_acquire);
+        while (current != nullptr) {
+            auto next  = std::make_shared<RemoteChunks>(*current);
+            auto found = std::find_if(next->begin(), next->end(),
+                                      [id](const RemoteChunk &item) { return item.layout.chunk_id == id; });
+            if (found == next->end() || found->layout.sealed || found->self_fence_deadline_ms == 0) {
+                break;
+            }
+            for (const auto &strip : added) {
+                // A newer record that already lists the strip may have arrived first.
+                if (std::ranges::none_of(found->strips, [&strip](const Strip &known) {
+                        return known.chunk_offset == strip.chunk_offset;
+                    })) {
+                    found->strips.push_back(strip);
+                }
+            }
+            std::ranges::sort(found->strips, {}, &Strip::chunk_offset);
+            for (const auto &strip : found->strips) {
+                found->layout.logical_capacity =
+                    std::max(found->layout.logical_capacity, strip.chunk_offset + strip.capacity);
+            }
+            found->modify_ts = std::max(found->modify_ts, version);
+            *capacity        = found->layout.logical_capacity;
+            if (chunks.compare_exchange_weak(current, next, std::memory_order_release, std::memory_order_acquire)) {
+                return Status::Ok();
+            }
+        }
+        return Status::unavailable("tree chunk is not open for this writer");
+    }
+
+    // Raises the written boundary of a cached open chunk.
+    [[nodiscard]] Status note_written(ChunkId id, uint64_t boundary) const
+    {
+        auto current = chunks.load(std::memory_order_acquire);
+        while (current != nullptr) {
+            auto next  = std::make_shared<RemoteChunks>(*current);
+            auto found = std::find_if(next->begin(), next->end(),
+                                      [id](const RemoteChunk &item) { return item.layout.chunk_id == id; });
+            if (found == next->end() || found->layout.sealed || found->self_fence_deadline_ms == 0 || found->replaced ||
+                monotonic_millis() >= found->self_fence_deadline_ms) {
+                break;
+            }
+            if (boundary > found->layout.logical_capacity) {
+                return Status::invalid_argument("written boundary exceeds the tree chunk");
+            }
+            found->written_bytes = std::max(found->written_bytes, boundary);
+            if (chunks.compare_exchange_weak(current, next, std::memory_order_release, std::memory_order_acquire)) {
+                return Status::Ok();
+            }
+        }
+        return Status::unavailable("tree chunk is not open for this writer");
     }
 
     void forget(ChunkId id) const
@@ -327,15 +489,28 @@ struct RpcChunkTransport::Impl : std::enable_shared_from_this<Impl>
         return cached(chunk_id, out) && monotonic_millis() < out->valid_until_ms;
     }
 
-    void fence_liveness(RemoteChunk chunk) const
+    // The writer gives up its open chunk: its lease could not be renewed.
+    void fence_liveness(ChunkId id) const
     {
-        chunk.self_fence_deadline_ms = monotonic_millis();
-        cache(std::move(chunk));
+        auto current = chunks.load(std::memory_order_acquire);
+        while (current != nullptr) {
+            auto next  = std::make_shared<RemoteChunks>(*current);
+            auto found = std::find_if(next->begin(), next->end(),
+                                      [id](const RemoteChunk &item) { return item.layout.chunk_id == id; });
+            if (found == next->end() || found->layout.sealed || found->self_fence_deadline_ms == 0) {
+                return;
+            }
+            found->self_fence_deadline_ms = monotonic_millis();
+            if (chunks.compare_exchange_weak(current, next, std::memory_order_release, std::memory_order_acquire)) {
+                return;
+            }
+        }
     }
 
     void                start_liveness(ChunkId chunk = {}) const noexcept;
     void                stop_liveness() noexcept;
     void                renew_due_liveness() const;
+    void                renew_liveness(ChunkId id) const;
     crowdb_rpc_server_t timer_server(ChunkId chunk) const noexcept;
     static void         liveness_ready(void *context, int fired) noexcept;
 

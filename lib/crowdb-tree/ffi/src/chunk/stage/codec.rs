@@ -5,13 +5,17 @@ use super::{StageId, StagePack, StageRecord, StageState, MAX_STAGE_BYTES, MAX_ST
 use crate::{crc32c, CtError};
 
 const MAGIC: u32 = 0x4753_5443;
+/// Version 2 added the start of the stage's range in its chunk.
+const VERSION: u32 = 2;
+/// Magic, version, ten 64-bit fields, purpose, state, pack count and a zero word.
+const HEADER_BYTES: usize = 104;
 
 impl StageRecord {
     pub fn encode(&self) -> Result<Vec<u8>, CtError> {
         self.validate()?;
-        let mut out = Vec::with_capacity(100 + 16 * self.packs.len());
+        let mut out = Vec::with_capacity(HEADER_BYTES + 4 + 16 * self.packs.len());
         out.extend_from_slice(&MAGIC.to_le_bytes());
-        out.extend_from_slice(&1_u32.to_le_bytes());
+        out.extend_from_slice(&VERSION.to_le_bytes());
         for value in [
             self.tree_id,
             self.id.owner_epoch,
@@ -21,6 +25,7 @@ impl StageRecord {
             self.chunk_high,
             self.chunk_low,
             self.capacity,
+            self.offset,
             self.manifest_generation,
         ] {
             out.extend_from_slice(&value.to_le_bytes());
@@ -39,21 +44,21 @@ impl StageRecord {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, CtError> {
-        if !(100..=MAX_STAGE_BYTES).contains(&bytes.len()) || u32_at(bytes, 0) != MAGIC {
+        if !(HEADER_BYTES + 4..=MAX_STAGE_BYTES).contains(&bytes.len()) || u32_at(bytes, 0) != MAGIC {
             return Err(CtError::Corruption);
         }
-        if u32_at(bytes, 4) != 1 {
+        if u32_at(bytes, 4) != VERSION {
             return Err(CtError::NotSupported);
         }
-        let count = u32_at(bytes, 88) as usize;
+        let count = u32_at(bytes, 96) as usize;
         if count > MAX_STAGE_PACKS
-            || bytes.len() != 100 + 16 * count
-            || u32_at(bytes, 92) != 0
+            || bytes.len() != HEADER_BYTES + 4 + 16 * count
+            || u32_at(bytes, 100) != 0
             || crc32c(&bytes[..bytes.len() - 4]) != u32_at(bytes, bytes.len() - 4)
         {
             return Err(CtError::Corruption);
         }
-        let state = match u32_at(bytes, 84) {
+        let state = match u32_at(bytes, 92) {
             1 => StageState::Reserved,
             2 => StageState::Writing,
             3 => StageState::Reloadable,
@@ -74,14 +79,15 @@ impl StageRecord {
             chunk_high: u64_at(bytes, 48),
             chunk_low: u64_at(bytes, 56),
             capacity: u64_at(bytes, 64),
-            manifest_generation: u64_at(bytes, 72),
-            purpose: u32_at(bytes, 80),
+            offset: u64_at(bytes, 72),
+            manifest_generation: u64_at(bytes, 80),
+            purpose: u32_at(bytes, 88),
             state,
             packs: (0..count)
                 .map(|i| StagePack {
-                    offset: u64_at(bytes, 96 + 16 * i),
-                    length: u32_at(bytes, 104 + 16 * i),
-                    checksum: u32_at(bytes, 108 + 16 * i),
+                    offset: u64_at(bytes, HEADER_BYTES + 16 * i),
+                    length: u32_at(bytes, HEADER_BYTES + 8 + 16 * i),
+                    checksum: u32_at(bytes, HEADER_BYTES + 12 + 16 * i),
                 })
                 .collect(),
         };

@@ -31,6 +31,7 @@ struct TestRootPageStore
         domain->mirrors       = 2;
         domain->catalog       = catalog;
         domain->transport     = transport;
+        domain->append        = std::make_shared<detail::ChunkAppendTargets>();
     }
 
     ~TestRootPageStore()

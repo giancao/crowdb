@@ -58,8 +58,9 @@ class ChunkPhysicalRegistry
                    std::shared_ptr<ChunkPhysicalPack> *out, ChunkPhysicalAdmission *admission = nullptr);
     Status observe(const std::shared_ptr<ChunkPhysicalPack> &pack, detail::ChunkAllocationIdentity receipt,
                    const std::shared_ptr<AllocationBudget> &metadata);
-    // receipt is absent only after a durable Deleting record and an idempotent
-    // physical Delete acknowledgement. The stage identity must still match.
+    // Called once the chunk holds no strip any more. receipt is absent only
+    // after a durable Deleting record and an idempotent physical Delete
+    // acknowledgement. Any stage of the chunk's writer may report it.
     Status deleted(detail::ChunkStageId stage, detail::ChunkId chunk,
                    const std::optional<detail::ChunkAllocationIdentity> &receipt,
                    const std::shared_ptr<AllocationBudget>              &metadata);

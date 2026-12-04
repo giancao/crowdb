@@ -614,7 +614,8 @@ pub(super) fn build_query_response(
     fbb.collapse()
 }
 
-/// Build a `FBDeleteChunkRangeResponse` (no chunk field).
+/// Build a `FBDeleteChunkRangeResponse`. A successful one carries the chunk
+/// record the call left behind.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_delete_range_response(
     req_id: u64,
@@ -624,9 +625,11 @@ pub(super) fn build_delete_range_response(
     range_start: u32,
     range_end: u32,
     reclaimed: bool,
+    chunk: Option<&Chunk>,
 ) -> (Vec<u8>, usize) {
     let mut fbb = FlatBufferBuilder::new();
     let err_off = error_msg.map(|m| fbb.create_string(m));
+    let chunk_off = chunk.map(|chunk| build_chunk_offset(&mut fbb, chunk));
     let off = FBDeleteChunkRangeResponse::create(
         &mut fbb,
         &FBDeleteChunkRangeResponseArgs {
@@ -637,6 +640,7 @@ pub(super) fn build_delete_range_response(
             range_start,
             range_end,
             reclaimed,
+            chunk: chunk_off,
         },
     );
     fbb.finish(off, None);

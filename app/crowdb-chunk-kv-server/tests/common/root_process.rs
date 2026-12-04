@@ -55,6 +55,7 @@ pub fn stage() -> StageRecord {
         chunk_high: 2_u64 << 56,
         chunk_low: 10,
         capacity: 4096,
+        offset: 0,
         purpose: 2,
         state: StageState::Reserved,
         manifest_generation: 0,

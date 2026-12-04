@@ -24,6 +24,11 @@ struct ChunkWriteQueue::Batch
     std::shared_ptr<ChunkWriteQueue> queue;
     Request                         *head = nullptr;
     size_t                           pipe = 0;
+    // Bytes the batch takes from its chunk, and where they go when the
+    // writer keeps chunks open.
+    size_t                   bytes = 0;
+    detail::ChunkAppendPlace place;
+    bool                     appended = false;
 
     void write(AsyncCompletion complete)
     {
@@ -36,20 +41,34 @@ struct ChunkWriteQueue::Batch
         }
         std::vector<detail::ChunkFixedPackStore::Write, MetadataAllocator<detail::ChunkFixedPackStore::Write>> inputs{
             MetadataAllocator<detail::ChunkFixedPackStore::Write>(queue->metadata_)};
+        // This pipe's open chunk takes the batch behind the previous one. The
+        // chunk the first member reserved an id for is only created when the
+        // open one cannot take it.
+        appended = static_cast<bool>(domain.append);
+        if (appended) {
+            place = domain.append->place(pipe, first.pack.purpose, bytes, first.pack.chunk, domain.max_chunk_bytes);
+        }
+        const auto chunk = appended ? place.chunk : first.pack.chunk;
         for (auto *item = head; item != nullptr; item = item->next) {
             auto &page_block = *item->page_block;
             // Every member shares the writer pin. Its final owner releases the
             // entire allocation; dropping one page cannot expose its peers.
             page_block.pin        = first.pin;
             page_block.pack.stage = first.pack.stage;
-            page_block.pack.chunk = first.pack.chunk;
+            page_block.pack.chunk = chunk;
             inputs.push_back({.input = item->input, .out = &page_block.pack});
         }
         first.pin->arm();
         detail::ChunkFixedPackStore store(domain.tree, domain.epoch, domain.mirrors, domain.catalog, domain.transport,
                                           domain.physical_registry);
-        store.submit_write_many(first.pack.stage, first.pack.chunk, first.pack.purpose, inputs, queue->metadata_,
-                                std::move(complete), &first.physical, first.physical_budget);
+        if (appended) {
+            store.submit_append_many(first.pack.stage, place, first.pack.purpose, inputs, queue->metadata_,
+                                     std::move(complete), &first.physical, first.physical_budget);
+        }
+        else {
+            store.submit_write_many(first.pack.stage, first.pack.chunk, first.pack.purpose, inputs, queue->metadata_,
+                                    std::move(complete), &first.physical, first.physical_budget);
+        }
     }
 
     void finish(Status status) noexcept
@@ -61,6 +80,17 @@ struct ChunkWriteQueue::Batch
         }
         if (status.ok()) {
             status = head->page_block->domain->catalog->protection()->check_read_owner();
+        }
+        if (appended) {
+            // The next batch of this pipe goes behind this one, or, after a
+            // failure, into a new chunk.
+            const auto purpose = head->page_block->pack.purpose;
+            if (status.ok()) {
+                head->page_block->domain->append->written(pipe, purpose, place, bytes);
+            }
+            else {
+                head->page_block->domain->append->failed(pipe, purpose, place);
+            }
         }
         queue->active_[pipe].store(false, std::memory_order_release);
         while (head != nullptr) {
@@ -180,6 +210,7 @@ void ChunkWriteQueue::start(size_t pipe) noexcept
             push(item);
         }
     }
+    batch->bytes = bytes;
     auto status =
         batch->head->store->submit_async_step([batch](AsyncCompletion complete) { batch->write(std::move(complete)); },
                                               {.context     = batch.get(),

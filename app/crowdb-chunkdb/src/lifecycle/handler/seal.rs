@@ -7,7 +7,7 @@ use super::{
     extract_segments, reservation, seal_written_strips, unix_time_ms, CacheHint, Chunk, ChunkId, ChunkState,
     LifecycleError, LifecycleHandler, LockPolicy, ProtoChunkState, Segment, StripReservationState,
 };
-use crowdb_protocol::chunkdb::rpc::{ChunkStrip, ChunkType, StripReservationGroup};
+use crowdb_protocol::chunkdb::rpc::{ChunkStrip, StripReservationGroup};
 use std::collections::HashSet;
 use tracing::info;
 
@@ -214,11 +214,12 @@ fn trim_sealed_strips(
 }
 
 fn validate_seal_bounds(chunk: &Chunk, seal_bytes: u64, seal_length: u32) -> Result<(), LifecycleError> {
-    if (chunk.chunk_type == ChunkType::Wal as i32 || chunk.chunk_type == ChunkType::Stream as i32)
-        && seal_bytes < chunk.acknowledged_cursor
-    {
+    // The persisted cursor is the length readers were already told is valid,
+    // and a reader may be using it on a chunk nobody has sealed yet. A seal
+    // never goes below it, whatever the chunk type and whoever asks.
+    if seal_bytes < chunk.acknowledged_cursor {
         return Err(LifecycleError::InvalidRequest(format!(
-            "stream seal boundary {seal_bytes} precedes persisted cursor {}",
+            "seal boundary {seal_bytes} precedes persisted cursor {}",
             chunk.acknowledged_cursor
         )));
     }

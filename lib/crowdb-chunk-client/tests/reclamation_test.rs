@@ -66,11 +66,18 @@ impl ChunkAllocator for TestAllocator {
     }
     async fn delete_chunk_range(&self, request: DeleteChunkRangeRequest) -> Result<DeleteChunkRangeResponse> {
         assert_eq!(request.chunk_id, self.location().chunk_id);
-        assert_eq!((request.chunk_offset, request.chunk_size), self.expected_range);
+        assert_eq!(request.ranges.len(), 1);
+        assert_eq!(
+            (request.ranges[0].offset, request.ranges[0].size),
+            self.expected_range
+        );
         assert_eq!(request.expected_modify_ts, 0);
         self.calls.fetch_add(1, Ordering::Relaxed);
         match self.reply {
-            TestReply::Accepted(reclaimed) => Ok(DeleteChunkRangeResponse { reclaimed }),
+            TestReply::Accepted(reclaimed) => Ok(DeleteChunkRangeResponse {
+                reclaimed,
+                chunk: None,
+            }),
             TestReply::Missing => Err(IoError::ChunkNotFound("retired chunk".into())),
             TestReply::Deferred => Err(IoError::MetadataConflict("writer is not sealed".into())),
             TestReply::Unsupported => Err(IoError::Unsupported("range retirement pending".into())),

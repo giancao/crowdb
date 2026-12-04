@@ -91,7 +91,7 @@ TEST(ChunkCollectionOperation, SingleIoCoreCollectionDeletesOnlyAfterPinsLeave)
     ASSERT_TRUE(test.prepare(&operation).ok());
     status = detail::wait_snapshot_operation(operation);
     ASSERT_TRUE(status.ok()) << status.to_string();
-    EXPECT_EQ(test.transport->deletions, 0U);
+    EXPECT_EQ(test.transport->range_deletions, 0U);
     EXPECT_EQ(operation->result().pins_examined, 65U);
     EXPECT_LE(test.catalog->largest_pin_window, 64U);
     operation.reset();
@@ -101,8 +101,8 @@ TEST(ChunkCollectionOperation, SingleIoCoreCollectionDeletesOnlyAfterPinsLeave)
     ASSERT_TRUE(status.ok()) << status.to_string();
     EXPECT_EQ(operation->result().stages_removed, 1U);
     EXPECT_EQ(operation->result().logical_capacity_bytes, 4096U);
-    EXPECT_EQ(test.transport->drains, 1U);
-    EXPECT_EQ(test.transport->deletions, 1U);
+    EXPECT_EQ(test.transport->drains, 0U);
+    EXPECT_EQ(test.transport->range_deletions, 1U);
     EXPECT_FALSE(test.catalog->record);
 }
 
@@ -126,7 +126,7 @@ TEST(ChunkCollectionOperation, TheHostIsAskedToRetireOldRootsBeforeTheSweeps)
     // The sweeps still ran after it.
     EXPECT_GT(test.catalog->sweep_lookups, before);
     EXPECT_EQ(operation->result().stages_removed, 1U);
-    EXPECT_EQ(test.transport->deletions, 1U);
+    EXPECT_EQ(test.transport->range_deletions, 1U);
 }
 
 TEST(ChunkCollectionOperation, ATreeThatNeverPersistedARootAsksForNoRetirement)
@@ -154,7 +154,7 @@ TEST(ChunkCollectionOperation, AFailedRetirementEndsTheOperationBeforeAnySweepAn
     ASSERT_TRUE(test.prepare(&failed).ok());
     EXPECT_EQ(detail::wait_snapshot_operation(failed).code(), Code::kUnavailable);
     EXPECT_EQ(test.catalog->sweep_lookups, before);
-    EXPECT_EQ(test.transport->deletions, 0U);
+    EXPECT_EQ(test.transport->range_deletions, 0U);
     EXPECT_TRUE(test.catalog->record);
 
     // The failed operation gave the gate back while its handle is still held.
@@ -163,7 +163,7 @@ TEST(ChunkCollectionOperation, AFailedRetirementEndsTheOperationBeforeAnySweepAn
     ASSERT_TRUE(test.prepare(&next).ok());
     EXPECT_TRUE(detail::wait_snapshot_operation(next).ok());
     EXPECT_EQ(test.catalog->retire_requests, (std::vector<uint64_t>{7, 7}));
-    EXPECT_EQ(test.transport->deletions, 1U);
+    EXPECT_EQ(test.transport->range_deletions, 1U);
 }
 
 TEST(ChunkCollectionOperation, CancelBeforeStartKeepsStageAndReturnsItsAdmission)
@@ -175,12 +175,12 @@ TEST(ChunkCollectionOperation, CancelBeforeStartKeepsStageAndReturnsItsAdmission
     ASSERT_TRUE(test.prepare(&operation).ok());
     operation->request_stop();
     EXPECT_EQ(detail::wait_snapshot_operation(operation).code(), Code::kUnavailable);
-    EXPECT_EQ(test.transport->deletions, 0U);
+    EXPECT_EQ(test.transport->range_deletions, 0U);
     EXPECT_TRUE(test.catalog->record);
     operation.reset();
     ASSERT_TRUE(test.prepare(&operation).ok());
     EXPECT_TRUE(detail::wait_snapshot_operation(operation).ok());
-    EXPECT_EQ(test.transport->deletions, 1U);
+    EXPECT_EQ(test.transport->range_deletions, 1U);
 }
 
 TEST(ChunkCollectionOperation, CloseDrainsAcceptedDeleteWithoutWaitingForCallerHandle)
@@ -191,7 +191,7 @@ TEST(ChunkCollectionOperation, CloseDrainsAcceptedDeleteWithoutWaitingForCallerH
     std::promise<detail::ChunkTransportCompletion> pending;
     auto                                           receipt = pending.get_future();
     std::latch                                     close_started(1);
-    test.transport->after_drain_async = [&](auto complete) {
+    test.transport->after_range_delete_async = [&](auto complete) {
         pending.set_value(std::move(complete));
         return true;
     };
@@ -230,7 +230,7 @@ TEST(ChunkCollectionOperation, CloseDrainsAcceptedDeleteWithoutWaitingForCallerH
     EXPECT_TRUE(run.get().ok());
     close.get();
     EXPECT_EQ(operation->result().stages_removed, 1U);
-    EXPECT_EQ(test.transport->deletions, 1U);
+    EXPECT_EQ(test.transport->range_deletions, 1U);
     EXPECT_TRUE(operation);
 }
 
@@ -252,7 +252,7 @@ TEST(ChunkCollectionOperation, LostDeleteAckKeepsDeletingAndAbsentRetryConverges
     ASSERT_TRUE(test.prepare(&operation).ok());
     EXPECT_TRUE(detail::wait_snapshot_operation(operation).ok());
     EXPECT_EQ(operation->result().stages_removed, 1U);
-    EXPECT_EQ(test.transport->deletions, 2U);
+    EXPECT_EQ(test.transport->range_deletions, 2U);
     EXPECT_FALSE(test.catalog->record);
 }
 } // namespace crowdb::tree

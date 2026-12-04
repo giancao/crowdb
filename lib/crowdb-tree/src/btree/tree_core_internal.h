@@ -46,6 +46,7 @@ struct TreeCore::State
     static void backend_lane_drained(void *context, Status status) noexcept;
     static void cpu_lane_drained(void *context, Status status) noexcept;
     static void retirements_drained(void *context, Status status) noexcept;
+    static void writer_closed(void *context, Status status) noexcept;
     static void close_drained(void *context, Status status) noexcept;
     bool        begin_replacement() noexcept;
     bool        fence_replacement() noexcept;

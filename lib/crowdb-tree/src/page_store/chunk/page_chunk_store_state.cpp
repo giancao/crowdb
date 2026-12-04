@@ -30,6 +30,11 @@ void PageChunkStoreState::close_writer() noexcept
     writer_session.reset();
 }
 
+void PageChunkStoreState::submit_close_writer(AsyncCompletion complete) noexcept
+{
+    submit_close_chunk_writes(domain, std::move(complete));
+}
+
 void PageChunkStoreState::recovered(const ChunkRootIdentity                 &identity,
                                     std::shared_ptr<const ChunkRootManifest> root) noexcept
 {

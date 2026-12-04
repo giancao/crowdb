@@ -50,6 +50,7 @@ TEST(TreeCoreChunkIncremental, OneLeafChangeReusesOtherIndexPacksAndOldReader)
     ASSERT_TRUE(decode_chunk_root(test.backend.catalog->committed_manifest, 19, 1, &prior).ok());
     ASSERT_GT(prior.indexes.size(), 1U);
     const auto allocations = test.backend.transport->ids.size();
+    const auto stages      = test.backend.catalog->records.size();
     ASSERT_TRUE(test.tree->apply(2, Batch{.ops = {{.key = "other", .kind = OpKind::kPut, .value = "small"}}}).ok());
     const auto status = test.tree->flush_with_persistent();
     ASSERT_TRUE(status.ok()) << status.to_string();
@@ -61,7 +62,12 @@ TEST(TreeCoreChunkIncremental, OneLeafChangeReusesOtherIndexPacksAndOldReader)
         changed += current.indexes[i].pack.stage != prior.indexes[i].pack.stage ? 1 : 0;
     }
     EXPECT_EQ(changed, 1U);
-    EXPECT_EQ(test.backend.transport->ids.size() - allocations, 2U);
+    // One batch of pages and one mapping segment were written, each behind
+    // the earlier ones in an open chunk: a writer keeps at most one chunk per
+    // pipe and purpose, however many batches it writes.
+    EXPECT_EQ(test.backend.catalog->records.size() - stages, 2U);
+    EXPECT_LE(test.backend.transport->ids.size(), 4U);
+    EXPECT_LE(test.backend.transport->ids.size() - allocations, 1U);
     EXPECT_EQ(held.value().to_string(), large);
     test.tree.reset();
     const auto reopened = test.open();
@@ -100,5 +106,49 @@ TEST(TreeCoreChunkIncremental, PagesOfALaterFlushJoinTheLastMappingSegment)
     ASSERT_TRUE(reopened.ok()) << reopened.to_string();
     EXPECT_EQ(test.tree->get_view("key").value().to_string(), "small");
     EXPECT_EQ(test.tree->get_view("other").value().to_string(), large);
+}
+
+TEST(TreeCoreChunkIncremental, CheckpointsShareOpenChunksWhichCloseSealsAndAReopenedWriterStartsNewOnes)
+{
+    test_chunk::TestCoreChunk test(4096);
+    ASSERT_TRUE(test.open().ok());
+    constexpr uint64_t kCheckpoints = 6;
+    for (uint64_t sequence = 1; sequence <= kCheckpoints; ++sequence) {
+        ASSERT_TRUE(test.put(sequence, std::string(20000, static_cast<char>('a' + sequence))).ok());
+        const auto status = test.tree->flush_with_persistent();
+        ASSERT_TRUE(status.ok()) << status.to_string();
+    }
+    auto &transport = *test.backend.transport;
+    // Two pipes and two purposes: at most four chunks however many
+    // checkpoints there were, and more batches than chunks.
+    const auto chunks = transport.ids.size();
+    EXPECT_LE(chunks, 4U);
+    EXPECT_GT(test.backend.catalog->records.size(), chunks);
+    EXPECT_EQ(transport.seals, 0U);
+    // A root commit advances the cursor of a chunk once, not once per batch.
+    EXPECT_LE(transport.advances, kCheckpoints * chunks);
+    // Every batch written before the last commit lies below the cursor of
+    // its chunk, which is still open.
+    for (const auto &[stage, record] : test.backend.catalog->records) {
+        (void)stage;
+        detail::ChunkLayout layout;
+        if (!transport.query_chunk({record.chunk_high, record.chunk_low}, &layout).ok()) {
+            continue;
+        }
+        EXPECT_GE(layout.acknowledged_bytes, record.offset + record.capacity);
+        EXPECT_FALSE(layout.sealed);
+    }
+    test.tree.reset();
+    // Closing sealed each open chunk where its writing stopped.
+    EXPECT_EQ(transport.seals, chunks);
+    ASSERT_TRUE(test.open().ok());
+    EXPECT_EQ(test.tree->get_view("key").value().to_string(),
+              std::string(20000, static_cast<char>('a' + kCheckpoints)));
+    ASSERT_TRUE(test.put(kCheckpoints + 1, std::string(20000, 'z')).ok());
+    ASSERT_TRUE(test.tree->flush_with_persistent().ok());
+    // The new writer does not continue its predecessor's chunks.
+    EXPECT_GT(transport.ids.size(), chunks);
+    EXPECT_LE(transport.ids.size(), chunks + 4);
+    EXPECT_EQ(test.tree->get_view("key").value().to_string(), std::string(20000, 'z'));
 }
 } // namespace crowdb::tree

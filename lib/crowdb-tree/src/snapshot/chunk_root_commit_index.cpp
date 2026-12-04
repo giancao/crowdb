@@ -127,7 +127,19 @@ Status ChunkRootCommit::checksum()
         return fail(std::move(status));
     }
     reference_ = references_.begin();
-    stage_     = Stage::Begin;
+    stage_     = Stage::Confirm;
+    return Status::Ok();
+}
+
+// The page store confirms what this writer wrote before the root that lists
+// it is published.
+Status ChunkRootCommit::confirm()
+{
+    auto status = confirm_chunk_writes(*domain_);
+    if (!status.ok()) {
+        return fail(std::move(status));
+    }
+    stage_ = Stage::Begin;
     return Status::Ok();
 }
 

@@ -12,7 +12,7 @@ use crowdb_chunkdb::conversion::{ConversionCoordinator, ConversionError};
 use crowdb_chunkdb::routing::{default_binding_table, BindingCache};
 use crowdb_chunkdb::task::TaskStore;
 use crowdb_protocol::chunk_task::TASK_KIND_MIRROR_TO_EC;
-use crowdb_protocol::chunkdb::rpc::{Chunk, ChunkType, DeleteChunkRangeRequest, StripType};
+use crowdb_protocol::chunkdb::rpc::{Chunk, ChunkRange, ChunkType, DeleteChunkRangeRequest, StripType};
 
 async fn sealed_mirror_group(harness: &ChunkdbHarness, chunk_type: ChunkType) -> Chunk {
     let chunk = harness
@@ -162,8 +162,10 @@ async fn conversion_carries_retired_ranges_and_a_replay_does_not_restore_them() 
     let unit = sealed.bitmap_unit_bytes;
     let retire = |strip: usize, units: u32| DeleteChunkRangeRequest {
         chunk_id: Some(id),
-        chunk_offset: sealed.strips[strip].chunk_offset * 1024,
-        chunk_size: units * unit,
+        ranges: vec![ChunkRange {
+            offset: sealed.strips[strip].chunk_offset * 1024,
+            size: units * unit,
+        }],
         expected_modify_ts: 0,
     };
 
@@ -246,8 +248,10 @@ async fn a_range_retired_after_planning_refuses_the_publication_and_stays_retire
         .handler
         .delete_chunk_range(&DeleteChunkRangeRequest {
             chunk_id: Some(id),
-            chunk_offset: sealed.strips[2].chunk_offset * 1024,
-            chunk_size: 2 * sealed.bitmap_unit_bytes,
+            ranges: vec![ChunkRange {
+                offset: sealed.strips[2].chunk_offset * 1024,
+                size: 2 * sealed.bitmap_unit_bytes,
+            }],
             expected_modify_ts: 0,
         })
         .await

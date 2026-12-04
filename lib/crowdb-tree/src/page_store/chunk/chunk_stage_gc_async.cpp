@@ -24,15 +24,22 @@ struct StageGc : std::enable_shared_from_this<StageGc>
     std::optional<ChunkStageRecord>        next;
     std::optional<ChunkAllocationIdentity> receipt;
     ChunkAllocationIdentity                inspected;
-    uint64_t                               tree  = 0;
-    uint64_t                               epoch = 0;
-    ChunkStageId                           id;
-    ChunkStageGcResult                    *output = nullptr;
-    AsyncCompletion                        completion;
-    CallbackComplete                       current = nullptr;
-    void                                  *context = nullptr;
-    std::shared_ptr<StageGc>               accepted;
-    std::shared_ptr<void>                  execution;
+    // Marking the stage's range deleted left its chunk without a strip.
+    bool emptied = false;
+    // The chunk's cursor has not reached the range: the stage waits.
+    bool                     later = false;
+    ChunkByteRange           range;
+    ChunkLayout              layout;
+    Status                   refusal;
+    uint64_t                 tree  = 0;
+    uint64_t                 epoch = 0;
+    ChunkStageId             id;
+    ChunkStageGcResult      *output = nullptr;
+    AsyncCompletion          completion;
+    CallbackComplete         current = nullptr;
+    void                    *context = nullptr;
+    std::shared_ptr<StageGc> accepted;
+    std::shared_ptr<void>    execution;
 
     struct Receiver
     {
@@ -208,34 +215,86 @@ struct StageGc : std::enable_shared_from_this<StageGc>
         registry->submit_observe(physical, *receipt, budget, transport_reply());
     }
 
-    void drain(AsyncCompletion done)
+    // No drain precedes marking the range deleted: ChunkDB reuses a strip's
+    // space only after the window in which a late write could still arrive.
+    void clear_range(AsyncCompletion done)
     {
-        if (!deleting()) {
+        if (!deleting() || !record || record->capacity == 0) {
             done.complete(Status::Ok());
             return;
         }
-        transport->submit_drain_fixed_chunk(chunk(), transport_reply(+[](void *raw, Status status) {
-                                                completed(raw, status.code() == Code::kNotFound ? Status::Ok()
-                                                                                                : std::move(status));
-                                            }));
+        range = stage_range(*record);
+        // The transport reads the range before it returns.
+        transport->submit_delete_chunk_ranges(chunk(), std::span(&range, 1), &emptied, transport_reply(&range_refused));
     }
 
-    void erase_chunk(AsyncCompletion done)
+    // ChunkDB marks only what lies below the chunk's cursor. The chunk's
+    // state tells what a refused range comes to.
+    static void range_refused(void *raw, Status status) noexcept
     {
-        if (!deleting()) {
-            done.complete(Status::Ok());
+        auto &self = *static_cast<StageGc *>(raw);
+        if (status.code() != Code::kUnavailable) {
+            range_cleared(raw, std::move(status));
             return;
         }
-        transport->submit_delete_chunk(chunk(), transport_reply(+[](void *raw, Status status) {
-                                           auto &self                         = *static_cast<StageGc *>(raw);
-                                           self.output->deletion_acknowledged = status.ok();
-                                           completed(raw, std::move(status));
-                                       }));
+        self.refusal = std::move(status);
+        try {
+            self.transport->submit_query_chunk(self.chunk(), &self.layout, self.transport_reply(&chunk_queried));
+        }
+        catch (const std::bad_alloc &) {
+            completed(raw, Status::resource_exhausted());
+        }
+        catch (...) {
+            completed(raw, Status::internal_error());
+        }
     }
 
+    static void chunk_queried(void *raw, Status status) noexcept
+    {
+        auto &self = *static_cast<StageGc *>(raw);
+        if (!status.ok() || !self.record) {
+            completed(raw, std::move(self.refusal));
+            return;
+        }
+        switch (stage_range_retry(*self.record, self.layout, &self.range)) {
+        case StageRangeRetry::kFailed:
+            completed(raw, std::move(self.refusal));
+            return;
+        case StageRangeRetry::kLater:
+            // The stage stays Deleting for the next round.
+            self.later = true;
+            completed(raw, Status::Ok());
+            return;
+        case StageRangeRetry::kNothing:
+            range_cleared(raw, Status::Ok());
+            return;
+        case StageRangeRetry::kClamped:
+            break;
+        }
+        try {
+            self.transport->submit_delete_chunk_ranges(self.chunk(), std::span(&self.range, 1), &self.emptied,
+                                                       self.transport_reply(&range_cleared));
+        }
+        catch (const std::bad_alloc &) {
+            completed(raw, Status::resource_exhausted());
+        }
+        catch (...) {
+            completed(raw, Status::internal_error());
+        }
+    }
+
+    static void range_cleared(void *raw, Status status) noexcept
+    {
+        auto &self                         = *static_cast<StageGc *>(raw);
+        self.output->deletion_acknowledged = status.ok() && self.emptied;
+        completed(raw, std::move(status));
+    }
+
+    // The ledger entry is the chunk's: it goes when the chunk holds no strip
+    // any more.
     void record_deletion(AsyncCompletion done)
     {
-        if (!deleting() || !registry) {
+        if (!deleting() || !registry || !emptied) {
             done.complete(Status::Ok());
             return;
         }
@@ -244,25 +303,16 @@ struct StageGc : std::enable_shared_from_this<StageGc>
 
     void mark_reclaimed(AsyncCompletion done)
     {
-        if (!deleting()) {
+        if (!deleting() || later) {
             done.complete(Status::Ok());
             return;
         }
         transition(ChunkStageState::Reclaimed, std::move(done));
     }
 
-    void forget_registry(AsyncCompletion done)
-    {
-        if (!record || !registry) {
-            done.complete(Status::Ok());
-            return;
-        }
-        registry->submit_deleted(id, chunk(), {}, budget, transport_reply());
-    }
-
     void erase_stage(AsyncCompletion done)
     {
-        if (!record) {
+        if (!record || later) {
             done.complete(Status::Ok());
             return;
         }
@@ -283,9 +333,8 @@ template <class State> auto gc_flow(State *state)
     return exec::sequence(
         state->template sender<&State::load>(), state->template sender<&State::mark_deleting>(),
         state->template sender<&State::inspect>(), state->template sender<&State::prepare_registry>(),
-        state->template sender<&State::observe_registry>(), state->template sender<&State::drain>(),
-        state->template sender<&State::erase_chunk>(), state->template sender<&State::record_deletion>(),
-        state->template sender<&State::mark_reclaimed>(), state->template sender<&State::forget_registry>(),
+        state->template sender<&State::observe_registry>(), state->template sender<&State::clear_range>(),
+        state->template sender<&State::record_deletion>(), state->template sender<&State::mark_reclaimed>(),
         state->template sender<&State::erase_stage>());
 }
 

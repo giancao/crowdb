@@ -49,8 +49,15 @@ class CheckpointPageStore
     std::atomic<uint64_t>           snapshot_sequence{0};
     std::atomic<bool>               needs_recovery{false};
 
-    [[nodiscard]] virtual bool                  supported() const noexcept                               = 0;
-    virtual void                                close_writer() noexcept                                  = 0;
+    [[nodiscard]] virtual bool supported() const noexcept = 0;
+    virtual void               close_writer() noexcept    = 0;
+
+    // Lets the store finish what its writer left open before `close_writer`.
+    virtual void submit_close_writer(AsyncCompletion complete) noexcept
+    {
+        complete.complete(Status::Ok());
+    }
+
     [[nodiscard]] virtual uint64_t              page_store_identity() const noexcept                     = 0;
     [[nodiscard]] virtual uint64_t              incarnation() const noexcept                             = 0;
     [[nodiscard]] virtual uint64_t              requested_wal_offset() const noexcept                    = 0;

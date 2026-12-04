@@ -165,4 +165,209 @@ TEST(ChunkWriteQueue, QueuedPagesShareOneAllocationAndKeepExactIndependentLocati
     ASSERT_TRUE(read_chunk_page_block(*kept, output, backend.credits.credits.reservation()).ok());
     EXPECT_EQ(output, test_page::on_chunk(inputs[4], kept->pack.chunk));
 }
+
+namespace
+{
+// Writes one member and waits for it, so that every batch runs on the first
+// pipe and holds that member alone.
+std::shared_ptr<ChunkPageBlock> write_one(TestChunkWrites &writes, test_chunk::TestRootPageStore &backend,
+                                          const std::array<uint8_t, 128> &input)
+{
+    std::shared_ptr<ChunkPageBlock> pack;
+    auto                            result = writes.submit(backend, input, &pack);
+    EXPECT_TRUE(result.get().ok());
+    return pack;
+}
+
+detail::ChunkLayout layout_of(test_chunk::TestRootPageStore &backend, detail::ChunkId chunk)
+{
+    detail::ChunkLayout layout;
+    EXPECT_TRUE(backend.transport->query_chunk(chunk, &layout).ok());
+    return layout;
+}
+
+Status confirm(test_chunk::TestRootPageStore &backend)
+{
+    auto promise = std::make_shared<std::promise<Status>>();
+    auto result  = promise->get_future();
+    submit_confirm_chunk_writes(
+        backend.domain, backend.credits.credits.reservation(),
+        {.context     = promise.get(),
+         .complete_fn = [](void  *raw,
+                           Status status) { static_cast<std::promise<Status> *>(raw)->set_value(std::move(status)); },
+         .owner       = promise});
+    return result.get();
+}
+
+void close_writes(test_chunk::TestRootPageStore &backend)
+{
+    auto promise = std::make_shared<std::promise<Status>>();
+    auto result  = promise->get_future();
+    submit_close_chunk_writes(
+        backend.domain,
+        {.context     = promise.get(),
+         .complete_fn = [](void  *raw,
+                           Status status) { static_cast<std::promise<Status> *>(raw)->set_value(std::move(status)); },
+         .owner       = promise});
+    EXPECT_TRUE(result.get().ok());
+}
+} // namespace
+
+TEST(ChunkWriteQueue, BatchesAppendToOneOpenChunkAndOneAdvanceConfirmsThemAll)
+{
+    test_chunk::TestRootPageStore                  backend;
+    TestChunkWrites                                writes(1);
+    std::array<std::array<uint8_t, 128>, 3>        inputs{};
+    std::array<std::shared_ptr<ChunkPageBlock>, 3> packs;
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        inputs[i] = test_page::member<128>(static_cast<uint8_t>(i + 1));
+        packs[i]  = write_one(writes, backend, inputs[i]);
+    }
+    // One chunk for three batches, each a stage of its own with its own range.
+    EXPECT_EQ(backend.transport->allocations, 1U);
+    EXPECT_EQ(backend.catalog->records.size(), 3U);
+    for (size_t i = 0; i < packs.size(); ++i) {
+        EXPECT_EQ(packs[i]->pack.chunk, packs[0]->pack.chunk);
+        EXPECT_EQ(packs[i]->pack.offset, i * 4096);
+        const auto &record = backend.catalog->records.at(packs[i]->pack.stage);
+        EXPECT_EQ(record.offset, i * 4096);
+        EXPECT_EQ(record.capacity, 4096U);
+        EXPECT_EQ(record.state, detail::ChunkStageState::Reloadable);
+    }
+    // No batch moved ChunkDB's cursor or sealed the chunk; the writer still
+    // reads what it wrote.
+    EXPECT_EQ(backend.transport->advances, 0U);
+    EXPECT_EQ(backend.transport->seals, 0U);
+    EXPECT_EQ(layout_of(backend, packs[0]->pack.chunk).acknowledged_bytes, 0U);
+    for (size_t i = 0; i < packs.size(); ++i) {
+        std::array<uint8_t, 128> output{};
+        ASSERT_TRUE(read_chunk_page_block(*packs[i], output, backend.credits.credits.reservation()).ok());
+        EXPECT_EQ(output, test_page::on_chunk(inputs[i], packs[i]->pack.chunk));
+    }
+    // One advance covers the three batches; with nothing new there is none.
+    ASSERT_TRUE(confirm(backend).ok());
+    EXPECT_EQ(backend.transport->advances, 1U);
+    auto layout = layout_of(backend, packs[0]->pack.chunk);
+    EXPECT_EQ(layout.acknowledged_bytes, 3U * 4096U);
+    EXPECT_FALSE(layout.sealed);
+    ASSERT_TRUE(confirm(backend).ok());
+    ASSERT_TRUE(confirm_chunk_writes(*backend.domain).ok());
+    EXPECT_EQ(backend.transport->advances, 1U);
+    const auto later = write_one(writes, backend, inputs[0]);
+    EXPECT_EQ(later->pack.offset, 3U * 4096U);
+    ASSERT_TRUE(confirm_chunk_writes(*backend.domain).ok());
+    EXPECT_EQ(backend.transport->advances, 2U);
+    EXPECT_EQ(layout_of(backend, later->pack.chunk).acknowledged_bytes, 4U * 4096U);
+    // Closing seals the chunk where its writing stopped.
+    close_writes(backend);
+    EXPECT_EQ(backend.transport->seals, 1U);
+    layout = layout_of(backend, later->pack.chunk);
+    EXPECT_TRUE(layout.sealed);
+    EXPECT_EQ(layout.acknowledged_bytes, 4U * 4096U);
+    writes.binding->drain();
+}
+
+TEST(ChunkWriteQueue, ANewChunkTakesTheBatchThatDoesNotFitAndTheFullOneIsSealedWithTheNextConfirmation)
+{
+    test_chunk::TestRootPageStore backend;
+    backend.domain->max_chunk_bytes = 2 * 4096;
+    TestChunkWrites                                writes(1);
+    const auto                                     input = test_page::member<128>();
+    std::array<std::shared_ptr<ChunkPageBlock>, 3> packs;
+    for (auto &pack : packs) {
+        pack = write_one(writes, backend, input);
+    }
+    EXPECT_EQ(packs[1]->pack.chunk, packs[0]->pack.chunk);
+    EXPECT_NE(packs[2]->pack.chunk, packs[0]->pack.chunk);
+    EXPECT_EQ(packs[2]->pack.offset, 0U);
+    EXPECT_EQ(backend.transport->allocations, 2U);
+    // The batch itself asked ChunkDB for nothing about the full chunk.
+    EXPECT_EQ(backend.transport->advances, 0U);
+    EXPECT_EQ(backend.transport->seals, 0U);
+    // The confirmation advances both chunks and seals the full one where
+    // its writing stopped.
+    ASSERT_TRUE(confirm(backend).ok());
+    EXPECT_EQ(backend.transport->advances, 2U);
+    EXPECT_EQ(backend.transport->seals, 1U);
+    const auto full = layout_of(backend, packs[0]->pack.chunk);
+    EXPECT_TRUE(full.sealed);
+    EXPECT_EQ(full.acknowledged_bytes, 2U * 4096U);
+    const auto open = layout_of(backend, packs[2]->pack.chunk);
+    EXPECT_FALSE(open.sealed);
+    EXPECT_EQ(open.acknowledged_bytes, 4096U);
+    // It is sealed once: later confirmations leave it alone.
+    ASSERT_TRUE(confirm(backend).ok());
+    EXPECT_EQ(backend.transport->seals, 1U);
+    std::array<uint8_t, 128> output{};
+    ASSERT_TRUE(read_chunk_page_block(*packs[0], output, backend.credits.credits.reservation()).ok());
+    EXPECT_EQ(output, test_page::on_chunk(input, packs[0]->pack.chunk));
+    writes.binding->drain();
+}
+
+TEST(ChunkWriteQueue, AFailedBatchEndsItsChunkAndItsRangeIsNeverConfirmed)
+{
+    test_chunk::TestRootPageStore backend;
+    TestChunkWrites               writes(1);
+    const auto                    input = test_page::member<128>();
+    const auto                    first = write_one(writes, backend, input);
+    // The second batch reaches the mirrors and fails there.
+    backend.transport->fail_writes = 1;
+    std::shared_ptr<ChunkPageBlock> failed;
+    EXPECT_FALSE(writes.submit(backend, input, &failed).get().ok());
+    const auto third = write_one(writes, backend, input);
+    // The next batch went into a new chunk. The confirmation seals the old
+    // one where the last good batch stopped, below the failed batch's range.
+    EXPECT_NE(third->pack.chunk, first->pack.chunk);
+    EXPECT_EQ(third->pack.offset, 0U);
+    ASSERT_TRUE(confirm(backend).ok());
+    const auto ended = layout_of(backend, first->pack.chunk);
+    EXPECT_TRUE(ended.sealed);
+    EXPECT_EQ(ended.acknowledged_bytes, 4096U);
+    EXPECT_EQ(layout_of(backend, third->pack.chunk).acknowledged_bytes, 4096U);
+    std::array<uint8_t, 128> output{};
+    ASSERT_TRUE(read_chunk_page_block(*first, output, backend.credits.credits.reservation()).ok());
+    EXPECT_EQ(output, test_page::on_chunk(input, first->pack.chunk));
+    writes.binding->drain();
+}
+
+TEST(ChunkWriteQueue, ACursorThatCannotBeAdvancedFailsTheConfirmation)
+{
+    test_chunk::TestRootPageStore backend;
+    TestChunkWrites               writes(1);
+    const auto                    pack = write_one(writes, backend, test_page::member<128>());
+    backend.transport->fail_advances   = 1;
+    EXPECT_EQ(confirm(backend).code(), Code::kUnavailable);
+    EXPECT_EQ(layout_of(backend, pack->pack.chunk).acknowledged_bytes, 0U);
+    // What was written stays pending: the next attempt confirms it.
+    ASSERT_TRUE(confirm(backend).ok());
+    EXPECT_EQ(layout_of(backend, pack->pack.chunk).acknowledged_bytes, 4096U);
+    writes.binding->drain();
+}
+
+TEST(ChunkWriteQueue, AReplacedChunkThatCannotBeSealedDoesNotHoldTheRootBackAndIsSealedLater)
+{
+    test_chunk::TestRootPageStore backend;
+    backend.domain->max_chunk_bytes = 4096;
+    TestChunkWrites writes(1);
+    const auto      first  = write_one(writes, backend, test_page::member<128>());
+    const auto      second = write_one(writes, backend, test_page::member<128>());
+    ASSERT_NE(second->pack.chunk, first->pack.chunk);
+    // Both cursors come up; the seal of the full chunk does not get through.
+    backend.transport->fail_seals = 1;
+    ASSERT_TRUE(confirm(backend).ok());
+    EXPECT_EQ(backend.transport->advances, 2U);
+    auto full = layout_of(backend, first->pack.chunk);
+    EXPECT_FALSE(full.sealed);
+    EXPECT_EQ(full.acknowledged_bytes, 4096U);
+    // The next confirmation has no cursor to move and tries the seal again.
+    ASSERT_TRUE(confirm(backend).ok());
+    EXPECT_EQ(backend.transport->advances, 2U);
+    EXPECT_EQ(backend.transport->seals, 2U);
+    EXPECT_TRUE(layout_of(backend, first->pack.chunk).sealed);
+    // Closing seals the open chunk and has nothing left of the full one.
+    close_writes(backend);
+    EXPECT_EQ(backend.transport->seals, 3U);
+    EXPECT_TRUE(layout_of(backend, second->pack.chunk).sealed);
+    writes.binding->drain();
+}
 } // namespace crowdb::tree

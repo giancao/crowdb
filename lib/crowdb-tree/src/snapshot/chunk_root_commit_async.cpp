@@ -76,6 +76,18 @@ void ChunkRootCommit::submit_step(bool stopped, std::shared_ptr<ScheduledPageSto
             }
             return;
         }
+        case Stage::Confirm:
+            submit_confirm_chunk_writes(domain_, metadata_, step_reply(+[](void *raw, Status status) {
+                                            auto &self = *static_cast<ChunkRootCommit *>(raw);
+                                            if (status.ok()) {
+                                                self.stage_ = Stage::Begin;
+                                            }
+                                            else {
+                                                status = self.fail(std::move(status));
+                                            }
+                                            self.complete_step(std::move(status));
+                                        }));
+            return;
         case Stage::Begin: {
             auto status = catalog->check_read_owner();
             if (!status.ok()) {

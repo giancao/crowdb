@@ -2,10 +2,34 @@
 // Licensed under the Apache License, Version 2.0.
 #include "chunk_stage_gc.h"
 
+#include "chunk_frame.h"
 #include "chunk_physical_registry.h"
 
 namespace crowdb::tree::detail
 {
+ChunkByteRange stage_range(const ChunkStageRecord &record) noexcept
+{
+    return {.offset = record.offset, .length = record.capacity};
+}
+
+StageRangeRetry stage_range_retry(const ChunkStageRecord &record, const ChunkLayout &layout,
+                                  ChunkByteRange *range) noexcept
+{
+    const uint64_t unit      = kChunkBitmapUnitBytes;
+    const uint64_t confirmed = ((layout.acknowledged_bytes + unit - 1) / unit) * unit;
+    if (record.offset + record.capacity <= confirmed) {
+        return StageRangeRetry::kFailed;
+    }
+    if (!layout.sealed) {
+        return StageRangeRetry::kLater;
+    }
+    if (record.offset >= confirmed) {
+        return StageRangeRetry::kNothing;
+    }
+    *range = {.offset = record.offset, .length = confirmed - record.offset};
+    return StageRangeRetry::kClamped;
+}
+
 ChunkStageGcResult reclaim_retired_stage(RootCatalog &catalog, ChunkTransport &transport, uint64_t tree, uint64_t epoch,
                                          ChunkStageId id, const std::shared_ptr<AllocationBudget> &budget,
                                          const std::shared_ptr<ChunkPhysicalRegistry> &registry)
@@ -71,19 +95,43 @@ try {
                 }
             }
         }
-        result.status = transport.drain_fixed_chunk({record->chunk_high, record->chunk_low});
-        if (!result.status.ok() && result.status.code() != Code::kNotFound) {
-            return result;
+        // No drain precedes marking the range deleted: ChunkDB reuses a
+        // strip's space only after the window in which a late write could
+        // still arrive.
+        const ChunkId chunk{record->chunk_high, record->chunk_low};
+        bool          emptied = false;
+        if (record->capacity != 0) {
+            auto range    = stage_range(*record);
+            result.status = transport.delete_chunk_ranges(chunk, std::span(&range, 1), &emptied);
+            if (result.status.code() == Code::kUnavailable) {
+                ChunkLayout layout;
+                if (!transport.query_chunk(chunk, &layout).ok()) {
+                    return result;
+                }
+                switch (stage_range_retry(*record, layout, &range)) {
+                case StageRangeRetry::kFailed:
+                    return result;
+                case StageRangeRetry::kLater:
+                    // The stage stays Deleting for the next round.
+                    result.status = Status::Ok();
+                    return result;
+                case StageRangeRetry::kNothing:
+                    result.status = Status::Ok();
+                    break;
+                case StageRangeRetry::kClamped:
+                    result.status = transport.delete_chunk_ranges(chunk, std::span(&range, 1), &emptied);
+                    break;
+                }
+            }
+            if (!result.status.ok()) {
+                return result;
+            }
         }
-        // A completed earlier delete can make the drain lookup absent. The
-        // durable Deleting authority still requires an idempotent delete ack.
-        result.status = transport.delete_chunk({record->chunk_high, record->chunk_low});
-        if (!result.status.ok()) {
-            return result;
-        }
-        result.deletion_acknowledged = true;
-        if (registry) {
-            result.status = registry->deleted(record->id, {record->chunk_high, record->chunk_low}, receipt, budget);
+        result.deletion_acknowledged = emptied;
+        // The ledger entry is the chunk's: it goes when the chunk holds no
+        // strip any more.
+        if (registry && emptied) {
+            result.status = registry->deleted(record->id, chunk, receipt, budget);
             if (!result.status.ok()) {
                 return result;
             }
@@ -105,14 +153,7 @@ try {
         result.status = Status::unavailable("stage still protects a live or unresolved pack");
         return result;
     }
-    // A persisted Reclaimed record is itself proof of an acknowledged physical
-    // delete, including recovery after the final metadata erase was interrupted.
-    if (registry) {
-        result.status = registry->deleted(record->id, {record->chunk_high, record->chunk_low}, {}, budget);
-        if (!result.status.ok()) {
-            return result;
-        }
-    }
+    // A persisted Reclaimed record says the stage's range is marked deleted.
     result.status        = catalog.compare_stage(tree, epoch, record, {});
     result.stage_removed = result.status.ok();
     return result;

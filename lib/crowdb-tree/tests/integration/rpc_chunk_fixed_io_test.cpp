@@ -19,6 +19,7 @@ struct TestFixedIoService
     std::atomic<bool>     sync_requested{false};
     std::atomic<uint32_t> write_size{UINT32_MAX};
     std::atomic<uint64_t> ordering_offset{UINT64_MAX};
+    std::atomic<uint32_t> reads{0};
 
     static void handle(uint64_t request_id, uint64_t /*unused*/, uint16_t message, const uint8_t *control,
                        uint32_t length, const uint8_t * /*unused*/, uint32_t /*unused*/, void *connection, void *frame,
@@ -42,6 +43,7 @@ struct TestFixedIoService
             ASSERT_TRUE(verifier.VerifyBuffer<dio::FBDiskReadRequest>(nullptr));
             const auto *request = flatbuffers::GetRoot<dio::FBDiskReadRequest>(control);
             timestamp.store(request->read_create_time_ms());
+            reads.fetch_add(1);
             bytes = request->size();
             ASSERT_LE(bytes, data.size());
             builder.Finish(
@@ -73,6 +75,18 @@ class RpcChunkFixedIo : public ::testing::Test
     std::unique_ptr<RpcChunkTransport> transport;
     const ChunkId                      id{0x0200'0000'0000'0042ULL, 144};
 
+    // A transport over the same services: the writer's, or another process's.
+    std::unique_ptr<RpcChunkTransport> connect()
+    {
+        const ct_chunk_rpc_disk_route  disk{.disk_id_high = 9, .disk_id_low = 10, .route = fixture.routes[0]};
+        ct_chunk_rpc_transport_options options{};
+        options.disk_routes      = &disk;
+        options.disk_route_count = 1;
+        options.rpc_timeout_ms   = 50;
+        options.chunkdb_resolver = fixture.resolver();
+        return std::make_unique<RpcChunkTransport>(options);
+    }
+
     void SetUp() override
     {
         io.server = fixture.services[0].server;
@@ -80,13 +94,7 @@ class RpcChunkFixedIo : public ::testing::Test
              {crowdb::rpc::proto::FBMsgType_EDiskReadRequest, crowdb::rpc::proto::FBMsgType_EDiskWriteRequest}) {
             crowdb_rpc_server_register_handler(io.server, message, TestFixedIoService::handle, &io, nullptr);
         }
-        const ct_chunk_rpc_disk_route  disk{.disk_id_high = 9, .disk_id_low = 10, .route = fixture.routes[0]};
-        ct_chunk_rpc_transport_options options{};
-        options.disk_routes      = &disk;
-        options.disk_route_count = 1;
-        options.rpc_timeout_ms   = 50;
-        options.chunkdb_resolver = fixture.resolver();
-        transport                = std::make_unique<RpcChunkTransport>(options);
+        transport = connect();
         ASSERT_TRUE(await_chunk_rpc<&RpcChunkTransport::submit_allocate_fixed_chunk>(*transport, id, 4096, 17,
                                                                                      PagePurpose::kBtreePage)
                         .ok());
@@ -114,6 +122,76 @@ TEST_F(RpcChunkFixedIo, ReadRequiresNewServerReceiptAndKeepsOriginalRequestAge)
                                                                             data.size(), context)
                   .code(),
               Code::kNotSupported);
+}
+
+TEST_F(RpcChunkFixedIo, TheWriterReadsWhatItWroteBeforeTheCursorIsAdvanced)
+{
+    const ChunkIoContext context{.created_ms = 1234};
+    io.age_receipt.store(true);
+    std::array<uint8_t, 4> data{};
+    auto                   read = [&] {
+        return await_chunk_rpc<&RpcChunkTransport::submit_read_fixed_mirror>(*transport, id, 0, 0, data.data(),
+                                                                             data.size(), context);
+    };
+    // Nothing is written yet and nothing is acknowledged.
+    EXPECT_EQ(read().code(), Code::kUnavailable);
+    // Every advance persists the chunk record, so the writer records what it
+    // wrote and reads it back without one.
+    ASSERT_TRUE(transport->record_written(id, 4).ok());
+    ASSERT_TRUE(read().ok());
+    EXPECT_EQ(data, (std::array<uint8_t, 4>{1, 2, 3, 4}));
+    EXPECT_EQ(fixture.services[0].advances.load(), 0U);
+    // The boundary stays inside the chunk, and only an open chunk of this
+    // writer has one.
+    EXPECT_EQ(transport->record_written(id, (uint64_t{TestChunkRouteService::kStripKb} * 1024) + 1).code(),
+              Code::kInvalidArgument);
+    EXPECT_EQ(transport->record_written(ChunkId(0x0200'0000'0000'0042ULL, 146), 4).code(), Code::kUnavailable);
+}
+
+TEST_F(RpcChunkFixedIo, AReaderLooksAgainOnceWhenTheCursorMovedPastItsCachedLayout)
+{
+    const ChunkIoContext context{.created_ms = 1234};
+    io.age_receipt.store(true);
+    auto &service = fixture.services[0];
+    service.layout_validity_ms.store(60'000);
+    // Another process: it holds no writer state for the chunk and never seals it.
+    const auto  reader = connect();
+    ChunkLayout layout;
+    ASSERT_TRUE(await_chunk_rpc<&RpcChunkTransport::submit_query_chunk>(*reader, id, &layout).ok());
+    EXPECT_EQ(layout.acknowledged_bytes, 0U);
+    EXPECT_FALSE(layout.sealed);
+    // The writer advances after the reader cached that layout.
+    ASSERT_TRUE(await_chunk_rpc<&RpcChunkTransport::submit_advance_write>(*transport, id, 0, 4).ok());
+    const auto             queries = service.queries.load();
+    std::array<uint8_t, 8> data{};
+    auto                   read = [&](size_t length) {
+        return await_chunk_rpc<&RpcChunkTransport::submit_read_fixed_mirror>(*reader, id, 0, 0, data.data(), length,
+                                                                             context);
+    };
+    ASSERT_TRUE(read(4).ok());
+    EXPECT_EQ(service.queries.load(), queries + 1);
+    // Inside the refreshed layout no further query is made.
+    ASSERT_TRUE(read(4).ok());
+    EXPECT_EQ(service.queries.load(), queries + 1);
+    // Past the cursor even after a fresh look: one query, then the refusal.
+    EXPECT_EQ(read(8).code(), Code::kUnavailable);
+    EXPECT_EQ(service.queries.load(), queries + 2);
+    EXPECT_EQ(service.seals.load(), 0U);
+}
+
+TEST_F(RpcChunkFixedIo, TheFenceOfAppendedStripsLeavesTheOlderOnesOut)
+{
+    const ChunkIoContext context{.created_ms = 1234};
+    io.age_receipt.store(true);
+    ASSERT_TRUE(await_chunk_rpc<&RpcChunkTransport::submit_append_strips>(*transport, id, 1).ok());
+    io.reads.store(0);
+    ASSERT_TRUE(await_chunk_rpc<&RpcChunkTransport::submit_verify_fixed_read_fence>(*transport, id, 1, context).ok());
+    EXPECT_EQ(io.reads.load(), 2U);
+    io.reads.store(0);
+    ASSERT_TRUE(await_chunk_rpc<&RpcChunkTransport::submit_verify_fixed_read_fence_from>(
+                    *transport, id, uint64_t{TestChunkRouteService::kStripKb} * 1024, 1, context)
+                    .ok());
+    EXPECT_EQ(io.reads.load(), 1U);
 }
 
 TEST_F(RpcChunkFixedIo, DrainRequiresZeroByteSynchronizedBarrier)

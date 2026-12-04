@@ -128,8 +128,9 @@ Status validate_chunk_pin_stage(const PageChunkStoreDomain &domain, const detail
 {
     if (!record || record->tree_id != domain.tree || record->id != pack.stage ||
         record->chunk_high != pack.chunk.high || record->chunk_low != pack.chunk.low ||
-        record->purpose != static_cast<uint32_t>(pack.purpose) || pack.offset > record->capacity ||
-        detail::chunk_framed_length(pack.length, pack.purpose) > record->capacity - pack.offset ||
+        record->purpose != static_cast<uint32_t>(pack.purpose) || pack.offset < record->offset ||
+        pack.offset - record->offset > record->capacity ||
+        detail::chunk_framed_length(pack.length, pack.purpose) > record->capacity - (pack.offset - record->offset) ||
         std::none_of(record->packs.begin(), record->packs.end(), [&](const auto &stored) {
             return stored.offset == pack.offset && stored.length == pack.length && stored.checksum == pack.checksum;
         })) {

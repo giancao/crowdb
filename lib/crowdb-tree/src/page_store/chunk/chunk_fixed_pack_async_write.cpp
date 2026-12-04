@@ -27,6 +27,34 @@ template <class State> auto fixed_pack_write_flow(State *state)
                           CallbackSender(state, &State::reloadable));
 }
 
+// An append neither advances the cursor nor seals: both persist the chunk
+// record, so they are done once for many batches.
+template <class State> auto fixed_pack_append_flow(State *state)
+{
+    auto mirrors = stdexec::when_all(CallbackSender(state, &State::template write_mirror<0>),
+                                     CallbackSender(state, &State::template write_mirror<1>),
+                                     CallbackSender(state, &State::template write_mirror<2>),
+                                     CallbackSender(state, &State::template write_mirror<3>),
+                                     CallbackSender(state, &State::template write_mirror<4>));
+    return exec::sequence(CallbackSender(state, &State::prepare_registry), CallbackSender(state, &State::reserve),
+                          CallbackSender(state, &State::extend), CallbackSender(state, &State::fence_new),
+                          CallbackSender(state, &State::mark_writing), std::move(mirrors),
+                          CallbackSender(state, &State::mark_written), CallbackSender(state, &State::reloadable));
+}
+
+template <class State> struct AppendExecution
+{
+    using Connected = stdexec::connect_result_t<decltype(fixed_pack_append_flow(static_cast<State *>(nullptr))),
+                                                typename State::Receiver>;
+
+    explicit AppendExecution(State *owner)
+        : connected(stdexec::connect(fixed_pack_append_flow(owner), typename State::Receiver{owner}))
+    {
+    }
+
+    Connected connected;
+};
+
 template <class State> struct PackExecution
 {
     using Connected = stdexec::connect_result_t<decltype(fixed_pack_write_flow(static_cast<State *>(nullptr))),
@@ -58,8 +86,8 @@ ChunkFixedPackStore::AsyncWrite::AsyncWrite(ChunkFixedPackStore value, std::shar
     }
 }
 
-Status ChunkFixedPackStore::AsyncWrite::prepare(ChunkStageId operation, ChunkId fixed, PagePurpose purpose,
-                                                std::span<const Write> supplied)
+Status ChunkFixedPackStore::AsyncWrite::prepare(ChunkStageId operation, ChunkId fixed, uint64_t base,
+                                                PagePurpose purpose, std::span<const Write> supplied)
 {
     assert(reserved && writing && final_record);
     if (!writer.supported()) {
@@ -91,6 +119,7 @@ Status ChunkFixedPackStore::AsyncWrite::prepare(ChunkStageId operation, ChunkId 
     reservation.chunk_high = fixed.high;
     reservation.chunk_low  = fixed.low;
     reservation.capacity   = bytes;
+    reservation.offset     = base;
     reservation.purpose    = static_cast<uint32_t>(purpose);
     reservation.state      = ChunkStageState::Reserved;
     auto status            = validate_stage_record(reservation);
@@ -108,8 +137,11 @@ Status ChunkFixedPackStore::AsyncWrite::prepare(ChunkStageId operation, ChunkId 
         if (!status.ok()) {
             return status;
         }
+        // Each member carries the id of the chunk it is written into. That
+        // id is outside the frame's CRC, so it is filled in here, where the
+        // chunk is known.
         write.packs.push_back(
-            {.offset   = offset,
+            {.offset   = base + offset,
              .length   = static_cast<uint32_t>(item.input.size()),
              .checksum = fixed_pack_checksum(purpose, item.input, std::span(framed->bytes).subspan(offset, length))});
         offset += chunk_allocated_length(item.input.size(), purpose);
@@ -179,12 +211,36 @@ try {
     auto state             = reserved_shared<AsyncWrite>(budget, *this, budget, completion);
     state->physical_out    = physical;
     state->physical_budget = physical_budget ? physical_budget : budget;
-    auto status            = state->prepare(operation, fixed, purpose, inputs);
+    auto status            = state->prepare(operation, fixed, 0, purpose, inputs);
     if (!status.ok()) {
         completion.complete(std::move(status));
         return;
     }
     auto execution        = reserved_shared<PackExecution<AsyncWrite>>(budget, state.get());
+    state->execution      = execution;
+    state->accepted_owner = std::move(state);
+    stdexec::start(execution->connected);
+}
+catch (const std::bad_alloc &) {
+    completion.complete(Status::resource_exhausted());
+}
+
+void ChunkFixedPackStore::submit_append_many(ChunkStageId operation, const ChunkAppendPlace &place, PagePurpose purpose,
+                                             std::span<const Write>                   inputs,
+                                             const std::shared_ptr<AllocationBudget> &budget,
+                                             AsyncCompletion completion, std::shared_ptr<ChunkPhysicalPack> *physical,
+                                             const std::shared_ptr<AllocationBudget> &physical_budget)
+try {
+    auto state             = reserved_shared<AsyncWrite>(budget, *this, budget, completion);
+    state->physical_out    = physical;
+    state->physical_budget = physical_budget ? physical_budget : budget;
+    state->place           = place;
+    auto status            = state->prepare(operation, place.chunk, place.base, purpose, inputs);
+    if (!status.ok()) {
+        completion.complete(std::move(status));
+        return;
+    }
+    auto execution        = reserved_shared<AppendExecution<AsyncWrite>>(budget, state.get());
     state->execution      = execution;
     state->accepted_owner = std::move(state);
     stdexec::start(execution->connected);

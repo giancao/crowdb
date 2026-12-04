@@ -7,7 +7,7 @@
 use super::padded_shared_objects;
 use crate::common::finalization::TestFinalization;
 use crowdb_chunkdb::task::TaskOutcome;
-use crowdb_protocol::chunkdb::rpc::{Chunk, ChunkState, ChunkType, DeleteChunkRangeRequest};
+use crowdb_protocol::chunkdb::rpc::{Chunk, ChunkRange, ChunkState, ChunkType, DeleteChunkRangeRequest};
 
 const UNIT: u32 = 4096;
 
@@ -134,8 +134,10 @@ async fn a_restart_keeps_the_sealed_length_and_the_units_cleared_after_the_seal(
         .handler
         .delete_chunk_range(&DeleteChunkRangeRequest {
             chunk_id: Some(id),
-            chunk_offset: 2 * UNIT,
-            chunk_size: 2 * UNIT,
+            ranges: vec![ChunkRange {
+                offset: 2 * UNIT,
+                size: 2 * UNIT,
+            }],
             expected_modify_ts: 0,
         })
         .await

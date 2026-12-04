@@ -16,6 +16,16 @@ pub(super) struct StageGuard {
     pub creator: Option<WriterOwner>,
 }
 
+/// The stage whose creation claimed a chunk, from its `chunk-stage` entry.
+fn claimed_by(bytes: &[u8]) -> Result<StageId, CtError> {
+    let words = decode_words::<3>(bytes)?;
+    Ok(StageId {
+        owner_epoch: words[0],
+        operation_high: words[1],
+        operation_low: words[2],
+    })
+}
+
 impl KvRootCatalogStore {
     pub(super) async fn load_stage_guard(&self, id: StageId) -> Result<StageGuard, CtError> {
         let key = operation_key(self.tree_id, b"stage-guard", id);
@@ -96,27 +106,34 @@ impl KvRootCatalogStore {
             record.id.operation_high,
             record.id.operation_low,
         ]);
+        // A chunk belongs to the writer incarnation whose stage first named
+        // it. That writer puts its stages into the chunk one after another, so
+        // further stages of the same incarnation may name it too. The entry
+        // stays after stage cleanup: no other writer can ever allocate or
+        // extend the same ChunkId.
+        let claimed = match &current {
+            Some((bytes, _)) => Some(claimed_by(bytes)?),
+            None => None,
+        };
         if creating {
-            // The identity tombstone remains after stage cleanup. A fixed ChunkId
-            // cannot be allocated a second time under a different operation.
-            if current.is_some() {
+            if claimed.is_some_and(|owner| owner.writer() != record.id.writer()) {
                 return Err(CtError::Unavailable);
             }
             let creator = self.writer_owner()?;
-            let mut ops = vec![
-                BatchOp::Put {
+            let mut ops = vec![self.stage_guard_put(
+                record.id,
+                StageGuard {
+                    creator,
+                    pins: u64::from(creator.is_some()),
+                    ..StageGuard::default()
+                },
+            )];
+            if claimed.is_none() {
+                ops.push(BatchOp::Put {
                     key: Bytes::from(key),
                     value: Bytes::from(identity),
-                },
-                self.stage_guard_put(
-                    record.id,
-                    StageGuard {
-                        creator,
-                        pins: u64::from(creator.is_some()),
-                        ..StageGuard::default()
-                    },
-                ),
-            ];
+                });
+            }
             if let Some(owner) = creator {
                 // Protect the output before Reloadable publication. The native
                 // operation transfers this exact pin to its returned backing.
@@ -149,7 +166,7 @@ impl KvRootCatalogStore {
             }
             return Ok(ops);
         }
-        if current.as_ref().map(|(bytes, _)| bytes.as_ref()) != Some(identity.as_slice()) {
+        if claimed.map(|owner| owner.writer()) != Some(record.id.writer()) {
             return Err(CtError::Unavailable);
         }
         if next.map_or(true, |next| {
@@ -160,8 +177,9 @@ impl KvRootCatalogStore {
         }) {
             let guard = self.load_stage_guard(record.id).await?;
             if let Some(creator) = guard.creator {
-                // Sealed packs have no outstanding disk writes. Unsealed packs
-                // remain protected until their exact writer has stopped.
+                // A stage past Writing has every mirror write acknowledged.
+                // One still being written remains protected until its exact
+                // writer has stopped.
                 if matches!(record.state, StageState::Reserved | StageState::Writing) {
                     self.require_completed_recovery().await?;
                     if !self.operation_is_excluded(record.id, creator).await? {

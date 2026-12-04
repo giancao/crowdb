@@ -2,6 +2,7 @@
 // Licensed under the Apache License, Version 2.0.
 #pragma once
 #include "btree/allocation_reservation.h"
+#include "chunk_append_target.h"
 #include "chunk_root_catalog.h"
 
 #include <span>
@@ -70,6 +71,15 @@ class ChunkFixedPackStore
                              const std::shared_ptr<AllocationBudget> &budget, AsyncCompletion completion,
                              std::shared_ptr<ChunkPhysicalPack>      *physical        = nullptr,
                              const std::shared_ptr<AllocationBudget> &physical_budget = {});
+    // Writes the batch where `place` says: behind the previous batch of an
+    // open chunk, after appending strips if it does not fit, or into a new
+    // chunk. The chunk stays open: whoever holds the open chunks advances its
+    // cursor before a root is published and seals it once it gets no more
+    // batches.
+    void   submit_append_many(ChunkStageId operation, const ChunkAppendPlace &place, PagePurpose purpose,
+                              std::span<const Write> inputs, const std::shared_ptr<AllocationBudget> &budget,
+                              AsyncCompletion completion, std::shared_ptr<ChunkPhysicalPack> *physical = nullptr,
+                              const std::shared_ptr<AllocationBudget> &physical_budget = {});
     void   submit_read_into(const ChunkFixedPackRef &ref, const std::shared_ptr<AllocationBudget> &budget,
                             std::span<uint8_t> output, AsyncCompletion completion,
                             std::shared_ptr<ScheduledPageStore> cpu = {}) const;

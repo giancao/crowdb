@@ -345,6 +345,7 @@ fn delete_chunk_range_response_success() {
             range_start: 0,
             range_end: 0,
             reclaimed: true,
+            chunk: None,
         },
     );
     fbb.finish(resp, None);
@@ -355,6 +356,7 @@ fn delete_chunk_range_response_success() {
     assert_eq!(view.request_id(), Some(42));
     assert!(view.ok());
     assert!(view.reclaimed());
+    assert!(view.chunk().is_none());
     assert_eq!(view.ret_code(), FBChunkdbRetCode::Success);
 }
 

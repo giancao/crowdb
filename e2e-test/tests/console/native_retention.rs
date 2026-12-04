@@ -110,9 +110,9 @@ async fn maintenance_retires_old_roots_and_deletes_their_tree_chunks() {
             tree_chunks(&context).await
         );
     };
-    // A removed stage is a chunk whose deletion `ChunkDB` acknowledged to the
-    // Tree. The listing is printed as a second view of it and not asserted:
-    // how long a deleted chunk stays listed is up to the cleanup of `ChunkDB`.
+    // A removed stage is a range of a chunk that `ChunkDB` marked deleted for
+    // the Tree. The listing is printed as a second view and not asserted:
+    // when a chunk's space goes back is up to the cleanup of `ChunkDB`.
     eprintln!(
         "[PHASE] native retention: {done:?} after {}ms, tree chunks by (type, state)={:?}",
         started.elapsed().as_millis(),

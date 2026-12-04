@@ -21,6 +21,10 @@ struct ChunkFixedPackStore::AsyncWrite
         static void      written(void *, Status);
     };
 
+    // Steps only an append takes.
+    static void                           extend(void *, CallbackComplete, void *);
+    static void                           fence_new(void *, CallbackComplete, void *);
+    static void                           mark_written(void *, CallbackComplete, void *);
     static void                           prepare_registry(void *, CallbackComplete, void *);
     static void                           reserve(void *, CallbackComplete, void *);
     static void                           allocate(void *, CallbackComplete, void *);
@@ -62,7 +66,9 @@ struct ChunkFixedPackStore::AsyncWrite
     };
 
     AsyncWrite(ChunkFixedPackStore value, std::shared_ptr<AllocationBudget> account, AsyncCompletion done);
-    Status prepare(ChunkStageId operation, ChunkId fixed, PagePurpose purpose, std::span<const Write> supplied);
+    // `base` is where the batch starts in the chunk: 0 for a chunk of its own.
+    Status                   prepare(ChunkStageId operation, ChunkId fixed, uint64_t base, PagePurpose purpose,
+                                     std::span<const Write> supplied);
     AsyncCompletion          begin(CallbackComplete done, void *receiver);
     ChunkTransportCompletion transport_completion();
     void                     finish(Status status) noexcept;
@@ -75,7 +81,9 @@ struct ChunkFixedPackStore::AsyncWrite
         return *record; // NOLINT(bugprone-unchecked-optional-access)
     }
 
-    ChunkFixedPackStore                  writer;
+    ChunkFixedPackStore writer;
+    // Where an append goes; a batch with a chunk of its own leaves it empty.
+    ChunkAppendPlace                     place;
     std::shared_ptr<AllocationBudget>    budget;
     std::shared_ptr<AllocationBudget>    physical_budget;
     AsyncCompletion                      completion;
