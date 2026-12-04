@@ -43,6 +43,18 @@ pub enum MetadataStoreError {
     MissingRevision,
 }
 
+impl MetadataStoreError {
+    pub(crate) fn definitely_unwritten(&self) -> bool {
+        matches!(
+            self,
+            Self::Key(_)
+                | Self::Client(
+                    ClientError::TooLarge | ClientError::SequenceExhausted | ClientError::InvalidRequest(_)
+                )
+        )
+    }
+}
+
 impl ChunkKvMetadataStore {
     #[must_use]
     pub fn new(client: Arc<ChunkKvClient>) -> Self {

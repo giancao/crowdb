@@ -78,6 +78,7 @@ class Case:
     s3_node_fault: bool = False
     s3_policy: bool = False
     access_protocol: bool = False
+    large_part_disks: bool = False
     iceberg_native_files: bool = False
     iceberg_catalog_lifecycle: bool = False
     iceberg_gc: bool = False
@@ -341,6 +342,7 @@ S3_RECOVERY_CASES = tuple(Case("s3.recovery", "s3.recovery::" + service, sdk_cli
 S3_SPECIAL_CASES = tuple(Case("s3.nodes", f"access_s3::node_failure::node_{node}_outage_preserves_existing_and_new_objects", s3_node_fault=True)
                         for node in ("one", "two", "three")) + (
                     Case("s3.recovery", "access_s3::node_failure::protected_restart_preserves_objects_and_fixed_endpoints", s3_node_fault=True),
+                    Case("s3.policy", "access_s3::protocol_http::streaming_put_and_part_obey_http_boundaries_and_reclaim_failed_chunks", access_protocol=True, large_part_disks=True, client_timeout=600),
                     Case("s3.policy", "access_s3::protocol_http::combined_http_listeners_keep_protocol_chunk_policies_separate", access_protocol=True),
                     Case("s3.policy", "access_s3::policy::s3_and_iceberg_keep_distinct_policies_on_protected_storage", s3_policy=True),
                     Case("s3.policy", "access_s3::policy_failure::protected_two_copy_write_stops_after_repair_and_chunk_rotation_fail", s3_policy=True, diskio_process_exit=True),
@@ -375,6 +377,7 @@ ICEBERG_CASES = (
 
     Case("iceberg.files", "access_iceberg::file_http::streaming::ordinary_put_size_matrix_streams_and_reads_ranges", iceberg_deferred_access=True),
     Case("iceberg.files", "access_iceberg::file_http::streaming::slow_socket_resumes_upload_after_writer_drains", iceberg_deferred_access=True),
+    Case("iceberg.files", "access_iceberg::file_http::streaming::unsigned_streams_and_standard_parts_reclaim_failed_chunks", iceberg_deferred_access=True, large_part_disks=True, client_timeout=600),
     Case("iceberg.files", "access_iceberg::file_http::routing::small_routing_is_strict_at_the_strip_threshold", iceberg_deferred_access=True),
 
     Case("iceberg.files", "access_iceberg::file_http::cleanup::concurrent_multipart_creates_use_independent_sessions", iceberg_deferred_access=True),
@@ -573,6 +576,9 @@ DATASET_CASES = (
     Case("dataset.sdk", "dataset::sdk_real_payload_restart",dataset_sdk=True,client_timeout=600),
     Case("dataset.sdk", "dataset::sdk_split_revision_round_trip",dataset_sdk=True,client_timeout=600),
     Case("dataset.http", "access_dataset_split::split_commit_restart_preserves_candidates_receipts_and_historical_members",client_timeout=600),
+    Case("dataset.http", "access_dataset::upload_faults::lost_receipt_and_failed_delete_preserve_only_reachable_or_unreclaimed_chunks", client_timeout=600),
+    Case("dataset.http", "access_dataset::streaming::wire_and_session_lengths_select_independent_writers", client_timeout=600),
+    Case("dataset.http", "access_dataset::streaming::direct_and_retried_part_use_the_active_ec_layout",client_timeout=600),
     Case("dataset.http", "access_dataset::listener_authenticates_and_serves_create_open"),
     Case("dataset.http", "access_dataset::publish_persist_restart_and_scan_round_trip"),
 )
@@ -729,11 +735,11 @@ def allocate_cluster(case, image, artifacts, bundle, data_root):
                                     file_grant_ttl_ms=case.iceberg_file_grant_ttl_ms,
                                     gc_retry_base_ms=case.iceberg_gc_retry_base_ms,
                                     gc_catalogs=case.iceberg_gc_catalogs,
-                                    deferred_access=case.iceberg_deferred_access,
+                                    deferred_access=case.iceberg_deferred_access, large_part_disks=case.large_part_disks,
                                     replay_budget_bytes=case.chunk_kv_replay_budget_bytes,
                                     data_root=data_root)
     if case.access_protocol:
-        return AccessProtocolCluster(image, artifacts, bundle, data_root=data_root)
+        return AccessProtocolCluster(image, artifacts, bundle, large_part_disks=case.large_part_disks, data_root=data_root)
     if case.s3_node_fault:
         return S3NodeCluster(image, artifacts, bundle, data_root=data_root)
     if case.s3_policy:

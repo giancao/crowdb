@@ -162,8 +162,14 @@ async fn dispatch(c: DatasetClient, name: &str, args: &str) -> Result<String, Er
         "complete_upload" => output!(c.complete_upload(id()?).await),
         "abort_upload" => output!(c.abort_upload(id()?).await),
         "upload_file" => {
+            let path = v["path"]
+                .as_str()
+                .ok_or_else(|| Error::Invalid("file path".into()))?;
+            if v["part_size"].is_null() {
+                return Ok(serde_json::to_string(&c.upload_file(path, id()?).await?)?);
+            }
             let options = crowdb_sdk_dataset::UploadOptions {
-                part_size: usize::try_from(v["part_size"].as_u64().unwrap_or(1024 * 1024))
+                part_size: usize::try_from(v["part_size"].as_u64().unwrap_or(8 * 1024 * 1024))
                     .map_err(|_| Error::Limit)?,
                 concurrency: usize::try_from(v["concurrency"].as_u64().unwrap_or(4))
                     .map_err(|_| Error::Limit)?,

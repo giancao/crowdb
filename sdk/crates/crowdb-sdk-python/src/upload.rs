@@ -13,9 +13,9 @@ pub(super) fn part(
     control: bool,
 ) -> PyResult<NativeOperation> {
     resources.check()?;
-    if data.is_empty() || data.len() > 4 * 1024 * 1024 {
+    if data.is_empty() || data.len() as u64 > 5_u64 << 30 {
         return Err(PyRuntimeError::new_err(
-            "upload part must contain 1 byte through 4 MiB",
+            "upload part must contain 1 byte through 5 GiB",
         ));
     }
     let id: crowdb_sdk_dataset::v2::OpaqueId = match id.parse() {

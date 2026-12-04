@@ -18,8 +18,12 @@ class AccessDatasetCluster(ChunkKvCluster):
         super().start()
         index = 12
         address = str(ipaddress.ip_address(self.addresses[0]) + index)
+        # The persistent fixture has six racks. Exercise real 4+2 writes and rotation.
+        config = self.artifacts / "dataset-access.toml"
+        config.write_text("[small_write]\nec_data = 4\nec_code = 2\n[dataset]\nmax_chunk_size = 16777216\n")
         observed = start_node(self, index, node_data(self, index),
-            ("server", "access", "dataset", "serve"), address,
+            ("server", "access", "dataset", "serve", "--config", "/opt/crowdb/etc/dataset-access.toml"), address,
+            mounts=(f"type=bind,source={config},target=/opt/crowdb/etc/dataset-access.toml,readonly",),
             environment=(
                 "CROWDB_MANAGEMENT_SEEDS=" + ",".join(self.origins[:3]),
                 f"CROWDB_DATASET_LISTEN={address}:7503",

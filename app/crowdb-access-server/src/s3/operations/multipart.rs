@@ -4,7 +4,7 @@
 //! Authenticated S3 multipart operations over durable session and part records.
 
 use crowdb_access_s3::error::S3ErrorCode;
-use crowdb_access_s3::execution::{CopyMetadata, S3WritePolicy};
+use crowdb_access_s3::execution::CopyMetadata;
 use crowdb_access_s3::integrity::{IntegrityError, SinglePartIntegrity};
 use crowdb_access_s3::metadata::{
     CompletionPart, MultipartExpiryError, MultipartExpiryStep, MultipartExpirySweep, MultipartRepository,
@@ -19,9 +19,8 @@ use hyper::header::ETAG;
 use hyper::{Request, Response, StatusCode};
 
 use super::{
-    content_length, full_body, install_body_receive_provider, map_put_outcome, required_bucket, required_key,
-    response, strict_header, unix_millis, write_object_body, xml_response, ProductionS3Operations, Query,
-    ResponseBody,
+    content_length, full_body, map_put_outcome, required_bucket, required_key, response, strict_header,
+    unix_millis, write_object_body, xml_response, ProductionS3Operations, Query, ResponseBody,
 };
 use crate::multipart_complete::{CompleteRequestError, CompleteSelection};
 
@@ -103,53 +102,38 @@ impl ProductionS3Operations {
         let session = self.multipart_identity(&route).await?;
         let number = route.part_number.ok_or(S3ErrorCode::InvalidRequest)?;
         let streaming = super::take_streaming(&mut request)?;
-        let length =
-            super::upload_length(&request, streaming.is_some())?.ok_or(S3ErrorCode::InvalidRequest)?;
-        if length > session.max_part_bytes {
-            return Err(S3ErrorCode::InvalidRequest);
-        }
         let content_md5 = super::content_md5_header(&request)?.map(str::to_owned);
         let payload_sha256 = strict_header(&request, "x-amz-content-sha256", S3ErrorCode::InvalidRequest)?
             .filter(|value| *value != "UNSIGNED-PAYLOAD" && streaming.is_none())
             .map(str::to_owned);
+        let (mut parts, body) = request.into_parts();
+        let mut body = crate::upload_flow::body_encoding::UploadBody::for_request(
+            body,
+            &parts,
+            streaming,
+            session.max_part_bytes,
+        )
+        .map_err(super::encoding_error)?;
+        let length = body.decoded_length();
         let mut part = self
             .execution
-            .prepare_part(
-                &session,
-                number,
-                length,
-                &S3WritePolicy {
-                    small_object_limit: self.config.small_object_limit,
-                    large_write: self.config.large_write.clone(),
-                },
-            )
+            .prepare_part(&session, number, length, &self.config.write_policy)
             .await
             .map_err(|error| error.code())?;
-        let native_receiver = if part.is_large() && streaming.is_none() {
-            install_body_receive_provider(&mut request)
+        let native_receiver = if part.is_large() {
+            body.enable_native_handoff(&mut parts)
         } else {
             None
         };
-        if let Some(receiver) = &native_receiver {
-            receiver.enable_owner_handoff();
-        }
-        let (parts, body) = request.into_parts();
-        let mut body = crate::upload_flow::body_encoding::UploadBody::new(
-            body,
-            &parts.headers,
-            streaming,
-            session.max_part_bytes.saturating_add(1024 * 1024),
-        )
-        .map_err(super::encoding_error)?;
         body.defer_md5();
         let written = write_object_body(
             &mut body,
             part.writer_mut(),
             native_receiver.as_deref(),
-            Some(length),
+            length,
             content_md5.as_deref(),
             payload_sha256.as_deref(),
-            self.config.large_write.client.large_held_buffers,
+            self.config.write_policy.large_write.client.large_held_buffers,
             self.metrics.as_deref(),
         )
         .await;

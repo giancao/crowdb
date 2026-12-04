@@ -9,6 +9,7 @@ mod namespace;
 mod put;
 mod write;
 pub use copy::{CompletedCopy, CopyFailure, CopyMetadata};
+pub use crowdb_access_multipart::MAX_PART_BYTES;
 pub use multipart::{repository_error as map_multipart_error, MultipartFailure, PreparedPart};
 pub use namespace::{DeleteObjectFailure, DeleteObjectResult, DeleteObjectStream, ObjectListRequest};
 pub use put::{PreparedPut, PutObjectInfo};

@@ -24,6 +24,7 @@ hmac = "0.12"
 async-trait = "0.1"
 bincode = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
+crowdb-access-multipart = { path = "../../lib/crowdb-access-multipart" }
 crowdb-access-iceberg = { path = "../../lib/crowdb-access-iceberg" }
 crowdb-access-dataset = { path = "../../lib/crowdb-access-dataset" }
 crowdb-access-s3 = { path = "../../lib/crowdb-access-s3" }
@@ -36,7 +37,7 @@ crowdb-rpc-ffi = { path = "../../lib/crowdb-rpc/ffi" }
 futures = "0.3"
 http-body-util = "0.1"
 hyper = { workspace = true, features = ["http1", "server"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
 percent-encoding = "2"
 url = "2"
 quick-xml = { version = "0.38", features = ["serialize"] }

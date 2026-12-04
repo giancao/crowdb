@@ -32,6 +32,7 @@ impl Default for PutObjectInfo {
 pub struct PreparedPut {
     writer: ObjectWriter,
     store: Arc<ChunkKvMetadataStore>,
+    chunks: Arc<crowdb_chunk_client::ChunkIoClient>,
     publication: PublicationRequest,
     declared_length: Option<u64>,
 }
@@ -73,6 +74,7 @@ impl S3Executor {
         Ok(PreparedPut {
             writer,
             store: Arc::clone(&self.storage.metadata),
+            chunks: self.chunks().clone(),
             declared_length: info.content_length,
             publication: PublicationRequest {
                 tenant: self.tenant.clone(),
@@ -105,7 +107,9 @@ impl PreparedPut {
     }
 
     pub async fn abort(&mut self) {
-        let _ = self.writer.on_error().await;
+        if let Ok(locations) = self.writer.on_error().await {
+            self.chunks.discard_locations(&locations).await;
+        }
     }
 
     /// Seals data before publication. Uncertain publication retains its locations
@@ -120,7 +124,8 @@ impl PreparedPut {
                 return Err(failure(PutErrorCode::ChunkWrite, error));
             }
         };
-        let length = locations.iter().try_fold(0u64, |length, location| {
+        let mut candidate = self.chunks.unpublished_locations(locations);
+        let length = candidate.locations().iter().try_fold(0u64, |length, location| {
             length.checked_add(location.logical_length)
         });
         let length = length.ok_or_else(|| failure(PutErrorCode::ChunkWrite, "object length overflow"))?;
@@ -142,11 +147,35 @@ impl PreparedPut {
         object.checksum = checksum;
         object.created_at_ms = now;
         object.modified_at_ms = now;
-        attach_completed_locations(object, &locations)
+        attach_completed_locations(object, candidate.locations())
             .map_err(|error| failure(PutErrorCode::LocationEncoding, error))?;
-        let revision = publish_versioned(&self.store, &self.publication)
-            .await
-            .map_err(classify_publication_error)?;
+        candidate.submitted();
+        let revision = match publish_versioned(&self.store, &self.publication).await {
+            Ok(revision) => revision,
+            Err(error) => {
+                if matches!(error, crate::publication::PublicationError::Store(ref source) if !source.definitely_unwritten())
+                {
+                    let target = &self.publication.object;
+                    if let Ok(Some(observed)) = crate::object::head_versioned(
+                        &self.store,
+                        &self.publication.tenant,
+                        target.bucket_id,
+                        &target.key,
+                    )
+                    .await
+                    {
+                        if &observed.record == target {
+                            return Ok(observed);
+                        }
+                    }
+                    // Another current value cannot exclude late completion or a retained reader.
+                } else {
+                    candidate.rejected();
+                    candidate.discard().await;
+                }
+                return Err(classify_publication_error(error));
+            }
+        };
         Ok(SelectedObject {
             record: self.publication.object,
             revision,

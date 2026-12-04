@@ -212,17 +212,31 @@ impl DatasetUploads {
                 }
                 return Ok(true);
             }
-            if *ranges < record.part.locations.len() {
+            if *ranges == 0 {
                 return Ok(false);
             }
-            *ranges -= record.part.locations.len();
+            let count = (*ranges).min(record.part.locations.len());
+            *ranges -= count;
             let retired = if published {
-                self.payloads.discard_published(&record.part.locations).await?
+                self.payloads
+                    .discard_published(&record.part.locations[..count])
+                    .await?
             } else {
-                self.payloads.discard(&record.part.locations).await?
+                self.payloads.discard(&record.part.locations[..count]).await?
             };
             if !retired {
                 return Ok(false);
+            }
+            if count < record.part.locations.len() {
+                record.part.locations.drain(..count);
+                match self
+                    .store
+                    .compare_exchange(key, Some(&expected), &encode(&record)?)
+                    .await?
+                {
+                    CasOutcome::Applied(_) | CasOutcome::Conflict(Some(_)) => return Ok(false),
+                    CasOutcome::Conflict(None) => return Ok(true),
+                }
             }
             if matches!(mode, PartCleanupMode::RemoveMetadata) {
                 // The aborted upload cannot acquire new owners or accept another

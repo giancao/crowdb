@@ -2,7 +2,7 @@
 // Licensed under the Apache License, Version 2.0.
 
 use super::super::{native::TestNativeStorage, signed_file::TestFileClient};
-use super::setup::{fixture_config, path, setup};
+use super::setup::{fixture_threshold, path, setup};
 use crowdb_access_iceberg::{
     catalog::{CatalogRepository, ClearBounds},
     file::{FileRepository, TableLocation},
@@ -21,7 +21,7 @@ async fn small_file_profiles() {
         ("aligned64KiB", MAX_FRAME_PAYLOAD_BYTES),
         ("over64KiB", MAX_FRAME_PAYLOAD_BYTES + 1),
     ] {
-        assert!(size < fixture_config().iceberg_small_write().threshold_exclusive());
+        assert!(size < fixture_threshold());
         let bytes = vec![0x5a; size];
         let warmup = path(table, &format!("data/small-{label}-warmup.bin"));
         let put = client.send(Method::PUT, &warmup, "", &bytes, true).await;

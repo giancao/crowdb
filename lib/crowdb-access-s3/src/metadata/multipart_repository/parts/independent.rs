@@ -21,6 +21,7 @@ impl MultipartRepository {
         session: &MultipartSessionRecord,
         part: &MultipartPartRecord,
         now_ms: u64,
+        retained: &mut Option<u64>,
     ) -> Result<Option<MultipartPartRecord>, MultipartRepositoryError> {
         validate_part(session, part)?;
         if session.phase != MultipartPhase::Open || !live_at(session.created_ms, session.expires_ms, now_ms) {
@@ -44,7 +45,7 @@ impl MultipartRepository {
             after.revision = next_part_revision(before.as_ref().map(|part| part.revision))
                 .ok_or(MultipartRepositoryError::Conflict)?;
             after.modified_ms = now_ms;
-            let after = self.persist_generation(session, after).await?;
+            let after = self.persist_generation(session, after, retained).await?;
             match self
                 .exchange_independent_part(session, before.as_ref(), &after)
                 .await?

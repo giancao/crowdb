@@ -13,6 +13,83 @@ pub enum ReclaimOutcome {
     Deferred,
 }
 
+/// Durable extents privately owned by an upload until its metadata mutation starts.
+/// Dropping a cancelled request before that point schedules the same reclamation as an error.
+pub struct UnpublishedLocations {
+    allocator: std::sync::Arc<dyn ChunkAllocator>,
+    locations: Vec<Location>,
+    private: bool,
+}
+
+impl UnpublishedLocations {
+    pub(crate) fn new(allocator: std::sync::Arc<dyn ChunkAllocator>, locations: Vec<Location>) -> Self {
+        Self {
+            allocator,
+            locations,
+            private: true,
+        }
+    }
+
+    #[must_use]
+    pub fn locations(&self) -> &[Location] {
+        &self.locations
+    }
+
+    /// A metadata operation may now expose these bytes.
+    pub fn submitted(&mut self) {
+        self.private = false;
+    }
+
+    /// The metadata authority established that the candidate cannot be referenced.
+    pub fn rejected(&mut self) {
+        self.private = true;
+    }
+
+    pub async fn discard(&mut self) {
+        if self.private {
+            discard_locations(self.allocator.as_ref(), &self.locations).await;
+            self.private = false;
+        }
+    }
+}
+
+impl Drop for UnpublishedLocations {
+    fn drop(&mut self) {
+        if self.private && !self.locations.is_empty() {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                let allocator = self.allocator.clone();
+                let locations = std::mem::take(&mut self.locations);
+                runtime.spawn(async move {
+                    discard_locations(allocator.as_ref(), &locations).await;
+                });
+            }
+        }
+    }
+}
+
+impl crate::ChunkIoClient {
+    #[must_use]
+    pub fn unpublished_locations(&self, locations: Vec<Location>) -> UnpublishedLocations {
+        UnpublishedLocations::new(self.storage_parts().0, locations)
+    }
+
+    /// Requests cleanup for every durable location discarded before publication.
+    pub async fn discard_locations(&self, locations: &[Location]) {
+        self.unpublished_locations(locations.to_vec()).discard().await;
+    }
+}
+
+pub(crate) async fn discard_locations(allocator: &dyn ChunkAllocator, locations: &[Location]) {
+    for location in locations {
+        match reclaim_location(allocator, location).await {
+            Ok(ReclaimOutcome::Accepted) => {}
+            outcome => {
+                tracing::warn!(?outcome, chunk = ?location.chunk_id, "discarded upload cleanup deferred");
+            }
+        }
+    }
+}
+
 pub async fn reclaim_location(allocator: &dyn ChunkAllocator, location: &Location) -> Result<ReclaimOutcome> {
     reclaim_range(allocator, location, true).await
 }
@@ -34,12 +111,6 @@ async fn reclaim_range(
         .chunk_id
         .filter(|identity| *identity != crowdb_protocol::common::ChunkId::default())
         .ok_or_else(|| IoError::MetadataConflict("missing reclamation chunk identity".into()))?;
-    let end = location
-        .offset
-        .checked_add(location.length)
-        .filter(|_| location.length > 0)
-        .ok_or_else(|| IoError::MetadataConflict("invalid reclamation range".into()))?;
-    u32::try_from(end).map_err(|_| IoError::MetadataConflict("range end exceeds protocol".into()))?;
     // A dedicated chunk holds one object and has no bitmap: it is deleted whole.
     if matches!(
         ChunkType::try_from(i32::from(chunk_id.high.to_be_bytes()[0])),
@@ -56,6 +127,12 @@ async fn reclaim_range(
             Err(error) => Err(error),
         };
     }
+    let end = location
+        .offset
+        .checked_add(location.length)
+        .filter(|_| location.length > 0)
+        .ok_or_else(|| IoError::MetadataConflict("invalid reclamation range".into()))?;
+    u32::try_from(end).map_err(|_| IoError::MetadataConflict("range end exceeds protocol".into()))?;
     // ChunkDB qualifies the current immutable chunk identity and logical
     // extent, then conditions retirement on its own atomic layout read.
     let mut request = DeleteChunkRangeRequest::one(

@@ -22,6 +22,7 @@ bytes = "1"
 futures = "0.3"
 crowdb-chunk-client = { path = "../crowdb-chunk-client" }
 crowdb-chunk-kv-client = { path = "../crowdb-chunk-kv-client" }
+crowdb-common = { path = "../crowdb-common/rust" }
 crowdb-protocol = { path = "../crowdb-protocol" }
 crowdb-rpc-ffi = { path = "../crowdb-rpc/ffi" }
 md-5 = "0.10"

@@ -29,6 +29,8 @@ pub struct HttpClient {
     admission: Arc<Admission>,
 }
 
+const WINDOW: usize = 64 * 1024;
+
 impl HttpClient {
     /// # Errors
     /// Rejects invalid HTTP configuration, credentials or endpoint.
@@ -278,7 +280,64 @@ impl HttpClient {
         content_type: &str,
         mode: (bool, bool),
     ) -> Result<Bytes, Error> {
-        let mut response = self.headers(method, path, body, content_type, mode, &[]).await?;
+        let response = self.headers(method, path, body, content_type, mode, &[]).await?;
+        self.collect_response(response).await
+    }
+
+    /// # Errors
+    /// Returns admission, timeout or service errors for a replayable binary PUT.
+    pub async fn put_bytes(&self, path: &[&str], data: Bytes) -> Result<Bytes, Error> {
+        let _permit = self.admission.acquire(
+            self.config
+                .max_response_bytes
+                .checked_add(data.len())
+                .ok_or(Error::Limit)?,
+        )?;
+        self.send("PUT", path, data, "application/octet-stream", (true, true))
+            .await
+    }
+
+    /// # Errors
+    /// Returns local I/O, capacity, timeout and upload errors.
+    pub async fn put_file(&self, path: &[&str], file: tokio::fs::File) -> Result<Bytes, Error> {
+        let length = file.metadata().await?.len();
+        self.put_reader(path, file, length).await
+    }
+
+    /// Streams one request with a bounded transport buffer and exact wire length.
+    /// # Errors
+    /// Returns admission, body, deadline and service errors.
+    pub async fn put_reader(
+        &self,
+        path: &[&str],
+        reader: impl tokio::io::AsyncRead + Send + 'static,
+        length: u64,
+    ) -> Result<Bytes, Error> {
+        if length == 0 {
+            return Err(Error::Limit);
+        }
+        let _permit = self.admission.acquire(
+            self.config
+                .max_response_bytes
+                .checked_add(WINDOW)
+                .ok_or(Error::Limit)?,
+        )?;
+        let stream = tokio_util::io::ReaderStream::with_capacity(reader, WINDOW);
+        let mut body = Some(reqwest::Body::wrap_stream(stream));
+        let response = self
+            .headers_with(
+                "PUT",
+                path,
+                "application/octet-stream",
+                (false, true),
+                &[],
+                Some(length),
+                || body.take().ok_or(Error::Limit),
+            )
+            .await?;
+        self.collect_response(response).await
+    }
+    async fn collect_response(&self, mut response: reqwest::Response) -> Result<Bytes, Error> {
         let status = response.status();
         let limit = if status.is_success() {
             self.config.max_response_bytes

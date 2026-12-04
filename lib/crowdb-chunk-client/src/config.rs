@@ -15,6 +15,27 @@ use crowdb_protocol::chunkdb::rpc::ChunkType;
 
 use crate::IoError;
 
+pub const DEFAULT_OBJECT_THRESHOLD_RATIO: f64 = 0.9;
+
+/// First logical length routed to a dedicated writer. A mirror has one data shard.
+#[must_use]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+pub fn object_write_threshold(data_shards: usize, block_bytes: usize, ratio: f64) -> usize {
+    (ratio * data_shards.saturating_mul(block_bytes) as f64).ceil() as usize
+}
+
+/// Returns the allocation length for a shared write. Unknown-length streams use a dedicated writer.
+#[must_use]
+pub fn shared_object_length(length: Option<u64>, threshold_exclusive: usize) -> Option<usize> {
+    usize::try_from(length?)
+        .ok()
+        .filter(|length| *length < threshold_exclusive)
+}
+
 /// Bounded aggregation and elasticity policy for shared small writes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SmallWritePolicy {

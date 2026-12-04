@@ -145,3 +145,49 @@ async fn slow_socket_resumes_upload_after_writer_drains() {
     assert!(metrics["upload_flow"]["body_waits"].as_u64().unwrap() > 0);
     assert!(metrics["upload_flow"]["body_wait_ns"].as_u64().unwrap() > 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the owned Iceberg FileIO stack"]
+async fn unsigned_streams_and_standard_parts_reclaim_failed_chunks() {
+    let bounds = crowdb_access_iceberg::catalog::ClearBounds {
+        request_ms: 300_000,
+        delegated_access_ms: 1_800_000,
+        ..Default::default()
+    };
+    let (_stack, _process, client, table) =
+        super::setup::setup_with_bounds_and_file_limit(bounds, 5 << 30, 1 << 40).await;
+    crate::common::upload_object::contract(
+        |method, name, query, body| {
+            let object = super::setup::path(table, &format!("data/{name}.bin"));
+            client.unsigned_body(method, &object, query, body)
+        },
+        crowdb_protocol::chunkdb::rpc::ChunkType::IcebergTableDedicated,
+        super::setup::fixture_threshold(),
+    )
+    .await;
+    let object = path(table, "data/chunked.bin");
+    let kind = crowdb_protocol::chunkdb::rpc::ChunkType::IcebergTableDedicated;
+    let previous = crate::common::upload_http::live(kind).await;
+    for (body, status) in [(b"abc".as_slice(), 200), (b"changed", 409)] {
+        let body = reqwest::Body::wrap_stream(futures::stream::iter([Ok::<_, std::io::Error>(
+            bytes::Bytes::copy_from_slice(body),
+        )]));
+        let response = client
+            .unsigned_body(Method::PUT, &object, "", body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        crate::common::upload_http::expect_live(kind, &previous).await;
+        assert_eq!(
+            client
+                .send(Method::GET, &object, "", b"", false)
+                .await
+                .bytes()
+                .await
+                .unwrap()
+                .as_ref(),
+            b"abc"
+        );
+    }
+}

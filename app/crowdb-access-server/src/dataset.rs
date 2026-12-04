@@ -21,10 +21,11 @@ use crowdb_chunk_kv_client::{
 use crowdb_paxos_kv_client::{ClientConfig as KvConfig, PaxosKvClient};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
-use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
+use hyper_util::rt::TokioExecutor;
 use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::server::conn::auto::Builder as HttpServer;
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 
@@ -178,6 +179,9 @@ pub async fn run_with_shutdown(
     let client = Arc::new(ChunkKvClient::new(chunk_config, source, transport)?);
     client.refresh_catalog().await?;
     let store = Arc::new(ChunkKvDatasetStore::new(client));
+    let settings = &access.small_write;
+    let large = access.dataset_large_write();
+    large.client.validate()?;
     let chunks = connect_payloads(
         seeds,
         control,
@@ -187,7 +191,11 @@ pub async fn run_with_shutdown(
     .await?;
     let uploads = Arc::new(DatasetUploads::new(
         store.clone(),
-        Arc::new(ChunkPayloadStorage::new(chunks.clone())),
+        Arc::new(ChunkPayloadStorage::with_policy(
+            chunks.clone(),
+            large,
+            settings.threshold_ratio,
+        )),
     ));
     let authority = Arc::new(
         DatasetAuthority::with_chunk_reader(store, Arc::new(UploadedChunkReader::new((*uploads).clone())))
@@ -245,8 +253,6 @@ async fn connect_payloads(
     mut small_write: crowdb_chunk_client::SmallWritePolicy,
 ) -> Result<crowdb_chunk_client::ChunkIoClient, BoxError> {
     use crowdb_chunk_client::{ChunkIoClient, ChunkIoClientConfig};
-    small_write.object_limit = 4 * 1024 * 1024;
-    small_write.max_batch_bytes = 4 * 1024 * 1024;
     small_write.max_pipelines = capacity.clamp(1, 8);
     small_write.memory_budget = 128 * 1024 * 1024;
     Ok(ChunkIoClient::connect_with_kv(
@@ -284,10 +290,11 @@ pub async fn serve(
                         let service = Arc::clone(&service);
                         async move { Ok::<_, Infallible>(service.handle(request).await) }
                     });
-                    let _ = http1::Builder::new().keep_alive(true)
+                    let mut server = HttpServer::new(TokioExecutor::new());
+                    server.http1().keep_alive(true)
                         .timer(TokioTimer::new())
-                        .header_read_timeout(Duration::from_secs(30))
-                        .serve_connection(TokioIo::new(stream), handler).await;
+                        .header_read_timeout(Duration::from_secs(30));
+                    let _ = server.serve_connection(TokioIo::new(stream), handler).await;
                 });
             }
         }

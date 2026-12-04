@@ -97,7 +97,7 @@ impl PutObject {
         client: S3Client,
         request: RequestLease,
         session: PreparedPart,
-        length: u64,
+        length: Option<u64>,
         expected_md5: Option<[u8; 16]>,
     ) -> Self {
         Self {
@@ -106,7 +106,7 @@ impl PutObject {
             session: Some(UploadSession::Part(session)),
             integrity: SinglePartIntegrity::default(),
             expected_md5,
-            expected_length: Some(length),
+            expected_length: length,
             length: 0,
             final_frame: false,
             failure: None,
@@ -132,7 +132,7 @@ impl PutObject {
         if buffer.as_slice().len() > 1 << 20 {
             return Err(Error::BufferRange);
         }
-        let next = self.check_input(buffer.as_slice().len() as u64)?;
+        let next = self.check_input(buffer.as_slice().len() as u64).await?;
         if buffer.as_slice().is_empty() {
             return Ok(());
         }
@@ -169,7 +169,7 @@ impl PutObject {
             ));
         }
         let length = buffer.length();
-        let next = self.check_input(length)?;
+        let next = self.check_input(length).await?;
         if self.length % MAX_FRAME_PAYLOAD_BYTES as u64 != 0
             || self.session.as_ref().is_some_and(|session| !session.is_large())
                 && (self.length != 0 || self.expected_length != Some(length))
@@ -234,13 +234,22 @@ impl PutObject {
         request.run_mutation(session.finish(etag, checksum, id)).await
     }
 
-    fn check_input(&self, count: u64) -> Result<u64> {
+    async fn check_input(&mut self, count: u64) -> Result<u64> {
         if let Some(error) = &self.failure {
             return Err(error.clone());
         }
-        let next = self.length.checked_add(count).ok_or(Error::BufferRange)?;
-        if self.final_frame || next > 5 << 40 || self.expected_length.is_some_and(|expected| next > expected)
-        {
+        let next = self.length.saturating_add(count);
+        let limit = if matches!(self.session, Some(UploadSession::Part(_))) {
+            crowdb_access_s3::execution::MAX_PART_BYTES
+        } else {
+            5 << 40
+        };
+        if self.final_frame || next > limit || self.expected_length.is_some_and(|expected| next > expected) {
+            self.failure = Some(Error::BufferRange);
+            self.request.take();
+            if let Some(mut session) = self.session.take() {
+                session.abort().await;
+            }
             return Err(Error::BufferRange);
         }
         Ok(next)

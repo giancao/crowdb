@@ -60,19 +60,18 @@ impl S3Client {
             .await?;
         let selected = request
             .run_mutation(async {
-                self.execution
-                    .copy_object_record(
-                        &source.record,
-                        destination,
-                        destination_key,
-                        options.metadata,
-                        &self.write_policy,
-                    )
-                    .await
-                    .map_err(|error| match error {
-                        CopyFailure::S3(code) => Error::S3(code),
-                        CopyFailure::Publication(outcome) => super::write::map_outcome(outcome, id),
-                    })
+                Box::pin(self.execution.copy_object_record(
+                    &source.record,
+                    destination,
+                    destination_key,
+                    options.metadata,
+                    &self.write_policy,
+                ))
+                .await
+                .map_err(|error| match error {
+                    CopyFailure::S3(code) => Error::S3(code),
+                    CopyFailure::Publication(outcome) => super::write::map_outcome(outcome, id),
+                })
             })
             .await?;
         Ok(self.bind_object(selected)?.metadata().clone())

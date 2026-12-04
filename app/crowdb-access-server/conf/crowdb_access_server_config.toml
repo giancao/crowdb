@@ -36,7 +36,6 @@ listen = "127.0.0.1:7135"
 tenant = "preview"
 region = "us-east-1"
 trusted_network = false
-small_object_limit = 8388608
 list_scan_items = 1001
 list_scan_bytes = 4194304
 continuation_ttl_seconds = 900

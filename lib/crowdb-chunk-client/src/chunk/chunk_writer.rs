@@ -857,7 +857,6 @@ impl ChunkWriter {
     /// chunk.
     pub async fn abort(&mut self) -> Result<()> {
         self.stop_prefetch();
-        let had_strip = self.current_strip.is_some();
         if let Some(mut strip) = self.current_strip.take() {
             let _ = strip.abort().await;
         }
@@ -871,19 +870,13 @@ impl ChunkWriter {
                 let _ = handle.await;
             }
         }
-        // Delete the chunk if it was opened and has any data — either
-        // finished strips (bytes_in_chunk > 0), an in-progress strip
-        // (had_strip), or prior finished strips (write_cursor > 0).
         if let Some(chunk_id) = self.current_chunk_id() {
-            if self.bytes_in_chunk > 0 || had_strip || self.write_cursor > 0 {
-                warn!("abort: deleting partial chunk");
-                let _ = self
-                    .allocator
-                    .delete_chunk(DeleteChunkRequest {
-                        chunk_id: Some(chunk_id),
-                    })
-                    .await;
-            }
+            let _ = self
+                .allocator
+                .delete_chunk(DeleteChunkRequest {
+                    chunk_id: Some(chunk_id),
+                })
+                .await;
         }
         Ok(())
     }

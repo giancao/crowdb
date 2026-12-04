@@ -78,15 +78,16 @@ impl S3Client {
             return Err(Error::Configuration("S3 requires an S3 writer group".into()));
         }
         let write_policy = config.write_policy.unwrap_or_else(|| {
-            S3WritePolicy::basic(
-                runtime
-                    .storage
-                    .policy
-                    .object_limit
-                    .min(16 * crowdb_protocol::frame::MAX_FRAME_PAYLOAD_BYTES),
-            )
+            let mut policy = S3WritePolicy::default();
+            policy.large_write.ec_scheme.data_num = runtime.storage.policy.conversion_data_num;
+            policy.large_write.ec_scheme.code_num = runtime.storage.policy.conversion_code_num;
+            policy
         });
-        if write_policy.small_object_limit > runtime.storage.policy.object_limit
+        let ratio = write_policy.threshold_ratio;
+        let threshold = write_policy.large_write.object_write_threshold(ratio);
+        if !(ratio > 0.0 && ratio <= 1.0)
+            || threshold == 0
+            || threshold - 1 > runtime.storage.policy.object_limit
             || write_policy.large_write.client.chunk_type != ChunkType::S3Dedicated
         {
             return Err(Error::Configuration(

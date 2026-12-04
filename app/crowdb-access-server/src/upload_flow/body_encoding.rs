@@ -17,6 +17,8 @@ pub enum UploadEncodingError {
     Framing,
     #[error("upload length exceeds its declared bounds")]
     Length,
+    #[error("upload exceeds the request byte limit")]
+    TooLarge,
     #[error("upload chunk signature is invalid")]
     Signature,
     #[error("upload checksum is invalid")]
@@ -32,6 +34,7 @@ pub struct UploadBody<Input> {
     checksum: Option<checksum::Checksum>,
     content_md5: content_md5::ContentMd5,
     length: Option<u64>,
+    trailer_seen: bool,
     wire_length: Option<u64>,
     wire_bytes: u64,
     max_wire_bytes: u64,
@@ -54,7 +57,7 @@ impl<Input> UploadBody<Input> {
     ) -> Result<Self, UploadEncodingError> {
         let wire_length = length_header(headers, "content-length")?;
         if wire_length.is_some_and(|length| length > max_wire_bytes) {
-            return Err(UploadEncodingError::Length);
+            return Err(UploadEncodingError::TooLarge);
         }
         let (length, chunks, checksum, streaming_integrity) = if let Some(verifier) = verifier {
             if header(headers, "content-encoding")? != Some("aws-chunked") {
@@ -63,7 +66,7 @@ impl<Input> UploadBody<Input> {
             let length = length_header(headers, "x-amz-decoded-content-length")?
                 .ok_or(UploadEncodingError::Framing)?;
             if length > max_wire_bytes {
-                return Err(UploadEncodingError::Length);
+                return Err(UploadEncodingError::TooLarge);
             }
             if !verifier.has_trailer() && headers.contains_key("x-amz-trailer") {
                 return Err(UploadEncodingError::Framing);
@@ -101,6 +104,7 @@ impl<Input> UploadBody<Input> {
             content_md5,
             length,
             wire_length,
+            trailer_seen: false,
             wire_bytes: 0,
             max_wire_bytes,
             has_integrity,
@@ -108,6 +112,33 @@ impl<Input> UploadBody<Input> {
             failure: None,
             metrics: None,
         })
+    }
+
+    /// Uses HTTP message framing and applies the operation limit to logical bytes.
+    /// # Errors
+    /// Rejects malformed framing or an oversized logical payload before storage admission.
+    pub fn for_request(
+        input: Input,
+        parts: &hyper::http::request::Parts,
+        verifier: Option<StreamingPayloadVerifier>,
+        max_payload: u64,
+    ) -> Result<Self, UploadEncodingError> {
+        // Signed chunk metadata is outside the payload quota. The decoder requires
+        // an exact decoded length and checks it before yielding the final frame.
+        let encoded = verifier.is_some();
+        let wire_limit = if encoded { u64::MAX } else { max_payload };
+        let mut body = Self::new(input, &parts.headers, verifier, wire_limit)?;
+        if body.length.is_some_and(|n| n > max_payload) {
+            return Err(UploadEncodingError::TooLarge);
+        }
+        if body.length.is_none()
+            && parts.version < hyper::Version::HTTP_2
+            && !parts.headers.contains_key("transfer-encoding")
+        {
+            body.length = Some(0);
+            body.wire_length = Some(0);
+        }
+        Ok(body)
     }
 
     #[must_use]
@@ -123,6 +154,11 @@ impl<Input> UploadBody<Input> {
     #[must_use]
     pub const fn native_handoff_eligible(&self) -> bool {
         self.chunks.is_none() && self.length.is_some()
+    }
+
+    #[must_use]
+    pub(crate) const fn expected_md5(&self) -> Option<[u8; 16]> {
+        self.content_md5.expected()
     }
 
     /// Native uploads validate MD5 after their independent digest pipe finishes.
@@ -161,6 +197,23 @@ impl<Input> UploadBody<Input> {
     }
 }
 
+impl UploadBody<hyper::body::Incoming> {
+    pub(crate) fn enable_native_handoff(
+        &mut self,
+        parts: &mut hyper::http::request::Parts,
+    ) -> Option<std::sync::Arc<crowdb_access_s3::native_buffer::NativeBodyReceiver>> {
+        if parts.version >= hyper::Version::HTTP_2 || !self.native_handoff_eligible() {
+            return None;
+        }
+        let deferred = parts
+            .extensions
+            .remove::<crate::http_receive::DeferredBodyReceiveProvider>()?;
+        let receiver = deferred.install(&mut self.input)?;
+        receiver.enable_owner_handoff();
+        Some(receiver)
+    }
+}
+
 impl<Input: Body<Data = Bytes> + Unpin> UploadBody<Input> {
     fn poll_data(&mut self, context: &mut Context<'_>) -> Poll<Result<Option<Bytes>, UploadEncodingError>> {
         for _ in 0..64 {
@@ -181,7 +234,19 @@ impl<Input: Body<Data = Bytes> + Unpin> UploadBody<Input> {
             }
             match std::task::ready!(Pin::new(&mut self.input).poll_frame(context)) {
                 Some(Ok(frame)) => {
-                    self.buffered = frame.into_data().map_err(|_| UploadEncodingError::Framing)?;
+                    match frame.into_data() {
+                        Ok(data) if !self.trailer_seen => self.buffered = data,
+                        Ok(_) => return Poll::Ready(Err(UploadEncodingError::Framing)),
+                        Err(frame) => {
+                            let trailers = frame.into_trailers().map_err(|_| UploadEncodingError::Framing)?;
+                            if self.trailer_seen {
+                                return Poll::Ready(Err(UploadEncodingError::Framing));
+                            }
+                            self.trailer_seen = true;
+                            checksum::accept_http_trailers(&mut self.checksum, &trailers)?;
+                            continue;
+                        }
+                    }
                     if let Some(metrics) = self.metrics {
                         metrics(self.buffered.len());
                     }
@@ -190,7 +255,7 @@ impl<Input: Body<Data = Bytes> + Unpin> UploadBody<Input> {
                         .checked_add(self.buffered.len() as u64)
                         .ok_or(UploadEncodingError::Length)?;
                     if self.wire_bytes > self.max_wire_bytes {
-                        return Poll::Ready(Err(UploadEncodingError::Length));
+                        return Poll::Ready(Err(UploadEncodingError::TooLarge));
                     }
                 }
                 Some(Err(_)) => return Poll::Ready(Err(UploadEncodingError::Transport)),

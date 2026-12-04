@@ -9,6 +9,7 @@ mod listing;
 mod ownership;
 mod parts;
 mod read;
+mod receive;
 pub use read::UploadReadDescriptor;
 mod record;
 mod retirement;
@@ -24,7 +25,8 @@ use std::sync::Arc;
 
 use crate::{CasOutcome, DatasetIdentity, DatasetStore, OperationId, PayloadStorage, StoreError};
 
-pub const MAX_UPLOAD_PART_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_UPLOAD_PART_BYTES: usize = 5 * 1024 * 1024 * 1024;
+pub const MIN_UPLOAD_PART_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_PARTS: u64 = 10_000;
 const MAX_OWNERS: usize = 256;
 const MAX_RETIRED_OWNERS: usize = 4096;
@@ -77,8 +79,10 @@ pub struct UploadPart {
 pub struct UploadRecord {
     pub version: u16,
     pub length: u64,
-    pub part_size: u32,
+    pub part_size: u64,
     pub md5: [u8; 16],
+    #[serde(default = "declared_digest", skip_serializing_if = "is_declared")]
+    md5_declared: bool,
     pub expires_at: u64,
     pub state: UploadState,
     #[serde(skip)]
@@ -87,6 +91,22 @@ pub struct UploadRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     retired_owners: Vec<OperationId>,
     pub cleanup_complete: bool,
+}
+
+fn declared_digest() -> bool {
+    true
+}
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde skip_serializing_if accepts &T
+fn is_declared(value: &bool) -> bool {
+    *value
+}
+
+impl UploadRecord {
+    #[must_use]
+    pub fn digest(&self) -> Option<[u8; 16]> {
+        (self.md5_declared || matches!(self.state, UploadState::Complete | UploadState::Claimed))
+            .then_some(self.md5)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -129,11 +149,11 @@ impl DatasetUploads {
     /// Validates declarations before a caller reserves creation in its Dataset.
     /// # Errors
     /// Rejects empty or oversized upload geometry.
-    pub fn validate_creation(length: u64, part_size: u32) -> Result<(), UploadError> {
+    pub fn validate_creation(length: u64, part_size: u64) -> Result<(), UploadError> {
         if length == 0
             || part_size == 0
-            || part_size as usize > MAX_UPLOAD_PART_BYTES
-            || length.div_ceil(u64::from(part_size)) > MAX_PARTS
+            || part_size > MAX_UPLOAD_PART_BYTES as u64
+            || length.div_ceil(part_size) > MAX_PARTS
         {
             return Err(UploadError::Invalid);
         }
@@ -150,12 +170,52 @@ impl DatasetUploads {
         md5: [u8; 16],
         expires_at: u64,
     ) -> Result<UploadRecord, UploadError> {
+        self.create_session(location, length, u64::from(part_size), Some(md5), expires_at)
+            .await
+    }
+
+    /// # Errors
+    /// Rejects multipart declarations outside the part count or size bounds.
+    pub fn validate_multipart(length: u64, part_size: u64) -> Result<(), UploadError> {
         Self::validate_creation(length, part_size)?;
+        if length > part_size && part_size < MIN_UPLOAD_PART_BYTES {
+            return Err(UploadError::Invalid);
+        }
+        Ok(())
+    }
+
+    /// # Errors
+    /// Returns invalid geometry, divergent retries or storage errors.
+    pub async fn create_multipart(
+        &self,
+        location: &[u8],
+        length: u64,
+        part_size: u64,
+        md5: Option<[u8; 16]>,
+        expires_at: u64,
+    ) -> Result<UploadRecord, UploadError> {
+        Self::validate_multipart(length, part_size)?;
+        self.create_session(location, length, part_size, md5, expires_at)
+            .await
+    }
+
+    async fn create_session(
+        &self,
+        location: &[u8],
+        length: u64,
+        part_size: u64,
+        md5: Option<[u8; 16]>,
+        expires_at: u64,
+    ) -> Result<UploadRecord, UploadError> {
+        if length != part_size || length == 0 {
+            Self::validate_creation(length, part_size)?;
+        }
         let record = UploadRecord {
             version: 4,
             length,
             part_size,
-            md5,
+            md5: md5.unwrap_or_default(),
+            md5_declared: md5.is_some(),
             expires_at,
             state: UploadState::Open,
             parts: Vec::new(),
@@ -171,7 +231,11 @@ impl DatasetUploads {
             CasOutcome::Applied(_) => Ok(record),
             CasOutcome::Conflict(Some(value)) => {
                 let existing = decode_session(&value.bytes)?;
-                if existing.length != length || existing.part_size != part_size || existing.md5 != md5 {
+                if existing.length != length
+                    || existing.part_size != part_size
+                    || existing.md5_declared != md5.is_some()
+                    || md5.is_some_and(|digest| digest != existing.md5)
+                {
                     return Err(UploadError::Conflict);
                 }
                 let mut existing = existing;
@@ -268,7 +332,7 @@ fn validate_part_bytes(part: &UploadPart, bytes: &[u8]) -> Result<(), UploadErro
 }
 
 fn part_count(session: &UploadRecord) -> u32 {
-    u32::try_from(session.length.div_ceil(u64::from(session.part_size))).unwrap_or(0)
+    u32::try_from(session.length.div_ceil(session.part_size)).unwrap_or(0)
 }
 fn part_key(location: &[u8], index: u32) -> Vec<u8> {
     let mut key = location.to_vec();
@@ -286,12 +350,11 @@ fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, UploadError> {
     serde_json::from_slice(bytes).map_err(|_| UploadError::Integrity)
 }
 fn decode_part(bytes: &[u8]) -> Result<PartEntry, UploadError> {
+    if bytes.len() > 1024 * 1024 {
+        return Err(UploadError::Integrity);
+    }
     let record: PartEntry = decode(bytes)?;
-    if record.version != 1
-        || record.part.length == 0
-        || record.part.length > MAX_UPLOAD_PART_BYTES as u64
-        || record.part.locations.len() > 32
-    {
+    if record.version != 1 || record.part.length == 0 {
         return Err(UploadError::Integrity);
     }
     Ok(record)

@@ -735,7 +735,12 @@ impl OwnedChunk {
             Ok(locations) => {
                 for (object, location) in batch.into_iter().zip(locations) {
                     metrics.completed.fetch_add(1, Ordering::Relaxed);
-                    let _ = object.completion.send(Ok(vec![location]));
+                    let has_intent = object.intent.is_some();
+                    if let Err(Ok(unclaimed)) = object.completion.send(Ok(vec![location])) {
+                        if !has_intent {
+                            crate::reclamation::discard_locations(self.allocator.as_ref(), &unclaimed).await;
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -1021,7 +1026,12 @@ impl OwnedChunk {
         let Some(chunk) = response.chunk else {
             return Ok(false);
         };
-        let sealed = chunk.state == ChunkState::Sealed as i32 && chunk.acknowledged_cursor >= self.cursor;
+        let sealed = (chunk.state == ChunkState::Sealed as i32 && chunk.acknowledged_cursor >= self.cursor)
+            || (chunk.state == ChunkState::Deleted as i32
+                && chunk.sealed_ts_ms != 0
+                && chunk.writer_epoch == self.writer_epoch
+                && chunk.acknowledged_cursor == self.cursor
+                && u64::from(chunk.sealed_length) == self.cursor.div_ceil(1024));
         if sealed {
             self.chunk = chunk;
         }

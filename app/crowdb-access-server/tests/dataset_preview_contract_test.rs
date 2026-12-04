@@ -78,7 +78,7 @@ async fn payload_preview_caps_bytes_across_parts_and_distinguishes_missing_tombs
     );
     response(client.put(&root), 200).await;
     let data: Vec<u8> = (0..100_000).map(|i| u8::try_from(i % 251).unwrap()).collect();
-    let upload = upload(&client, &root, &data).await;
+    let upload = upload(&test, &client, &root, &data).await;
     let publication = json!({"operation":"12121212121212121212121212121212","parent":null,"manifest":{"schema":[{"name":"value","required":true},{"name":"missing","required":false},{"name":"deleted","required":false}],"samples":[{"id":"c2FtcGxl","fields":{"value":{"kind":"payload","upload":upload},"deleted":{"kind":"tombstone"}}}]}});
     let published = response(
         client
@@ -130,16 +130,22 @@ async fn payload_preview_caps_bytes_across_parts_and_distinguishes_missing_tombs
     drop(client);
     test.stop().await;
 }
-async fn upload(client: &Client, root: &str, data: &[u8]) -> String {
+async fn upload(test: &TestDatasetHttp, client: &Client, root: &str, data: &[u8]) -> String {
     let id = "13131313131313131313131313131313";
     let url = format!("{root}/uploads");
-    response(
-        client.post(&url).json(
-            &json!({"id":id,"length":data.len(),"part_size":32768,"md5":hex::encode(Md5::digest(data))}),
-        ),
-        200,
+    // Legacy sessions can split the 64 KiB preview across two accepted parts.
+    let identity =
+        crowdb_access_dataset::DatasetIdentity::new(crowdb_access_dataset::NamespacePath::root(), "preview")
+            .unwrap();
+    let key = crowdb_access_dataset::DatasetUploads::location(
+        &identity,
+        crowdb_access_dataset::OperationId::from_bytes(&[0x13; 16]).unwrap(),
     )
-    .await;
+    .unwrap();
+    test.uploads
+        .create(&key, data.len() as u64, 32768, Md5::digest(data).into(), u64::MAX)
+        .await
+        .unwrap();
     for (index, part) in data.chunks(32768).enumerate() {
         response(
             client

@@ -18,7 +18,7 @@ pub struct UploadOptions {
 impl Default for UploadOptions {
     fn default() -> Self {
         Self {
-            part_size: PART_SIZE,
+            part_size: 8 * PART_SIZE,
             concurrency: 4,
         }
     }
@@ -34,28 +34,27 @@ impl DatasetClient {
     /// # Errors
     /// Returns invalid size, conflict, capacity, service or transport failures.
     pub async fn upload_part(&self, id: &str, index: u32, bytes: Bytes) -> Result<Part, Error> {
-        if bytes.is_empty() || bytes.len() > 4 * PART_SIZE {
+        if bytes.is_empty() || bytes.len() as u64 > 5_u64 << 30 {
             return Err(Error::Limit);
         }
         let response = self
             .http
-            .request_idempotent(
-                "PUT",
-                &self.path(&["uploads", id, "parts", &index.to_string()]),
-                bytes,
-                "application/octet-stream",
-            )
+            .put_bytes(&self.path(&["uploads", id, "parts", &index.to_string()]), bytes)
             .await
             .map_err(|e| e.with_identity(id))?;
         Ok(serde_json::from_slice(&response)?)
     }
-    /// Uploads a seekable file with a digest pass and bounded transfer pass.
-    /// Reuse the logical ID after interruption; accepted parts are not allocated again.
+    /// Sends a file in one streaming PUT. Retain its ID to resolve an uncertain result.
     /// # Errors
     /// Reports local I/O, integrity, expiry, capacity and service failures.
     pub async fn upload_file(&self, path: impl AsRef<Path>, id: &str) -> Result<Upload, Error> {
-        self.upload_file_with_options(path, id, UploadOptions::default())
+        let file = tokio::fs::File::open(path).await?;
+        let bytes = self
+            .http
+            .put_file(&self.path(&["uploads", id]), file)
             .await
+            .map_err(|e| e.with_identity(id))?;
+        Ok(serde_json::from_slice(&bytes)?)
     }
     /// # Errors
     /// Rejects invalid windows, local file changes, integrity or service failures.
@@ -66,26 +65,39 @@ impl DatasetClient {
         options: UploadOptions,
     ) -> Result<Upload, Error> {
         if options.part_size == 0
-            || options.part_size > 4 * PART_SIZE
+            || options.part_size as u64 > 5_u64 << 30
             || options.concurrency == 0
             || options.concurrency > 64
         {
             return Err(Error::Invalid("upload window".into()));
         }
-        let mut file = tokio::fs::File::open(path).await?;
+        let path = path.as_ref().to_path_buf();
+        let mut file = tokio::fs::File::open(&path).await?;
         let length = file.metadata().await?.len();
-        if length == 0 || length.div_ceil(options.part_size as u64) > 10_000 {
+        if length == 0
+            || (length > options.part_size as u64 && options.part_size < 5 * PART_SIZE)
+            || length.div_ceil(options.part_size as u64) > 10_000
+        {
             return Err(Error::Limit);
         }
         let mut hash = Md5::new();
         let digest_credit = self.http.reserve_buffer(PART_SIZE)?;
         let mut buffer = vec![0; PART_SIZE];
-        loop {
-            let count = file.read(&mut buffer).await?;
-            if count == 0 {
-                break;
+        let mut digests = Vec::new();
+        let mut remaining = length;
+        while remaining > 0 {
+            let size = remaining.min(options.part_size as u64);
+            let mut part = Md5::new();
+            let mut left = size;
+            while left > 0 {
+                let n = usize::try_from(left.min(PART_SIZE as u64)).map_err(|_| Error::Limit)?;
+                file.read_exact(&mut buffer[..n]).await?;
+                hash.update(&buffer[..n]);
+                part.update(&buffer[..n]);
+                left -= n as u64;
             }
-            hash.update(&buffer[..count]);
+            digests.push((size, hex::encode(part.finalize())));
+            remaining -= size;
         }
         drop(buffer);
         drop(digest_credit);
@@ -93,8 +105,8 @@ impl DatasetClient {
             .create_upload(&UploadRequest {
                 id: id.into(),
                 length,
-                part_size: u32::try_from(options.part_size).map_err(|_| Error::Limit)?,
-                md5: hex::encode(hash.finalize()),
+                part_size: u64::try_from(options.part_size).map_err(|_| Error::Limit)?,
+                md5: Some(hex::encode(hash.finalize())),
             })
             .await?;
         if matches!(status.state, UploadState::Complete | UploadState::Claimed) {
@@ -104,43 +116,47 @@ impl DatasetClient {
             return Err(Error::Invalid("upload aborted".into()));
         }
         let existing: std::collections::BTreeMap<_, _> = status.parts.iter().map(|p| (p.index, p)).collect();
-        file.rewind().await?;
-        let mut remaining = length;
-        let mut index = 0;
         let concurrency = options.concurrency.min(self.http.request_capacity());
         let mut tasks = tokio::task::JoinSet::new();
-        while remaining > 0 {
-            let size = usize::try_from(remaining.min(options.part_size as u64)).map_err(|_| Error::Limit)?;
-            let credit = self.http.reserve_buffer(size)?;
-            let mut bytes = vec![0; size];
-            file.read_exact(&mut bytes).await?;
-            let md5 = hex::encode(Md5::digest(&bytes));
+        for (index, (size, md5)) in digests.into_iter().enumerate() {
+            let index = u32::try_from(index).map_err(|_| Error::Limit)?;
             if let Some(part) = existing.get(&index) {
-                if part.md5 != md5 || part.length != size as u64 {
+                if part.md5 != md5 || part.length != size {
                     return Err(Error::Integrity);
                 }
-            } else {
-                if tasks.len() == concurrency {
-                    tasks
-                        .join_next()
-                        .await
-                        .ok_or_else(|| Error::Invalid("missing upload task".into()))?
-                        .map_err(|_| Error::Invalid("upload task cancelled".into()))??;
-                }
-                let client = self.clone();
-                let id = id.to_owned();
-                let bytes = Bytes::from(bytes);
-                tasks.spawn(async move {
-                    let _credit = credit;
-                    let receipt = client.upload_part(&id, index, bytes).await?;
-                    if receipt.index != index || receipt.length != size as u64 || receipt.md5 != md5 {
-                        return Err(Error::Integrity);
-                    }
-                    Ok::<_, Error>(())
-                });
+                continue;
             }
-            remaining -= size as u64;
-            index += 1;
+            if tasks.len() == concurrency {
+                tasks
+                    .join_next()
+                    .await
+                    .ok_or(Error::Integrity)?
+                    .map_err(|_| Error::Invalid("upload task cancelled".into()))??;
+            }
+            let client = self.clone();
+            let path = path.clone();
+            let id = id.to_owned();
+            tasks.spawn(async move {
+                let mut file = tokio::fs::File::open(path).await?;
+                file.seek(std::io::SeekFrom::Start(
+                    u64::from(index) * options.part_size as u64,
+                ))
+                .await?;
+                let response = client
+                    .http
+                    .put_reader(
+                        &client.path(&["uploads", &id, "parts", &index.to_string()]),
+                        file.take(size),
+                        size,
+                    )
+                    .await
+                    .map_err(|e| e.with_identity(&id))?;
+                let receipt: Part = serde_json::from_slice(&response)?;
+                if receipt.index != index || receipt.length != size || receipt.md5 != md5 {
+                    return Err(Error::Integrity);
+                }
+                Ok::<_, Error>(())
+            });
         }
         while let Some(result) = tasks.join_next().await {
             result.map_err(|_| Error::Invalid("upload task cancelled".into()))??;

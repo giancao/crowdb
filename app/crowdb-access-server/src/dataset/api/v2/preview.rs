@@ -126,9 +126,11 @@ impl DatasetHttpService {
                 let mut value = Vec::new();
                 let mut part = 0;
                 while value.len() < limit && (value.len() as u64) < length {
-                    let (bytes, _) = metadata.read_part_verified(part).await?;
-                    let count = bytes.len().min(limit - value.len());
-                    value.extend_from_slice(&bytes[..count]);
+                    let mut stream = metadata.read_part_stream(part).await?;
+                    while let Some(payload) = stream.next().await? {
+                        let count = payload.len().min(limit - value.len());
+                        value.extend_from_slice(&payload.as_ref()[..count]);
+                    }
                     part += 1;
                 }
                 (length, md5, value)

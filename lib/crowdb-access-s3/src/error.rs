@@ -19,6 +19,7 @@ pub enum S3ErrorCode {
     InvalidPart,
     InvalidPartOrder,
     EntityTooSmall,
+    EntityTooLarge,
     InvalidRange,
     PreconditionFailed,
     SlowDown,
@@ -46,6 +47,7 @@ impl S3ErrorCode {
             Self::InvalidPart => "InvalidPart",
             Self::InvalidPartOrder => "InvalidPartOrder",
             Self::EntityTooSmall => "EntityTooSmall",
+            Self::EntityTooLarge => "EntityTooLarge",
             Self::InvalidRange => "InvalidRange",
             Self::PreconditionFailed => "PreconditionFailed",
             Self::SlowDown => "SlowDown",
@@ -72,6 +74,7 @@ impl S3ErrorCode {
             Self::InvalidRequest => "The request is not valid for this service.",
             Self::InvalidPart => "One or more of the specified parts could not be found or matched.",
             Self::InvalidPartOrder => "The list of parts was not in ascending order.",
+            Self::EntityTooLarge => "The upload exceeds the maximum allowed size.",
             Self::EntityTooSmall => "A nonfinal multipart part is smaller than the minimum size.",
             Self::InvalidRange => "The requested range is not satisfiable.",
             Self::PreconditionFailed => "At least one precondition failed.",
@@ -102,6 +105,7 @@ impl S3ErrorCode {
             Self::InvalidRequest
             | Self::InvalidPart
             | Self::InvalidPartOrder
+            | Self::EntityTooLarge
             | Self::EntityTooSmall
             | Self::RequestTimeTooSkewed
             | Self::InvalidDigest

@@ -10,13 +10,13 @@ impl DatasetUploads {
         &self,
         upload: &UploadRecord,
         parts: &[UploadPart],
-    ) -> Result<(), UploadError> {
+    ) -> Result<[u8; 16], UploadError> {
         if let [part] = parts {
-            if part.length != upload.length || part.md5 != upload.md5 {
+            if part.length != upload.length || (upload.md5_declared && part.md5 != upload.md5) {
                 return Err(UploadError::Integrity);
             }
             self.verify_streamed_part(part, None).await?;
-            return Ok(());
+            return Ok(part.md5);
         }
         let mut hash = Md5::new();
         let mut length = 0_u64;
@@ -24,10 +24,11 @@ impl DatasetUploads {
             self.verify_streamed_part(part, Some(&mut hash)).await?;
             length = length.checked_add(part.length).ok_or(UploadError::Integrity)?;
         }
-        if length != upload.length || <[u8; 16]>::from(hash.finalize()) != upload.md5 {
+        let actual: [u8; 16] = hash.finalize().into();
+        if length != upload.length || (upload.md5_declared && actual != upload.md5) {
             return Err(UploadError::Integrity);
         }
-        Ok(())
+        Ok(actual)
     }
 
     async fn verify_streamed_part(

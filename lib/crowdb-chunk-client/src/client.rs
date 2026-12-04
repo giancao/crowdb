@@ -61,6 +61,19 @@ pub struct LargeWritePolicy {
     pub client: Arc<ChunkClientConfig>,
 }
 
+impl LargeWritePolicy {
+    /// Computes the routing boundary from the layout used to allocate dedicated strips.
+    #[must_use]
+    pub fn object_write_threshold(&self, ratio: f64) -> usize {
+        let shards = if self.client.large_mirror_copies.is_some() {
+            1
+        } else {
+            self.ec_scheme.data_num
+        };
+        crate::config::object_write_threshold(shards, self.client.read_buffer_size, ratio)
+    }
+}
+
 /// Completed large-write accounting returned to applications.
 #[derive(Debug, Clone)]
 pub struct LargeWriteResult {
@@ -654,6 +667,11 @@ pub struct PreparedLargeWrite {
 }
 
 impl PreparedLargeWrite {
+    #[must_use]
+    pub fn unpublished_locations(&self, locations: Vec<Location>) -> crate::UnpublishedLocations {
+        crate::UnpublishedLocations::new(self.writer.allocator.clone(), locations)
+    }
+
     /// Wait until this session owns its first allocated chunk.
     pub async fn wait_until_prepared(&mut self) -> Result<()> {
         self.writer.wait_until_prepared().await?;
@@ -688,14 +706,14 @@ impl PreparedLargeWrite {
         let mut operation = self.metrics.as_ref().map(|metrics| metrics.object_write.start());
         for buffer in buffers {
             if let Err(error) = self.writer.on_data(buffer).await {
-                let _ = self.writer.abort_pipeline().await;
+                self.writer.discard_pipeline().await;
                 return Err(error);
             }
         }
         let locations = match self.writer.on_finish().await {
             Ok(locations) => locations,
             Err(error) => {
-                let _ = self.writer.abort_pipeline().await;
+                self.writer.discard_pipeline().await;
                 return Err(error);
             }
         };
@@ -717,7 +735,8 @@ impl PreparedLargeWrite {
 
     /// Release a prepared session that will not be written.
     pub async fn abort(mut self) -> Result<()> {
-        self.writer.abort_pipeline().await.map(|_| ())
+        self.writer.discard_pipeline().await;
+        Ok(())
     }
 }
 

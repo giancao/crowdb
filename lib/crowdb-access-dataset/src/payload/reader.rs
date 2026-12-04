@@ -36,22 +36,31 @@ impl ChunkReader for UploadedChunkReader {
         let mut output = Vec::with_capacity(
             usize::try_from(range.end - range.start).map_err(|_| ChunkReadError::Truncated)?,
         );
-        let first = range.start / u64::from(record.part_size());
-        let end = range.end.div_ceil(u64::from(record.part_size()));
+        let first = range.start / record.part_size();
+        let end = range.end.div_ceil(record.part_size());
         for index in first..end {
             if cancel.is_cancelled() {
                 return Err(ChunkReadError::Cancelled);
             }
-            let (bytes, _) = record
-                .read_part_verified(u32::try_from(index).map_err(|_| ChunkReadError::Truncated)?)
+            let mut part = record
+                .read_part_stream(u32::try_from(index).map_err(|_| ChunkReadError::Truncated)?)
                 .await
                 .map_err(|e| map_error(&e))?;
-            let offset = index * u64::from(record.part_size());
-            let start =
-                usize::try_from(range.start.saturating_sub(offset)).map_err(|_| ChunkReadError::Truncated)?;
-            let finish = usize::try_from((range.end - offset).min(bytes.len() as u64))
-                .map_err(|_| ChunkReadError::Truncated)?;
-            output.extend_from_slice(bytes.get(start..finish).ok_or(ChunkReadError::Truncated)?);
+            let mut offset = index * record.part_size();
+            while let Some(payload) = part.next().await.map_err(|e| map_error(&e))? {
+                if cancel.is_cancelled() {
+                    return Err(ChunkReadError::Cancelled);
+                }
+                let end = offset + payload.len() as u64;
+                let start = range.start.max(offset);
+                let stop = range.end.min(end);
+                if start < stop {
+                    let first = usize::try_from(start - offset).map_err(|_| ChunkReadError::Truncated)?;
+                    let last = usize::try_from(stop - offset).map_err(|_| ChunkReadError::Truncated)?;
+                    output.extend_from_slice(&payload.as_ref()[first..last]);
+                }
+                offset = end;
+            }
         }
         if cancel.is_cancelled() {
             return Err(ChunkReadError::Cancelled);

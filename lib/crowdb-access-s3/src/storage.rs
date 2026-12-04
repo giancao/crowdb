@@ -61,7 +61,7 @@ pub struct S3LargeWriteSettings {
 pub struct S3WritePolicies {
     pub small: SmallWritePolicy,
     pub large: LargeWritePolicy,
-    pub small_threshold: usize,
+    pub threshold_ratio: f64,
 }
 
 impl S3WriteSettings {
@@ -82,17 +82,6 @@ impl S3WriteSettings {
         small.conversion_data_num = self.ec_data;
         small.conversion_code_num = self.ec_code;
         small.validate().map_err(|error| error.to_string())?;
-        let data_shards = if small.conversion_enabled { self.ec_data } else { 1 };
-        #[allow(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            clippy::cast_precision_loss
-        )]
-        let small_threshold =
-            (self.threshold_ratio * data_shards.saturating_mul(self.disk_block_bytes) as f64).ceil() as usize;
-        if small_threshold == 0 || small_threshold > small.object_limit {
-            return Err("S3 small-object threshold exceeds the shared writer limit".into());
-        }
         let mut client = ChunkClientConfig {
             chunk_type: ChunkType::S3Dedicated,
             large_mirror_copies: self.large.mirror_copies,
@@ -121,13 +110,18 @@ impl S3WriteSettings {
             client.chunk_preparation_depth = value;
         }
         client.validate().map_err(|error| error.to_string())?;
+        let large = LargeWritePolicy {
+            ec_scheme: EcScheme::new(self.ec_data, self.ec_code),
+            client: Arc::new(client),
+        };
+        let small_threshold = large.object_write_threshold(self.threshold_ratio);
+        if small_threshold == 0 || small_threshold - 1 > small.object_limit {
+            return Err("S3 small-object threshold exceeds the shared writer limit".into());
+        }
         Ok(S3WritePolicies {
             small,
-            large: LargeWritePolicy {
-                ec_scheme: EcScheme::new(self.ec_data, self.ec_code),
-                client: Arc::new(client),
-            },
-            small_threshold,
+            large,
+            threshold_ratio: self.threshold_ratio,
         })
     }
 }

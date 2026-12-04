@@ -79,7 +79,7 @@ impl TableFileConfig {
         }
         let credentials = FileDelegationLimits {
             ttl_ms: self.issuer.max_ttl_ms(),
-            max_request_bytes: 1024 * 1024 * 1024,
+            max_request_bytes: crowdb_access_multipart::MAX_PART_BYTES,
             max_file_bytes: 1024 * 1024 * 1024 * 1024,
         }
         .issue(
@@ -356,7 +356,7 @@ impl TableCredentials {
         }
         let limits = FileDelegationLimits {
             ttl_ms: self.issuer.max_ttl_ms(),
-            max_request_bytes: 1024 * 1024 * 1024,
+            max_request_bytes: crowdb_access_multipart::MAX_PART_BYTES,
             max_file_bytes: 1024 * 1024 * 1024 * 1024,
         };
         let credentials = if cleanup {

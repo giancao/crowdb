@@ -87,8 +87,8 @@ pub struct SnapshotRequest {
 pub struct UploadRequest {
     pub id: String,
     pub length: u64,
-    pub part_size: u32,
-    pub md5: String,
+    pub part_size: u64,
+    pub md5: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -102,8 +102,8 @@ pub struct Part {
 pub struct Upload {
     pub id: String,
     pub length: u64,
-    pub part_size: u32,
-    pub md5: String,
+    pub part_size: u64,
+    pub md5: Option<String>,
     pub state: UploadState,
     pub expires_at: u64,
     pub parts: Vec<Part>,

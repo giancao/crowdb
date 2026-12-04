@@ -1,17 +1,19 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
-use super::{ControlClient, CreateUpload, Decimal, OpaqueId, UploadStatus};
+use super::{ControlClient, CreateUpload, OpaqueId, UploadStatus};
 use crate::{Error, UploadState};
-use bytes::Bytes;
 use md5::{Digest, Md5};
 use std::path::Path;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt};
+use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
+
+const WINDOW: usize = 64 * 1024;
 
 impl ControlClient {
     /// Uploads a caller-owned stream from its beginning. The caller supplies the
-    /// exact length and digest, and must reopen/reselect the same source on retry.
+    /// exact length and optional digest, and reopens the source on retry.
     /// Existing parts are verified against replayed bytes; no source is modified.
-    /// Memory is bounded to one part using the shared SDK buffer admission.
+    /// The source and HTTP transport each use bounded windows.
     /// # Errors
     /// Rejects changed/truncated sources, invalid bounds, ownership or transport failures.
     pub async fn upload_reader<R: AsyncRead + Unpin>(
@@ -27,7 +29,7 @@ impl ControlClient {
         if status.id != request.id
             || status.length != request.length
             || status.part_size != request.part_size
-            || status.md5 != request.md5
+            || (request.md5.is_some() && status.md5 != request.md5)
         {
             return Err(Error::Integrity);
         }
@@ -39,90 +41,95 @@ impl ControlClient {
         let mut remaining = request.length.0;
         let mut index = 0;
         let mut digest = Md5::new();
+        let _credit = self.inner.reserve_transfer(2 * WINDOW)?;
+        let mut buffer = vec![0; WINDOW];
         while remaining > 0 {
-            let size =
-                usize::try_from(remaining.min(u64::from(request.part_size))).map_err(|_| Error::Limit)?;
-            let _credit = self.inner.reserve_transfer(size)?;
-            let mut data = vec![0; size];
-            reader.read_exact(&mut data).await?;
-            digest.update(&data);
-            let md5 = hex::encode(Md5::digest(&data));
-            if let Some(part) = existing.get(&index) {
-                if part.length.0 != size as u64 || part.md5 != md5 {
-                    return Err(Error::Integrity);
+            let size = remaining.min(request.part_size);
+            let accepted = existing.get(&index);
+            let (mut sender, receiver) = tokio::io::duplex(WINDOW);
+            let feed = async {
+                let mut part_hash = Md5::new();
+                let mut left = size;
+                while left > 0 {
+                    let n = usize::try_from(left.min(WINDOW as u64)).map_err(|_| Error::Limit)?;
+                    reader.read_exact(&mut buffer[..n]).await?;
+                    digest.update(&buffer[..n]);
+                    part_hash.update(&buffer[..n]);
+                    if accepted.is_none() {
+                        sender.write_all(&buffer[..n]).await?;
+                    }
+                    left -= n as u64;
                 }
-            } else {
-                let part = self.upload_part(&request.id, index, Bytes::from(data)).await?;
-                if part.index != index || part.length.0 != size as u64 || part.md5 != md5 {
-                    return Err(Error::Integrity);
+                sender.shutdown().await?;
+                Ok::<_, Error>(hex::encode(part_hash.finalize()))
+            };
+            let submit = async {
+                if let Some(part) = accepted {
+                    return Ok((*part).clone());
                 }
+                let response = self
+                    .inner
+                    .http
+                    .put_reader(
+                        &self.path(&["uploads", request.id.as_str(), "parts", &index.to_string()]),
+                        receiver,
+                        size,
+                    )
+                    .await
+                    .map_err(|error| error.with_identity(request.id.as_str()))?;
+                Ok::<_, Error>(serde_json::from_slice(&response)?)
+            };
+            let (md5, part) = tokio::try_join!(feed, submit)?;
+            if part.index != index || part.length.0 != size || part.md5 != md5 {
+                return Err(Error::Integrity);
             }
-            remaining -= size as u64;
+            remaining -= size;
             index += 1;
         }
         let mut extra = [0];
-        if reader.read(&mut extra).await? != 0 || hex::encode(digest.finalize()) != request.md5 {
+        if reader.read(&mut extra).await? != 0
+            || request
+                .md5
+                .as_ref()
+                .is_some_and(|expected| *expected != hex::encode(digest.finalize()))
+        {
             return Err(Error::Integrity);
         }
         self.complete_upload(&request.id).await
     }
 
-    /// Opens a local file, computes its digest using bounded buffers, then reuses
-    /// the stream upload path. Retain the ID to resume an interrupted transfer.
+    /// Sends a local file in a single streaming request. Retain its ID to verify a retry.
     /// # Errors
     /// Returns file I/O, changed-source, capability, capacity or service errors.
     pub async fn upload_file(&self, path: impl AsRef<Path>, id: &OpaqueId) -> Result<UploadStatus, Error> {
         self.require("uploads").await?;
-        let mut file = tokio::fs::File::open(path).await?;
-        let length = file.metadata().await?.len();
-        let part_size = 1024 * 1024;
-        if length == 0 || length.div_ceil(part_size) > 10000 {
-            return Err(Error::Limit);
-        }
-        let credit = self.inner.reserve_transfer(1024 * 1024)?;
-        let mut buffer = vec![0; 1024 * 1024];
-        let mut digest = Md5::new();
-        let mut remaining = length;
-        while remaining > 0 {
-            let size = usize::try_from(remaining.min(part_size)).map_err(|_| Error::Limit)?;
-            file.read_exact(&mut buffer[..size]).await?;
-            digest.update(&buffer[..size]);
-            remaining -= size as u64;
-        }
-        let mut extra = [0];
-        if file.read(&mut extra).await? != 0 {
-            return Err(Error::Integrity);
-        }
-        drop(buffer);
-        drop(credit);
-        file.rewind().await?;
-        self.upload_reader(
-            &mut file,
-            &CreateUpload {
-                id: id.clone(),
-                length: Decimal(length),
-                part_size: 1024 * 1024,
-                md5: hex::encode(digest.finalize()),
-            },
-        )
-        .await
+        let file = tokio::fs::File::open(path).await?;
+        let bytes = self
+            .inner
+            .http
+            .put_file(&self.path(&["uploads", id.as_str()]), file)
+            .await
+            .map_err(|e| e.with_identity(id.as_str()))?;
+        Ok(serde_json::from_slice(&bytes)?)
     }
 }
 fn validate(request: &CreateUpload) -> Result<(), Error> {
     if request.length.0 == 0
         || request.part_size == 0
-        || request.part_size > 4 * 1024 * 1024
-        || request.length.0.div_ceil(u64::from(request.part_size)) > 10000
+        || request.part_size > 5_u64 << 30
+        || (request.length.0 > request.part_size && request.part_size < 5 << 20)
+        || request.length.0.div_ceil(request.part_size) > 10000
     {
         return Err(Error::Limit);
     }
-    if request.md5.len() != 32
-        || !request
-            .md5
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err(Error::Invalid("upload digest".into()));
+    if let Some(md5) = &request.md5 {
+        if md5.len() != 32
+            || !md5
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(Error::Invalid("upload digest".into()));
+        }
     }
     Ok(())
 }

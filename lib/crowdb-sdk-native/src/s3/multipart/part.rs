@@ -109,12 +109,13 @@ impl S3Client {
         context: OperationContext,
         upload: &MultipartUpload,
         number: u16,
-        length: u64,
+        length: impl Into<Option<u64>>,
         expected_md5: Option<[u8; 16]>,
     ) -> Result<UploadPart> {
         self.validate_upload(upload)?;
         let id = context.request_id.get();
         let request = self.runtime.resources.admit(context)?;
+        let length = length.into();
         let part = request
             .run(async {
                 self.execution

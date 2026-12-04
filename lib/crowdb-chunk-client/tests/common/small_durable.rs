@@ -127,3 +127,51 @@ async fn durable_batches_return_after_all_mirrors_sync_without_publishing_a_curs
     client.shutdown_small_writes().await.unwrap();
     assert_eq!(allocator.snapshot().2, 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_the_caller_after_dispatch_keeps_its_intent_and_written_range() {
+    let (client, allocator, disk) = client(policy());
+    let intent = Arc::new(TestWriteIntent {
+        disk: disk.clone(),
+        failed: false,
+        calls: AtomicUsize::new(0),
+        length: AtomicU64::new(0),
+    });
+    let first = Bytes::from_static(b"0123456789abcdef");
+    let mut writer = client.prepare_small_write(first.len()).await.unwrap();
+    writer.on_data(first.clone()).await.unwrap();
+    disk.delay_ms.store(100, Ordering::Relaxed);
+    let submitted = intent.clone();
+    let caller = tokio::spawn(async move { writer.finish_durable_with_intent(submitted).await });
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while disk.calls() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(disk.writes.lock().unwrap().is_empty());
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+
+    let mut next = client.prepare_small_write(4).await.unwrap();
+    next.on_data(Bytes::from_static(b"next")).await.unwrap();
+    let next = next.finish_durable().await.unwrap().remove(0);
+    let id = next.chunk_id.unwrap();
+    assert_eq!(next.offset, 4096);
+    assert_eq!(intent.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(intent.length.load(Ordering::Relaxed), frame_bytes(first.len()));
+    assert_eq!(disk.syncs.load(Ordering::Relaxed), 6);
+    {
+        let images = disk.writes.lock().unwrap();
+        assert_eq!(images.len(), 6);
+        for (_, _, data) in &images[..3] {
+            assert_eq!(parse_frame(data, id).unwrap().payload, first.as_ref());
+        }
+        for (_, _, data) in &images[3..] {
+            assert_eq!(parse_frame(data, id).unwrap().payload, b"next");
+        }
+    }
+    client.shutdown_small_writes().await.unwrap();
+    assert_eq!(allocator.snapshot(), (1, 0, 0, 1, 0));
+}

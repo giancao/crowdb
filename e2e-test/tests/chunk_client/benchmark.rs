@@ -45,11 +45,12 @@ fn large_policy() -> LargeWritePolicy {
 #[tokio::test]
 #[ignore = "requires the owned release storage containers"]
 async fn small_write_benchmark_uses_real_metadata_and_null_disk() {
+    const OBJECTS: u64 = 1024;
     let stack = E2eStack::start_null(small_policy()).await;
     let result = run_small_write_benchmark(
         stack.client.clone(),
         SmallWriteBenchmarkConfig {
-            object_count: 8,
+            object_count: OBJECTS,
             duration: None,
             object_size: KIB,
             concurrency: 4,
@@ -58,8 +59,12 @@ async fn small_write_benchmark_uses_real_metadata_and_null_disk() {
     )
     .await;
 
-    assert_eq!(result.objects, 8);
-    assert_eq!(result.logical_bytes, 8 * KIB as u64);
+    eprintln!(
+        "small write benchmark {}",
+        serde_json::to_string(&result).unwrap()
+    );
+    assert_eq!(result.objects, OBJECTS);
+    assert_eq!(result.logical_bytes, OBJECTS * KIB as u64);
     assert_eq!(result.errors, 0, "{:?}", result.error_messages);
     assert_eq!(result.incomplete_objects, 0);
     assert_eq!(result.stop_reason, "complete");

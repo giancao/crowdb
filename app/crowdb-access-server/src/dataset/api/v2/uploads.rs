@@ -15,8 +15,8 @@ use serde_json::{json as value, Value};
 struct Create {
     id: String,
     length: String,
-    part_size: u32,
-    md5: String,
+    part_size: u64,
+    md5: Option<String>,
 }
 impl DatasetHttpService {
     pub(super) async fn v2_uploads(
@@ -32,15 +32,15 @@ impl DatasetHttpService {
         if tail == ["uploads"] && request.method() == Method::POST {
             let input: Create = read_json(request).await?;
             let length = decimal(&input.length)?;
-            let md5 = digest(&input.md5)?;
-            DatasetUploads::validate_creation(length, input.part_size)?;
+            let md5 = input.md5.as_deref().map(digest).transpose()?;
+            DatasetUploads::validate_multipart(length, input.part_size)?;
             let location = DatasetUploads::location(identity, operation(&input.id)?)?;
             self.reads
                 .authority()
                 .reserve_upload_creation(identity, operation(&input.id)?)
                 .await?;
             let record = uploads
-                .create(&location, length, input.part_size, md5, now.saturating_add(86400))
+                .create_multipart(&location, length, input.part_size, md5, now.saturating_add(86400))
                 .await?;
             return json(&wire(&input.id, record));
         }
@@ -61,23 +61,11 @@ impl DatasetHttpService {
                 read_body(request, false).await?;
                 json(&wire(id, uploads.abort(&location).await?))
             }
+            (Method::PUT, []) => json(&wire(id, self.put_direct(identity, id, request).await?)),
             (Method::PUT, ["parts", index]) => {
-                if request
-                    .headers()
-                    .get(hyper::header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    != Some("application/octet-stream")
-                {
-                    return Err(ApiError::invalid());
-                }
                 let index = u32::try_from(decimal(index)?).map_err(|_| ApiError::invalid())?;
-                let data = super::super::read_body_limit(
-                    request,
-                    false,
-                    crowdb_access_dataset::MAX_UPLOAD_PART_BYTES,
-                )
-                .await?;
-                let part = uploads.put_part(&location, index, data, now).await?;
+                let part =
+                    super::super::upload::receive_part(uploads, &location, index, request, now).await?;
                 json(
                     &value!({"index":part.index,"length":part.length.to_string(),"md5":hex::encode(part.md5)}),
                 )
@@ -105,6 +93,6 @@ fn wire(id: &str, record: UploadRecord) -> Value {
         crowdb_access_dataset::UploadState::Claimed => "claimed",
         crowdb_access_dataset::UploadState::Aborted => "aborted",
     };
-    value!({"id":id,"length":record.length.to_string(),"part_size":record.part_size,"md5":hex::encode(record.md5),"state":state,"expires_at":record.expires_at.to_string(),"cleanup_complete":record.cleanup_complete,
+    value!({"id":id,"length":record.length.to_string(),"part_size":record.part_size,"md5":record.digest().map(hex::encode),"state":state,"expires_at":record.expires_at.to_string(),"cleanup_complete":record.cleanup_complete,
         "parts":record.parts.into_iter().map(|p|value!({"index":p.index,"length":p.length.to_string(),"md5":hex::encode(p.md5)})).collect::<Vec<_>>()})
 }

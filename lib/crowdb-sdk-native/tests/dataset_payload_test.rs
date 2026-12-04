@@ -1,6 +1,9 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
+#[path = "dataset_payload_test/stream_faults.rs"]
+mod stream_faults;
+
 #[path = "common/dataset_composition.rs"]
 mod composition;
 #[path = "common/metadata.rs"]
@@ -154,8 +157,13 @@ async fn multipart_field_streams_a_short_last_part_and_preserves_held_buffers() 
     dataset.create(context(1)).await.unwrap();
     let upload = OperationId::random();
     let digest = Md5::digest(b"retained").into();
+    // Pre-streaming sessions with small non-final parts remain readable and resumable.
+    let legacy_key = DatasetUploads::location(&identity, upload).unwrap();
     dataset
-        .create_upload(context(2), upload, 8, 3, digest, u64::MAX)
+        .control(context(2), |scope| async move {
+            scope.uploads.create(&legacy_key, 8, 3, digest, u64::MAX).await?;
+            Ok(())
+        })
         .await
         .unwrap();
     for (index, part) in b"retained".chunks(3).enumerate() {
@@ -285,4 +293,139 @@ async fn retry_of_expired_part_intent_accepts_one_verified_live_mirror() {
     .unwrap();
     chunks.shutdown_small_writes().await.unwrap();
     fresh_client.shutdown_small_writes().await.unwrap();
+}
+
+#[tokio::test]
+async fn direct_32_and_200_mib_stream_through_dataset_dedicated_and_rotate() {
+    use bytes::Bytes;
+    use crowdb_access_dataset::ChunkPayloadStorage;
+    use crowdb_chunk_client::SmallWritePolicy;
+    use crowdb_protocol::chunkdb::rpc::ChunkType;
+    use futures::stream;
+    let storage = write_storage::TestWriteStorage::new();
+    let counts = std::sync::Arc::new(metadata::TestMutationGate::default());
+    let runtime = storage.runtime(metadata::client_with_gate(counts.clone()).await);
+    let identity = DatasetIdentity::new(NamespacePath::root(), "direct").unwrap();
+    let shared = SmallWritePolicy::new(ChunkType::DatasetShared);
+    let mut large = ChunkPayloadStorage::large_policy(8, 4, 1 << 20);
+    let layout = std::sync::Arc::make_mut(&mut large.client);
+    layout.large_mirror_copies = Some(1);
+    layout.max_chunk_size = 16 << 20;
+    let client = DatasetClient::with_write_policies(&runtime, identity.clone(), &shared, large, 0.9).unwrap();
+    client.create(context(1)).await.unwrap();
+    for (mib, declared) in [(32, true), (200, false)] {
+        let chunk = Bytes::from(vec![u8::try_from(mib).unwrap(); 1 << 20]);
+        let mut hash = Md5::new();
+        for _ in 0..mib {
+            hash.update(&chunk);
+        }
+        let expected: [u8; 16] = hash.finalize().into();
+        let length = mib << 20;
+        let id = OperationId::random();
+        let ctx = OperationContext::new(
+            NonZeroU64::new(2).unwrap(),
+            Instant::now() + Duration::from_secs(180),
+        );
+        let before = (
+            counts.reads.load(std::sync::atomic::Ordering::Relaxed),
+            counts.writes.load(std::sync::atomic::Ordering::Relaxed),
+            storage.writes.load(std::sync::atomic::Ordering::Relaxed),
+        );
+        let receipt = client
+            .upload_direct(
+                ctx,
+                id,
+                declared.then_some(length),
+                Some(length / 2),
+                declared.then_some(expected),
+                stream::iter((0..mib).map(|_| Ok(chunk.clone()))),
+                u64::MAX,
+            )
+            .await
+            .unwrap();
+        let reads = counts.reads.load(std::sync::atomic::Ordering::Relaxed) - before.0;
+        let mutations = counts.writes.load(std::sync::atomic::Ordering::Relaxed) - before.1;
+        let writes = storage.writes.load(std::sync::atomic::Ordering::Relaxed) - before.2;
+        println!("Dataset direct {mib} MiB: metadata point reads={reads} mutations={mutations} disk writes={writes}");
+        assert_eq!(receipt.length, length);
+        assert_eq!(receipt.md5, expected);
+        assert_eq!(receipt.parts.len(), 1);
+        let locs = &receipt.parts[0].locations;
+        assert!(locs.len() > 1);
+        assert!(locs.iter().all(|loc| loc.chunk_id.unwrap().high >> 56
+            == ChunkType::DatasetDedicated as u64
+            && loc.padding_length == 0));
+        let location = DatasetUploads::location(&identity, id).unwrap();
+        client
+            .control(
+                OperationContext::new(
+                    NonZeroU64::new(3).unwrap(),
+                    Instant::now() + Duration::from_secs(180),
+                ),
+                |scope| async move {
+                    let mut read = scope.uploads.read_part_stream(&location, 0).await?;
+                    while read.next().await?.is_some() {}
+                    assert_eq!(read.verified_digest(), Some((length, expected)));
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+    }
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn active_ec_selects_the_writer_at_the_byte_boundary() {
+    use bytes::Bytes;
+    use crowdb_access_dataset::ChunkPayloadStorage;
+    use crowdb_chunk_client::{ChunkAllocator, SmallWritePolicy};
+    use crowdb_protocol::chunkdb::rpc::{ChunkType, QueryChunkRequest, Strip};
+    for (data, parity, threshold) in [(8, 4, 7_549_748_usize), (4, 2, 3_774_874), (4, 1, 3_774_874)] {
+        let storage = write_storage::TestWriteStorage::new();
+        let runtime = storage.runtime(metadata::client().await);
+        let identity = DatasetIdentity::new(NamespacePath::root(), "boundary").unwrap();
+        let mut shared = SmallWritePolicy::new(ChunkType::DatasetShared);
+        shared.conversion_enabled = false;
+        shared.max_batch_bytes = shared.object_limit;
+        let large = ChunkPayloadStorage::large_policy(data, parity, 1 << 20);
+        let client = DatasetClient::with_write_policies(&runtime, identity, &shared, large, 0.9).unwrap();
+        client.create(context(1)).await.unwrap();
+        for size in [threshold - 1, threshold, threshold + 1, 5 << 20] {
+            let bytes = Bytes::from(vec![0x62; size]);
+            let receipts = client
+                .upload_direct(
+                    context(2),
+                    OperationId::random(),
+                    Some(size as u64),
+                    None,
+                    None,
+                    futures::stream::once(async move { Ok(bytes) }),
+                    u64::MAX,
+                )
+                .await
+                .unwrap();
+            let chunk = storage
+                .query_chunk(QueryChunkRequest {
+                    chunk_id: receipts.parts[0].locations[0].chunk_id,
+                })
+                .await
+                .unwrap()
+                .chunk
+                .unwrap();
+            if size < threshold {
+                assert_eq!(chunk.chunk_type, ChunkType::DatasetShared as i32);
+            } else {
+                assert_eq!(chunk.chunk_type, ChunkType::DatasetDedicated as i32);
+                let Some(Strip::EcStrip(layout)) = &chunk.strips[0].strip else {
+                    panic!("expected EC")
+                };
+                assert_eq!(
+                    (layout.data_num as usize, layout.code_num as usize),
+                    (data, parity)
+                );
+            }
+        }
+        runtime.shutdown().await.unwrap();
+    }
 }

@@ -16,7 +16,7 @@ use crate::config::ChunkClientConfig;
 use crate::traits::ChunkAllocator;
 use crate::{IoError, Result};
 use crowdb_common::ec::EcScheme;
-use crowdb_protocol::chunkdb::rpc::{AllocateChunkRequest, Chunk, ChunkType, StripType};
+use crowdb_protocol::chunkdb::rpc::{AllocateChunkRequest, Chunk, ChunkType, DeleteChunkRequest, StripType};
 
 /// Chunk preallocation + strip prefetch.
 pub struct ChunkPrefetch {
@@ -60,10 +60,9 @@ impl ChunkPrefetch {
     /// Run the chunk-prefetch loop. Pre-allocates chunks (each with 1
     /// strip) ahead of the write cursor, bounded by the channel
     /// capacity. Each `Chunk` sent has 1 strip — `ChunkWriter`'s
-    /// internal strip prefetch appends more as needed. For known-size
-    /// objects, pre-allocates enough chunks to hold the entire object;
-    /// for unknown-size objects, continues allocating as the bounded receiver
-    /// consumes prepared chunks.
+    /// internal strip prefetch appends more as needed. Receiver capacity bounds
+    /// outstanding allocations. A size hint also limits the number of speculative
+    /// chunks; larger inputs continue with on-demand allocation.
     async fn run(self, object_size: Option<u64>, tx: &mpsc::Sender<Result<Chunk>>) -> Result<()> {
         let write_granularity_kb = (self.config.read_buffer_size / 1024) as u32;
         let unit_bytes = u64::from(write_granularity_kb) * 1024;
@@ -161,7 +160,17 @@ pub(crate) async fn allocate_new_chunk(
         owner_key: Vec::new(),
         bitmap_unit_bytes: chunk_type.bitmap_unit_bytes(),
     };
-    let resp = chunkdb.allocate_chunk(req).await?;
-    resp.chunk
-        .ok_or_else(|| IoError::AllocationFailed("allocate_chunk response missing chunk".into()))
+    let result = chunkdb.allocate_chunk(req).await.and_then(|resp| {
+        resp.chunk
+            .ok_or_else(|| IoError::AllocationFailed("allocate_chunk response missing chunk".into()))
+    });
+    if result.is_err() {
+        // The allocator may have applied the request before losing its reply.
+        let _ = chunkdb
+            .delete_chunk(DeleteChunkRequest {
+                chunk_id: Some(chunk_id),
+            })
+            .await;
+    }
+    result
 }

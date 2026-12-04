@@ -78,7 +78,7 @@ impl TestNativeS3 {
         let runtime = ClientRuntime::connect(config).await.unwrap();
         let mut config = S3ClientConfig::from(TenantId::new(tenant.to_vec()).unwrap());
         config.write_policy = Some(S3WritePolicy {
-            small_object_limit: policies.small_threshold,
+            threshold_ratio: policies.threshold_ratio,
             large_write: policies.large,
         });
         let client = S3Client::new(runtime.clone(), config).unwrap();

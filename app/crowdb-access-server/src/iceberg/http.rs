@@ -17,10 +17,11 @@ use crowdb_access_iceberg::wire::{BearerAuthenticator, CatalogConfig, IcebergErr
 use crowdb_access_s3::native_buffer::NativeBodyAllocator;
 use crowdb_chunk_client::LargeWritePolicy;
 use hyper::body::Incoming;
-use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
+use hyper_util::rt::TokioExecutor;
 use hyper_util::rt::TokioIo;
+use hyper_util::server::conn::auto::Builder as HttpServer;
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 
@@ -129,29 +130,13 @@ impl IcebergHttpService {
         Ok(self)
     }
 
-    /// Applies the configured shared-chunk routing threshold to native file uploads.
-    /// # Errors
-    /// Rejects an unavailable file service or an invalid threshold.
-    pub fn with_small_object_threshold(
-        mut self,
-        threshold_exclusive: usize,
-    ) -> Result<Self, crowdb_access_iceberg::file::FileGrantError> {
-        Arc::get_mut(
-            self.files
-                .as_mut()
-                .ok_or(crowdb_access_iceberg::file::FileGrantError::Invalid)?,
-        )
-        .ok_or(crowdb_access_iceberg::file::FileGrantError::Invalid)?
-        .set_small_threshold(threshold_exclusive)?;
-        Ok(self)
-    }
-
     /// Applies the configured EC layout and data-block size to native large writes.
     /// # Errors
     /// Rejects an unavailable file service or invalid write policy.
     pub fn with_large_write_policy(
         mut self,
         policy: LargeWritePolicy,
+        threshold_ratio: f64,
     ) -> Result<Self, crowdb_access_iceberg::file::FileGrantError> {
         Arc::get_mut(
             self.files
@@ -159,7 +144,7 @@ impl IcebergHttpService {
                 .ok_or(crowdb_access_iceberg::file::FileGrantError::Invalid)?,
         )
         .ok_or(crowdb_access_iceberg::file::FileGrantError::Invalid)?
-        .set_large_write(policy)?;
+        .set_large_write(policy, threshold_ratio)?;
         Ok(self)
     }
 
@@ -436,12 +421,15 @@ pub async fn serve(
                     let stream = ActiveIo::new(stream, activity.clone());
                     let request_activity = activity.clone();
                     let handler = service_fn(move |request| {
+                        let request = crate::http_receive::with_authority(request);
+                        let deadline = if request.version() == hyper::Version::HTTP_2 { tokio::time::Instant::now() + request_timeout } else { deadline };
                         request_activity.mark_request_started();
                         let service = Arc::clone(&service);
                         async move { Box::pin(service.handle(request, deadline)).await }
                     });
-                    let connection = http1::Builder::new().keep_alive(false).max_buf_size(64 * 1024)
-                        .serve_connection(TokioIo::new(stream), handler);
+                    let mut server = HttpServer::new(TokioExecutor::new());
+                    server.http1().keep_alive(false).max_buf_size(64 * 1024);
+                    let connection = server.serve_connection(TokioIo::new(stream), handler);
                     tokio::select! {
                         result = connection => {
                             if let Err(error) = result {

@@ -6,9 +6,7 @@ use crowdb_access_iceberg::catalog::{
     RoutedCatalogStore,
 };
 use crowdb_access_iceberg::operation::{ManagementAction, ManagementRequest, RequestIdentity};
-use crowdb_access_iceberg::storage::{
-    connect_with_chunk_kv_config, foreground_blocks, IcebergLargeWriteSettings,
-};
+use crowdb_access_iceberg::storage::{connect_with_chunk_kv_config, foreground_blocks};
 use crowdb_access_iceberg::wire::BearerAuthenticator;
 use crowdb_access_s3::native_buffer::NativeBodyAllocator;
 use crowdb_chunk_client::ChunkIoClient;
@@ -172,7 +170,12 @@ async fn start_listener(
             crowdb_common::metrics::global_bandwidth("access.http.receive.prefix_copy.bw"),
         ),
     );
-    let large_write = iceberg_large_write(&access_config)?;
+    let large_write = access_config.iceberg_large_write()?;
+    let small = access_config.iceberg_small_write();
+    let threshold = large_write.object_write_threshold(small.threshold_ratio);
+    if threshold == 0 || threshold - 1 > small.policy().object_limit {
+        return Err("Iceberg small-object threshold exceeds the shared writer limit".into());
+    }
     let file_grant_ttl_ms = access_config.iceberg_file_grant_ttl_ms();
     let mut service = IcebergHttpService::new(repository.clone(), authentication, timeout)
         .with_file_grant_ttl(file_grant_ttl_ms)?
@@ -183,8 +186,7 @@ async fn start_listener(
             "us-east-1".into(),
             Some(native_allocator),
         )?
-        .with_small_object_threshold(access_config.iceberg_small_write().threshold_exclusive())?
-        .with_large_write_policy(large_write)?;
+        .with_large_write_policy(large_write, small.threshold_ratio)?;
     if authority.admission_bounds.delegated_access_ms >= file_grant_ttl_ms {
         let endpoint =
             std::env::var("CROWDB_ICEBERG_PUBLIC_URI").unwrap_or_else(|_| format!("http://{address}"));
@@ -255,26 +257,6 @@ async fn connect_gc_pool(
     )
     .await?;
     Ok((gc_store, Some(gc_chunks)))
-}
-
-fn iceberg_large_write(
-    access_config: &AccessConfig,
-) -> Result<crowdb_chunk_client::LargeWritePolicy, BoxError> {
-    let small = access_config.iceberg_small_write();
-    Ok(IcebergLargeWriteSettings {
-        ec_data: access_config.iceberg.ec_data.unwrap_or(small.ec_data),
-        ec_code: access_config.iceberg.ec_code.unwrap_or(small.ec_code),
-        disk_block_bytes: small.disk_block_bytes,
-        mirror_copies: access_config.iceberg.large_mirror_copies,
-        max_chunk_size: access_config.iceberg.max_chunk_size,
-        memory_budget_bytes: access_config.iceberg.large_memory_budget_bytes,
-        prefetch_strips_per_chunk: access_config.iceberg.large_prefetch_strips_per_chunk,
-        prefetch_max_strips_per_batch: access_config.iceberg.large_prefetch_max_strips_per_batch,
-        parallel_strip_writes: access_config.iceberg.large_parallel_strip_writes,
-        held_buffers: access_config.iceberg.large_held_buffers,
-        chunk_preparation_depth: access_config.iceberg.large_chunk_preparation_depth,
-    }
-    .policy()?)
 }
 
 async fn wait_for_shutdown(mut shutdown: Option<watch::Receiver<bool>>) {

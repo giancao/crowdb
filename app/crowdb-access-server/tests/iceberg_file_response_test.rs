@@ -141,7 +141,7 @@ fn malformed_pages_timestamps_and_escape_input_fail_before_success() {
         (FileS3ErrorCode::AccessDenied, StatusCode::FORBIDDEN),
         (FileS3ErrorCode::NoSuchUpload, StatusCode::NOT_FOUND),
         (FileS3ErrorCode::InvalidPart, StatusCode::BAD_REQUEST),
-        (FileS3ErrorCode::EntityTooLarge, StatusCode::PAYLOAD_TOO_LARGE),
+        (FileS3ErrorCode::EntityTooLarge, StatusCode::BAD_REQUEST),
         (FileS3ErrorCode::InvalidRequest, StatusCode::BAD_REQUEST),
         (FileS3ErrorCode::RestartMultipart, StatusCode::BAD_REQUEST),
         (FileS3ErrorCode::InternalError, StatusCode::INTERNAL_SERVER_ERROR),

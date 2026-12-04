@@ -16,6 +16,11 @@ pub(crate) struct DeferredBodyReceiveProvider {
 }
 
 impl DeferredBodyReceiveProvider {
+    pub(crate) fn install(self, body: &mut Incoming) -> Option<Arc<NativeBodyReceiver>> {
+        body.set_http1_body_receive_provider(self.provider);
+        self.native
+    }
+
     pub(crate) fn generic(provider: Arc<dyn Http1BodyReceiveProvider>) -> Self {
         Self {
             provider,
@@ -31,13 +36,27 @@ impl DeferredBodyReceiveProvider {
     }
 }
 
+/// Makes HTTP/2 `:authority` available to the existing `SigV4` Host verifier.
+pub(crate) fn with_authority(mut request: Request<Incoming>) -> Request<Incoming> {
+    if request.version() == hyper::Version::HTTP_2 && !request.headers().contains_key(hyper::header::HOST) {
+        if let Some(host) = request
+            .uri()
+            .authority()
+            .and_then(|a| hyper::header::HeaderValue::from_str(a.as_str()).ok())
+        {
+            request.headers_mut().insert(hyper::header::HOST, host);
+        }
+    }
+    request
+}
+
 /// Installs a provider only after the request has passed authentication and admission.
 pub fn install_body_receive_provider(request: &mut Request<Incoming>) -> Option<Arc<NativeBodyReceiver>> {
+    if request.version() == hyper::Version::HTTP_2 {
+        return None;
+    }
     let deferred = request.extensions_mut().remove::<DeferredBodyReceiveProvider>()?;
-    request
-        .body_mut()
-        .set_http1_body_receive_provider(deferred.provider);
-    deferred.native
+    deferred.install(request.body_mut())
 }
 
 /// Selects a bounded native owner for one admitted upload.

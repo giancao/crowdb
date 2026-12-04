@@ -52,7 +52,13 @@ fn tracked_access_configs_load_and_set_bounded_read_resources() {
         (config.s3.ec_data, config.s3.ec_code),
         (Some(expected_ec.0), Some(expected_ec.1))
     );
-    assert_eq!(config.small_write.threshold_exclusive(), expected_threshold);
+    assert_eq!(
+        config
+            .iceberg_large_write()
+            .unwrap()
+            .object_write_threshold(config.iceberg_small_write().threshold_ratio),
+        expected_threshold
+    );
     assert_eq!(config.small_write.policy().max_pipelines, 32);
     assert!(config.s3.listen.is_some());
     assert!(config.iceberg.listen.is_some());
@@ -113,18 +119,35 @@ fn dataset_listener_limits_are_bounded() {
 
 #[test]
 fn small_threshold_uses_strip_data_capacity_for_ec_and_mirror() {
-    let mut config = SmallWriteConfig {
-        ec_data: 8,
-        ec_code: 2,
-        ..SmallWriteConfig::default()
+    let mut config = AccessConfig::default();
+    let threshold = |config: &AccessConfig| {
+        config
+            .iceberg_large_write()
+            .unwrap()
+            .object_write_threshold(config.iceberg_small_write().threshold_ratio)
     };
-    assert_eq!(config.threshold_exclusive(), 7_549_748);
-    config.disk_block_bytes = 512 * 1024;
-    assert_eq!(config.threshold_exclusive(), 3_774_874);
-    config.conversion_enabled = false;
-    assert_eq!(config.threshold_exclusive(), 471_860);
-    config.disk_block_bytes = 1024 * 1024;
-    assert_eq!(config.threshold_exclusive(), 943_719);
+    assert_eq!(threshold(&config), 7_549_748);
+    config.iceberg.ec_data = Some(4);
+    assert_eq!(threshold(&config), 3_774_874);
+    config.small_write.disk_block_bytes = 512 * 1024;
+    config.iceberg.large_mirror_copies = Some(2);
+    assert_eq!(threshold(&config), 471_860);
+    config.small_write.disk_block_bytes = 1024 * 1024;
+    assert_eq!(threshold(&config), 943_719);
+}
+
+#[test]
+fn dataset_shared_capacity_matches_the_active_dedicated_layout() {
+    let mut config = AccessConfig::default();
+    for (data, mirrors, expected) in [(8, None, 7_549_748), (4, None, 3_774_874), (4, Some(2), 943_719)] {
+        config.small_write.ec_data = data;
+        config.dataset.large_mirror_copies = mirrors;
+        let boundary = config
+            .dataset_large_write()
+            .object_write_threshold(config.small_write.threshold_ratio);
+        assert_eq!(boundary, expected);
+        assert_eq!(config.dataset_small_write().object_limit, boundary - 1);
+    }
 }
 
 #[test]

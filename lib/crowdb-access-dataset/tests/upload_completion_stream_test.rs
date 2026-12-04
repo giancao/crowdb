@@ -7,7 +7,6 @@ mod upload_completion;
 use bytes::Bytes;
 use crowdb_access_dataset::{
     DatasetIdentity, DatasetStore, DatasetUploads, NamespacePath, OperationId, UploadError, UploadState,
-    MAX_UPLOAD_PART_BYTES,
 };
 use md5::{Digest, Md5};
 use std::sync::{atomic::Ordering, Arc};
@@ -69,8 +68,8 @@ async fn single_and_multiple_parts_stream_original_owners_with_unchanged_metadat
         (1, 1, 1),
         (513, 513, 17),
         (10, 4, 2),
-        (MAX_UPLOAD_PART_BYTES, MAX_UPLOAD_PART_BYTES, 65_502),
-        (MAX_UPLOAD_PART_BYTES + 513, MAX_UPLOAD_PART_BYTES, 65_502),
+        (4 * 1024 * 1024, 4 * 1024 * 1024, 65_502),
+        (4 * 1024 * 1024 + 513, 4 * 1024 * 1024, 65_502),
     ] {
         let bytes = Bytes::from(vec![7; length]);
         let fixture = TestUpload::new(bytes, u32::try_from(part_size).unwrap(), fragment, None).await;

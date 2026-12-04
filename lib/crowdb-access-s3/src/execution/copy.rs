@@ -96,12 +96,16 @@ impl S3Executor {
         let (etag, checksum) = match result {
             Ok(result) => result,
             Err(error) => {
-                let _ = writer.on_error().await;
+                if let Ok(locations) = writer.on_error().await {
+                    self.chunks().discard_locations(&locations).await;
+                }
                 return Err(error);
             }
         };
         let Ok(locations) = writer.on_finish().await else {
-            let _ = writer.on_error().await;
+            if let Ok(locations) = writer.on_error().await {
+                self.chunks().discard_locations(&locations).await;
+            }
             return Err(S3ErrorCode::ServiceUnavailable);
         };
         Ok(CompletedCopy {

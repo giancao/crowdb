@@ -8,6 +8,8 @@ pub(crate) mod management;
 pub(crate) mod native_s3;
 pub(crate) mod rpc_response_proxy;
 mod test_client;
+pub(crate) mod upload_http;
+pub(crate) mod upload_object;
 
 use bytes::Bytes;
 use crowdb_paxos_kv::rpc::{KvBatchWriteRequest, KvDeleteRequest, KvErrorCode, KvGetRequest, KvSetRequest};

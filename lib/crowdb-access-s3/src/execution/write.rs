@@ -14,15 +14,14 @@ use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct S3WritePolicy {
-    pub small_object_limit: usize,
+    pub threshold_ratio: f64,
     pub large_write: LargeWritePolicy,
 }
 
-impl S3WritePolicy {
-    #[must_use]
-    pub fn basic(small_object_limit: usize) -> Self {
+impl Default for S3WritePolicy {
+    fn default() -> Self {
         Self {
-            small_object_limit,
+            threshold_ratio: crowdb_chunk_client::config::DEFAULT_OBJECT_THRESHOLD_RATIO,
             large_write: LargeWritePolicy {
                 ec_scheme: EcScheme::new(8, 4),
                 client: Arc::new(ChunkClientConfig::new(ChunkType::S3Dedicated)),
@@ -40,10 +39,10 @@ impl S3Executor {
         key: &[u8],
         policy: &S3WritePolicy,
     ) -> Result<ObjectWriter, S3ErrorCode> {
-        if let Some(length) = content_length
-            .and_then(|length| usize::try_from(length).ok())
-            .filter(|length| *length <= policy.small_object_limit)
-        {
+        if let Some(length) = crowdb_chunk_client::config::shared_object_length(
+            content_length,
+            policy.large_write.object_write_threshold(policy.threshold_ratio),
+        ) {
             if length > crowdb_protocol::frame::MAX_FRAME_PAYLOAD_BYTES {
                 return self
                     .storage

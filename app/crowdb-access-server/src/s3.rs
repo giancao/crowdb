@@ -13,10 +13,11 @@ use crowdb_access_s3::metrics::{OutcomeClass, S3Metrics};
 use crowdb_access_s3::route::S3Operation;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
-use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
+use hyper_util::rt::TokioExecutor;
 use hyper_util::rt::TokioIo;
+use hyper_util::server::conn::auto::Builder as HttpServer;
 use tokio::net::TcpListener;
 
 pub mod copy_body;
@@ -65,8 +66,9 @@ pub async fn serve(
         let (stream, peer) = accepted?;
         let handler = Arc::clone(&handler);
         tokio::spawn(async move {
-            let service = service_fn(move |request| handler.handle(request));
-            if let Err(error) = http1::Builder::new()
+            let service =
+                service_fn(move |request| handler.handle(crate::http_receive::with_authority(request)));
+            if let Err(error) = HttpServer::new(TokioExecutor::new())
                 .serve_connection(TokioIo::new(stream), service)
                 .await
             {

@@ -149,29 +149,65 @@ async fn invalid_length_checksum_and_cancel_never_publish_an_object() {
 }
 
 #[tokio::test]
-async fn lost_publication_reply_preserves_uncertainty_and_durable_data() {
+async fn lost_publication_reply_returns_the_exact_durable_revision_after_readback() {
     let loss = Arc::new(AtomicBool::new(false));
     let (runtime, client, backend) = fixture(Some(loss.clone())).await;
     loss.store(true, Ordering::Release);
+    let confirmed = client
+        .put_vec(
+            context(41),
+            b"bucket",
+            b"uncertain",
+            b"applied".to_vec(),
+            options(7),
+        )
+        .await
+        .unwrap();
+    assert!(confirmed.revision > 0);
     assert_eq!(
         client
-            .put_vec(
-                context(41),
-                b"bucket",
-                b"uncertain",
-                b"applied".to_vec(),
-                options(7)
-            )
-            .await,
-        Err(Error::UncertainMutation {
-            request_id: 41,
-            reason: crowdb_sdk_native::error::MutationInterruption::Transport
-        })
+            .resolve_object(context(42), b"bucket", b"uncertain")
+            .await
+            .unwrap()
+            .metadata(),
+        &confirmed
     );
     assert_eq!(backend.deletes.load(Ordering::Acquire), 0);
     loss.store(false, Ordering::Release);
     assert_eq!(read(&client, b"uncertain").await, b"applied");
     assert_eq!(runtime.resources().status().requests, 0);
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn unconfirmed_put_preserves_its_chunks_until_metadata_is_reachable() {
+    let fault = Arc::new(metadata::TestMutationBlackout::default());
+    let (runtime, client, backend) =
+        fixture::fixture_with_metadata(metadata::client_with_blackout(fault.clone()).await).await;
+    let bucket = client.head_bucket(context(45), b"bucket").await.unwrap();
+    let tenant = crowdb_access_s3::metadata::TenantId::new(b"tenant".to_vec()).unwrap();
+    let key = crowdb_access_s3::metadata::MetadataKey::object(&tenant, bucket, b"blackout").unwrap();
+    fault.key.store(Some(Arc::new(key)));
+    let data = vec![0x4a; 3 << 20];
+    assert_eq!(
+        client
+            .put_vec(
+                context(46),
+                b"bucket",
+                b"blackout",
+                data.clone(),
+                options(data.len())
+            )
+            .await,
+        Err(Error::UncertainMutation {
+            request_id: 46,
+            reason: crowdb_sdk_native::error::MutationInterruption::Transport,
+        })
+    );
+    assert!(backend.live_dedicated(crowdb_protocol::chunkdb::rpc::ChunkType::S3Dedicated) > 0);
+    fault.key.store(None);
+    fault.blocked.store(false, Ordering::Release);
+    assert_eq!(read(&client, b"blackout").await, data);
     runtime.shutdown().await.unwrap();
 }
 

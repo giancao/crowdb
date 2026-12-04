@@ -160,21 +160,24 @@ async fn copied_data_remains_recoverable_after_a_lost_publication_reply() {
         .await
         .unwrap();
     loss.store(true, Ordering::Release);
+    let confirmed = client
+        .copy_object(
+            context(51),
+            b"bucket",
+            b"source",
+            b"bucket",
+            b"uncertain",
+            CopyOptions::default(),
+        )
+        .await
+        .unwrap();
     assert_eq!(
         client
-            .copy_object(
-                context(51),
-                b"bucket",
-                b"source",
-                b"bucket",
-                b"uncertain",
-                CopyOptions::default()
-            )
-            .await,
-        Err(Error::UncertainMutation {
-            request_id: 51,
-            reason: crowdb_sdk_native::error::MutationInterruption::Transport
-        })
+            .resolve_object(context(52), b"bucket", b"uncertain")
+            .await
+            .unwrap()
+            .metadata(),
+        &confirmed
     );
     loss.store(false, Ordering::Release);
     assert_eq!(read(&client, b"uncertain").await, b"original");

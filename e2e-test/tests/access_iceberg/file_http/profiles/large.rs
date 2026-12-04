@@ -2,8 +2,8 @@
 // Licensed under the Apache License, Version 2.0.
 
 use super::{
-    assert_one_file_chunk, catalog_counts, catalog_delta, fixture_config, path, setup, upload_route_counts,
-    Instant, Method, TableLocation, TestFileClient, TestNativeStorage,
+    assert_one_file_chunk, catalog_counts, catalog_delta, fixture_threshold, path, setup,
+    upload_route_counts, Instant, Method, TableLocation, TestFileClient, TestNativeStorage,
 };
 
 async fn direct(
@@ -107,7 +107,7 @@ async fn multipart(client: &TestFileClient, table: TableLocation, bytes: &[u8]) 
 async fn five_mib_profile() {
     let (stack, _process, client, table) = setup().await;
     let bytes = vec![0x5a; 5 * 1024 * 1024];
-    assert!(bytes.len() >= fixture_config().iceberg_small_write().threshold_exclusive());
+    assert!(bytes.len() >= fixture_threshold());
     let object = direct(&stack, &client, table, &bytes).await;
     multipart(&client, table, &bytes).await;
     let before = catalog_counts(&client).await;

@@ -46,6 +46,7 @@ pub fn foreground_blocks(chunks: ChunkIoClient, store: Arc<RoutedCatalogStore>) 
 }
 
 pub struct IcebergFileWriter {
+    chunks: ChunkIoClient,
     inner: Box<dyn ChunkIoWriter>,
 }
 
@@ -89,6 +90,14 @@ impl ChunkIoWriter for IcebergFileWriter {
 
 impl IcebergFileWriter {
     #[must_use]
+    pub fn unpublished_locations(
+        &self,
+        locations: Vec<Location>,
+    ) -> crowdb_chunk_client::UnpublishedLocations {
+        self.chunks.unpublished_locations(locations)
+    }
+
+    #[must_use]
     pub fn require_data(&self) -> bool {
         self.inner.require_data()
     }
@@ -128,7 +137,9 @@ impl IcebergFileWriter {
     /// # Errors
     /// Returns a chunk cleanup failure.
     pub async fn on_error(&mut self) -> Result<(), IoError> {
-        self.inner.on_error().await.map(|_| ())
+        let sealed = self.inner.on_error().await?;
+        self.chunks.discard_locations(&sealed).await;
+        Ok(())
     }
 }
 
@@ -149,10 +160,12 @@ pub async fn prepare_file_writer(
                 .prepare_small_write_for_key(length, location_key.as_bytes())
                 .await?;
             return Ok(IcebergFileWriter {
+                chunks: chunks.clone(),
                 inner: Box::new(writer),
             });
         }
         return Ok(IcebergFileWriter {
+            chunks: chunks.clone(),
             inner: Box::new(
                 chunks
                     .prepare_shared_object_write_for_key(length, location_key.as_bytes())
@@ -163,6 +176,7 @@ pub async fn prepare_file_writer(
     let mut writer = chunks.prepare_large_write(declared_length, large_write.clone());
     writer.wait_until_prepared().await?;
     Ok(IcebergFileWriter {
+        chunks: chunks.clone(),
         inner: Box::new(writer),
     })
 }

@@ -213,14 +213,8 @@ impl LargeAsyncObjectWriter {
 
     /// Seal the current chunk (if any) and record its ProtoLocation.
     pub(crate) async fn seal_current(&mut self) -> Result<()> {
-        if let Some(mut cw) = self.chunk_writer.take() {
-            let location = match cw.seal().await {
-                Ok(location) => location,
-                Err(error) => {
-                    let _ = cw.abort().await;
-                    return Err(error);
-                }
-            };
+        if let Some(cw) = self.chunk_writer.as_mut() {
+            let location = cw.seal().await?;
             let (stalls, stall_time) = cw.preparation_metrics();
             self.preparation_stalls += stalls;
             self.preparation_stall_time += stall_time;
@@ -243,6 +237,7 @@ impl LargeAsyncObjectWriter {
                 self.logical_offset += self.logical_bytes_in_chunk;
                 self.logical_bytes_in_chunk = 0;
             }
+            self.chunk_writer.take();
         }
         Ok(())
     }
@@ -312,7 +307,13 @@ impl LargeAsyncObjectWriter {
         let remaining_size = self
             .object_size
             .map(|size| size.saturating_sub(self.logical_offset));
-        cw.open_with_prefetch_plan(chunk, remaining_size, plan)?;
+        let chunk_id = chunk.id;
+        if let Err(error) = cw.open_with_prefetch_plan(chunk, remaining_size, plan) {
+            if chunk_id.is_some() {
+                let _ = self.allocator.delete_chunk(DeleteChunkRequest { chunk_id }).await;
+            }
+            return Err(error);
+        }
         self.chunk_writer = Some(cw);
         Ok(())
     }
@@ -351,34 +352,24 @@ impl LargeAsyncObjectWriter {
     }
 
     async fn stop_chunk_prefetch(&mut self) {
-        if let Some(handle) = self.chunk_prefetch_handle.take() {
-            handle.abort();
+        if let Some(rx) = self.chunk_prefetch_rx.as_mut() {
+            rx.close();
+        }
+        if let Some(handle) = self.chunk_prefetch_handle.as_mut() {
             let _ = handle.await;
         }
+        self.chunk_prefetch_handle.take();
         if let Some(chunk) = self.prepared_chunk.take() {
-            if let Some(chunk_id) = chunk.id {
-                let _ = self
-                    .allocator
-                    .delete_chunk(DeleteChunkRequest {
-                        chunk_id: Some(chunk_id),
-                    })
-                    .await;
-            }
+            discard_prepared(self.allocator.as_ref(), chunk).await;
         }
-        if let Some(mut rx) = self.chunk_prefetch_rx.take() {
-            while let Ok(result) = rx.try_recv() {
+        if let Some(rx) = self.chunk_prefetch_rx.as_mut() {
+            while let Some(result) = rx.recv().await {
                 if let Ok(chunk) = result {
-                    if let Some(chunk_id) = chunk.id {
-                        let _ = self
-                            .allocator
-                            .delete_chunk(DeleteChunkRequest {
-                                chunk_id: Some(chunk_id),
-                            })
-                            .await;
-                    }
+                    discard_prepared(self.allocator.as_ref(), chunk).await;
                 }
             }
         }
+        self.chunk_prefetch_rx.take();
     }
 
     /// Async stream write. Runs fetch stage + chunk-level drive loop
@@ -439,7 +430,7 @@ impl LargeAsyncObjectWriter {
         let (fetch_stats, ()) = match pipeline_result {
             Ok(result) => result,
             Err(error) => {
-                let _ = self.abort_pipeline().await;
+                self.discard_pipeline().await;
                 return Err(error);
             }
         };
@@ -455,13 +446,70 @@ impl LargeAsyncObjectWriter {
         Ok(std::mem::take(&mut self.locations))
     }
 
+    pub(crate) async fn discard_pipeline(&mut self) {
+        if let Ok(locations) = self.abort_pipeline().await {
+            crate::reclamation::discard_locations(self.allocator.as_ref(), &locations).await;
+        }
+    }
+
     /// Abort: cancel in-flight, return already-sealed Locations.
     pub(crate) async fn abort_pipeline(&mut self) -> Result<Vec<ProtoLocation>> {
-        if let Some(mut cw) = self.chunk_writer.take() {
+        if let Some(cw) = self.chunk_writer.as_mut() {
             let _ = cw.abort().await;
         }
+        self.chunk_writer.take();
         self.stop_chunk_prefetch().await;
         Ok(std::mem::take(&mut self.locations))
+    }
+}
+
+async fn discard_prepared(allocator: &dyn ChunkAllocator, chunk: Chunk) {
+    if let Some(chunk_id) = chunk.id {
+        let _ = allocator
+            .delete_chunk(DeleteChunkRequest {
+                chunk_id: Some(chunk_id),
+            })
+            .await;
+    }
+}
+
+impl Drop for LargeAsyncObjectWriter {
+    fn drop(&mut self) {
+        if self.chunk_writer.is_none()
+            && self.chunk_prefetch_rx.is_none()
+            && self.prepared_chunk.is_none()
+            && self.locations.is_empty()
+        {
+            return;
+        }
+        // A request future can be dropped at any await, including while sealing.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let mut active = self.chunk_writer.take();
+        let mut pending = self.chunk_prefetch_rx.take();
+        if let Some(rx) = pending.as_mut() {
+            rx.close();
+        }
+        let prepared = self.prepared_chunk.take();
+        let sealed = std::mem::take(&mut self.locations);
+        let allocator = self.allocator.clone();
+        runtime.spawn(async move {
+            if let Some(cw) = active.as_mut() {
+                let _ = cw.abort().await;
+            }
+            if let Some(chunk) = prepared {
+                discard_prepared(allocator.as_ref(), chunk).await;
+            }
+            if let Some(rx) = pending.as_mut() {
+                while let Some(result) = rx.recv().await {
+                    if let Ok(chunk) = result {
+                        discard_prepared(allocator.as_ref(), chunk).await;
+                    }
+                }
+            }
+            crate::reclamation::discard_locations(allocator.as_ref(), &sealed).await;
+        });
     }
 }
 

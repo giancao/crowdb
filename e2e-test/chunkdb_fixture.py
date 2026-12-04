@@ -93,7 +93,7 @@ class ChunkdbStorageCluster(ChunkdbCluster):
     """Six storage failure domains backed by independently owned Diskio nodes."""
 
     def __init__(self, image, artifacts, bundle, storage_backend="mem", fault_rate=0,
-                 diskio_process_exit=False, **kwargs):
+                 diskio_process_exit=False, large_part_disks=False, **kwargs):
         self.options = dict(conversion_enabled=False, conversion_min_seal_age_secs=0,
                             conversion_scan_interval_secs=1, conversion_max_bandwidth_mbps=50,
                             conversion_task_lease_secs=30, repair_enabled=True,
@@ -105,6 +105,10 @@ class ChunkdbStorageCluster(ChunkdbCluster):
         super().__init__(image, artifacts, bundle, **kwargs)
         self.seed_case = ("chunkdb::hardware::seed_persistent_storage" if storage_backend == "file"
                           else "chunkdb::hardware::seed_storage")
+        self.disk_bytes = 128 << 20
+        if large_part_disks:
+            self.disk_bytes *= 16
+            self.seed_case = "chunkdb::hardware::seed_multipart_storage"
         self.disk_group_ids = list(range(1000, 1006))
 
     def diskdb_extra_config(self):
@@ -154,9 +158,9 @@ memory_bytes = {o["repair_memory_bytes"]}
                     disk_id = (1000 + offset) * 10 + disk
                     path = data / f"disk-{disk_id}.dat"
                     with path.open("wb") as output:
-                        output.truncate(128 * 1024 * 1024)
+                        output.truncate(self.disk_bytes)
                     path.chmod(0o666)
-                    disks.append((f"{disk_id:x}", f"/opt/crowdb/data/{path.name}", 134217728))
+                    disks.append((f"{disk_id:x}", f"/opt/crowdb/data/{path.name}", self.disk_bytes))
             self.addresses.append(start_node(self, index, data, diskio_arguments(
                 data, address, port=rpc_port, o_direct=not disks,
                 dummy_disk=None if disks else self.storage_backend, disks=disks,

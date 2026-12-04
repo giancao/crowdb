@@ -102,7 +102,13 @@ async fn write_part(
 ) -> PartMetadata {
     let mut writer = fixture
         .client
-        .begin_upload_part(context(), upload, number, length as u64, None)
+        .begin_upload_part(
+            context(),
+            upload,
+            number,
+            (number == 1).then_some(length as u64),
+            None,
+        )
         .await
         .unwrap();
     let lease = fixture
