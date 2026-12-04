@@ -17,9 +17,40 @@ use crowdb_chunkdb::{
 };
 use crowdb_protocol::{
     chunk_task::TASK_KIND_FINALIZE_CHUNK,
-    chunkdb::rpc::{ChunkRange, ChunkState, ChunkType, DeleteChunkRangeRequest, StripType},
+    chunkdb::rpc::{ChunkState, ChunkType, DeleteChunkRangeRequest, StripType},
 };
 use std::sync::Arc;
+
+#[tokio::test]
+async fn dedicated_data_recovers_complete_frames_beyond_its_last_recorded_length() {
+    use crowdb_protocol::frame::{chunk_frame_type, encode_frame};
+
+    for (kind, recorded) in [
+        (ChunkType::S3Dedicated, false),
+        (ChunkType::IcebergTableDedicated, true),
+        (ChunkType::DatasetDedicated, false),
+    ] {
+        let mut test = common::finalization::TestFinalization::start(kind).await;
+        let id = test.chunk.id.unwrap();
+        let frame_type = chunk_frame_type(id).unwrap();
+        let first = encode_frame(frame_type, id, b"first", 1).unwrap();
+        let second = encode_frame(frame_type, id, b"second", 2).unwrap();
+        let complete = [first.as_slice(), second.as_slice()].concat();
+        let mut torn = complete.clone();
+        torn.truncate(first.len() + second.len() / 2);
+        test.write(0, first.clone()).await;
+        test.write(1, complete.clone()).await;
+        test.write(2, torn).await;
+        if recorded {
+            test.checkpoint(first.len() as u64).await;
+        }
+        let outcome = test.run().await;
+        assert!(matches!(outcome, TaskOutcome::Complete), "{outcome:?}");
+        let sealed = test.current().await;
+        assert_eq!(sealed.acknowledged_cursor, complete.len() as u64);
+        assert_eq!(sealed.strips[0].unavailable_segments.len(), 2);
+    }
+}
 
 #[tokio::test]
 async fn finalizer_seals_a_readable_acknowledged_tree_frame() {
@@ -346,19 +377,19 @@ async fn finalizer_keeps_a_retired_range_cleared_while_recovering_later_writes()
     assert_eq!(confirmed.strips[0].usage_bitmap[0], 0b0000_0111);
     harness
         .handler
-        .delete_chunk_range(&DeleteChunkRangeRequest {
-            chunk_id: Some(id),
-            ranges: vec![ChunkRange {
-                offset: 0,
-                size: 1000,
-            }],
-            expected_modify_ts: 0,
-            valid_length: 0,
-        })
+        .delete_chunk_range(&DeleteChunkRangeRequest::one(id, 0, 1000))
         .await
         .unwrap();
     let retired = harness.handler.query_chunk(&id).await.unwrap();
     assert_eq!(retired.strips[0].usage_bitmap[0], 0b0000_0110);
+    // Old bytes from different owners in the retired unit must never enter the scan or digest.
+    for (index, segment) in mirrors.segments.iter().enumerate() {
+        let mut damaged = image.clone();
+        damaged[..4096].fill(u8::try_from(index + 1).unwrap());
+        io.write_segment(segment, u64::from(strip.unit_kb) * 1024, damaged.into())
+            .await
+            .unwrap();
+    }
     let bindings = BindingCache::new();
     bindings
         .replace(default_binding_table(STORE_ID, DATA_GROUP_ID))
@@ -674,6 +705,44 @@ async fn a_failed_chunk_query_does_not_wait_again_and_an_expired_claim_does() {
             waiting.eligible_at_ms
         );
     }
+}
+
+#[tokio::test]
+async fn restarted_handler_rejects_writer_with_an_expired_pending_finalize_task() {
+    use common::finalization::TestFinalization;
+    use crowdb_chunkdb::lifecycle::{LifecycleError, LifecycleHandler};
+
+    let test = TestFinalization::start(ChunkType::S3Shared).await;
+    let chunk = test.current().await;
+    let id = chunk.id.unwrap();
+    let tasks = test.tasks();
+    let grant = tasks
+        .get(&id, TASK_KIND_FINALIZE_CHUNK, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut expired = grant.clone();
+    expired.eligible_at_ms = grant.created_at_ms;
+    expired.revision += 1;
+    tasks.write_transition(Some(&grant), &expired).await.unwrap();
+
+    let restarted = LifecycleHandler::new(
+        Arc::clone(&test.harness.store),
+        Arc::clone(&test.harness.allocator),
+        test.harness.topology.clone(),
+    )
+    .with_placement_tasks(Arc::clone(&tasks));
+    assert!(matches!(
+        restarted
+            .advance_chunk_write(&id, chunk.writer_epoch, chunk.modify_ts, 0, None, 20_000)
+            .await,
+        Err(LifecycleError::StateConflict)
+    ));
+    assert_eq!(restarted.query_chunk(&id).await.unwrap(), chunk);
+    assert_eq!(
+        tasks.get(&id, TASK_KIND_FINALIZE_CHUNK, &id).await.unwrap(),
+        Some(expired)
+    );
 }
 
 /// The finalize task of a new chunk is due one writer liveness after the

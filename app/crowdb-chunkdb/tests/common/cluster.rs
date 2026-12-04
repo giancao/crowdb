@@ -41,7 +41,7 @@ use crowdb_protocol::diskdb::rpc::{DiskGroupValue, DiskType, DiskValue, Segment}
 
 pub struct KvCluster {
     memory_store: Arc<crowdb_paxos_kv::cluster::PxKvStore>,
-    endpoint: String,
+    pub(crate) endpoint: String,
 }
 
 impl KvCluster {
@@ -64,10 +64,22 @@ impl KvCluster {
         }
     }
 
+    pub fn data_group_chosen_slot(&self) -> u64 {
+        self.memory_store
+            .get_group(DATA_GROUP_ID)
+            .unwrap()
+            .local_replica()
+            .last_chosen_slot()
+    }
+
     pub fn make_crowdb_client(&self) -> Arc<PaxosKvClient> {
+        Self::connect_client(&self.endpoint)
+    }
+
+    pub fn connect_client(endpoint: &str) -> Arc<PaxosKvClient> {
         let kv = PaxosKvClient::new(ClientConfig::new(vec![]));
-        kv.seed_leader(0, 0, self.endpoint.clone());
-        kv.seed_leader(0, 1, self.endpoint.clone());
+        kv.seed_leader(0, 0, endpoint.to_owned());
+        kv.seed_leader(0, 1, endpoint.to_owned());
         Arc::new(kv)
     }
 
@@ -498,6 +510,7 @@ async fn wait_for_topology_ready(topology: &TopologyCache, expected_disk_groups:
 #[allow(dead_code)]
 pub struct ChunkdbHarness {
     pub handler: Arc<LifecycleHandler>,
+    pub metrics: Arc<crowdb_chunkdb::metrics::ChunkdbMetrics>,
     pub store: Arc<ChunkStore>,
     pub allocator: Arc<ChunkAllocator>,
     pub pool: Arc<DiskdbClientPool>,
@@ -506,6 +519,18 @@ pub struct ChunkdbHarness {
 }
 
 impl ChunkdbHarness {
+    /// `DiskDB` commits the allocated mirror blocks asynchronously in the same
+    /// Paxos group. Finish that phase before measuring subsequent writer commits.
+    pub async fn wait_for_committed_blocks(&self, blocks: u64) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self.metrics.allocate_commit_blocks.snapshot().total < blocks {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("allocation block commits");
+    }
+
     /// Wire the chunkdb lifecycle handler against the running kv
     /// cluster + diskdb server.
     pub async fn start(cluster: &KvCluster) -> Self {
@@ -573,7 +598,11 @@ impl ChunkdbHarness {
         pool.refresh_endpoints().await.expect("refresh endpoints");
         let allocator = Arc::new(ChunkAllocator::new(Arc::clone(&pool)));
 
+        let metrics = Arc::new(crowdb_chunkdb::metrics::ChunkdbMetrics::register(
+            &mut MetricsRegistry::new(),
+        ));
         let mut handler = LifecycleHandler::new(Arc::clone(&store), Arc::clone(&allocator), topology.clone())
+            .with_metrics(Arc::clone(&metrics))
             .with_layout_validity(layout_validity)
             .with_locks(Arc::new(crowdb_chunkdb::lifecycle::ChunkLockMap::new(
                 10_000,
@@ -591,6 +620,7 @@ impl ChunkdbHarness {
             allocator,
             pool,
             topology,
+            metrics,
             _refresh_handle: refresh_handle,
         }
     }

@@ -61,17 +61,32 @@ impl ServerClient {
     /// # Errors
     /// Fails if the underlying `reqwest::Client` cannot be constructed.
     pub fn new(base_url: impl Into<String>) -> Result<Self> {
-        let mut base = base_url.into();
+        Self::with_builder(
+            base_url.into(),
+            reqwest::Client::builder().timeout(Duration::from_secs(5)),
+        )
+    }
+
+    /// Root verification and journal recovery may outlive a topology request.
+    /// Bound connection establishment and wait for the operation's actual result.
+    ///
+    /// # Errors
+    /// Returns the transport construction error.
+    pub fn for_root_maintenance(base_url: String) -> Result<Self> {
+        Self::with_builder(
+            base_url,
+            reqwest::Client::builder().connect_timeout(Duration::from_secs(5)),
+        )
+    }
+
+    fn with_builder(mut base: String, builder: reqwest::ClientBuilder) -> Result<Self> {
         while base.ends_with('/') {
             base.pop();
         }
-        let inner = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .map_err(|e| Error::UpstreamRpc {
-                node_id: base.clone(),
-                status: format!("client build failed: {e}"),
-            })?;
+        let inner = builder.build().map_err(|e| Error::UpstreamRpc {
+            node_id: base.clone(),
+            status: format!("client build failed: {e}"),
+        })?;
         Ok(Self {
             base_url: base,
             inner,

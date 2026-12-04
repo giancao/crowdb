@@ -49,6 +49,7 @@ pub struct ReservationFence {
 
 #[derive(Debug, Clone, Copy)]
 pub struct ReservationUpdate {
+    pub failed_parity: Option<Segment>,
     pub strip_sequence: u32,
     pub action: StripReservationAction,
     pub acknowledged_cursor: u64,
@@ -169,6 +170,13 @@ impl LifecycleHandler {
             return Ok(ReservationRecovery::Active);
         }
 
+        // Visible mirrors belong to the chunk. Until the owner or Finalizer
+        // seals it, their allocation says nothing about the bytes written.
+        if attached_conversion(&chunk, &group)
+            && chunk.state == crowdb_protocol::chunkdb::rpc::ChunkState::Active as i32
+        {
+            return Ok(ReservationRecovery::Active);
+        }
         let reuse_not_before_ms = self.reuse_not_before_ms(lease_deadline_ms);
         let mut rollback = Vec::new();
         for index in 0..group.strips.len() {
@@ -303,6 +311,15 @@ impl LifecycleHandler {
         {
             return Err(LifecycleError::StateConflict);
         }
+        let layout_deadline = if matches!(
+            update.action,
+            StripReservationAction::Publish | StripReservationAction::ReplaceParity
+        ) && attached_conversion(&chunk, &group)
+        {
+            Some(self.active_layout_deadline(&chunk).await?)
+        } else {
+            None
+        };
         match update.action {
             StripReservationAction::Consume => {
                 if state == StripReservationState::Reserved {
@@ -330,6 +347,15 @@ impl LifecycleHandler {
                             || *state == StripReservationState::Cancelled as i32
                     });
                     let retain_group = group.data_num != 0 || group.code_num != 0 || !terminal;
+                    if !retain_group || update.closed_strip_sequence.is_some() {
+                        self.retire_empty_strips(
+                            chunk_id,
+                            &mut chunk,
+                            false,
+                            (!retain_group).then_some(*group_id),
+                        )
+                        .await?;
+                    }
                     self.store
                         .put_chunk_and_finish_reservation(&chunk, retain_group.then_some(&group), group_id)
                         .await
@@ -389,14 +415,105 @@ impl LifecycleHandler {
                     writer_lease_deadline(super::unix_time_ms(), fence.writer_epoch, fence.lease_ms);
                 self.store.put_reservation_group(&group).await?;
             }
+            StripReservationAction::ReplaceParity => {
+                if layout_deadline.is_none() {
+                    return Err(LifecycleError::StateConflict);
+                }
+                let failed = update
+                    .failed_parity
+                    .ok_or_else(|| LifecycleError::InvalidRequest("missing failed parity segment".into()))?;
+                let index = group
+                    .parity_segments
+                    .iter()
+                    .position(|segment| *segment == failed)
+                    .ok_or(LifecycleError::StateConflict)?;
+                if fence.expected_modify_ts != chunk.modify_ts {
+                    return Err(LifecycleError::StateConflict);
+                }
+                let mut survivors = group
+                    .strips
+                    .iter()
+                    .zip(&group.preferred_survivors)
+                    .filter_map(|(strip, index)| mirror_segments(strip).get(*index as usize).copied())
+                    .collect::<Vec<_>>();
+                survivors.extend(
+                    group
+                        .parity_segments
+                        .iter()
+                        .copied()
+                        .filter(|segment| *segment != failed),
+                );
+                let mut per_disk = HashMap::new();
+                for disk in survivors.iter().filter_map(|segment| segment.disk_id) {
+                    *per_disk.entry(disk).or_insert(0_u32) += 1;
+                }
+                let mut excluded: Vec<_> = per_disk
+                    .into_iter()
+                    .filter_map(|(disk, count)| (count >= group.code_num).then_some(disk))
+                    .collect();
+                excluded.extend(failed.disk_id);
+                let replacement = self
+                    .allocate_repair_segment_constrained(
+                        chunk_id,
+                        &failed,
+                        &survivors,
+                        &excluded,
+                        false,
+                        &[],
+                        &[],
+                        None,
+                        false,
+                    )
+                    .await?;
+                let prepared = self
+                    .retire_segments(chunk_id, &mut chunk, None, vec![failed])
+                    .await;
+                if prepared.is_err() || layout_deadline.is_some_and(|end| super::unix_time_ms() >= end) {
+                    self.allocator
+                        .pool()
+                        .free_blocks(vec![replacement])
+                        .await
+                        .map_err(LifecycleError::Commit)?;
+                    prepared?;
+                    return Err(LifecycleError::StateConflict);
+                }
+                group.parity_segments[index] = replacement;
+                chunk.modify_ts = chunk.modify_ts.saturating_add(1);
+                self.store
+                    .put_chunk_and_reservation(&chunk, &group)
+                    .await
+                    .map_err(|error| {
+                        guard.invalidate();
+                        error
+                    })?;
+                guard.refresh(chunk.clone());
+            }
             StripReservationAction::Publish => {
                 if chunk.modify_ts != fence.expected_modify_ts {
                     return Err(LifecycleError::StateConflict);
                 }
+                if attached_conversion(&chunk, &group) {
+                    let last = group.strips.last().ok_or(LifecycleError::StateConflict)?;
+                    let end = (u64::from(last.chunk_offset) + u64::from(last.capacity)) * 1024;
+                    if update.acknowledged_cursor != end
+                        || update.closed_strip_sequence != Some(last.strip_sequence)
+                    {
+                        return Err(LifecycleError::StateConflict);
+                    }
+                    crowdb_protocol::chunk_bitmap::confirm_written(&mut chunk, end);
+                    chunk.closed_strip_sequence = chunk.closed_strip_sequence.max(Some(last.strip_sequence));
+                }
                 let published = self.publish_conversion_group(&mut chunk, &group).await?;
+                if layout_deadline.is_some_and(|end| super::unix_time_ms() >= end) {
+                    return Err(LifecycleError::StateConflict);
+                }
                 self.store
                     .put_chunk_and_finish_reservation(&published, None, group_id)
-                    .await?;
+                    .await
+                    .map_err(|error| {
+                        guard.invalidate();
+                        error
+                    })?;
                 let usage = parity_usage(&group);
                 self.reservation_admission.release(usage.0, usage.1);
                 guard.refresh(published.clone());
@@ -542,6 +659,9 @@ impl LifecycleHandler {
             self.retire_segments(&chunk_id, chunk, group.group_id, retired_segments)
                 .await?;
         }
+        let id = chunk.id.ok_or(LifecycleError::StateConflict)?;
+        self.retire_empty_strips(&id, chunk, false, group.group_id)
+            .await?;
         Ok(chunk.clone())
     }
 
@@ -619,10 +739,8 @@ impl LifecycleHandler {
         }
         chunk.strips.push(strip.clone());
         chunk.capacity = new_capacity;
-        let confirmed_from = chunk.acknowledged_cursor;
-        crowdb_protocol::chunk_bitmap::mark_written(chunk, confirmed_from, update.acknowledged_cursor);
-        chunk.acknowledged_cursor = update.acknowledged_cursor;
-        chunk.closed_strip_sequence = update.closed_strip_sequence;
+        crowdb_protocol::chunk_bitmap::confirm_written(chunk, update.acknowledged_cursor);
+        chunk.closed_strip_sequence = chunk.closed_strip_sequence.max(update.closed_strip_sequence);
         chunk.modify_ts = chunk.modify_ts.saturating_add(1);
         group.states[index] = StripReservationState::Confirmed as i32;
         Ok(())
@@ -764,6 +882,22 @@ pub(super) fn outstanding_group_usage(group: &StripReservationGroup) -> (u64, u6
     }
     let parity = parity_usage(group);
     (blocks.saturating_add(parity.0), bytes.saturating_add(parity.1))
+}
+
+pub(super) fn attached_conversion(chunk: &Chunk, group: &StripReservationGroup) -> bool {
+    group.data_num > 0
+        && group
+            .states
+            .iter()
+            .all(|state| *state == StripReservationState::Confirmed as i32)
+        && group.strips.iter().all(|strip| {
+            chunk
+                .strips
+                .iter()
+                .any(|current| current.strip_sequence == strip.strip_sequence)
+        })
+        && crowdb_protocol::chunkdb::rpc::ChunkType::try_from(chunk.chunk_type)
+            .is_ok_and(crowdb_protocol::chunkdb::rpc::ChunkType::is_shared_object)
 }
 
 fn strip_usage(strip: &ChunkStrip) -> (u64, u64) {

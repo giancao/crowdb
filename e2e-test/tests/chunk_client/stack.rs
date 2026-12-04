@@ -55,7 +55,6 @@ impl TestChunkdbOptions {
 
 pub(super) struct TestStack {
     pub cluster: TestSeeds,
-    options: TestChunkdbOptions,
     pub client: ChunkIoClient,
     diskio: DiskioClient,
 }
@@ -89,7 +88,6 @@ impl TestStack {
                     .map(|ip| crate::common::management::origin(ip))
                     .collect(),
             },
-            options: TestChunkdbOptions::default(),
         }
     }
     pub async fn query_chunk(&self, location: &Location) -> Chunk {
@@ -134,9 +132,7 @@ impl TestStack {
 impl TestStack {
     pub async fn start_with_chunkdb_options(policy: SmallWritePolicy, options: TestChunkdbOptions) -> Self {
         crate::common::control::configure_chunkdb(options.json()).await;
-        let mut stack = Self::start(policy).await;
-        stack.options = options;
-        stack
+        Self::start(policy).await
     }
     pub async fn start_with_diskio_fault_rate(policy: SmallWritePolicy, fault: f64) -> Self {
         Self::assert_storage("mem", fault);
@@ -163,12 +159,8 @@ impl TestStack {
             crate::common::control::node("kill", index).await;
         }
     }
-    pub async fn crash_and_restart_chunkdb(&mut self) {
-        self.crash_and_restart_chunkdb_with_options(self.options).await;
-    }
     pub async fn crash_and_restart_chunkdb_with_options(&mut self, options: TestChunkdbOptions) {
         crate::common::control::configure_chunkdb(options.json()).await;
-        self.options = options;
     }
     async fn metrics(&self, path: &str) -> serde_json::Value {
         let ips = crate::common::management::addresses(11);

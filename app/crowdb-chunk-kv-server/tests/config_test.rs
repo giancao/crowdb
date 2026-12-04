@@ -54,7 +54,7 @@ fn defaults_close_the_documented_timing_contract() {
     assert_eq!(config.balance.cooldown_ms, 60_000);
     assert_eq!(config.max_split_catchup_lag_records, 1_024);
     assert_eq!(config.storage.metadata_store_id, 1);
-    assert_eq!(config.storage.stream_writer_lease_ms, 30_000);
+    assert_eq!(config.storage.stream_writer_lease_ms, 900_000);
     assert_eq!(config.storage.tree_chunk_capacity_bytes, 256 * 1024 * 1024);
     assert_eq!(config.storage.tree_strip_capacity_bytes, 0);
     assert_eq!(config.storage.tree_pin_release_slots, 1_048_576);

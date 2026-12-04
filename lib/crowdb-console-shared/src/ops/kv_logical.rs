@@ -665,3 +665,26 @@ pub async fn list_replicas(
         .await
         .map_err(Into::into)
 }
+
+/// Resolve the current host for a single replica's Tree management operations.
+///
+/// # Errors
+/// Returns the membership or live node registration error.
+pub async fn replica_root_client(
+    ctx: &OpContext,
+    store_id: u64,
+    group_id: u64,
+    replica_id: u64,
+) -> Result<ServerClient> {
+    let target = ctx
+        .sysmd()
+        .list_replicas_in_group(store_id, group_id)
+        .await?
+        .into_iter()
+        .find(|r| r.replica_id == replica_id)
+        .ok_or_else(|| Error::NotFound {
+            kind: "replica".into(),
+            id: replica_id.to_string(),
+        })?;
+    ServerClient::for_root_maintenance(ctx.membership_ops().node_mgmt_url(target.node_id).await?)
+}

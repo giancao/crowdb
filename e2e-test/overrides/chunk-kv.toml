@@ -15,6 +15,9 @@ catalog_refresh_interval_ms = 1000
 # age out: the oldest write overrides/diskio.toml lets a DiskIO admit.
 max_write_request_age_ms = 5000
 
+[storage]
+stream_writer_lease_ms = 30_000
+
 [balance]
 cooldown_ms = 2000
 target_partitions_per_owner = 1

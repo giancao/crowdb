@@ -305,7 +305,10 @@ impl ChunkAllocator for MockChunkAllocator {
         };
         st.chunks
             .insert((chunk_id.high, chunk_id.low), (strips, 0, false));
-        Ok(AllocateChunkResponse { chunk: Some(chunk) })
+        Ok(AllocateChunkResponse {
+            writer_lease_remaining_ms: req.writer_lease_ms,
+            chunk: Some(chunk),
+        })
     }
 
     async fn append_chunk(&self, req: AppendChunkRequest) -> Result<AppendChunkResponse> {

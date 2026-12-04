@@ -212,7 +212,6 @@ TEST(TreeCoreChunkIncremental, CheckpointsShareOpenChunksWhichCloseSealsAndAReop
     EXPECT_EQ(transport.seals, 0U);
     // A root commit tells ChunkDB nothing about a chunk that stays open: the
     // writer keeps where it wrote in memory.
-    EXPECT_EQ(transport.advances, 0U);
     const auto records = test.backend.catalog->records;
     for (const auto &[stage, record] : records) {
         (void)stage;
@@ -226,7 +225,6 @@ TEST(TreeCoreChunkIncremental, CheckpointsShareOpenChunksWhichCloseSealsAndAReop
     // Closing sealed each open chunk where its writing stopped, which is
     // past every batch written into it.
     EXPECT_EQ(transport.seals, chunks);
-    EXPECT_EQ(transport.advances, 0U);
     for (const auto &[stage, record] : records) {
         (void)stage;
         detail::ChunkLayout layout;

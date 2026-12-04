@@ -1,328 +1,117 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
-#include "btree/allocation_reservation.h"
 #include "rpc_chunk_transport_internal.h"
 
 namespace crowdb::tree::detail
 {
 namespace
 {
-// A cursor advance names the version of the chunk record it was made from.
-// The writer's strip appends, range deletions and lease renewal move that
-// version too, so a rejected advance is retried from the record ChunkDB holds.
-constexpr uint32_t kAdvanceAttempts = 3;
+constexpr uint32_t kRenewalRetries = 3;
 } // namespace
 
-struct RpcChunkTransport::Impl::AsyncAdvance : std::enable_shared_from_this<AsyncAdvance>
+struct RpcChunkTransport::Impl::Renewal : std::enable_shared_from_this<Renewal>
 {
     std::shared_ptr<const Impl> owner;
     ChunkId                     id;
-    // The cursor to reach. A lease renewal takes what the writer has written.
-    uint64_t                 target   = 0;
-    bool                     renewal  = false;
-    uint32_t                 attempts = 0;
-    ChunkTransportCompletion completion;
+    uint32_t                    retries = 0;
 
-    [[nodiscard]] bool reached(const RemoteChunk &chunk) const noexcept
+    void finish(bool granted) noexcept
     {
-        return renewal || chunk.layout.acknowledged_bytes >= target;
-    }
-
-    [[nodiscard]] std::function<bool()> stop() const
-    {
-        if (renewal) {
-            return {};
+        if (!granted) {
+            owner->fence_liveness(id);
         }
-        return [completion = completion] { return completion.stop_requested(); };
+        std::scoped_lock lock(owner->renewal_mutex);
+        owner->pending_renewals.erase({id.high, id.low});
     }
 
-    void finish(Status status) noexcept
-    {
-        if (renewal) {
-            if (!status.ok()) {
-                owner->fence_liveness(id);
-            }
-            return;
-        }
-        auto done = std::exchange(completion, {});
-        done.complete(std::move(status));
-    }
-
-    void start(uint64_t expected) noexcept
+    void send(const RemoteChunk &chunk) noexcept
     try {
-        RemoteChunk chunk;
-        if (!owner->cached(id, &chunk)) {
-            finish(Status::unavailable("tree chunk advance has no local liveness authority"));
+        if (chunk.layout.sealed || chunk.replaced) {
+            // A changed placement ends appends. Its still-live owner may seal its last complete batch.
+            finish(true);
             return;
         }
-        if (chunk.layout.sealed) {
-            finish(reached(chunk) ? Status::Ok()
-                                  : Status::unavailable("tree chunk was sealed below what its writer wrote"));
+        if (chunk.self_fence_deadline_ms == 0 || chunk.lease_expired()) {
+            finish(false);
             return;
         }
-        if (chunk.replaced) {
-            finish(Status::unavailable("tree chunk layout was replaced under its writer"));
-            return;
-        }
-        if (!renewal && chunk.layout.acknowledged_bytes >= target) {
-            // Already there: a renewal or another advance carried it.
-            finish(Status::Ok());
-            return;
-        }
-        if (!renewal && chunk.self_fence_deadline_ms != 0 && monotonic_millis() >= chunk.self_fence_deadline_ms) {
-            // Its lease ran out. The finalizer may have sealed it since, at
-            // or above the cursor asked for.
-            query(std::move(chunk), Status::unavailable("tree chunk advance has no local liveness authority"));
-            return;
-        }
-        if (renewal || chunk.layout.acknowledged_bytes == expected) {
-            send(std::move(chunk));
-        }
-        else {
-            query(std::move(chunk), Status::Ok());
-        }
-    }
-    catch (const std::bad_alloc &) {
-        finish(Status::resource_exhausted());
-    }
-    catch (...) {
-        finish(Status::internal_error());
-    }
-
-    void send(RemoteChunk remote) noexcept
-    try {
         using namespace crowdb::chunkdb::proto;
-        if (!renewal && remote.layout.acknowledged_bytes >= target) {
-            // Already there: a renewal or another advance carried it.
-            finish(Status::Ok());
-            return;
-        }
-        const auto                     cursor     = renewal ? remote.readable_bytes() : target;
         const auto                     request_id = owner->next_request_id();
         const FBInt128                 wire_id(id.high, id.low);
         flatbuffers::FlatBufferBuilder builder;
         builder.Finish(CreateFBAdvanceChunkWriteRequest(
-            builder, request_id, monotonic_nanos(), &wire_id, remote.owner_epoch, remote.modify_ts, cursor,
-            remote.closed_strip_sequence(cursor), owner->options.writer_lease_ms));
+            builder, request_id, monotonic_nanos(), &wire_id, chunk.owner_epoch, chunk.modify_ts,
+            chunk.layout.acknowledged_bytes, UINT32_MAX, owner->options.writer_lease_ms));
+        const auto sent = monotonic_millis();
         owner->submit_chunkdb<FBAdvanceChunkWriteResponse>(
             id, request_id, crowdb::rpc::proto::FBMsgType_EAdvanceChunkWriteRequest,
-            {builder.GetBufferPointer(), builder.GetSize()}, completion.allocations,
-            [self = shared_from_this(), remote, cursor](Status status, RpcResult result) {
-                self->replied(std::move(status), std::move(result), remote, cursor);
-            },
-            false, stop());
-    }
-    catch (const std::bad_alloc &) {
-        finish(Status::resource_exhausted());
+            {builder.GetBufferPointer(), builder.GetSize()}, {},
+            [self = shared_from_this(), chunk, sent](Status status, RpcResult reply) {
+                self->replied(std::move(status), std::move(reply), chunk, sent);
+            });
     }
     catch (...) {
-        finish(Status::internal_error());
+        finish(false);
     }
 
-    void replied(Status status, RpcResult result, const RemoteChunk &sent, uint64_t cursor) noexcept
+    void replied(Status status, RpcResult reply, const RemoteChunk &original, uint64_t sent) noexcept
     try {
         using namespace crowdb::chunkdb::proto;
-        if (!status.ok()) {
-            finish(std::move(status));
+        if (original.lease_expired()) {
+            finish(false);
             return;
         }
-        const auto *response = verified_response<FBAdvanceChunkWriteResponse>(result.control);
-        if (response == nullptr) {
-            finish(Status::corruption("ChunkDB advance response is malformed"));
-            return;
-        }
-        status = chunkdb_status(response->ret_code(), response->error_msg());
-        if (!status.ok()) {
-            // Another change of the record got there first, or the chunk is
-            // no longer open: the record ChunkDB holds tells which.
-            query(sent, std::move(status));
+        const auto *response = status.ok() ? verified_response<FBAdvanceChunkWriteResponse>(reply.control) : nullptr;
+        if (response == nullptr || !chunkdb_status(response->ret_code(), response->error_msg()).ok()) {
+            if (retries++ >= kRenewalRetries) {
+                finish(false);
+                return;
+            }
+            owner->submit_query_remote(id, {}, [self = shared_from_this(), original](Status result, RemoteChunk fresh) {
+                if (!result.ok() || fresh.owner_epoch != original.owner_epoch || original.lease_expired()) {
+                    self->finish(false);
+                    return;
+                }
+                self->send(fresh);
+            });
             return;
         }
         RemoteChunk updated;
-        status = parse_chunk(response->chunk(), &updated);
-        if (status.ok() && (updated.layout.chunk_id != id || updated.owner_epoch != sent.owner_epoch ||
-                            updated.layout.acknowledged_bytes != cursor)) {
-            status = Status::corruption("ChunkDB advance returned another boundary");
+        if (!parse_chunk(response->chunk(), &updated).ok() || updated.layout.chunk_id != id ||
+            updated.owner_epoch != original.owner_epoch || updated.layout.sealed ||
+            updated.layout.acknowledged_bytes < original.layout.acknowledged_bytes) {
+            finish(false);
+            return;
         }
-        if (status.ok()) {
-            // Only a renewal moves the local lease deadline; any other
-            // advance keeps the one the cache holds.
-            updated.self_fence_deadline_ms = renewal ? monotonic_millis() + kLivenessSelfFenceMs : 0;
-            owner->cache(std::move(updated));
+        updated.apply_grant(sent, response->writer_lease_remaining_ms(), owner->options.writer_lease_ms);
+        if (original.lease_expired() || updated.lease_expired()) {
+            finish(false);
+            return;
         }
-        finish(std::move(status));
-    }
-    catch (const std::bad_alloc &) {
-        finish(Status::resource_exhausted());
+        owner->cache(std::move(updated));
+        finish(true);
     }
     catch (...) {
-        finish(Status::internal_error());
-    }
-
-    // Reads the record ChunkDB holds. `failure` is what made this necessary;
-    // it is Ok when the caller's cursor merely differed from the cached one.
-    void query(RemoteChunk sent, Status failure) noexcept
-    try {
-        if (attempts++ >= kAdvanceAttempts) {
-            finish(failure.ok() ? Status::unavailable("tree chunk advance kept meeting a newer chunk record")
-                                : std::move(failure));
-            return;
-        }
-        owner->submit_query_remote(
-            id, completion.allocations,
-            [self = shared_from_this(), sent = std::move(sent),
-             failure = std::move(failure)](Status status, RemoteChunk fresh) mutable {
-                self->queried(std::move(status), std::move(fresh), sent, std::move(failure));
-            },
-            stop());
-    }
-    catch (const std::bad_alloc &) {
-        finish(Status::resource_exhausted());
-    }
-    catch (...) {
-        finish(Status::internal_error());
-    }
-
-    void queried(Status status, RemoteChunk fresh, const RemoteChunk &sent, Status failure) noexcept
-    try {
-        if (!status.ok()) {
-            finish(failure.ok() ? std::move(status) : std::move(failure));
-            return;
-        }
-        if (fresh.owner_epoch != sent.owner_epoch) {
-            finish(Status::unavailable("tree chunk belongs to another writer"));
-            return;
-        }
-        if (fresh.layout.sealed) {
-            finish(reached(fresh) ? Status::Ok()
-                                  : Status::unavailable("tree chunk was sealed below what its writer wrote"));
-            return;
-        }
-        if (fresh.replaced) {
-            finish(Status::unavailable("tree chunk layout was replaced under its writer"));
-            return;
-        }
-        if (!renewal && fresh.self_fence_deadline_ms != 0 && monotonic_millis() >= fresh.self_fence_deadline_ms) {
-            // The lease ran out, so this writer is no longer the chunk's
-            // owner and cannot advance its cursor. Every mirror holds what it
-            // wrote: it records that length as anyone who found it may.
-            record(std::move(fresh));
-            return;
-        }
-        if (!failure.ok() && fresh.modify_ts == sent.modify_ts) {
-            // The record did not move: the rejection was not about its version.
-            finish(std::move(failure));
-            return;
-        }
-        send(std::move(fresh));
-    }
-    catch (const std::bad_alloc &) {
-        finish(Status::resource_exhausted());
-    }
-    catch (...) {
-        finish(Status::internal_error());
-    }
-
-    void record(RemoteChunk known) noexcept
-    try {
-        using namespace crowdb::chunkdb::proto;
-        const auto                     request_id = owner->next_request_id();
-        const FBInt128                 wire_id(id.high, id.low);
-        flatbuffers::FlatBufferBuilder builder;
-        builder.Finish(CreateFBRecordChunkValidLengthRequest(builder, request_id, monotonic_nanos(), &wire_id,
-                                                             known.modify_ts, target));
-        owner->submit_chunkdb<FBRecordChunkValidLengthResponse>(
-            id, request_id, crowdb::rpc::proto::FBMsgType_ERecordChunkValidLengthRequest,
-            {builder.GetBufferPointer(), builder.GetSize()}, completion.allocations,
-            [self = shared_from_this(), known](Status status, RpcResult result) {
-                self->recorded(std::move(status), std::move(result), known);
-            },
-            false, stop());
-    }
-    catch (const std::bad_alloc &) {
-        finish(Status::resource_exhausted());
-    }
-    catch (...) {
-        finish(Status::internal_error());
-    }
-
-    // ChunkDB answers with the record as it is afterwards, changed or not.
-    void recorded(Status status, RpcResult result, const RemoteChunk &sent) noexcept
-    try {
-        using namespace crowdb::chunkdb::proto;
-        if (!status.ok()) {
-            finish(std::move(status));
-            return;
-        }
-        const auto *response = verified_response<FBRecordChunkValidLengthResponse>(result.control);
-        if (response == nullptr) {
-            finish(Status::corruption("ChunkDB valid length response is malformed"));
-            return;
-        }
-        status = chunkdb_status(response->ret_code(), response->error_msg());
-        RemoteChunk updated;
-        if (status.ok()) {
-            status = parse_chunk(response->chunk(), &updated);
-        }
-        if (status.ok() && updated.layout.chunk_id != id) {
-            status = Status::corruption("ChunkDB valid length response names another chunk");
-        }
-        if (!status.ok()) {
-            finish(std::move(status));
-            return;
-        }
-        const auto version = updated.modify_ts;
-        const bool sealed  = updated.layout.sealed;
-        const bool covered = updated.layout.acknowledged_bytes >= target;
-        // The cache keeps the lease deadline it has: the chunk stays given up.
-        updated.self_fence_deadline_ms = 0;
-        owner->cache(RemoteChunk(updated));
-        if (covered) {
-            finish(Status::Ok());
-            return;
-        }
-        if (sealed) {
-            finish(Status::unavailable("tree chunk was sealed below what its writer wrote"));
-            return;
-        }
-        if (version != sent.modify_ts && attempts++ < kAdvanceAttempts) {
-            // Someone else changed the record first: ask again from it.
-            record(std::move(updated));
-            return;
-        }
-        finish(Status::unavailable("tree chunk's record does not cover what its writer wrote"));
-    }
-    catch (const std::bad_alloc &) {
-        finish(Status::resource_exhausted());
-    }
-    catch (...) {
-        finish(Status::internal_error());
+        finish(false);
     }
 };
 
-void RpcChunkTransport::submit_advance_write(ChunkId id, uint64_t expected, uint64_t acknowledged,
-                                             ChunkTransportCompletion completion)
-try {
-    auto state        = reserved_shared<Impl::AsyncAdvance>(completion.allocations);
-    state->owner      = impl_;
-    state->id         = id;
-    state->target     = acknowledged;
-    state->completion = std::move(completion);
-    state->start(expected);
-}
-catch (const std::bad_alloc &) {
-    completion.complete(Status::resource_exhausted());
-}
-
-// A renewal persists the chunk record anyway, so it also carries the cursor
-// up to what this writer has written.
 void RpcChunkTransport::Impl::renew_liveness(ChunkId id) const
 {
-    auto state     = std::make_shared<AsyncAdvance>();
-    state->owner   = shared_from_this();
-    state->id      = id;
-    state->renewal = true;
-    state->start(0);
+    RemoteChunk chunk;
+    if (!cached(id, &chunk)) {
+        return;
+    }
+    auto state   = std::make_shared<Renewal>();
+    state->owner = shared_from_this();
+    state->id    = id;
+    {
+        std::scoped_lock lock(renewal_mutex);
+        if (!pending_renewals.emplace(id.high, id.low).second) {
+            return;
+        }
+    }
+    state->send(chunk);
 }
 
 bool RpcChunkTransport::abandoned(ChunkId id) const noexcept
@@ -353,6 +142,10 @@ try {
                 if (!status.ok() || remote.layout.sealed) {
                     // Sealed already: ChunkDB's task got there first.
                     completion.complete(std::move(status));
+                    return;
+                }
+                if (remote.lease_expired()) {
+                    completion.complete(Status::unavailable("tree chunk lease expired before seal"));
                     return;
                 }
                 // The owner seals where it wrote. ChunkDB's record is behind

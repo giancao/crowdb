@@ -20,15 +20,16 @@ pub(super) async fn wait_tree_close(
     close: Option<(TreeClose, Option<PageStoreReleaseService>)>,
 ) -> Result<(), ManagementError> {
     if let Some((close, release)) = close {
-        close.wait().await.map_err(|error| {
+        let result = close.wait().await.map_err(|error| {
             err_json(
                 StatusCode::SERVICE_UNAVAILABLE,
                 format!("old Tree close failed: {error}"),
             )
-        })?;
+        });
         if let Some(release) = release {
             release.shutdown().await;
         }
+        result?;
     }
     Ok(())
 }

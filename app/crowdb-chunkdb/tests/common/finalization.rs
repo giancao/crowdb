@@ -194,6 +194,10 @@ impl TestFinalization {
 
     pub async fn run(&self) -> TaskOutcome {
         FinalizeChunkTaskHandler::new(Arc::clone(&self.harness.handler), Arc::clone(&self.io))
+            .with_repair(Arc::new(crowdb_chunkdb::repair::RepairCoordinator::new(
+                Arc::clone(&self.harness.handler),
+                self.tasks(),
+            )))
             .execute(&self.task)
             .await
     }

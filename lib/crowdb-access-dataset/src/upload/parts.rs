@@ -77,9 +77,14 @@ impl DatasetUploads {
                     }
                     PartState::Intent => match self.payloads.durability(&existing.part.locations).await? {
                         crate::PayloadDurability::Durable => {
-                            return self.accept_existing(location, &key, &existing).await
+                            return self.accept_existing(location, &key, &existing, false).await
                         }
-                        crate::PayloadDurability::Pending => return Err(UploadError::Pending),
+                        crate::PayloadDurability::Verify if now >= existing.deadline => {
+                            return self.accept_existing(location, &key, &existing, true).await
+                        }
+                        crate::PayloadDurability::Verify | crate::PayloadDurability::Pending => {
+                            return Err(UploadError::Pending)
+                        }
                         crate::PayloadDurability::Abandoned => {
                             if !self.payloads.discard(&existing.part.locations).await? {
                                 return Err(UploadError::Pending);
@@ -125,16 +130,21 @@ impl DatasetUploads {
         location: &[u8],
         key: &[u8],
         entry: &PartEntry,
+        synchronize: bool,
     ) -> Result<UploadPart, UploadError> {
         if self.session(location).await?.state != UploadState::Open {
             return Err(UploadError::Conflict);
         }
-        self.verified_part(&entry.part)
-            .await
-            .map_err(|error| match error {
-                UploadError::Storage(_) => UploadError::Pending,
-                other => other,
-            })?;
+        let bytes = if synchronize {
+            self.payloads.read_intent(&entry.part.locations).await
+        } else {
+            self.payloads.read(&entry.part.locations).await
+        };
+        let bytes = bytes.map_err(|error| match error {
+            UploadError::Storage(_) => UploadError::Pending,
+            other => other,
+        })?;
+        super::validate_part_bytes(&entry.part, &bytes)?;
         self.accept_part(location, key, entry).await
     }
 

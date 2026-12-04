@@ -67,7 +67,7 @@ async fn journal(backend: &Arc<IoBackend>, config: &PaxosKvConfig, group: u64) {
             slot,
             ballot: PxBallot::new(0, 1),
             term: 1,
-            payload: Bytes::from(format!("value-{slot}")).into(),
+            payload: Bytes::from(encode_put_payload(b"key", format!("value-{slot}").as_bytes())).into(),
         };
         wal.append(&WALRecord::from_accepted(group, &entry))
             .await
@@ -625,11 +625,24 @@ async fn node_with_durable_roots(
     a_root_per_slot: bool,
     local: &[u8],
 ) -> (PaxosKvConfig, Arc<PaxosKvStoreRegistry>, Vec<u8>) {
-    let mut after_first_root = Vec::new();
     let config = PaxosKvConfig {
         crowtree_store_kind: "block".into(),
         ..config(root, "file")
     };
+    let after_first_root = write_durable_roots(&config, a_root_per_slot, local).await;
+    flip(&segment(&config, 1, 1), 40);
+    let registry = Arc::new(PaxosKvStoreRegistry::with_config(config.clone()));
+    let groups = [LocalGroup {
+        store_id: 0,
+        group_id: 1,
+    }];
+    load_local_groups(&groups, &registry).await.unwrap();
+    assert!(registry.damaged_group(0, 1).is_some());
+    (config, registry, after_first_root)
+}
+
+async fn write_durable_roots(config: &PaxosKvConfig, a_root_per_slot: bool, local: &[u8]) -> Vec<u8> {
+    let mut after_first_root = Vec::new();
     {
         let registry = Arc::new(PaxosKvStoreRegistry::with_config(config.clone()));
         let store = Arc::new(PxKvStore::new(0, "127.0.0.1:0".parse().unwrap()));
@@ -656,21 +669,23 @@ async fn node_with_durable_roots(
                 "{report:?}"
             );
             if slot == 1 {
-                let [(file, _)] = tree_files(&config).try_into().expect("the Tree is one file");
+                let [(file, _)] = tree_files(config).try_into().expect("the Tree is one file");
                 after_first_root = std::fs::read(file).unwrap();
             }
         }
         store.shutdown(Duration::from_secs(5)).await;
     }
-    flip(&segment(&config, 1, 1), 40);
-    let registry = Arc::new(PaxosKvStoreRegistry::with_config(config.clone()));
-    let groups = [LocalGroup {
-        store_id: 0,
-        group_id: 1,
-    }];
-    load_local_groups(&groups, &registry).await.unwrap();
-    assert!(registry.damaged_group(0, 1).is_some());
-    (config, registry, after_first_root)
+    // The fixture has released its ephemeral listener. Its next simulated
+    // node can bind a fresh port while other tests are running.
+    let node = NodeConfigStore::new(&config.config_root);
+    let mut membership = node.load_group(0, 1).await.unwrap().unwrap();
+    let [local_member] = membership.members.as_mut_slice() else {
+        panic!("expected a single-member fixture");
+    };
+    local_member.endpoint.clear();
+    let id = local_member.replica_id;
+    node.save_group(0, &membership, id).await.unwrap();
+    after_first_root
 }
 
 async fn value_of(group: &PxGroup) -> Option<Vec<u8>> {
@@ -680,6 +695,17 @@ async fn value_of(group: &PxGroup) -> Option<Vec<u8>> {
         .engine_get(b"key")
         .await
         .map(|(_, value)| value)
+}
+
+async fn assert_applied_value(group: &PxGroup, slot: u64, value: &[u8]) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while group.local_replica().contiguous_applied() < slot {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("replica applies the retained journal suffix");
+    assert_eq!(value_of(group).await.as_deref(), Some(value));
 }
 
 /// The Tree of the lost replica holds chosen values only. While the source
@@ -821,8 +847,7 @@ async fn the_replacing_replica_imports_a_snapshot_when_the_local_tree_does_not_o
 }
 
 /// Damage one B-tree page that only the newest root of the Tree holds: a
-/// page frame written after `before` was read. The Tree then opens with the
-/// root before it.
+/// page frame written after `before` was read. The previous root stays intact.
 fn damage_a_page_of_the_newest_root(config: &PaxosKvConfig, before: &[u8]) {
     use crowdb_protocol::frame::{parse_header, FrameType};
     let [(file, _)] = tree_files(config).try_into().expect("the Tree is one file");
@@ -839,9 +864,8 @@ fn damage_a_page_of_the_newest_root(config: &PaxosKvConfig, before: &[u8]) {
     std::fs::write(file, bytes).unwrap();
 }
 
-/// A node whose Tree lost a page of its newest root (slot 2) joins as
-/// replica 8 from `source`, and its group is returned. The Tree opens with
-/// the root before the damaged one, so the coverage the join works from is 1.
+/// Normal startup must report the damaged latest root before replaying the
+/// journal. The explicit replacement join can then import the peer's snapshot.
 async fn join_after_the_newest_root_is_lost(
     root: &Path,
     source: &Arc<PxKvStore>,
@@ -854,21 +878,22 @@ async fn join_after_the_newest_root_is_lost(
         .request(Method::POST, "/stores/0/groups/1/join", Some(&join))
         .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
+    let start: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(start["start"], "snapshot", "{body}");
     assert_eq!(set_aside(&config).len(), 1);
     let group = registry.get_store(0).unwrap().get_group(1).unwrap();
     assert_eq!(group.local_replica().id, 8);
     (registry, group)
 }
 
-/// The Tree falls back to the root of slot 1. The source has applied nothing
-/// after slot 1 and holds the history after it: the replica starts from the
-/// older root, with its value and neither the newest root's nor the source's.
+/// Even with a healthy root at the same coverage as the peer, the explicit
+/// replacement join imports the peer's value when the latest root is damaged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_replacing_replica_starts_from_the_root_the_tree_fell_back_to() {
+async fn replacement_imports_the_peer_snapshot_even_when_an_older_local_root_matches_its_slot() {
     let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("damaged-group-fallback-reuse");
     let source = source_member().await;
     let (registry, group) = join_after_the_newest_root_is_lost(root.path(), &source).await;
-    assert_eq!(value_of(&group).await, Some(b"first".to_vec()));
+    assert_eq!(value_of(&group).await, Some(b"from-the-group".to_vec()));
     assert_eq!(group.local_replica().contiguous_applied(), 1);
     assert_eq!(group.local_replica().learner.engine().resume_from_slot(), 1);
     registry
@@ -879,12 +904,10 @@ async fn the_replacing_replica_starts_from_the_root_the_tree_fell_back_to() {
     source.shutdown(Duration::from_secs(2)).await;
 }
 
-/// The Tree falls back to the root of slot 1 while the source has applied
-/// slot 2. The source still holds what follows slot 1, so the replica
-/// starts from the older root all the same: it gets slot 2 from its
-/// members once they hold it as a non-voting remote.
+/// A newer peer snapshot establishes its own coverage and value after the
+/// replacement join, even though an older local root is readable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_replacing_replica_starts_from_the_tree_when_the_source_has_applied_what_follows() {
+async fn replacement_imports_the_latest_peer_snapshot_when_the_local_root_is_damaged() {
     let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("damaged-group-fallback-behind");
     let source = source_member().await;
     let later = source
@@ -898,10 +921,9 @@ async fn the_replacing_replica_starts_from_the_tree_when_the_source_has_applied_
         2
     );
     let (registry, group) = join_after_the_newest_root_is_lost(root.path(), &source).await;
-    // The value of the older root: neither the source's nor the lost root's.
-    assert_eq!(value_of(&group).await, Some(b"first".to_vec()));
-    assert_eq!(group.local_replica().contiguous_applied(), 1);
-    assert_eq!(group.local_replica().learner.engine().resume_from_slot(), 1);
+    assert_eq!(value_of(&group).await, Some(b"from-the-group-later".to_vec()));
+    assert_eq!(group.local_replica().contiguous_applied(), 2);
+    assert_eq!(group.local_replica().learner.engine().resume_from_slot(), 2);
     registry
         .get_store(0)
         .unwrap()
@@ -1013,4 +1035,220 @@ async fn the_replacing_replica_imports_a_snapshot_when_the_journal_outweighs_the
     assert_eq!(start["start"], "local_tree", "{start}");
     assert_eq!(start["start_slot"], 2);
     assert_eq!(value, Some(local));
+}
+
+/// Normal startup isolates only the replica with a damaged Tree. The same
+/// management operations also work on a healthy, serving replica.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explicit_local_root_selection_restarts_from_root_and_retained_journal() {
+    for damaged in [true, false] {
+        let dir = crowdb_test_harness::test_dirs::tempdir_in_test_data("online-root-restart");
+        let mut config = config(dir.path(), "file");
+        config.crowtree_store_kind = "block".into();
+        let before = write_durable_roots(&config, true, b"from-journal").await;
+        if damaged {
+            damage_a_page_of_the_newest_root(&config, &before);
+        }
+        journal(&Arc::new(IoBackend::File), &config, 2).await;
+        let registry = Arc::new(PaxosKvStoreRegistry::with_config(config.clone()));
+        let groups = [1, 2].map(|group_id| LocalGroup {
+            store_id: 0,
+            group_id,
+        });
+        load_local_groups(&groups, &registry).await.unwrap();
+        let store = registry.get_store(0).unwrap();
+        let sibling = store.get_group(2).unwrap();
+        assert_eq!(registry.damaged_group(0, 1).is_some(), damaged);
+        let management = Management::start(&registry).await;
+        let base = "/stores/0/groups/1/replicas/7/roots";
+        let (status, body) = management.request(Method::GET, base, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let roots: Vec<crowdb_protocol::mgmt::LocalRootInfo> = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            roots.iter().map(|r| r.last_applied_slot).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        let old = roots[0].snapshot_seq;
+        let latest = roots[1].snapshot_seq;
+        assert_eq!(
+            management
+                .request(Method::GET, &format!("{base}/{old}/check"), None)
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            management
+                .request(Method::GET, &format!("{base}/{latest}/check"), None)
+                .await
+                .0,
+            if damaged {
+                StatusCode::UNPROCESSABLE_ENTITY
+            } else {
+                StatusCode::OK
+            }
+        );
+        assert_eq!(
+            management
+                .request(
+                    Method::POST,
+                    "/stores/0/groups/1/replicas/99/roots/1/latest",
+                    None
+                )
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        if damaged {
+            assert_eq!(
+                management
+                    .request(Method::POST, &format!("{base}/{latest}/latest"), None)
+                    .await
+                    .0,
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+            assert!(store.get_group(1).is_none());
+        } else {
+            let original = store.get_group(1).unwrap();
+            assert_eq!(
+                management
+                    .request(Method::POST, &format!("{base}/9999/latest"), None)
+                    .await
+                    .0,
+                StatusCode::NOT_FOUND
+            );
+            assert!(Arc::ptr_eq(&original, &store.get_group(1).unwrap()));
+        }
+        let (status, body) = management
+            .request(Method::POST, &format!("{base}/{old}/latest"), None)
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        assert!(Arc::ptr_eq(&sibling, &store.get_group(2).unwrap()));
+        assert!(registry.damaged_group(0, 1).is_none());
+        assert_applied_value(&sibling, 3, b"value-3").await;
+        let group = store.get_group(1).unwrap();
+        assert_eq!(group.local_replica().id, 7);
+        assert_eq!(group.local_replica().wal().unwrap().snapshot_slot(), 1);
+        assert_applied_value(&group, 2, b"from-journal").await;
+        store.shutdown(Duration::from_secs(5)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn selecting_a_memory_tree_root_reuses_its_medium() {
+    let dir = crowdb_test_harness::test_dirs::tempdir_in_test_data("online-memory-root");
+    let config = config(dir.path(), "file");
+    let registry = Arc::new(PaxosKvStoreRegistry::with_config(config));
+    let store = Arc::new(PxKvStore::new(0, "127.0.0.1:0".parse().unwrap()));
+    store.start().await.unwrap();
+    registry.add_store(0, &store);
+    let management = Management::start(&registry).await;
+    let create = json!({"group_id":1,"replica_id":7,"initial_role":"leader","start_election":false});
+    assert!(management
+        .request(Method::POST, "/stores/0/groups", Some(&create))
+        .await
+        .0
+        .is_success());
+    {
+        let group = store.get_group(1).unwrap();
+        for value in [b"one", b"two"] {
+            assert!(matches!(
+                group.propose(encode_put_payload(b"key", value), None, None).await,
+                ProposeResult::Chosen { .. }
+            ));
+            crowdb_paxos_kv::kv::checkpoint_engine(group.local_replica().learner.engine_arc())
+                .await
+                .unwrap();
+        }
+    }
+    let base = "/stores/0/groups/1/replicas/7/roots";
+    let (status, rows) = management.request(Method::GET, base, None).await;
+    assert_eq!(status, StatusCode::OK, "{rows}");
+    let roots: Vec<crowdb_protocol::mgmt::LocalRootInfo> = serde_json::from_str(&rows).unwrap();
+    assert_eq!(roots.len(), 2);
+    let (status, body) = management
+        .request(
+            Method::POST,
+            &format!("{base}/{}/latest", roots[0].snapshot_seq),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let group = store.get_group(1).unwrap();
+    assert_eq!(group.local_replica().wal().unwrap().snapshot_slot(), 1);
+    assert_applied_value(&group, 2, b"two").await;
+    store.shutdown(Duration::from_secs(5)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn selecting_a_healthy_root_preserves_confirmed_journal_quarantine() {
+    let dir = crowdb_test_harness::test_dirs::tempdir_in_test_data("journal-root-selection");
+    let (_, registry, _) = node_with_durable_roots(dir.path(), true, b"latest").await;
+    let management = Management::start(&registry).await;
+    let roots = "/stores/0/groups/1/replicas/7/roots";
+    let (_, rows) = management.request(Method::GET, roots, None).await;
+    let before: Vec<crowdb_protocol::mgmt::LocalRootInfo> = serde_json::from_str(&rows).unwrap();
+    assert_eq!(before.len(), 2);
+    let seq = before[0].snapshot_seq;
+    assert_eq!(
+        management
+            .request(Method::GET, &format!("{roots}/{seq}/check"), None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (status, body) = management
+        .request(Method::POST, &format!("{roots}/{seq}/latest"), None)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(body.contains("root selected"), "{body}");
+    let (_, rows) = management.request(Method::GET, roots, None).await;
+    let after: Vec<crowdb_protocol::mgmt::LocalRootInfo> = serde_json::from_str(&rows).unwrap();
+    assert_eq!(after, &before[..1]);
+    let store = registry.get_store(0).unwrap();
+    assert!(store.get_group(1).is_none());
+    assert!(registry.damaged_group(0, 1).is_some());
+    store.shutdown(Duration::from_secs(5)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn selection_reports_publication_if_reopening_discovers_journal_damage() {
+    let dir = crowdb_test_harness::test_dirs::tempdir_in_test_data("tree-and-journal-damage");
+    let config = PaxosKvConfig {
+        crowtree_store_kind: "block".into(),
+        ..config(dir.path(), "file")
+    };
+    let before = write_durable_roots(&config, true, b"latest").await;
+    damage_a_page_of_the_newest_root(&config, &before);
+    flip(&segment(&config, 1, 1), 40);
+    let registry = Arc::new(PaxosKvStoreRegistry::with_config(config));
+    load_local_groups(
+        &[LocalGroup {
+            store_id: 0,
+            group_id: 1,
+        }],
+        &registry,
+    )
+    .await
+    .unwrap();
+    let management = Management::start(&registry).await;
+    let base = "/stores/0/groups/1/replicas/7/roots";
+    let (_, rows) = management.request(Method::GET, base, None).await;
+    let roots: Vec<crowdb_protocol::mgmt::LocalRootInfo> = serde_json::from_str(&rows).unwrap();
+    assert_eq!(roots.len(), 2);
+    let seq = roots[0].snapshot_seq;
+    let (status, body) = management
+        .request(Method::POST, &format!("{base}/{seq}/latest"), None)
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(
+        body.contains(&format!("root {seq} selected; replica restart failed")),
+        "{body}"
+    );
+    let (_, rows) = management.request(Method::GET, base, None).await;
+    let retained: Vec<crowdb_protocol::mgmt::LocalRootInfo> = serde_json::from_str(&rows).unwrap();
+    assert_eq!(retained, &roots[..1]);
+    let store = registry.get_store(0).unwrap();
+    assert!(store.get_group(1).is_none());
+    store.shutdown(Duration::from_secs(5)).await;
 }

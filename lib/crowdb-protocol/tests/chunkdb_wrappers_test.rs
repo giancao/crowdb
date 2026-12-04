@@ -53,6 +53,7 @@ fn chunkdb_advance_write_response_exposes_fenced_cursor_metadata() {
     let response = FBAdvanceChunkWriteResponse::create(
         &mut fbb,
         &FBAdvanceChunkWriteResponseArgs {
+            writer_lease_remaining_ms: 16_000,
             id: 55,
             rpc_create_nano: 0,
             ret_code: FBChunkdbRetCode::Success,
@@ -65,6 +66,7 @@ fn chunkdb_advance_write_response_exposes_fenced_cursor_metadata() {
     fbb.finish(response, None);
     let view = FBAdvanceChunkWriteResponseRef::new(fbb.finished_data());
     assert!(view.valid());
+    assert_eq!(view.writer_lease_remaining_ms(), 16_000);
     assert!(view.ok());
     assert_eq!(view.request_id(), Some(55));
     let chunk = view.chunk().unwrap();
@@ -138,6 +140,7 @@ fn allocate_chunk_response_success() {
     let resp = FBAllocateChunkResponse::create(
         &mut fbb,
         &FBAllocateChunkResponseArgs {
+            writer_lease_remaining_ms: 16_000,
             id: 1234,
             rpc_create_nano: 999,
             ret_code: FBChunkdbRetCode::Success,
@@ -181,6 +184,7 @@ fn allocate_chunk_response_not_my_range() {
     let resp = FBAllocateChunkResponse::create(
         &mut fbb,
         &FBAllocateChunkResponseArgs {
+            writer_lease_remaining_ms: 16_000,
             id: 1,
             rpc_create_nano: 0,
             ret_code: FBChunkdbRetCode::NotMyRange,
@@ -209,6 +213,7 @@ fn allocate_chunk_response_internal_with_error_msg() {
     let resp = FBAllocateChunkResponse::create(
         &mut fbb,
         &FBAllocateChunkResponseArgs {
+            writer_lease_remaining_ms: 16_000,
             id: 1,
             rpc_create_nano: 0,
             ret_code: FBChunkdbRetCode::Internal,
@@ -305,6 +310,7 @@ fn ec_strip_union_variant() {
     let resp = FBAllocateChunkResponse::create(
         &mut fbb,
         &FBAllocateChunkResponseArgs {
+            writer_lease_remaining_ms: 16_000,
             id: 1,
             rpc_create_nano: 0,
             ret_code: FBChunkdbRetCode::Success,

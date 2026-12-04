@@ -65,23 +65,33 @@ struct MockState {
 #[derive(Default)]
 struct MockAllocator {
     advance_gate: Option<Arc<tokio::sync::Notify>>,
-    refill_gate: Option<Arc<tokio::sync::Notify>>,
     mismatched_refill_response: bool,
-    refill_entered: tokio::sync::Notify,
     reserve_calls: AtomicUsize,
     advance_entered: tokio::sync::Notify,
     next_chunk: AtomicU64,
     advance_delay_ms: AtomicU64,
+    transient_advances: AtomicUsize,
+    lose_advance_reply: AtomicBool,
+    grant_limit: Option<Duration>,
     fail_advances: AtomicBool,
+    reject_writer: AtomicBool,
     fail_allocations: AtomicBool,
     fail_on_attempt: AtomicU64,
     fail_replacement_allocations: AtomicBool,
+    replacement_gate: Option<Arc<tokio::sync::Notify>>,
+    replacement_entered: tokio::sync::Notify,
     fail_replacements: AtomicBool,
     timeout_after_replacement_once: AtomicBool,
     state: Mutex<MockState>,
 }
 
 impl MockAllocator {
+    fn grant_remaining_ms(&self, requested: u64) -> u64 {
+        self.grant_limit.map_or(requested, |limit| {
+            requested.min(limit.as_millis().try_into().unwrap())
+        })
+    }
+
     fn snapshot(&self) -> (usize, usize, usize, usize, usize) {
         let state = self.state.lock().unwrap();
         (
@@ -145,7 +155,10 @@ impl ChunkAllocator for MockAllocator {
         let mut state = self.state.lock().unwrap();
         state.allocations += 1;
         state.chunks.insert((chunk_id.high, chunk_id.low), chunk.clone());
-        Ok(AllocateChunkResponse { chunk: Some(chunk) })
+        Ok(AllocateChunkResponse {
+            writer_lease_remaining_ms: self.grant_remaining_ms(req.writer_lease_ms),
+            chunk: Some(chunk),
+        })
     }
 
     async fn append_chunk(&self, req: AppendChunkRequest) -> Result<AppendChunkResponse> {
@@ -161,13 +174,16 @@ impl ChunkAllocator for MockAllocator {
             });
         }
         let sequence = u32::try_from(chunk.strips.len()).unwrap();
-        let strips: Vec<_> = (0..req.strip_count.max(1))
+        let mut strips: Vec<_> = (0..req.strip_count.max(1))
             .map(|offset| make_strip(id, sequence + offset, req.copy_count.max(1)))
             .collect();
         chunk.capacity += strips.iter().map(|strip| strip.capacity).sum::<u32>();
         chunk.modify_ts += 1;
         chunk.strips.extend(strips.iter().cloned());
         chunk.next_strip_sequence = sequence + req.strip_count.max(1);
+        if self.mismatched_refill_response {
+            strips[0].chunk_offset = 0;
+        }
         Ok(AppendChunkResponse {
             modify_ts: chunk.modify_ts,
             strips,
@@ -177,12 +193,6 @@ impl ChunkAllocator for MockAllocator {
 
     async fn reserve_strip_group(&self, req: ReserveStripGroupRequest) -> Result<ReserveStripGroupResponse> {
         self.reserve_calls.fetch_add(1, Ordering::Relaxed);
-        if req.reservation_offset_kb.is_some() {
-            if let Some(gate) = &self.refill_gate {
-                self.refill_entered.notify_one();
-                gate.notified().await;
-            }
-        }
         let chunk_id = req.chunk_id.unwrap();
         let group_id = req.group_id.unwrap();
         let mut state = self.state.lock().unwrap();
@@ -207,6 +217,21 @@ impl ChunkAllocator for MockAllocator {
         }
         chunk.next_strip_sequence += req.strip_count;
         chunk.modify_ts += 1;
+        chunk.strips.extend_from_slice(&strips);
+        chunk.capacity = chunk_offset;
+        let parity_segments = (0..req.conversion_code_num)
+            .map(|index| Segment {
+                owner_chunk: Some(chunk_id),
+                disk_id: Some(DiskId {
+                    high: 20 + u64::from(index),
+                    low: 0,
+                }),
+                unit_count: 256,
+                unit_offset: u64::from(start_sequence) * 256,
+                allocation_ts: 1,
+                zone_index: 0,
+            })
+            .collect();
         let chunk = chunk.clone();
         let group = StripReservationGroup {
             group_id: Some(group_id),
@@ -215,22 +240,18 @@ impl ChunkAllocator for MockAllocator {
             lease_generation: req.lease_generation,
             lease_deadline_ms: req.lease_ms,
             placement_epoch: 1,
-            states: vec![StripReservationState::Reserved as i32; strips.len()],
+            states: vec![StripReservationState::Confirmed as i32; strips.len()],
             strips,
-            parity_segments: vec![],
-            preferred_survivors: vec![],
-            data_num: 0,
-            code_num: 0,
+            parity_segments,
+            preferred_survivors: vec![0; req.strip_count as usize],
+            data_num: req.conversion_data_num,
+            code_num: req.conversion_code_num,
             planned_cursors: vec![0; req.strip_count as usize],
             planned_closed_sequences: vec![u32::MAX; req.strip_count as usize],
         };
         state
             .reservations
             .insert((group_id.high, group_id.low), group.clone());
-        let mut group = group;
-        if self.mismatched_refill_response && req.reservation_offset_kb.is_some() {
-            group.strips[0].chunk_offset = 0;
-        }
         Ok(ReserveStripGroupResponse {
             chunk: Some(chunk),
             group: Some(group),
@@ -254,27 +275,57 @@ impl ChunkAllocator for MockAllocator {
             .position(|strip| strip.strip_sequence == req.strip_sequence)
             .ok_or_else(|| IoError::MetadataConflict("reservation strip missing".into()))?;
         let action = StripReservationAction::try_from(req.action).unwrap();
-        let current = StripReservationState::try_from(group.states[index]).unwrap();
         let chunk = state.chunks.get_mut(&(chunk_id.high, chunk_id.low)).unwrap();
+        assert_eq!(req.expected_modify_ts, chunk.modify_ts);
         match action {
-            StripReservationAction::Consume if current == StripReservationState::Reserved => {
-                group.states[index] = StripReservationState::Consumed as i32;
+            StripReservationAction::ReplaceParity => {
+                let failed = req.failed_parity.unwrap();
+                let segment = group
+                    .parity_segments
+                    .iter_mut()
+                    .find(|segment| **segment == failed)
+                    .unwrap();
+                segment.disk_id.as_mut().unwrap().high += 100;
+                chunk.modify_ts += 1;
             }
-            StripReservationAction::Confirm if current == StripReservationState::Consumed => {
-                chunk.strips.push(group.strips[index].clone());
-                chunk.capacity += group.strips[index].capacity;
+            StripReservationAction::Publish => {
+                assert_eq!(index, 0);
+                let start = chunk
+                    .strips
+                    .iter()
+                    .position(|strip| strip.strip_sequence == req.strip_sequence)
+                    .unwrap();
+                let mut ec = group.strips[0].clone();
+                ec.capacity = group.strips.iter().map(|strip| strip.capacity).sum();
+                let mut members: Vec<_> = group
+                    .strips
+                    .iter()
+                    .map(|strip| {
+                        let Some(Strip::MirrorStrip(mirror)) = &strip.strip else {
+                            panic!()
+                        };
+                        mirror.segments[0]
+                    })
+                    .collect();
+                members.extend_from_slice(&group.parity_segments);
+                ec.strip_type = StripType::Ec as i32;
+                ec.strip = Some(Strip::EcStrip(crowdb_protocol::chunkdb::rpc::EcStrip {
+                    data_num: group.data_num,
+                    code_num: group.code_num,
+                    ec_state: crowdb_protocol::chunkdb::rpc::EcState::Parity as i32,
+                    segments: members,
+                }));
+                chunk.strips.splice(start..start + group.strips.len(), [ec]);
                 chunk.modify_ts += 1;
                 chunk.acknowledged_cursor = req.acknowledged_cursor;
                 chunk.closed_strip_sequence = req.closed_strip_sequence;
-                group.states[index] = StripReservationState::Confirmed as i32;
+                chunk.last_strip_replacement = Some(group_id);
+                return Ok(MutateStripReservationResponse {
+                    chunk: Some(chunk.clone()),
+                    group: None,
+                });
             }
-            StripReservationAction::Cancel if current == StripReservationState::Reserved => {
-                group.states[index] = StripReservationState::Cancelled as i32;
-            }
-            StripReservationAction::Consume if current == StripReservationState::Consumed => {}
-            StripReservationAction::Confirm if current == StripReservationState::Confirmed => {}
-            StripReservationAction::Cancel if current == StripReservationState::Cancelled => {}
-            _ => return Err(IoError::MetadataConflict("invalid reservation transition".into())),
+            _ => panic!("unexpected per-strip reservation mutation: {action:?}"),
         }
         let chunk = chunk.clone();
         state
@@ -287,6 +338,18 @@ impl ChunkAllocator for MockAllocator {
     }
 
     async fn advance_chunk_write(&self, req: AdvanceChunkWriteRequest) -> Result<AdvanceChunkWriteResponse> {
+        if self
+            .transient_advances
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1))
+            .is_ok()
+        {
+            self.advance_entered.notify_one();
+            return Err(IoError::TransientMetadata("injected connection failure".into()));
+        }
+        if self.reject_writer.load(Ordering::Relaxed) {
+            self.advance_entered.notify_one();
+            return Err(IoError::MetadataConflict("writer was fenced".into()));
+        }
         if self.fail_advances.load(Ordering::Relaxed) {
             return Err(IoError::AllocationFailed("injected cursor failure".into()));
         }
@@ -296,6 +359,7 @@ impl ChunkAllocator for MockAllocator {
         }
         let delay_ms = self.advance_delay_ms.load(Ordering::Relaxed);
         if delay_ms > 0 {
+            self.advance_entered.notify_one();
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         }
         let id = req.chunk_id.unwrap();
@@ -303,12 +367,17 @@ impl ChunkAllocator for MockAllocator {
         state.advances += 1;
         let chunk = state.chunks.get_mut(&(id.high, id.low)).unwrap();
         if chunk.writer_epoch != req.writer_epoch || chunk.modify_ts != req.expected_modify_ts {
-            return Err(IoError::AllocationFailed("stale writer".into()));
+            return Err(IoError::MetadataConflict("stale writer".into()));
         }
         chunk.modify_ts += 1;
         chunk.acknowledged_cursor = req.acknowledged_cursor;
         chunk.closed_strip_sequence = req.closed_strip_sequence;
+        if self.lose_advance_reply.swap(false, Ordering::Relaxed) {
+            self.advance_entered.notify_one();
+            return Err(IoError::TransientMetadata("lost renewal reply".into()));
+        }
         Ok(AdvanceChunkWriteResponse {
+            writer_lease_remaining_ms: self.grant_remaining_ms(req.writer_lease_ms),
             chunk: Some(chunk.clone()),
         })
     }
@@ -350,6 +419,10 @@ impl ChunkAllocator for MockAllocator {
         &self,
         req: AllocateReplacementSegmentRequest,
     ) -> Result<AllocateReplacementSegmentResponse> {
+        if let Some(gate) = &self.replacement_gate {
+            self.replacement_entered.notify_one();
+            gate.notified().await;
+        }
         if self.fail_replacement_allocations.load(Ordering::Relaxed) {
             return Err(IoError::AllocationFailed(
                 "injected replacement allocation failure".into(),
@@ -462,6 +535,8 @@ fn make_strip(chunk_id: ChunkId, sequence: u32, copies: u32) -> ChunkStrip {
 #[derive(Default)]
 struct RecordingDiskWriter {
     writes: Mutex<Vec<(u64, u64, Bytes)>>,
+    syncs: AtomicUsize,
+    fail_parity_disk: AtomicU64,
     calls: AtomicUsize,
     fail: AtomicBool,
     delay_ms: AtomicU64,
@@ -475,6 +550,19 @@ impl RecordingDiskWriter {
 
 #[async_trait]
 impl DiskWriter for RecordingDiskWriter {
+    async fn fsync_priority(&self, segment: &Segment) -> Result<()> {
+        let failure = self.fail_parity_disk.load(Ordering::Relaxed);
+        if failure == u64::MAX || segment.disk_id.unwrap().high == failure {
+            return Err(IoError::WriteFailed("injected parity fsync failure".into()));
+        }
+        self.fsync(segment).await
+    }
+
+    async fn fsync(&self, _seg: &Segment) -> Result<()> {
+        self.syncs.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
     async fn write(&self, seg: &Segment, unit_bytes: u64, data: Bytes) -> Result<()> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         let delay_ms = self.delay_ms.load(Ordering::Relaxed);
@@ -644,7 +732,7 @@ fn policy() -> SmallWritePolicy {
         conversion_enabled: false,
         conversion_data_num: 8,
         conversion_code_num: 4,
-        writer_lease: Duration::from_secs(30),
+        writer_lease: Duration::from_secs(6),
         failed_disk_ttl: Duration::from_secs(60),
         repair_attempts_per_replica: 3,
     }
@@ -653,6 +741,7 @@ fn policy() -> SmallWritePolicy {
 #[test]
 fn small_object_elasticity_defaults_start_at_one_and_cap_at_thirty_two() {
     let policy = SmallWritePolicy::new(crowdb_protocol::chunkdb::rpc::ChunkType::S3Shared);
+    assert_eq!(policy.writer_lease, Duration::from_secs(15 * 60));
     assert_eq!(policy.min_pipelines, 1);
     assert_eq!(policy.max_pipelines, 32);
     assert_eq!(policy.scale_out_queue_bytes, 4 * 1024 * 1024);
@@ -906,7 +995,7 @@ async fn small_object_repairs_two_failed_replicas_from_the_same_shadow() {
     let frame = parse_frame(&replacement_images[0][..encoded], locations[0].chunk_id.unwrap()).unwrap();
     assert_eq!(frame.payload, vec![0x5a; 12 * 1024]);
     assert_eq!(chunks[0].state, ChunkState::Active as i32);
-    assert_eq!(chunks[0].acknowledged_cursor, allocated as u64);
+    assert_eq!(chunks[0].acknowledged_cursor, 0);
     assert_eq!(client.small_write_metrics().repaired_replicas, 2);
     assert_eq!(client.small_write_metrics().repairs_avoiding_rotation, 2);
     assert_eq!(client.small_write_metrics().active_repairs, 0);
@@ -1006,7 +1095,7 @@ async fn two_copy_small_write_crosses_mirror_block_boundary() {
             vec![0x32; 5000]
         );
     }
-    assert_eq!(allocator.snapshot().2, 2);
+    assert_eq!(allocator.snapshot().2, 0);
     client.shutdown_small_writes().await.unwrap();
 }
 
@@ -1300,26 +1389,42 @@ async fn small_object_completion_does_not_wait_for_cursor_commit() {
     let locations = completion.await.unwrap().unwrap();
     assert_eq!(locations[0].length, frame_bytes(16 * 1024));
     client.shutdown_small_writes().await.unwrap();
-    assert_eq!(allocator.snapshot().2, 1);
+    assert_eq!(allocator.snapshot().2, 0);
 }
 
 #[tokio::test]
-async fn consecutive_small_objects_do_not_wait_for_previous_cursor_commit() {
+async fn consecutive_small_objects_seal_at_the_written_end_without_another_cursor_update() {
     let (client, allocator, _) = client(policy());
-    allocator.advance_delay_ms.store(50, Ordering::Relaxed);
-
+    let mut locations = Vec::new();
     for value in [1, 2] {
         let mut writer = client.prepare_small_write(16 * 1024).await.unwrap();
         writer.on_data(Bytes::from(vec![value; 16 * 1024])).await.unwrap();
-        let locations = tokio::time::timeout(Duration::from_millis(30), writer.on_finish())
+        let batch = tokio::time::timeout(Duration::from_secs(1), writer.on_finish())
             .await
-            .expect("a preceding metadata advance must not block the next disk write")
+            .expect("an earlier cursor update must not block a disk write")
             .unwrap();
-        assert_eq!(locations[0].length, frame_bytes(16 * 1024));
+        locations.extend(batch);
     }
-
     client.shutdown_small_writes().await.unwrap();
-    assert_eq!(allocator.snapshot().2, 2);
+
+    let [first, last] = locations.as_slice() else {
+        panic!("expected two locations")
+    };
+    assert_eq!(first.chunk_id, last.chunk_id);
+    let sealed = allocator
+        .query_chunk(QueryChunkRequest {
+            chunk_id: last.chunk_id,
+        })
+        .await
+        .unwrap()
+        .chunk
+        .unwrap();
+    assert_eq!(sealed.state, ChunkState::Sealed as i32);
+    assert_eq!(
+        sealed.acknowledged_cursor,
+        last.offset + last.length + u64::from(last.padding_length)
+    );
+    assert_eq!(allocator.snapshot().2, 0);
 }
 
 #[tokio::test]

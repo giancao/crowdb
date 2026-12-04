@@ -309,7 +309,33 @@ pub struct ct_options {
 
 extern "C" {
     pub fn ct_free_buf(buf: *mut ct_buf);
+    pub fn ct_list_local_roots(
+        opt: *const ct_options,
+        runtime: *mut ct_runtime,
+        binding: *const ct_tree_runtime_options,
+        visit: unsafe extern "C" fn(*mut std::ffi::c_void, u64, u64, u64),
+        context: *mut std::ffi::c_void,
+    ) -> c_int;
+    pub fn ct_list_open_roots(
+        tree: *mut ct_tree,
+        visit: unsafe extern "C" fn(*mut std::ffi::c_void, u64, u64, u64),
+        context: *mut std::ffi::c_void,
+    ) -> c_int;
+    pub fn ct_check_open_root(tree: *mut ct_tree, sequence: u64) -> c_int;
+    pub fn ct_check_local_root(
+        opt: *const ct_options,
+        runtime: *mut ct_runtime,
+        binding: *const ct_tree_runtime_options,
+        sequence: u64,
+    ) -> c_int;
+    pub fn ct_set_latest_local_root(
+        opt: *const ct_options,
+        runtime: *mut ct_runtime,
+        binding: *const ct_tree_runtime_options,
+        sequence: u64,
+    ) -> c_int;
     pub fn ct_page_store_open_mem(iu_size: u32, out: *mut *mut ct_page_store) -> c_int;
+    pub fn ct_retain_mem_page_store(tree: *mut ct_tree, out: *mut *mut ct_page_store) -> c_int;
     pub fn ct_page_store_free(store: *mut ct_page_store);
     pub fn ct_callback_root_catalog_open(
         callbacks: *const ct_root_catalog_callbacks,

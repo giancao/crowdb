@@ -109,6 +109,7 @@ fn small_policy(copies: u32) -> SmallWritePolicy {
     SmallWritePolicy {
         mirror_copies: copies,
         conversion_enabled: false,
+        writer_lease: std::time::Duration::from_secs(20),
         ..SmallWritePolicy::new(crowdb_protocol::chunkdb::rpc::ChunkType::S3Shared)
     }
 }

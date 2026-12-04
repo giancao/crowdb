@@ -26,9 +26,9 @@ void LocalRecoveryOperation::State::next_frame()
             bool                       &valid;
         } check{.pages = *pages, .valid = valid_summaries};
 
-        uint32_t pid = 0;
+        uint64_t pid = 0;
         pages->index_summaries.visit_from(
-            pid, &check, +[](void *raw, uint32_t id, IndexSummary) {
+            pid, &check, +[](void *raw, uint64_t id, IndexSummary) {
                 auto      &validation = *static_cast<Validation *>(raw);
                 const auto frame      = validation.pages.frames.find(id);
                 validation.valid =

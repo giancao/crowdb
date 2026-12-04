@@ -182,6 +182,7 @@ table FBAllocateChunkResponse {
     range_start:uint32;
     range_end:uint32;
     chunk:FBChunk;
+    writer_lease_remaining_ms:uint64;
 }
 
 // ── AppendChunk ──────────────────────────────────────────────────
@@ -226,6 +227,7 @@ enum FBStripReservationAction : ubyte {
     Cancel = 2,
     Renew = 3,
     Publish = 4,
+    ReplaceParity = 5,
 }
 
 table FBStripReservationGroup {
@@ -286,6 +288,7 @@ table FBMutateStripReservationRequest {
     acknowledged_cursor:uint64;
     closed_strip_sequence:uint32 = 4294967295;
     lease_ms:uint64;
+    failed_parity:crowdb.diskdb.proto.FBSegment;
 }
 
 table FBMutateStripReservationResponse {
@@ -320,6 +323,7 @@ table FBAdvanceChunkWriteResponse {
     range_start:uint32;
     range_end:uint32;
     chunk:FBChunk;
+    writer_lease_remaining_ms:uint64;
 }
 
 // ── RecordChunkValidLength ───────────────────────────

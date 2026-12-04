@@ -44,6 +44,45 @@ TEST(IndexSummaries, SparsePidRangesCanOutgrowTheSegmentWidth)
     EXPECT_TRUE(before.same(after.merge(revert, {})));
 }
 
+TEST(IndexSummaries, VersionsAndContinuationDistinguishPidsWithEqualLowBits)
+{
+    constexpr uint64_t high = UINT64_MAX - 1;
+    constexpr uint64_t low  = static_cast<uint32_t>(high);
+    const IndexSummary exact{.live_kv = 1, .exact = true};
+    const std::array   changes{
+        IndexSummaries::Change{.pid = low,  .summary = exact         },
+        IndexSummaries::Change{.pid = high, .summary = IndexSummary{}}
+    };
+    const auto       before = IndexSummaries{}.merge(changes, {});
+    const std::array remove{
+        IndexSummaries::Change{.pid = high, .summary = std::nullopt}
+    };
+    const auto after = before.merge(remove, {});
+    EXPECT_EQ(before.find(high), IndexSummary{});
+    EXPECT_EQ(after.find(low), exact);
+    EXPECT_FALSE(after.find(high));
+
+    std::vector<uint64_t> seen;
+    uint64_t              cursor = 0;
+    before.visit_from(
+        cursor, &seen, +[](void *raw, uint64_t pid, IndexSummary) {
+            auto &ids = *static_cast<std::vector<uint64_t> *>(raw);
+            if (!ids.empty()) {
+                return false;
+            }
+            ids.push_back(pid);
+            return true;
+        });
+    ASSERT_EQ(cursor, high);
+    before.visit_from(
+        cursor, &seen, +[](void *raw, uint64_t pid, IndexSummary) {
+            static_cast<std::vector<uint64_t> *>(raw)->push_back(pid);
+            return true;
+        });
+    EXPECT_EQ(seen, (std::vector<uint64_t>{low, high}));
+    EXPECT_EQ(cursor, UINT64_MAX);
+}
+
 TEST(IndexSummaries, RemovingTheLastOverrideLeavesNoRecord)
 {
     const std::array initial{

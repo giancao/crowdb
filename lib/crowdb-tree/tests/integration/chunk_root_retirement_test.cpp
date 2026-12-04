@@ -5,6 +5,7 @@
 #include "page_store/chunk/page_chunk_store_state.h"
 #include "snapshot/chunk_root_retirement.h"
 #include "snapshot/operation_wait.h"
+#include "snapshot/snapshot_baseline.h"
 
 namespace crowdb::tree
 {
@@ -234,6 +235,81 @@ TEST(ChunkRootRetirement, DroppedPlacesAreClearedWithOneRequestPerChunkBeforeThe
     EXPECT_EQ(again.result.range_deletions, 0U);
     EXPECT_EQ(catalog.forget_requests.size(), 1U);
     roots.expect_latest_readable();
+}
+
+TEST(ChunkRootRetirement, SharedPagesAndIndexPacksRetireWithTheirLastGeneration)
+{
+    FourRoots roots;
+    auto     &test      = roots.test;
+    auto     &transport = *test.backend.transport;
+    // Compare individual bitmap units even when retirement coalesces adjacent packs.
+    const auto expect_cleared = [&](uint64_t generation) {
+        std::set<Place> expected;
+        const auto      retained = test.backend.catalog->generations();
+        for (const auto &[place, length] : roots.stored.at(generation)) {
+            if (std::ranges::any_of(retained, [&](uint64_t kept) { return roots.stored.at(kept).contains(place); })) {
+                continue;
+            }
+            const auto &[high, low, offset] = place;
+            for (uint64_t byte = 0; byte < length; byte += detail::kChunkBitmapUnitBytes) {
+                expected.emplace(high, low, offset + byte);
+            }
+        }
+        std::set<Place> cleared;
+        for (const auto &[id, ranges] : transport.cleared_ranges) {
+            for (const auto &range : ranges) {
+                for (uint64_t byte = 0; byte < range.length; byte += detail::kChunkBitmapUnitBytes) {
+                    cleared.emplace(id[0], id[1], range.offset + byte);
+                }
+            }
+        }
+        EXPECT_EQ(cleared, expected);
+        transport.cleared_ranges.clear();
+    };
+    // At least one page and one index pack survived the first rewrite and lose
+    // their last reference when generation 2 retires.
+    std::set<PagePurpose> shared;
+    for (const auto &[place, length] : roots.dropped(2, 2)) {
+        if (roots.stored.at(1).contains(place)) {
+            shared.insert(detail::chunk_purpose({std::get<0>(place), std::get<1>(place)}));
+        }
+    }
+    ASSERT_TRUE(shared.contains(PagePurpose::kBtreePage));
+    ASSERT_TRUE(shared.contains(PagePurpose::kPageIndex));
+
+    const auto reopen = [&](uint64_t generation) {
+        test.tree.reset();
+        const auto status            = test.open(generation);
+        test.backend.domain->catalog = test.backend.catalog;
+        return status;
+    };
+    ASSERT_TRUE(test.backend.catalog->pin_generation(19, 1, 2, 2).ok());
+    ASSERT_EQ(test.backend.catalog->reclaim_before(19, 3), 1U);
+    ASSERT_TRUE(roots.retire(4).status.ok());
+    expect_cleared(1);
+    ASSERT_TRUE(reopen(2).ok());
+    EXPECT_EQ(test.tree->get_view("key").value().to_string(), FourRoots::large(1));
+    EXPECT_EQ(test.tree->get_view("other").value().to_string(), "small");
+    const auto root_frame = [&] {
+        const auto  root = TreeCoreAccess::get(*test.tree)->capture();
+        const auto &pack = root->snapshot_baseline->pages->frames.at(root->root_page_id).page_block->chunk->pack;
+        return std::pair{
+            root->root_page_id, Place{pack.chunk.high, pack.chunk.low, pack.offset}
+        };
+    };
+    const auto [old_pid, old_place] = root_frame();
+
+    ASSERT_TRUE(test.backend.catalog->unpin_generation(19, 1, 2).ok());
+    ASSERT_EQ(test.backend.catalog->reclaim_before(19, 3), 1U);
+    ASSERT_TRUE(roots.retire(4).status.ok());
+    expect_cleared(2);
+    EXPECT_EQ(reopen(2).code(), Code::kNotFound);
+    ASSERT_TRUE(reopen(3).ok());
+    EXPECT_EQ(test.tree->get_view("key").value().to_string(), FourRoots::large(3));
+    const auto [new_pid, new_place] = root_frame();
+    EXPECT_EQ(new_pid, old_pid);
+    EXPECT_NE(new_place, old_place);
+    EXPECT_TRUE(roots.dropped(2, 2).contains(old_place));
 }
 
 TEST(ChunkRootRetirement, ARootRetiredPastWhatTheTreeHasCaughtUpWithIsForgottenWithoutClearing)

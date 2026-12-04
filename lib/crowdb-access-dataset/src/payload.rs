@@ -19,6 +19,8 @@ use crate::{UploadError, MAX_UPLOAD_PART_BYTES};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PayloadDurability {
     Durable,
+    /// Allocated Shared range whose bytes must be checked after the intent lease.
+    Verify,
     Pending,
     Abandoned,
 }
@@ -48,8 +50,14 @@ pub trait PayloadStorage: Send + Sync {
     async fn read_stream(&self, locations: &[Location]) -> Result<Box<dyn PayloadStream>, UploadError> {
         Ok(Box::new(stream::ByteStream(Some(self.read(locations).await?))))
     }
+    async fn read_intent(&self, locations: &[Location]) -> Result<Bytes, UploadError> {
+        self.read(locations).await
+    }
     async fn durability(&self, locations: &[Location]) -> Result<PayloadDurability, UploadError>;
     async fn discard(&self, locations: &[Location]) -> Result<bool, UploadError>;
+    async fn discard_published(&self, locations: &[Location]) -> Result<bool, UploadError> {
+        self.discard(locations).await
+    }
 }
 
 /// Dataset-specific chunk pool, supplied by production service discovery.
@@ -124,24 +132,17 @@ impl PayloadStorage for ChunkPayloadStorage {
     }
 
     async fn read(&self, locations: &[Location]) -> Result<Bytes, UploadError> {
-        let length = locations
-            .iter()
-            .filter(|location| location.length != 0)
-            .try_fold(0usize, |total, location| {
-                total.checked_add(usize::try_from(location.logical_length).ok()?)
-            })
-            .filter(|length| *length > 0 && *length <= MAX_UPLOAD_PART_BYTES)
-            .ok_or(UploadError::Integrity)?;
-        let stream = self
-            .chunks
-            .read_stream(locations)
-            .map_err(|error| UploadError::Storage(error.to_string()))?;
-        stream::collect(&mut stream::ChunkStream(stream), length).await
+        self.collect_part(locations, false).await
+    }
+
+    async fn read_intent(&self, locations: &[Location]) -> Result<Bytes, UploadError> {
+        self.collect_part(locations, true).await
     }
 
     async fn durability(&self, locations: &[Location]) -> Result<PayloadDurability, UploadError> {
         use crowdb_protocol::chunkdb::rpc::{ChunkState, ChunkType, QueryChunkRequest};
         let (allocator, _) = self.chunks.storage_parts();
+        let mut verify = false;
         let mut abandoned = false;
         let mut pending = false;
         for location in locations {
@@ -174,6 +175,10 @@ impl PayloadStorage for ChunkPayloadStorage {
             } else if chunk.acknowledged_cursor < end {
                 if state == ChunkState::Sealed {
                     abandoned = true;
+                } else if chunk.chunk_type == ChunkType::DatasetShared as i32
+                    && end <= u64::from(chunk.capacity) * 1024
+                {
+                    verify = true;
                 } else {
                     pending = true;
                 }
@@ -183,19 +188,52 @@ impl PayloadStorage for ChunkPayloadStorage {
             PayloadDurability::Pending
         } else if abandoned {
             PayloadDurability::Abandoned
+        } else if verify {
+            PayloadDurability::Verify
         } else {
             PayloadDurability::Durable
         })
     }
 
     async fn discard(&self, locations: &[Location]) -> Result<bool, UploadError> {
+        self.retire(locations, false).await
+    }
+
+    async fn discard_published(&self, locations: &[Location]) -> Result<bool, UploadError> {
+        self.retire(locations, true).await
+    }
+}
+
+impl ChunkPayloadStorage {
+    async fn collect_part(&self, locations: &[Location], intent: bool) -> Result<Bytes, UploadError> {
+        let length = locations
+            .iter()
+            .filter(|location| location.length != 0)
+            .try_fold(0usize, |total, location| {
+                total.checked_add(usize::try_from(location.logical_length).ok()?)
+            })
+            .filter(|length| *length > 0 && *length <= MAX_UPLOAD_PART_BYTES)
+            .ok_or(UploadError::Integrity)?;
+        let stream = if intent {
+            self.chunks.read_intent_stream(locations)
+        } else {
+            self.chunks.read_stream(locations)
+        }
+        .map_err(|error| UploadError::Storage(error.to_string()))?;
+        stream::collect(&mut stream::ChunkStream(stream), length).await
+    }
+
+    async fn retire(&self, locations: &[Location], published: bool) -> Result<bool, UploadError> {
         let (allocator, _) = self.chunks.storage_parts();
         let mut complete = true;
         for location in locations {
-            complete &= crowdb_chunk_client::reclaim_location(allocator.as_ref(), location)
-                .await
-                .map_err(|error| UploadError::Storage(error.to_string()))?
-                == ReclaimOutcome::Accepted;
+            let outcome = if published {
+                crowdb_chunk_client::reclaim_location(allocator.as_ref(), location).await
+            } else {
+                crowdb_chunk_client::reclaim_unconfirmed_location(allocator.as_ref(), location).await
+            };
+            complete &=
+                outcome.map_err(|error| UploadError::Storage(error.to_string()))? == ReclaimOutcome::Accepted;
         }
         Ok(complete)
     }

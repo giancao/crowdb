@@ -256,12 +256,17 @@ impl DatasetUploads {
 
     async fn verified_part(&self, part: &UploadPart) -> Result<Bytes, UploadError> {
         let bytes = self.payloads.read(&part.locations).await?;
-        if bytes.len() as u64 != part.length || digest(&bytes) != part.md5 {
-            return Err(UploadError::Integrity);
-        }
+        validate_part_bytes(part, &bytes)?;
         Ok(bytes)
     }
 }
+fn validate_part_bytes(part: &UploadPart, bytes: &[u8]) -> Result<(), UploadError> {
+    if bytes.len() as u64 != part.length || digest(bytes) != part.md5 {
+        return Err(UploadError::Integrity);
+    }
+    Ok(())
+}
+
 fn part_count(session: &UploadRecord) -> u32 {
     u32::try_from(session.length.div_ceil(u64::from(session.part_size))).unwrap_or(0)
 }

@@ -199,14 +199,6 @@ pub trait PartitionTree: Send + Sync {
         Ok(None)
     }
 
-    /// Reclaims generations older than a published retention watermark.
-    ///
-    /// # Errors
-    ///
-    /// Returns a storage maintenance error.
-    async fn reclaim_before(&self, _generation: u64) -> Result<u64> {
-        Ok(0)
-    }
     /// Persists a transition-scoped reference to one exact root generation.
     ///
     /// # Errors
@@ -757,16 +749,6 @@ impl PartitionTree for CrowdbPartitionTree {
 
     fn approximate_split_key(&self) -> Result<Option<Vec<u8>>> {
         self.tree.approximate_split_key().map_err(map_tree_read_error)
-    }
-
-    async fn reclaim_before(&self, generation: u64) -> Result<u64> {
-        let Some(store) = self.config.as_ref().and_then(|config| config.page_store.as_ref()) else {
-            return Ok(0);
-        };
-        store
-            .reclaim_chunk_generations_before_async(self.tree_id, generation)
-            .await
-            .map_err(map_tree_read_error)
     }
 
     async fn pin_generation(&self, transition: crate::TransitionId, generation: u64) -> Result<()> {

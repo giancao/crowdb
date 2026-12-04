@@ -40,45 +40,61 @@ impl LifecycleHandler {
         Ok(())
     }
 
-    /// Takes the strips of a sealed bitmap chunk whose every unit has been
-    /// retired out of the layout. Their segments stay allocated until the
-    /// reuse time, the logical offsets of the other strips and the capacity
-    /// of the chunk stay as they are, and a chunk whose last strip leaves
-    /// becomes Deleted in the same mutation. A strip a reservation group
-    /// still names is left alone. Returns whether the layout changed; the
-    /// caller holds the chunk lock and publishes the chunk afterwards.
-    ///
-    /// An Active chunk keeps its empty strips: the finalizer and the writer
-    /// still walk its layout from the start.
+    /// Retire empty, closed bitmap strips while retaining the logical extent of an active chunk.
+    /// The caller owns the chunk lock and publishes the modified layout.
     pub(super) async fn retire_empty_strips(
         &self,
         chunk_id: &ChunkId,
         chunk: &mut Chunk,
+        removing_groups: bool,
+        finishing_group: Option<ChunkId>,
     ) -> Result<bool, LifecycleError> {
-        if chunk.bitmap_unit_bytes == 0
-            || chunk.state != ProtoChunkState::Sealed as i32
-            || !chunk.strips.iter().any(strip_is_empty)
-        {
+        let sealed = chunk.state == ProtoChunkState::Sealed as i32;
+        if chunk.bitmap_unit_bytes == 0 || (!sealed && chunk.state != ProtoChunkState::Active as i32) {
+            return Ok(false);
+        }
+        let closed = chunk.closed_strip_sequence;
+        let cursor = chunk.acknowledged_cursor;
+        let unit = chunk.bitmap_unit_bytes;
+        let eligible = |strip: &ChunkStrip| {
+            (sealed
+                || (closed.is_some_and(|seq| strip.strip_sequence <= seq)
+                    && (u64::from(strip.chunk_offset) + u64::from(strip.capacity)) * 1024 <= cursor))
+                && strip_is_empty(strip)
+                && crowdb_protocol::chunk_bitmap::is_well_formed(&strip.usage_bitmap, strip.capacity, unit)
+        };
+        if chunk.strips.is_empty() && sealed && cursor > 0 && closed.is_some() {
+            chunk.state = ProtoChunkState::Deleted as i32;
+            chunk.capacity = 0;
+            return Ok(true);
+        }
+        if !chunk.strips.iter().any(eligible) {
             return Ok(false);
         }
         let mut reserved = std::collections::HashSet::new();
-        for group in self.store.list_reservation_groups(chunk_id).await? {
-            for (strip, state) in group.strips.iter().zip(&group.states) {
-                if *state != StripReservationState::Cancelled as i32 {
-                    reserved.insert(strip.strip_sequence);
+        if !removing_groups {
+            for group in self.store.list_reservation_groups(chunk_id).await? {
+                if finishing_group.is_some() && finishing_group == group.group_id {
+                    continue;
+                }
+                super::reservation::validate_group_shape(&group)?;
+                for (strip, state) in group.strips.iter().zip(&group.states) {
+                    if *state != StripReservationState::Cancelled as i32 {
+                        reserved.insert(strip.strip_sequence);
+                    }
                 }
             }
         }
         let (empty, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut chunk.strips)
             .into_iter()
-            .partition(|strip| strip_is_empty(strip) && !reserved.contains(&strip.strip_sequence));
+            .partition(|strip| eligible(strip) && !reserved.contains(&strip.strip_sequence));
         chunk.strips = kept;
         if empty.is_empty() {
             return Ok(false);
         }
         let segments = empty.iter().flat_map(extract_segments).collect();
         self.retire_segments(chunk_id, chunk, None, segments).await?;
-        if chunk.strips.is_empty() {
+        if sealed && chunk.strips.is_empty() {
             chunk.state = ProtoChunkState::Deleted as i32;
             chunk.capacity = 0;
         }

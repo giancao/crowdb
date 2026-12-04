@@ -42,6 +42,12 @@ crowdb::rpc::OutFrame *DiskioServer::handle_fsync(crowdb::rpc::Frame *request, c
 
     delete request;
 
+    if (!disk->requires_fsync(true)) {
+        send_response(transport_, conn->weak_from_this().lock(), req_id, create_nano, msg_type,
+                      static_cast<int16_t>(dproto::FBDiskIoRetCode_Success));
+        return nullptr;
+    }
+
     Disk *disk_ptr = disk.get();
     auto  started  = std::chrono::steady_clock::now();
     disk_ptr->engine()->submit_fsync(disk_ptr, [transport = transport_, connection = conn->weak_from_this().lock(),

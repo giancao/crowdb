@@ -2654,6 +2654,7 @@ async fn reserved_strips_stay_hidden_until_idempotent_confirmation() {
             &group_id,
             fence,
             ReservationUpdate {
+                failed_parity: None,
                 strip_sequence: first.strip_sequence,
                 action: StripReservationAction::Consume,
                 acknowledged_cursor: cursor,
@@ -2664,6 +2665,7 @@ async fn reserved_strips_stay_hidden_until_idempotent_confirmation() {
         .expect("consume reservation");
     assert_eq!(consumed.chunk.strips.len(), 1, "consume must remain invisible");
     let update = ReservationUpdate {
+        failed_parity: None,
         strip_sequence: first.strip_sequence,
         action: StripReservationAction::Confirm,
         acknowledged_cursor: cursor,
@@ -2687,6 +2689,7 @@ async fn reserved_strips_stay_hidden_until_idempotent_confirmation() {
     );
 
     let cancel = ReservationUpdate {
+        failed_parity: None,
         strip_sequence: group.strips[1].strip_sequence,
         action: StripReservationAction::Cancel,
         acknowledged_cursor: cursor,
@@ -2843,6 +2846,7 @@ async fn expired_consumed_reservation_waits_for_reuse_grace() {
                 ..fence
             },
             ReservationUpdate {
+                failed_parity: None,
                 strip_sequence: first.strip_sequence,
                 action: StripReservationAction::Consume,
                 acknowledged_cursor: planned_cursor,
@@ -3169,6 +3173,7 @@ async fn conversion_reservation_allocates_joint_plan_and_cleans_every_early_tail
                     &group_id,
                     fence,
                     ReservationUpdate {
+                        failed_parity: None,
                         strip_sequence: strip.strip_sequence,
                         action: StripReservationAction::Consume,
                         acknowledged_cursor: planned_cursor,
@@ -3185,6 +3190,7 @@ async fn conversion_reservation_allocates_joint_plan_and_cleans_every_early_tail
                     &group_id,
                     fence,
                     ReservationUpdate {
+                        failed_parity: None,
                         strip_sequence: strip.strip_sequence,
                         action: StripReservationAction::Confirm,
                         acknowledged_cursor: cursor,
@@ -3384,4 +3390,132 @@ async fn chunkdb_shared_writer_cursor_is_fenced_and_renewable() {
             .await,
         Err(LifecycleError::StateConflict)
     ));
+}
+
+#[tokio::test]
+async fn shared_writer_rpc_returns_the_remaining_finalize_window() {
+    use crowdb_protocol::chunkdb::rpc::{AdvanceChunkWriteRequest, AllocateChunkRequest};
+    use crowdb_protocol::timing::{DEFAULT_SELF_FENCE_MARGIN_MS, MAX_WRITE_CLOCK_SKEW_MS};
+
+    let cluster = KvCluster::start_pinned().await;
+    seed_hardware(&cluster.make_hardware_client()).await;
+    let _diskdb = DiskdbServer::start(&cluster).await;
+    let harness = ChunkdbHarness::start(&cluster).await;
+    let handler = LifecycleHandler::new(
+        Arc::clone(&harness.store),
+        Arc::clone(&harness.allocator),
+        harness.topology.clone(),
+    )
+    .with_metrics(Arc::clone(&harness.metrics))
+    .with_writer_liveness(Duration::from_secs(20));
+    let rpc = Arc::new(crowdb_rpc_ffi::RpcServer::new(None));
+    rpc.listen("127.0.0.1", 0).unwrap();
+    let endpoint = format!("http://127.0.0.1:{}", rpc.port());
+    let service = Arc::new(ChunkdbRpcService::new(
+        Arc::new(handler),
+        Arc::new(ChunkdbMetrics::register(&mut MetricsRegistry::new())),
+        tokio::runtime::Handle::current(),
+    ));
+    service.register_handlers(&rpc);
+    rpc.start();
+    let client = ChunkdbRpcTransport::new();
+    let request = AllocateChunkRequest {
+        chunk_type: ChunkType::S3Shared as i32,
+        writer_epoch: 7,
+        writer_lease_ms: 30_000,
+        write_granularity: 1024,
+        strip_count: 1,
+        strip_type: StripType::Mirror as i32,
+        copy_count: 2,
+        bitmap_unit_bytes: ChunkType::S3Shared.bitmap_unit_bytes(),
+        ..Default::default()
+    };
+    let allocation = client.send_allocate_chunk(&endpoint, &request).await.unwrap();
+    let maximum = 20_000 - MAX_WRITE_CLOCK_SKEW_MS - DEFAULT_SELF_FENCE_MARGIN_MS;
+    assert!((1..=maximum).contains(&allocation.writer_lease_remaining_ms));
+    let chunk = allocation.chunk.unwrap();
+    harness.wait_for_committed_blocks(2).await;
+    let before = cluster.data_group_chosen_slot();
+    let renewal = client
+        .send_advance_chunk_write(
+            &endpoint,
+            &AdvanceChunkWriteRequest {
+                chunk_id: chunk.id,
+                writer_epoch: chunk.writer_epoch,
+                expected_modify_ts: chunk.modify_ts,
+                writer_lease_ms: request.writer_lease_ms,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!((1..=allocation.writer_lease_remaining_ms).contains(&renewal.writer_lease_remaining_ms));
+    assert_eq!(renewal.chunk.unwrap(), chunk);
+    assert_eq!(cluster.data_group_chosen_slot(), before);
+    let response = client
+        .send_seal_chunk(
+            &endpoint,
+            &crowdb_protocol::chunkdb::rpc::SealChunkRequest {
+                chunk_id: chunk.id,
+                seal_bytes: 3 * 4096,
+            },
+        )
+        .await
+        .unwrap();
+    let sealed = response.chunk.unwrap();
+    assert_eq!(sealed.bitmap_unit_bytes, 4096);
+    assert_eq!(sealed.strips[0].usage_bitmap[0], 0b111);
+    assert!(sealed.strips[0].usage_bitmap[1..].iter().all(|byte| *byte == 0));
+    assert_eq!(cluster.data_group_chosen_slot() - before, 1);
+    assert_eq!(harness.store.get_chunk(&chunk.id.unwrap()).await.unwrap(), sealed);
+    assert_unknown_chunk_type_is_rejected(rpc.port()).await;
+    rpc.stop();
+}
+
+async fn assert_unknown_chunk_type_is_rejected(port: i32) {
+    use crowdb_protocol::chunkdb_fb::{
+        FBAllocateChunkRequest, FBAllocateChunkRequestArgs, FBAllocateChunkResponse, FBChunkType,
+        FBChunkdbRetCode, FBStripType,
+    };
+    use crowdb_protocol::fb::FBMsgType;
+    use crowdb_rpc_ffi::{Buffer, RpcClient, RpcServer};
+
+    let transport = RpcServer::new(None);
+    transport.start();
+    let client = RpcClient::new();
+    let connection = transport.connect("127.0.0.1", port).unwrap();
+    client.attach(&connection);
+    let mut builder = flatbuffers::FlatBufferBuilder::new();
+    let request = FBAllocateChunkRequest::create(
+        &mut builder,
+        &FBAllocateChunkRequestArgs {
+            id: 77,
+            chunk_type: FBChunkType(127),
+            strip_type: FBStripType::Mirror,
+            strip_count: 1,
+            write_granularity: 1024,
+            copy_count: 2,
+            ..Default::default()
+        },
+    );
+    builder.finish(request, None);
+    let pending = client
+        .call(
+            &transport,
+            &connection,
+            77,
+            Buffer::from_bytes(builder.finished_data()),
+            None,
+            FBMsgType::EAllocateChunkRequest.0 as u16,
+        )
+        .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(5), pending)
+        .await
+        .unwrap()
+        .unwrap();
+    let buffer = reply.control.unwrap();
+    let response = flatbuffers::root::<FBAllocateChunkResponse>(buffer.bytes()).unwrap();
+    assert_eq!(response.ret_code(), FBChunkdbRetCode::InvalidArgument);
+    assert_eq!(response.error_msg(), Some("invalid chunk_type"));
+    transport.stop();
 }

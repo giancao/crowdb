@@ -120,18 +120,15 @@ async fn chunkdb_restart_recovers_an_inflight_conversion_claim() {
     let mut configured = policy();
     configured.chunk_capacity = 32 * MIB as u64;
     configured.conversion_enabled = false;
-    let mut stack = E2eStack::start_with_chunkdb_options(
-        configured,
-        ChunkdbStartOptions {
-            conversion_enabled: true,
-            conversion_min_seal_age_secs: 5,
-            conversion_scan_interval_secs: 1,
-            conversion_max_bandwidth_mbps: 1,
-            conversion_task_lease_secs: 1,
-            ..ChunkdbStartOptions::default()
-        },
-    )
-    .await;
+    let options = ChunkdbStartOptions {
+        conversion_enabled: true,
+        conversion_min_seal_age_secs: 5,
+        conversion_scan_interval_secs: 1,
+        conversion_max_bandwidth_mbps: 1,
+        conversion_task_lease_secs: 1,
+        ..ChunkdbStartOptions::default()
+    };
+    let mut stack = E2eStack::start_with_chunkdb_options(configured, options).await;
     let mut object_groups = Vec::new();
     for value in 71_u8..87 {
         object_groups.push(write_full_small_strip(&stack.client, value).await);
@@ -147,7 +144,14 @@ async fn chunkdb_restart_recovers_an_inflight_conversion_claim() {
     }
     stack.client.shutdown_small_writes().await.unwrap();
     stack.wait_for_conversion_active().await;
-    stack.crash_and_restart_chunkdb().await;
+    // Throttle the original worker to catch a live claim. The new worker
+    // can then finish at normal speed after the same short claim expires.
+    stack
+        .crash_and_restart_chunkdb_with_options(ChunkdbStartOptions {
+            conversion_max_bandwidth_mbps: 50,
+            ..options
+        })
+        .await;
 
     let recovered = tokio::time::timeout(Duration::from_secs(12), async {
         loop {

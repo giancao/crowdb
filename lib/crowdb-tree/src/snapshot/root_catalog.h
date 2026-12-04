@@ -88,7 +88,7 @@ void encode_root_record(const RootRecord &root, std::span<uint8_t, kRootRecordBy
 bool decode_root_record(std::span<const uint8_t, kRootRecordBytes> input, RootRecord *out);
 
 // Synchronous inspection of the committed catalog: the roots of the newest
-// commit record whose catalog verifies, in ascending sequence. Recovery uses
+// valid commit record, in ascending sequence. A corrupt catalog fails inspection. Recovery uses
 // the asynchronous LocalRecoveryOperation.
 Status read_root_catalog(const PageStore &store, uint32_t iu, std::vector<RootRecord> *out,
                          CommitRecord *record = nullptr);

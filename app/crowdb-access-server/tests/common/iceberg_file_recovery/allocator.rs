@@ -75,6 +75,7 @@ impl ChunkAllocator for TestAllocator {
         self.update(|state| {
             state.chunks.insert((chunk_id.high, chunk_id.low), chunk.clone());
             Ok(AllocateChunkResponse {
+                writer_lease_remaining_ms: req.writer_lease_ms,
                 chunk: Some(chunk.clone()),
             })
         })
@@ -220,6 +221,7 @@ impl ChunkAllocator for TestAllocator {
             chunk.acknowledged_cursor = req.acknowledged_cursor;
             chunk.closed_strip_sequence = req.closed_strip_sequence;
             Ok(AdvanceChunkWriteResponse {
+                writer_lease_remaining_ms: req.writer_lease_ms,
                 chunk: Some(chunk.clone()),
             })
         })

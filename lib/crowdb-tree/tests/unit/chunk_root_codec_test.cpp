@@ -46,6 +46,7 @@ TEST(ChunkRootCodec, RoundTripKeepsRootSequenceAndWalDistinctFromPageGeneration)
     root.indexes.push_back({.first_page = 0, .last_page = 9, .frame_count = 2, .pack = test_index_pack(512)});
     ChunkMetadataBytes bytes{detail::ReservationAllocator<uint8_t>(credits.credits.reservation())};
     ASSERT_TRUE(encode_chunk_root(root, &bytes).ok());
+    EXPECT_EQ(chunk_codec::word(bytes, 1), 1U);
     ChunkRootManifest decoded(credits.credits.reservation());
     ASSERT_TRUE(decode_chunk_root(bytes, 19, 7, &decoded).ok());
     EXPECT_EQ(decoded.identity.root_generation, 7U);
@@ -66,9 +67,12 @@ TEST(ChunkRootCodec, RoundTripKeepsRootSequenceAndWalDistinctFromPageGeneration)
         auto damaged = bytes;
         damaged[kChunkRootHeaderBytes - 1] ^= 1;
         EXPECT_FALSE(chunk_root_commit_time(damaged, &commit_time));
-        chunk_codec::put(damaged, 1, chunk_codec::kRootFormat - 1);
+        damaged = bytes;
+        chunk_codec::put(damaged, 1, 6);
         chunk_codec::seal(damaged);
         EXPECT_FALSE(chunk_root_commit_time(damaged, &commit_time));
+        ChunkRootManifest wrong_format(credits.credits.reservation());
+        EXPECT_EQ(decode_chunk_root(damaged, 19, 7, &wrong_format).code(), Code::kCorruption);
         // So are the writer's epoch and the coverage, under the same rule.
         uint64_t epoch    = 0;
         uint64_t coverage = 0;

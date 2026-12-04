@@ -1,12 +1,13 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
+mod mirrors;
+
 use super::frame_views::{extract_physical_views, slice_views};
-use super::layout::mark_served_segments_corrupt;
 use super::{ChunkReader, FailedReadRange, LayoutSnapshot, PartialReadResult, ReadRangeData};
 use crate::metrics::ReadFlowMetrics;
 use crate::{ReadError, ReadResult};
-use crowdb_protocol::chunkdb::rpc::Location;
+use crowdb_protocol::chunkdb::rpc::{ChunkState, ChunkType, Location};
 use crowdb_protocol::frame::{
     is_repo_frame_type, parse_frame, parse_frame_views, ChunkLocation, FrameCodec, FrameLayout,
     FRAME_FOOTER_BYTES, MAX_FRAME_BYTES,
@@ -94,60 +95,35 @@ impl ChunkReader {
                 Some(layout) => layout,
                 None => self.query_layout(chunk_id).await?,
             };
-            let (physical, observations) = self
-                .read_chunk_range_partial(
-                    &layout.chunk,
-                    physical_range.start,
-                    physical_range.end - physical_range.start,
-                    physical_range.start,
-                )
-                .await?;
-            let decode_started = Instant::now();
-            let decoded = decode_framed_partial(
-                &physical,
-                framed,
-                selected_logical_start,
-                requested.clone(),
-                output_logical_start,
-                &self.flow_metrics,
-            );
-            self.flow_metrics
-                .frame_decode_wait_ns
-                .inc_by(u64::try_from(decode_started.elapsed().as_nanos()).unwrap_or(u64::MAX));
-            let parsed = match decoded {
-                Ok(parsed) => parsed,
-                Err(error) => {
-                    layout.invalidate();
-                    let corrupt = mark_served_segments_corrupt(observations);
-                    if corrupt.is_empty() || Instant::now() >= layout.deadline {
-                        return Err(error);
-                    }
-                    let mut chunk = (*layout.chunk).clone();
-                    if self.mark_observed_failures(&mut chunk, corrupt).await.is_err() {
-                        return Err(error);
-                    }
-                    continue;
-                }
-            };
-            if Instant::now() >= layout.deadline {
-                layout.invalidate();
-                continue;
-            }
-            if observations
-                .iter()
-                .any(|observation| !observation.failed_segments.is_empty())
+            let chunk = layout.chunk.as_ref();
+            let valid_end = if chunk.state == ChunkState::Active as i32
+                && ChunkType::try_from(chunk.chunk_type).is_ok_and(ChunkType::is_shared_object)
             {
-                layout.invalidate();
-                let mut chunk = (*layout.chunk).clone();
-                if self
-                    .mark_observed_failures(&mut chunk, observations)
-                    .await
-                    .is_err()
-                {
-                    continue;
-                }
+                u64::from(chunk.capacity) * 1024
+            } else {
+                chunk.acknowledged_cursor
+            };
+            let result = self
+                .read_checked_range(&layout, physical_range.clone(), valid_end, |physical| {
+                    let started = Instant::now();
+                    let parsed = decode_framed_partial(
+                        physical,
+                        framed,
+                        selected_logical_start,
+                        requested.clone(),
+                        output_logical_start,
+                        &self.flow_metrics,
+                    );
+                    self.flow_metrics
+                        .frame_decode_wait_ns
+                        .inc_by(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                    parsed
+                })
+                .await;
+            if !matches!(result, Err(ReadError::LayoutExpired)) {
+                return result;
             }
-            return Ok(parsed);
+            layout.invalidate();
         }
         Err(ReadError::LayoutExpired)
     }

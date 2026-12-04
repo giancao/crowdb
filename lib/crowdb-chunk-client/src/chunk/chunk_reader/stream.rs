@@ -28,6 +28,13 @@ impl ChunkReader {
         self.range_stream(locations, 0, object_length, object_length)
     }
 
+    /// Recover an unacknowledged intent using a synchronized, verified mirror.
+    pub(crate) fn read_intent_stream(&self, locations: &[Location]) -> ReadResult<ChunkReadStream> {
+        let mut reader = self.clone();
+        reader.strip_reader.sync_recovered_mirrors = true;
+        reader.read_stream(locations)
+    }
+
     /// Builds a pull-based stream for the exact logical half-open range.
     pub fn read_range_stream(
         &self,

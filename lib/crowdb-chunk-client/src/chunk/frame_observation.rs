@@ -25,6 +25,11 @@ pub const MAX_FRAME_OBSERVATION_REPLICAS: usize = 5;
 /// IO failures and short reads must not be replaced with fabricated zero bytes.
 #[async_trait]
 pub trait FrameWindowReader: Send + Sync {
+    /// First confirmed retired interval intersecting this window, clipped to its bounds.
+    fn retired_range(&self, _offset: u64, _end: u64) -> Option<std::ops::Range<u64>> {
+        None
+    }
+
     async fn read_window(&self, offset: u64, length: u32) -> crate::Result<Bytes>;
 }
 

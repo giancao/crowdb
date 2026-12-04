@@ -55,11 +55,12 @@ Status LocalCheckpointRegistry::create(std::shared_ptr<ExtentLedger> ledger, std
 
 void LocalCheckpointRegistry::publish() noexcept
 {
-    if (!current_) {
+    const auto current = pin_roots();
+    if (!current) {
         return;
     }
-    commit_sequence_  = current_->commit_seq;
-    const auto &roots = current_->roots;
+    commit_sequence_  = current->commit_seq;
+    const auto &roots = current->roots;
     if (!roots.empty()) {
         const auto &newest = *roots.back();
         generation_        = newest.pages->generation;
@@ -74,13 +75,17 @@ void LocalCheckpointRegistry::publish() noexcept
         oldest_coverage_.store(lowest, std::memory_order_release);
     }
     root_count_.store(roots.size(), std::memory_order_release);
-    // Retirement removes a prefix. A retired root with the oldest current
-    // root's directory and summaries refers to nothing else.
+    // Retirement removes a prefix; manual selection can also remove a suffix.
+    // Equal directory and summaries references protect the same storage.
     bool pinned = false;
     if (previous_ && !roots.empty()) {
         const auto &oldest = roots.front()->root;
+        const auto &newest = roots.back()->root;
+        if (!previous_->roots.empty() && previous_->roots.back()->root.snapshot_seq > newest.snapshot_seq) {
+            pinned = true;
+        }
         for (const auto &retired : previous_->roots) {
-            if (retired->root.snapshot_seq >= oldest.snapshot_seq) {
+            if (pinned || retired->root.snapshot_seq >= oldest.snapshot_seq) {
                 break;
             }
             if (retired->root.segdir_addr != oldest.segdir_addr ||
@@ -117,8 +122,7 @@ void LocalCheckpointRegistry::finish(std::shared_ptr<const LocalRootSet> candida
 {
     if (committed) {
         // The set named by the overwritten commit record is released here.
-        previous_ = std::move(current_);
-        current_  = std::move(candidate);
+        previous_ = current_.exchange(std::move(candidate), std::memory_order_acq_rel);
         publish();
         candidate_.reset();
         uncertain_.store(false, std::memory_order_release);

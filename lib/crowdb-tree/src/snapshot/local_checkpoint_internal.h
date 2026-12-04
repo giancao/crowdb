@@ -106,7 +106,7 @@ struct LocalCheckpointOperation::State : std::enable_shared_from_this<State>
     ProtectedExtent                                 reserved;
     uint64_t                                        directory_address = 0;
     uint64_t                                        directory_offset  = 0;
-    uint32_t                                        summary_pid       = 0;
+    uint64_t                                        summary_pid       = 0;
     uint64_t                                        summary_offset    = 0;
     size_t                                          segment_bytes     = 0;
     uint32_t                                        iu                = 0;

@@ -154,6 +154,55 @@ impl ChunkStore {
         self.write_reservation_ops(&chunk_id, &ops, Some(chunk)).await
     }
 
+    pub(crate) async fn admit_previously_closed_conversion(
+        &self,
+        task: &crowdb_protocol::chunk_task::ChunkTaskValue,
+    ) -> Result<()> {
+        use crate::task::{TaskStore, TaskStoreError};
+        let mut store = TaskStore::new(self.kv.clone(), self.bindings.clone());
+        if let Some((guard, domain)) = &self.scope {
+            store = store.with_scope(guard.clone(), *domain);
+        }
+        match store.write_transition(None, task).await {
+            Ok(()) => Ok(()),
+            Err(TaskStoreError::Conflict) => {
+                match store.get(&task.partition_id, task.kind, &task.task_id).await {
+                    Ok(Some(_)) => Ok(()),
+                    Ok(None) => Err(StoreError::Conflict),
+                    Err(error) => Err(StoreError::Kv(error.to_string())),
+                }
+            }
+            Err(error) => Err(StoreError::Kv(error.to_string())),
+        }
+    }
+
+    pub(crate) async fn put_chunk_and_remove_groups(
+        &self,
+        chunk: &Chunk,
+        groups: &[StripReservationGroup],
+        tasks: &[crowdb_protocol::chunk_task::ChunkTaskValue],
+    ) -> Result<()> {
+        let id = chunk
+            .id
+            .ok_or_else(|| StoreError::Serde("chunk has no id".into()))?;
+        let mut ops = vec![BatchOp::Put {
+            key: Bytes::from(chunk_key(&id)),
+            value: Bytes::from(encode_chunk(chunk)?),
+        }];
+        for group in groups {
+            let group_id = group
+                .group_id
+                .ok_or_else(|| StoreError::Serde("missing conversion group id".into()))?;
+            ops.push(BatchOp::Delete {
+                key: Bytes::from(reservation_key(&id, &group_id)),
+            });
+        }
+        for task in tasks {
+            ops.extend(crate::task::store::transition_ops(None, task));
+        }
+        self.write_reservation_ops(&id, &ops, Some(chunk)).await
+    }
+
     async fn write_reservation_ops(
         &self,
         chunk_id: &ChunkId,

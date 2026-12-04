@@ -57,8 +57,21 @@ async fn scan_prefix(
     let mut read_bytes = 0;
     while offset < config.physical_limit && scanner.stop() == FrameScanStop::Running {
         check_deadline(deadline)?;
-        let length = u32::try_from((config.physical_limit - offset).min(u64::from(window_bytes)))
-            .expect("bounded window");
+        let mut end = offset
+            .saturating_add(u64::from(window_bytes))
+            .min(config.physical_limit);
+        if let Some(hole) = reader.retired_range(offset, end) {
+            if hole.start < offset || hole.end <= hole.start || hole.end > end {
+                return Err(FrameObservationError::InvalidRequest);
+            }
+            if hole.start == offset {
+                scanner.skip_retired(hole.end)?;
+                offset = hole.end;
+                continue;
+            }
+            end = hole.start;
+        }
+        let length = u32::try_from(end - offset).expect("bounded window");
         let bytes = timeout_at(deadline, reader.read_window(offset, length))
             .await
             .map_err(|_| FrameObservationError::DeadlineExpired)?

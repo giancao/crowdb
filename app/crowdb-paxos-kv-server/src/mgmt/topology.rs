@@ -40,8 +40,12 @@ fn with_damaged_groups(mut status: StoreStatus, state: &RegistryArc) -> StoreSta
         if status.status == StatusLevel::Ok {
             status.status = StatusLevel::Degraded;
         }
+        let source = match damaged.failure {
+            crate::recovery::damaged::RecoveryFailure::Journal => "journal",
+            crate::recovery::damaged::RecoveryFailure::Tree => "Tree",
+        };
         status.messages.push(format!(
-            "group#{}: journal damaged, replica {} is not running: {}",
+            "group#{}: {source} damaged, replica {} is not running: {}",
             damaged.group_id, damaged.replica_id, damaged.reason
         ));
         status.damaged_groups.push(DamagedGroupStatus {

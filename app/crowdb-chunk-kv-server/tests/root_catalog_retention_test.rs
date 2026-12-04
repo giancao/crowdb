@@ -49,11 +49,10 @@ fn now_ms() -> u64 {
 /// An empty root manifest of the current format: only the fields the commit
 /// time reader checks are set.
 fn manifest(commit_time_ms: u64) -> Vec<u8> {
-    // A header of 240 bytes, format 5, the commit time in its last word,
-    // then the checksum.
+    // The commit time is the last word of the 240-byte header, followed by the checksum.
     let mut bytes = vec![0_u8; 244];
     bytes[..8].copy_from_slice(&0x3354_4F4F_524B_4843_u64.to_le_bytes());
-    bytes[8..16].copy_from_slice(&5_u64.to_le_bytes());
+    bytes[8..16].copy_from_slice(&1_u64.to_le_bytes());
     bytes[232..240].copy_from_slice(&commit_time_ms.to_le_bytes());
     let crc = crowdb_tree_ffi::crc32c(&bytes[..240]);
     bytes[240..].copy_from_slice(&crc.to_le_bytes());

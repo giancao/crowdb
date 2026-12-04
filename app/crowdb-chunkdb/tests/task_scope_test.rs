@@ -54,6 +54,51 @@ fn chunk(purpose: u8, owned: bool) -> ChunkId {
 }
 
 #[tokio::test]
+async fn finalize_renewal_respects_the_stored_deadline_after_restart() {
+    use crowdb_protocol::timing::{DEFAULT_SELF_FENCE_MARGIN_MS, MAX_WRITE_CLOCK_SKEW_MS};
+
+    let test = TestGroups::start().await;
+    let id = chunk(5, true);
+    let mut task = finalize(id);
+    task.eligible_at_ms = task.updated_at_ms + 20_000;
+    let original = TaskStore::new(Arc::clone(&test.kv), routes());
+    original.write_transition(None, &task).await.unwrap();
+    let restarted = TaskStore::new(Arc::clone(&test.kv), routes());
+    let early = restarted
+        .renew_finalize_chunk(&id, task.source_revision, task.updated_at_ms + 15_999, 20_000)
+        .await
+        .unwrap();
+    assert_eq!(early, task);
+    let margin = MAX_WRITE_CLOCK_SKEW_MS + DEFAULT_SELF_FENCE_MARGIN_MS;
+    let renewed_at = task.eligible_at_ms - margin - 1;
+    let renewed = restarted
+        .renew_finalize_chunk(&id, task.source_revision, renewed_at, 20_000)
+        .await
+        .unwrap();
+    assert_eq!(renewed.revision, task.revision + 1);
+    assert_eq!(renewed.eligible_at_ms, renewed_at + 20_000);
+    for now in [renewed.eligible_at_ms - margin, renewed.eligible_at_ms + 1] {
+        assert!(matches!(
+            restarted
+                .renew_finalize_chunk(&id, task.source_revision, now, 20_000)
+                .await,
+            Err(TaskStoreError::Conflict)
+        ));
+    }
+    let deadline = renewed.eligible_at_ms;
+    assert_eq!(restarted.get(&id, task.kind, &id).await.unwrap(), Some(renewed));
+    assert!(restarted
+        .scan_finalize_due(deadline - 1, 2)
+        .await
+        .unwrap()
+        .is_empty());
+    let due = restarted.scan_finalize_due(deadline, 2).await.unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].task_id, id);
+    assert_eq!(due[0].eligible_at_ms, deadline);
+}
+
+#[tokio::test]
 async fn scope_precedes_limit_and_delayed_work_does_not_hide_due_tasks() {
     let test = TestGroups::start().await;
     let bindings = routes();

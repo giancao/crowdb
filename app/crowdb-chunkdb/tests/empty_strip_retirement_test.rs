@@ -5,6 +5,8 @@
 //! the layout, and its blocks go to the cleanup task of the chunk.
 
 mod common;
+#[path = "empty_strip_retirement_test/concurrency.rs"]
+mod concurrency;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,9 +38,9 @@ struct TestRetirement {
     tasks: Arc<TaskStore>,
     manager: Arc<TaskManager>,
     executor: TaskExecutor,
-    _harness: ChunkdbHarness,
+    harness: ChunkdbHarness,
     _diskdb: DiskdbServer,
-    _cluster: KvCluster,
+    cluster: KvCluster,
 }
 
 impl TestRetirement {
@@ -79,9 +81,9 @@ impl TestRetirement {
             tasks,
             manager,
             executor,
-            _harness: harness,
+            harness,
             _diskdb: diskdb,
-            _cluster: cluster,
+            cluster,
         }
     }
 
@@ -300,4 +302,149 @@ async fn a_seal_retires_the_strips_emptied_while_the_chunk_was_active() {
     assert_eq!(sealed.capacity, 0);
     assert_eq!(sealed.cleanup_intents.len(), 1);
     assert_eq!(sealed.cleanup_intents[0].retired_segments, all);
+}
+
+#[tokio::test]
+async fn an_active_chunk_retires_only_closed_strips_and_appends_at_its_original_tail() {
+    let test = TestRetirement::start(Duration::from_millis(5)).await;
+    let chunk = test.written_chunk(3).await;
+    let id = chunk.id.unwrap();
+    assert!(!test.retire(id, STRIP_BYTES, STRIP_BYTES).await);
+    let open = test.handler.query_chunk(&id).await.unwrap();
+    assert_eq!(open.strips.len(), 3);
+    let closed = test
+        .handler
+        .advance_chunk_write(
+            &id,
+            WRITER_EPOCH,
+            open.modify_ts,
+            open.acknowledged_cursor,
+            Some(1),
+            30_000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(closed.strips.len(), 2);
+    assert_eq!(closed.strips[0].strip_sequence, 0);
+    assert_eq!(closed.strips[1], open.strips[2]);
+    assert!(!test.retire(id, 0, 3 * STRIP_BYTES).await);
+    let tail = test.handler.query_chunk(&id).await.unwrap();
+    assert_eq!(tail.strips.len(), 1);
+    assert_eq!(tail.strips[0].strip_sequence, 2);
+    let empty = test
+        .handler
+        .advance_chunk_write(
+            &id,
+            WRITER_EPOCH,
+            tail.modify_ts,
+            tail.acknowledged_cursor,
+            Some(2),
+            30_000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty.state, ChunkState::Active as i32);
+    assert!(empty.strips.is_empty());
+    assert_eq!(empty.capacity, chunk.capacity);
+    assert_eq!(empty.next_strip_sequence, 3);
+    assert_eq!(empty.acknowledged_cursor, chunk.acknowledged_cursor);
+    assert_eq!(test.harness.store.get_chunk(&id).await.unwrap(), empty);
+    let append = test
+        .handler
+        .append_chunk(&id, empty.modify_ts, 1, StripType::Mirror, 0, 0, 3, 1)
+        .await
+        .unwrap();
+    assert_eq!(append.strips.len(), 1);
+    assert_eq!(append.strips[0].chunk_offset, chunk.capacity);
+    assert_eq!(append.strips[0].strip_sequence, 3);
+    let sealed = test.seal(&empty).await;
+    assert_eq!(sealed.state, ChunkState::Deleted as i32);
+    let replayed = test.seal(&empty).await;
+    assert_eq!(replayed.state, sealed.state);
+    assert_eq!(replayed.acknowledged_cursor, sealed.acknowledged_cursor);
+    assert_eq!(replayed.sealed_ts_ms, sealed.sealed_ts_ms);
+}
+
+#[tokio::test]
+async fn restarted_cleanup_releases_an_active_retired_strip_only_after_its_window() {
+    let window = Duration::from_secs(1);
+    let test = TestRetirement::start(window).await;
+    let written = test.written_chunk(2).await;
+    let other = test.written_chunk(1).await;
+    let id = written.id.unwrap();
+    test.handler
+        .advance_chunk_write(
+            &id,
+            WRITER_EPOCH,
+            written.modify_ts,
+            written.acknowledged_cursor,
+            Some(0),
+            30_000,
+        )
+        .await
+        .unwrap();
+    assert!(!test.retire(id, 0, STRIP_BYTES).await);
+    let retired = test.handler.query_chunk(&id).await.unwrap();
+    assert_eq!(retired.cleanup_intents.len(), 1);
+    let due = retired.cleanup_intents[0].not_before_ms;
+    let fresh =
+        ChunkdbHarness::start_with_reuse_delays(&test.cluster, Duration::from_millis(1), window).await;
+    assert_eq!(fresh.handler.query_chunk(&id).await.unwrap(), retired);
+    let bindings = BindingCache::new();
+    bindings
+        .replace(default_binding_table(STORE_ID, DATA_GROUP_ID))
+        .unwrap();
+    let tasks = Arc::new(TaskStore::new(test.cluster.make_crowdb_client(), bindings));
+    let ready = tasks.scan_ready(due - 1, 16).await.unwrap();
+    assert!(ready.iter().all(|task| task.kind != TASK_KIND_CLEANUP_CHUNK));
+    let manager = Arc::new(TaskManager::new(Arc::clone(&tasks), 99, 30_000));
+    let executor = TaskExecutor::new(
+        Arc::clone(&manager),
+        1,
+        vec![Arc::new(CleanupChunkTaskHandler::new(Arc::clone(&fresh.handler)))],
+    )
+    .unwrap();
+    let run_task = |eligible_at_ms: u64| {
+        let tasks = &tasks;
+        let manager = &manager;
+        let executor = &executor;
+        async move {
+            tokio::time::sleep(Duration::from_millis(eligible_at_ms.saturating_sub(wall_ms()))).await;
+            let ready = tasks.scan_ready(wall_ms(), 16).await.unwrap();
+            let task = ready
+                .iter()
+                .find(|task| task.kind == TASK_KIND_CLEANUP_CHUNK)
+                .unwrap();
+            executor
+                .execute(manager.claim(task, wall_ms()).await.unwrap().unwrap())
+                .await
+                .unwrap();
+            tasks
+                .get(&id, TASK_KIND_CLEANUP_CHUNK, &id)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    // Before disk ownership is discovered, preserve the exact intent and retry.
+    let pending = run_task(due).await;
+    assert_eq!(pending.state, ChunkTaskState::RetryWait);
+    assert!(pending.last_error.contains("no disk-group mapping"));
+    assert_eq!(fresh.handler.query_chunk(&id).await.unwrap(), retired);
+    let other_sealed = fresh
+        .handler
+        .seal_chunk_bytes(&other.id.unwrap(), other.acknowledged_cursor)
+        .await
+        .unwrap();
+    assert_eq!(other_sealed.state, ChunkState::Sealed as i32);
+    fresh
+        .pool
+        .update_disk_id_lookup(&fresh.topology.snapshot().disk_groups());
+    let completed = run_task(pending.eligible_at_ms).await;
+    assert_eq!(completed.state, ChunkTaskState::Completed, "{completed:?}");
+    let current = fresh.handler.query_chunk(&id).await.unwrap();
+    assert!(current.cleanup_intents.is_empty());
+    assert_eq!(current.state, ChunkState::Active as i32);
+    assert_eq!(current.strips, retired.strips);
+    assert_eq!(current.capacity, written.capacity);
 }

@@ -3,6 +3,7 @@
 #pragma once
 
 #include "snapshot/local_checkpoint.h"
+#include "snapshot/local_root_request.h"
 
 namespace crowdb::tree
 {
@@ -16,6 +17,7 @@ struct LocalRecoveryLimits
     size_t max_dependency_steps    = 1024 * 1024;
     // Applied by the commits of the recovered domain.
     RootRetentionPolicy retention{};
+    LocalRootRequest   *request = nullptr;
 };
 
 struct LocalRecoveryResult
@@ -25,20 +27,17 @@ struct LocalRecoveryResult
     std::shared_ptr<LocalCheckpointRegistry> registry;
     // The roots of the recovered root catalog, oldest first.
     std::shared_ptr<const LocalRootSet> roots;
-    // Pages of the newest root that validated; this is the root to open.
+    // During manual publication these roots still belong to the on-disk catalog.
+    std::shared_ptr<LocalRootSet> superseded;
+    // Pages of the latest committed root, validated before publication.
     std::shared_ptr<const CapturedDurablePages> latest;
 };
 
-// Startup-only bootstrap of an exclusive local allocation domain. It reads
-// the newest commit record whose root catalog verifies and protects the
-// metadata and page/overflow extents of every root the catalog lists before
-// enabling allocation. Only the newest root is opened: its frames are checked
-// through bounded windows to rebuild precise overflow dependencies, and a
-// root that fails this check is dropped in favour of the next older one. The
-// other commit record's catalog and the roots only it lists stay protected
-// until the next commit overwrites that record. Raw payloads are not
-// retained. Routing/live publication construction is a separate consumer of
-// the recovered mapping.
+// Recover an exclusive local allocation domain from the highest valid commit
+// record. Its catalog and newest root must verify before the Tree can open.
+// Bounded reads of the newest root's frames rebuild its overflow dependencies.
+// Retained roots share extent protection. The previous commit's catalog and
+// its additional roots stay protected until that record is overwritten.
 class LocalRecoveryOperation
 {
     struct State;

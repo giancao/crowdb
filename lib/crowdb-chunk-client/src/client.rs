@@ -272,6 +272,11 @@ impl ChunkIoClient {
         self.reader.read_stream(locations)
     }
 
+    /// Read a write-ahead location after writer loss, synchronizing the source mirrors.
+    pub fn read_intent_stream(&self, locations: &[Location]) -> ReadResult<ChunkReadStream> {
+        self.reader.read_intent_stream(locations)
+    }
+
     /// Build a pull-based, memory-windowed stream for `[start, end)`.
     pub fn read_range_stream(
         &self,
@@ -344,7 +349,6 @@ impl ChunkIoClient {
             return Err(IoError::MemoryBudgetExhausted);
         }
         let mut writer = SharedObjectWriter::new(runtime, object_size, route, route_hash);
-        writer.require_durable_completion();
         while !writer.try_reserve_declared()? {
             writer.wait_for_route_capacity().await;
         }

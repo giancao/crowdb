@@ -279,6 +279,17 @@ pub async fn run_group_verb(cli: &Cli, verb: GroupVerb) -> ExitCode {
 
 #[derive(Subcommand, Debug)]
 pub enum ReplicaVerb {
+    /// Inspect or select a Local Tree root on exactly one replica.
+    Roots {
+        #[arg(short = 's', long)]
+        store: u64,
+        #[arg(short = 'g', long)]
+        group: u64,
+        #[arg(short = 'r', long)]
+        replica: u64,
+        #[command(subcommand)]
+        operation: RootVerb,
+    },
     /// Add a replica to a group on a node. The addition is recorded in
     /// Group 0, whose leader carries it out; the command follows it.
     Add {
@@ -336,6 +347,16 @@ const fn by_this_command(store_id: u64, group_id: u64) -> bool {
     store_id == 0 && group_id == 0
 }
 
+#[derive(Subcommand, Debug)]
+pub enum RootVerb {
+    /// List retained root sequences, applied slots and commit times.
+    List,
+    /// Validate the selected root's metadata, pages and overflow graph.
+    Check { sequence: u64 },
+    /// Publish the selected root and restart this replica from its journal.
+    SetLatest { sequence: u64 },
+}
+
 pub async fn run_replica_verb(cli: &Cli, verb: ReplicaVerb) -> ExitCode {
     match replica_verb(cli, verb).await {
         Ok(code) | Err(code) => code,
@@ -344,6 +365,12 @@ pub async fn run_replica_verb(cli: &Cli, verb: ReplicaVerb) -> ExitCode {
 
 async fn replica_verb(cli: &Cli, verb: ReplicaVerb) -> Result<ExitCode, ExitCode> {
     match verb {
+        ReplicaVerb::Roots {
+            store,
+            group,
+            replica,
+            operation,
+        } => run_roots(cli, store, group, replica, operation).await,
         ReplicaVerb::Add { store, group, node } => {
             let store_id = parse_id(&store, "store")?;
             let group_id = parse_id(&group, "group")?;
@@ -597,4 +624,54 @@ fn progress_to_stderr() -> impl Fn(ChangeStep, &str) + Send + Sync {
             eprintln!("{line}");
         }
     }
+}
+
+async fn run_roots(
+    cli: &Cli,
+    store: u64,
+    group: u64,
+    replica: u64,
+    operation: RootVerb,
+) -> Result<ExitCode, ExitCode> {
+    let ctx = authority_context(cli).await?;
+    apply_root_operation(&ctx, store, group, replica, operation)
+        .await
+        .map_err(|error| {
+            eprintln!("store {store} group {group} replica {replica}: {error}");
+            ExitCode::from(2)
+        })?;
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn apply_root_operation(
+    ctx: &OpContext,
+    store: u64,
+    group: u64,
+    replica: u64,
+    operation: RootVerb,
+) -> crowdb_console_shared::error::Result<()> {
+    let client = kv_logical::replica_root_client(ctx, store, group, replica).await?;
+    match operation {
+        RootVerb::List => {
+            let rows = client.list_local_roots(store, group, replica).await?;
+            println!("snapshot_seq\tlast_applied_slot\tcommit_time_ms");
+            for row in rows {
+                println!(
+                    "{}\t{}\t{}",
+                    row.snapshot_seq, row.last_applied_slot, row.commit_time_ms
+                );
+            }
+        }
+        RootVerb::Check { sequence } => {
+            client.check_local_root(store, group, replica, sequence).await?;
+            println!("root {sequence} is healthy");
+        }
+        RootVerb::SetLatest { sequence } => {
+            client
+                .set_latest_local_root(store, group, replica, sequence)
+                .await?;
+            println!("replica {replica} restarted from root {sequence}");
+        }
+    }
+    Ok(())
 }

@@ -26,8 +26,15 @@ use crate::store_registry::PaxosKvStoreRegistry;
 const REPLAY_ATTEMPTS: usize = 3;
 const REPLAY_INTERVAL: Duration = Duration::from_millis(500);
 
-/// A group this node hosts whose journal is damaged. The group does not run.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Why the local replica is currently out of service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryFailure {
+    Journal,
+    Tree,
+}
+
+/// A group this node hosts but cannot start.
+#[derive(Clone, Debug)]
 pub struct DamagedGroup {
     pub store_id: u64,
     pub group_id: u64,
@@ -36,6 +43,8 @@ pub struct DamagedGroup {
     /// The damaged segments and what is wrong with each.
     pub reason: String,
     pub detected_unix_ms: u64,
+    pub failure: RecoveryFailure,
+    pub(crate) medium: Option<Arc<crowdb_tree_ffi::PageStore>>,
 }
 
 /// Replay a group's journal. A replay that reports damage is run again:

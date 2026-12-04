@@ -41,6 +41,7 @@ struct FailWritesFromCall {
     inner: Arc<dyn DiskWriter>,
     calls: AtomicUsize,
     first_failed_call: usize,
+    parity_gate: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 #[async_trait]
@@ -53,20 +54,25 @@ impl DiskWriter for FailSelectedDiskWrite {
         self.inner.write(segment, unit_bytes, data).await
     }
 
-    async fn write_views_at_byte_offset(
+    async fn write_synchronized_views_until(
         &self,
         segment: &Segment,
         unit_bytes: u64,
         byte_offset: u64,
         data: Vec<Bytes>,
+        deadline: std::time::Instant,
     ) -> Result<()> {
         if self.calls.fetch_add(1, Ordering::AcqRel) + 1 == self.fail_on {
             *self.failed_disk.lock().unwrap() = segment.disk_id;
             return Err(IoError::WriteFailed("injected first replica failure".into()));
         }
         self.inner
-            .write_views_at_byte_offset(segment, unit_bytes, byte_offset, data)
+            .write_synchronized_views_until(segment, unit_bytes, byte_offset, data, deadline)
             .await
+    }
+
+    async fn fsync(&self, segment: &Segment) -> Result<()> {
+        self.inner.fsync(segment).await
     }
 
     async fn write_at_byte_offset(
@@ -95,19 +101,41 @@ impl DiskWriter for FailWritesFromCall {
         self.inner.write(segment, unit_bytes, data).await
     }
 
-    async fn write_views_at_byte_offset(
+    async fn write_synchronized_views_until(
         &self,
         segment: &Segment,
         unit_bytes: u64,
         byte_offset: u64,
         data: Vec<Bytes>,
+        deadline: std::time::Instant,
     ) -> Result<()> {
         if self.calls.fetch_add(1, Ordering::AcqRel) + 1 >= self.first_failed_call {
             return Err(IoError::WriteFailed("injected persistent disk failure".into()));
         }
         self.inner
-            .write_views_at_byte_offset(segment, unit_bytes, byte_offset, data)
+            .write_synchronized_views_until(segment, unit_bytes, byte_offset, data, deadline)
             .await
+    }
+
+    async fn write_priority_until(
+        &self,
+        segment: &Segment,
+        unit_bytes: u64,
+        byte_offset: u64,
+        data: Bytes,
+        deadline: std::time::Instant,
+    ) -> Result<()> {
+        if let Some(gate) = &self.parity_gate {
+            let _permit = gate.acquire().await;
+            return Err(IoError::WriteFailed("injected parity disk failure".into()));
+        }
+        self.inner
+            .write_priority_until(segment, unit_bytes, byte_offset, data, deadline)
+            .await
+    }
+
+    async fn fsync(&self, segment: &Segment) -> Result<()> {
+        self.inner.fsync(segment).await
     }
 
     async fn write_at_byte_offset(
@@ -140,6 +168,7 @@ fn policy() -> SmallWritePolicy {
         chunk_capacity: 2 * MIB as u64,
         object_limit: MAX_FRAME_PAYLOAD_BYTES,
         mirror_copies: 2,
+        writer_lease: Duration::from_secs(20),
         ..SmallWritePolicy::new(crowdb_protocol::chunkdb::rpc::ChunkType::S3Shared)
     }
 }

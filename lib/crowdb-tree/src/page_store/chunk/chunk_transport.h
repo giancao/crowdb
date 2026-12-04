@@ -213,28 +213,10 @@ class ChunkTransport
         completion.complete(delete_chunk(id));
     }
 
-    // Brings the chunk's persisted cursor up to `acknowledged`. `expected` is
-    // the cursor the caller last knew. A cursor that already stands at or
-    // above `acknowledged` is success, whoever moved it: a lease renewal,
-    // another advance, or the seal of the chunk. A writer whose lease on the
-    // chunk ran out is no longer its owner; what it wrote is still there, so
-    // it records that length the way any reader of an unsealed chunk may,
-    // and that is success too.
-    virtual void submit_advance_write(ChunkId id, uint64_t expected, uint64_t acknowledged,
-                                      ChunkTransportCompletion completion)
-    {
-        completion.complete(advance_write(id, expected, acknowledged));
-    }
-
     virtual void submit_seal_chunk(ChunkId id, uint64_t epoch, uint64_t acknowledged,
                                    ChunkTransportCompletion completion)
     {
         completion.complete(seal_chunk(id, epoch, acknowledged));
-    }
-
-    virtual Status advance_write(ChunkId /*unused*/, uint64_t /*unused*/, uint64_t /*unused*/)
-    {
-        return Status::not_supported();
     }
 
     virtual Status query_chunk(ChunkId /*unused*/, ChunkLayout * /*unused*/) const
@@ -327,7 +309,7 @@ class MemoryChunkTransport final : public ChunkTransport
     Status allocate_mirror_chunk(uint64_t logical_capacity, uint64_t owner_epoch, ChunkId *chunk_id,
                                  PagePurpose purpose);
     Status write_mirror(ChunkId chunk_id, uint32_t mirror_index, uint64_t offset, const uint8_t *data, size_t length);
-    Status advance_write(ChunkId chunk_id, uint64_t expected_bytes, uint64_t acknowledged_bytes) override;
+    Status advance_write(ChunkId chunk_id, uint64_t expected_bytes, uint64_t acknowledged_bytes);
     Status read_mirror(ChunkId chunk_id, uint32_t mirror_index, uint64_t offset, uint8_t *data, size_t length) const;
     Status query_chunk(ChunkId chunk_id, ChunkLayout *layout) const override;
     Status seal_chunk(ChunkId chunk_id, uint64_t owner_epoch, uint64_t acknowledged_bytes) override;

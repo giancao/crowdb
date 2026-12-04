@@ -21,7 +21,9 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <new>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -56,8 +58,7 @@ inline uint64_t monotonic_millis()
     return monotonic_nanos() / 1'000'000;
 }
 
-inline constexpr uint64_t kLivenessRenewalMs   = 12U * 60U * 1000U;
-inline constexpr uint64_t kLivenessSelfFenceMs = 13U * 60U * 1000U;
+inline constexpr uint64_t kDefaultWriterLeaseMs = 15U * 60U * 1000U;
 
 template <typename Response> const Response *verified_response(crowdb_rpc_buffer_t buffer)
 {
@@ -120,7 +121,7 @@ struct RpcChunkTransport::Impl : std::enable_shared_from_this<Impl>
     struct AsyncRead;
     struct AsyncFence;
     struct AsyncAppend;
-    struct AsyncAdvance;
+    struct Renewal;
     struct ChunkdbCall;
 
     struct Segment
@@ -147,13 +148,32 @@ struct RpcChunkTransport::Impl : std::enable_shared_from_this<Impl>
         uint64_t    modify_ts              = 0;
         uint64_t    valid_until_ms         = 0;
         uint64_t    self_fence_deadline_ms = 0;
+
+        uint64_t renew_at_ms = 0;
+
+        void apply_grant(uint64_t sent, uint64_t remaining, uint64_t requested) noexcept
+        {
+            const auto duration    = std::min(remaining, requested);
+            self_fence_deadline_ms = sent + duration;
+            renew_at_ms            = sent + (duration / 2);
+        }
+
+        [[nodiscard]] bool lease_expired() const noexcept
+        {
+            return self_fence_deadline_ms != 0 && monotonic_millis() >= self_fence_deadline_ms;
+        }
+
         // Local to the writer of an open chunk: every mirror holds the bytes
         // below it. ChunkDB's cursor in `layout` may lag behind.
         uint64_t written_bytes = 0;
         // Local to the writer of an open chunk: ChunkDB moved a strip to other
         // segments. What was written since the last cursor advance is not on
         // them, so the writer neither advances nor writes this chunk again.
-        bool               replaced = false;
+        // Only the layout geometry survives retirement of the last physical strip.
+        uint64_t           append_strip_bytes = 0;
+        uint32_t           append_unit_kb     = 0;
+        uint32_t           append_copies      = 0;
+        bool               replaced           = false;
         std::vector<Strip> strips;
 
         // The bytes a read may ask for.
@@ -188,17 +208,6 @@ struct RpcChunkTransport::Impl : std::enable_shared_from_this<Impl>
 
         // The last strip that lies wholly below `cursor`; a cursor advance
         // closes the strips up to it. No such strip gives the wire's "none".
-        [[nodiscard]] uint32_t closed_strip_sequence(uint64_t cursor) const noexcept
-        {
-            uint32_t closed = std::numeric_limits<uint32_t>::max();
-            for (const auto &strip : strips) {
-                if (strip.chunk_offset + strip.capacity > cursor) {
-                    break;
-                }
-                closed = strip.sequence;
-            }
-            return closed;
-        }
     };
 
     using RemoteChunks   = std::vector<RemoteChunk>;
@@ -211,6 +220,9 @@ struct RpcChunkTransport::Impl : std::enable_shared_from_this<Impl>
     {
         if (configured.disk_routes != nullptr) {
             disk_routes.assign(configured.disk_routes, configured.disk_routes + configured.disk_route_count);
+        }
+        if (options.writer_lease_ms == 0) {
+            options.writer_lease_ms = rpc_chunk_detail::kDefaultWriterLeaseMs;
         }
         options.disk_routes                = nullptr;
         options.disk_route_count           = 0;
@@ -286,7 +298,11 @@ struct RpcChunkTransport::Impl : std::enable_shared_from_this<Impl>
         parsed.owner_epoch = chunk->writer_epoch();
         parsed.modify_ts   = chunk->modify_ts();
         if (chunk->strips() == nullptr || chunk->strips()->empty()) {
-            if (!parsed.layout.sealed || parsed.layout.logical_capacity != 0 || parsed.layout.acknowledged_bytes != 0) {
+            const bool retired = chunk->state() == crowdb::chunkdb::proto::FBChunkState_Active &&
+                                 chunk->closed_strip_sequence() != UINT32_MAX && parsed.layout.logical_capacity != 0 &&
+                                 parsed.layout.acknowledged_bytes == parsed.layout.logical_capacity;
+            if (!retired && (!parsed.layout.sealed || parsed.layout.logical_capacity != 0 ||
+                             parsed.layout.acknowledged_bytes != 0)) {
                 return Status::corruption("ChunkDB tree chunk has no valid physical layout");
             }
             *out = std::move(parsed);
@@ -300,7 +316,11 @@ struct RpcChunkTransport::Impl : std::enable_shared_from_this<Impl>
             }
             parsed.strips.push_back(std::move(strip));
         }
-        *out = std::move(parsed);
+        const auto &first         = parsed.strips.front();
+        parsed.append_strip_bytes = first.capacity;
+        parsed.append_unit_kb     = first.unit_kb;
+        parsed.append_copies      = static_cast<uint32_t>(first.mirrors.size());
+        *out                      = std::move(parsed);
         return Status::Ok();
     }
 
@@ -332,7 +352,9 @@ struct RpcChunkTransport::Impl : std::enable_shared_from_this<Impl>
 
     void cache(RemoteChunk chunk) const
     {
-        auto current = chunks.load(std::memory_order_acquire);
+        const auto grant_deadline = chunk.self_fence_deadline_ms;
+        const auto renew_at       = chunk.renew_at_ms;
+        auto       current        = chunks.load(std::memory_order_acquire);
         for (;;) {
             auto next =
                 current == nullptr ? std::make_shared<RemoteChunks>() : std::make_shared<RemoteChunks>(*current);
@@ -347,13 +369,20 @@ struct RpcChunkTransport::Impl : std::enable_shared_from_this<Impl>
                 if (chunk.modify_ts < found->modify_ts) {
                     return;
                 }
-                if (chunk.self_fence_deadline_ms == 0) {
-                    chunk.self_fence_deadline_ms = found->self_fence_deadline_ms;
-                }
+                // Recheck on each CAS attempt. A reply in flight when the
+                // writer gave up must never restore local write authority.
+                const bool keep_grant        = grant_deadline == 0 || found->lease_expired();
+                chunk.self_fence_deadline_ms = keep_grant ? found->self_fence_deadline_ms : grant_deadline;
+                chunk.renew_at_ms            = keep_grant ? found->renew_at_ms : renew_at;
                 // A record ChunkDB returned for a mutation carries neither a
                 // layout validity nor what this writer wrote.
                 if (chunk.valid_until_ms == 0) {
                     chunk.valid_until_ms = found->valid_until_ms;
+                }
+                if (chunk.strips.empty() && !chunk.layout.sealed && chunk.owner_epoch == found->owner_epoch) {
+                    chunk.append_strip_bytes = found->append_strip_bytes;
+                    chunk.append_unit_kb     = found->append_unit_kb;
+                    chunk.append_copies      = found->append_copies;
                 }
                 chunk.written_bytes = std::max(chunk.written_bytes, found->written_bytes);
                 chunk.replaced      = found->replaced || (found->self_fence_deadline_ms != 0 && !found->layout.sealed &&
@@ -361,8 +390,8 @@ struct RpcChunkTransport::Impl : std::enable_shared_from_this<Impl>
                 *found              = chunk;
             }
             if (chunks.compare_exchange_weak(current, next, std::memory_order_release, std::memory_order_acquire)) {
-                if (chunk.self_fence_deadline_ms != 0 && !chunk.layout.sealed) {
-                    start_liveness(chunk.layout.chunk_id);
+                if (grant_deadline != 0 && !chunk.layout.sealed && !chunk.lease_expired()) {
+                    start_liveness(chunk.layout.chunk_id, chunk.renew_at_ms);
                 }
                 return;
             }
@@ -411,6 +440,10 @@ struct RpcChunkTransport::Impl : std::enable_shared_from_this<Impl>
                                       [id](const RemoteChunk &item) { return item.layout.chunk_id == id; });
             if (found == next->end() || found->layout.sealed || found->self_fence_deadline_ms == 0) {
                 break;
+            }
+            if (version < found->modify_ts) {
+                *capacity = found->layout.logical_capacity;
+                return Status::Ok();
             }
             for (const auto &strip : added) {
                 // A newer record that already lists the strip may have arrived first.
@@ -507,7 +540,7 @@ struct RpcChunkTransport::Impl : std::enable_shared_from_this<Impl>
         }
     }
 
-    void                start_liveness(ChunkId chunk = {}) const noexcept;
+    void                start_liveness(ChunkId chunk, uint64_t due_ms) const noexcept;
     void                stop_liveness() noexcept;
     void                renew_due_liveness() const;
     void                renew_liveness(ChunkId id) const;
@@ -538,16 +571,25 @@ struct RpcChunkTransport::Impl : std::enable_shared_from_this<Impl>
     void submit_query_remote(ChunkId chunk, const std::shared_ptr<AllocationBudget> &metadata, RemoteComplete complete,
                              std::function<bool()> stopped = {}) const;
 
-    RpcChunkRouteResolver                       chunkdb_routes;
-    RpcChunkRouteResolver                       disk_resolver;
-    ct_chunk_rpc_transport_options              options;
-    std::vector<ct_chunk_rpc_disk_route>        disk_routes;
-    inline static std::atomic<uint64_t>         request_ids{1};
-    mutable AtomicSharedPtr<const RemoteChunks> chunks;
-    mutable std::atomic<bool>                   liveness_stopped{false};
-    mutable std::atomic<uint8_t>                timer_route_state{0};
-    mutable std::optional<RpcChunkRouteLease>   timer_route;
-    mutable std::atomic<uint64_t>               liveness_timer{0};
+    RpcChunkRouteResolver                           chunkdb_routes;
+    RpcChunkRouteResolver                           disk_resolver;
+    ct_chunk_rpc_transport_options                  options;
+    std::vector<ct_chunk_rpc_disk_route>            disk_routes;
+    inline static std::atomic<uint64_t>             request_ids{1};
+    mutable AtomicSharedPtr<const RemoteChunks>     chunks;
+    mutable std::mutex                              renewal_mutex;
+    mutable std::set<std::pair<uint64_t, uint64_t>> pending_renewals;
+    mutable std::atomic<bool>                       liveness_stopped{false};
+    mutable std::optional<RpcChunkRouteLease>       timer_route;
+
+    struct Wake
+    {
+        std::shared_ptr<const Impl> owner;
+        uint64_t                    due_ms;
+    };
+
+    mutable Wake    *scheduled_wake = nullptr;
+    mutable uint64_t liveness_timer = 0;
 };
 
 } // namespace crowdb::tree::detail

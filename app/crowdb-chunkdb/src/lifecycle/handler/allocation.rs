@@ -127,7 +127,14 @@ impl LifecycleHandler {
             bitmap_unit_bytes,
         };
         self.create_chunk_with_liveness_task(&chunk).await?;
-        self.liveness_renewed_at.insert(id, now_ms);
+        let eligible_at = now_ms.saturating_add(self.writer_liveness_ms);
+        self.liveness_windows.insert(
+            id,
+            (
+                crate::lifecycle::writer_renew_at_ms(now_ms, eligible_at),
+                eligible_at,
+            ),
+        );
         self.admit_placement_repairs(&chunk);
         self.commit_strip_segments_background(chunk.strips.clone());
 

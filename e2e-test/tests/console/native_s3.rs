@@ -1,11 +1,9 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-use std::time::Duration;
-
 use super::native_context::TestNativeContext;
 use crowdb_protocol::chunk_bitmap::BITMAP_UNIT_BYTES;
-use crowdb_protocol::chunkdb::rpc::{Chunk, ChunkType};
+use crowdb_protocol::chunkdb::rpc::{Chunk, ChunkState, ChunkType};
 use serde_json::Value;
 
 async fn call(context: &TestNativeContext, method: &str, path: &str, body: Value) -> Value {
@@ -184,30 +182,19 @@ pub(super) async fn assert_native_locations(app: &TestNativeContext) {
     let offset = location["offset"].as_str().unwrap().parse::<u64>().unwrap();
     let unit = u64::from(BITMAP_UNIT_BYTES);
     assert_eq!(offset % unit, 0);
-    // The writer confirms the cursor after it returns the location, so the
-    // unit becomes valid in the chunk record shortly after the PUT.
-    let shared = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let chunk = query_chunk(&chunkdb, location).await;
-            if chunk.acknowledged_cursor > offset {
-                break chunk;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("the shared chunk confirms the small object");
+    assert_eq!(s3_request(app, "GET", &object, vec![]).await, b"replacement");
+    let shared = query_chunk(&chunkdb, location).await;
     assert_eq!(shared.chunk_type, ChunkType::S3Shared as i32);
+    assert_eq!(shared.state, ChunkState::Active as i32);
     assert_eq!(shared.bitmap_unit_bytes, BITMAP_UNIT_BYTES);
-    let mut strip_start = 0;
-    let marked = shared.strips.iter().any(|strip| {
-        let strip_bytes = u64::from(strip.capacity) * 1024;
-        let inside = (strip_start..strip_start + strip_bytes).contains(&offset);
-        let bit = usize::try_from(offset.saturating_sub(strip_start) / unit).unwrap();
-        strip_start += strip_bytes;
-        inside && strip.usage_bitmap[bit / 8] >> (bit % 8) & 1 == 1
-    });
-    assert!(marked, "the unit of the small object is valid in its strip");
+    assert!(shared.acknowledged_cursor <= offset);
+    let allocated_bytes: u64 = shared
+        .strips
+        .iter()
+        .map(|strip| u64::from(strip.capacity) * 1024)
+        .sum();
+    let length = location["length"].as_str().unwrap().parse::<u64>().unwrap();
+    assert!(length > 0 && offset + length <= allocated_bytes);
 }
 
 async fn query_chunk(chunkdb: &crowdb_chunkdb_client::ChunkdbClient, location: &Value) -> Chunk {

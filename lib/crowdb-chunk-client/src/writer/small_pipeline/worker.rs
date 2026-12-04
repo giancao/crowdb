@@ -8,8 +8,6 @@ use super::{
 
 impl PipelineWorker {
     pub(super) async fn run(mut self) -> Result<()> {
-        let mut liveness = tokio::time::interval(self.runtime.policy.writer_lease / 2);
-        liveness.tick().await;
         loop {
             if self.retire.load(Ordering::Acquire) {
                 self.receiver.close();
@@ -19,19 +17,24 @@ impl PipelineWorker {
             } else if self.retire.load(Ordering::Acquire) {
                 (self.receiver.recv().await, true)
             } else {
+                let next_renewal = std::iter::once(&self.chunk)
+                    .chain(self.ready_replacement.iter())
+                    .filter(|c| !c.lease_lost)
+                    .map(|c| c.lease.renew_at)
+                    .min();
                 let object = tokio::select! {
                     object = self.receiver.recv() => object,
                     () = self.wake.notified() => {
                         self.receiver.close();
                         self.receiver.recv().await
                     },
-                    _ = liveness.tick() => {
-                        if let Err(error) = self.renew_idle_chunks().await {
-                            self.receiver.close();
-                            self.fail_remaining(&error.to_string()).await;
-                            let _ = self.finish_chunks().await;
-                            return Err(error);
+                    () = async {
+                        match next_renewal {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending().await,
                         }
+                    } => {
+                        self.renew_idle_chunks().await?;
                         continue;
                     },
                 };
@@ -61,6 +64,10 @@ impl PipelineWorker {
                 .last_active_ms
                 .store(self.runtime.now_ms(), Ordering::Relaxed);
             if let Err(error) = result {
+                if matches!(error, IoError::WriterLeaseExpired) {
+                    self.chunk.lease_lost = true;
+                    continue;
+                }
                 if matches!(error, IoError::SourceRead(_)) {
                     let replacement = self.take_replacement().await?;
                     self.chunk.finish().await?;
@@ -71,6 +78,15 @@ impl PipelineWorker {
                 self.fail_remaining(&error.to_string()).await;
                 let _ = self.finish_chunks().await;
                 return Err(error);
+            }
+            // Write completion has already returned the synchronized mirror locations.
+            // Finish an exhausted conversion even when no next object arrives.
+            if self.chunk.flush_pending_conversion().await.is_err() {
+                continue;
+            }
+            if self.chunk.seal_after_batch {
+                self.chunk.finish().await?;
+                self.chunk = self.take_replacement().await?;
             }
             self.prepare_replacement();
         }
@@ -119,11 +135,20 @@ impl PipelineWorker {
     }
 
     async fn ensure_object_fits(&mut self, object_len: usize) -> Result<()> {
-        if self.chunk.remaining_in_chunk() < object_len as u64 {
-            let replacement = self.take_replacement().await?;
-            self.chunk.finish().await?;
-            self.chunk = replacement;
+        if self.chunk.maintain_lease().await.is_ok() && self.chunk.remaining_in_chunk() >= object_len as u64 {
+            let result = self.chunk.ensure_strip().await;
+            if !self.chunk.lease.expired() {
+                return result;
+            }
         }
+        self.chunk.finish().await?;
+        let mut replacement = self.take_replacement().await?;
+        if replacement.maintain_lease().await.is_err() {
+            replacement.finish().await?;
+            replacement =
+                OwnedChunk::allocate(&self.runtime, Arc::clone(&self.route.conversion_active), true).await?;
+        }
+        self.chunk = replacement;
         self.chunk.ensure_strip().await?;
         Ok(())
     }
@@ -141,7 +166,7 @@ impl PipelineWorker {
             let runtime = Arc::clone(&self.runtime);
             let conversion = Arc::clone(&self.route.conversion_active);
             self.replacement = Some(tokio::spawn(async move {
-                OwnedChunk::allocate(&runtime, conversion).await
+                OwnedChunk::allocate(&runtime, conversion, false).await
             }));
         }
     }
@@ -155,7 +180,7 @@ impl PipelineWorker {
                 .await
                 .map_err(|error| IoError::AllocationFailed(error.to_string()))?
         } else {
-            OwnedChunk::allocate(&self.runtime, Arc::clone(&self.route.conversion_active)).await
+            OwnedChunk::allocate(&self.runtime, Arc::clone(&self.route.conversion_active), true).await
         }
     }
 
@@ -173,7 +198,7 @@ impl PipelineWorker {
     }
 
     async fn renew_idle_chunks(&mut self) -> Result<()> {
-        self.chunk.renew_liveness().await?;
+        let _ = self.chunk.maintain_lease().await;
         if self
             .replacement
             .as_ref()
@@ -182,7 +207,7 @@ impl PipelineWorker {
             self.ready_replacement = Some(self.take_replacement().await?);
         }
         if let Some(chunk) = &mut self.ready_replacement {
-            chunk.renew_liveness().await?;
+            let _ = chunk.maintain_lease().await;
         }
         Ok(())
     }

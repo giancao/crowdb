@@ -138,14 +138,13 @@ TEST(SnapshotMetadataCodec, RootCatalogListsRootsBehindTheCommitRecord)
     EXPECT_EQ(roots[0].snapshot_seq, 1U);
     EXPECT_EQ(roots[1].last_applied_slot, 20U);
     EXPECT_EQ(roots[1].commit_time_ms, 2000U);
-    // A catalog that does not verify falls back to the other commit record.
+    // The newest commit names this catalog. Inspection must report its corruption.
     uint8_t byte = 0;
     ASSERT_TRUE(store.read_at(12288 + crowdb::protocol::kFrameHeaderBytes + 12, &byte, 1).ok());
     byte ^= 1;
     ASSERT_TRUE(store.write_at(12288 + crowdb::protocol::kFrameHeaderBytes + 12, &byte, 1).ok());
-    ASSERT_TRUE(read_root_catalog(store, 4096, &roots, &record).ok());
-    ASSERT_EQ(roots.size(), 1U);
-    EXPECT_EQ(record.commit_seq, 1U);
+    EXPECT_EQ(read_root_catalog(store, 4096, &roots, &record).code(), Code::kCorruption);
+    EXPECT_TRUE(roots.empty());
     // Commit records without any valid catalog are corruption, not an empty store.
     ASSERT_TRUE(store.read_at(8192 + crowdb::protocol::kFrameHeaderBytes + 12, &byte, 1).ok());
     byte ^= 1;

@@ -152,11 +152,6 @@ class TestFixedTransport final : public ChunkTransport
         return fail_write ? Status::unavailable() : memory.write_mirror(id, mirror, offset, data, length);
     }
 
-    Status advance_write(ChunkId id, uint64_t expected, uint64_t bytes) override
-    {
-        return memory.advance_write(id, expected, bytes);
-    }
-
     Status read_mirror(ChunkId id, uint32_t mirror, uint64_t offset, uint8_t *data, size_t length) const
     {
         return memory.read_mirror(id, mirror, offset, data, length);

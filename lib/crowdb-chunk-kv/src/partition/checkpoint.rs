@@ -6,8 +6,7 @@
 use std::sync::atomic::Ordering;
 
 use super::{
-    read_state_error, Checkpoint, CheckpointReclaim, ChunkKvError, Partition, PartitionLifecycle, Result,
-    TransitionId,
+    read_state_error, Checkpoint, ChunkKvError, Partition, PartitionLifecycle, Result, TransitionId,
 };
 
 impl Partition {
@@ -112,45 +111,6 @@ impl Partition {
             ));
         }
         self.journal.trim_prefix(checkpoint.replay_offset).await
-    }
-
-    /// Advances both durable retention watermarks after the caller has
-    /// published this exact checkpoint, then reclaims unreferenced chunk
-    /// objects left by interrupted page-store work.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for stale authority, a mismatched checkpoint, or a
-    /// journal/tree maintenance failure.
-    pub async fn reclaim_published_checkpoint(
-        &self,
-        ownership_epoch: u64,
-        checkpoint: &Checkpoint,
-    ) -> Result<CheckpointReclaim> {
-        let _maintenance = self.split_transition.lock().await;
-        self.ensure_reclaim_allowed(ownership_epoch)?;
-        self.reclaim_checkpoint(checkpoint).await
-    }
-
-    pub(super) async fn reclaim_checkpoint(&self, checkpoint: &Checkpoint) -> Result<CheckpointReclaim> {
-        let journal_bytes = self.trim_checkpoint(checkpoint).await?;
-        let metadata_records = self
-            .journal
-            .reclaim_metadata_before(
-                checkpoint.stream_generation,
-                self.config.metadata_reclaim_records_per_pass,
-            )
-            .await?;
-        let tree_bytes = self
-            .tree
-            .reclaim_before(checkpoint.root_manifest_generation)
-            .await?;
-        self.metrics.reclaim(journal_bytes, metadata_records, tree_bytes);
-        Ok(CheckpointReclaim {
-            journal_bytes,
-            metadata_records,
-            tree_bytes,
-        })
     }
 
     /// Publishes and pins one exact source checkpoint in the same maintenance turn.

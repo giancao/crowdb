@@ -94,9 +94,8 @@ TEST(CrashRecovery, FaultInjectedWriteFailureLeavesPreviousGenerationIntact)
     }
 }
 
-// A committed root whose mapping segment image fails CRC is dropped: reopen
-// falls back to the next older retained root and reports its lower coverage.
-TEST(CrashRecovery, CorruptSegmentImageOfTheNewestRootFallsBackToTheOlderRoot)
+// A valid commit record is authoritative even when an older root is healthy.
+TEST(CrashRecovery, CorruptSegmentImageOfTheNewestRootFailsOpen)
 {
     PageMemStore store(1);
     Config       options;
@@ -109,7 +108,6 @@ TEST(CrashRecovery, CorruptSegmentImageOfTheNewestRootFallsBackToTheOlderRoot)
     ASSERT_TRUE(tree->flush_with_persistent().ok());
     ASSERT_TRUE(tree->put(make_key(0), "second").ok());
     ASSERT_TRUE(tree->flush_with_persistent().ok());
-    const auto                        newest_coverage = tree->durable_coverage();
     std::vector<snapshot::RootRecord> roots;
     ASSERT_TRUE(snapshot::read_root_catalog(store, store.iu_size(), &roots).ok());
     ASSERT_EQ(roots.size(), 2U);
@@ -124,15 +122,10 @@ TEST(CrashRecovery, CorruptSegmentImageOfTheNewestRootFallsBackToTheOlderRoot)
     tree.reset();
     std::vector<uint8_t> zeros(damaged.image_len, 0);
     ASSERT_TRUE(store.write_at(damaged.image_addr, zeros.data(), zeros.size()).ok());
-    const auto status = Crowdbtree::open(options, &tree);
-    ASSERT_TRUE(status.ok()) << status.to_string();
-    EXPECT_EQ(tree->durable_coverage(), roots.front().last_applied_slot);
-    EXPECT_LT(tree->durable_coverage(), newest_coverage);
-    EXPECT_EQ(tree->oldest_retained_coverage(), roots.front().last_applied_slot);
-    std::string value;
-    uint64_t    slot = 0;
-    ASSERT_TRUE(tree->get(Slice(make_key(0)), &slot, &value));
-    EXPECT_EQ(value, "first");
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        EXPECT_EQ(Crowdbtree::open(options, &tree).code(), Code::kCorruption);
+        EXPECT_FALSE(tree);
+    }
 }
 
 // ckpt1 (large overflow values + compression) commits; a second snapshot then

@@ -43,11 +43,6 @@ struct TestAppendStack
     {
         return await_chunk_rpc<&RpcChunkTransport::submit_append_strips>(*transport, id, bytes);
     }
-
-    Status advance(uint64_t expected, uint64_t cursor)
-    {
-        return await_chunk_rpc<&RpcChunkTransport::submit_advance_write>(*transport, id, expected, cursor);
-    }
 };
 
 TEST(RpcChunkAppend, NewStripsRepeatTheChunkGeometryAndTheGrownRecordIsCached)
@@ -63,10 +58,10 @@ TEST(RpcChunkAppend, NewStripsRepeatTheChunkGeometryAndTheGrownRecordIsCached)
     // A strip of this chunk is one allocation unit.
     EXPECT_EQ(stack.service().append_strip_size.load(), 1U);
 
-    // The writer goes on from the record the append returned: the advance
-    // carries its version and reaches into the new strips without a query.
-    ASSERT_TRUE(stack.advance(0, kStrip + 4096).ok());
-    EXPECT_EQ(stack.service().advance_modify_ts.load(), 4U);
+    ASSERT_TRUE(stack.transport->record_written(stack.id, kStrip + 4096).ok());
+    ASSERT_TRUE(stack.append(1).ok());
+    EXPECT_EQ(stack.service().append_modify_ts.load(), 4U);
+    EXPECT_EQ(stack.service().advances.load(), 0U);
     EXPECT_EQ(stack.service().queries.load(), queries);
 }
 
@@ -100,24 +95,11 @@ TEST(RpcChunkAppend, OnlyAnOpenChunkOfThisWriterGrows)
                                                                         ChunkId(0x0200'0000'0000'0042ULL, 102), 1)
                   .code(),
               Code::kUnavailable);
-    ASSERT_TRUE(stack.advance(0, 4096).ok());
+    ASSERT_TRUE(stack.transport->record_written(stack.id, 4096).ok());
     ASSERT_TRUE(await_chunk_rpc<&RpcChunkTransport::submit_seal_chunk>(*stack.transport, stack.id, 17, 4096).ok());
     EXPECT_EQ(stack.append(1).code(), Code::kUnavailable);
     EXPECT_EQ(stack.service().appends.load(), 0U);
 }
 
-TEST(RpcChunkAppend, ACursorAdvanceClosesTheStripsThatLieWhollyBelowIt)
-{
-    TestAppendStack stack;
-    ASSERT_TRUE(stack.append(2 * kStrip).ok());
-    constexpr uint32_t kNone = UINT32_MAX;
-    // Inside the first strip nothing is closed yet.
-    ASSERT_TRUE(stack.advance(0, 4096).ok());
-    EXPECT_EQ(stack.service().advance_closed.load(), kNone);
-    ASSERT_TRUE(stack.advance(4096, kStrip).ok());
-    EXPECT_EQ(stack.service().advance_closed.load(), 0U);
-    ASSERT_TRUE(stack.advance(kStrip, (2 * kStrip) + 4096).ok());
-    EXPECT_EQ(stack.service().advance_closed.load(), 1U);
-}
 } // namespace
 } // namespace crowdb::tree::detail

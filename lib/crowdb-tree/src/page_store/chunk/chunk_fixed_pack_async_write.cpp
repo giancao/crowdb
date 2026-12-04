@@ -23,12 +23,10 @@ template <class State> auto fixed_pack_write_flow(State *state)
     return exec::sequence(CallbackSender(state, &State::prepare_registry), CallbackSender(state, &State::reserve),
                           CallbackSender(state, &State::allocate), CallbackSender(state, &State::fence),
                           CallbackSender(state, &State::mark_writing), std::move(mirrors),
-                          CallbackSender(state, &State::advance), CallbackSender(state, &State::seal),
-                          CallbackSender(state, &State::reloadable));
+                          CallbackSender(state, &State::seal), CallbackSender(state, &State::reloadable));
 }
 
-// An append neither advances the cursor nor seals: both persist the chunk
-// record, so they are done once for many batches.
+// Keep the open writer's completed boundary in memory until seal.
 template <class State> auto fixed_pack_append_flow(State *state)
 {
     auto mirrors = stdexec::when_all(CallbackSender(state, &State::template write_mirror<0>),

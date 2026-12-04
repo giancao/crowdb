@@ -38,7 +38,7 @@ max_write_request_age_ms = 30_000
 # Paxos KV store containing the range catalog and durable root metadata.
 metadata_store_id = 1
 # Stream ownership lease in milliseconds.
-stream_writer_lease_ms = 30_000
+stream_writer_lease_ms = 900_000
 # Replica count for both WAL streams and Tree chunks (1..5).
 stream_mirror_copies = 2
 # Tree and WAL allocation capacities, each in 1..256 MiB.
@@ -236,7 +236,7 @@ buffer_pool_bytes = 67_108_864
 # remains inline with the default frame size.
 max_inline_value = 0
 # LZ4 trades CPU for storage bandwidth/space. Keep compression fixed in comparisons.
-compression_lz4 = false
+compression_lz4 = true
 # Local block allocation/reclamation unit; ignored by file/mem-block and injected Chunk storage.
 block_size = 67_108_864
 # 0 = backend default: block 4 KiB, mem-block 1 byte, Chunk 4 KiB. A nonzero value

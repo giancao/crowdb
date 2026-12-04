@@ -199,7 +199,7 @@ TEST(LocalRecovery, SegmentGenerationIsIndependentOfTheRootSequence)
     }
 }
 
-TEST(LocalRecovery, CorruptDirectoryOrSegmentDropsThatRootAndOpensTheNewestValidOne)
+TEST(LocalRecovery, CorruptDirectoryOrSegmentFailsOpenOnlyWhenTheCurrentRootDependsOnIt)
 {
     for (const bool older : {false, true}) {
         for (const bool segment : {false, true}) {
@@ -217,16 +217,20 @@ TEST(LocalRecovery, CorruptDirectoryOrSegmentDropsThatRootAndOpensTheNewestValid
             ASSERT_TRUE(test.store->device->read_at(address, bytes.data(), bytes.size()).ok());
             bytes[0] ^= 1;
             ASSERT_TRUE(test.store->device->write_at(address, bytes.data(), bytes.size()).ok());
+            if (!older) {
+                expect_corruption(test);
+                continue;
+            }
             const auto status = recover(test);
             ASSERT_TRUE(status.ok()) << status.to_string();
             const auto &result = test.operation->result();
             ASSERT_EQ(result.roots->roots.size(), 1U);
-            EXPECT_EQ(result.roots->roots[0]->root.snapshot_seq, older ? 2U : 1U);
+            EXPECT_EQ(result.roots->roots[0]->root.snapshot_seq, 2U);
             EXPECT_EQ(result.latest, result.roots->roots[0]->pages);
-            EXPECT_EQ(result.registry->snapshot_sequence(), older ? 2U : 1U);
+            EXPECT_EQ(result.registry->snapshot_sequence(), 2U);
             // The next commit still takes a sequence above the dropped root's.
             EXPECT_EQ(result.roots->commit_seq, 2U);
-            test.original.expect_read(older ? "second" : "first");
+            test.original.expect_read("second");
         }
     }
 }

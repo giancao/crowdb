@@ -319,8 +319,8 @@ pub trait KVEngine: Send + Sync {
     }
 
     /// Lowest slot from which a reopened engine may need the WAL replayed:
-    /// the lowest coverage among the persistent roots it retains. Reopening
-    /// may fall back to any retained root, so WAL reclamation stays at or
+    /// the lowest coverage among the persistent roots it retains. Manual recovery
+    /// may select a retained root, so WAL reclamation stays at or
     /// below this slot. `None` when the engine retains no root other than its
     /// durable snapshot.
     fn oldest_retained_coverage(&self) -> Option<u64> {

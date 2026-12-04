@@ -213,20 +213,19 @@ Status read_root_catalog(const PageStore &store, uint32_t iu, std::vector<RootRe
             records.push_back(decoded);
         }
     }
-    std::ranges::sort(records, std::greater{}, &CommitRecord::commit_seq);
-    for (const auto &candidate : records) {
-        Status status;
-        if (read_catalog(store, iu, candidate, out, &status)) {
-            if (record != nullptr) {
-                *record = candidate;
-            }
-            return Status::Ok();
-        }
-        if (!status.ok()) {
-            return status;
-        }
+    if (records.empty()) {
+        return Status::Ok();
     }
-    return records.empty() ? Status::Ok() : Status::corruption("no commit record has a valid root catalog");
+    const auto &latest = *std::ranges::max_element(records, {}, &CommitRecord::commit_seq);
+    Status      status;
+    if (!read_catalog(store, iu, latest, out, &status)) {
+        out->clear();
+        return status.ok() ? Status::corruption("invalid committed root catalog") : status;
+    }
+    if (record != nullptr) {
+        *record = latest;
+    }
+    return Status::Ok();
 }
 
 } // namespace crowdb::tree::snapshot

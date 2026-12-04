@@ -616,7 +616,7 @@ impl ChunkdbRpcService {
                 req_id,
                 create_nano,
                 msg_type,
-                result,
+                result.map(|chunk| (chunk, 0)),
                 false,
             );
         });
@@ -715,7 +715,10 @@ impl ChunkdbRpcService {
                 req_id,
                 create_nano,
                 msg_type,
-                result,
+                result.map(|chunk| {
+                    let deadline = handler.allocation_grant_deadline(&chunk);
+                    (chunk, deadline.saturating_sub(unix_time_ms()))
+                }),
                 true,
             );
         });
@@ -766,7 +769,7 @@ impl ChunkdbRpcService {
             let closed_sequence =
                 (fb_req.closed_strip_sequence() != u32::MAX).then(|| fb_req.closed_strip_sequence());
             let result = handler
-                .advance_chunk_write(
+                .advance_chunk_write_with_grant(
                     &chunk_id,
                     fb_req.writer_epoch(),
                     fb_req.expected_modify_ts(),
@@ -784,7 +787,7 @@ impl ChunkdbRpcService {
                 req_id,
                 create_nano,
                 msg_type,
-                result,
+                result.map(|(chunk, deadline)| (chunk, deadline.saturating_sub(unix_time_ms()))),
                 false,
             );
         });
@@ -846,7 +849,7 @@ impl ChunkdbRpcService {
                 req_id,
                 create_nano,
                 msg_type,
-                result,
+                result.map(|chunk| (chunk, 0)),
                 false,
             );
         });
@@ -989,7 +992,7 @@ impl ChunkdbRpcService {
                 req_id,
                 create_nano,
                 msg_type,
-                result,
+                result.map(|chunk| (chunk, 0)),
                 false,
             );
         });
@@ -1052,7 +1055,7 @@ impl ChunkdbRpcService {
                 req_id,
                 create_nano,
                 msg_type,
-                result,
+                result.map(|chunk| (chunk, 0)),
                 false,
             );
         });

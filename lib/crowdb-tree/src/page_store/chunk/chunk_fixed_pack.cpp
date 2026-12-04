@@ -144,10 +144,6 @@ try {
             return status;
         }
     }
-    status = transport_->advance_write(fixed, 0, framed->bytes.size());
-    if (!status.ok()) {
-        return status;
-    }
     status = transport_->seal_chunk(fixed, epoch_, framed->bytes.size());
     if (!status.ok()) {
         return status;

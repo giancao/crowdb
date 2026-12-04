@@ -371,3 +371,118 @@ async fn range_delete_fails_for_chunks_without_a_bitmap_and_works_for_tree_chunk
         assert_eq!(cleared.strips[0].usage_bitmap[0], 0b0000_1001, "{chunk_type:?}");
     }
 }
+
+#[tokio::test]
+async fn a_malformed_stored_bitmap_cannot_authorize_retirement() {
+    let cluster = KvCluster::start_pinned().await;
+    seed_hardware(&cluster.make_hardware_client()).await;
+    let _diskdb = DiskdbServer::start(&cluster).await;
+    let harness = ChunkdbHarness::start(&cluster).await;
+    let mut chunk = harness
+        .handler
+        .allocate_chunk(
+            None,
+            UNIT_SIZE_BYTES / 1024,
+            1,
+            StripType::Mirror,
+            0,
+            0,
+            3,
+            ChunkType::DatasetShared,
+            17,
+            30_000,
+        )
+        .await
+        .unwrap();
+    let id = chunk.id.unwrap();
+    chunk.strips[0].usage_bitmap = vec![1];
+    chunk.acknowledged_cursor = 4096;
+    chunk.modify_ts += 1;
+    harness.store.put_chunk(&chunk).await.unwrap();
+    let restarted = ChunkdbHarness::start(&cluster).await;
+    assert!(matches!(
+        restarted.handler.delete_chunk_range(&range(id, 0, 4096)).await,
+        Err(LifecycleError::InvalidRequest(_))
+    ));
+    assert_eq!(restarted.store.get_chunk(&id).await.unwrap(), chunk);
+}
+
+#[tokio::test]
+async fn retirement_fences_an_inflight_mirror_replacement_and_survives_its_retry() {
+    use crowdb_protocol::chunkdb::rpc::Strip;
+
+    let cluster = KvCluster::start_pinned().await;
+    seed_hardware(&cluster.make_hardware_client()).await;
+    let _diskdb = DiskdbServer::start(&cluster).await;
+    let harness = ChunkdbHarness::start(&cluster).await;
+    let handler = &harness.handler;
+    let chunk = handler
+        .allocate_chunk(
+            None,
+            1,
+            1,
+            StripType::Mirror,
+            0,
+            0,
+            3,
+            ChunkType::DatasetShared,
+            17,
+            30_000,
+        )
+        .await
+        .unwrap();
+    let id = chunk.id.unwrap();
+    let prefix = handler
+        .advance_chunk_write(&id, 17, chunk.modify_ts, 3 * 4096, None, 30_000)
+        .await
+        .unwrap();
+    let mut proposed = prefix.strips[0].clone();
+    let Some(Strip::MirrorStrip(ref mut mirror)) = proposed.strip else {
+        panic!("expected mirror")
+    };
+    let failed = mirror.segments[0];
+    mirror.segments[0] = handler
+        .allocate_replacement_segment(&id, &failed, &mirror.segments[1..], &[failed.disk_id.unwrap()])
+        .await
+        .unwrap();
+    let operation = ChunkId { high: 11, low: 9 };
+    let cleared = handler
+        .delete_chunk_range(&range(id, 4096, 4096))
+        .await
+        .unwrap()
+        .chunk
+        .unwrap();
+    assert!(matches!(
+        handler
+            .replace_chunk_strip_range(
+                &id,
+                prefix.modify_ts,
+                0,
+                &prefix.strips,
+                std::slice::from_ref(&proposed),
+                operation
+            )
+            .await,
+        Err(LifecycleError::StateConflict)
+    ));
+    let repaired = handler
+        .replace_chunk_strip_range(
+            &id,
+            cleared.modify_ts,
+            0,
+            &cleared.strips,
+            std::slice::from_ref(&proposed),
+            operation,
+        )
+        .await
+        .unwrap();
+    assert_eq!(repaired.strips[0].usage_bitmap[0], 0b101);
+    assert_eq!(repaired.cleanup_intents[0].retired_segments, vec![failed]);
+    let restarted = ChunkdbHarness::start(&cluster).await;
+    let replay = restarted
+        .handler
+        .replace_chunk_strip_range(&id, cleared.modify_ts, 0, &cleared.strips, &[proposed], operation)
+        .await
+        .unwrap();
+    assert_eq!(replay, repaired);
+}

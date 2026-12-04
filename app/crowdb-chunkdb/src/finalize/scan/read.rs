@@ -83,6 +83,47 @@ impl FinalizerWindowReader {
 
 #[async_trait]
 impl FrameWindowReader for FinalizerWindowReader {
+    fn retired_range(&self, offset: u64, end: u64) -> Option<std::ops::Range<u64>> {
+        let unit = u64::from(self.chunk.bitmap_unit_bytes);
+        if unit == 0 {
+            return None;
+        }
+        let confirmed = crowdb_protocol::chunk_bitmap::align_up(
+            self.chunk.acknowledged_cursor,
+            self.chunk.bitmap_unit_bytes,
+        )
+        .min(end);
+        let mut pos = offset;
+        // The layout and bitmap lengths were checked before starting any reader.
+        let index = self.chunk.strips.partition_point(|strip| {
+            (u64::from(strip.chunk_offset) + u64::from(strip.capacity)) * 1024 <= pos
+        });
+        for strip in &self.chunk.strips[index..] {
+            if pos >= confirmed {
+                return None;
+            }
+            let start = u64::from(strip.chunk_offset) * 1024;
+            if pos < start {
+                return Some(pos..start.min(confirmed));
+            }
+            let limit = (start + u64::from(strip.capacity) * 1024).min(confirmed);
+            let mut first = None;
+            while pos < limit {
+                let bit = usize::try_from((pos - start) / unit).expect("validated strip bitmap fits memory");
+                if strip.usage_bitmap[bit / 8] & (1 << (bit % 8)) == 0 {
+                    first.get_or_insert(pos);
+                } else if let Some(first) = first {
+                    return Some(first..pos);
+                }
+                pos = (start + (bit as u64 + 1) * unit).min(limit);
+            }
+            if let Some(first) = first {
+                return Some(first..pos);
+            }
+        }
+        (pos < confirmed).then_some(pos..confirmed)
+    }
+
     async fn read_window(&self, offset: u64, length: u32) -> Result<Bytes> {
         let end = offset
             .checked_add(u64::from(length))

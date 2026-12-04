@@ -199,6 +199,7 @@ struct ct_options
 
 // ── Lifecycle + durability ────────────────────────────────────────
 ct_status ct_page_store_open_mem(uint32_t iu_size, ct_page_store **out);
+ct_status ct_retain_mem_page_store(ct_tree *tree, ct_page_store **out);
 void      ct_page_store_free(ct_page_store *store);
 
 struct ct_chunk_rpc_route
@@ -281,6 +282,20 @@ ct_status ct_root_catalog_pin_generation(ct_root_catalog *catalog, uint64_t tree
 ct_status ct_root_catalog_unpin_generation(ct_root_catalog *catalog, uint64_t tree_id, uint64_t transition_high,
                                            uint64_t transition_low);
 ct_status ct_open(const ct_options *opt, ct_tree **out);
+
+// Offline Local maintenance. Stop every user of the group before opening the
+// same media by path. The visitor runs on the caller thread, oldest root first.
+typedef void (*ct_local_root_visitor)(void *context, uint64_t snapshot_seq, uint64_t last_applied_slot,
+                                      uint64_t commit_time_ms);
+ct_status ct_list_local_roots(const ct_options *opt, ct_runtime *runtime, const ct_tree_runtime_options *binding,
+                              ct_local_root_visitor visit, void *context);
+// Inspect a pinned catalog on an open Tree. Checkpoints can proceed during the read.
+ct_status ct_list_open_roots(ct_tree *tree, ct_local_root_visitor visit, void *context);
+ct_status ct_check_open_root(ct_tree *tree, uint64_t snapshot_seq);
+ct_status ct_check_local_root(const ct_options *opt, ct_runtime *runtime, const ct_tree_runtime_options *binding,
+                              uint64_t snapshot_seq);
+ct_status ct_set_latest_local_root(const ct_options *opt, ct_runtime *runtime, const ct_tree_runtime_options *binding,
+                                   uint64_t snapshot_seq);
 // Uses the budgeted publication core and validates binding for either host.
 // A null runtime selects the process-shared host and ct_open page store defaults.
 // With an explicit runtime, an empty path without an injected store creates a

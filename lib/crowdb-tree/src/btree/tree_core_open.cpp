@@ -5,6 +5,7 @@
 #include "btree/page_block_identity.h"
 #include "btree/tree_core.h"
 #include "btree/tree_core_geometry.h"
+#include "btree/tree_options.h"
 #include "crowdb-tree/page_store/page_store.h"
 #include "host_completion.h"
 #include "page_store/local/block_account.h"
@@ -103,20 +104,16 @@ struct LocalOpen : std::enable_shared_from_this<LocalOpen>
         stdexec::start(*connected);
     }
 
-#ifdef CROWDB_HAVE_LIBURING
-    Status probe_size(AsyncPageDiskStore &block)
+    template <Step next_step> AsyncCompletion completion_for()
     {
-        return block.submit_size(&file_size, {.context = this,
-                                              .complete_fn =
-                                                  [](void *context, Status status) noexcept {
-                                                      static_cast<LocalOpen *>(context)->schedule(&LocalOpen::recover,
-                                                                                                  std::move(status));
-                                                  },
-                                              .owner       = shared_from_this(),
-                                              .allocations = budget.backend});
+        return {.context = this,
+                .complete_fn =
+                    [](void *context, Status status) noexcept {
+                        static_cast<LocalOpen *>(context)->schedule(next_step, std::move(status));
+                    },
+                .owner       = shared_from_this(),
+                .allocations = budget.backend};
     }
-
-#endif
 
     void recover()
     {
@@ -148,6 +145,7 @@ struct LocalOpen : std::enable_shared_from_this<LocalOpen>
         local->ledger      = recovery->result().ledger;
         local->checkpoints = recovery->result().registry;
         local->inherited   = recovery->result().latest;
+        superseded         = recovery->result().superseded;
         recovery.reset();
         if (!local->inherited) {
             finish(Status::Ok());
@@ -169,7 +167,34 @@ struct LocalOpen : std::enable_shared_from_this<LocalOpen>
 
     void finish_graph()
     {
+        if (limits.request != nullptr && limits.request->publish) {
+            graph.reset();
+            auto status =
+                LocalCheckpointOperation::create(local->inherited, local->checkpoints, store, binding->cpu(),
+                                                 binding->lane(), {.publish_selected_root = true}, budget, &checkpoint);
+            if (!status.ok()) {
+                finish(std::move(status));
+                return;
+            }
+            start(checkpoint->sender(), &LocalOpen::published);
+            return;
+        }
+        if (limits.request != nullptr && limits.request->set_latest) {
+            // A previous call may have written the commit slot but failed its
+            // last barrier. Reading the slot alone cannot confirm durability.
+            auto backend = store;
+            auto status  = backend->submit_fsync(completion_for<&LocalOpen::published>());
+            if (!status.ok()) {
+                finish(std::move(status));
+            }
+            return;
+        }
         initial = graph->result().state;
+        finish(Status::Ok());
+    }
+
+    void published()
+    {
         finish(Status::Ok());
     }
 
@@ -179,6 +204,8 @@ struct LocalOpen : std::enable_shared_from_this<LocalOpen>
         connected.reset();
         graph.reset();
         recovery.reset();
+        checkpoint.reset();
+        superseded.reset();
         store.reset();
         ticket.reset();
         lifetime->close_async({.context = this,
@@ -193,7 +220,7 @@ struct LocalOpen : std::enable_shared_from_this<LocalOpen>
     {
         std::shared_ptr<TreeCore> opened;
         try {
-            if (outcome.ok()) {
+            if (outcome.ok() && limits.request == nullptr) {
                 outcome = TreeCore::create(std::move(config), binding,
                                            {.initial = std::move(initial), .local = std::move(local)}, &opened, true);
             }
@@ -232,6 +259,8 @@ struct LocalOpen : std::enable_shared_from_this<LocalOpen>
     std::shared_ptr<AsyncPageStore>                store;
     std::shared_ptr<LocalRecoveryOperation>        recovery;
     std::shared_ptr<RecoveredStateOperation>       graph;
+    std::shared_ptr<LocalCheckpointOperation>      checkpoint;
+    std::shared_ptr<const LocalRootSet>            superseded;
     std::shared_ptr<const TreeRoot>                initial;
     std::shared_ptr<Connection>                    connected;
 };
@@ -245,7 +274,8 @@ Status validate_open(const Config &config)
     return Status::Ok();
 }
 
-Status submit_local_open(const Config &config, PageStore::RuntimeOpenComplete complete)
+Status submit_local_open(const Config &config, PageStore::RuntimeOpenComplete complete,
+                         LocalRootRequest *request = nullptr, const TreeCore *live = nullptr)
 try {
     if ((config.async_page_store != nullptr && !config.async_page_store->write_completion_is_reloadable()) ||
         config.page_store->has_shared_ownership()) {
@@ -257,32 +287,44 @@ try {
         return status;
     }
     std::shared_ptr<TreeRuntimeBinding> binding;
-    status = TreeRuntimeBinding::create(config.runtime, config.runtime_binding, &binding);
-    if (!status.ok()) {
-        return status;
+    if (live != nullptr) {
+        binding = live->binding();
+    }
+    else {
+        status = TreeRuntimeBinding::create(config.runtime, config.runtime_binding, &binding);
+        if (!status.ok()) {
+            return status;
+        }
     }
     if (detail::ResourceBudget::memory_exhausted(binding->account())) {
         return Status::resource_exhausted("Local open exceeds Tree or host memory admission");
     }
     auto local = detail::reserved_shared<LocalPageStoreState>(binding->lifecycle_budget());
-    status = ScheduledPageStore::create(config.page_store, config.async_page_store, config.page_store_owner, binding,
-                                        binding->lifecycle_budget(), binding->backend_lane(), &local->store);
-    if (!status.ok()) {
-        return status;
+    if (live != nullptr) {
+        local->store = live->local_page_store()->store;
     }
-    status = LocalPageStoreDomain::claim(config.page_store, config.page_store_owner, binding->lifecycle_budget(),
-                                         &local->domain);
-    if (!status.ok()) {
-        return status;
-    }
-    detail::PageStoreOpenBudget page_store_metadata;
-    status = detail::bind_block_account(config.page_store, binding->account(),
-                                        config.runtime->options().backend_workers, &page_store_metadata);
-    if (!status.ok()) {
-        return status;
+    else {
+        status =
+            ScheduledPageStore::create(config.page_store, config.async_page_store, config.page_store_owner, binding,
+                                       binding->lifecycle_budget(), binding->backend_lane(), &local->store);
+        if (!status.ok()) {
+            return status;
+        }
+        status = LocalPageStoreDomain::claim(config.page_store, config.page_store_owner, binding->lifecycle_budget(),
+                                             &local->domain);
+        if (!status.ok()) {
+            return status;
+        }
+        detail::PageStoreOpenBudget page_store_metadata;
+        status = detail::bind_block_account(config.page_store, binding->account(),
+                                            config.runtime->options().backend_workers, &page_store_metadata);
+        if (!status.ok()) {
+            return status;
+        }
     }
     auto open = detail::reserved_shared<LocalOpen>(binding->lifecycle_budget(), config, binding, std::move(local),
                                                    std::move(complete));
+    open->limits.request = request;
     std::shared_ptr<detail::AllocationAccount> allocations;
     status = detail::AllocationAccount::create_ongoing(binding->account(), detail::BudgetClass::kRouting, &allocations);
     if (status.ok()) {
@@ -296,7 +338,7 @@ try {
 #ifdef CROWDB_HAVE_LIBURING
     if (auto *block = dynamic_cast<AsyncPageDiskStore *>(config.async_page_store);
         block != nullptr && config.page_store->block_size() != 0) {
-        return open->probe_size(*block);
+        return block->submit_size(&open->file_size, open->completion_for<&LocalOpen::recover>());
     }
 #endif
     open->file_size = detail::page_store_size(*config.page_store, open->budget.backend);
@@ -310,7 +352,65 @@ catch (const std::bad_alloc &) {
 catch (const std::exception &) {
     return Status::internal_error();
 }
+
+Status open_local_sync(const Config &config, std::shared_ptr<TreeCore> *out, LocalRootRequest *request,
+                       const TreeCore *live = nullptr)
+{
+    Status                 status;
+    detail::HostCompletion done;
+    Status                 terminal;
+    status = submit_local_open(
+        config,
+        [&](Status result, std::shared_ptr<TreeCore> opened) noexcept {
+            terminal = std::move(result);
+            if (out != nullptr && terminal.ok()) {
+                *out = std::move(opened);
+            }
+            done.signal();
+        },
+        request, live);
+    if (!status.ok()) {
+        return status;
+    }
+    done.wait();
+    return terminal;
+}
 } // namespace
+
+Status inspect_local_roots(const TreeCore &core, LocalRootRequest &request)
+{
+    const auto &local = core.local_page_store();
+    if (!local || !local->checkpoints || request.set_latest) {
+        return Status::not_supported();
+    }
+    request.pinned = local->checkpoints->pin_roots();
+    if (!request.pinned) {
+        return request.listing != nullptr ? Status::Ok() : Status::not_found();
+    }
+    return open_local_sync(core.config(), nullptr, &request, &core);
+}
+
+Status run_local_root_request(const Config &options, LocalRootRequest &request)
+try {
+    Config config = options;
+    auto   status = configure_tree_options(&config);
+    if (status.ok()) {
+        status = validate_open(config);
+    }
+    if (!status.ok()) {
+        return status;
+    }
+    if (config.page_store->runtime_factory() != nullptr) {
+        return Status::not_supported("root selection requires a Local page store");
+    }
+    return open_local_sync(config, nullptr, &request);
+}
+catch (const std::bad_alloc &) {
+    return Status::resource_exhausted();
+}
+catch (const std::exception &error) {
+    return Status::internal_error(error.what());
+}
 
 Status TreeCore::open_local_async(const Config &config, PageStore::RuntimeOpenComplete complete)
 {
@@ -339,19 +439,6 @@ Status TreeCore::open(const Config &config, std::shared_ptr<TreeCore> *out)
     if (const auto factory = config.page_store->runtime_factory()) {
         return factory(config, out);
     }
-    detail::HostCompletion done;
-    Status                 terminal;
-    status = submit_local_open(config, [&](Status result, std::shared_ptr<TreeCore> opened) noexcept {
-        terminal = std::move(result);
-        if (terminal.ok()) {
-            *out = std::move(opened);
-        }
-        done.signal();
-    });
-    if (!status.ok()) {
-        return status;
-    }
-    done.wait();
-    return terminal;
+    return open_local_sync(config, out, nullptr);
 }
 } // namespace crowdb::tree

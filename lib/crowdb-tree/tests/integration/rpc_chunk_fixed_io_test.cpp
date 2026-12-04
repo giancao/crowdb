@@ -110,7 +110,7 @@ TEST_F(RpcChunkFixedIo, ReadRequiresNewServerReceiptAndKeepsOriginalRequestAge)
     io.age_receipt.store(true);
     ASSERT_TRUE(await_chunk_rpc<&RpcChunkTransport::submit_verify_fixed_read_fence>(*transport, id, 1, context).ok());
     EXPECT_EQ(io.timestamp.load(), context.created_ms);
-    ASSERT_TRUE(await_chunk_rpc<&RpcChunkTransport::submit_advance_write>(*transport, id, 0, 4).ok());
+    ASSERT_TRUE(transport->record_written(id, 4).ok());
     std::array<uint8_t, 4> data{};
     ASSERT_TRUE(await_chunk_rpc<&RpcChunkTransport::submit_read_fixed_mirror>(*transport, id, 0, 0, data.data(),
                                                                               data.size(), context)
@@ -231,7 +231,7 @@ TEST_F(RpcChunkFixedIo, WriteRequiresSynchronizedReceiptAndKeepsOriginalRequestA
 
 TEST_F(RpcChunkFixedIo, AsyncSealValidatesExactBoundaryAndPhysicalOwner)
 {
-    ASSERT_TRUE(await_chunk_rpc<&RpcChunkTransport::submit_advance_write>(*transport, id, 0, 4).ok());
+    ASSERT_TRUE(transport->record_written(id, 4).ok());
     auto seal = [&] { return await_chunk_rpc<&RpcChunkTransport::submit_seal_chunk>(*transport, id, 17, 4); };
     fixture.services[0].seal_reply = TestSealReply::WrongCursor;
     EXPECT_EQ(seal().code(), Code::kCorruption);

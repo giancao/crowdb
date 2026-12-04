@@ -17,6 +17,43 @@ use super::{log_ops_http, Error, Result, ServerClient};
 // ── Client methods ─────────────────────────────────────────────────
 
 impl ServerClient {
+    /// List one replica's retained roots in ascending sequence.
+    ///
+    /// # Errors
+    /// Returns the node's identity, storage or transport error.
+    pub async fn list_local_roots(
+        &self,
+        sid: u64,
+        gid: u64,
+        rid: u64,
+    ) -> Result<Vec<crowdb_protocol::mgmt::LocalRootInfo>> {
+        self.get_json(&format!("/stores/{sid}/groups/{gid}/replicas/{rid}/roots"))
+            .await
+    }
+
+    /// Check one retained root on the specified replica.
+    ///
+    /// # Errors
+    /// Returns its verification or transport error.
+    pub async fn check_local_root(&self, sid: u64, gid: u64, rid: u64, sequence: u64) -> Result<()> {
+        self.get_json(&format!(
+            "/stores/{sid}/groups/{gid}/replicas/{rid}/roots/{sequence}/check"
+        ))
+        .await
+    }
+
+    /// Select the replica's latest root and resume its journal.
+    ///
+    /// # Errors
+    /// Returns the verification, recovery or transport error.
+    pub async fn set_latest_local_root(&self, sid: u64, gid: u64, rid: u64, sequence: u64) -> Result<()> {
+        self.post_empty(
+            &format!("/stores/{sid}/groups/{gid}/replicas/{rid}/roots/{sequence}/latest"),
+            &(),
+        )
+        .await
+    }
+
     /// `GET /stores`.
     ///
     /// # Errors

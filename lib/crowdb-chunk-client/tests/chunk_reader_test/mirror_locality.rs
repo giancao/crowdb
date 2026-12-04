@@ -25,12 +25,15 @@ async fn unknown_node_or_incomplete_hints_preserve_every_supplied_replica() {
 }
 
 #[tokio::test]
-async fn corrupt_preferred_mirror_falls_back_within_its_rack_after_reporting() {
+async fn corrupt_preferred_mirror_falls_back_within_its_rack_and_reports_damage() {
     let (reader, disks, allocator, frame) = fixture(Some(3), None, Some(3));
     read(&reader, &frame).await;
     assert_eq!(*disks.served.lock().unwrap(), vec![3, 2]);
-    assert_eq!(
-        allocator.current.lock().unwrap().strips[0].unavailable_segments,
-        vec![segment(3)]
-    );
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while allocator.current.lock().unwrap().strips[0].unavailable_segments != vec![segment(3)] {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 }

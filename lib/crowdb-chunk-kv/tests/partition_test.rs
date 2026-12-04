@@ -12,8 +12,8 @@ use crowdb_chunk_kv::{
 };
 use crowdb_chunk_stream::memory::MemoryStreamStore;
 use crowdb_chunk_stream::{
-    ChunkId, ChunkStream, CursorAdvance, StreamChunkStore, StreamConfig, StreamMetadataStore, StreamName,
-    StreamRecord, StreamRecordState, StreamRegistry,
+    ChunkId, ChunkStream, StreamChunkStore, StreamConfig, StreamMetadataStore, StreamName, StreamRecord,
+    StreamRecordState, StreamRegistry,
 };
 use crowdb_tree_ffi::chunk::test_util::TestPageChunkStore;
 
@@ -963,7 +963,7 @@ async fn definitely_absent_journal_append_rotates_and_applies_once() {
         )
         .await
         .unwrap();
-    store.queue_cursor_outcome(CursorAdvance::Ambiguous, false).await;
+    store.fail_next_write();
     partition
         .mutate(
             8,
@@ -1272,11 +1272,13 @@ async fn transfer_quiesce_drains_admitted_work_and_rejects_later_writes() {
         partition.trim_published_checkpoint(10, &unsafe_watermark).await,
         Err(ChunkKvError::InvalidRequest(_))
     ));
-    let reclaimed = partition
-        .reclaim_published_checkpoint(10, &checkpoint)
-        .await
-        .unwrap();
-    assert_eq!(reclaimed.tree_bytes, 0);
+    assert_eq!(
+        partition
+            .trim_published_checkpoint(10, &checkpoint)
+            .await
+            .unwrap(),
+        0
+    );
     let metrics = partition.metrics().snapshot();
     assert_eq!(metrics.checkpoints, 1);
     assert_eq!(metrics.reclaimed_tree_bytes, 0);

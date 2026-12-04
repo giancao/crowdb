@@ -13,12 +13,6 @@ mod unwritten;
 pub(crate) use unwritten::{padded_end, validate_write_bounds};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CursorAdvance {
-    Committed,
-    Ambiguous,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrimmedChunk {
     pub chunk_id: ChunkId,
     pub reclaimed_bytes: u64,
@@ -27,7 +21,6 @@ pub struct TrimmedChunk {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DurableCursor {
     pub offset: u64,
-    pub last_advance_checksum: Option<u32>,
     pub sealed: bool,
 }
 
@@ -115,15 +108,6 @@ pub trait StreamChunkStore: Send + Sync {
         chunk_id: ChunkId,
         write: StreamMirrorWrite<'_>,
     ) -> Result<()>;
-    async fn advance_cursor(
-        &self,
-        stream_name: StreamName,
-        writer_epoch: u64,
-        chunk_id: ChunkId,
-        expected_cursor: u64,
-        new_cursor: u64,
-        checksum: u32,
-    ) -> Result<CursorAdvance>;
     async fn durable_cursor(&self, chunk_id: ChunkId, writer_epoch: u64) -> Result<DurableCursor>;
     /// Scan complete groups beyond the last checkpoint after excluding the old
     /// producer. Failed IO cannot be interpreted as an empty physical suffix.

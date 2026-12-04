@@ -338,10 +338,10 @@ Status FlushBatch::State::Subtree::collect(PublicationTransaction               
             }
         }
         if (summary != baseline) {
-            summaries.push_back({.pid = static_cast<uint32_t>(id), .summary = summary});
+            summaries.push_back({.pid = id, .summary = summary});
         }
         else if (owner.captured->index_summaries.find(id)) {
-            summaries.push_back({.pid = static_cast<uint32_t>(id), .summary = std::nullopt});
+            summaries.push_back({.pid = id, .summary = std::nullopt});
         }
     };
     if (first_index_summary) {
@@ -497,11 +497,11 @@ Status FlushBatch::State::collect_subtree(PublicationTransaction &transaction, u
     for (const auto &page : transaction.pages) {
         if ((!page.replacement || page.replacement->level == 0) && page.expected && page.expected->level != 0 &&
             captured->index_summaries.find(page.page_id)) {
-            summaries.push_back({.pid = static_cast<uint32_t>(page.page_id), .summary = std::nullopt});
+            summaries.push_back({.pid = page.page_id, .summary = std::nullopt});
         }
     }
     if (root != captured->root_page_id && captured->index_summaries.find(root)) {
-        summaries.push_back({.pid = static_cast<uint32_t>(root), .summary = std::nullopt});
+        summaries.push_back({.pid = root, .summary = std::nullopt});
     }
     if (!summaries.empty()) {
         std::ranges::sort(summaries, {}, &IndexSummaries::Change::pid);

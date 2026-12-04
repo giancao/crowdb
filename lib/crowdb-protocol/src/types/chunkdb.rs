@@ -108,6 +108,14 @@ impl_enum_conversions!(
 );
 
 impl ChunkType {
+    #[must_use]
+    pub const fn is_shared_object(self) -> bool {
+        matches!(
+            self,
+            Self::S3Shared | Self::IcebergTableShared | Self::DatasetShared
+        )
+    }
+
     /// Shared business chunks and both Tree purposes record logical-range
     /// validity in bitmap strips; every other type uses ordinary strips.
     #[must_use]
@@ -160,6 +168,7 @@ pub enum StripReservationAction {
     Cancel = 2,
     Renew = 3,
     Publish = 4,
+    ReplaceParity = 5,
 }
 impl_enum_conversions!(
     StripReservationAction,
@@ -167,7 +176,8 @@ impl_enum_conversions!(
     Confirm = 1,
     Cancel = 2,
     Renew = 3,
-    Publish = 4
+    Publish = 4,
+    ReplaceParity = 5
 );
 
 // ── Strip types ─────────────────────────────────────────────────
@@ -314,6 +324,8 @@ pub struct AllocateChunkRequest {
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct AllocateChunkResponse {
+    /// Remaining write authority at reply creation, capped by the requested lease.
+    pub writer_lease_remaining_ms: u64,
     pub chunk: Option<Chunk>,
 }
 
@@ -393,6 +405,7 @@ pub struct MutateStripReservationRequest {
     pub acknowledged_cursor: u64,
     pub closed_strip_sequence: Option<u32>,
     pub lease_ms: u64,
+    pub failed_parity: Option<Segment>,
 }
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
@@ -413,6 +426,8 @@ pub struct AdvanceChunkWriteRequest {
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct AdvanceChunkWriteResponse {
+    /// Remaining write authority at reply creation, capped by the requested lease.
+    pub writer_lease_remaining_ms: u64,
     pub chunk: Option<Chunk>,
 }
 

@@ -19,9 +19,8 @@ class TestRootTransport : public detail::ChunkTransport
     std::map<std::array<uint64_t, 2>, detail::ChunkAllocationIdentity> receipts;
     std::function<void()>                                              before_allocate;
     std::function<void()>                                              before_write;
-    // The next mirror writes, cursor advances and seals that fail, by count.
+    // The next mirror writes and seals that fail, by count.
     size_t fail_writes          = 0;
-    size_t fail_advances        = 0;
     size_t fail_seals           = 0;
     size_t fail_range_deletions = 0;
     // The writer's lease on every chunk it holds ran out.
@@ -37,14 +36,14 @@ class TestRootTransport : public detail::ChunkTransport
     std::function<bool(detail::ChunkTransportCompletion)>           after_read_async;
     size_t                                                          writes        = 0;
     size_t                                                          written_bytes = 0;
-    // Chunks created, strip appends, cursor advances, seals and range
+    // Chunks created, strip appends, seals and range
     // deletions asked for.
-    size_t                                                        allocations     = 0;
-    size_t                                                        appends         = 0;
-    size_t                                                        advances        = 0;
-    size_t                                                        seals           = 0;
-    size_t                                                        range_deletions = 0;
-    std::map<std::array<uint64_t /*unused*/, 2>, detail::ChunkId> ids;
+    size_t                                                                 allocations     = 0;
+    size_t                                                                 appends         = 0;
+    size_t                                                                 seals           = 0;
+    size_t                                                                 range_deletions = 0;
+    std::map<std::array<uint64_t, 2>, std::vector<detail::ChunkByteRange>> cleared_ranges;
+    std::map<std::array<uint64_t /*unused*/, 2>, detail::ChunkId>          ids;
 
     bool fixed_staging_supported() const noexcept override
     {
@@ -161,16 +160,6 @@ class TestRootTransport : public detail::ChunkTransport
         return memory.read_mirror(ids.at({id.high, id.low}), mirror, offset, data, size);
     }
 
-    Status advance_write(detail::ChunkId id, uint64_t expected, uint64_t bytes) override
-    {
-        ++advances;
-        if (fail_advances != 0) {
-            --fail_advances;
-            return Status::unavailable();
-        }
-        return memory.advance_write(ids.at({id.high, id.low}), expected, bytes);
-    }
-
     Status seal_chunk(detail::ChunkId id, uint64_t epoch, uint64_t bytes) override
     {
         ++seals;
@@ -211,7 +200,12 @@ class TestRootTransport : public detail::ChunkTransport
             }
             return Status::Ok();
         }
-        return memory.delete_chunk_ranges(found->second, ranges, chunk_deleted);
+        auto status = memory.delete_chunk_ranges(found->second, ranges, chunk_deleted);
+        if (status.ok()) {
+            auto &cleared = cleared_ranges[{id.high, id.low}];
+            cleared.insert(cleared.end(), ranges.begin(), ranges.end());
+        }
+        return status;
     }
 
     // A chunk nothing was written into is given up.

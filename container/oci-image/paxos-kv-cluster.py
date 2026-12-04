@@ -128,10 +128,11 @@ def start(args):
             config = args.state.with_name(f"{args.state.stem}-kv-{i+1}.toml").resolve()
             # The server takes everything from this file; the benchmark reads it back to check
             # the backends, the management port and the proposal settings.
+            tree = "" if args.compression_lz4 is None else f"[tree]\ncompression_lz4 = {str(args.compression_lz4).lower()}\n"
             config.write_text(f'election_profile = "{args.election_profile}"\n[paxos]\n'
                               f"max_inflight_proposals = {args.window}\ncoalesce_max_keys = {args.coalesce}\n"
                               f"[server]\npeer_pool_size = 4\nrpc_workers = {args.workers}\nevent_write = true\n"
-                              f'[node]\nroot = "/opt/crowdb/data/kv"\nmanagement_addr = "0.0.0.0"\n'
+                              f'{tree}[node]\nroot = "/opt/crowdb/data/kv"\nmanagement_addr = "0.0.0.0"\n'
                               f"management_port = {PAXOS_KV_SERVER_MGMT_BASE+offset}\n"
                               f'management_advertise_addr = "127.0.0.1"\n'
                               f"rpc_ports = [{PAXOS_KV_SERVER_RPC_BASE+offset}]\n"
@@ -194,6 +195,7 @@ def main():
     p.add_argument("--window",type=int,default=32)
     p.add_argument("--coalesce",type=int,default=16)
     p.add_argument("--election-profile", choices=("default", "e2e"), default="default")
+    p.add_argument("--compression-lz4", action=argparse.BooleanOptionalAction, help="set the Tree codec for a paired KV benchmark")
     args = p.parse_args()
     if args.action == "up":
         start(args)

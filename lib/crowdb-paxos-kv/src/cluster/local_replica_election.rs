@@ -355,8 +355,7 @@ impl PxLocalReplica {
         }
     }
 
-    /// Coverage of the oldest persistent root this replica may reopen on:
-    /// what it holds durably whichever retained root it falls back to.
+    /// Coverage guaranteed across the roots available for manual recovery.
     pub(crate) fn retained_coverage(&self) -> SlotIndex {
         let durable = self.wal().map_or(0, |wal| wal.snapshot_slot());
         self.learner

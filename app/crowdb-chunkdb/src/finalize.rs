@@ -21,12 +21,23 @@ mod scan;
 pub struct FinalizeChunkTaskHandler {
     lifecycle: Arc<LifecycleHandler>,
     io: Arc<ConversionDiskIo>,
+    repair: Option<Arc<crate::repair::RepairCoordinator>>,
 }
 
 impl FinalizeChunkTaskHandler {
     #[must_use]
     pub fn new(lifecycle: Arc<LifecycleHandler>, io: Arc<ConversionDiskIo>) -> Self {
-        Self { lifecycle, io }
+        Self {
+            lifecycle,
+            io,
+            repair: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_repair(mut self, coordinator: Arc<crate::repair::RepairCoordinator>) -> Self {
+        self.repair = Some(coordinator);
+        self
     }
 }
 
@@ -64,25 +75,46 @@ impl FinalizeChunkTaskHandler {
             return if chunk.acknowledged_cursor == 0 {
                 self.finish_empty_chunk(&chunk).await
             } else {
-                TaskOutcome::Complete
+                self.admit_repairs(&chunk).await
             };
         }
-        let boundary = match scan::complete_boundary(Arc::clone(&self.io), Arc::new(chunk.clone())).await {
-            Ok(boundary) => boundary,
-            Err(error) => return retry(3, error),
-        };
+        let (boundary, corrupt) =
+            match scan::complete_boundary(Arc::clone(&self.io), Arc::new(chunk.clone())).await {
+                Ok(boundary) => boundary,
+                Err(error) => return retry(3, error),
+            };
         if boundary < chunk.acknowledged_cursor {
             return retry(5, format!(
                 "chunk {chunk_id:?}: scanned frame boundary {boundary} is below acknowledged cursor {}; retaining data and layout; inspect frame integrity and DiskIO reads",
                 chunk.acknowledged_cursor
             ));
         }
-        let sealed = match self.lifecycle.seal_observed_chunk(&chunk, boundary).await {
+        let sealed = match self
+            .lifecycle
+            .seal_observed_replicas(&chunk, boundary, &corrupt)
+            .await
+        {
             Ok(sealed) => sealed,
             Err(error) => return retry(4, error.to_string()),
         };
         if boundary == 0 {
             return self.finish_empty_chunk(&sealed).await;
+        }
+        self.admit_repairs(&sealed).await
+    }
+
+    async fn admit_repairs(&self, chunk: &crowdb_protocol::chunkdb::rpc::Chunk) -> TaskOutcome {
+        if chunk
+            .strips
+            .iter()
+            .any(|strip| !strip.unavailable_segments.is_empty())
+        {
+            let Some(repair) = &self.repair else {
+                return retry(4, "missing repair coordinator");
+            };
+            if let Err(error) = repair.admit_chunk(chunk, chunk.sealed_ts_ms).await {
+                return retry(4, error.to_string());
+            }
         }
         TaskOutcome::Complete
     }

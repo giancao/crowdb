@@ -89,11 +89,8 @@ async fn growth_publication_preserves_cursor_progress_committed_during_allocatio
     assert_eq!(prepared.acknowledged_cursor, end);
     let writes = disks.writes.lock().unwrap().len();
     assert_eq!(
-        store
-            .advance_cursor(name, 9, active.chunk_id, end, end, 17)
-            .await
-            .unwrap(),
-        CursorAdvance::Committed
+        store.durable_cursor(active.chunk_id, 9).await.unwrap().offset,
+        end
     );
     assert_eq!(disks.writes.lock().unwrap().len(), writes);
 }
@@ -317,7 +314,7 @@ async fn failed_preparation_never_exposes_or_reinitializes_the_new_suffix() {
 }
 
 #[tokio::test]
-async fn definite_revision_conflict_rebases_cursor_without_replaying_data() {
+async fn liveness_retries_revision_conflict_without_replaying_data() {
     let allocator = Arc::new(Allocator::new());
     let disks = Arc::new(Disks::default());
     let store = ProductionStreamChunkStore::new(
@@ -337,13 +334,8 @@ async fn definite_revision_conflict_rebases_cursor_without_replaying_data() {
         .await;
     let writes = disks.writes.lock().unwrap().len();
     allocator.conflict_advance_once.store(true, Ordering::Release);
-    assert_eq!(
-        store
-            .advance_cursor(name, 9, active.chunk_id, 0, end, 17)
-            .await
-            .unwrap(),
-        CursorAdvance::Committed
-    );
+    store.renew_liveness(active.chunk_id, 9).await.unwrap();
+    assert!(end > store.durable_cursor(active.chunk_id, 9).await.unwrap().offset);
     assert_eq!(allocator.advance_calls.load(Ordering::Acquire), 2);
     assert_eq!(disks.writes.lock().unwrap().len(), writes);
 }

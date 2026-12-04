@@ -145,6 +145,30 @@ impl FramePrefixScanner {
         })
     }
 
+    /// Advance over confirmed, retired bitmap units between complete ordinary frames.
+    /// # Errors
+    /// Rejects crossing a live frame, skipping an unconfirmed unit or using grouped framing.
+    pub fn skip_retired(&mut self, end: u64) -> Result<(), FrameScanError> {
+        let unit = u64::from(self.config.align);
+        if self.stop != FrameScanStop::Running
+            || self.config.mode != FrameScanMode::Ordinary
+            || unit == 0
+            || self.input_end % unit != 0
+            || end % unit != 0
+            || self.input_end != self.physical_end
+            || !self.buffer.is_empty()
+            || end <= self.input_end
+            || end > self.config.physical_limit
+            || end.saturating_sub(unit) >= self.config.required_end
+        {
+            self.stop = FrameScanStop::Failed;
+            return Err(FrameScanError::InvalidBounds);
+        }
+        self.input_end = end;
+        self.physical_end = end;
+        Ok(())
+    }
+
     #[must_use]
     pub fn summary(&self) -> FrameScanSummary {
         FrameScanSummary {

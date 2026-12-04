@@ -26,9 +26,11 @@
 #include "crowdb-tree/snapshot/snapshot_io.h"
 #include "runtime/tree_runtime_c_api.h"
 #include "runtime/tree_tuning_c_api.h"
+#include "snapshot/local_root_request.h"
 #include "snapshot/published_snapshot_view.h"
 #ifdef CROWDB_HAVE_LIBURING
 #    include "crowdb-common/diskio_uring.h"
+#    include "host_completion.h"
 #endif
 
 #include <atomic>
@@ -362,6 +364,21 @@ ct_status ct_page_store_open_mem(uint32_t iu_size, ct_page_store **out)
     return static_cast<ct_status>(Code::kOk);
 }
 
+ct_status ct_retain_mem_page_store(ct_tree *tree, ct_page_store **out)
+try {
+    if (out == nullptr || tree == nullptr || !tree->store_bundle ||
+        dynamic_cast<PageMemStore *>(tree->store_bundle->store.get()) == nullptr) {
+        return static_cast<ct_status>(Code::kInvalidArgument);
+    }
+    auto handle    = std::make_unique<ct_page_store>();
+    handle->bundle = tree->store_bundle;
+    *out           = handle.release();
+    return 0;
+}
+catch (const std::bad_alloc &) {
+    return static_cast<ct_status>(Code::kResourceExhausted);
+}
+
 void ct_page_store_free(ct_page_store *store)
 {
     delete store;
@@ -452,10 +469,10 @@ static ct_status submit_block_open(Config options, const ct_options &opt, SyncMo
 
 static ct_status open_configured(const ct_options *opt, ct_runtime *runtime, const ct_tree_runtime_options *binding,
                                  ct_tree **out, OpenCallback complete = nullptr, void *context = nullptr,
-                                 [[maybe_unused]] const BlockOpenInput *block_open   = nullptr,
-                                 bool                                  *initializing = nullptr)
+                                 [[maybe_unused]] const BlockOpenInput *block_open = nullptr,
+                                 bool *initializing = nullptr, LocalRootRequest *roots = nullptr)
 try {
-    if (opt == nullptr || (out == nullptr && complete == nullptr)) {
+    if (opt == nullptr || (out == nullptr && complete == nullptr && roots == nullptr)) {
         return static_cast<ct_status>(Code::kInvalidArgument);
     }
     Config o;
@@ -521,6 +538,9 @@ try {
     }
 
     const bool durable = opt->path != nullptr && opt->path[0] != '\0';
+    if (roots != nullptr && opt->page_store == nullptr && (!durable || opt->page_store_kind != CT_PAGE_STORE_DISK)) {
+        return static_cast<ct_status>(Code::kNotSupported);
+    }
     if (opt->page_store == nullptr && (durable || runtime == nullptr || complete != nullptr)) {
         h->store_bundle                   = std::make_shared<PageStoreBundle>();
         h->store_bundle->page_store_label = o.page_store_label;
@@ -541,6 +561,9 @@ try {
 #endif
         if (complete != nullptr) {
             return submit_open(o, std::move(h), complete, context);
+        }
+        if (roots != nullptr) {
+            return to_status(run_local_root_request(o, *roots));
         }
         std::unique_ptr<Crowdbtree> t;
         Status                      os = Crowdbtree::open(o, &t);
@@ -618,7 +641,7 @@ try {
         if (!s.ok()) {
             return to_status(s);
         }
-        bs->set_sync_mode(sm);
+        bs->set_sync_mode(roots != nullptr ? SyncMode::kFull : sm);
 #ifdef CROWDB_HAVE_LIBURING
         for (int fd : bs->all_extent_fds()) {
             h->store_bundle->uring->register_fd(fd);
@@ -629,6 +652,20 @@ try {
 #endif
         h->store_bundle->store = std::move(bs);
         o.page_store           = h->store_bundle->store.get();
+        if (roots != nullptr) {
+            const auto result = run_local_root_request(o, *roots);
+#ifdef CROWDB_HAVE_LIBURING
+            // This request owns a private reactor. A completed I/O can still
+            // retain the store until its CQ callback returns. Keep the host
+            // owner alive through that callback before reaping the poller.
+            detail::HostCompletion stopped;
+            h->store_bundle->uring->stop_after_drain({.context = &stopped, .callback = [](void *p, int) noexcept {
+                                                          static_cast<detail::HostCompletion *>(p)->signal();
+                                                      }});
+            stopped.wait();
+#endif
+            return to_status(result);
+        }
         std::unique_ptr<Crowdbtree> t;
         Status                      os = Crowdbtree::open(o, &t);
         if (!os.ok()) {
@@ -645,6 +682,69 @@ catch (const std::bad_alloc &) {
 }
 catch (...) {
     return static_cast<ct_status>(Code::kInternal);
+}
+
+static ct_status maintain_local_roots(const ct_options *opt, ct_runtime *runtime,
+                                      const ct_tree_runtime_options *binding, LocalRootRequest &request)
+{
+    return open_configured(opt, runtime, binding, nullptr, nullptr, nullptr, nullptr, nullptr, &request);
+}
+
+static ct_status inspect_open_roots(ct_tree *tree, LocalRootRequest &request)
+{
+    if (tree == nullptr || !tree->tree) {
+        return static_cast<ct_status>(Code::kInvalidArgument);
+    }
+    return to_status(inspect_local_roots(*TreeCoreAccess::get(*tree->tree), request));
+}
+
+static ct_status list_roots(ct_tree *tree, const ct_options *opt, ct_runtime *runtime,
+                            const ct_tree_runtime_options *binding, ct_local_root_visitor visit, void *context)
+{
+    if (visit == nullptr) {
+        return static_cast<ct_status>(Code::kInvalidArgument);
+    }
+    std::vector<LocalRootInfo> rows;
+    LocalRootRequest           request{.listing = &rows};
+    auto                       status =
+        tree != nullptr ? inspect_open_roots(tree, request) : maintain_local_roots(opt, runtime, binding, request);
+    if (status == 0) {
+        for (const auto &root : rows) {
+            visit(context, root.snapshot_seq, root.last_applied_slot, root.commit_time_ms);
+        }
+    }
+    return status;
+}
+
+ct_status ct_list_local_roots(const ct_options *opt, ct_runtime *runtime, const ct_tree_runtime_options *binding,
+                              ct_local_root_visitor visit, void *context)
+{
+    return list_roots(nullptr, opt, runtime, binding, visit, context);
+}
+
+ct_status ct_list_open_roots(ct_tree *tree, ct_local_root_visitor visit, void *context)
+{
+    return list_roots(tree, nullptr, nullptr, nullptr, visit, context);
+}
+
+ct_status ct_check_open_root(ct_tree *tree, uint64_t snapshot_seq)
+{
+    LocalRootRequest request{.sequence = snapshot_seq};
+    return inspect_open_roots(tree, request);
+}
+
+ct_status ct_check_local_root(const ct_options *opt, ct_runtime *runtime, const ct_tree_runtime_options *binding,
+                              uint64_t snapshot_seq)
+{
+    LocalRootRequest request{.sequence = snapshot_seq};
+    return maintain_local_roots(opt, runtime, binding, request);
+}
+
+ct_status ct_set_latest_local_root(const ct_options *opt, ct_runtime *runtime, const ct_tree_runtime_options *binding,
+                                   uint64_t snapshot_seq)
+{
+    LocalRootRequest request{.sequence = snapshot_seq, .set_latest = true};
+    return maintain_local_roots(opt, runtime, binding, request);
 }
 
 ct_status ct_open_configured(const ct_options *opt, ct_runtime *runtime, const ct_tree_runtime_options *binding,

@@ -190,6 +190,7 @@ impl ChunkdbRpcTransport {
         }
         check_ret_code(r.ret_code(), r.error_msg())?;
         Ok(AllocateChunkResponse {
+            writer_lease_remaining_ms: r.writer_lease_remaining_ms(),
             chunk: r.chunk().map(|fb_chunk| parse_fb_chunk(&fb_chunk)).transpose()?,
         })
     }
@@ -235,6 +236,7 @@ impl ChunkdbRpcTransport {
         }
         check_ret_code(response.ret_code(), response.error_msg())?;
         Ok(AdvanceChunkWriteResponse {
+            writer_lease_remaining_ms: response.writer_lease_remaining_ms(),
             chunk: response.chunk().map(|chunk| parse_fb_chunk(&chunk)).transpose()?,
         })
     }
@@ -394,6 +396,7 @@ impl ChunkdbRpcTransport {
             Ok(StripReservationAction::Confirm) => FBStripReservationAction::Confirm,
             Ok(StripReservationAction::Cancel) => FBStripReservationAction::Cancel,
             Ok(StripReservationAction::Renew) => FBStripReservationAction::Renew,
+            Ok(StripReservationAction::ReplaceParity) => FBStripReservationAction::ReplaceParity,
             Ok(StripReservationAction::Publish) => FBStripReservationAction::Publish,
             Ok(StripReservationAction::Consume) => FBStripReservationAction::Consume,
             Err(()) => {
@@ -402,9 +405,11 @@ impl ChunkdbRpcTransport {
                 ));
             }
         };
+        let failed_parity = req.failed_parity.as_ref().map(build_fb_segment);
         let request = FBMutateStripReservationRequest::create(
             &mut builder,
             &FBMutateStripReservationRequestArgs {
+                failed_parity: failed_parity.as_ref(),
                 id: req_id,
                 rpc_create_nano: 0,
                 chunk_id: chunk_id.as_ref(),

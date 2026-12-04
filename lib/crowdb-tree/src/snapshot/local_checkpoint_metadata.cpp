@@ -199,14 +199,21 @@ void LocalCheckpointOperation::State::summaries_window()
     {
         std::span<uint8_t> bytes;
         size_t             written = 0;
+        uint64_t           next_page_id;
+        bool               invalid_pid = false;
     };
 
-    constexpr auto encode = +[](void *raw, uint32_t pid, IndexSummary summary) {
+    constexpr auto encode = +[](void *raw, uint64_t pid, IndexSummary summary) {
         auto &out = *static_cast<Output *>(raw);
         if (out.bytes.size() - out.written < snapshot::kIndexSummaryRecordBytes) {
             return false;
         }
-        snapshot::encode_index_summary(out.bytes.data() + out.written, pid, summary);
+        if (pid >= out.next_page_id) {
+            out.invalid_pid = true;
+            return false;
+        }
+        // begin() bounded next_page_id to the Local mapping window.
+        snapshot::encode_index_summary(out.bytes.data() + out.written, static_cast<uint32_t>(pid), summary);
         out.written += snapshot::kIndexSummaryRecordBytes;
         return true;
     };
@@ -221,8 +228,12 @@ void LocalCheckpointOperation::State::summaries_window()
                 content = content.subspan(count);
                 continue;
             }
-            Output output{.bytes = content.size() < summary_piece.size() ? std::span<uint8_t>(summary_piece) : content};
+            Output output{.bytes = content.size() < summary_piece.size() ? std::span<uint8_t>(summary_piece) : content,
+                          .next_page_id = image->pages->next_page_id};
             image->pages->index_summaries.visit_from(summary_pid, &output, encode);
+            if (output.invalid_pid) {
+                return Status::invalid_argument("index summary PID exceeds the Local root");
+            }
             if (output.written == 0) {
                 return Status::internal_error("missing index summaries");
             }
@@ -275,7 +286,7 @@ void LocalCheckpointOperation::State::directory_window()
 
 bool LocalCheckpointOperation::State::retires_roots() const
 {
-    const auto &current = registry->current_;
+    const auto current = registry->pin_roots();
     if (!current) {
         return false;
     }
@@ -285,10 +296,10 @@ bool LocalCheckpointOperation::State::retires_roots() const
 
 void LocalCheckpointOperation::State::begin_catalog()
 {
-    const auto now      = limits.commit_time_ms != 0 ? limits.commit_time_ms : detail::durable_write_time_ms();
-    roots               = detail::reserved_shared<LocalRootSet>(budget.bytes, budget.bytes);
-    roots->commit_seq   = commit_seq;
-    const auto &current = registry->current_;
+    const auto now     = limits.commit_time_ms != 0 ? limits.commit_time_ms : detail::durable_write_time_ms();
+    roots              = detail::reserved_shared<LocalRootSet>(budget.bytes, budget.bytes);
+    roots->commit_seq  = commit_seq;
+    const auto current = registry->pin_roots();
     roots->roots.reserve((current ? current->roots.size() : 0) + 1);
     if (current) {
         roots->roots.assign(current->roots.begin(), current->roots.end());
@@ -297,7 +308,7 @@ void LocalCheckpointOperation::State::begin_catalog()
         image->root.commit_time_ms = now;
         roots->roots.push_back(image);
     }
-    const auto retired = registry->policy().retired(roots->roots, now);
+    const auto retired = limits.publish_selected_root ? 0 : registry->policy().retired(roots->roots, now);
     roots->roots.erase(roots->roots.begin(), roots->roots.begin() + static_cast<std::ptrdiff_t>(retired));
     catalog_bytes = snapshot::root_catalog_bytes(roots->roots.size());
     if (catalog_bytes == 0) {
@@ -364,6 +375,8 @@ void LocalCheckpointOperation::State::catalog_window()
 
 void LocalCheckpointOperation::State::commit_record()
 {
+    roots->catalog_crc    = catalog_crc;
+    roots->catalog_len    = catalog_bytes;
     const auto slot_bytes = snapshot::superblock_slot_bytes(iu);
     auto       status     = snapshot::encode_commit_record_into({.commit_seq   = commit_seq,
                                                                  .catalog_addr = roots->catalog.address,

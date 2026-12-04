@@ -13,6 +13,7 @@
 mod discovery;
 pub(crate) mod group_creation;
 mod group_ops;
+mod local_roots;
 pub mod operation_registry;
 mod replica_ops;
 mod runtime_shutdown;
@@ -141,6 +142,18 @@ pub fn router(state: RegistryArc) -> Router {
             "/stores/:sid/groups/:gid/remotes/:rid",
             axum::routing::delete(replica_ops::remove_remote_replica),
         )
+        .route(
+            "/stores/:sid/groups/:gid/replicas/:rid/roots",
+            get(local_roots::list),
+        )
+        .route(
+            "/stores/:sid/groups/:gid/replicas/:rid/roots/:sequence/check",
+            get(local_roots::check),
+        )
+        .route(
+            "/stores/:sid/groups/:gid/replicas/:rid/roots/:sequence/latest",
+            post(local_roots::select),
+        )
         .route("/stores/:sid/groups/:gid/step-down", post(group_ops::step_down))
         .route(
             "/stores/:sid/groups/:gid/join",
@@ -180,6 +193,9 @@ pub fn router(state: RegistryArc) -> Router {
         group_ops::remove_group,
         group_ops::join_group_via_snapshot,
         group_ops::flush_group,
+        local_roots::list,
+        local_roots::check,
+        local_roots::select,
         group_ops::decide_through,
         group_ops::wipe_user_data,
         group_ops::step_down,
@@ -219,6 +235,7 @@ pub fn router(state: RegistryArc) -> Router {
             StepDownResult,
             crowdb_protocol::mgmt::FlushRequest,
             crowdb_protocol::mgmt::FlushResult,
+            crowdb_protocol::mgmt::LocalRootInfo,
             WipeResult,
             group_ops::ReadinessResponse,
             group_ops::OperationResponse,

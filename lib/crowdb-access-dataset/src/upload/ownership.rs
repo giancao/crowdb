@@ -190,7 +190,10 @@ impl DatasetUploads {
     ) -> Result<bool, UploadError> {
         let mut expected = encode(&record)?;
         for _ in 0..16 {
-            if record.state != PartState::Reclaimed {
+            let published = record.state == PartState::Accepted;
+            // Accepted locations are immutable once the upload has aborted.
+            // Keep their durable publication proof until ChunkDB accepts the clear.
+            if !published && record.state != PartState::Reclaimed {
                 record.state = PartState::Reclaimed;
                 let value = encode(&record)?;
                 match self.store.compare_exchange(key, Some(&expected), &value).await? {
@@ -213,7 +216,12 @@ impl DatasetUploads {
                 return Ok(false);
             }
             *ranges -= record.part.locations.len();
-            if !self.payloads.discard(&record.part.locations).await? {
+            let retired = if published {
+                self.payloads.discard_published(&record.part.locations).await?
+            } else {
+                self.payloads.discard(&record.part.locations).await?
+            };
+            if !retired {
                 return Ok(false);
             }
             if matches!(mode, PartCleanupMode::RemoveMetadata) {
@@ -222,6 +230,7 @@ impl DatasetUploads {
                 self.store.delete(key).await?;
                 return Ok(true);
             }
+            record.state = PartState::Reclaimed;
             record.part.locations.clear();
             match self
                 .store

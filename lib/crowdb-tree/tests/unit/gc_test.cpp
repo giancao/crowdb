@@ -287,8 +287,10 @@ TEST(Gc, CompactSparseBlocksRespectsByteBudget)
     local->gc_active.store(true);
 
     // Write enough data to span multiple blocks.
-    uint64_t slot = 0;
-    for (int i = 0; i < 200; ++i) {
+    // Several blocks must fill even when LZ4 compresses the repeated values.
+    constexpr int key_count = 1024;
+    uint64_t      slot      = 0;
+    for (int i = 0; i < key_count; ++i) {
         ++slot;
         ASSERT_TRUE(t.apply(slot, put_one("k" + std::to_string(i), std::string(128, 'x'))).ok());
     }
@@ -300,7 +302,7 @@ TEST(Gc, CompactSparseBlocksRespectsByteBudget)
         << "fixture must populate multiple complete non-anchor blocks";
 
     // Delete most keys to make blocks sparse.
-    for (int i = 0; i < 200; ++i) {
+    for (int i = 0; i < key_count; ++i) {
         if (i % 20 != 0) {
             ++slot;
             ASSERT_TRUE(t.apply(slot, del_one("k" + std::to_string(i))).ok());
@@ -322,7 +324,7 @@ TEST(Gc, CompactSparseBlocksRespectsByteBudget)
     // At least one block selected (the first eligible is always allowed).
     EXPECT_GE(stats.blocks_selected, 1U);
     // Surviving keys are still readable.
-    for (int i = 0; i < 200; i += 20) {
+    for (int i = 0; i < key_count; i += 20) {
         std::string v;
         uint64_t    s;
         EXPECT_TRUE(t.get(Slice("k" + std::to_string(i)), &s, &v));
@@ -363,8 +365,10 @@ TEST(Gc, CompactSparseBlocksMaintainsDataIntegrity)
     auto local = RuntimeTreeAccess_for_tests::core(t).local_page_store();
     local->gc_active.store(true);
 
-    uint64_t slot = 0;
-    for (int i = 0; i < 200; ++i) {
+    // Several blocks must fill even when LZ4 compresses the repeated values.
+    constexpr int key_count = 1024;
+    uint64_t      slot      = 0;
+    for (int i = 0; i < key_count; ++i) {
         ++slot;
         ASSERT_TRUE(t.apply(slot, put_one("k" + std::to_string(i), std::string(128, 'x'))).ok());
     }
@@ -374,7 +378,7 @@ TEST(Gc, CompactSparseBlocksMaintainsDataIntegrity)
     ASSERT_TRUE(snapshot_1.ok()) << snapshot_1.to_string();
 
     // Delete most keys to create sparse blocks.
-    for (int i = 0; i < 200; ++i) {
+    for (int i = 0; i < key_count; ++i) {
         if (i % 20 != 0) {
             ++slot;
             ASSERT_TRUE(t.apply(slot, del_one("k" + std::to_string(i))).ok());
@@ -406,7 +410,7 @@ TEST(Gc, CompactSparseBlocksMaintainsDataIntegrity)
     ASSERT_TRUE(snapshot_3.ok()) << snapshot_3.to_string();
 
     // All surviving keys must be readable after compaction.
-    for (int i = 0; i < 200; i += 20) {
+    for (int i = 0; i < key_count; i += 20) {
         std::string v;
         uint64_t    s;
         EXPECT_TRUE(t.get(Slice("k" + std::to_string(i)), &s, &v)) << "key " << i << " lost";
@@ -424,7 +428,7 @@ TEST(Gc, CompactSparseBlocksMaintainsDataIntegrity)
     const auto repeated_compaction = t.compact_sparse_blocks(&stats2);
     ASSERT_TRUE(repeated_compaction.ok()) << repeated_compaction.to_string();
     (void)stats2;
-    for (int i = 0; i < 200; i += 20) {
+    for (int i = 0; i < key_count; i += 20) {
         std::string v;
         uint64_t    s;
         EXPECT_TRUE(t.get(Slice("k" + std::to_string(i)), &s, &v)) << "key " << i << " lost after 2nd pass";

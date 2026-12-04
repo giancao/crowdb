@@ -25,6 +25,7 @@ fn small_policy() -> SmallWritePolicy {
         max_batch_objects: 4,
         scale_out_queue_bytes: 2 * KIB,
         scale_out_queue_objects: 2,
+        writer_lease: std::time::Duration::from_secs(20),
         ..SmallWritePolicy::new(crowdb_protocol::chunkdb::rpc::ChunkType::S3Shared)
     }
 }

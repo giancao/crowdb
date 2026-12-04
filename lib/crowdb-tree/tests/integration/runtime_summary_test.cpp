@@ -3,6 +3,7 @@
 #include "common/test_tree_core_chunk.h"
 #include "crowdb-tree/maptable/compressor.h"
 #include "snapshot/chunk_root_codec.h"
+#include "snapshot_publication_test_support.h"
 
 namespace crowdb::tree
 {
@@ -138,6 +139,43 @@ TEST(RuntimeSummary, OrdinaryAndPersistentFlushKeepRoutingForSummaryOnlyChanges)
     const auto writes = test.backend.transport->writes;
     ASSERT_TRUE(test.tree->flush_with_persistent().ok());
     EXPECT_EQ(test.backend.transport->writes, writes);
+}
+
+TEST(RuntimeSummary, ChunkFlushAndReopenKeepHighIndexSummaryPids)
+{
+    test_chunk::TestCoreChunk test(1024);
+    test.config.inner_max_keys   = 3;
+    test.config.leaf_split_bytes = 800;
+    ASSERT_TRUE(test.open().ok());
+    auto              &publisher = TreeCoreAccess::get(*test.tree)->publisher();
+    constexpr uint64_t first     = uint64_t{1} << 48;
+    // Seed only the allocator. Splits, summary publication and recovery use the normal Tree paths.
+    const auto seeded = test_snapshot_publication::publish(
+        publisher, {.expected_next_page_id = publisher.capture()->next_page_id, .next_page_id = first});
+    ASSERT_TRUE(seeded.status.ok()) << seeded.status.to_string();
+    ASSERT_TRUE(test.tree->apply(1, summary_data()).ok());
+    ASSERT_TRUE(test.tree->flush_with_persistent().ok());
+    ASSERT_TRUE(
+        test.tree->apply(2, Batch{.ops = {{.key = "1001", .kind = OpKind::kPut, .value = std::string(59, 'y')}}}).ok());
+    ASSERT_TRUE(test.tree->flush_with_persistent().ok());
+    const auto saved     = publisher.capture();
+    size_t     overrides = 0;
+    for (auto pid = first; pid < saved->next_page_id; ++pid) {
+        if (saved->index_summaries.find(pid)) {
+            const auto page = saved->mapping.get(pid);
+            ASSERT_TRUE(page);
+            EXPECT_GT(page->level, 0U);
+            ++overrides;
+        }
+    }
+    ASSERT_GT(overrides, 0U);
+    EXPECT_EQ(overrides, saved->index_summaries.size());
+    test.tree.reset();
+    const auto opened = test.open();
+    ASSERT_TRUE(opened.ok()) << opened.to_string();
+    EXPECT_TRUE(TreeCoreAccess::get(*test.tree)->capture()->index_summaries.same(saved->index_summaries));
+    EXPECT_EQ(test.tree->get_view("1001").value().to_string(), std::string(59, 'y'));
+    check_summary(*test.tree, 80, 320, 20000 + (79 * 60) - 1);
 }
 
 TEST(RuntimeSummary, FailedChunkRootCommitKeepsPriorSummaryAndRetriesTheSameInput)

@@ -70,10 +70,10 @@ Status ChunkRootCommit::prepare_summaries()
         return Status::Ok();
     }
     const auto count = pages_->index_summaries.size();
-    if (count > detail::kMaxChunkPackBytes / snapshot::kIndexSummaryRecordBytes) {
+    if (count > detail::kMaxChunkPackBytes / snapshot::kChunkIndexSummaryRecordBytes) {
         return Status::resource_exhausted("index summaries exceed a Chunk pack");
     }
-    const auto           length = count * snapshot::kIndexSummaryRecordBytes;
+    const auto           length = count * snapshot::kChunkIndexSummaryRecordBytes;
     detail::ChunkStageId stage;
     detail::ChunkId      chunk;
     auto                 status = ids_->next(PagePurpose::kPageIndex, &stage, &chunk);
@@ -85,13 +85,13 @@ Status ChunkRootCommit::prepare_summaries()
         return status;
     }
     summary_bytes_.resize(length);
-    uint32_t first  = 0;
+    uint64_t first  = 0;
     auto    *output = summary_bytes_.data();
     pages_->index_summaries.visit_from(
-        first, static_cast<void *>(&output), +[](void *raw, uint32_t pid, IndexSummary summary) {
+        first, static_cast<void *>(&output), +[](void *raw, uint64_t pid, IndexSummary summary) {
             auto &position = *static_cast<uint8_t **>(raw);
-            snapshot::encode_index_summary(position, pid, summary);
-            position += snapshot::kIndexSummaryRecordBytes;
+            snapshot::encode_chunk_index_summary(position, pid, summary);
+            position += snapshot::kChunkIndexSummaryRecordBytes;
             return true;
         });
     return Status::Ok();

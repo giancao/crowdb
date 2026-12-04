@@ -149,8 +149,9 @@ struct LocalRecoveryOperation::State : std::enable_shared_from_this<State>
     detail::ReservedVector<snapshot::RootRecord> catalog_roots;
     size_t                                       root_cursor    = 0;
     uint64_t                                     catalog_offset = 0;
-    // Roots at or above this sequence belong to the current catalog.
-    uint64_t                                   previous_floor = 0;
+    // The previous commit can contain a retired prefix or a manually removed suffix.
+    uint64_t                                   previous_floor   = 0;
+    uint64_t                                   previous_ceiling = 0;
     std::shared_ptr<const ProtectedCheckpoint> opened;
     // The newest recovered root with its own mapping segment list.
     std::shared_ptr<const ProtectedCheckpoint>         reference;

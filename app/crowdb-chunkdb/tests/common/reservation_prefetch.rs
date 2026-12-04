@@ -112,6 +112,7 @@ async fn assert_live_writer_protects_group(
             &group_id,
             fence,
             ReservationUpdate {
+                failed_parity: None,
                 strip_sequence: first.strip_sequence,
                 action: StripReservationAction::Consume,
                 acknowledged_cursor: u64::from(first.chunk_offset + first.capacity) * 1024,
@@ -142,6 +143,7 @@ pub(super) async fn confirm_group(
                 group_id,
                 *fence,
                 ReservationUpdate {
+                    failed_parity: None,
                     strip_sequence: strip.strip_sequence,
                     action: StripReservationAction::Consume,
                     acknowledged_cursor: cursor,
@@ -157,6 +159,7 @@ pub(super) async fn confirm_group(
                 group_id,
                 *fence,
                 ReservationUpdate {
+                    failed_parity: None,
                     strip_sequence: strip.strip_sequence,
                     action: StripReservationAction::Confirm,
                     acknowledged_cursor: cursor,
@@ -219,6 +222,7 @@ async fn reservation_confirmation_conflict_reloads_durable_chunk() {
     fence.expected_modify_ts = reserved.chunk.modify_ts;
     let strip = &reserved.group.as_ref().unwrap().strips[0];
     let mut update = ReservationUpdate {
+        failed_parity: None,
         strip_sequence: strip.strip_sequence,
         action: StripReservationAction::Consume,
         acknowledged_cursor: u64::from(strip.chunk_offset + strip.capacity) * 1024,

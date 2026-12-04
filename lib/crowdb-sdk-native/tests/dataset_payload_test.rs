@@ -36,6 +36,7 @@ async fn framed_dataset_upload_and_s3_share_runtime_but_preserve_independent_aut
     let identity = DatasetIdentity::new(NamespacePath::root(), "payload").unwrap();
     let mut policy =
         crowdb_chunk_client::SmallWritePolicy::new(crowdb_protocol::chunkdb::rpc::ChunkType::DatasetShared);
+    policy.writer_lease = std::time::Duration::from_secs(20);
     policy.conversion_enabled = false;
     policy.max_pipelines = 1;
     let dataset = DatasetClient::with_writer_policy(&runtime, identity.clone(), &policy).unwrap();
@@ -191,4 +192,97 @@ async fn multipart_field_streams_a_short_last_part_and_preserves_held_buffers() 
             .collect::<Vec<_>>(),
         b"retained"
     );
+}
+
+#[tokio::test]
+async fn retry_of_expired_part_intent_accepts_one_verified_live_mirror() {
+    use bytes::Bytes;
+    use crowdb_access_dataset::{
+        ChunkKvDatasetStore, ChunkPayloadStorage, DatasetStore, UploadError, UploadPart,
+    };
+    use crowdb_chunk_client::{ChunkAllocator, ChunkIoClient, SmallWritePolicy};
+    use crowdb_protocol::chunkdb::rpc::{ChunkType, QueryChunkRequest, Strip};
+    use std::sync::{atomic::Ordering, Arc};
+    let gate = Arc::new(metadata::TestMutationGate::default());
+    let store = Arc::new(ChunkKvDatasetStore::new(
+        metadata::client_with_gate(gate.clone()).await,
+    ));
+    let backend = write_storage::TestWriteStorage::new();
+    let mut policy = SmallWritePolicy::new(ChunkType::DatasetShared);
+    policy.conversion_enabled = false;
+    policy.mirror_copies = 3;
+    let chunks =
+        ChunkIoClient::from_parts_with_small_policy(backend.clone(), backend.clone(), policy.clone())
+            .unwrap();
+    let uploads = DatasetUploads::new(store.clone(), Arc::new(ChunkPayloadStorage::new(chunks.clone())));
+    let identity = DatasetIdentity::new(NamespacePath::root(), "retry").unwrap();
+    let location = DatasetUploads::location(&identity, OperationId::random()).unwrap();
+    let bytes = Bytes::from_static(b"durable data");
+    uploads
+        .create(
+            &location,
+            bytes.len() as u64,
+            u32::try_from(bytes.len()).unwrap(),
+            Md5::digest(&bytes).into(),
+            1000,
+        )
+        .await
+        .unwrap();
+    gate.hold.store(true, Ordering::Release);
+    let pending = tokio::spawn({
+        let (uploads, location, bytes) = (uploads.clone(), location.clone(), bytes.clone());
+        async move { uploads.put_part(&location, 0, bytes, 1).await }
+    });
+    // Admit Reserved and Intent. Halt the original request before Accepted is submitted.
+    for _ in 0..2 {
+        gate.entered.acquire().await.unwrap().forget();
+        gate.permits.add_permits(1);
+    }
+    gate.entered.acquire().await.unwrap().forget();
+    pending.abort();
+    let _ = pending.await;
+    gate.hold.store(false, Ordering::Release);
+    let mut key = location.clone();
+    key.extend_from_slice(b"\0P\0\0\0\0");
+    let entry: serde_json::Value =
+        serde_json::from_slice(&store.get(&key).await.unwrap().unwrap().bytes).unwrap();
+    assert_eq!(entry["state"], "Intent");
+    let part: UploadPart = serde_json::from_value(entry["part"].clone()).unwrap();
+    let query = QueryChunkRequest {
+        chunk_id: part.locations[0].chunk_id,
+    };
+    let chunk = backend.query_chunk(query.clone()).await.unwrap().chunk.unwrap();
+    assert_eq!(chunk.acknowledged_cursor, 0);
+    let Some(Strip::MirrorStrip(mirror)) = &chunk.strips[0].strip else {
+        panic!("expected mirrors")
+    };
+    for bad in &mirror.segments[..2] {
+        let id = bad.disk_id.unwrap();
+        let key = (id.high, id.low, 0);
+        let previous = backend.data.get(&key).unwrap().value().clone();
+        backend.data.insert(key, Bytes::from(vec![0; previous.len()]));
+    }
+    let calls = backend.writes.load(Ordering::Relaxed);
+    let fresh_client =
+        ChunkIoClient::from_parts_with_small_policy(backend.clone(), backend.clone(), policy).unwrap();
+    let fresh = DatasetUploads::new(store, Arc::new(ChunkPayloadStorage::new(fresh_client.clone())));
+    assert!(matches!(
+        fresh.put_part(&location, 0, bytes.clone(), 2).await,
+        Err(UploadError::Pending)
+    ));
+    assert_eq!(fresh.put_part(&location, 0, bytes, 200).await.unwrap(), part);
+    assert_eq!(backend.writes.load(Ordering::Relaxed), calls);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let chunk = backend.query_chunk(query.clone()).await.unwrap().chunk.unwrap();
+            if chunk.strips[0].unavailable_segments.len() == 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    chunks.shutdown_small_writes().await.unwrap();
+    fresh_client.shutdown_small_writes().await.unwrap();
 }

@@ -126,6 +126,7 @@ fn strip(id: ChunkId, index: u32, size: u32, copies: u32) -> ChunkStrip {
                         high: id.high ^ u64::from(copy),
                         low: id.low,
                     }),
+                    owner_chunk: Some(id),
                     unit_offset: u64::from(index),
                     unit_count: 1,
                     ..Segment::default()
@@ -158,7 +159,10 @@ impl ChunkAllocator for TestWriteStorage {
         };
         self.chunks
             .insert((id.high, id.low), ArcSwap::from_pointee(chunk.clone()));
-        Ok(AllocateChunkResponse { chunk: Some(chunk) })
+        Ok(AllocateChunkResponse {
+            writer_lease_remaining_ms: request.writer_lease_ms,
+            chunk: Some(chunk),
+        })
     }
     async fn append_chunk(&self, request: AppendChunkRequest) -> Result<AppendChunkResponse> {
         let id = request.chunk_id.unwrap();
@@ -205,7 +209,10 @@ impl ChunkAllocator for TestWriteStorage {
         let chunk = self.update(id, |chunk| {
             chunk.acknowledged_cursor = request.acknowledged_cursor;
         });
-        Ok(AdvanceChunkWriteResponse { chunk: Some(chunk) })
+        Ok(AdvanceChunkWriteResponse {
+            writer_lease_remaining_ms: request.writer_lease_ms,
+            chunk: Some(chunk),
+        })
     }
     async fn delete_chunk(&self, request: DeleteChunkRequest) -> Result<DeleteChunkResponse> {
         self.deletes.fetch_add(1, Ordering::AcqRel);
@@ -213,6 +220,31 @@ impl ChunkAllocator for TestWriteStorage {
             chunk.state = ChunkState::Deleted as i32;
         });
         Ok(DeleteChunkResponse { chunk: Some(chunk) })
+    }
+    async fn ad_hoc_ec_recovery(&self, request: AdHocEcRecoveryRequest) -> Result<AdHocEcRecoveryResponse> {
+        let id = request.chunk_id.unwrap();
+        let failed = request.failed_segment.unwrap();
+        assert_eq!(failed.owner_chunk, Some(id));
+        if self.chunk(id).modify_ts != request.expected_modify_ts {
+            return Ok(AdHocEcRecoveryResponse {
+                disposition: AdHocEcRecoveryDisposition::Stale,
+                data: vec![],
+            });
+        }
+        self.update(id, |chunk| {
+            let strip = chunk
+                .strips
+                .iter_mut()
+                .find(|s| s.strip_sequence == request.strip_sequence)
+                .unwrap();
+            if !strip.unavailable_segments.contains(&failed) {
+                strip.unavailable_segments.push(failed);
+            }
+        });
+        Ok(AdHocEcRecoveryResponse {
+            disposition: AdHocEcRecoveryDisposition::Marked,
+            data: vec![],
+        })
     }
     async fn query_chunk(&self, request: QueryChunkRequest) -> Result<QueryChunkResponse> {
         Ok(QueryChunkResponse {

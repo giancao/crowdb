@@ -76,10 +76,10 @@ impl SmallWritePolicy {
             chunk_capacity: 256 * MIB as u64,
             small_strip_prefetch_count: 32,
             mirror_copies: 2,
-            conversion_enabled: true,
+            conversion_enabled: chunk_type.is_shared_object(),
             conversion_data_num: 8,
             conversion_code_num: 4,
-            writer_lease: Duration::from_secs(30),
+            writer_lease: Duration::from_millis(crowdb_protocol::timing::DEFAULT_WRITER_LIVENESS_MS),
             failed_disk_ttl: Duration::from_secs(60),
             repair_attempts_per_replica: 3,
         }

@@ -48,8 +48,6 @@ class RpcChunkTransport final : public ChunkTransport
                                              ChunkTransportCompletion completion) const override;
     void submit_delete_chunk_ranges(ChunkId id, std::span<const ChunkByteRange> ranges, bool *chunk_deleted,
                                     ChunkTransportCompletion completion) override;
-    void submit_advance_write(ChunkId id, uint64_t expected, uint64_t acknowledged,
-                              ChunkTransportCompletion completion) override;
     void submit_seal_chunk(ChunkId id, uint64_t epoch, uint64_t written, ChunkTransportCompletion completion) override;
 
     [[nodiscard]] bool valid() const;

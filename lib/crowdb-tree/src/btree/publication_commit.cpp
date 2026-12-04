@@ -347,12 +347,12 @@ PublicationResult PublicationCoordinator::commit(const PublicationTransaction &t
         for (const auto &page : transaction.pages) {
             if (page.expected && page.expected->level != 0 && logical_page_change(page) &&
                 current->state->index_summaries.find(page.page_id)) {
-                removed.push_back({.pid = static_cast<uint32_t>(page.page_id), .summary = std::nullopt});
+                removed.push_back({.pid = page.page_id, .summary = std::nullopt});
             }
         }
         if (next->root_page_id != current->state->root_page_id &&
             current->state->index_summaries.find(next->root_page_id)) {
-            removed.push_back({.pid = static_cast<uint32_t>(next->root_page_id), .summary = std::nullopt});
+            removed.push_back({.pid = next->root_page_id, .summary = std::nullopt});
         }
         std::ranges::sort(removed, {}, &IndexSummaries::Change::pid);
         const auto duplicates = std::ranges::unique(removed, {}, &IndexSummaries::Change::pid);

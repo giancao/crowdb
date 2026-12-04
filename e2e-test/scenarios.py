@@ -171,6 +171,9 @@ KV_CASES = (
     Case("kv.management", "kv::progressive::topology_wiring_and_progressive_setup", (0, 0)),
     Case("kv.management", "kv::maintenance::synchronous_step_down_fence"),
     Case("kv.management", "kv::maintenance::flush_and_wipe_preserve_group_and_resume_writes"),
+    Case("kv.management", "kv::maintenance::idle_local_tree_retires_old_roots_without_advancing_coverage",
+         kv_config=("[tree.tuning]\nmin_retained_roots = 1\nroot_retention_duration_ms = 5000\n"
+                    "[election]\nmaintenance_tick_ms = 200\nsnapshot_time_threshold_ms = 500\n")),
     Case("kv.management", "kv::operations::async_and_sync_leader_lifecycle", (0, 1, 2), True),
     Case("kv.routing", "kv::routing::multi_store_isolation_and_recovery", wired=True,
          stores_per_node=((1, 2),) * 3, groups=(10,), restart=True),
@@ -278,7 +281,7 @@ CHUNK_CLIENT_CASES = (
     Case("chunk-client.small_flow", "chunk_client::small_flow::batching::eight_closed_mirror_strips_become_one_durable_ec_strip_without_reread", chunkdb_storage=True, storage_backend="mem"),
     Case("chunk-client.small_flow", "chunk_client::small_flow::conversion::consecutive_conversion_groups_keep_one_mibibyte_shard_geometry", chunkdb_storage=True, storage_backend="mem"),
     Case("chunk-client.small_flow", "chunk_client::small_flow::conversion::chunkdb_takes_over_durable_conversion_task_after_client_io_failure", chunkdb_storage=True, storage_backend="mem"),
-    Case("chunk-client.small_flow", "chunk_client::small_flow::conversion::manual_chunkdb_trigger_converts_closed_active_range_end_to_end", chunkdb_storage=True),
+    Case("chunk-client.small_flow", "chunk_client::small_flow::conversion::manual_chunkdb_trigger_converts_full_mirrors_after_seal", chunkdb_storage=True),
     Case("chunk-client.small_flow", "chunk_client::small_flow::background_conversion::automatic_chunkdb_scan_converts_three_groups_and_preserves_tail", chunkdb_storage=True),
     Case("chunk-client.small_flow", "chunk_client::small_flow::background_conversion::chunkdb_restart_recovers_an_inflight_conversion_claim", chunkdb_storage=True, storage_backend="mem"),
     Case("chunk-client.small_flow", "chunk_client::small_flow::replica_repair::small_write_repairs_failed_replica_through_real_chunkdb_and_diskio", chunkdb_storage=True, storage_backend="mem"),

@@ -22,6 +22,16 @@ bool same_entry(const DirEntry &left, const DirEntry &right) noexcept
 
 void LocalRecoveryOperation::State::next_record()
 {
+    if (limits.request != nullptr && limits.request->pinned) {
+        const auto &pin = *limits.request->pinned;
+        records[0]      = {.commit_seq   = pin.commit_seq,
+                           .catalog_addr = pin.catalog.address,
+                           .catalog_len  = pin.catalog_len,
+                           .catalog_crc  = pin.catalog_crc};
+        record_count    = 1;
+        begin_catalog();
+        return;
+    }
     const auto bytes = snapshot::superblock_slot_bytes(domain.iu_size);
     while (slot < records.size() && (slot + 1) * bytes > readable_bytes) {
         ++slot;
@@ -31,6 +41,10 @@ void LocalRecoveryOperation::State::next_record()
         return;
     }
     if (record_count == 0) {
+        if (limits.request != nullptr) {
+            finish(limits.request->listing != nullptr ? Status::Ok() : Status::not_found());
+            return;
+        }
         activate();
         return;
     }
@@ -77,6 +91,8 @@ void LocalRecoveryOperation::State::begin_catalog()
     const auto &record = records[record_index];
     set                = detail::reserved_shared<LocalRootSet>(budget.bytes, budget.bytes);
     set->commit_seq    = record.commit_seq;
+    set->catalog_len   = record.catalog_len;
+    set->catalog_crc   = record.catalog_crc;
     loading_catalog    = true;
     catalog_offset     = 0;
     catalog_content.clear();
@@ -146,7 +162,39 @@ void LocalRecoveryOperation::State::catalog_read()
     }
     catalog_content.clear();
     loading_catalog = false;
-    root_cursor     = catalog_roots.size();
+    if (auto *request = limits.request; request != nullptr && !current_set) {
+        if (request->listing != nullptr) {
+            for (const auto &root : catalog_roots) {
+                request->listing->push_back({.snapshot_seq      = root.snapshot_seq,
+                                             .last_applied_slot = root.last_applied_slot,
+                                             .commit_time_ms    = root.commit_time_ms});
+            }
+            finish(Status::Ok());
+            return;
+        }
+        const auto selected = std::ranges::find(catalog_roots, request->sequence, &snapshot::RootRecord::snapshot_seq);
+        if (selected == catalog_roots.end()) {
+            finish(Status::not_found());
+            return;
+        }
+        if (request->pinned &&
+            !std::ranges::binary_search(request->pinned->roots, request->sequence, {},
+                                        [](const auto &checkpoint) { return checkpoint->root.snapshot_seq; })) {
+            finish(Status::corruption("retained root failed extent recovery"));
+            return;
+        }
+        request->publish = request->set_latest && selected + 1 != catalog_roots.end();
+        if (request->publish) {
+            report->superseded = detail::reserved_shared<LocalRootSet>(budget.bytes, budget.bytes);
+        }
+        else {
+            // Checking one root needs no allocator for future writes.
+            const auto root = *selected;
+            catalog_roots.assign(1, root);
+            record_count = 1;
+        }
+    }
+    root_cursor = catalog_roots.size();
     next_root();
 }
 
@@ -158,28 +206,19 @@ void LocalRecoveryOperation::State::catalog_failed()
     if (set) {
         discarded.push_back(std::move(set));
     }
-    if (current_set) {
-        // Only the current catalog is needed; the other record names state
-        // that is kept merely until the next commit.
-        activate();
-        return;
-    }
-    CRB_LOG_WARN("local recovery: the root catalog of commit {} does not verify", records[record_index].commit_seq);
-    if (++record_index == record_count) {
-        finish(Status::corruption("no commit record has a valid root catalog"));
-        return;
-    }
-    begin_catalog();
+    // This older commit only protects extents until the next commit.
+    activate();
 }
 
 void LocalRecoveryOperation::State::next_root()
 {
     while (root_cursor > 0) {
         const auto &record = catalog_roots[--root_cursor];
-        if (current_set && record.snapshot_seq >= previous_floor) {
+        if (current_set && record.snapshot_seq >= previous_floor && record.snapshot_seq <= previous_ceiling) {
             continue;
         }
-        begin_root(record, !current_set && !opened);
+        begin_root(record, !current_set && !opened &&
+                               (limits.request == nullptr || record.snapshot_seq == limits.request->sequence));
         return;
     }
     std::ranges::reverse(set->roots);
@@ -192,8 +231,9 @@ void LocalRecoveryOperation::State::next_root()
         finish(Status::corruption("no retained root is valid"));
         return;
     }
-    previous_floor = catalog_roots.front().snapshot_seq;
-    current_set    = std::move(set);
+    previous_floor   = catalog_roots.front().snapshot_seq;
+    previous_ceiling = catalog_roots.back().snapshot_seq;
+    current_set      = std::move(set);
     if (++record_index == record_count) {
         activate();
         return;
@@ -287,7 +327,12 @@ void LocalRecoveryOperation::State::root_complete()
     if (listed) {
         reference = image;
     }
-    set->roots.push_back(std::move(image));
+    if (!current_set && report->superseded && image->root.snapshot_seq > limits.request->sequence) {
+        report->superseded->roots.push_back(std::move(image));
+    }
+    else {
+        set->roots.push_back(std::move(image));
+    }
     clear_root();
     next_root();
 }
@@ -310,13 +355,20 @@ void LocalRecoveryOperation::State::root_failed()
 void LocalRecoveryOperation::State::reject(Status status)
 {
     const bool invalid = status.code() == Code::kCorruption;
-    if (invalid && image) {
+    if (invalid && image && !opening) {
         root_failed();
     }
-    else if (invalid && loading_catalog) {
+    else if (invalid && loading_catalog && current_set) {
         catalog_failed();
     }
     else {
+        if (invalid && image) {
+            CRB_LOG_ERROR("local recovery: cannot open root {} of commit {}", image->root.snapshot_seq,
+                          set->commit_seq);
+        }
+        else if (invalid && loading_catalog) {
+            CRB_LOG_ERROR("local recovery: cannot open the catalog of commit {}", set->commit_seq);
+        }
         finish(std::move(status));
     }
 }

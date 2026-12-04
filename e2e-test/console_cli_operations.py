@@ -7,7 +7,7 @@ import signal
 import subprocess
 import time
 
-from fixture import request
+from fixture import request, wait
 
 
 def observation(cluster):
@@ -195,6 +195,7 @@ def logical(cluster):
     assert "90" in groups and "91" in groups, groups
     cluster.invoke("paxos-kv", "data", "put", "--store", "9", "--group", "90", "--key", "witness", "--value", "owned")
     assert "owned" in cluster.invoke("paxos-kv", "data", "get", "--store", "9", "--group", "90", "--key", "witness")
+    replica_roots(cluster)
     replicas(cluster)
     cluster.invoke("paxos-kv", "group", "remove", "--store", "9", "--group", "91")
     groups = cluster.invoke("paxos-kv", "group", "list", "--store", "9")
@@ -202,6 +203,33 @@ def logical(cluster):
     cluster.invoke("paxos-kv", "store", "remove", "--id", "9")
     stores = cluster.invoke("paxos-kv", "store", "list")
     assert not any(line.split()[0] == "9" for line in stores.splitlines() if line.split()), stores
+
+
+def replica_roots(cluster):
+    """Select a retained root on replica 900 and observe its original journal catch up."""
+    group = ("--store", "9", "--group", "90")
+    roots = ("paxos-kv", "replica", "roots", *group, "--replica", "900")
+
+    def replica(origin):
+        return next((g for s in request(origin, "/topology")["stores"] if s["store_id"] == 9
+                     for g in s["groups"] if g["group_id"] == 90 and g["local_replica_id"] == 900), None)
+
+    owner = next(origin for origin in cluster.origins if replica(origin))
+    coverage = []
+    for value in ("checkpoint", "journal"):
+        cluster.invoke("paxos-kv", "data", "put", *group, "--key", "root-test", "--value", value)
+        coverage.append(request(owner, "/stores/9/groups/90/flush", {"persistent": True})["durable_slot"])
+    assert coverage[0] < coverage[1], coverage
+    rows = [line.split() for line in cluster.invoke(*roots, "list").splitlines()
+            if line.split() and line.split()[0].isdigit()]
+    matching = [row[0] for row in rows if int(row[1]) == coverage[0]]
+    assert matching, (coverage, rows)
+    sequence = matching[-1]
+    assert cluster.invoke(*roots, "check", sequence).strip() == f"root {sequence} is healthy"
+    assert cluster.invoke(*roots, "set-latest", sequence).strip() == f"replica 900 restarted from root {sequence}"
+    wait(lambda: replica(owner), lambda g: g and g["read_state"]["contiguous_applied"] >= coverage[1],
+         "replica 900 applies the journal suffix", seconds=30)
+    assert "journal" in cluster.invoke("paxos-kv", "data", "get", *group, "--key", "root-test")
 
 
 def replicas(cluster):

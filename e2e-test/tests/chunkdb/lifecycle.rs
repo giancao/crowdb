@@ -2,6 +2,7 @@
 // Licensed under the Apache License, Version 2.0.
 
 use crowdb_chunkdb_client::{ChunkdbClient, ChunkdbClientError, ChunkdbRpcTransport};
+use crowdb_diskdb_client::{DiskdbClient, DiskdbRpcTransport};
 use crowdb_paxos_kv_client::{GetOutcome, ReadMode, ServiceRegistryClient};
 use crowdb_protocol::chunkdb::rpc::{
     AllocateChunkRequest, Chunk, ChunkRange, ChunkState, ChunkType, DeleteChunkRangeRequest,
@@ -17,7 +18,27 @@ async fn allocate_seal_delete_preserves_physical_placement_and_free_facts() {
         ServiceRegistryClient::new(crate::common::hardware::kv_client()),
         Arc::new(ChunkdbRpcTransport::new()),
     );
+    let disks = DiskdbClient::new(
+        ServiceRegistryClient::new(crate::common::hardware::kv_client()),
+        Arc::new(DiskdbRpcTransport::new()),
+    );
+    disks.refresh_endpoints().await.unwrap();
+    let before_allocation = reusable_bytes(&disks).await;
     let chunk = allocate_protected(&client).await;
+    let mut allocations = std::collections::HashSet::new();
+    let mut physical_bytes = 0;
+    for strip in &chunk.strips {
+        let Some(Strip::MirrorStrip(mirror)) = &strip.strip else {
+            panic!("expected mirrors")
+        };
+        for segment in &mirror.segments {
+            if allocations.insert(*segment) {
+                physical_bytes += u64::from(segment.unit_count) * u64::from(strip.unit_kb) * 1024;
+            }
+        }
+    }
+    assert_eq!(physical_bytes, 9 * 1024 * 1024);
+    assert_eq!(before_allocation - reusable_bytes(&disks).await, physical_bytes);
     let id = chunk.id.unwrap();
     let queried = client
         .query_chunk(QueryChunkRequest { chunk_id: Some(id) })
@@ -64,6 +85,21 @@ async fn allocate_seal_delete_preserves_physical_placement_and_free_facts() {
     wait_cleaned(&client, id).await;
     assert_free_facts(segments).await;
     assert_free_facts(&trimmed).await;
+    for disk_id in allocations
+        .iter()
+        .map(|segment| segment.disk_id.unwrap())
+        .collect::<std::collections::HashSet<_>>()
+    {
+        let compacted = disks
+            .compact_zone(crowdb_protocol::diskdb::rpc::CompactZoneRequest {
+                disk_id: Some(disk_id),
+                zone_indices: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert!(!compacted.zones.is_empty() && compacted.zones.iter().all(|zone| zone.success));
+    }
+    assert_eq!(reusable_bytes(&disks).await, before_allocation);
     let again = client
         .delete_chunk(DeleteChunkRequest { chunk_id: Some(id) })
         .await
@@ -122,6 +158,14 @@ async fn verify_deleted_notification(client: &ChunkdbClient, deleted: &Chunk) {
 /// request names no writer, and a request made from an older record changes
 /// nothing and brings the current record back.
 async fn verify_valid_length_record(client: &ChunkdbClient, allocated: &Chunk, unit: u64) {
+    assert_eq!(allocated.bitmap_unit_bytes, u32::try_from(unit).unwrap());
+    assert!(allocated.strips[0].usage_bitmap.iter().all(|byte| *byte == 0));
+    assert!(matches!(
+        client
+            .delete_chunk_range(DeleteChunkRangeRequest::one(allocated.id.unwrap(), 0, 1))
+            .await,
+        Err(ChunkdbClientError::Aborted(_))
+    ));
     let record = |expected_modify_ts, valid_length| async move {
         client
             .record_chunk_valid_length(RecordChunkValidLengthRequest {
@@ -138,6 +182,7 @@ async fn verify_valid_length_record(client: &ChunkdbClient, allocated: &Chunk, u
     assert_eq!(recorded.id, allocated.id);
     assert_eq!(recorded.state, ChunkState::Active as i32);
     assert_eq!(recorded.acknowledged_cursor, unit);
+    assert_eq!(recorded.strips[0].usage_bitmap[0], 0b01);
     assert_eq!(recorded.modify_ts, allocated.modify_ts + 1);
     assert_eq!(recorded.writer_epoch, allocated.writer_epoch);
     assert_eq!(record(allocated.modify_ts, 2 * unit).await, recorded);
@@ -174,6 +219,7 @@ async fn verify_range_notification(client: &ChunkdbClient) {
         .unwrap()
         .chunk
         .unwrap();
+    assert_eq!(sealed.strips[0].usage_bitmap[0], 0b11);
     let query = || async {
         client
             .query_chunk(QueryChunkRequest { chunk_id: Some(id) })
@@ -186,13 +232,8 @@ async fn verify_range_notification(client: &ChunkdbClient) {
     assert!(matches!(
         client
             .delete_chunk_range(DeleteChunkRangeRequest {
-                chunk_id: Some(id),
-                ranges: vec![ChunkRange {
-                    offset: 134,
-                    size: 234,
-                }],
                 expected_modify_ts: sealed.modify_ts,
-                valid_length: 0,
+                ..DeleteChunkRangeRequest::one(id, 134, 234)
             })
             .await,
         Err(ChunkdbClientError::InvalidArgument(_))
@@ -217,7 +258,7 @@ async fn verify_range_notification(client: &ChunkdbClient) {
     );
     let retired_range = query().await;
     assert_eq!(retired_range.modify_ts, sealed.modify_ts + 1);
-    assert_ne!(retired_range, sealed);
+    assert_eq!(retired_range.strips[0].usage_bitmap[0], 0b01);
     // Repeating the notification finds the units already clear and is a no-op.
     assert!(!client.delete_chunk_range(request).await.unwrap().reclaimed);
     assert_eq!(query().await, retired_range);
@@ -272,6 +313,19 @@ async fn wait_cleaned(client: &ChunkdbClient, id: crowdb_protocol::common::Chunk
         );
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
+}
+
+async fn reusable_bytes(disks: &DiskdbClient) -> u64 {
+    let mut bytes = 0;
+    for id in disks.disk_group_ids() {
+        let response = disks.query_disk_group(id).await.unwrap();
+        bytes += response
+            .disk_groups
+            .iter()
+            .map(|group| group.free_bytes)
+            .sum::<u64>();
+    }
+    bytes
 }
 
 async fn assert_free_facts(segments: &[crowdb_protocol::diskdb::rpc::Segment]) {

@@ -42,8 +42,7 @@ struct TestRangeDeleteStack
     {
         auto status = await_chunk_rpc<&RpcChunkTransport::submit_allocate_fixed_chunk>(
             *transport, id, 4U * 1024U * 1024U, 17, PagePurpose::kBtreePage);
-        return status.ok() ? await_chunk_rpc<&RpcChunkTransport::submit_advance_write>(*transport, id, 0, bytes)
-                           : status;
+        return status.ok() ? transport->record_written(id, bytes) : status;
     }
 
     Status retire(std::span<const ChunkByteRange> ranges)
@@ -77,12 +76,8 @@ TEST(RpcChunkRangeDelete, RangesTravelInOneRequestAndTheReplyBecomesTheCachedRec
         EXPECT_EQ(stack.service().ranges, sent);
     }
 
-    // The deletion moved the chunk record from version 3 to 4. The writer's
-    // next advance sends the new version and does not ask for the record.
-    ASSERT_TRUE(
-        await_chunk_rpc<&RpcChunkTransport::submit_advance_write>(*stack.transport, stack.id, 16 * kUnit, 20 * kUnit)
-            .ok());
-    EXPECT_EQ(stack.service().advance_modify_ts.load(), 4U);
+    ASSERT_TRUE(await_chunk_rpc<&RpcChunkTransport::submit_append_strips>(*stack.transport, stack.id, kUnit).ok());
+    EXPECT_EQ(stack.service().append_modify_ts.load(), 4U);
     EXPECT_EQ(stack.service().queries.load(), queries);
 }
 
@@ -96,13 +91,7 @@ TEST(RpcChunkRangeDelete, ADeletedOrMissingChunkIsSuccessAndLeavesNoCachedRecord
         const auto                          status = stack.retire(ranges);
         EXPECT_TRUE(status.ok()) << status.to_string();
         EXPECT_TRUE(stack.deleted);
-        // Nothing of the chunk is cached any more, so it cannot be advanced.
-        const auto advances = stack.service().advances.load();
-        EXPECT_EQ(
-            await_chunk_rpc<&RpcChunkTransport::submit_advance_write>(*stack.transport, stack.id, 4 * kUnit, 8 * kUnit)
-                .code(),
-            Code::kUnavailable);
-        EXPECT_EQ(stack.service().advances.load(), advances);
+        EXPECT_EQ(stack.transport->record_written(stack.id, 8 * kUnit).code(), Code::kUnavailable);
     }
 }
 

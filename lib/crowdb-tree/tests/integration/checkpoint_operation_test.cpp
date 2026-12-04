@@ -1,7 +1,10 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
+#include "btree/tree_core_checkpoint_internal.h"
+#include "common/test_tree_core_chunk.h"
 #include "local_checkpoint_test_support.h"
 #include "snapshot/checkpoint_operation.h"
+#include "snapshot/operation_wait.h"
 #include "snapshot/snapshot_baseline.h"
 
 namespace crowdb::tree
@@ -128,6 +131,46 @@ TEST(CheckpointOperation, DurableCommitReconcilesOnlyItsCapturedView)
                   TreeWorkCause::Checkpoint)][static_cast<size_t>(TreeWorkCounter::RebaseMismatches)],
               1U);
     test.local.expect_read("v");
+}
+
+TEST(CheckpointOperation, APageChangedDuringChunkCheckpointHoldsTheRetirementBound)
+{
+    test_chunk::TestCoreChunk store;
+    ASSERT_TRUE(store.open().ok());
+    TestCheckpointPipeline test;
+    auto                  &core        = *TreeCoreAccess::get(*store.tree);
+    auto                   state       = std::static_pointer_cast<PageChunkStoreState>(core.page_chunk_store());
+    auto                   preparation = std::make_shared<checkpoint_detail::Preparation>();
+    preparation->core                  = &core;
+    preparation->work_allocations      = core.accepted_allocations();
+    preparation->options               = checkpoint_detail::defaults(core);
+    preparation->cpu_progress          = core.cpu_progress();
+    ASSERT_TRUE(core.operation_lifetime().acquire(core.accepted_allocations(), &preparation->ticket).ok());
+    std::atomic<bool> replaced{false};
+    store.backend.transport->before_write = [&] {
+        if (!replaced.exchange(true)) {
+            test.replace_live();
+        }
+    };
+    ASSERT_TRUE(CheckpointOperation::create(
+                    preparation, test.publisher, {}, preparation->ticket->page_store(core.async_page_store()),
+                    core.binding()->cpu(), core.binding()->lane(), preparation->options,
+                    {.bytes = core.accepted_allocations()}, core.accepted_allocations(), {}, {},
+                    [preparation](const TreeRoot &view, const CapturedWritePlan *plan, CheckpointWork *out) {
+                        return preparation->work(view, plan, out);
+                    },
+                    &test.operation, {}, {}, {}, {}, state)
+                    .ok());
+    const auto status                     = detail::wait_snapshot_operation(test.operation);
+    store.backend.transport->before_write = {};
+    ASSERT_TRUE(status.ok()) << status.to_string() << " primary frames " << test.operation->result().primary_frames
+                             << " writes " << store.backend.transport->writes << " commits "
+                             << store.backend.catalog->commit_calls;
+    ASSERT_TRUE(replaced.load());
+    EXPECT_TRUE(test.operation->result().durable_committed);
+    EXPECT_EQ(test.operation->result().rebase_deferred, 1U);
+    EXPECT_EQ(state->root_generation.load(), 1U);
+    EXPECT_EQ(state->caught_up_generation.load(), 0U);
 }
 
 TEST(CheckpointOperation, FailedMetadataAbortsPublicationWithoutAdvancingDurability)

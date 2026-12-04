@@ -32,6 +32,7 @@ pub struct StripReader {
     recovery_memory: Arc<Semaphore>,
     recovery_memory_limit: usize,
     ad_hoc: Option<Arc<ClientRecovery>>,
+    pub(super) sync_recovered_mirrors: bool,
 }
 
 impl StripReader {
@@ -49,6 +50,7 @@ impl StripReader {
             recovery_memory,
             recovery_memory_limit,
             ad_hoc: None,
+            sync_recovered_mirrors: false,
         }
     }
 
@@ -162,7 +164,15 @@ impl StripReader {
                 continue;
             }
             match self.read_target(segment, unit_bytes, offset, length).await {
-                Ok(data) => return Ok((data, failed_segments, vec![*segment])),
+                Ok(data) => {
+                    if self.sync_recovered_mirrors {
+                        if let Err(error) = self.disk_io.fsync(segment).await {
+                            failures.push(error.to_string());
+                            continue;
+                        }
+                    }
+                    return Ok((data, failed_segments, vec![*segment]));
+                }
                 Err(crate::IoError::ReadInterrupted(detail)) => {
                     return Err((ReadError::Interrupted(detail), failed_segments));
                 }

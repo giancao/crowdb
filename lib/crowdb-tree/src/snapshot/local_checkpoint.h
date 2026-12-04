@@ -129,6 +129,8 @@ struct LocalRootSet
 
     uint64_t        commit_seq = 0;
     ProtectedExtent catalog;
+    uint32_t        catalog_len = 0;
+    uint32_t        catalog_crc = 0;
     Roots           roots;
 };
 
@@ -178,8 +180,8 @@ class LocalCheckpointRegistry
         return coverage_.load(std::memory_order_acquire);
     }
 
-    // Lowest coverage among the roots of the current catalog: reopening may
-    // fall back to any retained root, so replay input is needed from here on.
+    // Lowest coverage a manual recovery may select from the current catalog.
+    // The host retains replay input from this slot onward.
     [[nodiscard]] uint64_t oldest_retained_coverage() const noexcept
     {
         return oldest_coverage_.load(std::memory_order_acquire);
@@ -194,6 +196,13 @@ class LocalCheckpointRegistry
     [[nodiscard]] uint64_t retained_roots() const noexcept
     {
         return root_count_.load(std::memory_order_acquire);
+    }
+
+    // An online inspection pins one published catalog and its extents while
+    // checkpoints continue publishing and retiring other roots.
+    [[nodiscard]] std::shared_ptr<const LocalRootSet> pin_roots() const noexcept
+    {
+        return current_.load(std::memory_order_acquire);
     }
 
     [[nodiscard]] bool needs_recovery() const noexcept
@@ -223,23 +232,24 @@ class LocalCheckpointRegistry
 
     [[nodiscard]] std::shared_ptr<const ProtectedCheckpoint> latest() const noexcept
     {
-        return current_ && !current_->roots.empty() ? current_->roots.back() : nullptr;
+        const auto current = pin_roots();
+        return current && !current->roots.empty() ? current->roots.back() : nullptr;
     }
 
-    std::shared_ptr<ExtentLedger>       ledger_;
-    RootRetentionPolicy                 policy_;
-    std::shared_ptr<const LocalRootSet> current_;
-    std::shared_ptr<const LocalRootSet> previous_;
-    std::shared_ptr<const LocalRootSet> candidate_;
-    std::atomic<bool>                   busy_{false};
-    std::atomic<bool>                   uncertain_{false};
-    std::atomic<bool>                   retired_pinned_{false};
-    std::atomic<uint64_t>               coverage_{0};
-    std::atomic<uint64_t>               oldest_coverage_{0};
-    std::atomic<uint64_t>               sequence_{0};
-    std::atomic<uint64_t>               root_count_{0};
-    uint64_t                            commit_sequence_ = 0;
-    uint64_t                            generation_      = 0;
+    std::shared_ptr<ExtentLedger>                    ledger_;
+    RootRetentionPolicy                              policy_;
+    std::atomic<std::shared_ptr<const LocalRootSet>> current_;
+    std::shared_ptr<const LocalRootSet>              previous_;
+    std::shared_ptr<const LocalRootSet>              candidate_;
+    std::atomic<bool>                                busy_{false};
+    std::atomic<bool>                                uncertain_{false};
+    std::atomic<bool>                                retired_pinned_{false};
+    std::atomic<uint64_t>                            coverage_{0};
+    std::atomic<uint64_t>                            oldest_coverage_{0};
+    std::atomic<uint64_t>                            sequence_{0};
+    std::atomic<uint64_t>                            root_count_{0};
+    uint64_t                                         commit_sequence_ = 0;
+    uint64_t                                         generation_      = 0;
 };
 
 struct LocalCheckpointLimits
@@ -249,6 +259,9 @@ struct LocalCheckpointLimits
     // Commit even when the root is unchanged, so that roots the previous
     // commit retired stop being pinned by the other commit record.
     bool retire_previous_roots = false;
+    // Explicit offline selection has already validated the root and protected
+    // both commit slots. Publish the selected prefix without retiring more roots.
+    bool publish_selected_root = false;
     // Wall clock of this commit in milliseconds; zero reads the system clock.
     uint64_t commit_time_ms = 0;
 };

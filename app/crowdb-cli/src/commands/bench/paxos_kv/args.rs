@@ -33,6 +33,9 @@ pub struct PaxosKvArgs {
     /// 70% 64B, 20% 1KiB, 10% 16KiB, assigned deterministically by key ID.
     #[arg(long, global = true)]
     pub mixed_values: bool,
+    /// Generate reproducible pseudorandom payloads for incompressible value measurements.
+    #[arg(long, global = true)]
+    pub incompressible_values: bool,
     #[arg(long, default_value_t = 0, global = true)]
     pub store: u64,
     /// Existing workload group. Group 0 is reserved for control-plane data.

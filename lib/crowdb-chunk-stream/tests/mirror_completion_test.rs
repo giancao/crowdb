@@ -33,7 +33,6 @@ async fn acknowledged_multiframe_writes_survive_reopen_without_any_cursor_commit
     let payload = Bytes::from(vec![0x6b; 2 * 1024 * 1024]);
     let first = stream.append(std::slice::from_ref(&payload)).await.unwrap();
     stream.append(&[Bytes::from_static(b"last")]).await.unwrap();
-    assert_eq!(store.cursor_advance_count(), 0);
     assert_eq!(
         store.metadata_publish_count(),
         1,
@@ -64,11 +63,6 @@ async fn acknowledged_multiframe_writes_survive_reopen_without_any_cursor_commit
         recovered.read_at(payload.len() as u64, 4).await.unwrap(),
         b"last"[..]
     );
-    assert_eq!(
-        store.cursor_advance_count(),
-        0,
-        "recovery seals the observed boundary directly"
-    );
     assert!(matches!(
         stream.append(&[Bytes::from_static(b"stale")]).await,
         Err(StreamError::StaleWriter)
@@ -82,9 +76,7 @@ async fn checkpoint_publishes_many_appends_without_a_cursor_advance_and_recovery
     for _ in 0..100 {
         stream.append(&[Bytes::from_static(b"good")]).await.unwrap();
     }
-    assert_eq!(store.cursor_advance_count(), 0);
     assert_eq!(stream.checkpoint().await.unwrap(), 400);
-    assert_eq!(store.cursor_advance_count(), 0);
     let active = store
         .active_checkpoint_for_tests(stream.stream_name())
         .await
@@ -135,7 +127,6 @@ async fn revoked_owner_cannot_acknowledge_a_previously_admitted_write() {
     store.resume_writes();
     assert!(matches!(write.await.unwrap(), Err(StreamError::StaleWriter)));
     assert_eq!(stream.tail(), 0);
-    assert_eq!(store.cursor_advance_count(), 0);
     assert!(
         stream.release_writer().await.is_err(),
         "a stalled write cannot produce a clean release proof"
@@ -175,7 +166,6 @@ async fn chunk_liveness_renews_while_a_data_write_is_blocked() {
         "both the attached chunk and its ready successor renew while data IO is blocked"
     );
     assert!(!write.is_finished());
-    assert_eq!(store.cursor_advance_count(), 0);
     store.resume_writes();
     assert_eq!(write.await.unwrap().unwrap().end, 12);
 }

@@ -30,6 +30,7 @@ impl OwnedChunk {
         let mut remaining: VecDeque<Bytes> = views.into();
         let mut first = true;
         while !remaining.is_empty() {
+            self.maintain_lease().await?;
             self.ensure_strip().await?;
             let views = take_views(&mut remaining, self.remaining_in_strip() as usize);
             self.write_view_strip(
@@ -43,12 +44,10 @@ impl OwnedChunk {
             )
             .await?;
             first = false;
-            self.prefetch_at_half();
         }
         if self.cursor != start + physical_bytes as u64 {
             return Err(IoError::Internal("shared batch physical length mismatch".into()));
         }
-        self.confirm_batch_publication(batch, self.cursor).await?;
         metrics.record_batch(batch.len(), logical_bytes);
         Ok(locations)
     }
@@ -62,7 +61,10 @@ impl OwnedChunk {
         let strip = self.current_strip()?.clone();
         let written: usize = views.iter().map(Bytes::len).sum();
         let end = self.cursor + written as u64;
-        self.consume_staged_reservation(end).await?;
+        if self.lease.expired() {
+            return Err(IoError::WriterLeaseExpired);
+        }
+        self.mirror_flow.set_writer_deadline(self.lease.deadline);
         let strip_start = u64::from(strip.chunk_offset) * 1024;
         let block_offset = self.cursor - strip_start;
         if let Some(shadow) = self.shadow.take() {
@@ -91,15 +93,15 @@ impl OwnedChunk {
                 block_offset,
                 views,
                 &self.retained_views,
-                &mut self.pending_advance,
+                &mut None,
             )
             .await;
         if result.is_err() {
             self.retained_views.truncate(retained_count);
         }
         result?;
-        // The owning writer records validity itself; callers never supply a bitmap.
-        crowdb_protocol::chunk_bitmap::mark_written(&mut self.chunk, self.cursor, end);
+        // Layout CAS uses the bitmap last received from ChunkDB. The seal
+        // carries the synchronized byte boundary for newly written units.
         self.cursor = end;
         let strip_end = u64::from(strip.chunk_offset.saturating_add(strip.capacity)) * 1024;
         if end == strip_end {
@@ -110,13 +112,10 @@ impl OwnedChunk {
                 .find(|current| current.strip_sequence == strip.strip_sequence)
                 .cloned()
                 .ok_or_else(|| IoError::MetadataConflict("closed mirror strip disappeared".into()))?;
-            self.schedule_closed_advance(end, strip.strip_sequence);
             if let Err(error) = self.retain_closed_strip(closed).await {
                 tracing::warn!(%error, "mirror-to-EC fast path deferred to chunkdb");
+                self.seal_after_batch = true;
             }
-        } else {
-            self.refresh_pending_advance().await?;
-            self.start_pending_advance(end)?;
         }
         Ok(())
     }

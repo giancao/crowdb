@@ -4,7 +4,7 @@
 use super::{CacheHint, LifecycleError, LifecycleHandler, LockPolicy};
 use crowdb_protocol::chunk_bitmap;
 use crowdb_protocol::chunkdb::rpc::{
-    ChunkState, DeleteChunkRangeRequest, DeleteChunkRangeResponse, MAX_DELETE_CHUNK_RANGES,
+    Chunk, ChunkState, ChunkType, DeleteChunkRangeRequest, DeleteChunkRangeResponse, MAX_DELETE_CHUNK_RANGES,
 };
 
 impl LifecycleHandler {
@@ -57,12 +57,7 @@ impl LifecycleHandler {
                 chunk: Some(chunk),
             });
         }
-        let unit = chunk.bitmap_unit_bytes;
-        if unit == 0 {
-            return Err(LifecycleError::InvalidRequest(
-                "range deletion requires a bitmap chunk".into(),
-            ));
-        }
+        let unit = validated_bitmap_unit(&chunk)?;
         // The owner of an open chunk keeps its write position in memory and
         // tells ChunkDB only when the record is updated anyway, as it is
         // here. What it knows to be written is recorded first; if no unit
@@ -75,9 +70,7 @@ impl LifecycleHandler {
                 ));
             }
             recorded = Some(chunk.clone());
-            let from = chunk.acknowledged_cursor;
-            chunk_bitmap::mark_written(&mut chunk, from, request.valid_length);
-            chunk.acknowledged_cursor = request.valid_length;
+            chunk_bitmap::confirm_written(&mut chunk, request.valid_length);
         }
         // Only a recorded range can be retired, on active and sealed chunks
         // alike: a zero bit beyond the recorded length means unwritten.
@@ -110,7 +103,8 @@ impl LifecycleHandler {
         if request.expected_modify_ts != 0 && chunk.modify_ts != request.expected_modify_ts {
             return Err(LifecycleError::StateConflict);
         }
-        self.retire_empty_strips(&id, &mut chunk).await?;
+        close_confirmed_tree_strips(&mut chunk);
+        self.retire_empty_strips(&id, &mut chunk, false, None).await?;
         chunk.modify_ts = chunk.modify_ts.saturating_add(1);
         self.store.put_chunk(&chunk).await.map_err(|error| {
             if let Some(guard) = &guard {
@@ -125,5 +119,38 @@ impl LifecycleHandler {
             reclaimed: false,
             chunk: Some(chunk),
         })
+    }
+}
+
+fn validated_bitmap_unit(chunk: &Chunk) -> Result<u32, LifecycleError> {
+    let unit = chunk.bitmap_unit_bytes;
+    if unit == 0
+        || ChunkType::try_from(chunk.chunk_type).map(ChunkType::bitmap_unit_bytes) != Ok(unit)
+        || chunk.strips.iter().any(|strip| {
+            u64::from(strip.chunk_offset) * 1024 % u64::from(unit) != 0
+                || !chunk_bitmap::is_well_formed(&strip.usage_bitmap, strip.capacity, unit)
+        })
+    {
+        return Err(LifecycleError::InvalidRequest(
+            "range deletion requires valid bitmap geometry".into(),
+        ));
+    }
+    Ok(unit)
+}
+
+fn close_confirmed_tree_strips(chunk: &mut Chunk) {
+    // Tree packs append non-overlapping ranges in order. Once the owner has
+    // published a member past a full strip, it can never append within that strip again.
+    if chunk.state == ChunkState::Active as i32
+        && matches!(
+            ChunkType::try_from(chunk.chunk_type),
+            Ok(ChunkType::BtreePage | ChunkType::PageIndex)
+        )
+    {
+        if let Some(last) = chunk.strips.iter().rev().find(|strip| {
+            (u64::from(strip.chunk_offset) + u64::from(strip.capacity)) * 1024 <= chunk.acknowledged_cursor
+        }) {
+            chunk.closed_strip_sequence = chunk.closed_strip_sequence.max(Some(last.strip_sequence));
+        }
     }
 }

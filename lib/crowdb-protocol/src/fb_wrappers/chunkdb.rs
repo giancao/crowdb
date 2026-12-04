@@ -39,6 +39,9 @@ impl<'a> FBAdvanceChunkWriteResponseRef<'a> {
             root: parse_root::<FBAdvanceChunkWriteResponse>(buf),
         }
     }
+    pub fn writer_lease_remaining_ms(&self) -> u64 {
+        self.root.map_or(0, |r| r.writer_lease_remaining_ms())
+    }
     pub fn valid(&self) -> bool {
         self.root.is_some()
     }
@@ -116,6 +119,9 @@ impl<'a> FBAllocateChunkResponseRef<'a> {
         Self {
             root: parse_root::<FBAllocateChunkResponse>(buf),
         }
+    }
+    pub fn writer_lease_remaining_ms(&self) -> u64 {
+        self.root.map_or(0, |r| r.writer_lease_remaining_ms())
     }
     pub fn valid(&self) -> bool {
         self.root.is_some()

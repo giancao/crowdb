@@ -11,5 +11,5 @@ mod lifecycle;
 mod placement;
 mod recovery;
 mod repair;
-mod tasks;
+pub(crate) mod tasks;
 pub(crate) mod voting;

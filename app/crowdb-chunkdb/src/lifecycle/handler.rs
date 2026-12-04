@@ -50,7 +50,7 @@ const DEFAULT_LOCK_WAIT: Duration = Duration::from_secs(10);
 const DEFAULT_LAYOUT_VALIDITY_MS: u64 = 30_000;
 /// How long an Active chunk stays with a writer that has stopped confirming,
 /// unless the configuration says otherwise.
-pub const DEFAULT_WRITER_LIVENESS_MS: u64 = 15 * 60 * 1_000;
+pub use crowdb_protocol::timing::DEFAULT_WRITER_LIVENESS_MS;
 /// The shortest writer liveness that leaves the owner a renewal window: the
 /// renewal point, four fifths of the liveness, lies two fence allowances
 /// before the point at which the writer is refused.
@@ -58,17 +58,6 @@ pub const MIN_WRITER_LIVENESS_MS: u64 = 10 * (MAX_WRITE_CLOCK_SKEW_MS + DEFAULT_
 /// The oldest write this `ChunkDB` takes a `DiskIO` to still admit, unless the
 /// configuration names another age: ten minutes.
 pub const DEFAULT_WRITE_REQUEST_AGE_MS: u64 = 10 * 60 * 1_000;
-
-/// The age of the last renewal from which a mutation renews the deadline.
-const fn liveness_renewal_ms(liveness_ms: u64) -> u64 {
-    liveness_ms / 5 * 4
-}
-
-/// The age of the last renewal from which the writer is refused, one clock
-/// skew and one margin before the finalizer may take the chunk.
-const fn liveness_self_fence_ms(liveness_ms: u64) -> u64 {
-    liveness_ms.saturating_sub(MAX_WRITE_CLOCK_SKEW_MS + DEFAULT_SELF_FENCE_MARGIN_MS)
-}
 
 /// Lifecycle error — maps to crowdb-rpc status codes in the service layer.
 #[derive(Debug, thiserror::Error)]
@@ -183,7 +172,7 @@ pub struct LifecycleHandler {
     writer_liveness_ms: u64,
     reservation_admission: Arc<admission::ReservationAdmission>,
     placement_tasks: Option<Arc<TaskStore>>,
-    liveness_renewed_at: Cache<ChunkId, u64>,
+    liveness_windows: Cache<ChunkId, (u64, u64)>,
 }
 
 struct AllocationMetricGuard {
@@ -261,7 +250,7 @@ impl LifecycleHandler {
             writer_liveness_ms: DEFAULT_WRITER_LIVENESS_MS,
             reservation_admission: Arc::new(admission::ReservationAdmission::new(u64::MAX, u64::MAX, None)),
             placement_tasks: None,
-            liveness_renewed_at: Cache::new(4_096),
+            liveness_windows: Cache::new(4_096),
         }
     }
 
@@ -560,9 +549,7 @@ impl LifecycleHandler {
             return Ok(chunk);
         }
         // Only the newly confirmed range is marked; earlier bits keep any clear.
-        let confirmed_from = chunk.acknowledged_cursor;
-        crowdb_protocol::chunk_bitmap::mark_written(&mut chunk, confirmed_from, valid_length);
-        chunk.acknowledged_cursor = valid_length;
+        crowdb_protocol::chunk_bitmap::confirm_written(&mut chunk, valid_length);
         chunk.modify_ts = chunk.modify_ts.saturating_add(1);
         self.store.put_chunk(&chunk).await.map_err(|error| {
             if let Some(guard) = &guard {
@@ -586,6 +573,27 @@ impl LifecycleHandler {
         closed_strip_sequence: Option<u32>,
         writer_lease_ms: u64,
     ) -> Result<Chunk, LifecycleError> {
+        self.advance_chunk_write_with_grant(
+            chunk_id,
+            writer_epoch,
+            expected_modify_ts,
+            acknowledged_cursor,
+            closed_strip_sequence,
+            writer_lease_ms,
+        )
+        .await
+        .map(|(chunk, _)| chunk)
+    }
+
+    pub(crate) async fn advance_chunk_write_with_grant(
+        &self,
+        chunk_id: &ChunkId,
+        writer_epoch: u64,
+        expected_modify_ts: u64,
+        acknowledged_cursor: u64,
+        closed_strip_sequence: Option<u32>,
+        writer_lease_ms: u64,
+    ) -> Result<(Chunk, u64), LifecycleError> {
         self.check_range(chunk_id)?;
         if writer_epoch == 0 || writer_lease_ms == 0 {
             return Err(LifecycleError::InvalidRequest(
@@ -630,22 +638,34 @@ impl LifecycleHandler {
                     "closed strip sequence cannot move backward".into(),
                 ));
             }
-            let strip = chunk
-                .strips
-                .iter()
-                .find(|strip| strip.strip_sequence == sequence)
-                .ok_or(LifecycleError::StripIndexOutOfRange {
-                    index: sequence,
-                    len: chunk.strips.len(),
-                })?;
-            let strip_end = u64::from(strip.chunk_offset.saturating_add(strip.capacity)) * 1024;
-            if strip_end > acknowledged_cursor {
-                return Err(LifecycleError::InvalidRequest(
-                    "closed strip extends beyond acknowledged cursor".into(),
-                ));
+            if chunk.closed_strip_sequence != Some(sequence) {
+                let strip = chunk
+                    .strips
+                    .iter()
+                    .find(|strip| strip.strip_sequence == sequence)
+                    .ok_or(LifecycleError::StripIndexOutOfRange {
+                        index: sequence,
+                        len: chunk.strips.len(),
+                    })?;
+                let strip_end = u64::from(strip.chunk_offset.saturating_add(strip.capacity)) * 1024;
+                if strip_end > acknowledged_cursor {
+                    return Err(LifecycleError::InvalidRequest(
+                        "closed strip extends beyond acknowledged cursor".into(),
+                    ));
+                }
             }
         }
-        let now_ms = self.renew_liveness_if_due(chunk_id, writer_epoch).await?;
+        let (now_ms, eligible_at) = self.renew_liveness_if_due(chunk_id, writer_epoch).await?;
+        let fence_at = super::writer_fence_at_ms(eligible_at);
+        let requested_deadline = now_ms.saturating_add(writer_lease_ms);
+        if closed_strip_sequence.is_none()
+            && acknowledged_cursor == chunk.acknowledged_cursor
+            && chunk.writer_lease_deadline_ms >= fence_at
+            && requested_deadline >= fence_at
+        {
+            // The stored lease already covers the entire writable window.
+            return Ok((chunk, fence_at));
+        }
         if let Some(sequence) = closed_strip_sequence {
             for strip in &mut chunk.strips {
                 if strip.strip_sequence <= sequence && strip.sealed_ts_ms == 0 {
@@ -656,10 +676,12 @@ impl LifecycleHandler {
             chunk.closed_strip_sequence = Some(sequence);
         }
         // Only the newly confirmed range is marked; earlier bits keep any clear.
-        let confirmed_from = chunk.acknowledged_cursor;
-        crowdb_protocol::chunk_bitmap::mark_written(&mut chunk, confirmed_from, acknowledged_cursor);
-        chunk.acknowledged_cursor = acknowledged_cursor;
-        chunk.writer_lease_deadline_ms = now_ms.saturating_add(writer_lease_ms);
+        crowdb_protocol::chunk_bitmap::confirm_written(&mut chunk, acknowledged_cursor);
+        if closed_strip_sequence.is_some() {
+            self.retire_empty_strips(chunk_id, &mut chunk, false, None)
+                .await?;
+        }
+        chunk.writer_lease_deadline_ms = requested_deadline;
         chunk.modify_ts = chunk.modify_ts.saturating_add(1);
         self.store.put_chunk(&chunk).await.map_err(|error| {
             if let Some(guard) = &guard {
@@ -670,48 +692,81 @@ impl LifecycleHandler {
         if let Some(ref mut guard) = guard {
             guard.refresh(chunk.clone());
         }
-        Ok(chunk)
+        let deadline = chunk.writer_lease_deadline_ms.min(fence_at);
+        Ok((chunk, deadline))
+    }
+
+    pub(crate) fn allocation_grant_deadline(&self, chunk: &Chunk) -> u64 {
+        let eligible_at = chunk.create_ts_ms.saturating_add(self.writer_liveness_ms);
+        chunk
+            .writer_lease_deadline_ms
+            .min(super::writer_fence_at_ms(eligible_at))
+    }
+
+    /// Layout changes use the existing writer grant. Only a renewal can extend it.
+    async fn active_layout_deadline(&self, chunk: &Chunk) -> Result<u64, LifecycleError> {
+        let id = chunk.id.ok_or(LifecycleError::StateConflict)?;
+        let eligible_at = if let Some((_, eligible_at)) = self.liveness_windows.get(&id) {
+            eligible_at
+        } else {
+            let tasks = self
+                .placement_tasks
+                .as_ref()
+                .ok_or(LifecycleError::StateConflict)?;
+            let task = tasks
+                .get(&id, TASK_KIND_FINALIZE_CHUNK, &id)
+                .await
+                .map_err(|error| LifecycleError::Commit(error.to_string()))?
+                .filter(|task| {
+                    task.source_revision == chunk.writer_epoch && task.state == ChunkTaskState::Pending
+                })
+                .ok_or(LifecycleError::StateConflict)?;
+            task.eligible_at_ms
+        };
+        let deadline = chunk
+            .writer_lease_deadline_ms
+            .min(super::writer_fence_at_ms(eligible_at));
+        if unix_time_ms() >= deadline {
+            return Err(LifecycleError::StateConflict);
+        }
+        Ok(deadline)
     }
 
     async fn renew_liveness_if_due(
         &self,
         chunk_id: &ChunkId,
         writer_epoch: u64,
-    ) -> Result<u64, LifecycleError> {
+    ) -> Result<(u64, u64), LifecycleError> {
         let now_ms = unix_time_ms();
-        // The durable task, not this bounded process-local cache, is the
-        // source of liveness. A restarted chunkdb must be able to renew an
-        // owner that is still within its task deadline.
-        let renewed_at = self
-            .liveness_renewed_at
-            .get(chunk_id)
-            .unwrap_or_else(|| now_ms.saturating_sub(liveness_renewal_ms(self.writer_liveness_ms)));
-        let liveness_age = now_ms.saturating_sub(renewed_at);
-        if liveness_age >= liveness_self_fence_ms(self.writer_liveness_ms) {
-            return Err(LifecycleError::StateConflict);
-        }
-        if liveness_age < liveness_renewal_ms(self.writer_liveness_ms) {
-            return Ok(now_ms);
+        // A cache miss rechecks the durable grant, including after restart.
+        if let Some((renew_at, eligible_at)) = self.liveness_windows.get(chunk_id) {
+            if now_ms < renew_at {
+                return Ok((now_ms, eligible_at));
+            }
         }
         let Some(tasks) = &self.placement_tasks else {
             return Err(LifecycleError::InvalidRequest(
                 "chunk liveness task store is unavailable".into(),
             ));
         };
-        tasks
+        let grant = tasks
             .renew_finalize_chunk(chunk_id, writer_epoch, now_ms, self.writer_liveness_ms)
             .await
-            .map_err(|error| {
-                if matches!(error, crate::task::TaskStoreError::Authority) {
-                    LifecycleError::NotMyRange {
-                        bucket: crate::range_guard::chunk_bucket(chunk_id),
-                    }
-                } else {
-                    LifecycleError::InvalidRequest(format!("chunk liveness renewal failed: {error}"))
-                }
+            .map_err(|error| match error {
+                crate::task::TaskStoreError::Authority => LifecycleError::NotMyRange {
+                    bucket: crate::range_guard::chunk_bucket(chunk_id),
+                },
+                crate::task::TaskStoreError::Conflict => LifecycleError::StateConflict,
+                _ => LifecycleError::InvalidRequest(format!("chunk liveness renewal failed: {error}")),
             })?;
-        self.liveness_renewed_at.insert(*chunk_id, now_ms);
-        Ok(now_ms)
+        self.liveness_windows.insert(
+            *chunk_id,
+            (
+                super::writer_renew_at_ms(grant.updated_at_ms, grant.eligible_at_ms),
+                grant.eligible_at_ms,
+            ),
+        );
+        Ok((now_ms, grant.eligible_at_ms))
     }
 
     fn commit_strip_segments_background(&self, strips: Vec<ChunkStrip>) {
@@ -1130,9 +1185,14 @@ impl LifecycleHandler {
         {
             strip
         } else {
-            self.store
-                .list_reservation_groups(chunk_id)
-                .await?
+            let groups = self.store.list_reservation_groups(chunk_id).await?;
+            if let Some(group) = groups
+                .iter()
+                .find(|group| group.parity_segments.contains(old_segment))
+            {
+                return Ok((group.code_num as usize).max(1));
+            }
+            groups
                 .into_iter()
                 .flat_map(|group| group.strips)
                 .find(|strip| extract_segments(strip).contains(old_segment))

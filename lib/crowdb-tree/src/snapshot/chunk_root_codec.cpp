@@ -32,8 +32,8 @@ bool valid_indexes(const ChunkRootManifest &root)
     }
     return count == root.frame_count &&
            (!root.summaries || (chunk_codec::valid_pack(*root.summaries, PagePurpose::kPageIndex) &&
-                                root.summaries->length % snapshot::kIndexSummaryRecordBytes == 0 &&
-                                root.summaries->length / snapshot::kIndexSummaryRecordBytes < root.frame_count)) &&
+                                root.summaries->length % snapshot::kChunkIndexSummaryRecordBytes == 0 &&
+                                root.summaries->length / snapshot::kChunkIndexSummaryRecordBytes < root.frame_count)) &&
            root.stored_references <= detail::kMaxCandidateReferences &&
            root.dependency_entries <= detail::kMaxCandidateReferences &&
            root.dependency_entries >= root.stored_references &&

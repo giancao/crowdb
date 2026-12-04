@@ -24,7 +24,7 @@ class IndexSummaries
   public:
     struct Change
     {
-        uint32_t pid;
+        uint64_t pid;
         // An absent summary removes an override. An unknown summary overrides the frame.
         std::optional<IndexSummary> summary;
     };
@@ -39,8 +39,8 @@ class IndexSummaries
     }
 
     // Start at the next PID in order. The callback returns false to leave that PID for the next window.
-    using Visitor = bool (*)(void *, uint32_t, IndexSummary);
-    void visit_from(uint32_t &next_pid, void *context, Visitor visitor) const;
+    using Visitor = bool (*)(void *, uint64_t, IndexSummary);
+    void visit_from(uint64_t &next_pid, void *context, Visitor visitor) const;
     // Changes must be ordered by PID, with one final value per PID.
     [[nodiscard]] IndexSummaries merge(std::span<const Change>                  changes,
                                        const std::shared_ptr<AllocationBudget> &budget) const;
@@ -53,7 +53,7 @@ class IndexSummaries
         uint64_t live_kv;
         uint64_t live_key_bytes;
         uint64_t live_value_bytes;
-        uint32_t pid;
+        uint64_t pid;
         bool     exact;
 
         bool operator==(const Record &) const noexcept = default;
@@ -67,12 +67,11 @@ class IndexSummaries
         }
     };
 
-    static_assert(sizeof(Record) == 32);
     using Segment = detail::ReservedVector<Record>;
 
     struct SegmentEntry
     {
-        uint32_t                       id;
+        uint64_t                       id;
         std::shared_ptr<const Segment> records;
     };
 

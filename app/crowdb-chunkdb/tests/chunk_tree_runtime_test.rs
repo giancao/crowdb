@@ -16,7 +16,9 @@ use crowdb_chunk_kv_server::{BootstrapPartitionConfig, ChunkKvStorage};
 use crowdb_chunk_stream::{StreamName, StreamPurpose, StreamRecord, StreamRecordState, StreamRegistry};
 use crowdb_chunkdb::{metrics::ChunkdbMetrics, service::ChunkdbRpcService};
 use crowdb_common::metrics::{MetricsRegistry, MetricsSampler};
-use crowdb_paxos_kv_client::{StreamProcessAuthority, StreamProcessLeaseClient, StreamProcessLeaseTiming};
+use crowdb_paxos_kv_client::{
+    PaxosKvClient, StreamProcessAuthority, StreamProcessLeaseClient, StreamProcessLeaseTiming,
+};
 use crowdb_protocol::chunk_kv::Id128;
 use crowdb_protocol::chunkdb::rpc::{ChunkState, ChunkType};
 use crowdb_tree_ffi::{ChunkRuntimeOptions, Config};
@@ -27,17 +29,17 @@ async fn storage(
     io: &ChunkIoClient,
     process: &Arc<StreamProcessAuthority>,
 ) -> ChunkKvStorage {
-    storage_retaining_roots(cluster, io, process, 1).await
+    storage_retaining_roots(cluster.make_crowdb_client(), io, process, 1).await
 }
 
 async fn storage_retaining_roots(
-    cluster: &KvCluster,
+    kv: Arc<PaxosKvClient>,
     io: &ChunkIoClient,
     process: &Arc<StreamProcessAuthority>,
     min_retained_roots: u32,
 ) -> ChunkKvStorage {
     let storage = ChunkKvStorage::from_parts_with_root_retention_for_tests(
-        cluster.make_crowdb_client(),
+        kv,
         io.clone(),
         0,
         300_000,
@@ -106,26 +108,7 @@ impl TestRuntimeStack {
             .await
             .unwrap();
         hash_slots.initialize_service_epochs().await.unwrap();
-        let io = ChunkIoClient::connect_with_kv(
-            ChunkIoClientConfig {
-                management_seeds: vec![],
-                diskio_connections_per_endpoint: 1,
-                diskio_rpc_workers: 1,
-                small_write: SmallWritePolicy::new(ChunkType::Wal),
-            },
-            cluster.make_crowdb_client(),
-        )
-        .await
-        .unwrap();
-        let now = StreamRecord::creation_time_ms();
-        let lease = StreamProcessLeaseClient::new(cluster.make_crowdb_client())
-            .claim(StreamPurpose::Wal, 71, [7; 16], None, now, 300_000)
-            .await
-            .unwrap();
-        let process = Arc::new(
-            StreamProcessAuthority::new(lease, StreamProcessLeaseTiming::default(), now, Instant::now())
-                .unwrap(),
-        );
+        let (io, process) = runtime_clients(cluster.make_crowdb_client(), 71).await;
         Self {
             cluster,
             _diskdb: diskdb,
@@ -137,6 +120,81 @@ impl TestRuntimeStack {
         }
     }
 }
+
+/// After allocation, independent durable batches within one mirror strip need
+/// disk writes but no further Paxos commits. Closing the writer commits the bitmap once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_batches_within_allocated_capacity_commit_the_bitmap_only_at_seal() {
+    use crowdb_chunk_client::ChunkIoWriter;
+    let stack = TestRuntimeStack::start().await;
+    let policy = SmallWritePolicy {
+        conversion_enabled: false,
+        small_strip_prefetch_count: 1,
+        min_pipelines: 1,
+        max_pipelines: 1,
+        ..SmallWritePolicy::new(ChunkType::DatasetShared)
+    };
+    let io = stack.io.with_writer_policy(policy).unwrap();
+    let mut first = None;
+    let mut baseline = 0;
+    for index in 0..16 {
+        let mut writer = io
+            .prepare_shared_object_write_for_key(1024, b"batch-test")
+            .await
+            .unwrap();
+        writer
+            .on_data(bytes::Bytes::from(vec![index; 1024]))
+            .await
+            .unwrap();
+        let locations = writer.finish_durable().await.unwrap();
+        assert_eq!(locations.len(), 1);
+        let id = locations[0].chunk_id.unwrap();
+        if let Some(first) = first {
+            assert_eq!(id, first);
+            assert_eq!(stack.cluster.data_group_chosen_slot(), baseline);
+        } else {
+            first = Some(id);
+            stack.harness.wait_for_committed_blocks(2).await;
+            baseline = stack.cluster.data_group_chosen_slot();
+        }
+    }
+    let metrics = io.small_write_metrics();
+    assert_eq!(metrics.batches, 16);
+    assert_eq!(metrics.completed, 16);
+    io.shutdown_small_writes().await.unwrap();
+    assert_eq!(stack.cluster.data_group_chosen_slot() - baseline, 1);
+    let chunk = stack.harness.store.get_chunk(&first.unwrap()).await.unwrap();
+    assert_eq!(chunk.chunk_type, ChunkType::DatasetShared as i32);
+    assert_eq!(chunk.acknowledged_cursor, 16 * 4096);
+    assert_eq!(&chunk.strips[0].usage_bitmap[..2], &[0xff; 2]);
+}
+
+async fn runtime_clients(
+    kv: Arc<PaxosKvClient>,
+    instance: u64,
+) -> (ChunkIoClient, Arc<StreamProcessAuthority>) {
+    let io = ChunkIoClient::connect_with_kv(
+        ChunkIoClientConfig {
+            management_seeds: vec![],
+            diskio_connections_per_endpoint: 1,
+            diskio_rpc_workers: 1,
+            small_write: SmallWritePolicy::new(ChunkType::Wal),
+        },
+        kv.clone(),
+    )
+    .await
+    .unwrap();
+    let now = StreamRecord::creation_time_ms();
+    let lease = StreamProcessLeaseClient::new(kv)
+        .claim(StreamPurpose::Wal, instance, [7; 16], None, now, 300_000)
+        .await
+        .unwrap();
+    let process = Arc::new(
+        StreamProcessAuthority::new(lease, StreamProcessLeaseTiming::default(), now, Instant::now()).unwrap(),
+    );
+    (io, process)
+}
+
 impl Drop for TestRuntimeStack {
     fn drop(&mut self) {
         self.rpc.stop();
@@ -366,13 +424,30 @@ async fn root_value(
     min_retained_roots: u32,
     generation: u64,
 ) -> Result<(usize, u8), String> {
+    let value = read_root_bytes(stack, min_retained_roots, generation, 1).await?;
+    assert!(value.iter().all(|byte| *byte == value[0]));
+    Ok((value.len(), value[0]))
+}
+
+async fn read_root_bytes(
+    stack: &TestRuntimeStack,
+    min_retained_roots: u32,
+    generation: u64,
+    owner_epoch: u64,
+) -> Result<Vec<u8>, String> {
     use crowdb_chunk_kv::{CrowdbPartitionTree, PartitionTree};
-    let host = storage_retaining_roots(&stack.cluster, &stack.io, &stack.process, min_retained_roots).await;
+    let host = storage_retaining_roots(
+        stack.cluster.make_crowdb_client(),
+        &stack.io,
+        &stack.process,
+        min_retained_roots,
+    )
+    .await;
     let pages = host
         .open_durable_tree_page_store(
             ChunkRuntimeOptions {
                 tree_id: 42,
-                owner_epoch: 1,
+                owner_epoch,
                 open_generation: generation,
                 iu_size: 0,
                 max_chunk_bytes: 0,
@@ -399,9 +474,30 @@ async fn root_value(
         Err(error) => Err(error.to_string()),
     };
     host.drain_pin_releases().await;
-    let value = value?;
-    assert!(value.iter().all(|byte| *byte == value[0]));
-    Ok((value.len(), value[0]))
+    value
+}
+
+async fn checkpoint_generations(partition: &Partition, rounds: u64) -> Vec<u64> {
+    let mut generations = Vec::new();
+    for sequence in 1..=rounds {
+        partition
+            .mutate(
+                1,
+                RequestId {
+                    client_high: 99,
+                    client_low: 1,
+                    client_sequence: sequence,
+                },
+                MutationOperation::Put {
+                    key: b"key".to_vec(),
+                    value: vec![u8::try_from(sequence).unwrap(); 20_000],
+                },
+            )
+            .await
+            .unwrap();
+        generations.push(partition.checkpoint(1).await.unwrap().root_manifest_generation);
+    }
+    generations
 }
 
 /// Six checkpoints of one key, then reclamation at the last generation: the
@@ -410,7 +506,13 @@ async fn root_value(
 async fn assert_retained_root_history(min_retained_roots: u32) {
     const ROUNDS: u64 = 6;
     let stack = TestRuntimeStack::start().await;
-    let host = storage_retaining_roots(&stack.cluster, &stack.io, &stack.process, min_retained_roots).await;
+    let host = storage_retaining_roots(
+        stack.cluster.make_crowdb_client(),
+        &stack.io,
+        &stack.process,
+        min_retained_roots,
+    )
+    .await;
     let bootstrap = BootstrapPartitionConfig {
         partition_id: Id128 { high: 17, low: 18 },
         tree_id: 42,
@@ -418,37 +520,30 @@ async fn assert_retained_root_history(min_retained_roots: u32) {
         owner_epoch: 1,
         metadata_group_id: 1,
     };
-    let (partition, pages, checkpoints) = checkpoint_values(&host, &bootstrap, ROUNDS).await;
-    let generations: Vec<u64> = checkpoints
-        .iter()
-        .map(|checkpoint| checkpoint.root_manifest_generation)
-        .collect();
-    assert_eq!(generations, (1..=ROUNDS).collect::<Vec<_>>());
-    let reclaimed = ROUNDS - u64::from(min_retained_roots);
-    assert_eq!(
-        pages
-            .reclaim_chunk_generations_before_async(42, ROUNDS)
-            .await
-            .unwrap(),
-        reclaimed
-    );
-    assert_eq!(
-        pages
-            .reclaim_chunk_generations_before_async(42, ROUNDS)
-            .await
-            .unwrap(),
-        0
-    );
+    let partition = host.bootstrap_partition(&bootstrap).await.unwrap();
+    partition.activate_recovered(1).unwrap();
+    let generations = checkpoint_generations(&partition, ROUNDS).await;
+    let newest = *generations.last().unwrap();
+    let retired_through = newest - u64::from(min_retained_roots);
+    for _ in 0..64 {
+        partition.maintain_serving_metadata(1).await.unwrap();
+        if partition.metrics().snapshot().retired_tree_roots == retired_through {
+            break;
+        }
+    }
+    assert_eq!(partition.metrics().snapshot().retired_tree_roots, retired_through);
+    partition.maintain_serving_metadata(1).await.unwrap();
+    assert_eq!(partition.metrics().snapshot().retired_tree_roots, retired_through);
     partition.suspend_for_shutdown(1).await.unwrap();
-    tokio::task::spawn_blocking(move || drop((partition, pages)))
+    tokio::task::spawn_blocking(move || drop(partition))
         .await
         .unwrap();
     host.drain_pin_releases().await;
     drop(host);
 
-    for generation in generations {
+    for (value_number, generation) in (1..=ROUNDS).zip(generations) {
         let value = root_value(&stack, min_retained_roots, generation).await;
-        if generation <= reclaimed {
+        if generation <= retired_through {
             assert_eq!(
                 value,
                 Err("internal partition invariant failed: tree read failed: NotFound".into()),
@@ -457,14 +552,19 @@ async fn assert_retained_root_history(min_retained_roots: u32) {
         } else {
             assert_eq!(
                 value,
-                Ok((20_000, u8::try_from(generation).unwrap())),
+                Ok((20_000, u8::try_from(value_number).unwrap())),
                 "generation {generation}"
             );
         }
     }
 
-    let reopened_host =
-        storage_retaining_roots(&stack.cluster, &stack.io, &stack.process, min_retained_roots).await;
+    let reopened_host = storage_retaining_roots(
+        stack.cluster.make_crowdb_client(),
+        &stack.io,
+        &stack.process,
+        min_retained_roots,
+    )
+    .await;
     let recovered = reopened_host.bootstrap_partition(&bootstrap).await.unwrap();
     recovered.activate_recovered(1).unwrap();
     assert_eq!(
@@ -509,25 +609,7 @@ async fn partition_maintenance_alone_retires_old_roots_and_marks_their_pages_del
     // requires before it lets a writer collect.
     let partition = host.bootstrap_partition(&bootstrap).await.unwrap();
     partition.activate_recovered(1).unwrap();
-    let mut generations = Vec::new();
-    for sequence in 1..=ROUNDS {
-        partition
-            .mutate(
-                1,
-                RequestId {
-                    client_high: 99,
-                    client_low: 1,
-                    client_sequence: sequence,
-                },
-                MutationOperation::Put {
-                    key: b"key".to_vec(),
-                    value: vec![u8::try_from(sequence).unwrap(); 20_000],
-                },
-            )
-            .await
-            .unwrap();
-        generations.push(partition.checkpoint(1).await.unwrap().root_manifest_generation);
-    }
+    let generations = checkpoint_generations(&partition, ROUNDS).await;
     assert!(
         generations.windows(2).all(|pair| pair[0] < pair[1]),
         "{generations:?}"
@@ -620,16 +702,14 @@ async fn maintenance_clears_the_pages_a_retired_root_dropped_while_their_stages_
     };
     let partition = host.bootstrap_partition(&bootstrap).await.unwrap();
     partition.activate_recovered(1).unwrap();
+    // This lower bound counts physical units, so use values that fill those units with LZ4 enabled.
+    let value_for = |mut seed| random_bytes(&mut seed, VALUE_BYTES);
     let mut sequence = 0;
     let mut newest = 0;
     for round in 1..=ROUNDS {
-        let fill = u8::try_from(round).unwrap();
         for (key, value) in [
-            (b"key".to_vec(), vec![fill; VALUE_BYTES]),
-            (
-                format!("keep-{round}").into_bytes(),
-                vec![100 + fill; VALUE_BYTES],
-            ),
+            (b"key".to_vec(), value_for(round)),
+            (format!("keep-{round}").into_bytes(), value_for(100 + round)),
         ] {
             sequence += 1;
             partition
@@ -683,7 +763,7 @@ async fn maintenance_clears_the_pages_a_retired_root_dropped_while_their_stages_
     // Everything the newest root lists is still there.
     assert_eq!(
         partition.get(1, b"key", None).await.unwrap().unwrap().value,
-        vec![u8::try_from(ROUNDS).unwrap(); VALUE_BYTES]
+        value_for(ROUNDS)
     );
     for round in 1..=ROUNDS {
         assert_eq!(
@@ -693,7 +773,7 @@ async fn maintenance_clears_the_pages_a_retired_root_dropped_while_their_stages_
                 .unwrap()
                 .unwrap()
                 .value,
-            vec![100 + u8::try_from(round).unwrap(); VALUE_BYTES],
+            value_for(100 + round),
             "round {round}"
         );
     }
@@ -704,10 +784,7 @@ async fn maintenance_clears_the_pages_a_retired_root_dropped_while_their_stages_
     host.drain_pin_releases().await;
     drop(host);
     // A fresh open reads the newest root from storage, not from memory.
-    assert_eq!(
-        root_value(&stack, 1, newest).await,
-        Ok((VALUE_BYTES, u8::try_from(ROUNDS).unwrap()))
-    );
+    assert_eq!(read_root_bytes(&stack, 1, newest, 1).await, Ok(value_for(ROUNDS)));
 }
 
 /// The Tree chunks of one writer that are still open.
@@ -764,23 +841,67 @@ async fn finalize_now(stack: &TestRuntimeStack, chunk: &crowdb_protocol::chunkdb
     assert!(matches!(outcome, TaskOutcome::Complete), "{id:?}: {outcome:?}");
 }
 
-/// The writer keeps where it wrote in memory, so the records of its open
-/// chunks say nothing was written however many roots it published. `ChunkDB`'s
-/// task, which takes over a chunk whose writer is gone, finds where each ends
-/// by its frames and seals there. That covers every place the roots list:
-/// each of them reads afterwards, on a host of its own, within the seals.
+async fn verify_crashed_writer_roots(stack: &TestRuntimeStack) {
+    for generation in 1..=3 {
+        assert_eq!(
+            read_root_bytes(stack, 3, generation, 2).await,
+            Ok(vec![u8::try_from(generation).unwrap(); 20_000])
+        );
+    }
+}
+
+/// A writer in a separate process exits after three checkpoints without
+/// running its destructors. The next owner reads each published root both
+/// before and after Finalize recovers the lengths of the two page chunk types.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn chunkdb_finds_where_open_tree_chunks_end_and_every_published_root_reads_within_it() {
+    use std::io::Write;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    const WRITER_KV: &str = "CROWDB_TEST_TREE_CHECKPOINT_WRITER_KV";
+    const PUBLISHED: &str = "three tree roots published";
+
+    if let Ok(endpoint) = std::env::var(WRITER_KV) {
+        let kv = KvCluster::connect_client(&endpoint);
+        let (io, process) = runtime_clients(kv.clone(), 72).await;
+        let host = storage_retaining_roots(kv, &io, &process, 3).await;
+        let bootstrap = BootstrapPartitionConfig {
+            partition_id: Id128 { high: 17, low: 18 },
+            tree_id: 42,
+            stream_name: StreamName { high: 19, low: 20 },
+            owner_epoch: 1,
+            metadata_group_id: 1,
+        };
+        let (_partition, _pages, checkpoints) = checkpoint_values(&host, &bootstrap, 3).await;
+        for (expected, checkpoint) in (1..=3).zip(&checkpoints) {
+            assert_eq!(checkpoint.root_manifest_generation, expected);
+        }
+        println!("{PUBLISHED}");
+        std::io::stdout().flush().unwrap();
+        std::future::pending::<()>().await;
+        return;
+    }
     let stack = TestRuntimeStack::start().await;
-    let host = storage_retaining_roots(&stack.cluster, &stack.io, &stack.process, 3).await;
-    let bootstrap = BootstrapPartitionConfig {
-        partition_id: Id128 { high: 17, low: 18 },
-        tree_id: 42,
-        stream_name: StreamName { high: 19, low: 20 },
-        owner_epoch: 1,
-        metadata_group_id: 1,
-    };
-    let (partition, pages, checkpoints) = checkpoint_values(&host, &bootstrap, 3).await;
+    let name = std::thread::current().name().unwrap().to_owned();
+    let mut writer = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &name, "--nocapture"])
+        .env(WRITER_KV, &stack.cluster.endpoint)
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(writer.stdout.take().unwrap()).lines();
+    tokio::time::timeout(std::time::Duration::from_secs(90), async {
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if line.ends_with(PUBLISHED) {
+                return;
+            }
+        }
+        panic!("writer exited before publishing three roots");
+    })
+    .await
+    .unwrap();
+    writer.kill().await.unwrap();
     let open = open_tree_chunks(&stack).await;
     for purpose in [ChunkType::BtreePage, ChunkType::PageIndex] {
         assert!(
@@ -793,6 +914,8 @@ async fn chunkdb_finds_where_open_tree_chunks_end_and_every_published_root_reads
         open.iter().all(|chunk| chunk.acknowledged_cursor == 0),
         "{open:?}"
     );
+    verify_crashed_writer_roots(&stack).await;
+    assert_eq!(open_tree_chunks(&stack).await, open);
     for chunk in &open {
         finalize_now(&stack, chunk).await;
         let sealed = stack
@@ -804,21 +927,7 @@ async fn chunkdb_finds_where_open_tree_chunks_end_and_every_published_root_reads
         assert_eq!(sealed.state, ChunkState::Sealed as i32, "{sealed:?}");
         assert!(sealed.acknowledged_cursor > 0, "{sealed:?}");
     }
-    // The writer finds its chunks sealed when it closes, and leaves them so.
-    partition.suspend_for_shutdown(1).await.unwrap();
-    tokio::task::spawn_blocking(move || drop((partition, pages)))
-        .await
-        .unwrap();
-    host.drain_pin_releases().await;
-    drop(host);
-    for checkpoint in checkpoints {
-        let generation = checkpoint.root_manifest_generation;
-        assert_eq!(
-            root_value(&stack, 3, generation).await,
-            Ok((20_000, u8::try_from(generation).unwrap())),
-            "generation {generation}"
-        );
-    }
+    verify_crashed_writer_roots(&stack).await;
 }
 
 /// What the chunks of one kind that still exist hold.
@@ -870,6 +979,15 @@ fn next_random(state: &mut u64) -> u64 {
     *state
 }
 
+fn random_bytes(random: &mut u64, bytes: usize) -> Vec<u8> {
+    let mut value = Vec::with_capacity(bytes + 8);
+    while value.len() < bytes {
+        value.extend_from_slice(&next_random(random).to_le_bytes());
+    }
+    value.truncate(bytes);
+    value
+}
+
 async fn put_random_value(
     partition: &Partition,
     sequence: &mut u64,
@@ -878,11 +996,7 @@ async fn put_random_value(
     bytes: usize,
 ) {
     *sequence += 1;
-    let mut value = Vec::with_capacity(bytes + 8);
-    while value.len() < bytes {
-        value.extend_from_slice(&next_random(random).to_le_bytes());
-    }
-    value.truncate(bytes);
+    let value = random_bytes(random, bytes);
     partition
         .mutate(
             1,

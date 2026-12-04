@@ -47,7 +47,7 @@ bool IndexSummaries::same(const IndexSummaries &other) const noexcept
         });
 }
 
-void IndexSummaries::visit_from(uint32_t &next_pid, void *context, Visitor visitor) const
+void IndexSummaries::visit_from(uint64_t &next_pid, void *context, Visitor visitor) const
 {
     if (!directory_) {
         return;

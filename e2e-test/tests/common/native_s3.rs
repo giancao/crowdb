@@ -50,6 +50,7 @@ impl TestNativeS3 {
                 conversion_enabled: false,
                 memory_budget: 64 << 20,
                 max_pipelines: 4,
+                writer_lease: Duration::from_secs(20),
                 ..SmallWritePolicy::new(ChunkType::S3Shared)
             },
             threshold_ratio: 0.5,

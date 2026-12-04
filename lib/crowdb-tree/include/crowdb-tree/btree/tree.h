@@ -174,7 +174,7 @@ class Crowdbtree
     [[nodiscard]] uint64_t durable_sequence() const;
     [[nodiscard]] uint64_t durable_coverage() const;
     // Lowest coverage among the persistent roots a Local page store retains.
-    // Reopening may fall back to any retained root, so the host keeps replay
+    // Manual recovery may select a retained root, so the host keeps replay
     // input from this slot on. Empty without a persistent root and for a
     // Chunk page store, whose root history the host catalog retains.
     [[nodiscard]] std::optional<uint64_t> oldest_retained_coverage() const;

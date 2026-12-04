@@ -129,7 +129,7 @@ struct Config
     // pages across incremental snapshots decode fine). default_env kNone keeps
     // the stored bytes equal to the raw frame; kLz4 compresses when it shrinks
     // the page (falling back to stored-raw when LZ4 is unavailable or unhelpful).
-    compress_algo compression = compress_algo::kNone;
+    compress_algo compression = compress_algo::kLz4;
 
     // ── Engine identity (logging context) ──
     // store_id / group_id from the caller (CrowdbKV passes its Paxos store/group

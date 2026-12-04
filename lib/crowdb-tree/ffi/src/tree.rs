@@ -1,6 +1,8 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
+mod local_roots;
+pub use local_roots::LocalRootInfo;
 mod split_overlay;
 pub use split_overlay::{InstalledSplit, PreparedSplitOverlay, SplitOverlayLimits};
 
@@ -664,7 +666,7 @@ impl Crowdbtree {
     }
 
     /// Lowest coverage among the persistent roots a Local page store retains.
-    /// Reopening may fall back to any of them, so the host keeps replay input
+    /// Manual recovery may select any of them, so the host keeps replay input
     /// from this slot on. `None` without a persistent root and for a Chunk
     /// page store, whose root history the host catalog retains.
     pub fn oldest_retained_coverage(&self) -> Option<u64> {

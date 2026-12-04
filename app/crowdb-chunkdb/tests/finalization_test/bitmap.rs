@@ -69,11 +69,9 @@ async fn finalizer_marks_the_unit_of_an_object_with_an_empty_payload() {
     assert_eq!(first_bitmap_byte(&sealed), 0b0000_0011);
 }
 
-/// A write that reached one replica only, whole or torn, is not part of the
-/// complete prefix: the seal stays at the confirmed object and the units of
-/// that write are not marked valid.
+/// A complete frame on one data mirror extends the recovered prefix. A torn frame does not.
 #[tokio::test]
-async fn finalizer_leaves_a_write_that_reached_one_replica_unmarked() {
+async fn finalizer_recovers_the_longest_complete_shared_data_prefix() {
     for torn in [false, true] {
         let mut test = TestFinalization::start(ChunkType::S3Shared).await;
         let id = test.chunk.id.unwrap();
@@ -94,8 +92,23 @@ async fn finalizer_leaves_a_write_that_reached_one_replica_unmarked() {
         );
         let sealed = test.current().await;
         assert_eq!(sealed.state, ChunkState::Sealed as i32, "torn={torn}");
-        assert_eq!(sealed.acknowledged_cursor, u64::from(UNIT), "torn={torn}");
-        assert_eq!(first_bitmap_byte(&sealed), 0b0000_0001, "torn={torn}");
+        let units = if torn { 1 } else { 3 };
+        assert_eq!(sealed.acknowledged_cursor, u64::from(units * UNIT), "torn={torn}");
+        assert_eq!(first_bitmap_byte(&sealed), (1 << units) - 1, "torn={torn}");
+        let bad = &sealed.strips[0].unavailable_segments;
+        if torn {
+            assert!(bad.is_empty());
+        } else {
+            let Some(crowdb_protocol::chunkdb::rpc::Strip::MirrorStrip(mirror)) = &sealed.strips[0].strip
+            else {
+                panic!("expected mirror")
+            };
+            assert_eq!(bad, &mirror.segments[1..]);
+            let tasks = test.tasks().list_partition(&id).await.unwrap();
+            assert!(tasks
+                .iter()
+                .any(|task| task.kind == crowdb_protocol::chunk_task::TASK_KIND_REPAIR_STRIP));
+        }
     }
 }
 
@@ -253,4 +266,83 @@ async fn a_restart_keeps_the_confirmed_units_of_an_active_chunk() {
     assert_eq!(sealed.state, ChunkState::Sealed as i32);
     assert_eq!(sealed.acknowledged_cursor, u64::from(3 * UNIT));
     assert_eq!(first_bitmap_byte(&sealed), 0b0000_0111);
+}
+
+#[tokio::test]
+async fn finalizer_scans_live_frames_after_a_retired_strip_across_restart() {
+    for corrupt_live in [false, true] {
+        let mut test = TestFinalization::start_with_strips(ChunkType::S3Shared, 2).await;
+        let id = test.chunk.id.unwrap();
+        let first = test.chunk.strips[0].capacity * 1024;
+        let mut tail = padded_shared_objects(id, &[(100, 1), (500, 2)]);
+        if corrupt_live {
+            tail[0] ^= 0xff;
+        }
+        for replica in 0..3 {
+            test.write_strip(1, replica, tail.clone()).await;
+        }
+        let recorded = test
+            .harness
+            .handler
+            .advance_chunk_write(
+                &id,
+                test.chunk.writer_epoch,
+                test.chunk.modify_ts,
+                u64::from(first + UNIT),
+                Some(0),
+                60_000,
+            )
+            .await
+            .unwrap();
+        let retired = test
+            .harness
+            .handler
+            .delete_chunk_range(&DeleteChunkRangeRequest {
+                chunk_id: Some(id),
+                ranges: vec![ChunkRange {
+                    offset: 0,
+                    size: first,
+                }],
+                expected_modify_ts: recorded.modify_ts,
+                valid_length: 0,
+            })
+            .await
+            .unwrap()
+            .chunk
+            .unwrap();
+        assert_eq!(retired.strips.len(), 1);
+        test.restart().await;
+        let outcome = test.run().await;
+        let observed = test.current().await;
+        if corrupt_live {
+            assert!(matches!(outcome, TaskOutcome::Retry { .. }), "{outcome:?}");
+            assert_eq!(observed, retired);
+        } else {
+            assert!(matches!(outcome, TaskOutcome::Complete), "{outcome:?}");
+            assert_eq!(observed.acknowledged_cursor, u64::from(first + 2 * UNIT));
+            assert_eq!(observed.strips[0].chunk_offset, first / 1024);
+            assert_eq!(first_bitmap_byte(&observed), 3);
+        }
+    }
+}
+
+#[tokio::test]
+async fn finalizer_keeps_the_retired_unit_of_a_partial_checkpoint_clear() {
+    let mut test = TestFinalization::start(ChunkType::S3Shared).await;
+    let id = test.chunk.id.unwrap();
+    let mut data = padded_shared_objects(id, &[(1000, 1), (1000, 2)]);
+    data[..UNIT as usize].fill(0x9a);
+    write_to_every_replica(&test, &data).await;
+    test.checkpoint(1024).await;
+    test.harness
+        .handler
+        .delete_chunk_range(&DeleteChunkRangeRequest::one(id, 0, 1024))
+        .await
+        .unwrap();
+    assert_eq!(first_bitmap_byte(&test.current().await), 0);
+    let outcome = test.run().await;
+    assert!(matches!(outcome, TaskOutcome::Complete), "{outcome:?}");
+    let sealed = test.current().await;
+    assert_eq!(sealed.acknowledged_cursor, u64::from(2 * UNIT));
+    assert_eq!(first_bitmap_byte(&sealed), 0b10);
 }

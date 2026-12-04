@@ -297,15 +297,29 @@ impl DiskWriter for RoutedDiskWriter {
         byte_offset: u64,
         data: Bytes,
     ) -> Result<()> {
+        self.write_priority_until(
+            seg,
+            unit_bytes,
+            byte_offset,
+            data,
+            self.client.normal_options().deadline,
+        )
+        .await
+    }
+
+    async fn write_priority_until(
+        &self,
+        seg: &Segment,
+        unit_bytes: u64,
+        byte_offset: u64,
+        data: Bytes,
+        deadline: std::time::Instant,
+    ) -> Result<()> {
         let target = Self::target(seg, unit_bytes)?;
+        let mut options = self.client.normal_options().priority();
+        options.deadline = options.deadline.min(deadline);
         self.client
-            .write(
-                target,
-                byte_offset,
-                data,
-                Durability::Buffered,
-                self.client.normal_options().priority(),
-            )
+            .write(target, byte_offset, data, Durability::Buffered, options)
             .await
             .map_err(map_write_error)
     }

@@ -3,7 +3,7 @@
 
 //! Lock-free production chunk-store adapter for direct mirrored streams.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,13 +20,10 @@ use crowdb_protocol::chunkdb::rpc::{
 };
 use crowdb_protocol::common::ChunkId;
 
-use crate::{
-    CursorAdvance, DurableCursor, Result, StreamChunkStore, StreamError, StreamMirrorWrite, TrimmedChunk,
-};
+use crate::{DurableCursor, Result, StreamChunkStore, StreamError, StreamMirrorWrite, TrimmedChunk};
 
 mod allocation;
 mod authority;
-mod cursor;
 mod growth;
 mod progress;
 mod recovery;
@@ -36,14 +33,11 @@ use progress::{admit_write, write_cursor};
 struct ChunkStateView {
     chunk: ArcSwap<Chunk>,
     modify_ts: AtomicU64,
-    persisted_cursor: AtomicU64,
     synchronized_cursor: AtomicU64,
     writer_started: AtomicBool,
     fresh_grouped_allocation: AtomicBool,
     initialized_capacity: AtomicU64,
     sealed: AtomicBool,
-    last_checksum: AtomicU32,
-    has_checksum: AtomicBool,
 }
 
 /// Production `StreamChunkStore` using direct mirrored writes and the
@@ -159,14 +153,11 @@ impl ProductionStreamChunkStore {
         }
         let view = Arc::new(ChunkStateView {
             modify_ts: AtomicU64::new(chunk.modify_ts),
-            persisted_cursor: AtomicU64::new(chunk.acknowledged_cursor),
             synchronized_cursor: AtomicU64::new(chunk.acknowledged_cursor),
             writer_started: AtomicBool::new(false),
             fresh_grouped_allocation: AtomicBool::new(false),
             initialized_capacity: AtomicU64::new(0),
             sealed: AtomicBool::new(chunk.state == ChunkState::Sealed as i32),
-            last_checksum: AtomicU32::new(0),
-            has_checksum: AtomicBool::new(false),
             chunk: ArcSwap::from_pointee(chunk),
         });
         let installed = self.chunks.get_or_insert(key, view);
@@ -214,9 +205,6 @@ fn update_state(state: &ChunkStateView, chunk: Chunk) {
     });
     let chunk = state.chunk.load_full();
     state.modify_ts.fetch_max(chunk.modify_ts, Ordering::AcqRel);
-    state
-        .persisted_cursor
-        .fetch_max(chunk.acknowledged_cursor, Ordering::AcqRel);
     state
         .synchronized_cursor
         .fetch_max(chunk.acknowledged_cursor, Ordering::AcqRel);
@@ -384,31 +372,6 @@ impl StreamChunkStore for ProductionStreamChunkStore {
         Ok(())
     }
 
-    async fn advance_cursor(
-        &self,
-        stream_name: StreamName,
-        writer_epoch: u64,
-        chunk_id: ChunkId,
-        expected_cursor: u64,
-        new_cursor: u64,
-        checksum: u32,
-    ) -> Result<CursorAdvance> {
-        self.advance_active_cursor(
-            stream_name,
-            AdvanceChunkWriteRequest {
-                chunk_id: Some(chunk_id),
-                writer_epoch,
-                expected_modify_ts: 0,
-                acknowledged_cursor: new_cursor,
-                closed_strip_sequence: None,
-                writer_lease_ms: self.writer_lease_ms,
-            },
-            expected_cursor,
-            checksum,
-        )
-        .await
-    }
-
     async fn durable_cursor(&self, chunk_id: ChunkId, writer_epoch: u64) -> Result<DurableCursor> {
         let response = self
             .allocator
@@ -427,10 +390,6 @@ impl StreamChunkStore for ProductionStreamChunkStore {
         update_state(&state, chunk.clone());
         Ok(DurableCursor {
             offset: chunk.acknowledged_cursor,
-            last_advance_checksum: state
-                .has_checksum
-                .load(Ordering::Acquire)
-                .then(|| state.last_checksum.load(Ordering::Acquire)),
             sealed: chunk.state == ChunkState::Sealed as i32,
         })
     }

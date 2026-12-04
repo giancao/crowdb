@@ -33,7 +33,6 @@ struct ChunkFixedPackStore::AsyncWrite
     static void                           observed(void *, Status);
     static void                           fence(void *, CallbackComplete, void *);
     static void                           mark_writing(void *, CallbackComplete, void *);
-    static void                           advance(void *, CallbackComplete, void *);
     static void                           seal(void *, CallbackComplete, void *);
     static void                           reloadable(void *, CallbackComplete, void *);
     static void                           completed(void *, Status);

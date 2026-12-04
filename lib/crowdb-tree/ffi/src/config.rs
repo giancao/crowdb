@@ -112,7 +112,7 @@ pub enum KeyRange {
 }
 
 /// Engine configuration. `path = None` selects an in-memory store.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Config {
     /// Shared host CPU/backend pools and allocation budgets. Each Tree keeps
     /// its own publication state and page cache within this runtime. `None`
@@ -151,4 +151,32 @@ pub struct Config {
     pub log_max_file_mb: usize,
     /// Number of rotated C++ log files to keep.
     pub log_max_files: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            runtime: None,
+            runtime_binding: crate::TreeBindingOptions::default(),
+            tuning: crate::TreeTuningOptions::default(),
+            page_store: None,
+            key_range: KeyRange::default(),
+            path: None,
+            iu_size: 0,
+            frame_bytes: 0,
+            buffer_pool_bytes: 0,
+            compression_lz4: true,
+            max_inline_value: 0,
+            page_store_kind: PageStoreKind::default(),
+            block_size: 0,
+            store_id: 0,
+            group_id: 0,
+            sync_mode: SyncMode::default(),
+            log_dir: String::new(),
+            log_level: String::new(),
+            log_file_prefix: String::new(),
+            log_max_file_mb: 0,
+            log_max_files: 0,
+        }
+    }
 }

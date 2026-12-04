@@ -243,7 +243,7 @@ TEST(LocalRootRetention, RootWithTheSameDirectorySharesTheNewerRootsProtection)
     EXPECT_EQ(result.ledger->stats().protected_ranges, 5U);
 }
 
-TEST(LocalRootRetention, TornCommitRecordOrDamagedCatalogFallsBackToTheOtherCommitRecord)
+TEST(LocalRootRetention, TornPublicationUsesTheLastCommitButItsPublishedCatalogMustVerify)
 {
     for (const bool catalog : {false, true}) {
         TestRecovery test;
@@ -256,6 +256,13 @@ TEST(LocalRootRetention, TornCommitRecordOrDamagedCatalogFallsBackToTheOtherComm
         ASSERT_NO_FATAL_FAILURE(
             flip(*test.store->device, catalog ? record.catalog_addr : snapshot::commit_record_slot(2) * 4096));
         const auto status = recover(test);
+        if (catalog) {
+            EXPECT_EQ(status.code(), Code::kCorruption);
+            EXPECT_FALSE(test.operation->result().registry);
+            EXPECT_EQ(snapshot::read_root_catalog(*test.store->device, 4096, &roots).code(), Code::kCorruption);
+            EXPECT_TRUE(roots.empty());
+            continue;
+        }
         ASSERT_TRUE(status.ok()) << status.to_string();
         const auto &result = test.operation->result();
         EXPECT_EQ(result.roots->commit_seq, 1U);
@@ -277,7 +284,7 @@ TEST(LocalRootRetention, CommitRecordsWithoutAValidCatalogAreCorruptionNotAnEmpt
     EXPECT_FALSE(test.operation->result().registry);
 }
 
-TEST(LocalRootRetention, FallsBackPastEveryDamagedRootAndTheNextCommitTakesANewSequence)
+TEST(LocalRootRetention, FailedOpenPreservesTheCommittedHistory)
 {
     TestRecovery test;
     test.checkpoint("first");
@@ -287,32 +294,13 @@ TEST(LocalRootRetention, FallsBackPastEveryDamagedRootAndTheNextCommitTakesANewS
     // The newest root has a damaged page, the one before it a damaged directory.
     ASSERT_NO_FATAL_FAILURE(flip(*test.store->device, test.locations.at(0).first));
     ASSERT_NO_FATAL_FAILURE(flip(*test.store->device, second.segdir_addr));
-    const auto status = recover(test);
-    ASSERT_TRUE(status.ok()) << status.to_string();
-    const auto &result = test.operation->result();
-    ASSERT_EQ(result.roots->roots.size(), 1U);
-    EXPECT_EQ(result.roots->roots[0]->root.snapshot_seq, 1U);
-    EXPECT_EQ(result.registry->snapshot_sequence(), 1U);
-    EXPECT_EQ(result.roots->commit_seq, 3U);
-
-    auto pages = detail::reserved_shared<CapturedDurablePages>(test.credits.credits.reservation(), *result.latest);
-    ++pages->coverage;
-    ++pages->generation;
-    std::shared_ptr<LocalCheckpointOperation> checkpoint;
-    ASSERT_TRUE(LocalCheckpointOperation::create(pages, result.registry, test.store, test.original.source.runtime,
-                                                 test.original.source.lane, {}, test.credits.credits, &checkpoint)
-                    .ok());
-    Completion done;
-    auto       connected = stdexec::connect(checkpoint->sender(), Receiver{.done = &done});
-    stdexec::start(connected);
-    test.original.source.runtime->drain();
-    ASSERT_EQ(done.values.load(), 1U) << done.status.to_string();
+    EXPECT_EQ(recover(test).code(), Code::kCorruption);
+    EXPECT_FALSE(test.operation->result().registry);
     std::vector<snapshot::RootRecord> roots;
     snapshot::CommitRecord            record;
     ASSERT_TRUE(snapshot::read_root_catalog(*test.store->device, 4096, &roots, &record).ok());
-    EXPECT_EQ(record.commit_seq, 4U);
-    EXPECT_EQ(sequences(roots), (std::vector<uint64_t>{1, 4}));
-    test.original.expect_read("first");
+    EXPECT_EQ(record.commit_seq, 3U);
+    EXPECT_EQ(sequences(roots), (std::vector<uint64_t>{1, 2, 3}));
 }
 
 class LocalRootRetentionStore : public ::testing::TestWithParam<bool>
@@ -372,20 +360,10 @@ TEST_P(LocalRootRetentionStore, TreeKeepsTheConfiguredRootsAcrossReopen)
         ASSERT_TRUE(tree->get(Slice("a"), &slot, &value));
         EXPECT_EQ(value, "4");
     }
-    // The newest root's directory is damaged: reopen uses the other retained
-    // root and reports its coverage as the durable one.
     ASSERT_NO_FATAL_FAILURE(flip(*store, roots[1].segdir_addr));
-    {
-        std::unique_ptr<Crowdbtree> tree;
-        const auto                  status = Crowdbtree::open(config, &tree);
-        ASSERT_TRUE(status.ok()) << status.to_string();
-        EXPECT_EQ(tree->durable_coverage(), coverage[2]);
-        EXPECT_EQ(tree->oldest_retained_coverage(), coverage[2]);
-        std::string value;
-        uint64_t    slot = 0;
-        ASSERT_TRUE(tree->get(Slice("a"), &slot, &value));
-        EXPECT_EQ(value, "3");
-    }
+    std::unique_ptr<Crowdbtree> tree;
+    EXPECT_EQ(Crowdbtree::open(config, &tree).code(), Code::kCorruption);
+    EXPECT_FALSE(tree);
 }
 
 INSTANTIATE_TEST_SUITE_P(MemAndDisk, LocalRootRetentionStore, ::testing::Bool());

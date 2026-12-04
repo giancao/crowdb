@@ -47,6 +47,7 @@ struct TestChunkRouteService
     std::atomic<uint32_t> allocations{0};
     std::atomic<uint32_t> queries{0};
     std::atomic<uint32_t> advances{0};
+    std::atomic<uint64_t> lease_remaining_ms{900000};
     std::atomic<uint32_t> seals{0};
     std::atomic<uint64_t> sealed_bytes{0};
     std::atomic<bool>     sealed{false};
@@ -235,7 +236,8 @@ struct TestChunkRouteService
                        mirror_copies, modify_ts.load(), strip_count.load(), placement.load());
         uint16_t response_type = 0;
         if (message == FBMsgType_EAllocateChunkRequest) {
-            builder.Finish(CreateFBAllocateChunkResponse(builder, request_id, 0, code, 0, 0, 0, chunk));
+            builder.Finish(
+                CreateFBAllocateChunkResponse(builder, request_id, 0, code, 0, 0, 0, chunk, lease_remaining_ms.load()));
             response_type = FBMsgType_EAllocateChunkResponse;
         }
         else if (message == FBMsgType_EQueryChunkRequest) {
@@ -261,7 +263,7 @@ struct TestChunkRouteService
         else if (message == FBMsgType_EAdvanceChunkWriteRequest) {
             builder.Finish(CreateFBAdvanceChunkWriteResponse(
                 builder, request_id, 0, stale && code == FBChunkdbRetCode_Success ? FBChunkdbRetCode_Aborted : code, 0,
-                0, 0, chunk));
+                0, 0, chunk, lease_remaining_ms.load()));
             response_type = FBMsgType_EAdvanceChunkWriteResponse;
         }
         else if (message == FBMsgType_ERecordChunkValidLengthRequest) {

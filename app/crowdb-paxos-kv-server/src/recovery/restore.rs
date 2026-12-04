@@ -29,7 +29,7 @@ use crowdb_paxos_kv::cluster::px_kv_store::PxKvStore;
 use crowdb_paxos_kv::wal::replay::journal_damage;
 use crowdb_paxos_kv::wal::IoBackend;
 
-use super::damaged::{journal_was_set_aside, unix_ms, DamagedGroup};
+use super::damaged::{journal_was_set_aside, unix_ms, DamagedGroup, RecoveryFailure};
 use super::startup::{create_group_with_wal_on_runtime, remove_group_dirs, store_wal_root};
 use crate::mgmt::persisted_port_for_store;
 use crate::store_registry::PaxosKvStoreRegistry;
@@ -280,12 +280,8 @@ fn new_store(registry: &PaxosKvStoreRegistry, store_id: u64, port: u16) -> Arc<P
 /// else OS-assigned 0), then calls [`create_group_with_wal_on_runtime`] per group
 /// with [`PxLocalReplicaRole::Follower`] (the election driver
 /// promotes), `add_group`, `store.start()`, and registers the store.
-/// Restore is all-or-fail for the scanned local state: a failed group or
-/// store start returns an error before the partially restored store is
-/// published to the registry. This prevents a partial local restore from
-/// being reported as a healthy server. The one exception is a group whose
-/// journal is damaged: it is listed in the registry as damaged and not
-/// started, and the rest is restored.
+/// A failed Tree open or confirmed journal damage isolates only that replica.
+/// Its store remains reachable for management. Other restore failures propagate.
 ///
 /// The local replica id of each group is read from its entry in
 /// `node-config.json`, which the group's creation wrote before its journal
@@ -361,21 +357,24 @@ pub async fn load_local_groups(
             {
                 Ok(group) => group,
                 Err(error) => {
-                    // A damaged journal keeps this group from running; the
-                    // other groups of the node are restored as usual.
-                    if let Some(damage) = journal_damage(&error) {
-                        error!(
-                            s = store_id,
-                            g = group_id,
-                            replica = effective_replica_id,
-                            "restore: {damage}; the group is not started and waits to be replaced"
-                        );
+                    let damage = if let Some(damage) = journal_damage(&error) {
+                        Some((RecoveryFailure::Journal, damage.summary()))
+                    } else if matches!(error.get_ref(), Some(cause) if cause.is::<super::startup::TreeOpenError>())
+                    {
+                        Some((RecoveryFailure::Tree, error.to_string()))
+                    } else {
+                        None
+                    };
+                    if let Some((failure, reason)) = damage {
+                        error!(s = store_id, g = group_id, replica = effective_replica_id, %reason, "replica is not running");
                         registry.add_damaged(&DamagedGroup {
                             store_id,
                             group_id,
                             replica_id: effective_replica_id,
-                            reason: damage.summary(),
+                            reason,
+                            failure,
                             detected_unix_ms: unix_ms(),
+                            medium: None,
                         });
                         continue;
                     }
@@ -420,7 +419,11 @@ fn parse_group_dir(name: &str) -> Option<u64> {
 ///
 /// A present but unreadable or invalid file is an error: a journal must not
 /// be restored under an identity the node did not record for it.
-async fn persisted_replica_id(config_root: &Path, store_id: u64, group_id: u64) -> io::Result<Option<u64>> {
+pub(crate) async fn persisted_replica_id(
+    config_root: &Path,
+    store_id: u64,
+    group_id: u64,
+) -> io::Result<Option<u64>> {
     let store = NodeConfigStore::new(config_root);
     let config = store.load().await?;
     Ok(config.group(store_id, group_id).map(|g| g.replica_id))

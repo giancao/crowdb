@@ -5,6 +5,9 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Default lifetime of a chunk writer grant.
+pub const DEFAULT_WRITER_LIVENESS_MS: u64 = 15 * 60 * 1_000;
+
 /// The oldest write a `DiskIO` may still admit, and the most a service may
 /// name as its own [`write_request_age_ms`].
 pub const MAX_WRITE_REQUEST_AGE_MS: u64 = 30_000;

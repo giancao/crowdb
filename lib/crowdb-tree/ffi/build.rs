@@ -2,9 +2,8 @@
 // Licensed under the Apache License, Version 2.0.
 
 // Compile the crowdb-tree C++ engine (including the C ABI) into a static lib and
-// link it into this crate. LZ4 is optional: set CROWDB_TREE_LZ4_LIB=/path/to/dir
-// containing liblz4 to enable on-disk compression; otherwise the codec degrades
-// to identity (stored raw) and the build needs no system LZ4.
+// link it into this crate. Detect LZ4 from the build environment or use the
+// library directory supplied in CROWDB_TREE_LZ4_LIB.
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -228,7 +227,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("cargo:rustc-link-lib=dylib=uring");
     }
 
-    let have_lz4 = std::env::var("CROWDB_TREE_LZ4_LIB").ok();
+    let have_lz4 = std::env::var_os("CROWDB_TREE_LZ4_LIB")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let prefix = conda_prefix.as_ref()?;
+            let lib = prefix.join("lib");
+            (prefix.join("include/lz4.h").is_file()
+                && ["liblz4.so", "liblz4.dylib"]
+                    .iter()
+                    .any(|name| lib.join(name).is_file()))
+            .then_some(lib)
+        });
     if have_lz4.is_some() {
         build.define("CROWDB_TREE_HAVE_LZ4", "1");
     }
@@ -304,10 +313,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     build.compile("crowdb-tree");
 
     if let Some(dir) = have_lz4 {
+        let dir = dir.display();
         println!("cargo:rustc-link-search=native={dir}");
         println!("cargo:rustc-link-lib=dylib=lz4");
         println!("cargo:rustc-link-arg=-Wl,-rpath,{dir}");
     }
+    println!("cargo:rerun-if-changed={}", src.display());
     println!("cargo:rerun-if-changed={}", include.display());
     println!("cargo:rerun-if-changed={}", stdexec_source.display());
     println!("cargo:rerun-if-env-changed=CROWDB_TREE_LZ4_LIB");

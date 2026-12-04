@@ -65,6 +65,7 @@ impl TestFramedReader {
             first: chunk.clone(),
             current: Mutex::new(chunk),
             first_layout_validity_ms: 1_000,
+            report_gate: None,
             full_reply: None,
             full_calls: AtomicUsize::new(0),
         });

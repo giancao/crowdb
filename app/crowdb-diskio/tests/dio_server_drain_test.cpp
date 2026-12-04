@@ -34,6 +34,21 @@ TEST_F(DiskioWriteDrain, EmptySynchronizationWaitsForPriorByteWritesAndItsFlush)
     EXPECT_EQ(released, 1);
 }
 
+TEST_F(DiskioWriteDrain, DirectBlockDrainStillWaitsForTheOrderedWrite)
+{
+    disk->backing = crowdb::diskio::DiskType::Block;
+    disk->direct  = true;
+    server.handle_write(request(false), connection.get());
+    server.handle_write(request(true, 0, 42, 0), connection.get());
+    ASSERT_EQ(engine.writes.size(), 1);
+    EXPECT_TRUE(transport.replies.empty());
+    engine.write_done(32);
+    EXPECT_TRUE(engine.flushes.empty());
+    ASSERT_EQ(transport.replies.size(), 2);
+    EXPECT_EQ(transport.reply(1)->id(), 42);
+    EXPECT_TRUE(transport.reply(1)->sync_completed());
+}
+
 TEST_F(DiskioWriteDrain, MissingStaleAndUnboundedFutureTimesAreRejectedBeforeIo)
 {
     for (const uint64_t created_ms : {uint64_t{0}, uint64_t{1}, std::numeric_limits<uint64_t>::max()}) {

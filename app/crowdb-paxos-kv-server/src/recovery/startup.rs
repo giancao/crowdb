@@ -120,6 +120,45 @@ pub fn store_crowdb_tree_path(data_root: &Path, store_id: u64, group_id: u64) ->
         .join(format!("group{group_id}"))
 }
 
+/// Identifies the failed restore stage without classifying unrelated WAL I/O.
+#[derive(Debug)]
+pub(crate) struct TreeOpenError(io::Error);
+
+impl std::fmt::Display for TreeOpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Tree open failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for TreeOpenError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+pub(crate) fn local_tree_options(
+    config: &PaxosKvConfig,
+    path: &Path,
+    store_id: u64,
+    group_id: u64,
+    page_store_kind: CrowdbTreeStoreKind,
+    runtime: Arc<crowdb_tree_ffi::TreeRuntime>,
+) -> CrowdbTreeConfig {
+    let mut opt = CrowdbTreeConfig {
+        path: Some(path.to_string_lossy().into_owned()),
+        page_store_kind,
+        store_id: u32::try_from(store_id).unwrap_or(0),
+        group_id: u32::try_from(group_id).unwrap_or(0),
+        log_dir: config.log_dir.clone(),
+        runtime: Some(runtime),
+        runtime_binding: config.tree_runtime.binding_options(),
+        log_file_prefix: "crowdb-paxos-kv-server-tree".to_string(),
+        ..Default::default()
+    };
+    config.tree.apply_to(&mut opt);
+    opt
+}
+
 /// Open (creating on first boot) the durable crowdb-tree engine backing
 /// `(store_id, group_id)`'s learner, boxed for [`PxLearner::with_engine`]
 /// via [`PxLocalReplica::restore_from_replay_with_engine`].
@@ -135,24 +174,15 @@ async fn open_crowdb_tree_engine(
     page_store_kind: CrowdbTreeStoreKind,
     config: &PaxosKvConfig,
     runtime: Arc<crowdb_tree_ffi::TreeRuntime>,
+    medium: Option<Arc<crowdb_tree_ffi::PageStore>>,
 ) -> io::Result<Box<dyn KVEngine>> {
     let path = store_crowdb_tree_path(data_root, store_id, group_id);
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
     tokio::fs::create_dir_all(&path).await?;
-    let mut opt = CrowdbTreeConfig {
-        path: Some(path.to_string_lossy().into_owned()),
-        page_store_kind,
-        store_id: u32::try_from(store_id).unwrap_or(0),
-        group_id: u32::try_from(group_id).unwrap_or(0),
-        log_dir: config.log_dir.clone(),
-        runtime: Some(runtime),
-        runtime_binding: config.tree_runtime.binding_options(),
-        log_file_prefix: "crowdb-paxos-kv-server-tree".to_string(),
-        ..Default::default()
-    };
-    config.tree.apply_to(&mut opt);
+    let mut opt = local_tree_options(config, &path, store_id, group_id, page_store_kind, runtime);
+    opt.page_store = medium;
     info!(
         store_id,
         group_id,
@@ -244,6 +274,7 @@ pub async fn create_group_with_wal_on_runtime(
         crowtree_store_kind,
         runtime,
         true,
+        None,
     )
     .await
 }
@@ -273,12 +304,13 @@ pub async fn create_joining_group_on_runtime(
         crowtree_store_kind,
         runtime,
         false,
+        None,
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn create_group(
+pub(crate) async fn create_group(
     store_id: u64,
     group_id: u64,
     replica_id: u64,
@@ -288,6 +320,7 @@ async fn create_group(
     crowtree_store_kind: CrowdbTreeStoreKind,
     runtime: Arc<crowdb_tree_ffi::TreeRuntime>,
     local_voting: bool,
+    medium: Option<Arc<crowdb_tree_ffi::PageStore>>,
 ) -> io::Result<PxGroup> {
     if !matches!(
         crowtree_store_kind,
@@ -320,8 +353,10 @@ async fn create_group(
         crowtree_store_kind,
         config,
         runtime,
+        medium,
     )
-    .await?;
+    .await
+    .map_err(|e| io::Error::new(e.kind(), TreeOpenError(e)))?;
     let tree_coverage = engine.resume_from_slot();
     // The journal behind the Tree's coverage is history: its sealed
     // segments are not read, other members ask for it by slot range.

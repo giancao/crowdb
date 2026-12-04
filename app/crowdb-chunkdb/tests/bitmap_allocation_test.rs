@@ -341,6 +341,7 @@ async fn confirming_a_reserved_strip_marks_the_confirmed_range_in_both_strips() 
     let cursor = first_end + 3 * unit;
     fence.expected_modify_ts = advanced.modify_ts;
     let mut update = ReservationUpdate {
+        failed_parity: None,
         strip_sequence: hidden.strip_sequence,
         action: StripReservationAction::Consume,
         acknowledged_cursor: cursor,

@@ -40,6 +40,7 @@ async fn small_write_new_chunk_repair_exhaustion_preserves_sealed_predecessor() 
     let stack = E2eStack::start(configured.clone()).await;
     let (allocator, disk_writer) = real_write_parts(&stack).await;
     let fault = Arc::new(FailWritesFromCall {
+        parity_gate: None,
         inner: disk_writer,
         calls: AtomicUsize::new(0),
         first_failed_call: FRAMES_PER_MIB_STRIP * configured.mirror_copies as usize + 1,
@@ -63,6 +64,7 @@ async fn small_write_new_chunk_repair_exhaustion_preserves_sealed_predecessor() 
     let metrics = client.small_write_metrics();
     assert_eq!(metrics.completed, FRAMES_PER_MIB_STRIP as u64);
     assert_eq!(metrics.failed, 1);
-    assert_eq!(metrics.exhausted_repairs, 1);
+    // The batch exhausts its initial chunk and the single rotation retry.
+    assert_eq!(metrics.exhausted_repairs, 2);
     let _ = client.shutdown_small_writes().await;
 }

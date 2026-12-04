@@ -9,7 +9,7 @@ use crowdb_protocol::common::ChunkId;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub(super) async fn store() -> TaskStore {
+pub(crate) async fn store() -> TaskStore {
     let kv = Arc::new(crate::common::hardware::kv_client());
     let maps = ChunkHashSlotMapClient::new(Arc::clone(&kv));
     let bindings = BindingCache::new();
@@ -19,7 +19,7 @@ pub(super) async fn store() -> TaskStore {
     TaskStore::new(kv, bindings)
 }
 
-pub(super) async fn completed(store: &TaskStore, id: ChunkId, kind: u16, task_id: ChunkId) -> ChunkTaskValue {
+pub(crate) async fn completed(store: &TaskStore, id: ChunkId, kind: u16, task_id: ChunkId) -> ChunkTaskValue {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let task = store.get(&id, kind, &task_id).await.unwrap().unwrap();

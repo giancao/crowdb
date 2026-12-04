@@ -33,7 +33,7 @@ async fn allocation_rejects_fewer_than_the_configured_copies() {
 }
 
 #[tokio::test]
-async fn another_stream_cannot_write_or_checkpoint_an_attributed_chunk() {
+async fn another_stream_cannot_write_an_attributed_chunk() {
     let allocator = Arc::new(Allocator::new());
     let disks = Arc::new(Disks::default());
     let store = ProductionStreamChunkStore::new(allocator, disks.clone(), 30_000, ChunkReadPolicy::default())
@@ -91,17 +91,6 @@ async fn another_stream_cannot_write_or_checkpoint_an_attributed_chunk() {
         )
         .await
         .unwrap();
-    assert!(matches!(
-        store.advance_cursor(other, 9, active.chunk_id, 0, end, 7).await,
-        Err(crowdb_chunk_stream::StreamError::StaleWriter)
-    ));
     assert_eq!(store.durable_cursor(active.chunk_id, 9).await.unwrap().offset, 0);
-    assert_eq!(
-        store
-            .advance_cursor(name, 9, active.chunk_id, 0, end, 7)
-            .await
-            .unwrap(),
-        CursorAdvance::Committed
-    );
     assert_eq!(disks.fsyncs.load(Ordering::Acquire), 4);
 }

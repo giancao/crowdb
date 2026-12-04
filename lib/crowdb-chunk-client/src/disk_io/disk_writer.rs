@@ -157,6 +157,22 @@ pub trait DiskWriter: Send + Sync {
             .await
     }
 
+    /// Bound a foreground parity write and its retries by the owning writer grant.
+    async fn write_priority_until(
+        &self,
+        seg: &Segment,
+        unit_bytes: u64,
+        byte_offset: u64,
+        data: Bytes,
+        deadline: std::time::Instant,
+    ) -> Result<()> {
+        if std::time::Instant::now() >= deadline {
+            return Err(IoError::WriterLeaseExpired);
+        }
+        self.write_priority_at_byte_offset(seg, unit_bytes, byte_offset, data)
+            .await
+    }
+
     /// Flush the disk containing `seg`.
     async fn fsync(&self, _seg: &Segment) -> Result<()> {
         Ok(())

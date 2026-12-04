@@ -3,7 +3,7 @@
 
 //! In-memory storage and deterministic fault controls for stream tests.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -21,15 +21,8 @@ mod record_backend;
 mod recovery;
 
 use crate::{
-    CursorAdvance, DurableCursor, Result, StreamChunkStore, StreamError, StreamMirrorWrite, StreamRegistry,
-    TrimmedChunk,
+    DurableCursor, Result, StreamChunkStore, StreamError, StreamMirrorWrite, StreamRegistry, TrimmedChunk,
 };
-
-#[derive(Clone, Copy, Debug)]
-struct CursorFault {
-    outcome: CursorAdvance,
-    commit: bool,
-}
 
 struct ActiveRead<'a>(&'a AtomicUsize);
 
@@ -48,7 +41,6 @@ struct Chunk {
     sealed: bool,
     released: bool,
     writer_epoch: u64,
-    last_advance_checksum: Option<u32>,
 }
 
 #[derive(Debug, Default)]
@@ -56,7 +48,7 @@ struct MemoryState {
     stream_records: HashMap<StreamName, StreamRecord>,
     owners: HashMap<StreamName, (u64, Arc<crate::StreamWriterSession>)>,
     chunks: HashMap<ChunkId, Chunk>,
-    cursor_faults: VecDeque<CursorFault>,
+
     metadata_records: BTreeMap<(u64, Vec<u8>), record_backend::MemoryRecord>,
     metadata_revision: u64,
     metadata_groups: HashMap<StreamName, u64>,
@@ -74,7 +66,7 @@ pub struct MemoryStreamStore {
     allocation_resume: Notify,
     record_faults: Arc<record_backend::RecordFaults>,
     chunk_writes: AtomicU64,
-    cursor_advances: AtomicU64,
+
     liveness_renews: AtomicU64,
     liveness_attempts: AtomicU64,
     pause_writes: AtomicBool,
@@ -120,7 +112,7 @@ impl MemoryStreamStore {
             allocation_resume: Notify::new(),
             record_faults: Arc::new(record_backend::RecordFaults::default()),
             chunk_writes: AtomicU64::new(0),
-            cursor_advances: AtomicU64::new(0),
+
             liveness_renews: AtomicU64::new(0),
             liveness_attempts: AtomicU64::new(0),
             pause_writes: AtomicBool::new(false),
@@ -137,14 +129,6 @@ impl MemoryStreamStore {
             read_started: Notify::new(),
             resume_reads: Notify::new(),
         }
-    }
-
-    pub async fn queue_cursor_outcome(&self, outcome: CursorAdvance, commit: bool) {
-        self.state
-            .lock()
-            .await
-            .cursor_faults
-            .push_back(CursorFault { outcome, commit });
     }
 
     pub fn pause_writes(&self) {
@@ -338,11 +322,6 @@ impl MemoryStreamStore {
     }
 
     #[must_use]
-    pub fn cursor_advance_count(&self) -> u64 {
-        self.cursor_advances.load(Ordering::Acquire)
-    }
-
-    #[must_use]
     pub fn liveness_renew_count(&self) -> u64 {
         self.liveness_renews.load(Ordering::Acquire)
     }
@@ -497,48 +476,6 @@ impl StreamChunkStore for MemoryStreamStore {
         Ok(())
     }
 
-    async fn advance_cursor(
-        &self,
-        _stream_name: StreamName,
-        writer_epoch: u64,
-        chunk_id: ChunkId,
-        expected_cursor: u64,
-        new_cursor: u64,
-        checksum: u32,
-    ) -> Result<CursorAdvance> {
-        self.cursor_advances.fetch_add(1, Ordering::AcqRel);
-        let mut state = self.state.lock().await;
-        let fault = state.cursor_faults.pop_front().unwrap_or(CursorFault {
-            outcome: CursorAdvance::Committed,
-            commit: true,
-        });
-        let chunk = state
-            .chunks
-            .get_mut(&chunk_id)
-            .ok_or_else(|| StreamError::ReadUnavailable("chunk is missing".into()))?;
-        if writer_epoch != chunk.writer_epoch
-            || chunk.cursor != expected_cursor
-            || new_cursor > chunk.capacity
-        {
-            return Err(StreamError::StaleWriter);
-        }
-        let start = usize::try_from(expected_cursor)
-            .map_err(|_| StreamError::InvalidRequest("cursor exceeds addressable range".into()))?;
-        let end = usize::try_from(new_cursor)
-            .map_err(|_| StreamError::InvalidRequest("cursor exceeds addressable range".into()))?;
-        if end > chunk.bytes.len() || crc32fast::hash(&chunk.bytes[start..end]) != checksum {
-            return Err(StreamError::Corruption(
-                "cursor checksum does not match staged bytes".into(),
-            ));
-        }
-        if fault.commit {
-            chunk.cursor = new_cursor;
-            chunk.synchronized_cursor = chunk.synchronized_cursor.max(new_cursor);
-            chunk.last_advance_checksum = Some(checksum);
-        }
-        Ok(fault.outcome)
-    }
-
     async fn durable_cursor(&self, chunk_id: ChunkId, writer_epoch: u64) -> Result<DurableCursor> {
         let mut state = self.state.lock().await;
         let chunk = state
@@ -551,7 +488,7 @@ impl StreamChunkStore for MemoryStreamStore {
         chunk.writer_epoch = writer_epoch;
         Ok(DurableCursor {
             offset: chunk.cursor,
-            last_advance_checksum: chunk.last_advance_checksum,
+
             sealed: chunk.sealed,
         })
     }

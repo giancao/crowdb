@@ -188,6 +188,19 @@ impl<T: ChunkAllocator + ?Sized> ChunkAllocator for Arc<T> {
 
 // ── Concrete impl for ChunkdbClient ──────────────────────────────
 
+fn writer_metadata_error(error: crowdb_chunkdb_client::ChunkdbClientError) -> crate::IoError {
+    if error.is_transient()
+        || matches!(
+            error,
+            crowdb_chunkdb_client::ChunkdbClientError::OutcomeUnknown(_)
+        )
+    {
+        crate::IoError::TransientMetadata(error.to_string())
+    } else {
+        error.into()
+    }
+}
+
 #[async_trait]
 impl ChunkAllocator for crowdb_chunkdb_client::ChunkdbClient {
     async fn ad_hoc_ec_recovery(&self, req: AdHocEcRecoveryRequest) -> Result<AdHocEcRecoveryResponse> {
@@ -209,7 +222,9 @@ impl ChunkAllocator for crowdb_chunkdb_client::ChunkdbClient {
         Ok(crowdb_chunkdb_client::ChunkdbClient::mutate_strip_reservation(self, req).await?)
     }
     async fn advance_chunk_write(&self, req: AdvanceChunkWriteRequest) -> Result<AdvanceChunkWriteResponse> {
-        Ok(crowdb_chunkdb_client::ChunkdbClient::advance_chunk_write(self, req).await?)
+        crowdb_chunkdb_client::ChunkdbClient::advance_chunk_write(self, req)
+            .await
+            .map_err(writer_metadata_error)
     }
     async fn record_chunk_valid_length(
         &self,
@@ -227,7 +242,9 @@ impl ChunkAllocator for crowdb_chunkdb_client::ChunkdbClient {
         Ok(crowdb_chunkdb_client::ChunkdbClient::delete_chunk_range(self, req).await?)
     }
     async fn query_chunk(&self, req: QueryChunkRequest) -> Result<QueryChunkResponse> {
-        Ok(crowdb_chunkdb_client::ChunkdbClient::query_chunk(self, req).await?)
+        crowdb_chunkdb_client::ChunkdbClient::query_chunk(self, req)
+            .await
+            .map_err(writer_metadata_error)
     }
     async fn allocate_replacement_segment(
         &self,

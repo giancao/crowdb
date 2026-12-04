@@ -244,17 +244,26 @@ async fn dedicated_chunks_are_deleted_whole_and_shared_chunks_use_range_deletion
             low: 2,
         });
         assert_eq!(
-            reclaim_location(&SharedIdentity(&allocator, location.chunk_id), &location)
+            reclaim_location(&SharedIdentity(&allocator, location.chunk_id, 12288), &location)
                 .await
                 .unwrap(),
             ReclaimOutcome::Accepted
         );
-        assert_eq!(allocator.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            crowdb_chunk_client::reclaim_unconfirmed_location(
+                &SharedIdentity(&allocator, location.chunk_id, 0),
+                &location
+            )
+            .await
+            .unwrap(),
+            ReclaimOutcome::Accepted
+        );
+        assert_eq!(allocator.calls.load(Ordering::Relaxed), 2);
     }
 }
 
 /// Forwards range deletion to `TestAllocator` after checking the shared chunk identity.
-struct SharedIdentity<'a>(&'a TestAllocator, Option<ChunkId>);
+struct SharedIdentity<'a>(&'a TestAllocator, Option<ChunkId>, u64);
 
 #[async_trait]
 impl ChunkAllocator for SharedIdentity<'_> {
@@ -278,6 +287,7 @@ impl ChunkAllocator for SharedIdentity<'_> {
         mut request: DeleteChunkRangeRequest,
     ) -> Result<DeleteChunkRangeResponse> {
         assert_eq!(request.chunk_id, self.1);
+        assert_eq!(request.valid_length, self.2);
         request.chunk_id = self.0.location().chunk_id;
         self.0.delete_chunk_range(request).await
     }

@@ -101,6 +101,7 @@ impl ChunkdbRpcService {
                             lease_ms: value.lease_ms(),
                         },
                         ReservationUpdate {
+                            failed_parity: value.failed_parity().map(super::parse_fb_segment),
                             strip_sequence: value.strip_sequence(),
                             action,
                             acknowledged_cursor: value.acknowledged_cursor(),
@@ -159,6 +160,7 @@ fn parse_action(action: FBStripReservationAction) -> Option<StripReservationActi
         FBStripReservationAction::Confirm => Some(StripReservationAction::Confirm),
         FBStripReservationAction::Cancel => Some(StripReservationAction::Cancel),
         FBStripReservationAction::Renew => Some(StripReservationAction::Renew),
+        FBStripReservationAction::ReplaceParity => Some(StripReservationAction::ReplaceParity),
         FBStripReservationAction::Publish => Some(StripReservationAction::Publish),
         _ => None,
     }

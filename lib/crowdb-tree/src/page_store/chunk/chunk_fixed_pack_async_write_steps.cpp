@@ -203,18 +203,6 @@ catch (const std::bad_alloc &) {
     done(context, CallbackSignal::kError, Status::resource_exhausted());
 }
 
-void ChunkFixedPackStore::AsyncWrite::advance(void *raw, CallbackComplete done, void *context)
-try {
-    auto       &self  = *static_cast<AsyncWrite *>(raw);
-    const auto &write = prepared_record(self.writing);
-    self.begin(done, context);
-    self.writer.transport_->submit_advance_write({write.chunk_high, write.chunk_low}, 0, self.framed->bytes.size(),
-                                                 self.transport_completion());
-}
-catch (const std::bad_alloc &) {
-    done(context, CallbackSignal::kError, Status::resource_exhausted());
-}
-
 void ChunkFixedPackStore::AsyncWrite::seal(void *raw, CallbackComplete done, void *context)
 try {
     auto       &self  = *static_cast<AsyncWrite *>(raw);

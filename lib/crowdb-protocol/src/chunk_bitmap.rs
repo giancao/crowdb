@@ -104,6 +104,17 @@ pub fn mark_written(chunk: &mut crate::chunkdb::rpc::Chunk, start: u64, end: u64
     }
 }
 
+/// Advances the exact byte cursor and marks newly reached units. The unit
+/// containing an earlier partial checkpoint was already marked and may since
+/// have been retired by its owner.
+pub fn confirm_written(chunk: &mut crate::chunkdb::rpc::Chunk, end: u64) {
+    if end > chunk.acknowledged_cursor {
+        let start = align_up(chunk.acknowledged_cursor, chunk.bitmap_unit_bytes);
+        mark_written(chunk, start, end);
+        chunk.acknowledged_cursor = end;
+    }
+}
+
 /// Moves validity bits from `old` strips to `replacement` strips that cover
 /// the same logical range with a different grouping, such as eight mirror
 /// strips replaced by one EC strip. Returns false when either side does not

@@ -7,8 +7,8 @@ namespace crowdb::tree::detail
 {
 crowdb_rpc_server_t RpcChunkTransport::Impl::timer_server(ChunkId chunk) const noexcept
 {
-    auto state = timer_route_state.load(std::memory_order_acquire);
-    if (state == 0 && timer_route_state.compare_exchange_strong(state, 1, std::memory_order_acq_rel)) {
+    std::scoped_lock lock(renewal_mutex);
+    if (!timer_route.has_value()) {
         try {
             RpcChunkRouteLease selected;
             auto               status = chunkdb_routes.resolve(chunk, false, &selected);
@@ -28,71 +28,85 @@ crowdb_rpc_server_t RpcChunkTransport::Impl::timer_server(ChunkId chunk) const n
         catch (...) {
             CRB_LOG_DEBUG("Chunk liveness could not resolve a timer owner");
         }
-        timer_route_state.store(timer_route ? 2 : 0, std::memory_order_release);
-        state = timer_route ? 2 : 0;
     }
-    if (state == 2 && timer_route) {
+    if (timer_route.has_value()) {
         return reinterpret_cast<crowdb_rpc_server_t>(timer_route->route.server);
     }
     return nullptr;
 }
 
-void RpcChunkTransport::Impl::start_liveness(ChunkId chunk) const noexcept
+void RpcChunkTransport::Impl::start_liveness(ChunkId chunk, uint64_t due_ms) const noexcept
 {
-    if (liveness_stopped.load(std::memory_order_acquire) || liveness_timer.load(std::memory_order_acquire) != 0) {
+    auto *const server = timer_server(chunk);
+    if (server == nullptr) {
         return;
     }
-    auto *const server   = timer_server(chunk);
-    uint64_t    expected = 0;
-    if (server == nullptr || !liveness_timer.compare_exchange_strong(expected, UINT64_MAX, std::memory_order_acq_rel)) {
-        return;
+    uint64_t old_timer = 0;
+    {
+        std::scoped_lock lock(renewal_mutex);
+        if (liveness_stopped.load() || (scheduled_wake != nullptr && scheduled_wake->due_ms <= due_ms)) {
+            return;
+        }
+        auto owner = weak_from_this().lock();
+        if (owner == nullptr) {
+            return;
+        }
+        auto *wake = new (std::nothrow) Wake{.owner = std::move(owner), .due_ms = due_ms};
+        if (wake == nullptr) {
+            return;
+        }
+        const auto now   = monotonic_millis();
+        auto       delay = static_cast<uint32_t>(std::min<uint64_t>(due_ms > now ? due_ms - now : 1, UINT32_MAX));
+        const auto timer = crowdb_rpc_server_schedule(server, delay, &Impl::liveness_ready, wake);
+        if (timer == 0) {
+            delete wake;
+            return;
+        }
+        scheduled_wake = wake;
+        old_timer      = std::exchange(liveness_timer, timer);
     }
-    auto owner = weak_from_this().lock();
-    if (owner == nullptr) {
-        liveness_timer.store(0, std::memory_order_release);
-        return;
-    }
-    auto *context = new (std::nothrow) std::shared_ptr<const Impl>(std::move(owner));
-    if (context == nullptr) {
-        liveness_timer.store(0, std::memory_order_release);
-        return;
-    }
-    const auto id = crowdb_rpc_server_schedule(server, 60'000, &Impl::liveness_ready, context);
-    if (id == 0) {
-        delete context;
-        liveness_timer.store(0, std::memory_order_release);
-        return;
-    }
-    expected = UINT64_MAX;
-    static_cast<void>(liveness_timer.compare_exchange_strong(expected, id, std::memory_order_acq_rel));
-    if (liveness_stopped.load(std::memory_order_acquire)) {
-        static_cast<void>(crowdb_rpc_server_cancel_scheduled(server, id));
+    if (old_timer != 0) {
+        static_cast<void>(crowdb_rpc_server_cancel_scheduled(server, old_timer));
     }
 }
 
 void RpcChunkTransport::Impl::stop_liveness() noexcept
 {
-    liveness_stopped.store(true, std::memory_order_release);
-    const auto id = liveness_timer.load(std::memory_order_acquire);
-    if (id != 0 && id != UINT64_MAX && timer_route) {
-        static_cast<void>(
-            crowdb_rpc_server_cancel_scheduled(reinterpret_cast<crowdb_rpc_server_t>(timer_route->route.server), id));
+    uint64_t            timer  = 0;
+    crowdb_rpc_server_t server = nullptr;
+    {
+        std::scoped_lock lock(renewal_mutex);
+        liveness_stopped.store(true);
+        scheduled_wake = nullptr;
+        timer          = std::exchange(liveness_timer, 0);
+        if (timer_route.has_value()) {
+            server = reinterpret_cast<crowdb_rpc_server_t>(timer_route->route.server);
+        }
+    }
+    if (timer != 0 && server != nullptr) {
+        static_cast<void>(crowdb_rpc_server_cancel_scheduled(server, timer));
     }
 }
 
 void RpcChunkTransport::Impl::liveness_ready(void *context, int fired) noexcept
 {
-    std::unique_ptr<std::shared_ptr<const Impl>> retained(static_cast<std::shared_ptr<const Impl> *>(context));
-    const auto                                  &owner = *retained;
-    owner->liveness_timer.store(0, std::memory_order_release);
-    if (fired != 0 && !owner->liveness_stopped.load(std::memory_order_acquire)) {
+    std::unique_ptr<Wake> wake(static_cast<Wake *>(context));
+    const auto           &owner = wake->owner;
+    {
+        std::scoped_lock lock(owner->renewal_mutex);
+        if (owner->scheduled_wake != wake.get()) {
+            return;
+        }
+        owner->scheduled_wake = nullptr;
+        owner->liveness_timer = 0;
+    }
+    if (fired != 0 && !owner->liveness_stopped.load()) {
         try {
             owner->renew_due_liveness();
         }
         catch (...) {
             CRB_LOG_ERROR("Chunk liveness renewal could not be submitted; existing fence deadlines remain active");
         }
-        owner->start_liveness();
     }
 }
 
@@ -104,11 +118,15 @@ void RpcChunkTransport::Impl::renew_due_liveness() const
     }
     const uint64_t now = monotonic_millis();
     for (const auto &chunk : *current) {
-        if (chunk.layout.sealed || chunk.self_fence_deadline_ms == 0 ||
-            now + (kLivenessSelfFenceMs - kLivenessRenewalMs) < chunk.self_fence_deadline_ms) {
+        if (chunk.layout.sealed || chunk.self_fence_deadline_ms == 0 || now >= chunk.self_fence_deadline_ms) {
             continue;
         }
-        renew_liveness(chunk.layout.chunk_id);
+        if (now < chunk.renew_at_ms) {
+            start_liveness(chunk.layout.chunk_id, chunk.renew_at_ms);
+        }
+        else {
+            renew_liveness(chunk.layout.chunk_id);
+        }
     }
 }
 } // namespace crowdb::tree::detail

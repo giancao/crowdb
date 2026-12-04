@@ -36,26 +36,25 @@ struct RpcChunkTransport::Impl::AsyncAppend : std::enable_shared_from_this<Async
             finish(Status::unavailable("tree chunk append has no local liveness authority"));
             return;
         }
-        if (chunk.strips.empty() || chunk.strips.front().capacity == 0 || chunk.strips.front().unit_kb == 0) {
+        if (chunk.append_strip_bytes == 0 || chunk.append_unit_kb == 0 || chunk.append_copies == 0) {
             finish(Status::corruption("tree chunk has no strip to take the append geometry from"));
             return;
         }
         // New strips repeat the geometry the chunk was allocated with.
-        const auto    &first      = chunk.strips.front();
-        const uint64_t unit_bytes = static_cast<uint64_t>(first.unit_kb) * 1024;
-        const uint64_t units      = first.capacity / unit_bytes;
-        const uint64_t strips     = (bytes + first.capacity - 1) / first.capacity;
+        const uint64_t unit_bytes = static_cast<uint64_t>(chunk.append_unit_kb) * 1024;
+        const uint64_t units      = chunk.append_strip_bytes / unit_bytes;
+        const uint64_t strips     = (bytes + chunk.append_strip_bytes - 1) / chunk.append_strip_bytes;
         if (units == 0 || units > UINT32_MAX || strips == 0 || strips > UINT32_MAX) {
             finish(Status::invalid_argument("tree chunk append geometry is out of range"));
             return;
         }
-        const auto                     grown      = chunk.layout.logical_capacity + (strips * first.capacity);
+        const auto                     grown      = chunk.layout.logical_capacity + (strips * chunk.append_strip_bytes);
         const auto                     request_id = owner->next_request_id();
         const FBInt128                 wire_id(id.high, id.low);
         flatbuffers::FlatBufferBuilder builder;
-        builder.Finish(CreateFBAppendChunkRequest(
-            builder, request_id, monotonic_nanos(), &wire_id, chunk.modify_ts, static_cast<uint32_t>(units),
-            static_cast<uint32_t>(strips), FBStripType_Mirror, 0, 0, static_cast<uint32_t>(first.mirrors.size())));
+        builder.Finish(CreateFBAppendChunkRequest(builder, request_id, monotonic_nanos(), &wire_id, chunk.modify_ts,
+                                                  static_cast<uint32_t>(units), static_cast<uint32_t>(strips),
+                                                  FBStripType_Mirror, 0, 0, chunk.append_copies));
         owner->submit_chunkdb<FBAppendChunkResponse>(
             id, request_id, crowdb::rpc::proto::FBMsgType_EAppendChunkRequest,
             {builder.GetBufferPointer(), builder.GetSize()}, completion.allocations,

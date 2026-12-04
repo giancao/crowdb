@@ -114,10 +114,11 @@ extern "C" void handle_allocate(uint64_t request_id, uint64_t /*unused*/, uint16
                                           FBStripBody_FBMirrorStrip, mirror.Union());
     const auto strips =
         builder.CreateVector(std::vector<flatbuffers::Offset<crowdb::chunkdb::proto::FBChunkStrip>>{strip});
-    const auto chunk    = CreateFBChunk(builder, &chunk_id, 3, FBChunkState_Active, 1, 0, 256U * 1024U, 0, strips,
-                                        request->chunk_type(), 17, 4);
-    const auto response = CreateFBAllocateChunkResponse(
-        builder, request_id, 0, crowdb::chunkdb::proto::FBChunkdbRetCode_Success, 0, 0, 0, chunk);
+    const auto chunk = CreateFBChunk(builder, &chunk_id, 3, FBChunkState_Active, 1, 0, 256U * 1024U, 0, strips,
+                                     request->chunk_type(), 17, 4);
+    const auto response =
+        CreateFBAllocateChunkResponse(builder, request_id, 0, crowdb::chunkdb::proto::FBChunkdbRetCode_Success, 0, 0, 0,
+                                      chunk, request->writer_lease_ms());
     builder.Finish(response);
     static_cast<void>(crowdb_rpc_server_submit_response(state->server, connection, builder.GetBufferPointer(),
                                                         builder.GetSize(), nullptr, 0, FBMsgType_EAllocateChunkResponse,
@@ -283,7 +284,7 @@ TEST(RpcChunkTransport, ResolvesEachChunkOwnerAndReleasesRouteLeases)
         ASSERT_TRUE(await_chunk_rpc<&RpcChunkTransport::submit_allocate_fixed_chunk>(
                         transport, allocated, 4U * 1024U * 1024U, 17, PagePurpose::kBtreePage)
                         .ok());
-        EXPECT_TRUE(await_chunk_rpc<&RpcChunkTransport::submit_advance_write>(transport, allocated, 0, 4).ok());
+        EXPECT_TRUE(transport.record_written(allocated, 4).ok());
         EXPECT_TRUE(await_chunk_rpc<&RpcChunkTransport::submit_seal_chunk>(transport, allocated, 17, 4).ok());
         ChunkLayout other;
         EXPECT_TRUE(
@@ -291,7 +292,7 @@ TEST(RpcChunkTransport, ResolvesEachChunkOwnerAndReleasesRouteLeases)
                 .ok());
         EXPECT_EQ(other.chunk_id.low, 101);
         EXPECT_EQ(fixture.services[0].allocations.load(), 1U);
-        EXPECT_EQ(fixture.services[0].advances.load(), 1U);
+        EXPECT_EQ(fixture.services[0].advances.load(), 0U);
         EXPECT_EQ(fixture.services[0].seals.load(), 1U);
         EXPECT_EQ(fixture.services[0].sealed_bytes.load(), 4U);
         EXPECT_EQ(fixture.services[1].queries.load(), 1U);
@@ -341,7 +342,7 @@ TEST(RpcChunkTransport, DoesNotResubmitAllocationAfterAnUnknownOutcome)
     EXPECT_EQ(fixture.services[0].allocations.load(), 1U);
     EXPECT_EQ(fixture.services[1].allocations.load(), 0U);
     EXPECT_EQ(fixture.refreshes.load(), 1U);
-    EXPECT_TRUE(await_route_counts(fixture, 1, 0));
+    EXPECT_TRUE(await_route_counts(fixture, 0, 0));
 }
 
 } // namespace

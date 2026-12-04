@@ -64,10 +64,8 @@ TEST(LocalRuntimeReopen, RootRestoresSummaryOverridesAndProtectsTheirExtent)
     ASSERT_TRUE(device.read_at(current->summaries_addr, bytes.data(), bytes.size()).ok());
     bytes[0] ^= 1;
     ASSERT_TRUE(device.write_at(current->summaries_addr, bytes.data(), bytes.size()).ok());
-    // The newest root no longer verifies; reopen falls back to the previous
-    // retained root, which has its own summaries.
-    ASSERT_TRUE(Crowdbtree::open(config, &tree).ok());
-    EXPECT_LT(TreeCoreAccess::get(*tree)->snapshot_sequence(), reopen_sequence);
+    EXPECT_EQ(Crowdbtree::open(config, &tree).code(), Code::kCorruption);
+    EXPECT_FALSE(tree);
 }
 
 void expect_canonical_native(Crowdbtree &tree, bool expect_inner, bool expect_overflow)

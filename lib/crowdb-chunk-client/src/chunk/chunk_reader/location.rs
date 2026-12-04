@@ -52,7 +52,13 @@ impl ChunkReader {
                 None => self.query_layout(chunk_id).await?,
             };
             let (partial, observations) = self
-                .read_chunk_range_partial(&layout.chunk, physical_start, length, logical_start)
+                .read_chunk_range_partial(
+                    &layout.chunk,
+                    physical_start,
+                    length,
+                    logical_start,
+                    layout.chunk.acknowledged_cursor,
+                )
                 .await?;
             if Instant::now() >= layout.deadline {
                 layout.invalidate();
@@ -85,10 +91,11 @@ impl ChunkReader {
         start: u64,
         length: u64,
         logical_start: u64,
+        valid_end: u64,
     ) -> ReadResult<(PartialReadResult, Vec<StripFailureObservation>)> {
         let started = Instant::now();
         let result = self
-            .read_chunk_range_partial_inner(chunk, start, length, logical_start)
+            .read_chunk_range_partial_inner(chunk, start, length, logical_start, valid_end)
             .await;
         self.flow_metrics
             .chunk_read_wait_ns
@@ -102,6 +109,7 @@ impl ChunkReader {
         start: u64,
         length: u64,
         logical_start: u64,
+        valid_end: u64,
     ) -> ReadResult<(PartialReadResult, Vec<StripFailureObservation>)> {
         if chunk.state == ChunkState::Deleted as i32 {
             let id = chunk.id.unwrap_or_default();
@@ -131,7 +139,7 @@ impl ChunkReader {
             if overlap_end <= cursor {
                 continue;
             }
-            let acknowledged = chunk.acknowledged_cursor.saturating_sub(strip_start);
+            let acknowledged = valid_end.saturating_sub(strip_start);
             let durable_bytes = acknowledged.min(u64::from(strip.capacity) * KIB);
             for (part_start, part_end) in strip_read_parts(strip, cursor, overlap_end)? {
                 let range_start = logical_start + (part_start - start);
@@ -150,16 +158,11 @@ impl ChunkReader {
                 self.flow_metrics
                     .strip_read_wait_ns
                     .inc_by(u64::try_from(read_started.elapsed().as_nanos()).unwrap_or(u64::MAX));
-                if !observed.failed_segments.is_empty() {
+                if !observed.failed_segments.is_empty() || !observed.served_segments.is_empty() {
                     observations.push(StripFailureObservation {
                         strip_sequence: strip.strip_sequence,
+                        range_start,
                         failed_segments: observed.failed_segments,
-                        served_segments: observed.served_segments,
-                    });
-                } else if !observed.served_segments.is_empty() {
-                    observations.push(StripFailureObservation {
-                        strip_sequence: strip.strip_sequence,
-                        failed_segments: Vec::new(),
                         served_segments: observed.served_segments,
                     });
                 }
@@ -187,6 +190,20 @@ impl ChunkReader {
         Ok((partial, observations))
     }
 
+    pub(super) fn report_verified_failures(
+        &self,
+        layout: std::sync::Arc<Chunk>,
+        observations: Vec<StripFailureObservation>,
+    ) {
+        let reader = self.clone();
+        tokio::spawn(async move {
+            let mut current = (*layout).clone();
+            if let Err(error) = reader.mark_observed_failures(&mut current, observations).await {
+                tracing::warn!(chunk_id = ?layout.id, %error, "verified corrupt segment report failed");
+            }
+        });
+    }
+
     pub(super) async fn mark_observed_failures(
         &self,
         chunk: &mut Chunk,
@@ -196,47 +213,65 @@ impl ChunkReader {
             .id
             .ok_or_else(|| ReadError::InvalidLocations("chunk has no ID".into()))?;
         for observation in observations {
-            let Some(index) = chunk
-                .strips
-                .iter()
-                .position(|strip| strip.strip_sequence == observation.strip_sequence)
-            else {
-                return Err(ReadError::Metadata("failed strip disappeared".into()));
-            };
-            let old = chunk.strips[index].clone();
             for segment in observation.failed_segments {
-                if old.unavailable_segments.contains(&segment) {
-                    continue;
+                for attempt in 0..self.policy.max_layout_retries.max(1) {
+                    let Some(strip) = chunk.strips.iter().find(|strip| match &strip.strip {
+                        Some(crowdb_protocol::chunkdb::rpc::Strip::MirrorStrip(body)) => {
+                            body.segments.contains(&segment)
+                        }
+                        Some(crowdb_protocol::chunkdb::rpc::Strip::EcStrip(body)) => {
+                            body.segments.contains(&segment)
+                        }
+                        None => false,
+                    }) else {
+                        break;
+                    };
+                    let mut replacement = strip.clone();
+                    if !replacement.unavailable_segments.contains(&segment) {
+                        replacement.unavailable_segments.push(segment);
+                    }
+                    replacement.unavailable_segments.sort_by_key(segment_identity);
+                    let response = self
+                        .chunkdb
+                        .ad_hoc_ec_recovery(AdHocEcRecoveryRequest {
+                            version: 1,
+                            chunk_id: Some(chunk_id),
+                            expected_modify_ts: chunk.modify_ts,
+                            strip_sequence: strip.strip_sequence,
+                            failed_segment: Some(segment),
+                            operation_id: Some(failure_operation_id(chunk_id, &replacement)),
+                            request_full_block: false,
+                        })
+                        .await;
+                    match response {
+                        Ok(reply)
+                            if matches!(
+                                reply.disposition,
+                                AdHocEcRecoveryDisposition::Marked | AdHocEcRecoveryDisposition::Healed
+                            ) =>
+                        {
+                            break
+                        }
+                        Ok(reply) if reply.disposition != AdHocEcRecoveryDisposition::Stale => {
+                            return Err(ReadError::Metadata(format!(
+                                "corrupt segment report was {:?}",
+                                reply.disposition
+                            )));
+                        }
+                        response if attempt + 1 == self.policy.max_layout_retries.max(1) => {
+                            return Err(ReadError::Metadata(format!(
+                                "corrupt segment report failed: {response:?}"
+                            )));
+                        }
+                        _ => {}
+                    }
+                    *chunk = self
+                        .query_chunk_timed(chunk_id)
+                        .await
+                        .map_err(|error| ReadError::Metadata(error.to_string()))?
+                        .chunk
+                        .ok_or_else(|| ReadError::Metadata("corrupt report returned no chunk".into()))?;
                 }
-                let mut replacement = chunk.strips[index].clone();
-                replacement.unavailable_segments.push(segment);
-                replacement.unavailable_segments.sort_by_key(segment_identity);
-                let operation_id = failure_operation_id(chunk_id, &replacement);
-                let response = self
-                    .chunkdb
-                    .ad_hoc_ec_recovery(AdHocEcRecoveryRequest {
-                        version: 1,
-                        chunk_id: Some(chunk_id),
-                        expected_modify_ts: chunk.modify_ts,
-                        strip_sequence: observation.strip_sequence,
-                        failed_segment: Some(segment),
-                        operation_id: Some(operation_id),
-                        request_full_block: false,
-                    })
-                    .await
-                    .map_err(|error| ReadError::Metadata(error.to_string()))?;
-                if response.disposition != AdHocEcRecoveryDisposition::Marked {
-                    return Err(ReadError::Metadata(format!(
-                        "corrupt segment report was {:?}",
-                        response.disposition
-                    )));
-                }
-                *chunk = self
-                    .query_chunk_timed(chunk_id)
-                    .await
-                    .map_err(|error| ReadError::Metadata(error.to_string()))?
-                    .chunk
-                    .ok_or_else(|| ReadError::Metadata("corrupt report returned no chunk".into()))?;
             }
         }
         Ok(())

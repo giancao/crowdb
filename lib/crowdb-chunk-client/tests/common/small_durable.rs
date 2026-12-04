@@ -35,7 +35,9 @@ impl crowdb_chunk_client::SmallWriteIntent for TestWriteIntent {
 
 #[tokio::test]
 async fn exact_location_intent_precedes_disk_writes_and_matches_the_returned_frame() {
-    let (client, _, disk) = client(policy());
+    let policy = policy();
+    let copies = policy.mirror_copies;
+    let (client, _, disk) = client(policy);
     let intent = Arc::new(TestWriteIntent {
         disk: disk.clone(),
         failed: false,
@@ -50,7 +52,10 @@ async fn exact_location_intent_precedes_disk_writes_and_matches_the_returned_fra
     let locations = writer.finish_durable_with_intent(intent.clone()).await.unwrap();
     assert_eq!(intent.calls.load(Ordering::Relaxed), 1);
     assert_eq!(intent.length.load(Ordering::Relaxed), locations[0].length);
-    assert!(disk.calls() > 0);
+    assert_eq!(
+        disk.syncs.load(Ordering::Relaxed),
+        usize::try_from(copies).unwrap()
+    );
     client.shutdown_small_writes().await.unwrap();
 }
 
@@ -95,80 +100,30 @@ async fn durable_intent_is_not_relocated_after_mirror_repair_exhaustion() {
     let _ = client.shutdown_small_writes().await;
 }
 
-#[tokio::test]
-async fn durable_completion_does_not_publish_a_location_after_cursor_failure() {
+#[tokio::test(start_paused = true)]
+async fn durable_batches_return_after_all_mirrors_sync_without_publishing_a_cursor() {
     let (client, allocator, disk) = client(policy());
     allocator.fail_advances.store(true, Ordering::Relaxed);
-    let mut writer = client.prepare_small_write(16).await.unwrap();
-    writer
-        .on_data(Bytes::from_static(b"0123456789abcdef"))
-        .await
-        .unwrap();
-    assert!(writer.finish_durable().await.is_err());
-    assert!(disk.calls() > 0);
-    assert!(
-        matches!(client.shutdown_small_writes().await, Err(IoError::AllocationFailed(message)) if message == "injected cursor failure")
-    );
-}
-
-#[tokio::test]
-async fn durable_completion_waits_for_readable_cursor_before_returning_location() {
-    let gate = Arc::new(tokio::sync::Notify::new());
-    let allocator = Arc::new(MockAllocator {
-        advance_gate: Some(gate.clone()),
-        ..MockAllocator::default()
-    });
-    let disk = Arc::new(RecordingDiskWriter::default());
-    let client = ChunkIoClient::from_parts_with_small_policy(allocator.clone(), disk, policy()).unwrap();
-    let mut writer = client.prepare_small_write(16).await.unwrap();
-    writer
-        .on_data(Bytes::from_static(b"0123456789abcdef"))
-        .await
-        .unwrap();
-    let completion = tokio::spawn(async move { writer.finish_durable().await });
-    tokio::time::timeout(Duration::from_secs(1), allocator.advance_entered.notified())
-        .await
-        .unwrap();
-    assert!(!completion.is_finished());
-    gate.notify_one();
-    let locations = completion.await.unwrap().unwrap();
-    let chunk = allocator
-        .query_chunk(QueryChunkRequest {
-            chunk_id: locations[0].chunk_id,
-        })
-        .await
-        .unwrap()
-        .chunk
-        .unwrap();
-    assert!(chunk.acknowledged_cursor >= locations[0].offset + locations[0].length);
+    let mut end = 0;
+    for byte in [1, 2, 3] {
+        let mut writer = client.prepare_small_write(16).await.unwrap();
+        writer.on_data(Bytes::from(vec![byte; 16])).await.unwrap();
+        let location = writer.finish_durable().await.unwrap().remove(0);
+        assert_eq!(location.offset, end);
+        end += location.length + u64::from(location.padding_length);
+        let chunk = allocator
+            .query_chunk(QueryChunkRequest {
+                chunk_id: location.chunk_id,
+            })
+            .await
+            .unwrap()
+            .chunk
+            .unwrap();
+        assert_eq!(chunk.state, ChunkState::Active as i32);
+        assert_eq!(chunk.acknowledged_cursor, 0);
+        assert_eq!(disk.syncs.load(Ordering::Relaxed), usize::from(byte) * 3);
+        assert!(writer.finish_durable().await.is_err());
+    }
     client.shutdown_small_writes().await.unwrap();
-}
-
-#[tokio::test]
-async fn durable_completion_covers_new_object_after_an_older_background_advance() {
-    let (client, allocator, _) = client(policy());
-    allocator.advance_delay_ms.store(20, Ordering::Relaxed);
-    let mut first = client.prepare_small_write(16).await.unwrap();
-    first
-        .on_data(Bytes::from_static(b"0123456789abcdef"))
-        .await
-        .unwrap();
-    first.on_finish().await.unwrap();
-    let mut second = client.prepare_small_write(16).await.unwrap();
-    second
-        .on_data(Bytes::from_static(b"fedcba9876543210"))
-        .await
-        .unwrap();
-    let locations = second.finish_durable().await.unwrap();
-    let chunk = allocator
-        .query_chunk(QueryChunkRequest {
-            chunk_id: locations[0].chunk_id,
-        })
-        .await
-        .unwrap()
-        .chunk
-        .unwrap();
-    assert!(chunk.acknowledged_cursor >= locations[0].offset + locations[0].length);
-    assert!(second.finish_durable().await.is_err());
-    client.shutdown_small_writes().await.unwrap();
+    assert_eq!(allocator.snapshot().2, 0);
 }

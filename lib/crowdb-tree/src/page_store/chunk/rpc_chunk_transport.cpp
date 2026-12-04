@@ -9,7 +9,6 @@ namespace crowdb::tree::detail
 RpcChunkTransport::RpcChunkTransport(const ct_chunk_rpc_transport_options &options)
     : impl_(std::make_shared<Impl>(options))
 {
-    impl_->start_liveness();
 }
 
 RpcChunkTransport::~RpcChunkTransport()

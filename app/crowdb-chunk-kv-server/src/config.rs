@@ -264,7 +264,7 @@ impl Default for StorageConfig {
     fn default() -> Self {
         Self {
             metadata_store_id: 1,
-            stream_writer_lease_ms: 30_000,
+            stream_writer_lease_ms: crowdb_protocol::timing::DEFAULT_WRITER_LIVENESS_MS,
             stream_mirror_copies: 2,
             tree_chunk_capacity_bytes: 256 * 1024 * 1024,
             tree_strip_capacity_bytes: 0,

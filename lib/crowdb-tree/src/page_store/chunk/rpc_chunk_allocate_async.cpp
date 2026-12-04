@@ -22,10 +22,11 @@ try {
         FBStripType_Mirror, 0, 0, impl_->options.mirror_copies == 0 ? 2 : impl_->options.mirror_copies,
         static_cast<crowdb::chunkdb::proto::FBChunkType>(purpose), epoch, impl_->options.writer_lease_ms,
         flatbuffers::Offset<flatbuffers::Vector<uint8_t>>(), kChunkBitmapUnitBytes));
+    const auto sent = monotonic_millis();
     impl_->submit_chunkdb<crowdb::chunkdb::proto::FBAllocateChunkResponse>(
         id, request_id, crowdb::rpc::proto::FBMsgType_EAllocateChunkRequest,
         {builder.GetBufferPointer(), builder.GetSize()}, completion.allocations,
-        [owner = impl_, id, capacity, epoch, purpose, completion](Status status, RpcResult result) {
+        [owner = impl_, id, capacity, epoch, purpose, completion, sent](Status status, RpcResult result) {
             try {
                 if (status.ok()) {
                     const auto *response =
@@ -44,9 +45,12 @@ try {
                              remote.layout.logical_capacity < capacity || chunk_purpose(id) != purpose)) {
                             status = Status::corruption("ChunkDB allocation metadata mismatch");
                         }
+                        remote.apply_grant(sent, response->writer_lease_remaining_ms(), owner->options.writer_lease_ms);
+                        if (status.ok() && remote.lease_expired()) {
+                            status = Status::unavailable("tree chunk allocation outlived its local lease");
+                        }
                         if (status.ok()) {
-                            remote.valid_until_ms         = UINT64_MAX;
-                            remote.self_fence_deadline_ms = monotonic_millis() + kLivenessSelfFenceMs;
+                            remote.valid_until_ms = UINT64_MAX;
                             owner->cache(std::move(remote));
                         }
                     }

@@ -82,6 +82,7 @@ async fn known_quorum_unavailability_retries_allocation_with_the_same_chunk_id()
         let response = FBAllocateChunkResponse::create(
             &mut builder,
             &FBAllocateChunkResponseArgs {
+                writer_lease_remaining_ms: 0,
                 id: request.request_id,
                 rpc_create_nano: request.rpc_create_nano,
                 ret_code: if first {

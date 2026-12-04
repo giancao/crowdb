@@ -23,7 +23,7 @@ impl Default for TreeEngineConfig {
             frame_bytes: 64 * 1024,
             buffer_pool_bytes: 64 * 1024 * 1024,
             max_inline_value: 0,
-            compression_lz4: false,
+            compression_lz4: true,
             block_size: 64 * 1024 * 1024,
             iu_size: 0,
             tuning: TreeTuningOptions::default(),

@@ -239,7 +239,6 @@ TEST(ChunkWriteQueue, BatchesAppendToOneOpenChunkAndARootTellsChunkDbNothingAbou
     }
     // No batch moved ChunkDB's cursor or sealed the chunk; the writer still
     // reads what it wrote.
-    EXPECT_EQ(backend.transport->advances, 0U);
     EXPECT_EQ(backend.transport->seals, 0U);
     EXPECT_EQ(layout_of(backend, packs[0]->pack.chunk).acknowledged_bytes, 0U);
     for (size_t i = 0; i < packs.size(); ++i) {
@@ -259,7 +258,6 @@ TEST(ChunkWriteQueue, BatchesAppendToOneOpenChunkAndARootTellsChunkDbNothingAbou
     EXPECT_EQ(layout_of(backend, later->pack.chunk).acknowledged_bytes, 0U);
     // Closing seals the chunk where its writing stopped, in one request.
     close_writes(backend);
-    EXPECT_EQ(backend.transport->advances, 0U);
     EXPECT_EQ(backend.transport->seals, 1U);
     layout = layout_of(backend, later->pack.chunk);
     EXPECT_TRUE(layout.sealed);
@@ -282,12 +280,10 @@ TEST(ChunkWriteQueue, ANewChunkTakesTheBatchThatDoesNotFitAndTheFullOneIsSealedW
     EXPECT_EQ(packs[2]->pack.offset, 0U);
     EXPECT_EQ(backend.transport->allocations, 2U);
     // The batch itself asked ChunkDB for nothing about the full chunk.
-    EXPECT_EQ(backend.transport->advances, 0U);
     EXPECT_EQ(backend.transport->seals, 0U);
     // The next root seals the full one where its writing stopped and
     // leaves the open one alone.
     ASSERT_TRUE(confirm(backend).ok());
-    EXPECT_EQ(backend.transport->advances, 0U);
     EXPECT_EQ(backend.transport->seals, 1U);
     const auto full = layout_of(backend, packs[0]->pack.chunk);
     EXPECT_TRUE(full.sealed);
@@ -324,7 +320,6 @@ TEST(ChunkWriteQueue, AFailedBatchEndsItsChunkWhichItsWriterSealsWhereTheLastGoo
     const auto ended = layout_of(backend, first->pack.chunk);
     EXPECT_TRUE(ended.sealed);
     EXPECT_EQ(ended.acknowledged_bytes, 4096U);
-    EXPECT_EQ(backend.transport->advances, 0U);
     EXPECT_FALSE(layout_of(backend, third->pack.chunk).sealed);
     std::array<uint8_t, 128> output{};
     ASSERT_TRUE(read_chunk_page_block(*first, output, backend.credits.credits.reservation()).ok());
@@ -348,7 +343,6 @@ TEST(ChunkWriteQueue, AReplacedChunkThatCannotBeSealedDoesNotHoldTheRootBackAndI
     EXPECT_EQ(full.acknowledged_bytes, 0U);
     // The next root tries the seal again.
     ASSERT_TRUE(confirm(backend).ok());
-    EXPECT_EQ(backend.transport->advances, 0U);
     EXPECT_EQ(backend.transport->seals, 2U);
     full = layout_of(backend, first->pack.chunk);
     EXPECT_TRUE(full.sealed);
@@ -372,7 +366,6 @@ TEST(ChunkWriteQueue, AChunkItsWriterGaveUpIsLeftAloneAndTheNextBatchStartsANewO
     const auto                    first = write_one(writes, backend, input);
     backend.transport->lease_lost       = true;
     ASSERT_TRUE(confirm(backend).ok());
-    EXPECT_EQ(backend.transport->advances, 0U);
     EXPECT_EQ(layout_of(backend, first->pack.chunk).acknowledged_bytes, 0U);
     // The next batch does not try the chunk again.
     const auto writes_before = backend.transport->writes;

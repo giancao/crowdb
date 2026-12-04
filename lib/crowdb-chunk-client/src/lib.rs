@@ -61,7 +61,7 @@ pub use metrics::{
     ReadFlowMetricsSnapshot, SmallWriteMetricsSnapshot,
 };
 pub use negative_list::FailedDiskList;
-pub use reclamation::{reclaim_location, ReclaimOutcome};
+pub use reclamation::{reclaim_location, reclaim_unconfirmed_location, ReclaimOutcome};
 pub use traits::ChunkAllocator;
 pub use worker::{EcWorker, HashWorker};
 pub use writer::{

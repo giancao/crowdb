@@ -80,6 +80,14 @@ struct RpcChunkTransport::Impl::AsyncWrite : std::enable_shared_from_this<AsyncW
             finish(Status::Ok());
             return;
         }
+        if (consumed != 0) {
+            RemoteChunk current;
+            if (!owner->cached(chunk.layout.chunk_id, &current) || current.layout.sealed || current.replaced ||
+                current.self_fence_deadline_ms == 0 || current.lease_expired()) {
+                finish(Status::unavailable("tree chunk lost write authority between strips"));
+                return;
+            }
+        }
         const uint64_t cursor = offset + consumed;
         const auto     strip  = std::find_if(chunk.strips.begin(), chunk.strips.end(), [cursor](const Strip &item) {
             return cursor >= item.chunk_offset && cursor < item.chunk_offset + item.capacity;
@@ -151,7 +159,7 @@ void RpcChunkTransport::submit_write_fixed_mirror(ChunkId id, uint32_t mirror, u
         completion.complete(Status::unavailable("tree chunk write has no local liveness authority"));
         return;
     }
-    if (chunk.self_fence_deadline_ms != 0 && monotonic_millis() >= chunk.self_fence_deadline_ms) {
+    if (chunk.layout.sealed || chunk.self_fence_deadline_ms == 0 || chunk.lease_expired()) {
         completion.complete(Status::unavailable("tree chunk liveness authority has self-fenced"));
         return;
     }

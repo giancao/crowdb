@@ -45,6 +45,7 @@ fn fixture(
         first,
         current: Mutex::new(current),
         first_layout_validity_ms: validity_ms,
+        report_gate: None,
         full_reply: None,
         full_calls: AtomicUsize::new(0),
     });
@@ -114,13 +115,15 @@ async fn corrupt_cached_replica_invalidates_layout_and_retries_verified_bytes() 
     let (reader, allocator, frames) = fixture(None, 1_000, true);
     assert_eq!(read(&reader, &frames, 0).await, frames[0]);
     assert_eq!(read(&reader, &frames, 1).await, frames[1]);
-    // Initial layout, confirmed corrupt-replica observation, then a fresh grant.
-    assert_eq!(allocator.queries.load(Ordering::Acquire), 3);
-    assert_eq!(
-        allocator.current.lock().unwrap().strips[0].unavailable_segments,
-        vec![segment(1)]
-    );
+    assert_eq!(allocator.queries.load(Ordering::Acquire), 1);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while allocator.current.lock().unwrap().strips[0].unavailable_segments != vec![segment(1)] {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(read(&reader, &frames, 0).await, frames[0]);
-    assert_eq!(allocator.queries.load(Ordering::Acquire), 3);
-    assert_eq!(reader.flow_metrics_snapshot().layout_cache_hits, 2);
+    assert_eq!(allocator.queries.load(Ordering::Acquire), 2);
+    assert_eq!(reader.flow_metrics_snapshot().layout_cache_hits, 1);
 }

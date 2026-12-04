@@ -145,10 +145,9 @@ pub async fn prepare_file_writer(
 ) -> Result<IcebergFileWriter, IoError> {
     if let Some(length) = small_length {
         if length <= MAX_FRAME_PAYLOAD_BYTES {
-            let mut writer = chunks
+            let writer = chunks
                 .prepare_small_write_for_key(length, location_key.as_bytes())
                 .await?;
-            writer.require_durable_completion();
             return Ok(IcebergFileWriter {
                 inner: Box::new(writer),
             });

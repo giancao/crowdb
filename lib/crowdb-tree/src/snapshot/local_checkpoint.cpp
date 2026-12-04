@@ -135,10 +135,15 @@ void LocalCheckpointOperation::State::begin()
     iu       = registry->ledger_->limits().iu_size;
     segment_bytes =
         round_up_to_iu(snapshot::metadata_framed_bytes(segment_image_encoded_size(kMappingSegmentSize)), iu);
-    window     = detail::reserved_shared<Window>(budget.bytes,
-                                                 std::max<uint64_t>(segment_bytes, snapshot::superblock_slot_bytes(iu)),
-                                                 std::bit_ceil(std::max<size_t>(4096, iu)), budget.bytes);
-    auto &root = image->root;
+    window = detail::reserved_shared<Window>(budget.bytes,
+                                             std::max<uint64_t>(segment_bytes, snapshot::superblock_slot_bytes(iu)),
+                                             std::bit_ceil(std::max<size_t>(4096, iu)), budget.bytes);
+    if (limits.publish_selected_root) {
+        unchanged = true;
+        begin_catalog();
+        return;
+    }
+    auto &root             = image->root;
     root.snapshot_seq      = commit_seq;
     root.root_page_id      = pages.root_page_id;
     root.last_applied_slot = pages.coverage;

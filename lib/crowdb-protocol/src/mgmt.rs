@@ -420,6 +420,15 @@ pub struct DamagedGroupStatus {
     pub detected_unix_ms: u64,
 }
 
+/// One retained Local Tree root. The last row of a root listing is latest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
+pub struct LocalRootInfo {
+    pub snapshot_seq: u64,
+    pub last_applied_slot: u64,
+    pub commit_time_ms: u64,
+}
+
 /// One group within a `StoreStatus`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]

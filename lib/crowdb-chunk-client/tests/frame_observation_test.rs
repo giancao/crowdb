@@ -48,6 +48,47 @@ async fn shortest_complete_replica_prefix_is_selected_and_replayed_without_histo
     assert_eq!(replay.read_bytes(), first.len() as u64);
 }
 
+#[tokio::test]
+async fn ordinary_data_selects_the_longest_valid_mirror_and_checks_every_overlap() {
+    use crowdb_protocol::frame::{encode_frame, FrameScanMode, FrameType};
+    let id = crowdb_protocol::common::ChunkId {
+        high: 6 << 56,
+        low: 7,
+    };
+    let first = encode_frame(FrameType::S3Shared, id, b"prefix", 1).unwrap();
+    let tail = encode_frame(FrameType::S3Shared, id, b"tail", 1).unwrap();
+    let full = [first.as_slice(), tail.as_slice()].concat();
+    let capacity = full.len() + 1024;
+    let reader = |data: &[u8]| -> Arc<dyn FrameWindowReader> {
+        Arc::new(TestWindowReader::new(Test::backing(data, capacity)))
+    };
+    let mut failed = TestWindowReader::new(Test::backing(&full, capacity));
+    failed.fail_at = Some(0);
+    let config = crowdb_protocol::frame::FrameScanConfig {
+        chunk_id: id,
+        mode: FrameScanMode::Ordinary,
+        ..Test::config(capacity)
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let readers = vec![reader(&first), Arc::new(failed), reader(&full)];
+    let selected = select_frame_prefix(&readers, config, 4096, deadline)
+        .await
+        .unwrap();
+    assert_eq!(selected.selected_index(), 2);
+    assert_eq!(
+        selected.valid_ends(),
+        &[(0, first.len() as u64), (2, full.len() as u64)]
+    );
+    assert_eq!(selected.failures().len(), 1);
+
+    let different = encode_frame(FrameType::S3Shared, id, b"other!", 1).unwrap();
+    let readers = vec![reader(&[]), reader(&different), reader(&full)];
+    assert!(matches!(
+        select_frame_prefix(&readers, config, 4096, deadline).await,
+        Err(FrameObservationError::ConflictingPrefixes { .. })
+    ));
+}
+
 /// A replica that cannot be read is left out. One that reads but whose second
 /// append does not carry a matching checksum holds this chunk's data up to
 /// the first append only, and the shortest of the replicas that read decides.

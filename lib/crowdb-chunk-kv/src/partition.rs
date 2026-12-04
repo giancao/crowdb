@@ -89,13 +89,6 @@ pub struct PartitionSnapshot {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CheckpointReclaim {
-    pub journal_bytes: u64,
-    pub metadata_records: u64,
-    pub tree_bytes: u64,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MaterializationProgress {
     pub bytes_written: u64,
     pub complete: bool,

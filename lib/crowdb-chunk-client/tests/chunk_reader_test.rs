@@ -82,6 +82,7 @@ struct SequenceAllocator {
     first: Chunk,
     current: Mutex<Chunk>,
     first_layout_validity_ms: u64,
+    report_gate: Option<Arc<Notify>>,
     full_reply: Option<Bytes>,
     full_calls: AtomicUsize,
 }
@@ -128,6 +129,9 @@ impl ChunkAllocator for SequenceAllocator {
                 disposition: AdHocEcRecoveryDisposition::Started,
                 data: self.full_reply.as_ref().expect("full reply configured").to_vec(),
             });
+        }
+        if let Some(gate) = &self.report_gate {
+            gate.notified().await;
         }
         let mut current = self.current.lock().unwrap();
         let strip = current
@@ -412,6 +416,7 @@ async fn object_reader_discards_bytes_from_an_expired_layout() {
         first: make_chunk(old_segment),
         current: Mutex::new(make_chunk(new_segment)),
         first_layout_validity_ms: 1,
+        report_gate: None,
         full_reply: None,
         full_calls: AtomicUsize::new(0),
     });
@@ -479,6 +484,7 @@ async fn framed_read_stream_keeps_whole_frame_under_small_window_setting() {
         first: chunk.clone(),
         current: Mutex::new(chunk),
         first_layout_validity_ms: 1_000,
+        report_gate: None,
         full_reply: None,
         full_calls: AtomicUsize::new(0),
     });
@@ -559,6 +565,7 @@ async fn read_stream_selects_only_locations_overlapping_each_window() {
         first: chunk.clone(),
         current: Mutex::new(chunk),
         first_layout_validity_ms: 1_000,
+        report_gate: None,
         full_reply: None,
         full_calls: AtomicUsize::new(0),
     });
@@ -633,6 +640,7 @@ async fn stream_waits_for_first_result_and_retains_three_slots_until_consumer_re
         first: chunk.clone(),
         current: Mutex::new(chunk),
         first_layout_validity_ms: 1_000,
+        report_gate: None,
         full_reply: None,
         full_calls: AtomicUsize::new(0),
     });
@@ -724,6 +732,7 @@ async fn global_read_budget_remains_charged_while_http_keeps_frame_views() {
         first: chunk.clone(),
         current: Mutex::new(chunk),
         first_layout_validity_ms: 1_000,
+        report_gate: None,
         full_reply: None,
         full_calls: AtomicUsize::new(0),
     });
@@ -769,6 +778,54 @@ async fn global_read_budget_remains_charged_while_http_keeps_frame_views() {
 
 #[tokio::test]
 async fn frame_crossing_physical_parts_returns_two_original_payload_views() {
+    read_crossing_frame(false).await;
+}
+
+#[tokio::test]
+async fn active_cross_strip_frame_returns_before_reporting_only_the_bad_mirror() {
+    read_crossing_frame(true).await;
+}
+
+fn crossing_layout(id: ChunkId, healthy: [Segment; 2], bad_segment: Segment, corrupt_first: bool) -> Chunk {
+    let strips = healthy
+        .into_iter()
+        .enumerate()
+        .map(|(index, segment)| ChunkStrip {
+            strip_sequence: u32::try_from(index).unwrap(),
+            chunk_offset: u32::try_from(index).unwrap(),
+            unit_kb: 1,
+            capacity: 1,
+            sealed_length: 1,
+            sealed_ts_ms: 1,
+            strip_type: StripType::Mirror as i32,
+            strip: Some(Strip::MirrorStrip(MirrorStrip {
+                segments: if index == 0 && corrupt_first {
+                    vec![bad_segment, segment]
+                } else {
+                    vec![segment]
+                },
+            })),
+            ..ChunkStrip::default()
+        })
+        .collect();
+    Chunk {
+        id: Some(id),
+        state: if corrupt_first {
+            ChunkState::Active
+        } else {
+            ChunkState::Sealed
+        } as i32,
+        chunk_type: crowdb_protocol::chunkdb::rpc::ChunkType::S3Shared as i32,
+        capacity: 2,
+        sealed_length: if corrupt_first { 0 } else { 2 },
+        strips,
+        ..Chunk::default()
+    }
+}
+
+async fn read_crossing_frame(corrupt_first: bool) {
+    let report_gate = Arc::new(Notify::new());
+    let bad_segment = segment(3);
     let id = ChunkId {
         high: (6 << 56) + 31,
         low: 59,
@@ -783,41 +840,19 @@ async fn frame_crossing_physical_parts_returns_two_original_payload_views() {
     first_data[frame_offset..].copy_from_slice(&frame[..first_length]);
     let first_data = Bytes::from(first_data);
     let second_data = Bytes::from(frame[first_length..].to_vec());
-    let strips = [first_segment, second_segment]
-        .into_iter()
-        .enumerate()
-        .map(|(index, segment)| ChunkStrip {
-            strip_sequence: u32::try_from(index).unwrap(),
-            chunk_offset: u32::try_from(index).unwrap(),
-            unit_kb: 1,
-            capacity: 1,
-            sealed_length: 1,
-            sealed_ts_ms: 1,
-            strip_type: StripType::Mirror as i32,
-            strip: Some(Strip::MirrorStrip(MirrorStrip {
-                segments: vec![segment],
-            })),
-            ..ChunkStrip::default()
-        })
-        .collect();
-    let chunk = Chunk {
-        id: Some(id),
-        state: ChunkState::Sealed as i32,
-        capacity: 2,
-        sealed_length: 2,
-        strips,
-        ..Chunk::default()
-    };
+    let chunk = crossing_layout(id, [first_segment, second_segment], bad_segment, corrupt_first);
     let allocator = Arc::new(SequenceAllocator {
         queries: AtomicUsize::new(0),
         first: chunk.clone(),
         current: Mutex::new(chunk),
         first_layout_validity_ms: 1_000,
+        report_gate: Some(report_gate.clone()),
         full_reply: None,
         full_calls: AtomicUsize::new(0),
     });
     let disk_io = Arc::new(MemoryDiskIo {
         shards: vec![
+            (bad_segment.disk_id.unwrap(), Bytes::from(vec![0; 1024])),
             (first_segment.disk_id.unwrap(), first_data.clone()),
             (second_segment.disk_id.unwrap(), second_data.clone()),
         ],
@@ -825,7 +860,7 @@ async fn frame_crossing_physical_parts_returns_two_original_payload_views() {
         reads: Arc::new(AtomicUsize::new(0)),
     });
     let reader = ChunkReader::new(
-        allocator,
+        allocator.clone(),
         disk_io,
         ChunkReadPolicy {
             layout_safety_margin: Duration::ZERO,
@@ -841,10 +876,14 @@ async fn frame_crossing_physical_parts_returns_two_original_payload_views() {
         padding_length: 0,
         ..Location::default()
     };
-    let views = reader
-        .read_range(&[location], 0, payload.len() as u64)
-        .await
-        .unwrap();
+    let locations = [location];
+    let views = tokio::time::timeout(
+        Duration::from_secs(2),
+        reader.read_range(&locations, 0, payload.len() as u64),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(views.concat(), payload);
     assert_eq!(views.len(), 2);
     assert_eq!(
@@ -854,6 +893,27 @@ async fn frame_crossing_physical_parts_returns_two_original_payload_views() {
             .as_ptr()
     );
     assert_eq!(views[1].as_ptr(), second_data.as_ptr());
+    if corrupt_first {
+        assert!(allocator.current.lock().unwrap().strips[0]
+            .unavailable_segments
+            .is_empty());
+        report_gate.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                {
+                    let current = allocator.current.lock().unwrap();
+                    if !current.strips[0].unavailable_segments.is_empty() {
+                        assert_eq!(current.strips[0].unavailable_segments, [bad_segment]);
+                        assert!(current.strips[1].unavailable_segments.is_empty());
+                        break;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
 }
 
 #[tokio::test]
@@ -891,6 +951,7 @@ async fn framed_mirror_crc_failure_uses_a_verified_fallback() {
         first: chunk.clone(),
         current: Mutex::new(chunk),
         first_layout_validity_ms: 1_000,
+        report_gate: None,
         full_reply: None,
         full_calls: AtomicUsize::new(0),
     });
@@ -914,11 +975,13 @@ async fn framed_mirror_crc_failure_uses_a_verified_fallback() {
         reader.read_object(&[location]).await.unwrap().concat(),
         payload.as_slice()
     );
-    assert!(allocator.queries.load(Ordering::Acquire) >= 2);
-    assert_eq!(
-        allocator.current.lock().unwrap().strips[0].unavailable_segments,
-        vec![first]
-    );
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while allocator.current.lock().unwrap().strips[0].unavailable_segments != vec![first] {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("verified fallback reports the damaged mirror");
 }
 
 #[tokio::test]
@@ -969,6 +1032,7 @@ async fn marked_ec_fragment_shares_one_full_recovery_future() {
         first: chunk.clone(),
         current: Mutex::new(chunk),
         first_layout_validity_ms: 1_000,
+        report_gate: None,
         full_reply: Some(Bytes::from(encoded[0].clone())),
         full_calls: AtomicUsize::new(0),
     });

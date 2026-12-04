@@ -20,6 +20,18 @@ pub struct TestResponseProxy {
 }
 
 impl TestResponseProxy {
+    pub async fn chunkdb() -> Self {
+        let path = std::path::PathBuf::from(std::env::var("CROWDB_E2E_ARTIFACTS").unwrap())
+            .join("chunkdb-endpoints.json");
+        let endpoint: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        Self::start(format!(
+            "{}:{}",
+            endpoint["ip"].as_str().unwrap(),
+            endpoint["rpc_port"]
+        ))
+        .await
+    }
+
     pub async fn start(upstream: String) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = listener.local_addr().unwrap().to_string();

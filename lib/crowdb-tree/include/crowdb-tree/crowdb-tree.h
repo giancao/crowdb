@@ -10,3 +10,4 @@
 #include "crowdb-tree/btree/tree.h"
 #include "crowdb-tree/page_store/async_page_store.h"
 #include "crowdb-tree/page_store/page_store.h"
+#include "crowdb-tree/snapshot/local_roots.h"
