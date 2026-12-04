@@ -25,7 +25,8 @@ struct StageGc : std::enable_shared_from_this<StageGc>
     std::optional<ChunkAllocationIdentity> receipt;
     ChunkAllocationIdentity                inspected;
     // Marking the stage's range deleted left its chunk without a strip.
-    bool emptied = false;
+    SparsePageStrips *candidates = nullptr;
+    bool              emptied    = false;
     // The chunk's cursor has not reached the range: the stage waits.
     bool                     later = false;
     ChunkByteRange           range;
@@ -225,7 +226,9 @@ struct StageGc : std::enable_shared_from_this<StageGc>
         }
         range = stage_range(*record);
         // The transport reads the range before it returns.
-        transport->submit_delete_chunk_ranges(chunk(), std::span(&range, 1), &emptied, transport_reply(&range_refused));
+        transport->submit_delete_chunk_ranges(chunk(), std::span(&range, 1),
+                                              {.chunk_deleted = &emptied, .candidates = candidates},
+                                              transport_reply(&range_refused));
     }
 
     // ChunkDB marks only what lies below the chunk's cursor. The chunk's
@@ -272,7 +275,8 @@ struct StageGc : std::enable_shared_from_this<StageGc>
             break;
         }
         try {
-            self.transport->submit_delete_chunk_ranges(self.chunk(), std::span(&self.range, 1), &self.emptied,
+            self.transport->submit_delete_chunk_ranges(self.chunk(), std::span(&self.range, 1),
+                                                       {.chunk_deleted = &self.emptied, .candidates = self.candidates},
                                                        self.transport_reply(&range_cleared));
         }
         catch (const std::bad_alloc &) {
@@ -355,7 +359,7 @@ void submit_reclaim_retired_stage(std::shared_ptr<RootCatalog> catalog, std::sha
                                   uint64_t tree, uint64_t epoch, ChunkStageId id,
                                   std::shared_ptr<AllocationBudget>      budget,
                                   std::shared_ptr<ChunkPhysicalRegistry> registry, ChunkStageGcResult *out,
-                                  AsyncCompletion complete)
+                                  AsyncCompletion complete, SparsePageStrips *candidates)
 try {
     if (!catalog || !transport || !budget || out == nullptr || tree == 0 || epoch < id.owner_epoch) {
         complete.complete(Status::invalid_argument());
@@ -370,6 +374,7 @@ try {
     state->transport   = std::move(transport);
     state->budget      = std::move(budget);
     state->registry    = std::move(registry);
+    state->candidates  = candidates;
     state->tree        = tree;
     state->epoch       = epoch;
     state->id          = id;

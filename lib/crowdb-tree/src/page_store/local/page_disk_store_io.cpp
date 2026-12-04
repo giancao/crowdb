@@ -199,6 +199,9 @@ Status PageDiskStore::write_at(uint64_t off, const uint8_t *buf, size_t len)
 Status PageDiskStore::write_at(uint64_t off, const uint8_t *buf, size_t len,
                                const std::shared_ptr<AllocationBudget> &budget)
 try {
+    if (history_read_only_.load()) {
+        return Status::corruption("incomplete local Tree history is protected");
+    }
     if (!budget) {
         return write_at(off, buf, len);
     }

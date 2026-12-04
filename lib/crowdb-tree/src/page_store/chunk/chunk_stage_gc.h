@@ -49,5 +49,5 @@ void submit_reclaim_retired_stage(std::shared_ptr<RootCatalog> catalog, std::sha
                                   uint64_t tree, uint64_t epoch, ChunkStageId id,
                                   std::shared_ptr<AllocationBudget>      budget,
                                   std::shared_ptr<ChunkPhysicalRegistry> registry, ChunkStageGcResult *out,
-                                  AsyncCompletion complete);
+                                  AsyncCompletion complete, SparsePageStrips *candidates = nullptr);
 } // namespace crowdb::tree::detail

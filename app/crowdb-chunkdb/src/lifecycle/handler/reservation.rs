@@ -128,6 +128,19 @@ impl LifecycleHandler {
         Ok((blocks, bytes))
     }
 
+    pub(crate) async fn reservation_holds_segment(
+        &self,
+        chunk_id: &ChunkId,
+        segment: &Segment,
+    ) -> Result<bool, LifecycleError> {
+        let groups = self.store.list_reservation_groups(chunk_id).await?;
+        Ok(groups.iter().any(|group| {
+            group.parity_segments.contains(segment) || group.strips.iter().any(|strip| {
+                matches!(&strip.strip, Some(Strip::MirrorStrip(mirror)) if mirror.segments.contains(segment))
+            })
+        }))
+    }
+
     pub async fn scan_reservation_groups(
         &self,
         max_keys: u32,
@@ -201,17 +214,27 @@ impl LifecycleHandler {
                 StripReservationState::Confirmed | StripReservationState::Cancelled => {}
             }
         }
-        self.store.put_chunk_and_reservation(&chunk, &group).await?;
-        guard.refresh(chunk.clone());
+        let still_consumed = group.states.contains(&(StripReservationState::Consumed as i32));
+        if !rollback.is_empty() {
+            self.store.put_chunk_and_reservation(&chunk, &group).await?;
+            guard.refresh(chunk.clone());
+            self.release_reserved_strip_usage(&rollback);
+        }
+        if !still_consumed {
+            // Cancelled is the durable free intent. Replay it before deleting the group,
+            // including cancellations whose earlier DiskDB free was interrupted.
+            rollback = group
+                .strips
+                .iter()
+                .zip(&group.states)
+                .filter(|(_, state)| **state == StripReservationState::Cancelled as i32)
+                .map(|(strip, _)| strip.clone())
+                .collect();
+        }
         if !rollback.is_empty() {
             self.allocator.rollback_strips(&rollback).await?;
-            for strip in &rollback {
-                let usage = strip_usage(strip);
-                self.reservation_admission.release(usage.0, usage.1);
-            }
         }
-        // Retain consumed reservations until their reuse grace has elapsed.
-        if group.states.contains(&(StripReservationState::Consumed as i32)) {
+        if still_consumed {
             return Ok(ReservationRecovery::Reconciled);
         }
         let complete_conversion = group.data_num != 0

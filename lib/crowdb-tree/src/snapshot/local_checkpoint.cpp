@@ -46,7 +46,7 @@ Status LocalCheckpointOperation::create(std::shared_ptr<const CapturedDurablePag
     }
     try {
         auto state          = detail::reserved_shared<State>(budget.bytes, budget);
-        state->limits       = limits;
+        state->limits       = std::move(limits);
         state->registry     = std::move(registry);
         state->store        = std::move(store);
         state->runtime      = std::move(runtime);
@@ -117,10 +117,8 @@ void LocalCheckpointOperation::State::start(detail::CallbackComplete callback, v
 
 void LocalCheckpointOperation::State::begin()
 {
-    const auto    &pages      = *image->pages;
-    constexpr auto page_limit = kMappingSegmentSize * kMaxMappingSegments;
-    if (pages.next_page_id > page_limit ||
-        (pages.page_store_id != registry->ledger_->limits().page_store_id && !pages.frames.empty()) ||
+    const auto &pages = *image->pages;
+    if ((pages.page_store_id != registry->ledger_->limits().page_store_id && !pages.frames.empty()) ||
         (pages.frames.empty() ? pages.root_page_id != kInvalidPageId : !pages.frames.contains(pages.root_page_id))) {
         finish(Status::invalid_argument());
         return;

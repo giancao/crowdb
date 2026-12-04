@@ -3,6 +3,7 @@
 #include "btree/allocation_bound.h"
 #include "crowdb-common/log.h"
 #include "page_store/checkpoint_page_store.h"
+#include "page_store/chunk/sparse_page_strips.h"
 #include "snapshot/flush_persistence.h"
 #include "snapshot/primary_page_block.h"
 
@@ -281,6 +282,12 @@ struct FlushPersistence::Commit : std::enable_shared_from_this<Commit>
         }
         owner->report_.status = result;
         owner->finished_      = true;
+        if (result.ok() && owner->preparation_->options.with_page_relocation) {
+            const auto &store = owner->preparation_->core->page_chunk_store();
+            if (store && store->sparse_strips) {
+                store->sparse_strips->completed(owner->preparation_->options.write.frames.exclusion.strips);
+            }
+        }
         owner->pages_.reset();
         owner->inherited_.reset();
         owner->initial_.reset();

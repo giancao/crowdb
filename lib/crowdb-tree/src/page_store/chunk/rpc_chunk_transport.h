@@ -46,7 +46,8 @@ class RpcChunkTransport final : public ChunkTransport
     [[nodiscard]] bool abandoned(ChunkId id) const noexcept override;
     void submit_verify_fixed_read_fence_from(ChunkId id, uint64_t from_offset, uint32_t mirrors, ChunkIoContext context,
                                              ChunkTransportCompletion completion) const override;
-    void submit_delete_chunk_ranges(ChunkId id, std::span<const ChunkByteRange> ranges, bool *chunk_deleted,
+    void submit_delete_chunk_ranges(ChunkId id, std::span<const ChunkByteRange> ranges,
+                                    ChunkRangeDeletion       result_observation,
                                     ChunkTransportCompletion completion) override;
     void submit_seal_chunk(ChunkId id, uint64_t epoch, uint64_t written, ChunkTransportCompletion completion) override;
 

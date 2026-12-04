@@ -7,6 +7,14 @@ use super::{Arc, ChunkKvError, ChunkKvRangeCatalogPage, ChunkKvService, HashMap,
 use crowdb_chunk_kv::PartitionLifecycle;
 
 impl ChunkKvService {
+    pub(crate) fn staged_split_writer(&self, id: Id128, epoch: u64) -> Option<Partition> {
+        self.prepared_transfer_targets
+            .load()
+            .get(&id)
+            .filter(|p| p.snapshot().ownership_epoch == epoch)
+            .cloned()
+    }
+
     pub(crate) fn install_prepared_transfer_target(&self, partition: &Partition) -> Result<(), ChunkKvError> {
         let snapshot = partition.snapshot();
         if snapshot.lifecycle != PartitionLifecycle::Prepared {

@@ -264,13 +264,13 @@ fn metrics_interval_is_a_configuration_key() {
 #[test]
 fn the_write_request_age_is_the_protocol_ceiling_unless_named_within_it() {
     let mut config = ChunkKvServerConfig::default();
-    assert_eq!(config.max_write_request_age_ms, 30_000);
+    assert_eq!(config.max_write_request_age_ms, 60_000);
     config.instance_id = 1;
-    for accepted in [1, 5_000, 30_000] {
+    for accepted in [1, 5_000, 30_000, 60_000] {
         config.max_write_request_age_ms = accepted;
         config.validate().unwrap();
     }
-    for rejected in [0, 30_001] {
+    for rejected in [0, 60_001] {
         config.max_write_request_age_ms = rejected;
         assert!(config
             .validate()

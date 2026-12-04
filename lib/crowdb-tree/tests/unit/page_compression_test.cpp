@@ -216,7 +216,15 @@ TEST(PageCompression, BoundedEncoderRejectsInsufficientWindowsBeforeMutation)
 
 TEST(PageCompression, DurablePageIsOneWriteFrameWithAClearTreeHeader)
 {
-    const auto frame = compressible_frame();
+    auto frame = compressible_frame();
+    frame_set_summary(frame.data(), kPb,
+                      {.live_kv                       = 40,
+                       .live_key_bytes                = 240,
+                       .live_value_bytes              = 800,
+                       .live_logical_bytes            = 1040,
+                       .reachable_leaf_pages          = 1,
+                       .reachable_page_capacity_bytes = kPb,
+                       .exact                         = true});
     for (const auto algorithm : {compress_algo::kNone, compress_algo::kLz4}) {
         std::vector<uint8_t> blob;
         encode_durable_page(frame.data(), kPb, algorithm, &blob);
@@ -242,6 +250,12 @@ TEST(PageCompression, DurablePageIsOneWriteFrameWithAClearTreeHeader)
         DurablePageId        owner;
         ASSERT_TRUE(decode_durable_page(padded.data(), padded.size(), back.data(), kPb, &owner).ok());
         EXPECT_EQ(back, frame);
+        const auto *clear_header = blob.data() + kDurablePageHeader;
+        EXPECT_EQ(frame_page_type(clear_header), page_type::kLeafBase);
+        const auto clear_summary = frame_summary(clear_header);
+        EXPECT_TRUE(clear_summary.exact);
+        EXPECT_EQ(clear_summary.live_kv, 40U);
+        EXPECT_EQ(clear_summary.live_value_bytes, frame_summary(back.data()).live_value_bytes);
         EXPECT_EQ(owner, local_page_id(1));
         EXPECT_EQ(owner.high >> 56U, 0xFFU);
         EXPECT_EQ(durable_page_is_raw(blob), algorithm == compress_algo::kNone || !lz4_available());

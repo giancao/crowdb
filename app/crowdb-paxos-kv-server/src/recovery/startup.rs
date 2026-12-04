@@ -44,7 +44,7 @@ async fn persist_creation_identity(
     group_id: u64,
     replica_id: u64,
     voting: bool,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let store = NodeConfigStore::new(config_root);
     if let Some(existing) = store.load().await?.group(store_id, group_id) {
         if existing.replica_id != replica_id {
@@ -53,7 +53,7 @@ async fn persist_creation_identity(
                 "requested replica identity conflicts with persisted group",
             ));
         }
-        return Ok(());
+        return Ok(false);
     }
     let seed = PxGroupConfig {
         group_id,
@@ -66,7 +66,8 @@ async fn persist_creation_identity(
     };
     // A WAL directory makes the group discoverable after a crash. Persist its
     // local identity first, so restore cannot substitute the CLI default.
-    store.save_group(store_id, &seed, replica_id).await
+    store.save_group(store_id, &seed, replica_id).await?;
+    Ok(true)
 }
 
 #[must_use]
@@ -89,6 +90,9 @@ pub async fn remove_group_dirs(
     store_id: u64,
     group_id: u64,
 ) -> io::Result<()> {
+    if let IoBackend::LocalHost(host) = wal_backend {
+        return host.remove_group(store_id, group_id);
+    }
     let absent = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
     let tree = store_crowdb_tree_path(&config.data_root, store_id, group_id);
     if let Err(error) = tokio::fs::remove_dir_all(&tree).await {
@@ -123,6 +127,23 @@ pub fn store_crowdb_tree_path(data_root: &Path, store_id: u64, group_id: u64) ->
 /// Identifies the failed restore stage without classifying unrelated WAL I/O.
 #[derive(Debug)]
 pub(crate) struct TreeOpenError(io::Error);
+
+impl TreeOpenError {
+    // The host validates the WAL manifest as well as opening the native Tree.
+    // A failed manifest must never authorize discarding the Tree on replacement.
+    fn from_local_host(error: io::Error) -> io::Error {
+        if matches!(
+            error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<crowdb_tree_ffi::CtError>()),
+            Some(crowdb_tree_ffi::CtError::Corruption)
+        ) {
+            io::Error::new(io::ErrorKind::InvalidData, TreeOpenError(error))
+        } else {
+            error
+        }
+    }
+}
 
 impl std::fmt::Display for TreeOpenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -167,7 +188,7 @@ pub(crate) fn local_tree_options(
 ///
 /// Returns an I/O error if the parent directory cannot be created, or if
 /// the async Tree open fails.
-async fn open_crowdb_tree_engine(
+pub(super) async fn open_crowdb_tree_engine(
     data_root: &Path,
     store_id: u64,
     group_id: u64,
@@ -177,11 +198,11 @@ async fn open_crowdb_tree_engine(
     medium: Option<Arc<crowdb_tree_ffi::PageStore>>,
 ) -> io::Result<Box<dyn KVEngine>> {
     let path = store_crowdb_tree_path(data_root, store_id, group_id);
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
+    if medium.is_none() {
+        tokio::fs::create_dir_all(&path).await?;
     }
-    tokio::fs::create_dir_all(&path).await?;
     let mut opt = local_tree_options(config, &path, store_id, group_id, page_store_kind, runtime);
+    let injected = medium.is_some();
     opt.page_store = medium;
     info!(
         store_id,
@@ -190,7 +211,7 @@ async fn open_crowdb_tree_engine(
         path = %path.display(),
         "opening crowdb-tree engine"
     );
-    let opened = if page_store_kind == CrowdbTreeStoreKind::Disk {
+    let opened = if page_store_kind == CrowdbTreeStoreKind::Disk && !injected {
         let mut directory = tokio::fs::read_dir(&path).await?;
         let mut names = Vec::new();
         while let Some(entry) = directory.next_entry().await? {
@@ -201,10 +222,15 @@ async fn open_crowdb_tree_engine(
         CrowdbTreeEngine::open_async(&opt).await
     };
     let engine = opened.map_err(|e| {
-        io::Error::other(format!(
-            "CrowdbTreeEngine::open({}) failed: {e:?}",
-            path.display()
-        ))
+        let kind = if e == crowdb_tree_ffi::CtError::Corruption {
+            io::ErrorKind::InvalidData
+        } else {
+            io::ErrorKind::Other
+        };
+        io::Error::new(
+            kind,
+            format!("CrowdbTreeEngine::open({}) failed: {e:?}", path.display()),
+        )
     })?;
     Ok(Box::new(engine))
 }
@@ -335,12 +361,22 @@ pub(crate) async fn create_group(
         .validate_tree_config()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     crate::mgmt::group_creation::check_restore(&config.config_root, store_id, group_id, replica_id).await?;
-    persist_creation_identity(&config.config_root, store_id, group_id, replica_id, local_voting).await?;
+    let fresh =
+        persist_creation_identity(&config.config_root, store_id, group_id, replica_id, local_voting).await?;
+    let mut wal_config = config.wal.clone();
+    let (wal_backend, medium) = if let IoBackend::LocalHost(host) = wal_backend.as_ref() {
+        let (set, tree) = host
+            .group(store_id, group_id, replica_id, wal_config.wal_segment_size, fresh)
+            .map_err(TreeOpenError::from_local_host)?;
+        wal_config.wal_disks = set.pipeline_paths().to_vec();
+        (Arc::new(IoBackend::LocalVolumes(set)), Some(tree))
+    } else {
+        wal_config.set_root(store_wal_root(&config.wal_root, store_id));
+        (wal_backend, medium)
+    };
     // Preserve the typed WAL tunables from the effective server config while
     // deriving the per-store root. Rebuilding a fresh `WalConfig` here would
     // silently discard segment, flush, retention, and alignment settings.
-    let mut wal_config = config.wal.clone();
-    wal_config.set_root(store_wal_root(&config.wal_root, store_id));
     wal_config.wal_skip_fsync = config.wal_skip_fsync;
     // The Tree holds the current data and the WAL the journal behind it.
     // Open the Tree first: the slot its durable root covers is where the
@@ -361,9 +397,16 @@ pub(crate) async fn create_group(
     // The journal behind the Tree's coverage is history: its sealed
     // segments are not read, other members ask for it by slot range.
     // Journal damage is reported only when every reading agrees on it.
-    let mut replay =
-        super::damaged::replay_confirmed(&wal_backend, &wal_config.wal_disks, group_id, tree_coverage)
-            .await?;
+    let mut replay = super::segment_tail::replay_before_serving(
+        config,
+        &wal_backend,
+        &wal_config,
+        store_id,
+        group_id,
+        replica_id,
+        tree_coverage,
+    )
+    .await?;
     let wal = WalEngine::create_from_replay(
         wal_backend,
         wal_config,

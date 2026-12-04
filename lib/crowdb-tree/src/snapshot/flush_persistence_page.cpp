@@ -408,7 +408,7 @@ try {
     if (same_gc_evidence && limits.exclusion.length == 0 && inherited_ && input.page->primary &&
         inherited_->frames.contains(input.page_id) &&
         input.page->primary->frame.page_block == inherited_->frames.at(input.page_id).page_block &&
-        !limits.exclusion.overlaps(*inherited_->frames.at(input.page_id).page_block) &&
+        (!limits.exclusion.strips || !limits.exclusion.affects_chunk_primary(*input.page->primary->frame.page_block)) &&
         (input.page->leaf ? can_reuse_primary(*input.page, input.page_id, input.context.range, input.gc_floor, backend,
                                               static_cast<uint32_t>(frame_bytes))
                           : input.context.inner_fences &&

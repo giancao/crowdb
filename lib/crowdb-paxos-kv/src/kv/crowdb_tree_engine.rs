@@ -303,6 +303,10 @@ impl KVEngine for CrowdbTreeEngine {
         Some(self.async_flush())
     }
 
+    fn page_relocation_due(&self) -> bool {
+        self.inner.handle().page_relocation_due()
+    }
+
     fn writeback_pending(&self) -> bool {
         self.has_backend
             && self

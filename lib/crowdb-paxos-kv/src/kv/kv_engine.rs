@@ -279,6 +279,11 @@ pub trait KVEngine: Send + Sync {
         None
     }
 
+    /// Whether this Tree has old sparse Chunk strips ready for a persistent flush.
+    fn page_relocation_due(&self) -> bool {
+        false
+    }
+
     /// Whether local pages currently need reloadable backing.
     fn writeback_pending(&self) -> bool {
         false

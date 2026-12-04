@@ -325,17 +325,18 @@ pub(crate) async fn run_pass(group: &PxGroup, do_flush: bool) {
         }
     });
     let flush_threshold = group.config.election.snapshot_flush_count_threshold;
-    let should_snapshot = slot_advance >= group.config.election.snapshot_slot_threshold
-        || time_elapsed >= Duration::from_millis(group.config.election.snapshot_time_threshold_ms)
-        || (flush_threshold > 0 && flush_count >= flush_threshold);
-    if should_snapshot {
-        let trigger = if slot_advance >= group.config.election.snapshot_slot_threshold {
-            "slot"
-        } else if time_elapsed >= Duration::from_millis(group.config.election.snapshot_time_threshold_ms) {
-            "time"
-        } else {
-            "flush_count"
-        };
+    let trigger = if slot_advance >= group.config.election.snapshot_slot_threshold {
+        Some("slot")
+    } else if time_elapsed >= Duration::from_millis(group.config.election.snapshot_time_threshold_ms) {
+        Some("time")
+    } else if flush_threshold > 0 && flush_count >= flush_threshold {
+        Some("flush_count")
+    } else if engine.page_relocation_due() {
+        Some("page_relocation")
+    } else {
+        None
+    };
+    if let Some(trigger) = trigger {
         info!(
             trigger,
             slot_advance,
@@ -343,15 +344,12 @@ pub(crate) async fn run_pass(group: &PxGroup, do_flush: bool) {
             flush_count,
             "maintenance: snapshot triggered"
         );
-    }
-
-    if should_snapshot {
         persist_snapshot(group, contiguous, slot_advance, time_elapsed).await;
     }
 
     // An idle/pressure pass can make pages reloadable without advancing WAL
     // durability. The following GC step only consumes durable checkpoints.
-    if !should_snapshot && engine.writeback_pending() {
+    if trigger.is_none() && engine.writeback_pending() {
         if let Some(work) = engine.writeback_async() {
             match work.await {
                 Ok(report) => {

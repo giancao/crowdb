@@ -13,10 +13,18 @@ use crowdb_protocol::diskdb::rpc::Segment;
 use super::{extract_segments, unix_time_ms, CacheHint, LifecycleError, LifecycleHandler, LockPolicy};
 use crate::storage::StoreError;
 use crate::task::TaskStoreError;
+use std::collections::HashSet;
 
 /// How often scheduling starts over when an executor changes the task at the
 /// same moment.
 const SCHEDULE_ATTEMPTS: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CleanupPass {
+    Seal,
+    Task,
+    Recovery,
+}
 
 impl LifecycleHandler {
     /// Retires segments of a chunk whose new record the caller is about to
@@ -30,12 +38,12 @@ impl LifecycleHandler {
         operation_id: Option<ChunkId>,
         retired_segments: Vec<Segment>,
     ) -> Result<(), LifecycleError> {
-        let not_before_ms = self.reuse_not_before_ms(unix_time_ms());
-        self.schedule_cleanup(chunk_id, not_before_ms).await?;
+        self.schedule_cleanup(chunk_id).await?;
         chunk.cleanup_intents.push(StripCleanupIntent {
             operation_id,
             retired_segments,
-            not_before_ms,
+            // The background worker starts the clock after observing this publication.
+            not_before_ms: 0,
         });
         Ok(())
     }
@@ -101,8 +109,8 @@ impl LifecycleHandler {
         Ok(true)
     }
 
-    /// Makes sure the cleanup task of `chunk_id` runs no later than
-    /// `not_before_ms`. The caller holds the chunk lock and publishes the
+    /// Makes the cleanup task eligible to observe the retirement.
+    /// The caller holds the chunk lock and publishes the
     /// cleanup intent afterwards, so no intent is durable without a task
     /// that will come for it; a task whose intent was never published finds
     /// nothing and completes.
@@ -110,7 +118,7 @@ impl LifecycleHandler {
     /// A task that is running is taken back and made due at once: the
     /// execution that holds it runs under the same chunk lock and may have
     /// decided, before this intent existed, that nothing is left.
-    async fn schedule_cleanup(&self, chunk_id: &ChunkId, not_before_ms: u64) -> Result<(), LifecycleError> {
+    async fn schedule_cleanup(&self, chunk_id: &ChunkId) -> Result<(), LifecycleError> {
         let Some(tasks) = &self.placement_tasks else {
             return Ok(());
         };
@@ -121,18 +129,18 @@ impl LifecycleHandler {
                 .await
                 .map_err(|error| schedule_error(chunk_id, &error))?;
             let next = match &current {
-                None => crate::cleanup::cleanup_task(*chunk_id, now_ms, not_before_ms),
+                None => crate::cleanup::cleanup_task(*chunk_id, now_ms, now_ms),
                 Some(task) => {
                     let (state, eligible_at_ms) = match task.state {
                         ChunkTaskState::Pending | ChunkTaskState::RetryWait
-                            if task.eligible_at_ms <= not_before_ms =>
+                            if task.eligible_at_ms <= now_ms =>
                         {
                             return Ok(());
                         }
-                        ChunkTaskState::Pending | ChunkTaskState::RetryWait => (task.state, not_before_ms),
+                        ChunkTaskState::Pending | ChunkTaskState::RetryWait => (task.state, now_ms),
                         ChunkTaskState::Running => (ChunkTaskState::RetryWait, now_ms),
                         ChunkTaskState::Completed | ChunkTaskState::Failed | ChunkTaskState::Cancelled => {
-                            (ChunkTaskState::Pending, not_before_ms)
+                            (ChunkTaskState::Pending, now_ms)
                         }
                     };
                     let mut next = task.clone();
@@ -165,27 +173,23 @@ impl LifecycleHandler {
         let mut guard = if let Some(locks) = &self.locks {
             Some(
                 locks
-                    .acquire(chunk_id, &self.store, &LockPolicy::default(), CacheHint::Cache)
+                    .acquire_for_create(chunk_id, &LockPolicy::default(), CacheHint::Cache)
                     .await?,
             )
         } else {
             None
         };
-        let mut chunk = match &guard {
-            Some(current) => current
-                .chunk()
-                .unwrap_or_else(|| unreachable!("acquire guarantees chunk on Ok"))
-                .clone(),
-            None => self
-                .store
-                .get_chunk(chunk_id)
-                .await
-                .map_err(|error| match error {
-                    StoreError::ChunkNotFound => LifecycleError::ChunkNotFound,
-                    other => other.into(),
-                })?,
-        };
-        self.finish_seal_cleanup(&mut chunk).await?;
+        // The publisher may have lost its KV reply before refreshing the chunk cache.
+        let mut chunk = self.query_chunk(chunk_id).await?;
+        if let Err(error) = self
+            .reconcile_cleanup_intents(&mut chunk, CleanupPass::Task)
+            .await
+        {
+            if let Some(guard) = &guard {
+                guard.invalidate();
+            }
+            return Err(error);
+        }
         if let Some(guard) = &mut guard {
             guard.refresh(chunk.clone());
         }
@@ -194,6 +198,59 @@ impl LifecycleHandler {
             .iter()
             .map(|intent| intent.not_before_ms)
             .min())
+    }
+
+    pub(super) async fn reconcile_cleanup_intents(
+        &self,
+        chunk: &mut Chunk,
+        pass: CleanupPass,
+    ) -> Result<bool, LifecycleError> {
+        if chunk.cleanup_intents.is_empty() {
+            return Ok(false);
+        }
+        let now = unix_time_ms();
+        let mut changed = false;
+        let current: HashSet<_> = chunk.strips.iter().flat_map(extract_segments).collect();
+        let mut pending = Vec::new();
+        for intent in &chunk.cleanup_intents {
+            if intent.not_before_ms == 0 {
+                let mut observed = intent.clone();
+                if pass != CleanupPass::Seal {
+                    observed.not_before_ms = self.reuse_not_before_ms(now);
+                    changed = true;
+                }
+                pending.push(observed);
+            } else if intent.not_before_ms > now {
+                pending.push(intent.clone());
+            } else {
+                let retired = intent
+                    .retired_segments
+                    .iter()
+                    .filter(|s| !current.contains(*s))
+                    .copied()
+                    .collect();
+                if pass == CleanupPass::Recovery {
+                    self.allocator
+                        .pool()
+                        .free_blocks_for_recovery(retired)
+                        .await
+                        .map_err(|e| super::recovery::recovery_error(&e, false))?;
+                } else {
+                    self.allocator
+                        .pool()
+                        .free_blocks(retired)
+                        .await
+                        .map_err(LifecycleError::Cleanup)?;
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            chunk.cleanup_intents = pending;
+            chunk.modify_ts = chunk.modify_ts.saturating_add(1);
+            self.store.put_chunk(chunk).await?;
+        }
+        Ok(changed)
     }
 }
 

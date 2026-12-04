@@ -25,6 +25,7 @@ struct ChunkCollectionProgress
 class ChunkCollector
 {
   public:
+    SparsePageStrips           *candidates = nullptr;
     [[nodiscard]] static size_t allocation_bound() noexcept;
     Status                      step(RootCatalog &catalog, ChunkTransport &transport, uint64_t tree, uint64_t epoch,
                                      const std::shared_ptr<AllocationBudget> &budget, ChunkCollectionProgress *out,

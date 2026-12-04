@@ -280,6 +280,9 @@ pub struct ChunkKvExtra {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_endpoint: Option<String>,
     pub capacity_bytes: u64,
+    /// Hard partition limit enforced by this process, independent of byte capacity.
+    #[serde(default)]
+    pub max_hosted_partitions: u64,
     pub durable_bytes: u64,
     pub request_rate: u64,
     pub hosted: Vec<crate::chunk_kv::HostedPartition>,

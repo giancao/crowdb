@@ -24,6 +24,10 @@
 mod block_backend;
 mod file_backend;
 pub mod io_backend;
+#[cfg(unix)]
+pub mod local_host;
+#[cfg(unix)]
+pub mod local_volume;
 mod uring_backend;
 
 pub mod gc;
@@ -36,6 +40,8 @@ pub mod replay;
 pub mod scan;
 pub mod segment;
 pub mod segment_meta;
+mod segment_repair;
+pub use segment_repair::SegmentRepairWal;
 pub mod wal_engine;
 
 pub use crate::common::config::WalConfig;

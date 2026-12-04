@@ -25,6 +25,12 @@ pub(super) async fn reconcile(
     if candidates.is_empty() {
         return Ok(false);
     }
+    let entries: std::collections::HashMap<_, _> = catalog
+        .pages
+        .iter()
+        .flat_map(|page| &page.entries)
+        .map(|entry| (entry.partition_id, entry))
+        .collect();
     let transfers = read_transfers(control).await?;
     for entry in candidates {
         if transfers
@@ -34,8 +40,23 @@ pub(super) async fn reconcile(
             catalog::publish_materialized_transfer(control, entry).await?;
             return Ok(true);
         }
-        if entry.artifact.tail_overlay.is_some() {
-            catalog::publish_materialized_partition(control, entry.partition_id).await?;
+        let Some(overlay) = &entry.artifact.tail_overlay else {
+            continue;
+        };
+        let Some(parent) = entries.get(&overlay.source_partition_id) else {
+            return Err("materialized split source is missing".into());
+        };
+        if overlay.source_partition_id == entry.partition_id {
+            continue;
+        }
+        if parent.transition_id.is_none()
+            || parent.transition_id != entry.transition_id
+            || parent.owner.instance_id != entry.owner.instance_id
+        {
+            return Err("materialized split parent assignment changed".into());
+        }
+        if independently_recovered(parent, state) {
+            catalog::publish_materialized_partition(control, entry).await?;
             return Ok(true);
         }
     }

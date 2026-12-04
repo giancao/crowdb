@@ -24,22 +24,63 @@ impl ChunkKvService {
         for entry in &catalog.entries {
             if entry.owner.instance_id != self.instance_id
                 || entry.state != ChunkKvRangeCatalogPartitionState::Serving
-                || entry.artifact.tail_overlay.is_none()
-                || self
-                    .independently_recoverable
-                    .load()
-                    .contains(&(entry.partition_id, entry.owner_epoch))
             {
                 continue;
             }
-            let Some(partition) = partitions.get(&entry.partition_id) else {
+            let Some(partition) = partitions
+                .get(&entry.partition_id)
+                .and_then(|partition| local_partition_for_entry(partition, entry))
+            else {
                 continue;
             };
-            if partition.snapshot().lifecycle != crowdb_chunk_kv::PartitionLifecycle::Serving {
+            if partition.lifecycle() != crowdb_chunk_kv::PartitionLifecycle::Serving {
                 continue;
             }
-            // One partition that cannot finish does not hold back the others.
-            match self.materialize_split_overlay(entry, partition).await {
+            let Some(overlay) = entry.artifact.tail_overlay.as_ref() else {
+                continue;
+            };
+            let parent = if overlay.source_partition_id == entry.partition_id {
+                None
+            } else {
+                let Some(parent) = catalog.entry_for_partition(overlay.source_partition_id) else {
+                    continue;
+                };
+                if entry.transition_id.is_none()
+                    || entry.transition_id != parent.transition_id
+                    || parent.owner.instance_id != self.instance_id
+                    || parent.state != ChunkKvRangeCatalogPartitionState::Serving
+                    || parent.range.end.as_ref() != Some(&entry.range.start)
+                    || [entry, parent].into_iter().any(|member| {
+                        self.authority
+                            .authorize(
+                                catalog.generation,
+                                member.partition_id,
+                                member.owner_epoch,
+                                self.monotonic_ms(),
+                            )
+                            .is_err()
+                    })
+                {
+                    continue;
+                }
+                let Some(writer) = partitions
+                    .get(&parent.partition_id)
+                    .and_then(|writer| local_partition_for_entry(writer, parent))
+                else {
+                    continue;
+                };
+                Some((parent, writer))
+            };
+            let done = self.independently_recoverable.load();
+            if done.contains(&(entry.partition_id, entry.owner_epoch))
+                && parent.as_ref().map_or(true, |(parent, _)| {
+                    done.contains(&(parent.partition_id, parent.owner_epoch))
+                })
+            {
+                continue;
+            }
+            drop(done);
+            match self.materialize_split_overlay(entry, &partition, parent).await {
                 Ok(true) => completed.push(entry.partition_id),
                 Ok(false) => {}
                 Err(error) => {
@@ -56,27 +97,77 @@ impl ChunkKvService {
         &self,
         entry: &crowdb_protocol::chunk_kv::ChunkKvRangeCatalogEntry,
         partition: &crowdb_chunk_kv::Partition,
+        parent: Option<(
+            &crowdb_protocol::chunk_kv::ChunkKvRangeCatalogEntry,
+            crowdb_chunk_kv::Partition,
+        )>,
     ) -> Result<bool, ChunkKvError> {
-        if !partition
-            .materialize_split_ownership(entry.owner_epoch)
-            .await?
-            .complete
+        let overlay = entry
+            .artifact
+            .tail_overlay
+            .as_ref()
+            .expect("overlay selected by caller");
+        if !self
+            .independently_recoverable
+            .load()
+            .contains(&(entry.partition_id, entry.owner_epoch))
         {
-            return Ok(false);
+            if !partition
+                .materialize_split_ownership(entry.owner_epoch)
+                .await?
+                .complete
+            {
+                return Ok(false);
+            }
+            let checkpoint = partition.checkpoint(entry.owner_epoch).await?;
+            if checkpoint.applied_seq < overlay.cutover_seq {
+                return Err(ChunkKvError::ApplyStateUnknown);
+            }
+            self.record_materialization(entry);
         }
-        let checkpoint = partition.checkpoint(entry.owner_epoch).await?;
-        let Some(overlay) = entry.artifact.tail_overlay.as_ref() else {
-            return Ok(false);
-        };
-        if checkpoint.applied_seq < overlay.cutover_seq {
-            return Err(ChunkKvError::ApplyStateUnknown);
+        if let Some((parent, writer)) = parent {
+            let catalog = self.catalog.load_full();
+            if catalog.entry_for_partition(parent.partition_id) != Some(parent)
+                || catalog.entry_for_partition(entry.partition_id) != Some(entry)
+                || [entry, parent].into_iter().any(|member| {
+                    self.authority
+                        .authorize(
+                            catalog.generation,
+                            member.partition_id,
+                            member.owner_epoch,
+                            self.monotonic_ms(),
+                        )
+                        .is_err()
+                })
+            {
+                return Ok(false);
+            }
+            let transition = parent.transition_id.expect("matched split marker");
+            if !writer
+                .prune_split_parent(
+                    parent.owner_epoch,
+                    crowdb_chunk_kv::TransitionId {
+                        high: transition.high,
+                        low: transition.low,
+                    },
+                    &entry.range.start,
+                    overlay.cutover_seq,
+                )
+                .await?
+            {
+                return Ok(false);
+            }
+            self.record_materialization(parent);
         }
+        Ok(true)
+    }
+
+    fn record_materialization(&self, entry: &crowdb_protocol::chunk_kv::ChunkKvRangeCatalogEntry) {
         self.independently_recoverable.rcu(|current| {
             let mut next = (**current).clone();
             next.insert((entry.partition_id, entry.owner_epoch));
             Arc::new(next)
         });
-        Ok(true)
     }
 
     /// Reclaims a bounded extent metadata batch for each independently recoverable owner.

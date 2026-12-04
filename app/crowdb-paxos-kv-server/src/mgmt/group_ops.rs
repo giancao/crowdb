@@ -383,6 +383,7 @@ pub(super) async fn join_snapshot(
         .get_store(sid)
         .ok_or_else(|| err_json(StatusCode::NOT_FOUND, format!("store {sid} not found")))?;
 
+    let _membership = store.membership_guard(gid).lock_owned().await;
     if let Some(group) = store.get_group(gid) {
         return if group.local_replica().id == req.replica_id {
             Ok((
@@ -1040,14 +1041,41 @@ async fn group_to_join(
     req: &JoinGroupRequest,
     replacing: bool,
 ) -> Result<(crowdb_paxos_kv::cluster::group::PxGroup, Option<u64>), (StatusCode, Json<ErrorResponse>)> {
-    let group = match joining_group(state, sid, gid, req.replica_id).await {
-        Ok(group) => group,
-        // The Tree the lost replica left may not open: start from an empty one.
-        Err(_) if replacing => {
-            remove_wal_and_engine_dirs(state, sid, gid).await?;
-            joining_group(state, sid, gid, req.replica_id).await?
+    let open = || joining_group(state, sid, gid, req.replica_id);
+    let failed = |e: std::io::Error| {
+        err_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to create WAL-backed group {gid} in store {sid}: {e}"),
+        )
+    };
+    let shared = matches!(
+        state.wal_backend.as_ref(),
+        crowdb_paxos_kv::wal::IoBackend::LocalHost(_)
+    );
+    let reset = || async {
+        if shared {
+            forget_group(state, sid, gid).await?;
         }
-        Err(error) => return Err(error),
+        remove_wal_and_engine_dirs(state, sid, gid).await
+    };
+    let group = match open().await {
+        Ok(group) => group,
+        // Mixed or missing shared-disk manifests and busy writers cannot authorize
+        // an empty replacement. Only the failed Tree may be discarded here.
+        Err(error)
+            if replacing
+                && (!shared
+                    || (error.kind() == std::io::ErrorKind::InvalidData
+                        && error.get_ref().is_some_and(
+                            <dyn std::error::Error + Send + Sync>::is::<
+                                crate::recovery::startup::TreeOpenError,
+                            >,
+                        ))) =>
+        {
+            reset().await?;
+            open().await.map_err(failed)?
+        }
+        Err(error) => return Err(failed(error)),
     };
     let local = group.local_replica().contiguous_applied();
     if !replacing || local == 0 {
@@ -1071,8 +1099,8 @@ async fn group_to_join(
         .await;
     drop(group);
     super::runtime_shutdown::wait_tree_close(closing).await?;
-    remove_wal_and_engine_dirs(state, sid, gid).await?;
-    Ok((joining_group(state, sid, gid, req.replica_id).await?, None))
+    reset().await?;
+    Ok((open().await.map_err(failed)?, None))
 }
 
 /// How many times the local Tree's live bytes the journal after its
@@ -1125,7 +1153,7 @@ async fn joining_group(
     sid: u64,
     gid: u64,
     replica_id: u64,
-) -> Result<crowdb_paxos_kv::cluster::group::PxGroup, (StatusCode, Json<ErrorResponse>)> {
+) -> std::io::Result<crowdb_paxos_kv::cluster::group::PxGroup> {
     crate::recovery::startup::create_joining_group_on_runtime(
         sid,
         gid,
@@ -1136,12 +1164,6 @@ async fn joining_group(
         state.tree_runtime.clone(),
     )
     .await
-    .map_err(|e| {
-        err_json(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to create WAL-backed group {gid} in store {sid}: {e}"),
-        )
-    })
 }
 
 /// Make a replica that has its starting point ready to be published: it

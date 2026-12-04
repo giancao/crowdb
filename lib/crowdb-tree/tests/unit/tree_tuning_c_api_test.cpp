@@ -4,6 +4,7 @@
 #include "btree/tree_core_access.h"
 #include "c_api_internal.h"
 #include "crowdb-tree/c_api.h"
+#include "crowdb-tree/maintenance_c_api.h"
 #include "runtime/tree_runtime_c_api.h"
 #include "runtime/tree_tuning_c_api.h"
 
@@ -15,23 +16,28 @@ TEST(TreeTuningCAbi, ExplicitValuesReachTheEngineAndKeyAdmission)
 {
     ct_tree_tuning tuning{};
     ct_tree_tuning_default(&tuning);
-    tuning.max_key_size                = 4;
-    tuning.source_max_entries          = 128;
-    tuning.source_max_key_bytes        = 64 * 1024;
-    tuning.source_max_gap_entries      = 32;
-    tuning.source_max_gap_key_bytes    = 16 * 1024;
-    tuning.flush_parallelism           = 2;
-    tuning.run_max_entries             = 64;
-    tuning.run_max_key_bytes           = 64 * 1024;
-    tuning.run_key_block_bytes         = 512;
-    tuning.run_max_bytes               = 512 * 1024;
-    tuning.install_run_window          = 16;
-    tuning.maintenance_visits_per_step = 8;
-    tuning.maintenance_max_visits      = 128;
-    tuning.maintenance_max_candidates  = 16;
-    tuning.maintenance_max_steps       = 128;
-    tuning.maintenance_metadata_bytes  = 512 * 1024;
-    tuning.cache_max_pages             = 512;
+    tuning.max_key_size                    = 4;
+    tuning.source_max_entries              = 128;
+    tuning.source_max_key_bytes            = 64 * 1024;
+    tuning.source_max_gap_entries          = 32;
+    tuning.source_max_gap_key_bytes        = 16 * 1024;
+    tuning.flush_parallelism               = 2;
+    tuning.run_max_entries                 = 64;
+    tuning.run_max_key_bytes               = 64 * 1024;
+    tuning.run_key_block_bytes             = 512;
+    tuning.run_max_bytes                   = 512 * 1024;
+    tuning.install_run_window              = 16;
+    tuning.maintenance_visits_per_step     = 8;
+    tuning.maintenance_max_visits          = 128;
+    tuning.maintenance_max_candidates      = 16;
+    tuning.maintenance_max_steps           = 128;
+    tuning.maintenance_metadata_bytes      = 512 * 1024;
+    tuning.cache_max_pages                 = 512;
+    tuning.page_relocation_candidate_limit = 2;
+    tuning.page_relocation_reply_limit     = 1;
+    tuning.page_relocation_min_age_ms      = 0;
+    tuning.page_relocation_density_percent = 45;
+    tuning.page_relocation_interval_ms     = 17;
     ct_options options{};
     options.tuning = &tuning;
     ct_tree *tree  = nullptr;
@@ -54,6 +60,16 @@ TEST(TreeTuningCAbi, ExplicitValuesReachTheEngineAndKeyAdmission)
     EXPECT_EQ(e.maintenance_max_steps, 128U);
     EXPECT_EQ(e.maintenance_metadata_bytes, 512U * 1024);
     EXPECT_EQ(e.cache_max_pages, 512U);
+    const auto &relocation = core->config().page_relocation;
+    EXPECT_EQ(relocation.candidate_limit, 2U);
+    EXPECT_EQ(relocation.reply_limit, 1U);
+    EXPECT_EQ(relocation.min_age_ms, 0U);
+    EXPECT_EQ(relocation.density_percent, 45U);
+    EXPECT_EQ(relocation.interval_ms, 17U);
+    ct_future *result = nullptr;
+    EXPECT_EQ(ct_checkpoint_report_with_options_async(tree, 0, 1, &result),
+              static_cast<int32_t>(Code::kInvalidArgument));
+    EXPECT_EQ(result, nullptr);
     const uint8_t key[] = {'a', 'b', 'c', 'd', 'e'};
     const uint8_t value = 'v';
     EXPECT_EQ(ct_apply_put(tree, 1, key, sizeof(key), &value, 1), static_cast<int32_t>(Code::kInvalidArgument));
@@ -73,6 +89,10 @@ TEST(TreeTuningCAbi, InvalidWindowsAndStructSizeFailBeforeOpening)
     EXPECT_EQ(tree, nullptr);
     ++tuning.struct_size;
     tuning.run_key_block_bytes = tuning.run_max_key_bytes + 1;
+    EXPECT_EQ(ct_open(&options, &tree), static_cast<int32_t>(Code::kInvalidArgument));
+    EXPECT_EQ(tree, nullptr);
+    ct_tree_tuning_default(&tuning);
+    tuning.page_relocation_density_percent = 101;
     EXPECT_EQ(ct_open(&options, &tree), static_cast<int32_t>(Code::kInvalidArgument));
     EXPECT_EQ(tree, nullptr);
     ct_tree_tuning_default(&tuning);

@@ -105,8 +105,7 @@ struct LocalBlockGc : std::enable_shared_from_this<LocalBlockGc>
     {
         auto &self = *static_cast<LocalBlockGc *>(context);
         try {
-            uint64_t offset = 0;
-            if (!self.file->file_for_offset(self.result.next_block * self.bytes, &offset, self.backend)) {
+            if (!self.file->has_block(static_cast<uint32_t>(self.result.next_block), self.backend)) {
                 self.advance(false);
                 return;
             }
@@ -122,6 +121,11 @@ struct LocalBlockGc : std::enable_shared_from_this<LocalBlockGc>
 
     void deleted(Status status) noexcept
     {
+        if (status.code() == Code::kUnavailable) {
+            ++result.protected_blocks;
+            advance(false);
+            return;
+        }
         if (!status.ok() && status.code() != Code::kNotFound) {
             lease = {};
             finish(std::move(status));

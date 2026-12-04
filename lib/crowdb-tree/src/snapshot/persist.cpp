@@ -74,6 +74,11 @@ Status Crowdbtree::materialize_ownership(uint64_t *bytes_written, bool *complete
     return Status::Ok();
 }
 
+Status Crowdbtree::prune_suffix(Slice upper, uint64_t cutover, bool *complete)
+{
+    return core_->prune_suffix(upper, cutover, complete);
+}
+
 Status Crowdbtree::compact_sparse_blocks(MergeGcStats *out)
 {
     if (out == nullptr || opt_.page_store == nullptr) {

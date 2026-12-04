@@ -18,6 +18,9 @@ Status TreeCore::prepare_checkpoint(const CheckpointOptions &options, std::share
 Status TreeCore::prepare_checkpoint(const CheckpointOptions &options, std::shared_ptr<CheckpointOperation> *out,
                                     std::shared_ptr<TreeOperationLifetime::Ticket> accepted)
 try {
+    if (options.with_page_relocation && options.mode != CheckpointMode::Durable) {
+        return Status::invalid_argument("page relocation requires a durable checkpoint");
+    }
     State::Ingress admission(*state_);
     if ((!accepted && admission.owner == nullptr) || (!local_page_store() && !page_chunk_store()) ||
         async_page_store() == nullptr) {

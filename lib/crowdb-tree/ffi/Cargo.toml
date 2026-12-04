@@ -27,6 +27,9 @@ crowdb-rpc-ffi = { path = "../../crowdb-rpc/ffi", optional = true }
 # Notify.
 tokio = { version = "1.40", features = ["rt", "rt-multi-thread", "macros", "net", "sync", "time"] }
 
+[target.'cfg(unix)'.dependencies]
+crowdb-common = { workspace = true }
+
 [build-dependencies]
 cc = "1"
 

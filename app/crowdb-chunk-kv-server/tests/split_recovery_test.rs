@@ -89,7 +89,7 @@ async fn committed_split_proves_both_recovered_writers_and_rejects_mismatches() 
         } else {
             wrong_owner.child.owner.instance_id = 2;
         }
-        wrong_owner.validate().unwrap();
+        assert!(wrong_owner.validate().is_err());
         assert!(service
             .activate_recovered_split_partition(entry.partition_id, 2, &wrong_owner)
             .is_err());
@@ -127,6 +127,36 @@ async fn committed_split_proves_both_recovered_writers_and_rejects_mismatches() 
 }
 
 #[tokio::test]
+async fn recovered_successor_requires_the_same_takeover_of_both_split_halves() {
+    let split = transition();
+    let mut parent = entry(&split, true);
+    let mut child = entry(&split, false);
+    let owner = OwnerDescriptor {
+        instance_id: 3,
+        rpc_endpoint: "127.0.0.1:17003".into(),
+    };
+    parent.owner = owner.clone();
+    child.owner = owner;
+    parent.owner_epoch += 2;
+    child.owner_epoch += 2;
+    for valid in [false, true] {
+        let mut sibling = parent.clone();
+        if !valid {
+            sibling.owner_epoch -= 1;
+        }
+        let partition = recovered(&child).await;
+        let service = ChunkKvService::new(test_process::TestProcess::authority(3), 4).unwrap();
+        install_pair(&service, &child, sibling, &partition);
+        assert_eq!(
+            service
+                .activate_recovered_split_partition(child.partition_id, child.owner_epoch, &split)
+                .is_ok(),
+            valid
+        );
+    }
+}
+
+#[tokio::test]
 async fn committed_split_recovers_both_writers_after_the_same_owner_changes_address() {
     let transition = transition();
     for retained in [true, false] {
@@ -143,7 +173,7 @@ async fn committed_split_recovers_both_writers_after_the_same_owner_changes_addr
 }
 
 #[tokio::test]
-async fn materialized_split_half_recovers_while_sibling_keeps_the_transition_marker() {
+async fn dependent_parent_and_child_require_split_proof_until_the_overlay_is_gone() {
     let transition = transition();
     for retained in [true, false] {
         let mut clean = entry(&transition, retained);
@@ -151,15 +181,24 @@ async fn materialized_split_half_recovers_while_sibling_keeps_the_transition_mar
         let partition = recovered(&clean).await;
         let service = ChunkKvService::new(test_process::TestProcess::authority(1), 4).unwrap();
         install(&service, &clean, &partition);
-        assert_eq!(service.catalog_overlay_transition_id(clean.partition_id), None);
+        assert_eq!(
+            service.catalog_overlay_transition_id(clean.partition_id),
+            retained.then_some(transition.transition_id)
+        );
         let sibling = entry(&transition, !retained);
         assert_eq!(
             service.catalog_overlay_transition_id(sibling.partition_id),
             retained.then_some(transition.transition_id),
         );
-        service
-            .activate_recovered_partition(clean.partition_id, clean.owner_epoch)
-            .unwrap();
+        if retained {
+            service
+                .activate_recovered_split_partition(clean.partition_id, clean.owner_epoch, &transition)
+                .unwrap();
+        } else {
+            service
+                .activate_recovered_partition(clean.partition_id, clean.owner_epoch)
+                .unwrap();
+        }
         assert_eq!(partition.lifecycle(), PartitionLifecycle::Serving);
         assert!(service
             .activate_recovered_partition(clean.partition_id, clean.owner_epoch - 1)
@@ -300,6 +339,7 @@ fn transition() -> SplitTransition {
         planned_at_ms: 0,
         phase: SplitPhase::CatalogCommitted,
         handoff_proof: None,
+        recovery_assignment: None,
         readiness_proof: Some(SplitReadinessProof {
             cutover_seq: 1,
             parent_next_epoch: 2,
@@ -357,7 +397,7 @@ async fn recovered(entry: &ChunkKvRangeCatalogEntry) -> Partition {
             consumer_id: None,
             created_at_ms: StreamRecord::creation_time_ms(),
         },
-        2,
+        entry.owner_epoch,
         StreamConfig::default(),
         store.clone(),
         store.clone(),
@@ -393,7 +433,7 @@ async fn recovered(entry: &ChunkKvRangeCatalogEntry) -> Partition {
                 start: Some(entry.range.start.clone()),
                 end: entry.range.end.clone(),
             },
-            ownership_epoch: 2,
+            ownership_epoch: entry.owner_epoch,
             tree_id: entry.artifact.tree_id,
             tree_manifest: 1,
             root_manifest_generation: 1,
@@ -461,19 +501,24 @@ async fn recover_plain(
 }
 
 fn install(service: &ChunkKvService, entry: &ChunkKvRangeCatalogEntry, partition: &Partition) {
-    // Include its sibling so the published catalog has complete range coverage.
     let transition = transition();
+    let sibling = self::entry(&transition, entry.partition_id != transition.parent_id);
+    install_pair(service, entry, sibling, partition);
+}
+
+fn install_pair(
+    service: &ChunkKvService,
+    entry: &ChunkKvRangeCatalogEntry,
+    sibling: ChunkKvRangeCatalogEntry,
+    partition: &Partition,
+) {
     let mut page = ChunkKvRangeCatalogPage {
         generation: 1,
         page_index: 0,
-        entries: vec![self::entry(&transition, true), self::entry(&transition, false)],
+        entries: vec![entry.clone(), sibling],
         checksum: [0; 32],
     };
-    *page
-        .entries
-        .iter_mut()
-        .find(|current| current.partition_id == entry.partition_id)
-        .unwrap() = entry.clone();
+    page.entries.sort_by(|a, b| a.range.start.cmp(&b.range.start));
     page.seal().unwrap();
     let mut head = ChunkKvRangeCatalogHead {
         generation: 1,

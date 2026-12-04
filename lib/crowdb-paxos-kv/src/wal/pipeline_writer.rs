@@ -342,6 +342,18 @@ async fn seal_segment(
     Ok(())
 }
 
+fn allocator_refused(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        crowdb_common::local_disk::allocation_refused(error)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
+}
+
 /// Process a Write command: batch-drain, write, fsync, index, rotate, ack.
 /// Returns `false` if a fatal error occurred and the writer loop should exit.
 #[allow(clippy::too_many_arguments)]
@@ -376,9 +388,10 @@ async fn handle_write_command(
 
     // A MemBlock segment already owns its normal capacity. Rotate before a
     // batch would grow it. An oversized batch can fill a fresh segment.
-    let rotate_first = matches!(backend.as_ref(), IoBackend::MemBlock(_))
-        && segment.record_count != 0
-        && batch_bytes_acc as u64 > segment_size.saturating_sub(segment.len());
+    let rotate_first = segment.is_sealed()
+        || (backend.fixed_segment_capacity()
+            && segment.record_count != 0
+            && batch_bytes_acc as u64 > segment_size.saturating_sub(segment.len()));
 
     let write_result = write_batch_with_retries(
         segment,
@@ -420,10 +433,14 @@ async fn handle_write_command(
                 )
                 .await
                 {
-                    failed.store(true, Ordering::Release);
-                    fail_batch(batch, &e);
-                    drain_and_fail_all(rx).await;
-                    return false;
+                    // A full seal stream leaves the durable batch on its current binding.
+                    // Retry the seal before the next write, after GC can run.
+                    if !allocator_refused(&e) {
+                        failed.store(true, Ordering::Release);
+                        fail_batch(batch, &e);
+                        drain_and_fail_all(rx).await;
+                        return false;
+                    }
                 }
             }
 
@@ -452,20 +469,28 @@ async fn handle_write_command(
                 }
                 return false;
             }
-            resolve_flush_acks(segment, pending_flush_acks, failed).await;
-            if let Some(command) = deferred {
-                handle_meta_command(meta, command, pipeline_idx).await;
+        }
+        Err(e) if allocator_refused(&e) => {
+            // Allocation precedes data writes. Reject this batch and keep the
+            // pipeline available to retire segments under its existing watermark.
+            fail_batch(batch, &e);
+            for ack in pending_seal_acks {
+                let _ = ack.send(Err(io::Error::new(e.kind(), e.to_string())));
             }
-            true
         }
         Err(e) => {
             // Dropping a deferred GC command fails its ack.
             failed.store(true, Ordering::Release);
             fail_batch(batch, &e);
             drain_and_fail_all(rx).await;
-            false
+            return false;
         }
     }
+    resolve_flush_acks(segment, pending_flush_acks, failed).await;
+    if let Some(command) = deferred {
+        handle_meta_command(meta, command, pipeline_idx).await;
+    }
+    true
 }
 
 /// Park until a command arrives or the watchdog fires. Returns `None` when
@@ -515,7 +540,7 @@ async fn handle_seal_command(
     failed: &Arc<AtomicBool>,
 ) -> bool {
     let result = seal_segment(segment, meta, index, pipeline_idx).await;
-    if result.is_err() {
+    if result.as_ref().is_err_and(|e| !allocator_refused(e)) {
         failed.store(true, Ordering::Release);
     }
     if result.is_ok() {
@@ -666,7 +691,7 @@ async fn write_batch_with_retries(
             Ok(()) => return Ok(()),
             Err(error) => error,
         };
-        if retries == WRITE_RETRIES {
+        if allocator_refused(&error) || retries == WRITE_RETRIES {
             return Err(error);
         }
         retries += 1;
@@ -759,23 +784,24 @@ async fn process_pending_seal_acks(
     pipeline_idx: usize,
     failed: &Arc<AtomicBool>,
 ) -> bool {
-    for seal_ack in pending_seal_acks.drain(..) {
-        let result = seal_segment(segment, meta, index, pipeline_idx).await;
-        if result.is_err() {
-            failed.store(true, Ordering::Release);
+    for ack in pending_seal_acks.drain(..) {
+        if !handle_seal_command(
+            segment,
+            meta,
+            ack,
+            rx,
+            backend,
+            pipeline_path,
+            next_segment_id,
+            group_id,
+            index,
+            pipeline_idx,
+            failed,
+        )
+        .await
+        {
+            return false;
         }
-        if result.is_ok() {
-            match create_segment(backend, pipeline_path, next_segment_id, group_id).await {
-                Ok(new_seg) => *segment = new_seg,
-                Err(e) => {
-                    failed.store(true, Ordering::Release);
-                    let _ = seal_ack.send(Err(e));
-                    drain_and_fail_all(rx).await;
-                    return false;
-                }
-            }
-        }
-        let _ = seal_ack.send(result);
     }
     true
 }
@@ -818,6 +844,7 @@ async fn write_batch(
     }
     let batch = &*batch;
     let total_len = cur - base_offset;
+    segment.reserve_batch(cur)?;
 
     // Retain whole records in each submission. This also bounds the
     // descriptor allocation when a batch needs multiple writes.

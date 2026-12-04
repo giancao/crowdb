@@ -261,6 +261,7 @@ fn split() -> SplitTransition {
         planned_at_ms: 0,
         phase: SplitPhase::Planned,
         handoff_proof: None,
+        recovery_assignment: None,
         readiness_proof: None,
         failure: None,
     }
@@ -280,6 +281,38 @@ fn split_overlay(cutover_seq: u64) -> TailOverlayArtifact {
         cutover_seq,
         target_stream_start_seq: cutover_seq + 1,
     }
+}
+
+#[tokio::test]
+async fn authoritative_split_abort_is_terminal_even_after_rereading_its_revision() {
+    let store = Group0ControlStore::new(Arc::new(TestKv::default()));
+    let mut parent = SplitStateMachine::restore(split()).unwrap();
+    parent.begin_parent_prepare().unwrap();
+    let revision = store
+        .persist_split_transition(parent.transition(), 0)
+        .await
+        .unwrap();
+    let mut aborted = SplitStateMachine::restore(parent.transition().clone()).unwrap();
+    aborted.abort("owner excluded").unwrap();
+    let final_revision = store
+        .persist_split_transition(aborted.transition(), revision)
+        .await
+        .unwrap();
+    parent.record_handoff(split_overlay(41)).unwrap();
+    for expected in [revision, final_revision] {
+        assert!(store
+            .persist_split_transition(parent.transition(), expected)
+            .await
+            .is_err());
+    }
+    assert_eq!(
+        store
+            .load_split_transition(parent.transition().transition_id)
+            .await
+            .unwrap()
+            .unwrap(),
+        (aborted.transition().clone(), final_revision)
+    );
 }
 
 #[tokio::test]
@@ -341,6 +374,54 @@ async fn split_handoff_survives_unknown_commit_and_cannot_be_discarded() {
     let mut conflicting = proof;
     conflicting.base_root_manifest_generation += 1;
     assert!(recovered.record_handoff(conflicting).is_err());
+}
+
+#[tokio::test]
+async fn rereading_a_reassigned_split_cannot_authorize_a_previous_workers_readiness() {
+    let kv = Arc::new(TestKv::default());
+    let store = Group0ControlStore::new(kv);
+    let mut original = SplitStateMachine::restore(split()).unwrap();
+    original.begin_parent_prepare().unwrap();
+    original.record_handoff(split_overlay(41)).unwrap();
+    let mut assigned = original.transition().clone();
+    assigned.recovery_assignment = Some(crowdb_protocol::chunk_kv::SplitRecoveryAssignment {
+        owner: OwnerDescriptor {
+            instance_id: 8,
+            rpc_endpoint: "127.0.0.1:8".into(),
+        },
+        parent_epoch: assigned.parent_next_epoch + 1,
+        child_epoch: assigned.child.owner_epoch + 1,
+    });
+    let revision = store.persist_split_transition(&assigned, 0).await.unwrap();
+    let proof = SplitReadinessProof {
+        cutover_seq: 41,
+        parent_next_epoch: assigned.parent_next_epoch,
+        retained_parent_artifact: assigned.retained_parent_artifact.clone(),
+        retained_parent_tree_manifest: 1,
+        retained_parent_root_manifest_generation: 1,
+        retained_parent_applied_seq: 41,
+        child_applied_seq: 41,
+        child_tree_manifest: 1,
+        child_root_manifest_generation: 1,
+        child_tail_overlay: split_overlay(41),
+    };
+    original.record_child_ready(proof.clone()).unwrap();
+    assert!(store
+        .persist_split_transition(original.transition(), revision)
+        .await
+        .is_err());
+    let mut successor = SplitStateMachine::restore(assigned.clone()).unwrap();
+    assert!(successor.record_child_ready(proof.clone()).is_err());
+    successor
+        .record_child_ready(SplitReadinessProof {
+            parent_next_epoch: assigned.retained_writer_epoch(),
+            ..proof
+        })
+        .unwrap();
+    store
+        .persist_split_transition(successor.transition(), revision)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

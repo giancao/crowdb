@@ -158,6 +158,7 @@ class TreeCore : public std::enable_shared_from_this<TreeCore>
     // Runs on the shared runtime; staged completion never advances WAL coverage.
     Status prepare_writeback(std::shared_ptr<CheckpointOperation> *out);
     Status capture_read_only_view(std::shared_ptr<PublishedReadViewContext> *out);
+    Status prune_suffix(Slice upper, uint64_t cutover, bool *complete);
     Status acquire_snapshot_window(const std::shared_ptr<AllocationBudget>        &metadata,
                                    std::shared_ptr<TreeOperationLifetime::Ticket> *ticket, AsyncPageStore **page_store);
     Status reserve_snapshot_ids(const TreeRoot &expected, uint64_t count,

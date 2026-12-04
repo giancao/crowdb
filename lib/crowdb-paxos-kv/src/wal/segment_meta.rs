@@ -174,6 +174,8 @@ pub struct SegmentMetaEntries {
     removed: BTreeSet<u64>,
     /// End of the valid entries; the next entry is written here.
     valid_len: u64,
+    high_watermark: u64,
+    stale_seals: usize,
 }
 
 impl SegmentMetaEntries {
@@ -203,7 +205,9 @@ impl SegmentMetaEntries {
     #[must_use]
     pub fn max_segment_id(&self) -> u64 {
         let sealed = self.sealed.keys().next_back().copied().unwrap_or(0);
-        sealed.max(self.removed.iter().next_back().copied().unwrap_or(0))
+        sealed
+            .max(self.high_watermark)
+            .max(self.removed.iter().next_back().copied().unwrap_or(0))
     }
 
     fn apply(&mut self, entry: Entry) {
@@ -233,14 +237,50 @@ pub async fn load_segment_meta(
     group_dir: &Path,
     group_id: PxGroupId,
 ) -> io::Result<SegmentMetaEntries> {
-    let path = group_dir.join(SEGMENT_META_FILE);
-    let mut meta = SegmentMetaEntries::default();
-    if !backend.exists(&path).await {
+    #[cfg(unix)]
+    if let IoBackend::LocalVolumes(set) = backend {
+        let (bytes, high, bindings) = set.metadata(group_dir)?;
+        let mut meta = decode_meta(&bytes, group_id);
+        if meta.valid_len != bytes.len() as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid committed WAL seal metadata",
+            ));
+        }
+        // Removing the binding commits GC. An older seal stream can still
+        // name that segment until compaction. Segment numbers never repeat.
+        if meta.max_segment_id() > high {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "WAL seal exceeds allocation high watermark",
+            ));
+        }
+        let total_seals = meta.sealed.len();
+        meta.sealed.retain(|id, _| bindings.contains_key(id));
+        meta.stale_seals = total_seals - meta.sealed.len();
+        if meta.sealed.values().any(|e| {
+            e.epoch.map(SegmentEpoch::bits) != Some(u128::from_le_bytes(bindings[&e.segment_id].identity))
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "WAL seal epoch differs from its binding",
+            ));
+        }
+        meta.high_watermark = high;
         return Ok(meta);
+    }
+    let path = group_dir.join(SEGMENT_META_FILE);
+    if !backend.exists(&path).await {
+        return Ok(SegmentMetaEntries::default());
     }
     let mut file = backend.open(&path, OpenOptions::read_only()).await?;
     let mut bytes = vec![0; usize::try_from(file.len().await?).expect("metadata file fits memory")];
     file.read_exact_at(&mut bytes, 0).await?;
+    Ok(decode_meta(&bytes, group_id))
+}
+
+fn decode_meta(bytes: &[u8], group_id: PxGroupId) -> SegmentMetaEntries {
+    let mut meta = SegmentMetaEntries::default();
     let id = meta_frame_id(group_id);
     let mut offset = 0;
     while let Ok(length) = frame_length_from_prefix(&bytes[offset..]) {
@@ -260,7 +300,7 @@ pub async fn load_segment_meta(
         offset += length;
     }
     meta.valid_len = offset as u64;
-    Ok(meta)
+    meta
 }
 
 /// Write side of one disk's metadata file, owned by that disk's writer.
@@ -268,7 +308,7 @@ pub(super) struct SegmentMetaWriter {
     backend: Arc<IoBackend>,
     dir: PathBuf,
     group_id: PxGroupId,
-    file: WalFile,
+    file: Option<WalFile>,
     meta: SegmentMetaEntries,
     /// Removed segments whose file is known to be gone.
     unlinked: BTreeSet<u64>,
@@ -279,10 +319,17 @@ impl SegmentMetaWriter {
     /// finish the removal of segments GC recorded but did not unlink.
     pub(super) async fn open(backend: Arc<IoBackend>, dir: &Path, group_id: PxGroupId) -> io::Result<Self> {
         let meta = load_segment_meta(&backend, dir, group_id).await?;
-        let file = backend
-            .open(dir.join(SEGMENT_META_FILE), OpenOptions::create_rw())
-            .await?;
-        backend.sync_dir(dir).await?;
+        let file = match backend.as_ref() {
+            #[cfg(unix)]
+            IoBackend::LocalVolumes(_) => None,
+            _ => {
+                let file = backend
+                    .open(dir.join(SEGMENT_META_FILE), OpenOptions::create_rw())
+                    .await?;
+                backend.sync_dir(dir).await?;
+                Some(file)
+            }
+        };
         let mut writer = Self {
             backend,
             dir: dir.to_path_buf(),
@@ -301,7 +348,18 @@ impl SegmentMetaWriter {
             }
             writer.unlinked.insert(segment_id);
         }
+        if writer.meta.stale_seals > writer.meta.live().count() {
+            writer.compact_if_possible().await?;
+        }
         Ok(writer)
+    }
+
+    async fn compact_if_possible(&mut self) -> io::Result<()> {
+        match self.rewrite().await {
+            #[cfg(unix)]
+            Err(e) if self.file.is_none() && crowdb_common::local_disk::allocation_refused(&e) => Ok(()),
+            result => result,
+        }
     }
 
     async fn append(&mut self, entries: &[Entry]) -> io::Result<()> {
@@ -312,8 +370,17 @@ impl SegmentMetaWriter {
         for entry in entries {
             encode_entry(self.group_id, *entry, &mut bytes);
         }
-        self.file.write_at(&bytes, self.meta.valid_len).await?;
-        self.file.fdatasync().await?;
+        match (&mut self.file, self.backend.as_ref()) {
+            (Some(file), _) => {
+                file.write_at(&bytes, self.meta.valid_len).await?;
+                file.fdatasync().await?;
+            }
+            #[cfg(unix)]
+            (None, IoBackend::LocalVolumes(set)) => super::block_backend::blocking_io(|| {
+                set.write_meta(&self.dir, self.meta.valid_len, false, &bytes)
+            })?,
+            _ => return Err(io::Error::other("WAL metadata writer is absent")),
+        }
         self.meta.valid_len += bytes.len() as u64;
         for entry in entries {
             self.meta.apply(*entry);
@@ -323,7 +390,24 @@ impl SegmentMetaWriter {
 
     /// Record sealed segments. Durable when this returns.
     pub(super) async fn seal(&mut self, sealed: &[SealedEntry]) -> io::Result<()> {
-        let entries: Vec<Entry> = sealed.iter().copied().map(Entry::Sealed).collect();
+        let mut entries = Vec::with_capacity(sealed.len());
+        for &entry in sealed {
+            #[cfg(unix)]
+            if let IoBackend::LocalVolumes(set) = self.backend.as_ref() {
+                match set.file(&segment_path(&self.dir, entry.segment_id), None) {
+                    Ok(file) if entry.epoch != Some(file.epoch) || entry.seal_length > file.len() => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "seal does not match local segment binding",
+                        ))
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound && entry.seal_length == 0 => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            entries.push(Entry::Sealed(entry));
+        }
         self.append(&entries).await
     }
 
@@ -337,13 +421,19 @@ impl SegmentMetaWriter {
     /// The files of these removed segments are gone. Rewrites the file
     /// without their entries once removed segments outnumber the rest.
     pub(super) async fn unlinked(&mut self, segment_ids: &[u64]) -> io::Result<()> {
+        #[cfg(unix)]
+        if matches!(self.backend.as_ref(), IoBackend::LocalVolumes(_)) {
+            for &id in segment_ids {
+                self.meta.apply(Entry::Removed(id));
+            }
+        }
         self.unlinked.extend(
             segment_ids
                 .iter()
                 .filter(|segment_id| self.meta.removed.contains(segment_id)),
         );
-        if self.unlinked.len() > self.meta.live().count() {
-            self.rewrite().await?;
+        if self.unlinked.len() + self.meta.stale_seals > self.meta.live().count() {
+            self.compact_if_possible().await?;
         }
         Ok(())
     }
@@ -373,11 +463,15 @@ impl SegmentMetaWriter {
             }
         }
         kept.valid_len = bytes.len() as u64;
-        replace_file(&self.backend, &self.dir, &bytes).await?;
-        self.file = self
-            .backend
-            .open(self.dir.join(SEGMENT_META_FILE), OpenOptions::read_write())
-            .await?;
+        kept.high_watermark = self.meta.high_watermark;
+        replace_file(&self.backend, &self.dir, self.meta.valid_len, &bytes).await?;
+        if self.file.is_some() {
+            self.file = Some(
+                self.backend
+                    .open(self.dir.join(SEGMENT_META_FILE), OpenOptions::read_write())
+                    .await?,
+            );
+        }
         self.meta = kept;
         self.unlinked.clear();
         Ok(())
@@ -386,7 +480,11 @@ impl SegmentMetaWriter {
 
 /// Replace the metadata file of `dir` with `bytes`: a temporary file made
 /// durable, renamed over the file, and the rename made durable.
-async fn replace_file(backend: &IoBackend, dir: &Path, bytes: &[u8]) -> io::Result<()> {
+async fn replace_file(backend: &IoBackend, dir: &Path, expected_length: u64, bytes: &[u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    if let IoBackend::LocalVolumes(set) = backend {
+        return super::block_backend::blocking_io(|| set.write_meta(dir, expected_length, true, bytes));
+    }
     let temporary = dir.join(REWRITE_FILE);
     let mut options = OpenOptions::create_rw();
     options.truncate = true;
@@ -411,5 +509,10 @@ pub(super) async fn rebuild_segment_meta(
     for entry in sealed {
         encode_entry(group_id, Entry::Sealed(*entry), &mut bytes);
     }
-    replace_file(backend, dir, &bytes).await
+    let len = match backend {
+        #[cfg(unix)]
+        IoBackend::LocalVolumes(set) => set.metadata(dir)?.0.len() as u64,
+        _ => 0,
+    };
+    replace_file(backend, dir, len, &bytes).await
 }

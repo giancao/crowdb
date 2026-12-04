@@ -659,6 +659,11 @@ impl Crowdbtree {
         check(unsafe { sys::ct_release_split_memtable_view(self.as_ptr(), generation) })
     }
 
+    /// Whether normal range collection has found a sparse strip and the maintenance interval elapsed.
+    pub fn page_relocation_due(&self) -> bool {
+        unsafe { sys::ct_page_relocation_due(self.as_ptr()) != 0 }
+    }
+
     /// Exact checkpoint coverage. A flush only publishes memory and does not
     /// advance this value. Volatile Trees remain at zero.
     pub fn durable_coverage(&self) -> u64 {

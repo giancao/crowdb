@@ -43,6 +43,7 @@ pub(super) fn split_transition(
         planned_at_ms: now_ms,
         phase: SplitPhase::Planned,
         handoff_proof: None,
+        recovery_assignment: None,
         readiness_proof: None,
         failure: None,
     };

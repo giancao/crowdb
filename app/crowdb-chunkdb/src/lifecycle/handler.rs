@@ -56,8 +56,8 @@ pub use crowdb_protocol::timing::DEFAULT_WRITER_LIVENESS_MS;
 /// before the point at which the writer is refused.
 pub const MIN_WRITER_LIVENESS_MS: u64 = 10 * (MAX_WRITE_CLOCK_SKEW_MS + DEFAULT_SELF_FENCE_MARGIN_MS);
 /// The oldest write this `ChunkDB` takes a `DiskIO` to still admit, unless the
-/// configuration names another age: ten minutes.
-pub const DEFAULT_WRITE_REQUEST_AGE_MS: u64 = 10 * 60 * 1_000;
+/// configuration names another age: five minutes.
+pub const DEFAULT_WRITE_REQUEST_AGE_MS: u64 = 5 * 60 * 1_000;
 
 /// Lifecycle error — maps to crowdb-rpc status codes in the service layer.
 #[derive(Debug, thiserror::Error)]

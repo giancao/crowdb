@@ -53,6 +53,8 @@ rand = "0.8"
 futures = "0.3"
 
 [dev-dependencies]
+crowdb-paxos-kv-server = { path = "../crowdb-paxos-kv-server" }
+tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
 crowdb-console-shared = { path = "../../lib/crowdb-console-shared" }
 crowdb-paxos-kv = { path = "../../lib/crowdb-paxos-kv", features = ["test-util"] }

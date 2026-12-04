@@ -259,3 +259,182 @@ async fn a_recovering_leader_resolves_a_slot_a_member_has_applied() {
     assert_eq!(applied.local_replica().accepted_at(1).await, Some(chosen));
     cluster.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repairing_a_segment_fetches_chosen_bytes_without_replaying_a_minority_vote() {
+    use crowdb_paxos_kv::wal::{
+        record::WALRecord, replay::replay_group, IoBackend, SegmentRepairWal, WalConfig, WalEngine,
+    };
+    let cluster = start_cluster_without_drivers(&[1, 2, 3]).await;
+    let chosen = entry(7, 1, b"original");
+    accept(&cluster, &[1, 2], &chosen).await;
+    let healthy = group(&cluster, 2);
+    healthy.local_replica().learn_chosen(&chosen, &[]).await;
+    wait_applied(&healthy, 1).await;
+    let pending = PxLogEntry {
+        slot: 2,
+        ..entry(9, 2, b"in flight")
+    };
+    accept(&cluster, &[2], &pending).await;
+    let distant = PxLogEntry {
+        slot: 1027,
+        ..entry(9, 2, b"later window")
+    };
+    accept(&cluster, &[2, 3], &distant).await;
+    let broken = group(&cluster, 1);
+    let temp = crowdb_test_harness::test_dirs::tempdir_in_test_data("peer-segment-repair");
+    let disks = [temp.path().to_path_buf()];
+    let backend = Arc::new(IoBackend::block_device());
+    let wal = WalEngine::create(backend.clone(), WalConfig::with_root(disks[0].clone()), 1)
+        .await
+        .unwrap();
+    let promise = WALRecord::from_promised(1, 1, 21, PxBallot::new(4, 3));
+    wal.append(&promise).await.unwrap();
+    drop(wal);
+    let reopen = || async {
+        let replay = replay_group(&backend, &disks, 1).await.unwrap();
+        assert!(replay
+            .pending_entries
+            .iter()
+            .any(|e| e.unsealed && e.entry.segment_id == 1));
+        SegmentRepairWal::from_replay(
+            backend.clone(),
+            WalConfig::with_root(disks[0].clone()),
+            1,
+            &replay,
+        )
+        .unwrap()
+    };
+    let mut repair = reopen().await;
+    let report = broken.repair_segment_window(&mut repair, 1, 4096).await.unwrap();
+    assert!(report.trusted_quorum);
+    assert_eq!(report.peer_tip, distant.slot);
+    assert_eq!(report.last_queried, 1024);
+    assert_eq!(report.written, 1);
+    assert_eq!(report.unproven, (2..=1024).collect::<Vec<_>>());
+    let second = broken
+        .repair_segment_window(&mut repair, report.last_queried + 1, report.peer_tip)
+        .await
+        .unwrap();
+    assert_eq!(second.written, 1);
+    assert_eq!(second.unproven, [1025, 1026]);
+    drop(repair);
+    let mut repair = reopen().await;
+    assert_eq!(
+        broken
+            .repair_segment_window(&mut repair, 1, 2)
+            .await
+            .unwrap()
+            .written,
+        0
+    );
+    cluster.nodes()[2].shutdown(Duration::from_secs(1)).await;
+    let alone = broken.repair_segment_window(&mut repair, 1, 2).await.unwrap();
+    assert!(!alone.trusted_quorum);
+    assert_eq!(alone.written, 0);
+    assert_eq!(alone.unproven, [1, 2]);
+    broken.set_membership_boundary_slot(2);
+    assert_eq!(
+        broken
+            .repair_segment_window(&mut repair, 2, 3)
+            .await
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    let repaired = replay_group(&backend, &disks, 1).await.unwrap();
+    assert!(repaired.records.contains(&promise));
+    assert!(repaired.records.contains(&WALRecord::from_accepted(1, &chosen)));
+    assert!(repaired.records.contains(&WALRecord::from_accepted(1, &distant)));
+    assert_eq!(repaired.records.len(), 3);
+    assert_eq!(broken.local_replica().contiguous_applied(), 0);
+    cluster.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sigkill_between_repair_windows_keeps_the_original_promise_and_each_chosen_payload_once() {
+    use crowdb_paxos_kv::{
+        cluster::{PxLocalReplica, PxLocalReplicaRole},
+        paxos::roles::PxProposalNumber,
+        wal::{replay::replay_group, IoBackend, SegmentRepairWal, WALRecord, WalConfig, WalEngine},
+    };
+    const ROOT: &str = "CROWDB_TEST_INTERRUPTED_SEGMENT_REPAIR";
+    const PHASE: &str = "CROWDB_TEST_SEGMENT_REPAIR_WINDOW";
+    let chosen = entry(7, 2, b"chosen before first cut");
+    let second = PxLogEntry {
+        slot: 1025,
+        ..entry(8, 2, b"chosen before second cut")
+    };
+    if let Some(root) = std::env::var_os(ROOT) {
+        let root = std::path::PathBuf::from(root);
+        let phase = std::env::var(PHASE).unwrap();
+        let cluster = start_cluster_without_drivers(&[1, 2, 3]).await;
+        accept(&cluster, &[2, 3], &chosen).await;
+        accept(&cluster, &[2, 3], &second).await;
+        let repairer = group(&cluster, 1);
+        let backend = Arc::new(IoBackend::block_device());
+        let replay = replay_group(&backend, std::slice::from_ref(&root), 1)
+            .await
+            .unwrap();
+        let mut wal =
+            SegmentRepairWal::from_replay(backend, WalConfig::with_root(root.clone()), 1, &replay).unwrap();
+        let first = repairer.repair_segment_window(&mut wal, 1, 1024).await.unwrap();
+        assert!(first.trusted_quorum);
+        assert_eq!(first.written, usize::from(phase == "1"));
+        if phase == "2" {
+            let tail = repairer
+                .repair_segment_window(&mut wal, 1025, first.peer_tip)
+                .await
+                .unwrap();
+            assert_eq!(tail.written, 1);
+        }
+        std::fs::write(root.join(format!("ack-{phase}")), []).unwrap();
+        std::future::pending::<()>().await;
+        return;
+    }
+    let tmp = crowdb_test_harness::test_dirs::tempdir_in_test_data("killed-during-segment-repair");
+    let root = tmp.path().to_path_buf();
+    let backend = Arc::new(IoBackend::block_device());
+    let wal = WalEngine::create(backend.clone(), WalConfig::with_root(root.clone()), 1)
+        .await
+        .unwrap();
+    let higher = PxProposalNumber::new(21, PxBallot::new(4, 3));
+    let promise = WALRecord::from_promised(1, higher.term, 1, higher.ballot);
+    wal.append(&promise).await.unwrap();
+    drop(wal);
+    for phase in 1..=2 {
+        let mut child=tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact","resolve_range::sigkill_between_repair_windows_keeps_the_original_promise_and_each_chosen_payload_once"])
+            .env(ROOT,&root).env(PHASE,phase.to_string()).kill_on_drop(true).spawn().unwrap();
+        tokio::time::timeout(Duration::from_secs(40), async {
+            while !root.join(format!("ack-{phase}")).is_file() {
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "child exited before durable repair"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        child.kill().await.unwrap();
+        let recovered = replay_group(&backend, std::slice::from_ref(&root), 1)
+            .await
+            .unwrap();
+        assert!(recovered
+            .pending_entries
+            .iter()
+            .any(|p| p.unsealed && p.entry.segment_id == 1));
+        let mut expected = vec![promise.clone(), WALRecord::from_accepted(1, &chosen)];
+        if phase == 2 {
+            expected.push(WALRecord::from_accepted(1, &second));
+        }
+        assert_eq!(recovered.records, expected);
+        let replica = PxLocalReplica::restore_from_replay(1, PxLocalReplicaRole::Follower, &recovered)
+            .await
+            .unwrap();
+        assert_eq!(replica.promised_at(1).await, Some(higher));
+        assert_eq!(replica.contiguous_applied(), 0);
+    }
+}

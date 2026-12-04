@@ -41,6 +41,20 @@ pub struct LocalGroup {
     pub group_id: u64,
 }
 
+/// Enumerate WAL directories from the configured backing medium.
+/// # Errors
+/// Returns a failed disk enumeration or directory read.
+pub async fn scan_backend_groups(registry: &PaxosKvStoreRegistry) -> io::Result<Vec<LocalGroup>> {
+    if let IoBackend::LocalHost(host) = registry.wal_backend.as_ref() {
+        return Ok(host
+            .groups()?
+            .into_iter()
+            .map(|(store_id, group_id)| LocalGroup { store_id, group_id })
+            .collect());
+    }
+    scan_local_groups(&registry.config.wal_root).await
+}
+
 /// Scan `<wal_root>` for `store{S}/group{G}` directories.
 ///
 /// Returns the list sorted by `(store_id, group_id)`. Empty if
@@ -218,7 +232,7 @@ async fn missing_journals(
                 .members
                 .iter()
                 .all(|member| member.replica_id == entry.replica_id);
-            if found || alone {
+            if found || (alone && !matches!(registry.wal_backend.as_ref(), IoBackend::LocalHost(_))) {
                 continue;
             }
             let set_aside = journal_was_set_aside(
@@ -320,6 +334,7 @@ pub async fn load_local_groups(
         };
         let store = new_store(registry, store_id, port);
 
+        let mut pending_repairs = Vec::new();
         for group_id in group_ids {
             // The identity a journal was written under is the one its
             // group entry records; no other may answer with that journal.
@@ -357,17 +372,10 @@ pub async fn load_local_groups(
             {
                 Ok(group) => group,
                 Err(error) => {
-                    let damage = if let Some(damage) = journal_damage(&error) {
-                        Some((RecoveryFailure::Journal, damage.summary()))
-                    } else if matches!(error.get_ref(), Some(cause) if cause.is::<super::startup::TreeOpenError>())
-                    {
-                        Some((RecoveryFailure::Tree, error.to_string()))
-                    } else {
-                        None
-                    };
+                    let (damage, retry) = classify_damage(&error);
                     if let Some((failure, reason)) = damage {
                         error!(s = store_id, g = group_id, replica = effective_replica_id, %reason, "replica is not running");
-                        registry.add_damaged(&DamagedGroup {
+                        let damaged = DamagedGroup {
                             store_id,
                             group_id,
                             replica_id: effective_replica_id,
@@ -375,7 +383,11 @@ pub async fn load_local_groups(
                             failure,
                             detected_unix_ms: unix_ms(),
                             medium: None,
-                        });
+                        };
+                        registry.add_damaged(&damaged);
+                        if retry {
+                            pending_repairs.push(damaged);
+                        }
                         continue;
                     }
                     return Err(format!(
@@ -399,9 +411,26 @@ pub async fn load_local_groups(
             "restore: PxKvStore started from disk"
         );
         registry.add_store(store_id, &store);
+        for damage in pending_repairs {
+            super::segment_tail::retry_when_peers_return(registry, &damage);
+        }
     }
 
     Ok(())
+}
+
+fn classify_damage(error: &io::Error) -> (Option<(RecoveryFailure, String)>, bool) {
+    if let Some(damage) = journal_damage(error) {
+        return (Some((RecoveryFailure::Journal, damage.summary())), false);
+    }
+    let cause = error.get_ref();
+    if let Some(tail) = cause.and_then(|e| e.downcast_ref::<super::segment_tail::IsolatedTail>()) {
+        return (Some((RecoveryFailure::Journal, error.to_string())), tail.retry);
+    }
+    if cause.is_some_and(<dyn std::error::Error + Send + Sync>::is::<super::startup::TreeOpenError>) {
+        return (Some((RecoveryFailure::Tree, error.to_string())), false);
+    }
+    (None, false)
 }
 
 /// Parse `store{S}` → `S`. Returns `None` if the name does not match.

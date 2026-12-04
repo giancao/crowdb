@@ -288,7 +288,7 @@ void CapturedWriteOperation::State::reuse_step()
     // A dirty primary adopts exact physical extents into its own dependency
     // group. Retaining an old overflow owner would also keep deleted values
     // from the old leaf alive. Clean primaries keep their existing exact graph.
-    if (limits.frames.exclusion.length != 0 || (!frame->reuse && old.page_block->physical_owner)) {
+    if (limits.frames.exclusion.active() || (!frame->reuse && old.page_block->physical_owner)) {
         reuse_durable_dependency(std::move(old));
         return;
     }

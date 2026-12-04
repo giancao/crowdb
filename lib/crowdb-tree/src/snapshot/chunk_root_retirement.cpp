@@ -74,13 +74,15 @@ ChunkRootRetirement::ChunkRootRetirement(ConstructionKey /*unused*/, std::shared
 }
 
 Status ChunkRootRetirement::create(std::shared_ptr<const PageChunkStoreDomain> domain, uint64_t caught_up,
-                                   std::shared_ptr<AllocationBudget> budget, std::shared_ptr<ChunkRootRetirement> *out)
+                                   std::shared_ptr<AllocationBudget> budget, std::shared_ptr<ChunkRootRetirement> *out,
+                                   SparsePageStrips *candidates)
 try {
     if (!domain || !domain->catalog || !domain->transport || !budget || out == nullptr || *out) {
         return Status::invalid_argument();
     }
     *out =
         detail::reserved_shared<ChunkRootRetirement>(budget, ConstructionKey{}, std::move(domain), caught_up, budget);
+    (*out)->candidates_ = candidates;
     return Status::Ok();
 }
 catch (const std::bad_alloc &) {
@@ -489,7 +491,8 @@ void ChunkRootRetirement::clear()
     }
     clear_end_     = at;
     chunk_deleted_ = false;
-    domain_->transport->submit_delete_chunk_ranges(chunk, ranges_, &chunk_deleted_,
+    domain_->transport->submit_delete_chunk_ranges(chunk, ranges_,
+                                                   {.chunk_deleted = &chunk_deleted_, .candidates = candidates_},
                                                    transport_then<&ChunkRootRetirement::cleared>());
 }
 

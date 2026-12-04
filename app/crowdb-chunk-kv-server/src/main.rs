@@ -241,7 +241,9 @@ async fn serve_host(
             instance_id,
             std::time::Instant::now() + std::time::Duration::from_secs(60),
             |pages| async move {
-                recover_assigned_partitions(recovery_storage, recovery_service, &pages, instance_id).await
+                recovery_service
+                    .recover_assigned_partitions(recovery_storage, &pages)
+                    .await
             },
         )
         .await
@@ -306,7 +308,6 @@ async fn serve_host(
     let refresh_storage = Arc::clone(&storage);
     let refresh_store = Arc::clone(&control_store);
     let refresh_config = config.clone();
-    let refresh_instance_id = config.instance_id;
     let watch = WatchNotifyClient::from_shared(Arc::clone(storage.kv()));
     let mut catalog_watch = match watch.subscribe(0, 0, ChunkKvRangeCatalogHeadKey.to_path().as_bytes()) {
         Ok(subscription) => Some(subscription),
@@ -368,13 +369,9 @@ async fn serve_host(
             }
             match refresh_catalog.load_current().await {
                 Ok(Some((head, pages))) => {
-                    let recovered = match recover_assigned_partitions(
-                        &refresh_storage,
-                        &refresh_service,
-                        &pages,
-                        refresh_instance_id,
-                    )
-                    .await
+                    let recovered = match refresh_service
+                        .recover_assigned_partitions(&refresh_storage, &pages)
+                        .await
                     {
                         Ok(recovered) => recovered,
                         Err(error) => {
@@ -803,30 +800,7 @@ async fn activate_granted_assignment(
             .activate_recovered_split_partition(assignment.partition_id, assignment.owner_epoch, &transition)
             .map_err(|error| error.to_string());
     }
-    service
-        .activate_recovered_partition(assignment.partition_id, assignment.owner_epoch)
-        .map_err(|error| error.to_string())
-}
-
-async fn recover_assigned_partitions(
-    storage: &ChunkKvStorage,
-    service: &ChunkKvService,
-    pages: &[ChunkKvRangeCatalogPage],
-    instance_id: u64,
-) -> Result<Vec<crowdb_chunk_kv::Partition>, crowdb_chunk_kv_server::StorageRuntimeError> {
-    let mut recovered = Vec::new();
-    for entry in pages.iter().flat_map(|page| &page.entries).filter(|entry| {
-        entry.owner.instance_id == instance_id
-            && !matches!(
-                entry.state,
-                ChunkKvRangeCatalogPartitionState::Retired | ChunkKvRangeCatalogPartitionState::Faulted
-            )
-    }) {
-        if !service.hosts_catalog_assignment(entry) {
-            recovered.push(storage.recover_partition(entry).await?);
-        }
-    }
-    Ok(recovered)
+    Err("catalog overlay transition record is absent".into())
 }
 
 fn wall_time_ms() -> u64 {

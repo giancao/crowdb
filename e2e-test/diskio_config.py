@@ -13,7 +13,7 @@ DATA = "/opt/crowdb/data"
 # writes of a killed owner to age out: five seconds where production has thirty.
 # The two must agree; a waiter with the smaller value would take over too early.
 # A test ChunkDB names the same age for its finalizer and for block reuse, where
-# production names ten minutes.
+# production names five minutes.
 WRITE_REQUEST_AGE_MS = 5000
 
 

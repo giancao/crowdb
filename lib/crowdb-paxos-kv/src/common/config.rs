@@ -418,6 +418,19 @@ impl Default for PxElectionConfig {
     }
 }
 
+/// A deployment-owned interval on a pre-sized file image or Linux block device.
+/// Each UUID names one format generation. Array order selects WAL pipelines.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalIntervalConfig {
+    pub path: PathBuf,
+    pub start: u64,
+    pub end: u64,
+    pub uuid: [u8; 16],
+    pub alignment: u32,
+    pub block_bytes: u64,
+}
+
 /// What the party that starts a server decides for it: identity, listeners,
 /// paths and storage backends. None of these is a tunable. On a node the
 /// monitor writes them into the generated configuration file.
@@ -452,8 +465,10 @@ pub struct NodeConfig {
     pub group0_management_seeds: Vec<String>,
     /// Tree page store: `block` or `mem-block`.
     pub kv_backend: String,
-    /// WAL I/O backend: `block-device`, `file`, `uring` or `mem-block`.
+    /// WAL I/O backend: `local-volume`, `block-device`, `file`, `uring` or `mem-block`.
     pub wal_backend: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub local_intervals: Vec<LocalIntervalConfig>,
     /// Skip the durable fdatasync of the WAL.
     pub wal_skip_fsync: bool,
     /// Stores created on the first start over an empty root, with `groups`
@@ -478,6 +493,7 @@ impl Default for NodeConfig {
             group0_management_seeds: Vec::new(),
             kv_backend: "block".to_owned(),
             wal_backend: "block-device".to_owned(),
+            local_intervals: Vec::new(),
             wal_skip_fsync: false,
             stores: Vec::new(),
             groups: Vec::new(),
@@ -494,11 +510,22 @@ impl NodeConfig {
                 self.kv_backend
             ));
         }
-        if !["block-device", "file", "uring", "mem-block"].contains(&self.wal_backend.as_str()) {
+        if !["block-device", "file", "uring", "mem-block", "local-volume"]
+            .contains(&self.wal_backend.as_str())
+        {
             return Err(format!(
-                "node.wal_backend {:?} is not block-device, file, uring or mem-block",
+                "node.wal_backend {:?} is not block-device, file, uring, mem-block or local-volume",
                 self.wal_backend
             ));
+        }
+        if self.wal_backend == "local-volume" {
+            if self.local_intervals.is_empty() || self.kv_backend != "block" || self.wal_skip_fsync {
+                return Err(
+                    "node.local_intervals, durable WAL and block Tree are required for local-volume".into(),
+                );
+            }
+        } else if !self.local_intervals.is_empty() {
+            return Err("node.local_intervals requires local-volume".into());
         }
         if self.management_port == 0 {
             return Err("node.management_port must be > 0".to_owned());

@@ -16,8 +16,14 @@ use std::sync::Mutex;
 /// Parse the `node.wal_backend` value (the configuration's validation already
 /// restricts it to `["file", "uring", "mem-block", "block-device"]`) into the
 /// WAL's [`IoBackend`].
-fn parse_wal_backend(s: &str) -> std::io::Result<IoBackend> {
-    match s {
+fn parse_wal_backend(config: &PaxosKvConfig) -> std::io::Result<IoBackend> {
+    match config.wal_backend.as_str() {
+        "local-volume" => Ok(IoBackend::LocalHost(Arc::new(
+            crowdb_paxos_kv::wal::local_host::LocalHost::open(
+                &config.node.local_intervals,
+                &config.wal_root,
+            )?,
+        ))),
         "uring" => IoBackend::uring(),
         "mem-block" => Ok(IoBackend::mem_block()),
         "block-device" => Ok(IoBackend::block_device()),
@@ -110,7 +116,7 @@ impl PaxosKvStoreRegistry {
             crowdb_tree_ffi::TreeRuntime::new(config.tree_runtime.runtime_options())
                 .map_err(|error| std::io::Error::other(format!("requested Tree runtime: {error}")))?,
         );
-        let wal_backend = Arc::new(parse_wal_backend(&config.wal_backend).map_err(|error| {
+        let wal_backend = Arc::new(parse_wal_backend(&config).map_err(|error| {
             std::io::Error::new(
                 error.kind(),
                 format!("requested WAL backend '{}': {error}", config.wal_backend),

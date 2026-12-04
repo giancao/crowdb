@@ -64,6 +64,24 @@ TEST_F(DiskioWriteDrain, MissingStaleAndUnboundedFutureTimesAreRejectedBeforeIo)
     EXPECT_EQ(released, 3);
 }
 
+TEST_F(DiskioWriteDrain, DefaultAgeAdmitsFortyFiveSecondsAndRejectsSixtyOne)
+{
+    const auto now_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+            .count());
+    disk->backing = crowdb::diskio::DiskType::Block;
+    disk->direct  = true;
+    server.handle_write(request(false, 0, 41, 32, now_ms - 61'000), connection.get());
+    ASSERT_EQ(transport.replies.size(), 1);
+    EXPECT_EQ(transport.reply()->ret_code(), dproto::FBDiskIoRetCode_OldRequest);
+    EXPECT_TRUE(engine.writes.empty());
+    server.handle_write(request(false, 0, 42, 32, now_ms - 45'000), connection.get());
+    ASSERT_EQ(engine.writes.size(), 1);
+    engine.write_done(32);
+    ASSERT_EQ(transport.replies.size(), 2);
+    EXPECT_EQ(transport.reply(1)->ret_code(), dproto::FBDiskIoRetCode_Success);
+}
+
 TEST_F(DiskioWriteDrain, AQueuedExpiredWriteCannotRunBeforeTheFreshDrain)
 {
     crowdb::diskio::DiskioServer guarded(disks, transport_owner, 50, 1);

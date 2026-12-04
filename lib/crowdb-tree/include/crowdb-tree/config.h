@@ -24,6 +24,15 @@ namespace crowdb::tree
 class PageStore;
 class AsyncPageStore;
 
+struct PageRelocationOptions
+{
+    uint32_t candidate_limit = 32;
+    uint32_t reply_limit     = 8;
+    uint64_t min_age_ms      = 7'200'000;
+    uint32_t density_percent = 30;
+    uint64_t interval_ms     = 21'600'000;
+};
+
 struct Config
 {
     // The host owns one shared runtime; new Tree core operations retain their
@@ -157,6 +166,8 @@ struct Config
     // only condition. Local page stores apply this at each commit.
     uint32_t min_retained_roots         = 3;
     uint64_t root_retention_duration_ms = 3'600'000;
+
+    PageRelocationOptions page_relocation{};
 
     // ── Block compaction (R129) ──
     // Cadence-driven merge GC reclaims sparse array-of-blocks source blocks

@@ -2,6 +2,8 @@
 // Licensed under the Apache License, Version 2.0.
 
 mod engine;
+#[cfg(unix)]
+mod local_volume;
 mod runtime;
 pub use engine::TreeEngineConfig;
 pub use runtime::{TreeBindingConfig, TreeHostConfig, TreeResourceConfig, TreeRuntimeConfig};

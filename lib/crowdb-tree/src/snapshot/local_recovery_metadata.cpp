@@ -40,6 +40,7 @@ void LocalRecoveryOperation::State::next_record()
         read(slot * bytes, bytes, Stage::RecordRead);
         return;
     }
+    report->incomplete_history = record_count < records.size();
     if (record_count == 0) {
         if (limits.request != nullptr) {
             finish(limits.request->listing != nullptr ? Status::Ok() : Status::not_found());
@@ -200,8 +201,9 @@ void LocalRecoveryOperation::State::catalog_read()
 
 void LocalRecoveryOperation::State::catalog_failed()
 {
-    loading_catalog = false;
-    recovered       = {};
+    report->incomplete_history = true;
+    loading_catalog            = false;
+    recovered                  = {};
     framer.reset();
     if (set) {
         discarded.push_back(std::move(set));
@@ -227,13 +229,15 @@ void LocalRecoveryOperation::State::next_root()
         activate();
         return;
     }
-    if (!opened) {
+    if (!opened && (!catalog_roots.empty() || set->commit_seq > 2)) {
         finish(Status::corruption("no retained root is valid"));
         return;
     }
-    previous_floor   = catalog_roots.front().snapshot_seq;
-    previous_ceiling = catalog_roots.back().snapshot_seq;
-    current_set      = std::move(set);
+    if (!catalog_roots.empty()) {
+        previous_floor   = catalog_roots.front().snapshot_seq;
+        previous_ceiling = catalog_roots.back().snapshot_seq;
+    }
+    current_set = std::move(set);
     if (++record_index == record_count) {
         activate();
         return;
@@ -246,13 +250,12 @@ void LocalRecoveryOperation::State::begin_root(const snapshot::RootRecord &recor
     image       = detail::reserved_shared<ProtectedCheckpoint>(budget.bytes, budget.bytes);
     image->root = record;
     opening     = open;
-    if (record.segment_slots != kMappingSegmentSize ||
-        record.next_page_id > kMappingSegmentSize * kMaxMappingSegments || record.segdir_len < 20 ||
-        (record.segdir_len - 20) % 32 != 0) {
+    if (record.segment_slots != kMappingSegmentSize || record.segdir_len < kMappingDirectoryHeaderBytes ||
+        (record.segdir_len - kMappingDirectoryHeaderBytes) % kMappingDirectoryEntryBytes != 0) {
         reject(Status::corruption("invalid root record"));
         return;
     }
-    if ((record.segdir_len - 20) / 32 > limits.max_segments) {
+    if ((record.segdir_len - kMappingDirectoryHeaderBytes) / kMappingDirectoryEntryBytes > limits.max_segments) {
         // A limit of this process is not evidence against the root.
         finish(Status::resource_exhausted());
         return;
@@ -272,7 +275,6 @@ void LocalRecoveryOperation::State::begin_root(const snapshot::RootRecord &recor
     directory_offset = 0;
     segment_index    = 0;
     summaries_offset = 0;
-    summaries_crc    = 0;
     if (record.summaries_len == 0) {
         if (record.summaries_addr != 0 || record.summaries_crc != 0) {
             reject(Status::corruption("unexpected empty index summary reference"));
@@ -281,8 +283,8 @@ void LocalRecoveryOperation::State::begin_root(const snapshot::RootRecord &recor
         protect_directory();
         return;
     }
-    if (record.summaries_len % snapshot::kIndexSummaryRecordBytes != 0 ||
-        record.summaries_len / snapshot::kIndexSummaryRecordBytes >= record.inner_count ||
+    constexpr size_t stride = snapshot::kWideIndexSummaryRecordBytes;
+    if (record.summaries_len % stride != 0 || record.summaries_len / stride >= record.inner_count ||
         record.inner_count > limits.max_frames) {
         reject(Status::corruption("invalid index summary length"));
         return;
@@ -339,6 +341,7 @@ void LocalRecoveryOperation::State::root_complete()
 
 void LocalRecoveryOperation::State::root_failed()
 {
+    report->incomplete_history = true;
     CRB_LOG_WARN("local recovery: root {} of commit {} does not verify and is dropped", image->root.snapshot_seq,
                  set->commit_seq);
     discarded.push_back(std::move(image));
@@ -378,7 +381,7 @@ std::shared_ptr<const void> LocalRecoveryOperation::State::shared_segment(const 
     if (!reference) {
         return nullptr;
     }
-    constexpr auto by_index = [](const auto &segment, uint32_t index) { return segment.first.seg_idx < index; };
+    constexpr auto by_index = [](const auto &segment, uint64_t index) { return segment.first.seg_idx < index; };
     if (reference->retained) {
         const auto &segments = reference->retained->segments;
         const auto  found    = std::lower_bound(segments.begin(), segments.end(), entry.seg_idx, by_index);
@@ -428,27 +431,27 @@ void LocalRecoveryOperation::State::summaries_read()
     }
     // Records are decoded in place; one that straddles a frame or window
     // boundary is assembled in summary_piece.
-    auto status = framer->next(window->bytes.first(read_bytes), [&](std::span<const uint8_t> content) {
-        summaries_crc = common::crc32c_update(summaries_crc, content.data(), content.size());
+    constexpr size_t stride = snapshot::kWideIndexSummaryRecordBytes;
+    auto             status = framer->next(window->bytes.first(read_bytes), [&](std::span<const uint8_t> content) {
         while (!content.empty()) {
             const uint8_t *record = content.data();
-            if (summary_piece_size != 0 || content.size() < summary_piece.size()) {
-                const auto count = std::min(summary_piece.size() - summary_piece_size, content.size());
+            if (summary_piece_size != 0 || content.size() < stride) {
+                const auto count = std::min(stride - summary_piece_size, content.size());
                 std::copy_n(content.data(), count, summary_piece.data() + summary_piece_size);
                 summary_piece_size += count;
                 content = content.subspan(count);
-                if (summary_piece_size != summary_piece.size()) {
+                if (summary_piece_size != stride) {
                     break;
                 }
                 record             = summary_piece.data();
                 summary_piece_size = 0;
             }
             else {
-                content = content.subspan(summary_piece.size());
+                content = content.subspan(stride);
             }
-            uint32_t     pid;
+            uint64_t     pid = 0;
             IndexSummary summary;
-            if (!snapshot::decode_index_summary(record, &pid, &summary) || pid >= root.next_page_id ||
+            if (!snapshot::decode_wide_index_summary(record, &pid, &summary) || pid >= root.next_page_id ||
                 pid == root.root_page_id || (!summaries.empty() && pid <= summaries.back().pid)) {
                 return Status::corruption("invalid index summary record");
             }
@@ -465,7 +468,7 @@ void LocalRecoveryOperation::State::summaries_read()
         read_summaries();
         return;
     }
-    if (summaries_crc != root.summaries_crc) {
+    if (framer->reference_crc() != root.summaries_crc) {
         reject(Status::corruption("invalid index summary checksum"));
         return;
     }
@@ -494,9 +497,10 @@ void LocalRecoveryOperation::State::directory_read()
         // The directory's own header follows the write frame header.
         constexpr size_t header = crowdb::protocol::kFrameHeaderBytes;
         uint32_t         count  = 0;
-        auto status = bytes.size() < header + 16
+        auto status = bytes.size() < header + kMappingDirectoryHeaderBytes
                         ? Status::corruption()
-                        : snapshot::directory_entry_count(bytes.subspan(header, 16), root.segdir_len, &count);
+                        : snapshot::directory_entry_count(bytes.subspan(header, kMappingDirectoryHeaderBytes),
+                                                          root.segdir_len, &count);
         if (!status.ok()) {
             reject(std::move(status));
             return;
@@ -519,7 +523,7 @@ void LocalRecoveryOperation::State::directory_read()
         read_directory();
         return;
     }
-    if (!decoder->complete() || !decoder->finish().ok() || decoder->crc() != root.segdir_crc) {
+    if (!decoder->complete() || !decoder->finish().ok() || framer->reference_crc() != root.segdir_crc) {
         reject(Status::corruption());
         return;
     }
@@ -541,7 +545,7 @@ void LocalRecoveryOperation::State::segment()
             return;
         }
         const auto &entry = directory[segment_index];
-        if (entry.seg_idx >= kMaxMappingSegments ||
+        if (entry.seg_idx > UINT64_MAX / kMappingSegmentSize ||
             (segment_index > 0 && directory[segment_index - 1].seg_idx >= entry.seg_idx) ||
             entry.image_len != segment_image_encoded_size(kMappingSegmentSize)) {
             reject(Status::corruption());
@@ -562,14 +566,17 @@ void LocalRecoveryOperation::State::segment()
 void LocalRecoveryOperation::State::segment_read()
 {
     MappingSegmentImageHeader header;
-    const auto               &entry = directory[segment_index];
+    const auto               &entry     = directory[segment_index];
+    uint32_t                  frame_crc = 0;
     // The frame's owner id names the segment the directory entry refers to.
     const auto content = snapshot::read_metadata_frame(
-        window->bytes.first(read_bytes), snapshot::metadata_frame_id(snapshot::MetadataKind::kSegment, entry.seg_idx));
-    auto status = content.size() == entry.image_len ? snapshot::decode_segment_into(content, &header, words)
-                                                    : Status::corruption();
+        window->bytes.first(read_bytes), snapshot::metadata_frame_id(snapshot::MetadataKind::kSegment, entry.seg_idx),
+        &frame_crc);
+    auto status = content.size() == entry.image_len && frame_crc == entry.image_crc
+                    ? snapshot::decode_segment_into(content, &header, words)
+                    : Status::corruption();
     if (!status.ok() || header.seg_idx != entry.seg_idx || header.generation != entry.generation ||
-        header.slot_count != kMappingSegmentSize || header.body_crc != entry.image_crc) {
+        header.slot_count != kMappingSegmentSize) {
         reject(Status::corruption());
         return;
     }
@@ -597,7 +604,7 @@ void LocalRecoveryOperation::State::page_extent()
         finish(Status::not_supported());
         return;
     }
-    const auto pid = (uint64_t{directory[segment_index].seg_idx} * kMappingSegmentSize) + word_index;
+    const auto pid = (directory[segment_index].seg_idx * kMappingSegmentSize) + word_index;
     if (pid >= image->root.next_page_id) {
         reject(Status::corruption());
         return;
@@ -640,7 +647,7 @@ void LocalRecoveryOperation::State::page_protected()
     page_block->owner            = recovered.owner;
     page_block->physical_owner   = recovered.owner;
     page_block->physical_metrics = recovered.physical_metrics.lock();
-    const auto pid               = (uint64_t{directory[segment_index].seg_idx} * kMappingSegmentSize) + word_index;
+    const auto pid               = (directory[segment_index].seg_idx * kMappingSegmentSize) + word_index;
     pages->frames.emplace(pid, DurableCapturedFrame{.page_id = pid, .page_block = std::move(page_block)});
     ++word_index;
     stage = Stage::PageExtent;

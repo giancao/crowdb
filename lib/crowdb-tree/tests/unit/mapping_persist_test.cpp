@@ -12,7 +12,7 @@ using namespace crowdb::tree;
 TEST(MappingPersist, SegmentImageRoundTrip)
 {
     MappingSegmentImageHeader hdr;
-    hdr.seg_idx    = 7;
+    hdr.seg_idx    = (uint64_t{1} << 46) + 7;
     hdr.generation = 3;
     hdr.slot_count = 8;
     hdr.live_count = 2;
@@ -23,7 +23,7 @@ TEST(MappingPersist, SegmentImageRoundTrip)
 
     std::vector<uint8_t> buf;
     encode_segment_image(hdr, words, &buf);
-    EXPECT_EQ(buf.size(), segment_image_encoded_size(hdr.slot_count));
+    EXPECT_EQ(buf.size(), 32U + (words.size() * 8U));
 
     MappingSegmentImageHeader got_hdr;
     std::vector<uint64_t>     got_words;
@@ -33,7 +33,7 @@ TEST(MappingPersist, SegmentImageRoundTrip)
     EXPECT_EQ(got_hdr.slot_count, hdr.slot_count);
     EXPECT_EQ(got_hdr.live_count, hdr.live_count);
     EXPECT_EQ(got_words, words);
-    EXPECT_EQ(got_hdr.format_version, 1U);
+    EXPECT_EQ(got_hdr.format_version, 3U);
     EXPECT_EQ(got_hdr.flags, 0U);
 }
 
@@ -70,7 +70,7 @@ TEST(MappingPersist, SegmentImageRejectsBadMagic)
     EXPECT_FALSE(decode_segment_image(buf.data(), buf.size(), &got_hdr, &got_words).ok());
 }
 
-TEST(MappingPersist, SegmentImageRejectsHeaderCrcTamper)
+TEST(MappingPersist, SegmentImageRejectsSupersededVersion)
 {
     MappingSegmentImageHeader hdr;
     hdr.seg_idx    = 1;
@@ -78,22 +78,7 @@ TEST(MappingPersist, SegmentImageRejectsHeaderCrcTamper)
     std::vector<uint64_t> words(2, 0);
     std::vector<uint8_t>  buf;
     encode_segment_image(hdr, words, &buf);
-    buf[8] ^= 0xff; // seg_idx byte, inside the header, after header_crc was computed
-
-    MappingSegmentImageHeader got_hdr;
-    std::vector<uint64_t>     got_words;
-    EXPECT_FALSE(decode_segment_image(buf.data(), buf.size(), &got_hdr, &got_words).ok());
-}
-
-TEST(MappingPersist, SegmentImageRejectsBodyCrcTamper)
-{
-    MappingSegmentImageHeader hdr;
-    hdr.slot_count              = 4;
-    std::vector<uint64_t> words = {0, slot_word::pack_unloaded(1, 1), 0, 0};
-    std::vector<uint8_t>  buf;
-    encode_segment_image(hdr, words, &buf);
-    // Flip a byte inside the body (past the fixed header).
-    buf[32] ^= 0xff;
+    buf[4] = 2;
 
     MappingSegmentImageHeader got_hdr;
     std::vector<uint64_t>     got_words;
@@ -122,6 +107,7 @@ TEST(MappingPersist, SegmentDirectoryRoundTrip)
     };
     std::vector<uint8_t> buf;
     encode_segment_directory(entries, &buf);
+    EXPECT_EQ(buf.size(), 12U + (entries.size() * 32U));
 
     std::vector<DirEntry> got;
     ASSERT_TRUE(decode_segment_directory(buf.data(), buf.size(), &got).ok());
@@ -144,14 +130,14 @@ TEST(MappingPersist, SegmentDirectoryEmpty)
     EXPECT_TRUE(got.empty());
 }
 
-TEST(MappingPersist, SegmentDirectoryRejectsBodyCrcTamper)
+TEST(MappingPersist, SegmentDirectoryRejectsTruncatedEntry)
 {
     std::vector<DirEntry> entries = {
         DirEntry{.seg_idx = 3, .generation = 1, .image_addr = 0, .image_len = 8224, .image_crc = 7},
     };
     std::vector<uint8_t> buf;
     encode_segment_directory(entries, &buf);
-    buf[16] ^= 0xff; // inside the body (past the 16-byte header)
+    buf.pop_back();
 
     std::vector<DirEntry> got;
     EXPECT_FALSE(decode_segment_directory(buf.data(), buf.size(), &got).ok());

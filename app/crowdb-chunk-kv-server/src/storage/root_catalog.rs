@@ -422,6 +422,28 @@ fn catalog_key(tree_id: u64, kind: &[u8], object_id: u64) -> Vec<u8> {
     key
 }
 
+pub(super) async fn pinned_generation(
+    kv: &PaxosKvClient,
+    store_id: u64,
+    group_id: u64,
+    tree_id: u64,
+    transition: crowdb_chunk_kv::TransitionId,
+) -> Result<u64, StorageRuntimeError> {
+    let key = catalog_pin_key(tree_id, transition.high, transition.low);
+    let value = kv
+        .get(store_id, group_id, &key, ReadMode::Linearizable, None)
+        .await
+        .map_err(|e| StorageRuntimeError::Tree(e.to_string()))?;
+    if let GetOutcome::Found { value, .. } = value {
+        if let Some(generation) = decode_u64(&value).filter(|generation| *generation != 0) {
+            return Ok(generation);
+        }
+    }
+    Err(StorageRuntimeError::Tree(
+        "split tree has no valid durable root pin".into(),
+    ))
+}
+
 fn catalog_pin_prefix(tree_id: u64) -> Vec<u8> {
     let mut key = b"\0crowdb/chunk-kv/root/v1/".to_vec();
     key.extend_from_slice(&tree_id.to_be_bytes());

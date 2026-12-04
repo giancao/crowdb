@@ -66,6 +66,7 @@ class Crowdbtree
     Status flush_with_persistent(uint64_t *out_last_applied = nullptr, uint64_t *out_persistent_sequence = nullptr);
 
     Status materialize_ownership(uint64_t *bytes_written, bool *complete);
+    Status prune_suffix(Slice upper, uint64_t cutover, bool *complete);
 
     // Completion runs on the shared host runtime; close is a host-thread operation.
     void flush_with_persistent_async(std::function<void(Status, uint64_t last_applied)> on_done);

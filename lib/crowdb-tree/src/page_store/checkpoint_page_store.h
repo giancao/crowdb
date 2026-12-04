@@ -9,6 +9,7 @@ namespace crowdb::tree
 {
 struct TreeRoot;
 struct CapturedDurablePages;
+class SparsePageStrips;
 
 class PageStoreCheckpoint
 {
@@ -41,13 +42,14 @@ class CheckpointPageStore
   public:
     virtual ~CheckpointPageStore() = default;
 
-    std::shared_ptr<AsyncPageStore> store;
-    uint32_t                        iu_size         = 0;
-    size_t                          max_frame_bytes = 0;
-    size_t                          max_blob_bytes  = 0;
-    std::atomic<uint64_t>           durable_coverage{0};
-    std::atomic<uint64_t>           snapshot_sequence{0};
-    std::atomic<bool>               needs_recovery{false};
+    std::shared_ptr<SparsePageStrips> sparse_strips;
+    std::shared_ptr<AsyncPageStore>   store;
+    uint32_t                          iu_size         = 0;
+    size_t                            max_frame_bytes = 0;
+    size_t                            max_blob_bytes  = 0;
+    std::atomic<uint64_t>             durable_coverage{0};
+    std::atomic<uint64_t>             snapshot_sequence{0};
+    std::atomic<bool>                 needs_recovery{false};
 
     [[nodiscard]] virtual bool supported() const noexcept = 0;
     virtual void               close_writer() noexcept    = 0;

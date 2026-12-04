@@ -134,6 +134,8 @@ pub struct ReplayResult {
 /// segment whose entry counts its records differently than the scan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PendingSealedEntry {
+    /// No durable seal existed. Preserve this fact across segment repair retries.
+    pub unsealed: bool,
     pub disk_idx: usize,
     pub entry: SealedEntry,
 }
@@ -148,12 +150,11 @@ pub struct PendingSealedEntry {
 ///    frame there must be a valid record of the entry's epoch. Bytes after
 ///    the seal length are not read.
 /// 3. A segment without an entry ends at the first position that is not a
-///    valid record, provided no valid frame of its epoch follows. Its file
-///    is left as it is.
+///    valid frame. A valid frame that cannot begin a record can still
+///    establish damage. Replay leaves the file as it is.
 /// 4. A segment GC recorded as removed is not read.
-/// 5. A damaged segment aborts: an invalid position below a seal length or
-///    before a later valid frame, a file shorter than its seal length, or a
-///    sealed segment whose file is missing.
+/// 5. Damage aborts replay, including invalid records below the seal length
+///    and missing or truncated sealed segments.
 /// 6. Rebuild acceptor state (highest-ballot wins per slot), `current_term`
 ///    from max term and `voted_for` from the latest `VoteGranted`.
 ///
@@ -329,6 +330,7 @@ async fn replay(
         }
         if let Some(entry) = segment.repair_entry() {
             pending_entries.push(PendingSealedEntry {
+                unsealed: segment.state == SegmentState::Unsealed,
                 disk_idx: segment.disk_idx,
                 entry,
             });

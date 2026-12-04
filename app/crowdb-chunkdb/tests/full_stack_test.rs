@@ -1636,12 +1636,10 @@ async fn mirror_range_is_atomically_replaced_by_tentative_ec_strip() {
     assert_eq!(replacement.capacity, chunk.capacity);
     assert_eq!(replacement.chunk_offset, 0);
 
-    let before_publish_ms = wall_ms();
     let converted = coordinator
         .complete(chunk_id, prepared.task_id, 7001, 101)
         .await
         .expect("publish durable EC replacement");
-    let after_publish_ms = wall_ms();
     let mut durable_replacement = replacement.clone();
     let Some(Strip::EcStrip(ec)) = &mut durable_replacement.strip else {
         unreachable!();
@@ -1653,12 +1651,7 @@ async fn mirror_range_is_atomically_replaced_by_tentative_ec_strip() {
     assert_eq!(converted.cleanup_intents[0].retired_segments.len(), 24);
     // The retired mirrors stay allocated one layout validity and one stale
     // write window after the publication.
-    let not_before_ms = converted.cleanup_intents[0].not_before_ms;
-    assert!(
-        (before_publish_ms + LONG_REUSE_DELAY_MS..=after_publish_ms + LONG_REUSE_DELAY_MS)
-            .contains(&not_before_ms),
-        "reusable at {not_before_ms}, published between {before_publish_ms} and {after_publish_ms}"
-    );
+    assert_eq!(converted.cleanup_intents[0].not_before_ms, 0);
 
     let retry = coordinator
         .complete(chunk_id, prepared.task_id, 7001, 102)
@@ -1669,11 +1662,18 @@ async fn mirror_range_is_atomically_replaced_by_tentative_ec_strip() {
     // The layout validity has passed and the stale write window has not, so
     // the mirrors are not freed. Freeing a due intent is covered by
     // `chunkdb_restart_reconciles_expired_replacement_cleanup_intent`.
+    let before = wall_ms();
+    let due = harness.handler.run_due_cleanup(&chunk_id).await.unwrap().unwrap();
+    assert!((before + LONG_REUSE_DELAY_MS..=wall_ms() + LONG_REUSE_DELAY_MS).contains(&due));
     tokio::time::sleep(Duration::from_millis(5)).await;
     assert_eq!(harness.handler.reconcile_pending_chunks().await.unwrap(), 0);
     let retained = harness.handler.query_chunk(&chunk_id).await.unwrap();
     assert_eq!(retained.strips, vec![durable_replacement]);
-    assert_eq!(retained.cleanup_intents, converted.cleanup_intents);
+    assert_eq!(retained.cleanup_intents[0].not_before_ms, due);
+    assert_eq!(
+        retained.cleanup_intents[0].retired_segments,
+        converted.cleanup_intents[0].retired_segments
+    );
 }
 
 #[tokio::test]
@@ -1896,13 +1896,25 @@ async fn relocation_handoff_claims_publishes_and_defers_source_free() {
         ))],
     )
     .unwrap();
-    // The first execution publishes the target and records when the source
-    // may be freed: one layout validity and one stale write window later.
+    // A stopped executor may leave a published target without a recorded reuse time.
+    execute_ready_claim(&tasks, &manager, &executor).await;
+    let stored = tasks
+        .get(&chunk_id, TASK_KIND_RELOCATE_SEGMENT, &operation_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let payload: RelocateSegmentTaskPayload = serde_json::from_slice(&stored.payload).unwrap();
+    assert_eq!(payload.source_free_not_before_ms, 0);
+    assert_eq!(
+        owner.resolve(&chunk_id, &source).await.unwrap(),
+        SegmentOwnerDisposition::TaskPending
+    );
+    assert_eq!(payload.disposition, RelocateSegmentTaskDisposition::Accepted);
     let ready = tasks.scan_ready(u64::MAX, 1).await.unwrap();
     let claim = manager.claim(&ready[0], u64::MAX).await.unwrap().unwrap();
-    let before_publish_ms = wall_ms();
+    let before_observation = wall_ms();
     executor.execute(claim).await.unwrap();
-    let after_publish_ms = wall_ms();
+    let after_observation = wall_ms();
     let stored = tasks
         .list_partition(&chunk_id)
         .await
@@ -1913,9 +1925,9 @@ async fn relocation_handoff_claims_publishes_and_defers_source_free() {
     let payload: RelocateSegmentTaskPayload = serde_json::from_slice(&stored.payload).unwrap();
     let source_free_ms = payload.source_free_not_before_ms;
     assert!(
-        (before_publish_ms + SHORT_REUSE_DELAY_MS..=after_publish_ms + SHORT_REUSE_DELAY_MS)
+        (before_observation + SHORT_REUSE_DELAY_MS..=after_observation + SHORT_REUSE_DELAY_MS)
             .contains(&source_free_ms),
-        "source free at {source_free_ms}, published between {before_publish_ms} and {after_publish_ms}"
+        "source free at {source_free_ms}, observed between {before_observation} and {after_observation}"
     );
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -2029,10 +2041,55 @@ async fn relocation_rejects_a_target_that_weakens_physical_placement() {
 
 #[tokio::test]
 async fn relocation_marks_deleted_owner_stale_without_publishing_target() {
+    check_deletion_during_relocation(DeletionDuringRelocation::BeforeAttempt).await;
+}
+
+#[tokio::test]
+async fn deleting_a_published_relocation_target_keeps_its_cleanup_owner() {
+    check_deletion_during_relocation(DeletionDuringRelocation::Published).await;
+}
+
+#[tokio::test]
+async fn a_relocation_with_unknown_publication_retains_both_allocations() {
+    check_deletion_during_relocation(DeletionDuringRelocation::Unknown).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeletionDuringRelocation {
+    BeforeAttempt,
+    Published,
+    Unknown,
+}
+
+async fn execute_ready_claim(tasks: &TaskStore, manager: &TaskManager, executor: &TaskExecutor) {
+    let ready = tasks.scan_ready(u64::MAX, 1).await.unwrap();
+    let claim = manager.claim(&ready[0], u64::MAX).await.unwrap().unwrap();
+    executor.execute(claim).await.unwrap();
+}
+
+async fn restore_relocation_checkpoint(tasks: &TaskStore, chunk: &Chunk, operation_id: ChunkId) {
+    let chunk_id = chunk.id.unwrap();
+    // Restore a task checkpointed immediately before its publication RPC.
+    let task = tasks
+        .get(&chunk_id, TASK_KIND_RELOCATE_SEGMENT, &operation_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut payload: RelocateSegmentTaskPayload = serde_json::from_slice(&task.payload).unwrap();
+    payload.expected_modify_ts = Some(chunk.modify_ts);
+    payload.strip_index = Some(0);
+    let mut checkpoint = task.clone();
+    checkpoint.revision += 1;
+    checkpoint.payload = serde_json::to_vec(&payload).unwrap();
+    tasks.write_transition(Some(&task), &checkpoint).await.unwrap();
+}
+
+async fn check_deletion_during_relocation(when: DeletionDuringRelocation) {
     let cluster = KvCluster::start_pinned().await;
     seed_hardware(&cluster.make_hardware_client()).await;
     let _diskdb = DiskdbServer::start(&cluster).await;
-    let harness = ChunkdbHarness::start(&cluster).await;
+    let harness =
+        ChunkdbHarness::start_with_reuse_delays(&cluster, Duration::from_millis(1), SHORT_REUSE_WINDOW).await;
     let chunk = harness
         .handler
         .allocate_chunk(None, 1, 1, StripType::Mirror, 0, 0, 3, S3_DEDICATED, 0, 0)
@@ -2068,7 +2125,6 @@ async fn relocation_marks_deleted_owner_stale_without_publishing_target() {
         )
         .await
         .unwrap();
-    harness.handler.delete_chunk(&chunk_id).await.unwrap();
     let executor = TaskExecutor::new(
         Arc::clone(&manager),
         1,
@@ -2078,25 +2134,52 @@ async fn relocation_marks_deleted_owner_stale_without_publishing_target() {
         ))],
     )
     .unwrap();
-    let ready = tasks.scan_ready(u64::MAX, 1).await.unwrap();
-    let claim = manager.claim(&ready[0], u64::MAX).await.unwrap().unwrap();
-    executor.execute(claim).await.unwrap();
-
-    let stored = tasks
-        .get(&chunk_id, TASK_KIND_RELOCATE_SEGMENT, &operation_id)
-        .await
-        .unwrap()
-        .unwrap();
-    let payload: RelocateSegmentTaskPayload = serde_json::from_slice(&stored.payload).unwrap();
-    assert_eq!(payload.disposition, RelocateSegmentTaskDisposition::Stale);
+    let run = || async {
+        execute_ready_claim(&tasks, &manager, &executor).await;
+        let stored = tasks
+            .get(&chunk_id, TASK_KIND_RELOCATE_SEGMENT, &operation_id)
+            .await
+            .unwrap()
+            .unwrap();
+        serde_json::from_slice::<RelocateSegmentTaskPayload>(&stored.payload).unwrap()
+    };
+    match when {
+        DeletionDuringRelocation::Published => {
+            assert_eq!(run().await.source_free_not_before_ms, 0);
+        }
+        DeletionDuringRelocation::Unknown => {
+            restore_relocation_checkpoint(&tasks, &chunk, operation_id).await;
+            harness.handler.seal_chunk_bytes(&chunk_id, 17).await.unwrap();
+        }
+        DeletionDuringRelocation::BeforeAttempt => {}
+    }
+    harness.handler.delete_chunk(&chunk_id).await.unwrap();
+    let mut payload = run().await;
+    if when == DeletionDuringRelocation::Published {
+        assert_eq!(payload.disposition, RelocateSegmentTaskDisposition::Accepted);
+        let due = payload.source_free_not_before_ms;
+        assert!(due > 0);
+        tokio::time::sleep(Duration::from_millis(due.saturating_sub(wall_ms()))).await;
+        payload = run().await;
+        assert_eq!(payload.source_free_not_before_ms, due);
+    }
+    let (disposition, ownership) = match when {
+        DeletionDuringRelocation::BeforeAttempt => (
+            RelocateSegmentTaskDisposition::Stale,
+            SegmentOwnerDisposition::Absent,
+        ),
+        DeletionDuringRelocation::Published => (
+            RelocateSegmentTaskDisposition::Published,
+            SegmentOwnerDisposition::TaskPending,
+        ),
+        DeletionDuringRelocation::Unknown => (
+            RelocateSegmentTaskDisposition::Accepted,
+            SegmentOwnerDisposition::TaskPending,
+        ),
+    };
+    assert_eq!(payload.disposition, disposition);
     let owner = SegmentOwnerResolver::new(Arc::clone(&harness.handler), tasks);
-    assert_eq!(
-        owner.resolve(&chunk_id, &target).await.unwrap(),
-        SegmentOwnerDisposition::Absent
-    );
-    let deleted = harness.handler.query_chunk(&chunk_id).await.unwrap();
-    assert_eq!(deleted.state, ChunkState::Deleted as i32);
-    assert!(deleted.strips.is_empty());
+    assert_eq!(owner.resolve(&chunk_id, &target).await.unwrap(), ownership);
 }
 
 #[tokio::test]
@@ -2365,7 +2448,6 @@ async fn chunkdb_restart_reconciles_expired_replacement_cleanup_intent() {
         mirror.segments[0] = replacement;
         let mut installed = old.clone();
         installed.strip = Some(Strip::MirrorStrip(mirror));
-        let before_publish_ms = wall_ms();
         harness
             .handler
             .replace_chunk_strip_range(
@@ -2378,14 +2460,9 @@ async fn chunkdb_restart_reconciles_expired_replacement_cleanup_intent() {
             )
             .await
             .unwrap();
-        let after_publish_ms = wall_ms();
         let published = harness.handler.query_chunk(&chunk_id).await.unwrap();
         assert_eq!(published.cleanup_intents.len(), 1);
-        let not_before_ms = published.cleanup_intents[0].not_before_ms;
-        assert!(
-            (before_publish_ms + delay_ms..=after_publish_ms + delay_ms).contains(&not_before_ms),
-            "reusable at {not_before_ms}, published between {before_publish_ms} and {after_publish_ms}"
-        );
+        assert_eq!(published.cleanup_intents[0].not_before_ms, 0);
         tokio::time::sleep(Duration::from_millis(5)).await;
 
         let restarted = LifecycleHandler::new(
@@ -2400,6 +2477,14 @@ async fn chunkdb_restart_reconciles_expired_replacement_cleanup_intent() {
             Arc::new(LifecycleMetrics::new()),
             Duration::from_secs(60),
         )));
+        let observed_at = wall_ms();
+        assert_eq!(restarted.reconcile_pending_chunks().await.unwrap(), 1);
+        let armed = restarted.query_chunk(&chunk_id).await.unwrap();
+        let deadline = armed.cleanup_intents[0].not_before_ms;
+        assert!((observed_at + delay_ms..=wall_ms() + delay_ms).contains(&deadline));
+        if due {
+            tokio::time::sleep(Duration::from_millis(deadline.saturating_sub(wall_ms()))).await;
+        }
         assert_eq!(
             restarted.reconcile_pending_chunks().await.unwrap(),
             u64::from(due)
@@ -2409,7 +2494,7 @@ async fn chunkdb_restart_reconciles_expired_replacement_cleanup_intent() {
         if due {
             assert!(reconciled.cleanup_intents.is_empty());
         } else {
-            assert_eq!(reconciled.cleanup_intents, published.cleanup_intents);
+            assert_eq!(reconciled.cleanup_intents, armed.cleanup_intents);
         }
         assert_eq!(
             reconciled.last_strip_replacement,
@@ -2646,6 +2731,8 @@ async fn reserved_strips_stay_hidden_until_idempotent_confirmation() {
         .iter()
         .all(|state| *state == StripReservationState::Reserved as i32));
     let first = &group.strips[0];
+    let (owner, replacement) = replace_hidden_mirror(&cluster, &harness, &reserved.chunk, first).await;
+    fence.expected_modify_ts = harness.handler.query_chunk(&chunk_id).await.unwrap().modify_ts;
     let cursor = u64::from(first.chunk_offset + first.capacity) * 1024;
     let consumed = harness
         .handler
@@ -2677,6 +2764,10 @@ async fn reserved_strips_stay_hidden_until_idempotent_confirmation() {
         .await
         .expect("confirm reservation");
     assert_eq!(confirmed.chunk.strips.len(), 2);
+    assert_eq!(
+        owner.resolve(&chunk_id, &replacement).await.unwrap(),
+        SegmentOwnerDisposition::Referenced
+    );
     let repeated = harness
         .handler
         .mutate_strip_reservation(&chunk_id, &group_id, fence, update)
@@ -2710,6 +2801,58 @@ async fn reserved_strips_stay_hidden_until_idempotent_confirmation() {
         .seal_chunk_bytes(&chunk_id, u64::from(confirmed.chunk.capacity) * 1024)
         .await
         .expect("seal and remove terminal reservations");
+}
+
+async fn replace_hidden_mirror(
+    cluster: &KvCluster,
+    harness: &ChunkdbHarness,
+    chunk: &Chunk,
+    old: &ChunkStrip,
+) -> (SegmentOwnerResolver, crowdb_protocol::diskdb::rpc::Segment) {
+    let id = chunk.id.unwrap();
+    let bindings = BindingCache::new();
+    bindings
+        .replace(default_binding_table(STORE_ID, DATA_GROUP_ID))
+        .unwrap();
+    let tasks = Arc::new(TaskStore::new(cluster.make_crowdb_client(), bindings));
+    let owner = SegmentOwnerResolver::new(Arc::clone(&harness.handler), tasks);
+    let mut installed = old.clone();
+    let Some(Strip::MirrorStrip(mirror)) = &mut installed.strip else {
+        panic!("expected a mirror");
+    };
+    let previous = mirror.segments[0];
+    assert_eq!(
+        owner.resolve(&id, &previous).await.unwrap(),
+        SegmentOwnerDisposition::TaskPending
+    );
+    let replacement = harness
+        .handler
+        .allocate_replacement_segment(&id, &previous, &mirror.segments[1..], &[])
+        .await
+        .unwrap();
+    mirror.segments[0] = replacement;
+    let replaced = harness
+        .handler
+        .replace_chunk_strip_range(
+            &id,
+            chunk.modify_ts,
+            1,
+            std::slice::from_ref(old),
+            &[installed],
+            ChunkId { high: 91, low: 99 },
+        )
+        .await
+        .unwrap();
+    assert_eq!(replaced.strips, chunk.strips);
+    assert_eq!(replaced.cleanup_intents.len(), 1);
+    assert_eq!(replaced.cleanup_intents[0].retired_segments, [previous]);
+    for member in [previous, replacement] {
+        assert_eq!(
+            owner.resolve(&id, &member).await.unwrap(),
+            SegmentOwnerDisposition::TaskPending
+        );
+    }
+    (owner, replacement)
 }
 
 async fn assert_consumed_reservation_requires_a_planned_cursor(
@@ -2751,27 +2894,20 @@ async fn assert_consumed_reservation_waits_for_reuse_grace(
     harness: &ChunkdbHarness,
     chunk_id: &ChunkId,
     group_id: &ChunkId,
-) {
+) -> u64 {
     let retained = harness
         .store
         .get_reservation_group(chunk_id, group_id)
         .await
         .unwrap()
         .unwrap();
+    let chunk = harness.handler.query_chunk(chunk_id).await.unwrap();
+    let due = harness
+        .handler
+        .reuse_not_before_ms(retained.lease_deadline_ms.max(chunk.writer_lease_deadline_ms));
     let outcome = harness
         .handler
-        .recover_expired_reservation_group(
-            chunk_id,
-            group_id,
-            // One millisecond before a write issued under the lease can no
-            // longer be admitted: the layout validity and the stale write
-            // window after the lease deadline.
-            retained
-                .lease_deadline_ms
-                .saturating_add(harness.handler.layout_validity_ms())
-                .saturating_add(harness.handler.stale_write_window_ms())
-                .saturating_sub(1),
-        )
+        .recover_expired_reservation_group(chunk_id, group_id, due - 1)
         .await
         .unwrap();
     assert_eq!(outcome, ReservationRecovery::Reconciled);
@@ -2782,6 +2918,31 @@ async fn assert_consumed_reservation_waits_for_reuse_grace(
         .unwrap()
         .unwrap();
     assert_eq!(retained.states[0], StripReservationState::Consumed as i32);
+    due
+}
+
+async fn assert_mirror_free_records(cluster: &KvCluster, strips: &[ChunkStrip], expected: bool) {
+    let kv = cluster.make_ddb_kv_client();
+    for strip in strips {
+        let Some(Strip::MirrorStrip(mirror)) = &strip.strip else {
+            panic!("expected a mirror");
+        };
+        for member in &mirror.segments {
+            let records = kv
+                .read_zone_records(
+                    (STORE_ID, DATA_GROUP_ID),
+                    &member.disk_id.unwrap(),
+                    member.zone_index,
+                )
+                .await
+                .unwrap();
+            let found = records.free.iter().any(|record| {
+                record.key.unit_offset == member.unit_offset
+                    && record.key.allocation_ts == member.allocation_ts
+            });
+            assert_eq!(found, expected, "free fact for {member:?}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -2859,15 +3020,46 @@ async fn expired_consumed_reservation_waits_for_reuse_grace() {
     assert_consumed_reservation_requires_a_planned_cursor(&harness, &chunk_id, &group_id, planned_cursor)
         .await;
 
-    assert_consumed_reservation_waits_for_reuse_grace(&harness, &chunk_id, &group_id).await;
+    assert_cancelled_reservations_replay_after_restart(&cluster, &harness, chunk_id, group_id).await;
+}
 
-    let outcome = harness
+async fn assert_cancelled_reservations_replay_after_restart(
+    cluster: &KvCluster,
+    harness: &ChunkdbHarness,
+    chunk_id: ChunkId,
+    group_id: ChunkId,
+) {
+    // Simulate a crash after persisting a cancellation but before submitting its free.
+    let mut interrupted = harness
+        .store
+        .get_reservation_group(&chunk_id, &group_id)
+        .await
+        .unwrap()
+        .unwrap();
+    interrupted.states[1] = StripReservationState::Cancelled as i32;
+    harness.store.put_reservation_group(&interrupted).await.unwrap();
+    let restarted = ChunkdbHarness::start(cluster).await;
+    let due = assert_consumed_reservation_waits_for_reuse_grace(&restarted, &chunk_id, &group_id).await;
+    assert_mirror_free_records(cluster, &interrupted.strips, false).await;
+
+    let error = restarted
         .handler
-        .recover_expired_reservation_group(&chunk_id, &group_id, u64::MAX)
+        .recover_expired_reservation_group(&chunk_id, &group_id, due)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, LifecycleError::Allocation(_)), "{error}");
+    assert_mirror_free_records(cluster, &interrupted.strips, false).await;
+    restarted
+        .pool
+        .update_disk_id_lookup(&restarted.topology.snapshot().disk_groups());
+    let outcome = restarted
+        .handler
+        .recover_expired_reservation_group(&chunk_id, &group_id, due)
         .await
         .unwrap();
     assert_eq!(outcome, ReservationRecovery::Reconciled);
-    let recovered = harness.handler.query_chunk(&chunk_id).await.unwrap();
+    assert_mirror_free_records(cluster, &interrupted.strips, true).await;
+    let recovered = restarted.handler.query_chunk(&chunk_id).await.unwrap();
     assert_eq!(recovered.acknowledged_cursor, 0);
     assert_eq!(recovered.strips.len(), 1);
     assert!(harness

@@ -12,7 +12,7 @@ ownership_suspect_after_secs = 10
 ownership_dead_after_secs = 15
 
 # The oldest write this ChunkDB takes a DiskIO to admit: the value of
-# overrides/diskio.toml, where production names ten minutes. The finalizer
+# overrides/diskio.toml, where production names five minutes. The finalizer
 # waits it out after a writer's deadline and retired blocks stay allocated for
 # it after the layout validity.
 [lifecycle]

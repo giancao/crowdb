@@ -46,6 +46,13 @@ async fn main() {
         std::process::exit(1);
     }
     let node = config.node.clone();
+    if args.format_local_volumes {
+        if let Err(e) = crowdb_paxos_kv::wal::local_host::format_empty_intervals(&node.local_intervals) {
+            eprintln!("local volume format failed: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     // The node root owns every generated path, including logs.
     let log_dir = args
@@ -244,18 +251,17 @@ async fn main() {
     // - First-boot mode: no group 0 on disk. Use node.stores/node.groups
     //   args (if given) to create stores; otherwise boot empty so the
     //   operator can call POST /system/init.
-    let scanned =
-        match crowdb_paxos_kv_server::recovery::restore::scan_local_groups(&registry.config.wal_root).await {
-            Ok(groups) => groups,
-            Err(error) => {
-                error!(
-                    error = %error,
-                    wal_root = %registry.config.wal_root.display(),
-                    "scan_local_groups failed; refusing to continue startup"
-                );
-                std::process::exit(1);
-            }
-        };
+    let scanned = match crowdb_paxos_kv_server::recovery::restore::scan_backend_groups(&registry).await {
+        Ok(groups) => groups,
+        Err(error) => {
+            error!(
+                error = %error,
+                wal_root = %registry.config.wal_root.display(),
+                "scan_local_groups failed; refusing to continue startup"
+            );
+            std::process::exit(1);
+        }
+    };
     let cleanup_pending = mgmt::system_cleanup_pending(&registry.config.config_root)
         .await
         .expect("cannot inspect system cleanup fence");

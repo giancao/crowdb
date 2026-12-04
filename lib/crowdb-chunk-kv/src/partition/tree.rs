@@ -216,6 +216,10 @@ pub trait PartitionTree: Send + Sync {
     async fn unpin_generation(&self, _transition: crate::TransitionId) -> Result<()> {
         Ok(())
     }
+    fn page_relocation_due(&self) -> bool {
+        false
+    }
+
     /// Continue one finite physical tree-storage collection pass. The pass
     /// asks the root catalog to retire old roots before it sweeps; it does not
     /// advance WAL retention. Page stores without staging have no work here.
@@ -224,6 +228,15 @@ pub trait PartitionTree: Send + Sync {
     /// Returns a catalog authority or page store maintenance failure.
     async fn collect_storage(&self) -> Result<StorageCollection> {
         Ok(StorageCollection::default())
+    }
+
+    /// Prunes keys at or above the parent's new upper bound in one maintenance pass.
+    /// # Errors
+    /// Returns a maintenance error if the backing tree cannot prune its checkpoint.
+    async fn prune_suffix(&self, _end: &[u8], _cutover: u64) -> Result<bool> {
+        Err(ChunkKvError::MaintenanceDegraded(
+            "tree cannot prune a retained split parent".into(),
+        ))
     }
 
     /// Materializes one bounded pass of storage inherited from another tree.
@@ -509,7 +522,11 @@ impl PartitionTree for CrowdbPartitionTree {
         }
         let writer = crowdb_tree_ffi::AsyncCrowdbtree::from_shared(std::sync::Arc::clone(&self.tree));
         let (generation, applied_seq) = async {
-            writer.flush_with_persistent().await?;
+            if self.tree.page_relocation_due() {
+                writer.flush_with_page_relocation_report().await?.status?;
+            } else {
+                writer.flush_with_persistent().await?;
+            }
             self.tree.durable_state()
         }
         .await
@@ -654,6 +671,10 @@ impl PartitionTree for CrowdbPartitionTree {
             .map_err(map_tree_read_error)
     }
 
+    fn page_relocation_due(&self) -> bool {
+        self.tree.page_relocation_due()
+    }
+
     async fn collect_storage(&self) -> Result<StorageCollection> {
         let tree = crowdb_tree_ffi::AsyncCrowdbtree::from_handle(std::sync::Arc::clone(&self.tree));
         let report = match tree.collect_chunk_storage().await {
@@ -769,6 +790,19 @@ impl PartitionTree for CrowdbPartitionTree {
             .unpin_chunk_generation_async(self.tree_id, transition.high, transition.low)
             .await
             .map_err(map_tree_read_error)
+    }
+
+    async fn prune_suffix(&self, end: &[u8], cutover: u64) -> Result<bool> {
+        let tree = self.tree.clone();
+        let end = end.to_vec();
+        match tokio::task::spawn_blocking(move || tree.prune_suffix(&end, cutover))
+            .await
+            .map_err(|error| ChunkKvError::Internal(error.to_string()))?
+        {
+            Ok(complete) => Ok(complete),
+            Err(crowdb_tree_ffi::CtError::Unavailable) => Ok(false),
+            Err(error) => Err(map_tree_read_error(error)),
+        }
     }
 
     fn materialize_ownership(&self) -> Result<(u64, bool)> {

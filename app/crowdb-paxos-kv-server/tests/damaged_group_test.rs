@@ -846,6 +846,90 @@ async fn the_replacing_replica_imports_a_snapshot_when_the_local_tree_does_not_o
     source.shutdown(Duration::from_secs(2)).await;
 }
 
+/// A new WAL identity on a shared interval can replace a damaged native Tree
+/// from a peer snapshot. The archived journal stays addressable.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shared_interval_imports_a_peer_snapshot_after_both_tree_roots_lose_their_pages(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crowdb_common::local_disk::{open_local_disk, LocalStore::Tree, LocalVolume};
+    use crowdb_paxos_kv::{common::config::LocalIntervalConfig, wal::local_host::format_empty_intervals};
+    let tmp = crowdb_test_harness::test_dirs::tempdir_in_test_data("shared-tree-lost");
+    let mut cfg = config(tmp.path(), "local-volume");
+    cfg.crowtree_store_kind = "block".into();
+    cfg.node.wal_backend = cfg.wal_backend.clone();
+    cfg.wal.wal_segment_size = 65536;
+    let path = tmp.path().join("image");
+    let limit = 16 * 1024 * 1024;
+    std::fs::File::create(&path)?.set_len(limit)?;
+    cfg.node.local_intervals.push(LocalIntervalConfig {
+        path: path.clone(),
+        start: 4096,
+        end: limit - 4096,
+        alignment: 4096,
+        uuid: [71; 16],
+        block_bytes: 16384,
+    });
+    format_empty_intervals(&cfg.node.local_intervals)?;
+    write_durable_roots(&cfg, false, b"previous").await;
+    {
+        let interval = 4096..limit - 4096;
+        let volumes = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match open_local_disk(&path, std::slice::from_ref(&interval), 4096, true) {
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => tokio::task::yield_now().await,
+                    result => break result,
+                }
+            }
+        })
+        .await??;
+        let v = LocalVolume::open(volumes.into_iter().next().unwrap())?;
+        let owner = v
+            .instances(Tree)
+            .find(|(id, archived)| id.replica == 7 && !archived)
+            .unwrap()
+            .0;
+        let zeros = [0; 4096];
+        for (key, _) in v.bindings(Tree, owner)? {
+            let block = v.binding(Tree, owner, key)?;
+            let start = if key == 0 { 8192 } else { 0 };
+            for offset in (start..v.block_size()).step_by(4096) {
+                block.write_at(offset, &zeros)?;
+            }
+            block.sync()?;
+        }
+    }
+    let registry = Arc::new(PaxosKvStoreRegistry::try_with_config(cfg)?);
+    load_local_groups(
+        &[LocalGroup {
+            store_id: 0,
+            group_id: 1,
+        }],
+        &registry,
+    )
+    .await?;
+    assert!(registry.damaged_group(0, 1).is_some());
+    let management = Management::start(&registry).await;
+    let source = source_member().await;
+    let join = json!({"replica_id": 8, "peer_endpoint": source.listen_addr().unwrap().to_string()});
+    let (status, body) = management
+        .request(Method::POST, "/stores/0/groups/1/join", Some(&join))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let store = registry.get_store(0).unwrap();
+    let group = store.get_group(1).unwrap();
+    assert_eq!(group.local_replica().id, 8);
+    assert_eq!(value_of(&group).await.as_deref(), Some(&b"from-the-group"[..]));
+    assert_eq!(group.local_replica().contiguous_applied(), 1);
+    let IoBackend::LocalHost(host) = registry.wal_backend.as_ref() else {
+        unreachable!()
+    };
+    assert!(host.archived(0, 1, 7)?);
+    store.shutdown(Duration::from_secs(5)).await;
+    source.shutdown(Duration::from_secs(2)).await;
+    Ok(())
+}
+
 /// Damage one B-tree page that only the newest root of the Tree holds: a
 /// page frame written after `before` was read. The previous root stays intact.
 fn damage_a_page_of_the_newest_root(config: &PaxosKvConfig, before: &[u8]) {

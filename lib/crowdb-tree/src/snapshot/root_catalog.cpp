@@ -209,8 +209,12 @@ Status read_root_catalog(const PageStore &store, uint32_t iu, std::vector<RootRe
             return status;
         }
         CommitRecord decoded;
-        if (decode_commit_record(buf, index, &decoded)) {
+        bool         unsupported = false;
+        if (decode_commit_record(buf, index, &decoded, &unsupported)) {
             records.push_back(decoded);
+        }
+        else if (unsupported) {
+            return Status::not_supported("unsupported local commit record format");
         }
     }
     if (records.empty()) {

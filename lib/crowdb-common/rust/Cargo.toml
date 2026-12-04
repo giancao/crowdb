@@ -28,8 +28,9 @@ thiserror = { workspace = true }
 xxhash-rust = { version = "0.8", features = ["xxh64"] }
 serde_ignored = "0.1"
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
+rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 crowdb-common = { path = ".", features = ["test-util"] }

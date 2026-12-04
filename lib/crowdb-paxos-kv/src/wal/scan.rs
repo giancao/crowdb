@@ -247,6 +247,12 @@ async fn scan_segment(
             return Ok(scan);
         }
         if let Some(epoch) = entry.epoch {
+            if reader.epoch().is_some_and(|stored| stored != epoch) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "seal and bound WAL segment epochs differ",
+                ));
+            }
             reader.expect_epoch(epoch);
         }
     }

@@ -54,7 +54,12 @@ impl Target {
         Ok((group, damaged))
     }
 
-    fn options(self, state: &RegistryArc, medium: Option<Arc<PageStore>>) -> Config {
+    fn options(
+        self,
+        state: &RegistryArc,
+        medium: Option<Arc<PageStore>>,
+        offline: bool,
+    ) -> Result<Config, ManagementError> {
         let path = startup::store_crowdb_tree_path(&state.config.data_root, self.sid, self.gid);
         let mut opt = startup::local_tree_options(
             &state.config,
@@ -64,8 +69,14 @@ impl Target {
             state.crowtree_store_kind,
             state.tree_runtime.clone(),
         );
-        opt.page_store = medium;
-        opt
+        opt.page_store = match (&*state.wal_backend, medium) {
+            (crowdb_paxos_kv::wal::IoBackend::LocalHost(host), None) if offline => Some(
+                host.offline_tree(self.sid, self.gid)
+                    .map_err(|e| err_json(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?,
+            ),
+            (_, medium) => medium,
+        };
+        Ok(opt)
     }
 }
 
@@ -108,7 +119,7 @@ async fn inspect(
     let membership = store.membership_guard(target.gid).lock_owned().await;
     let (group, damaged) = target.locate(&state, &store)?;
     let tree = group.as_deref().map(handle).transpose()?;
-    let options = target.options(&state, damaged.and_then(|g| g.medium));
+    let options = target.options(&state, damaged.and_then(|g| g.medium), tree.is_none())?;
     let execution = if tree.is_none() {
         Some(system_bootstrap::begin(&state)?)
     } else {
@@ -212,7 +223,7 @@ async fn select_root(
         }
     }
 
-    let options = target.options(&state, medium.clone());
+    let options = target.options(&state, medium.clone(), true)?;
     let selection = blocking(move || Crowdbtree::set_latest_local_root(&options, sequence)).await;
     if let Some(prior) = damaged {
         selection?;

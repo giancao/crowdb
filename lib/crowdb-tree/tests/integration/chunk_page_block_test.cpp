@@ -138,4 +138,37 @@ TEST(ChunkPageBlock, CacheIdentityIncludesExactChunkAndStageInsteadOfSyntheticAd
     EXPECT_NE(key, page_cache_key(PageCacheKind::Leaf, {.identity = 7, .page_block = b}));
     EXPECT_FALSE((PageBlockExclusion{.address = 0, .length = 4096}).overlaps(*a));
 }
+
+TEST(ChunkPageBlock, RelocationMatchesTheWholeAllocatedFrameAcrossStripBoundaries)
+{
+    TestPageChunkStore              test;
+    std::shared_ptr<ChunkPageBlock> pack;
+    ASSERT_TRUE(test.prepare(4097, &pack).ok());
+    pack->pack.offset = 4096;
+    PageBlockRef page;
+    page.storage       = PageBlockStorage::kChunkPack;
+    page.page_store_id = test.domain->page_store_id;
+    page.length        = pack->pack.length;
+    page.chunk         = pack;
+    page.owner         = pack;
+    ASSERT_TRUE(page.reloadable());
+
+    auto               selected = std::make_shared<ChunkStripExclusions>(test.credits.credits.reservation());
+    PageBlockExclusion exclusion{.strips = selected};
+    auto               other = pack->pack.chunk;
+    ++other.low;
+    selected->ranges.push_back({
+        .chunk = other, .range = {.offset = 4096, .length = 8192}
+    });
+    selected->ranges.push_back({
+        .chunk = pack->pack.chunk, .range = {.offset = 12288, .length = 4096}
+    });
+    EXPECT_FALSE(exclusion.overlaps(page));
+    selected->ranges.back().range = {.offset = 0, .length = 4096};
+    EXPECT_FALSE(exclusion.overlaps(page));
+    selected->ranges.back().range = {.offset = 8192, .length = 4096};
+    EXPECT_TRUE(exclusion.overlaps(page));
+    selected->ranges.back().range = {.offset = 12287, .length = 1};
+    EXPECT_TRUE(exclusion.overlaps(page));
+}
 } // namespace crowdb::tree

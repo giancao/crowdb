@@ -29,6 +29,20 @@ impl AsyncCrowdbtree {
             .await
     }
 
+    /// Run a durable checkpoint and relocate any sparse page strips observed by GC.
+    /// # Errors
+    /// Returns the same admission and completion errors as a durable checkpoint.
+    pub async fn flush_with_page_relocation_report(&self) -> Result<CheckpointReport, CtError> {
+        let future = {
+            let mut raw = std::ptr::null_mut();
+            check(unsafe {
+                sys::ct_checkpoint_report_with_options_async(self.inner.as_ptr(), 1, 1, &mut raw)
+            })?;
+            FutureGuard(raw)
+        };
+        drive_completion(future, &self.inner, poll_checkpoint).await
+    }
+
     async fn checkpoint_with(
         &self,
         start: unsafe extern "C" fn(*mut sys::ct_tree, *mut *mut sys::ct_future) -> i32,

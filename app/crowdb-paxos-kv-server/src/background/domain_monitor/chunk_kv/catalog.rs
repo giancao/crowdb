@@ -77,6 +77,27 @@ pub async fn publish_transfer(
     let catalog = load_current(control)
         .await?
         .ok_or_else(|| "range catalog is not published".to_string())?;
+    if let Some(marker) = catalog
+        .pages
+        .iter()
+        .flat_map(|page| &page.entries)
+        .find(|entry| transfer_source_matches(entry, transition))
+        .and_then(|entry| entry.transition_id)
+    {
+        let key = ChunkKvSplitKey {
+            transition_id: marker,
+        }
+        .to_path();
+        if control
+            .get(key.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?
+            .value
+            .is_some()
+        {
+            return Err("single-partition transfer cannot supersede a marked split".into());
+        }
+    }
     let desired = transfer_entry(transition);
     if publication_complete(
         &catalog.pages,
@@ -128,9 +149,6 @@ fn transfer_source_matches(entry: &ChunkKvRangeCatalogEntry, transition: &Transf
         && entry.owner_epoch == transition.source_epoch
         && entry.state == ChunkKvRangeCatalogPartitionState::Serving
         && entry.artifact == transition.artifact
-        // Lease recovery retains the complete split artifact, including its
-        // historical overlay. The old split marker is not a competing owner;
-        // the exact source assignment and expired lease fence this cutover.
         && (entry.transition_id.is_none()
             || entry.artifact.tail_overlay.is_none()
             || matches!(
@@ -142,8 +160,9 @@ fn transfer_source_matches(entry: &ChunkKvRangeCatalogEntry, transition: &Transf
 
 pub async fn publish_materialized_partition(
     control: &Group0ControlPlane,
-    partition_id: crowdb_protocol::chunk_kv::Id128,
+    expected: &ChunkKvRangeCatalogEntry,
 ) -> Result<u64, String> {
+    let partition_id = expected.partition_id;
     let catalog = load_current(control)
         .await?
         .ok_or_else(|| "range catalog is not published".to_string())?;
@@ -158,6 +177,9 @@ pub async fn publish_materialized_partition(
     };
     if current.artifact.tail_overlay.is_none() {
         return Ok(catalog.head.generation);
+    }
+    if &current != expected {
+        return Err("materialized split assignment changed before publication".into());
     }
     let transition_id = current
         .transition_id
@@ -188,25 +210,52 @@ async fn validate_materialized_split(
     {
         return Err("materialized split transition is not published".into());
     }
-    let desired = split_entries(&transition);
-    for entry in pages.iter().flat_map(|page| &page.entries) {
-        if entry.transition_id == Some(transition_id)
-            && !desired
-                .iter()
-                .any(|wanted| published_assignment_matches(entry, wanted))
-        {
-            return Err("materialized split assignment differs from its published transition".into());
+    marked_pair(pages, &transition)?;
+    Ok(())
+}
+
+pub(super) fn marked_pair<'a>(
+    pages: &'a [ChunkKvRangeCatalogPage],
+    split: &SplitTransition,
+) -> Result<(&'a ChunkKvRangeCatalogEntry, &'a ChunkKvRangeCatalogEntry), String> {
+    let mut entries = pages
+        .iter()
+        .flat_map(|page| &page.entries)
+        .filter(|entry| entry.transition_id == Some(split.transition_id));
+    // Catalog range order puts the retained parent immediately before its child.
+    match (entries.next(), entries.next(), entries.next()) {
+        (Some(parent), Some(child), None) if split.matches_marked_pair(parent, child) => Ok((parent, child)),
+        _ => Err("materialized split must retain both exact marked assignments".into()),
+    }
+}
+
+pub(super) async fn reassign_split(
+    control: &Group0ControlPlane,
+    catalog: VersionedRangeCatalog,
+    split: &SplitTransition,
+    target: &crowdb_protocol::chunk_kv::OwnerDescriptor,
+) -> Result<(), String> {
+    marked_pair(&catalog.pages, split)?;
+    let generation = catalog
+        .head
+        .generation
+        .checked_add(1)
+        .ok_or("range catalog generation overflowed")?;
+    let mut pages = catalog.pages;
+    for page in &mut pages {
+        for entry in &mut page.entries {
+            if entry.transition_id == Some(split.transition_id) {
+                entry.owner.clone_from(target);
+                entry.owner_epoch = entry
+                    .owner_epoch
+                    .checked_add(1)
+                    .ok_or("split owner epoch overflowed")?;
+                page.generation = generation;
+            }
         }
     }
-    // Once the split commit is durable, lease-excluded recovery may supersede
-    // either writer independently. Only the remaining exact split assignments
-    // own this overlay and marker; a successor assignment must stay untouched.
-    // Before that status write, both exact successors must still prove publication.
-    if transition.phase != SplitPhase::CatalogCommitted
-        && !publication_complete(pages, &desired, transition_id)?
-    {
-        return Err("materialized split must retain both uncommitted published assignments".into());
-    }
+    let (head, pages) = seal_changed_pages(catalog.head, pages, generation)?;
+    publish(control, head, pages, catalog.head_revision).await?;
     Ok(())
 }
 
@@ -323,8 +372,8 @@ fn release_materialized_split(
             page.generation = generation;
         }
     }
-    if !(1..=2).contains(&matched) || !partition_matched {
-        return Err("materialized split must match a remaining published partition".into());
+    if matched != 2 || !partition_matched {
+        return Err("materialized split must match both marked partitions".into());
     }
     let all_materialized = pages
         .iter()
@@ -345,6 +394,14 @@ fn release_materialized_split(
             }
         }
     }
+    seal_changed_pages(head, pages, generation)
+}
+
+fn seal_changed_pages(
+    head: ChunkKvRangeCatalogHead,
+    mut pages: Vec<ChunkKvRangeCatalogPage>,
+    generation: u64,
+) -> Result<(ChunkKvRangeCatalogHead, Vec<ChunkKvRangeCatalogPage>), String> {
     for page in pages.iter_mut().filter(|page| page.generation == generation) {
         page.seal().map_err(|error| error.to_string())?;
     }
@@ -526,8 +583,8 @@ fn split_entries(transition: &SplitTransition) -> Vec<ChunkKvRangeCatalogEntry> 
                 start: transition.parent_range.start.clone(),
                 end: Some(transition.split_key.clone()),
             },
-            owner: transition.parent_owner.clone(),
-            owner_epoch: transition.parent_next_epoch,
+            owner: transition.preparing_owner().clone(),
+            owner_epoch: transition.retained_writer_epoch(),
             state: ChunkKvRangeCatalogPartitionState::Serving,
             artifact: transition.retained_parent_artifact.clone(),
             transition_id: Some(transition.transition_id),
@@ -535,8 +592,8 @@ fn split_entries(transition: &SplitTransition) -> Vec<ChunkKvRangeCatalogEntry> 
         ChunkKvRangeCatalogEntry {
             partition_id: transition.child.partition_id,
             range: transition.child.range.clone(),
-            owner: transition.child.owner.clone(),
-            owner_epoch: transition.child.owner_epoch,
+            owner: transition.child_writer_owner().clone(),
+            owner_epoch: transition.child_writer_epoch(),
             state: ChunkKvRangeCatalogPartitionState::Serving,
             artifact: transition.child.artifact.clone(),
             transition_id: Some(transition.transition_id),

@@ -9,9 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use crowdb_paxos_kv::cluster::group_operations::{KvGroupOperationError, KvGroupScanItem};
 use crowdb_protocol::chunk_kv::{
-    AuthorityReleaseProof, ChunkKvRangeCatalogEntry, ChunkKvRangeCatalogPartitionState, DomainFailurePolicy,
-    DomainMonitorDescriptor, Id128, OwnerDescriptor, ServingAssignment, ServingGrant, SplitPhase,
-    SplitTransition, TransferPhase, TransferTransition,
+    AuthorityReleaseProof, ChunkKvRangeCatalogEntry, DomainMonitorDescriptor, Id128, ServingAssignment,
+    ServingGrant, SplitPhase, SplitTransition, TransferPhase, TransferTransition,
 };
 use crowdb_protocol::common::InstanceValue;
 use crowdb_protocol::key::{ChunkKvSplitKey, ChunkKvTransferKey, InstanceKey, ServingGrantKey, TextKey};
@@ -24,6 +23,7 @@ use super::{DomainMonitorDriver, DomainMonitorFuture};
 
 mod balance;
 mod catalog;
+mod dead_owner;
 mod grants;
 mod liveness;
 
@@ -60,180 +60,16 @@ impl DomainMonitorDriver for ChunkKvRangeMonitorDriver {
             if catalog::refresh_endpoints(control, descriptor).await? {
                 return Ok(());
             }
-            let live_processes = liveness::live_processes(control).await?;
-            plan_dead_owner_transfer(control, descriptor, &live_processes).await?;
+            let live_processes = liveness::live_processes(control, descriptor.max_clock_skew_ms).await?;
+            dead_owner::plan(control, descriptor, &live_processes).await?;
             advance_dead_owner_exclusion(control, descriptor, &live_processes).await?;
             balance::plan(control, descriptor).await?;
             authorize_live_source_fences(control, descriptor).await?;
-            publish_ready_transitions(control).await?;
-            grants::issue(control, descriptor).await
+            let (excluded, publication_error) = publish_ready_transitions(control).await?;
+            grants::issue(control, descriptor, excluded).await?;
+            publication_error.map_or(Ok(()), Err)
         })
     }
-}
-
-#[allow(clippy::too_many_lines)]
-async fn plan_dead_owner_transfer(
-    control: &Group0ControlPlane,
-    descriptor: &DomainMonitorDescriptor,
-    live_processes: &HashSet<u64>,
-) -> Result<(), String> {
-    if descriptor.failure_policy != DomainFailurePolicy::AutomaticSharedStorage {
-        return Ok(());
-    }
-    let Some(catalog) = catalog::load_current(control).await? else {
-        return Ok(());
-    };
-    let now_ms = wall_time_ms();
-    let instances = read_instances(control, descriptor).await?;
-    let active = read_transfers(control).await?;
-    let mut busy_owners = HashSet::new();
-    let mut transitioning_partitions = HashSet::new();
-    for (transition, _) in &active {
-        if !matches!(
-            transition.phase,
-            TransferPhase::CatalogCommitted | TransferPhase::Aborted
-        ) {
-            busy_owners.insert(transition.source.instance_id);
-            busy_owners.insert(transition.target.instance_id);
-            transitioning_partitions.insert(transition.partition_id);
-        }
-    }
-    // A split may already have durable child authority even while the old
-    // parent remains published. A competing transfer cannot infer its recovery
-    // boundary from the parent catalog entry alone.
-    //
-    // The catalog commit does not finish a split: the child still reads
-    // through its parent until the catalog clears the split's markers. Both
-    // sides keep their owner until then, and the owner's restart continues
-    // the split.
-    let marked: HashSet<_> = catalog
-        .pages
-        .iter()
-        .flat_map(|page| &page.entries)
-        .filter_map(|entry| entry.transition_id)
-        .collect();
-    for (split, _) in read_splits(control).await? {
-        match split.phase {
-            SplitPhase::Aborted => {}
-            SplitPhase::CatalogCommitted => {
-                if marked.contains(&split.transition_id) {
-                    transitioning_partitions.insert(split.parent_id);
-                    transitioning_partitions.insert(split.child.partition_id);
-                }
-            }
-            _ => {
-                transitioning_partitions.insert(split.parent_id);
-                transitioning_partitions.insert(split.child.partition_id);
-                busy_owners.insert(split.parent_owner.instance_id);
-                busy_owners.insert(split.child.owner.instance_id);
-            }
-        }
-    }
-    let healthy_before = now_ms.saturating_sub(descriptor.suspect_after_ms);
-    let dead_before = now_ms.saturating_sub(descriptor.dead_after_ms);
-    let mut targets: Vec<_> = instances
-        .values()
-        .filter(|instance| {
-            instance.last_heartbeat_ms >= healthy_before && !busy_owners.contains(&instance.instance_id)
-        })
-        .collect();
-    targets.sort_by_key(|instance| {
-        let hosted = instance
-            .extra
-            .as_ref()
-            .and_then(|extra| extra.chunk_kv.as_ref())
-            .map_or(usize::MAX, |extra| extra.hosted.len());
-        (hosted, instance.instance_id)
-    });
-    for entry in catalog.pages.iter().flat_map(|page| &page.entries) {
-        if entry.state != ChunkKvRangeCatalogPartitionState::Serving
-            || live_processes.contains(&entry.owner.instance_id)
-            || transitioning_partitions.contains(&entry.partition_id)
-            || busy_owners.contains(&entry.owner.instance_id)
-            || instances
-                .get(&entry.owner.instance_id)
-                .is_some_and(|instance| instance.last_heartbeat_ms >= dead_before)
-        {
-            continue;
-        }
-        let Some(target) = targets
-            .iter()
-            .copied()
-            .find(|target| target.instance_id != entry.owner.instance_id)
-        else {
-            return Ok(());
-        };
-        let target_epoch = entry
-            .owner_epoch
-            .checked_add(1)
-            .ok_or_else(|| "chunk-KV owner epoch overflowed".to_string())?;
-        let transition_id = transfer_id(entry, target.instance_id, target_epoch);
-        let old_grant_expires_at_ms = read_grant_expiry(control, entry).await?;
-        let activation_not_before_ms = old_grant_expires_at_ms
-            .checked_add(descriptor.max_clock_skew_ms)
-            .ok_or_else(|| "lease exclusion boundary overflowed".to_string())?;
-        if now_ms < activation_not_before_ms {
-            continue;
-        }
-        let transition = TransferTransition {
-            transition_id,
-            partition_id: entry.partition_id,
-            range: entry.range.clone(),
-            source: entry.owner.clone(),
-            source_epoch: entry.owner_epoch,
-            target: OwnerDescriptor {
-                instance_id: target.instance_id,
-                rpc_endpoint: target.rpc_endpoint.clone(),
-            },
-            target_epoch,
-            artifact: entry.artifact.clone(),
-            target_artifact: entry.artifact.clone(),
-            readiness_limits: crowdb_protocol::chunk_kv::TransferReadinessLimits {
-                max_tail_records: 65_536,
-                max_tail_bytes: 256 * 1024 * 1024,
-                max_estimated_catchup_ms: descriptor.lease_duration_ms,
-                prepare_deadline_ms: now_ms.saturating_add(descriptor.lease_duration_ms),
-                forwarding_grace_ms: descriptor.lease_duration_ms,
-            },
-            planned_at_ms: now_ms,
-            old_grant_expires_at_ms,
-            phase: TransferPhase::TargetPreparing,
-            release_proof: Some(AuthorityReleaseProof::LeaseExpired {
-                activation_not_before_ms,
-            }),
-            readiness_proof: None,
-            catchup_proof: None,
-            failure: None,
-        };
-        transition.validate().map_err(|error| error.to_string())?;
-        let path = ChunkKvTransferKey { transition_id }.to_path();
-        let encoded = serde_json::to_vec(&transition).map_err(|error| error.to_string())?;
-        match control
-            .compare_and_put(Bytes::from(path.clone()), Bytes::from(encoded), 0)
-            .await
-        {
-            Ok(_) => return Ok(()),
-            Err(KvGroupOperationError::CompareFailed { .. }) => {
-                let current = control
-                    .get(path.as_bytes())
-                    .await
-                    .map_err(|error| operation_error(&error))?;
-                let persisted: TransferTransition = serde_json::from_slice(
-                    current
-                        .value
-                        .as_deref()
-                        .ok_or_else(|| "transfer create race disappeared".to_string())?,
-                )
-                .map_err(|error| error.to_string())?;
-                if persisted == transition {
-                    return Ok(());
-                }
-                return Err("deterministic transfer identity conflicts".into());
-            }
-            Err(error) => return Err(error.to_string()),
-        }
-    }
-    Ok(())
 }
 
 async fn advance_dead_owner_exclusion(
@@ -308,31 +144,73 @@ async fn authorize_live_source_fences(
     Ok(())
 }
 
-async fn publish_ready_transitions(control: &Group0ControlPlane) -> Result<(), String> {
-    for item in control
-        .scan_all_prefix(Bytes::from(ChunkKvTransferKey::text_prefix_all()), 128)
-        .await
-        .map_err(|error| operation_error(&error))?
-    {
-        let mut transition: TransferTransition = decode_transition(&item)?;
-        if transition.phase == TransferPhase::TargetCatchingUp {
-            catalog::publish_transfer(control, &transition).await?;
-            transition.phase = TransferPhase::CatchupPublished;
-            transition.validate().map_err(|error| error.to_string())?;
-            persist_transition(control, &item, &transition).await?;
-        } else if transition.phase == TransferPhase::TargetReady {
-            catalog::publish_transfer(control, &transition).await?;
-            transition.phase = TransferPhase::CatalogCommitted;
-            transition.validate().map_err(|error| error.to_string())?;
-            persist_transition(control, &item, &transition).await?;
-        }
+type AssignmentKey = (u64, Id128, u64);
+#[derive(Default)]
+struct ReleasedAssignments {
+    transfers: HashSet<AssignmentKey>,
+    split_recoveries: HashSet<AssignmentKey>,
+    split_ids: HashSet<Id128>,
+}
+
+impl ReleasedAssignments {
+    fn contains(&self, entry: &ChunkKvRangeCatalogEntry) -> bool {
+        let key = (entry.owner.instance_id, entry.partition_id, entry.owner_epoch);
+        self.split_recoveries.contains(&key)
+            || (self.transfers.contains(&key)
+                && !entry.transition_id.is_some_and(|id| self.split_ids.contains(&id)))
     }
-    for item in control
-        .scan_all_prefix(Bytes::from(ChunkKvSplitKey::text_prefix_all()), 128)
-        .await
-        .map_err(|error| operation_error(&error))?
-    {
-        let mut transition: SplitTransition = decode_transition(&item)?;
+}
+
+async fn publish_ready_transitions(
+    control: &Group0ControlPlane,
+) -> Result<(ReleasedAssignments, Option<String>), String> {
+    let mut publication_error = None;
+    let mut excluded = ReleasedAssignments::default();
+    let splits = read_splits(control).await?;
+    let pending_parents: HashSet<_> = splits
+        .iter()
+        .filter(|(s, _)| !matches!(s.phase, SplitPhase::Aborted | SplitPhase::CatalogCommitted))
+        .map(|(s, _)| (s.parent_id, s.parent_epoch, s.parent_owner.instance_id))
+        .collect();
+    for (mut transition, item) in read_transfers(control).await? {
+        if pending_parents.contains(&(
+            transition.partition_id,
+            transition.source_epoch,
+            transition.source.instance_id,
+        )) {
+            continue;
+        }
+        if transition.release_proof.is_some() {
+            excluded.transfers.insert((
+                transition.source.instance_id,
+                transition.partition_id,
+                transition.source_epoch,
+            ));
+        }
+        let next = match transition.phase {
+            TransferPhase::TargetCatchingUp => TransferPhase::CatchupPublished,
+            TransferPhase::TargetReady => TransferPhase::CatalogCommitted,
+            _ => continue,
+        };
+        if let Err(error) = catalog::publish_transfer(control, &transition).await {
+            // A stale single-partition intent cannot block split publication
+            // or renewal of unrelated assignments in this monitor tick.
+            publication_error.get_or_insert(error);
+            continue;
+        }
+        transition.phase = next;
+        transition.validate().map_err(|error| error.to_string())?;
+        persist_transition(control, &item, &transition).await?;
+    }
+    for (mut transition, item) in splits {
+        excluded.split_ids.insert(transition.transition_id);
+        if transition.recovery_assignment.is_some() && transition.phase == SplitPhase::ParentPreparing {
+            excluded.split_recoveries.insert((
+                transition.parent_owner.instance_id,
+                transition.parent_id,
+                transition.parent_epoch,
+            ));
+        }
         if transition.phase == SplitPhase::ChildPrepared {
             let generation = catalog::publish_split(control, &transition).await?;
             transition.phase = SplitPhase::CatalogCommitted;
@@ -343,7 +221,7 @@ async fn publish_ready_transitions(control: &Group0ControlPlane) -> Result<(), S
                 transition_id_low = transition.transition_id.low,
                 parent_id_high = transition.parent_id.high,
                 parent_id_low = transition.parent_id.low,
-                parent_next_epoch = transition.parent_next_epoch,
+                parent_next_epoch = transition.retained_writer_epoch(),
                 child_id_high = transition.child.partition_id.high,
                 child_id_low = transition.child.partition_id.low,
                 catalog_generation = generation,
@@ -351,7 +229,7 @@ async fn publish_ready_transitions(control: &Group0ControlPlane) -> Result<(), S
             );
         }
     }
-    Ok(())
+    Ok((excluded, publication_error))
 }
 
 pub(super) async fn read_instances(
@@ -411,19 +289,9 @@ async fn read_grant_expiry(
     control: &Group0ControlPlane,
     entry: &ChunkKvRangeCatalogEntry,
 ) -> Result<u64, String> {
-    let path = ServingGrantKey {
-        instance_id: entry.owner.instance_id,
-    }
-    .to_path();
-    let read = control
-        .get(path.as_bytes())
-        .await
-        .map_err(|error| operation_error(&error))?;
-    let Some(bytes) = read.value else {
+    let Some(grant) = read_grant(control, entry.owner.instance_id).await? else {
         return Ok(0);
     };
-    let grant: ServingGrant = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-    grant.validate().map_err(|error| error.to_string())?;
     let assignment = ServingAssignment {
         partition_id: entry.partition_id,
         owner_epoch: entry.owner_epoch,
@@ -433,6 +301,23 @@ async fn read_grant_expiry(
     } else {
         0
     })
+}
+
+async fn read_grant(control: &Group0ControlPlane, instance_id: u64) -> Result<Option<ServingGrant>, String> {
+    let path = ServingGrantKey { instance_id }.to_path();
+    let read = control
+        .get(path.as_bytes())
+        .await
+        .map_err(|error| operation_error(&error))?;
+    let Some(bytes) = read.value else {
+        return Ok(None);
+    };
+    let grant: ServingGrant = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    grant.validate().map_err(|error| error.to_string())?;
+    if grant.instance_id != instance_id {
+        return Err("serving grant differs from its key".into());
+    }
+    Ok(Some(grant))
 }
 
 pub(super) fn transfer_id(

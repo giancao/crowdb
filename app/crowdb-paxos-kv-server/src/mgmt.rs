@@ -86,25 +86,21 @@ pub(crate) async fn resolve_store_port(state: &RegistryArc, explicit: Option<u16
 
 /// Resolve the persisted listen port for `store_id` from the group entries
 /// of `node-config.json`. Returns `None` if the store has no entry or no
-/// member endpoint names a port.
+/// local member endpoint names a port.
 ///
 /// Priority: explicit port > persisted config port > OS-assigned (port 0).
 pub async fn persisted_port_for_store(config_root: &std::path::Path, store_id: u64) -> Option<u16> {
     let config = NodeConfigStore::new(config_root).load().await.ok()?;
-    config
-        .store(store_id)?
-        .groups
-        .iter()
-        .find_map(|group| extract_port_from_members(&group.members))
-}
-
-fn extract_port_from_members(
-    members: &[crowdb_paxos_kv::cluster::group_config::PxGroupMember],
-) -> Option<u16> {
-    members
-        .iter()
-        .find_map(|m| m.endpoint.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()))
-        .filter(|&p| p > 0)
+    config.store(store_id)?.groups.iter().find_map(|group| {
+        let local = group.members.iter().find(|m| m.replica_id == group.replica_id)?;
+        local
+            .endpoint
+            .rsplit_once(':')?
+            .1
+            .parse::<u16>()
+            .ok()
+            .filter(|p| *p != 0)
+    })
 }
 
 // ── Router ────────────────────────────────────────────────

@@ -75,7 +75,7 @@ impl TestRecovery {
         persisted.cleanup_intents = vec![crowdb_protocol::chunkdb::rpc::StripCleanupIntent {
             operation_id: None,
             retired_segments: segments.clone(),
-            not_before_ms: 0,
+            not_before_ms: 1,
         }];
         persisted.modify_ts += 1;
         harness.store.put_chunk(&persisted).await.unwrap();
@@ -224,7 +224,7 @@ async fn startup_retains_retired_segment_intents_until_the_owner_returns() {
     test.persisted.cleanup_intents = vec![crowdb_protocol::chunkdb::rpc::StripCleanupIntent {
         operation_id: Some(ChunkId { high: 31, low: 41 }),
         retired_segments: test.segments.clone(),
-        not_before_ms: 0,
+        not_before_ms: 1,
     }];
     test.persisted.state = ChunkState::Sealed as i32;
     test.persisted.modify_ts += 1;

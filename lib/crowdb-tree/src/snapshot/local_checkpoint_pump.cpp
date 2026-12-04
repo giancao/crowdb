@@ -118,7 +118,7 @@ void LocalCheckpointOperation::State::pump()
             break;
         }
         if (framer && framer->complete()) {
-            image->root.segdir_crc = encoder->crc();
+            image->root.segdir_crc = framer->reference_crc();
             prepare_summaries();
         }
         else {
@@ -148,6 +148,7 @@ void LocalCheckpointOperation::State::pump()
         break;
     case Stage::SummariesWritten:
         if (framer && framer->complete()) {
+            image->root.summaries_crc = framer->reference_crc();
             begin_catalog();
         }
         else {

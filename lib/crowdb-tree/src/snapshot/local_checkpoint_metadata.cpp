@@ -46,10 +46,6 @@ void LocalCheckpointOperation::State::segment()
         return;
     }
     const auto index = position->first / kMappingSegmentSize;
-    if (index >= kMaxMappingSegments) {
-        finish(Status::invalid_argument());
-        return;
-    }
     if (previous && image->pages->frames.same_segment(previous->pages->frames, index)) {
         const auto &segments = previous->metadata->segments;
         const auto  found =
@@ -62,7 +58,9 @@ void LocalCheckpointOperation::State::segment()
             image->root.inner_count += inners;
             directory.push_back(found->first);
             image->metadata->segments.push_back(*found);
-            position = image->pages->frames.lower_bound((index + 1) * kMappingSegmentSize);
+            position = index == UINT64_MAX / kMappingSegmentSize
+                         ? image->pages->frames.end()
+                         : image->pages->frames.lower_bound((index + 1) * kMappingSegmentSize);
             stage    = Stage::Segment;
             wake();
             return;
@@ -108,7 +106,7 @@ void LocalCheckpointOperation::State::segment()
         }
     }
     reused_segments = false;
-    const MappingSegmentImageHeader header{.seg_idx    = static_cast<uint32_t>(index),
+    const MappingSegmentImageHeader header{.seg_idx    = index,
                                            .generation = image->root.snapshot_seq,
                                            .slot_count = kMappingSegmentSize,
                                            .live_count = live};
@@ -117,13 +115,14 @@ void LocalCheckpointOperation::State::segment()
                      .image_len  = static_cast<uint32_t>(segment_image_encoded_size(header.slot_count))};
     // The image is encoded at its place inside its write frame.
     const auto content = window->bytes.subspan(crowdb::protocol::kFrameHeaderBytes, segment_entry.image_len);
-    auto       status  = snapshot::encode_segment_into(header, words, content, &segment_entry.image_crc);
+    auto       status  = snapshot::encode_segment_into(header, words, content);
     if (!status.ok()) {
         finish(std::move(status));
         return;
     }
     const auto framed = snapshot::write_metadata_frame(
-        content, snapshot::metadata_frame_id(snapshot::MetadataKind::kSegment, header.seg_idx), window->bytes);
+        content, snapshot::metadata_frame_id(snapshot::MetadataKind::kSegment, header.seg_idx), window->bytes,
+        &segment_entry.image_crc);
     std::ranges::fill(window->bytes.subspan(framed, segment_bytes - framed), uint8_t{0});
     reserve(segment_bytes, Stage::SegmentReserved);
 }
@@ -183,11 +182,11 @@ void LocalCheckpointOperation::State::prepare_summaries()
         begin_catalog();
         return;
     }
-    if (count > UINT32_MAX / snapshot::kIndexSummaryRecordBytes) {
+    if (count > UINT32_MAX / snapshot::kWideIndexSummaryRecordBytes) {
         finish(Status::resource_exhausted("index summary length exceeds the root record field"));
         return;
     }
-    image->root.summaries_len = static_cast<uint32_t>(count * snapshot::kIndexSummaryRecordBytes);
+    image->root.summaries_len = static_cast<uint32_t>(count * snapshot::kWideIndexSummaryRecordBytes);
     framer.emplace(image->root.summaries_len, snapshot::metadata_frame_id(snapshot::MetadataKind::kSummaries, 0));
     summary_piece_offset = summary_piece.size();
     reserve(round_up_to_iu(snapshot::metadata_framed_bytes(image->root.summaries_len), iu), Stage::SummariesReserved);
@@ -205,16 +204,15 @@ void LocalCheckpointOperation::State::summaries_window()
 
     constexpr auto encode = +[](void *raw, uint64_t pid, IndexSummary summary) {
         auto &out = *static_cast<Output *>(raw);
-        if (out.bytes.size() - out.written < snapshot::kIndexSummaryRecordBytes) {
+        if (out.bytes.size() - out.written < snapshot::kWideIndexSummaryRecordBytes) {
             return false;
         }
         if (pid >= out.next_page_id) {
             out.invalid_pid = true;
             return false;
         }
-        // begin() bounded next_page_id to the Local mapping window.
-        snapshot::encode_index_summary(out.bytes.data() + out.written, static_cast<uint32_t>(pid), summary);
-        out.written += snapshot::kIndexSummaryRecordBytes;
+        snapshot::encode_wide_index_summary(out.bytes.data() + out.written, pid, summary);
+        out.written += snapshot::kWideIndexSummaryRecordBytes;
         return true;
     };
     // Records are encoded in place; one that straddles a frame or window
@@ -237,8 +235,6 @@ void LocalCheckpointOperation::State::summaries_window()
             if (output.written == 0) {
                 return Status::internal_error("missing index summaries");
             }
-            image->root.summaries_crc =
-                common::crc32c_update(image->root.summaries_crc, output.bytes.data(), output.written);
             if (output.bytes.data() == summary_piece.data()) {
                 summary_piece_offset = 0;
             }

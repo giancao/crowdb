@@ -9,6 +9,7 @@
 #include "page_store/chunk/chunk_protocol_operation.h"
 #include "page_store/chunk/chunk_write_queue.h"
 #include "page_store/chunk/page_chunk_store_state.h"
+#include "page_store/chunk/sparse_page_strips.h"
 #include "runtime/tree_runtime_internal.h"
 #include "snapshot/chunk_root_recovery.h"
 #include "snapshot/recovered_state.h"
@@ -225,6 +226,8 @@ struct ChunkOpen : std::enable_shared_from_this<ChunkOpen>
             finish(std::move(status));
             return;
         }
+        page_store_state->sparse_strips = detail::reserved_shared<SparsePageStrips>(
+            metadata, config.page_relocation, allocations, SparsePageStrips::now_ms());
         budget.bytes        = std::move(allocations);
         budget.cpu_progress = binding->backend_progress();
         lifetime.emplace(metadata, page_store_state->store);

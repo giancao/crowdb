@@ -84,10 +84,13 @@ LocalBlockGcResult collect_free_local_blocks(PageStore &store, ExtentLedger &led
             deleted = memory->release_page_block_page(index);
         }
         else {
-            uint64_t offset = 0;
-            if (block->file_for_offset(index * bytes, &offset, backend)) {
+            if (block->has_block(static_cast<uint32_t>(index), backend)) {
                 result.status = block->delete_block(static_cast<uint32_t>(index), backend);
                 deleted       = result.status.ok();
+                if (result.status.code() == Code::kUnavailable) {
+                    ++result.protected_blocks;
+                    result.status = Status::Ok();
+                }
             }
             if (!result.status.ok()) {
                 return result;

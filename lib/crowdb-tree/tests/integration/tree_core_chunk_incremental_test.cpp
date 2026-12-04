@@ -1,8 +1,14 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
+#include "btree/overflow_page_block.h"
+#include "btree/tree_core_checkpoint_internal.h"
 #include "common/test_chunk_segments.h"
 #include "common/test_tree_core_chunk.h"
+#include "page_store/checkpoint_page_store.h"
+#include "page_store/chunk/sparse_page_strips.h"
 #include "snapshot/chunk_root_codec.h"
+#include "snapshot/operation_wait.h"
+#include "snapshot/primary_page_block.h"
 
 #include <set>
 #include <tuple>
@@ -43,6 +49,56 @@ TEST(TreeCoreChunkIncremental, UnchangedCheckpointHasZeroWritesAndSameSequenceAf
     EXPECT_EQ(test.backend.transport->writes, writes);
     EXPECT_EQ(test.store->durable_wal_offset(), 8192U);
     EXPECT_EQ(test.store->manifest_generation(), 2U);
+}
+
+TEST(TreeCoreChunkIncremental, IdleRelocationChangesOnlyTheSelectedOverflowFrame)
+{
+    test_chunk::TestCoreChunk test;
+    ASSERT_TRUE(test.open().ok());
+    const std::string value(20000, 'v');
+    ASSERT_TRUE(test.put(1, value).ok());
+    test.store->request_wal_offset(4096);
+    ASSERT_TRUE(test.tree->flush_with_persistent().ok());
+    {
+        auto *const core        = TreeCoreAccess::get(*test.tree);
+        const auto  before      = core->capture();
+        const auto  old_primary = before->mapping.get(before->root_page_id)->primary->frame.page_block;
+        ASSERT_TRUE(old_primary->overflow);
+        ASSERT_GT(old_primary->overflow->pages.size(), 1U);
+        const auto &[pid, entry]           = *old_primary->overflow->pages.begin();
+        const auto                   &pack = entry.page_block->chunk->pack;
+        const SparsePageStrips::Strip hint{
+            .chunk      = pack.chunk,
+            .range      = {.offset = pack.offset, .length = detail::chunk_allocated_length(pack.length, pack.purpose)},
+            .created_ms = 1
+        };
+        const auto &hints = core->page_chunk_store()->sparse_strips;
+        hints->update({&hint, 1}, [](const auto &) { return false; });
+        auto options                 = checkpoint_detail::defaults(*core);
+        options.with_page_relocation = true;
+        std::shared_ptr<CheckpointOperation> operation;
+        ASSERT_TRUE(core->prepare_checkpoint(options, &operation).ok());
+        const auto status = detail::wait_snapshot_operation(operation);
+        ASSERT_TRUE(status.ok()) << status.to_string();
+        EXPECT_FALSE(hints->select(0));
+        const auto after = core->capture();
+        EXPECT_EQ(after->coverage, before->coverage);
+        EXPECT_EQ(after->root_page_id, before->root_page_id);
+        const auto new_primary = after->mapping.get(after->root_page_id)->primary->frame.page_block;
+        EXPECT_TRUE(same_chunk_page_block(old_primary->chunk, new_primary->chunk));
+        ASSERT_TRUE(new_primary->overflow);
+        ASSERT_EQ(new_primary->overflow->pages.size(), old_primary->overflow->pages.size());
+        for (const auto &[old_pid, page] : old_primary->overflow->pages) {
+            const auto found = new_primary->overflow->pages.find(old_pid);
+            ASSERT_NE(found, new_primary->overflow->pages.end());
+            EXPECT_EQ(same_chunk_page_block(page.page_block->chunk, found->second.page_block->chunk), old_pid != pid);
+        }
+        EXPECT_EQ(test.store->durable_wal_offset(), 4096U);
+        EXPECT_EQ(test.store->manifest_generation(), 2U);
+    }
+    test.tree.reset();
+    ASSERT_TRUE(test.open().ok());
+    EXPECT_EQ(test.tree->get_view("key").value().to_string(), value);
 }
 
 TEST(TreeCoreChunkIncremental, OneLeafChangeReusesOtherIndexPacksAndOldReader)

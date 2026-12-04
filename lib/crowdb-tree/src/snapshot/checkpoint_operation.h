@@ -30,7 +30,8 @@ struct CheckpointOptions
     // commits update it, while their publication capture token is still held.
     CheckpointDiagnostics *diagnostics = nullptr;
     // Select a bounded host window from the immutable view after handoff.
-    bool                             select_oldest_page = false;
+    bool                             select_oldest_page   = false;
+    bool                             with_page_relocation = false;
     CapturedWriteLimits              write;
     LocalCheckpointLimits            metadata;
     std::shared_ptr<PublicationLane> publication = nullptr;

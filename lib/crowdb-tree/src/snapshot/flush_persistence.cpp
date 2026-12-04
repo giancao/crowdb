@@ -4,6 +4,7 @@
 
 #include "btree/allocation_bound.h"
 #include "page_store/checkpoint_page_store.h"
+#include "page_store/chunk/sparse_page_strips.h"
 #include "snapshot/primary_page_block.h"
 
 #include <algorithm>
@@ -20,6 +21,13 @@ void FlushPersistence::configure(FlushBatchOptions &options)
 {
     initial_   = preparation_->core->publisher().capture();
     inherited_ = initial_->snapshot_baseline ? initial_->snapshot_baseline->pages : nullptr;
+    if (preparation_->options.with_page_relocation) {
+        const auto &store = preparation_->core->page_chunk_store();
+        if (store && store->sparse_strips) {
+            preparation_->options.write.frames.exclusion.strips =
+                store->sparse_strips->select(SparsePageStrips::now_ms());
+        }
+    }
     select_inputs();
     options.persistent       = true;
     options.persistence      = shared_from_this();
@@ -47,13 +55,29 @@ void FlushPersistence::select_inputs()
 
 bool FlushPersistence::selected(uint64_t pid, const PageKeyRange &range) const
 {
-    if (preparation_->options.write.frames.exclusion.length != 0) {
+    const auto &exclusion = preparation_->options.write.frames.exclusion;
+    if (exclusion.length != 0) {
         return true;
     }
     if (!inherited_ || !pending_leaves_) {
         return true;
     }
     const auto page = initial_->mapping.get(pid);
+    if (exclusion.strips && page) {
+        if (page->level != 0 || (page->primary && page->primary->frame.page_block &&
+                                 exclusion.affects_chunk_primary(*page->primary->frame.page_block))) {
+            return true;
+        }
+        // A failed mapping write can leave the serving page rebased onto the new
+        // frame while the durable root still references the candidate. Include
+        // its receipt in the retry even when no further page write is needed.
+        const auto durable = inherited_->frames.find(pid);
+        if (durable != inherited_->frames.end() && durable->second.page_block &&
+            (!page->primary || durable->second.page_block != page->primary->frame.page_block) &&
+            exclusion.affects_chunk_primary(*durable->second.page_block)) {
+            return true;
+        }
+    }
     if (page && page->primary && page->primary->frame.summary) {
         const auto oldest = page->primary->frame.summary->oldest_tombstone_slot;
         if (oldest != UINT64_MAX && oldest <= std::min(preparation_->core->requested_gc_floor(), initial_->coverage)) {

@@ -143,6 +143,14 @@ impl TestCleanup {
             .unwrap()
     }
 
+    async fn observe(&self, id: ChunkId) -> u64 {
+        let before = wall_ms();
+        let due = self.handler.run_due_cleanup(&id).await.unwrap().unwrap();
+        let delay = self.handler.layout_validity_ms() + self.handler.stale_write_window_ms();
+        assert!((before + delay..=wall_ms() + delay).contains(&due));
+        due
+    }
+
     /// Claims the cleanup task as a scanner would at `now_ms` and runs it.
     async fn run_task_at(&self, now_ms: u64) -> Result<(), TaskRegistryError> {
         let ready = self.tasks.scan_ready(now_ms, 16).await.unwrap();
@@ -186,14 +194,17 @@ async fn a_cleanup_intent_has_a_task_that_frees_it_when_due() {
 
     let published = test.replace_mirror(0, 1).await;
     assert_eq!(published.cleanup_intents.len(), 1);
-    let due_ms = published.cleanup_intents[0].not_before_ms;
-    let scheduled = test.task().await.expect("the intent has a cleanup task");
+    assert_eq!(published.cleanup_intents[0].not_before_ms, 0);
+    let scheduled = test.task().await.unwrap();
     assert_eq!(scheduled.state, ChunkTaskState::Pending);
-    assert_eq!(scheduled.eligible_at_ms, due_ms);
-    assert!(test.tasks.scan_ready(due_ms - 1, 16).await.unwrap().is_empty());
-
-    tokio::time::sleep(Duration::from_millis(5)).await;
-    test.run_task_at(due_ms).await.unwrap();
+    test.run_task_at(scheduled.eligible_at_ms).await.unwrap();
+    let waiting = test.task().await.unwrap();
+    assert_eq!(waiting.state, ChunkTaskState::RetryWait);
+    tokio::time::sleep(Duration::from_millis(
+        waiting.eligible_at_ms.saturating_sub(wall_ms()),
+    ))
+    .await;
+    test.run_task_at(waiting.eligible_at_ms).await.unwrap();
     let cleaned = test.handler.query_chunk(&test.chunk_id).await.unwrap();
     assert!(cleaned.cleanup_intents.is_empty());
     assert_eq!(cleaned.strips, published.strips);
@@ -203,13 +214,13 @@ async fn a_cleanup_intent_has_a_task_that_frees_it_when_due() {
 
     // The completed task is made due again; its claim generation carries on.
     let published = test.replace_mirror(1, 2).await;
-    let due_ms = published.cleanup_intents[0].not_before_ms;
+    assert_eq!(published.cleanup_intents[0].not_before_ms, 0);
     let rescheduled = test.task().await.unwrap();
     assert_eq!(rescheduled.state, ChunkTaskState::Pending);
-    assert_eq!(rescheduled.eligible_at_ms, due_ms);
     assert_eq!(rescheduled.claim_generation, completed.claim_generation);
-    tokio::time::sleep(Duration::from_millis(5)).await;
-    test.run_task_at(due_ms).await.unwrap();
+    let due_ms = test.observe(test.chunk_id).await;
+    tokio::time::sleep(Duration::from_millis(due_ms.saturating_sub(wall_ms()))).await;
+    test.run_task_at(wall_ms()).await.unwrap();
     let cleaned = test.handler.query_chunk(&test.chunk_id).await.unwrap();
     assert!(cleaned.cleanup_intents.is_empty());
     assert_eq!(test.task().await.unwrap().state, ChunkTaskState::Completed);
@@ -221,7 +232,8 @@ async fn a_cleanup_intent_has_a_task_that_frees_it_when_due() {
 async fn a_cleanup_task_run_early_waits_for_the_reuse_time() {
     let test = TestCleanup::start(Duration::from_secs(3_600)).await;
     let published = test.replace_mirror(0, 1).await;
-    let due_ms = published.cleanup_intents[0].not_before_ms;
+    assert_eq!(published.cleanup_intents[0].not_before_ms, 0);
+    let due_ms = test.observe(test.chunk_id).await;
     assert!(due_ms > wall_ms() + 3_000_000);
 
     // The claim takes the caller's clock; the handler reads the real one.
@@ -235,12 +247,17 @@ async fn a_cleanup_task_run_early_waits_for_the_reuse_time() {
         waiting.eligible_at_ms
     );
     let retained = test.handler.query_chunk(&test.chunk_id).await.unwrap();
-    assert_eq!(retained.cleanup_intents, published.cleanup_intents);
+    assert_eq!(retained.cleanup_intents[0].not_before_ms, due_ms);
+    assert_eq!(
+        retained.cleanup_intents[0].retired_segments,
+        published.cleanup_intents[0].retired_segments
+    );
 
     let second = test.replace_mirror(1, 2).await;
     assert_eq!(second.cleanup_intents.len(), 2);
-    assert!(second.cleanup_intents[1].not_before_ms >= due_ms);
-    assert_eq!(test.task().await.unwrap(), waiting);
+    assert_eq!(second.cleanup_intents[1].not_before_ms, 0);
+    assert_eq!(second.cleanup_intents[0].not_before_ms, due_ms);
+    assert!(test.task().await.unwrap().eligible_at_ms < waiting.eligible_at_ms);
 }
 
 /// An intent published while the task is running takes the task back, so the
@@ -249,7 +266,8 @@ async fn a_cleanup_task_run_early_waits_for_the_reuse_time() {
 async fn an_intent_published_while_the_task_runs_takes_the_task_back() {
     let test = TestCleanup::start(Duration::ZERO).await;
     let first = test.replace_mirror(0, 1).await;
-    let due_ms = first.cleanup_intents[0].not_before_ms;
+    assert_eq!(first.cleanup_intents[0].not_before_ms, 0);
+    let due_ms = test.task().await.unwrap().eligible_at_ms;
     let ready = test.tasks.scan_ready(due_ms, 16).await.unwrap();
     let running = test
         .manager
@@ -271,6 +289,7 @@ async fn an_intent_published_while_the_task_runs_takes_the_task_back() {
         Err(TaskRegistryError::Manager(TaskManagerError::StaleClaim))
     ));
     assert_eq!(test.task().await.unwrap(), taken_back);
+    test.observe(test.chunk_id).await;
 
     tokio::time::sleep(Duration::from_millis(5)).await;
     test.run_task_at(wall_ms()).await.unwrap();
@@ -334,10 +353,9 @@ async fn a_conversion_schedules_the_cleanup_of_the_retired_mirrors() {
         .unwrap()
         .expect("the retired mirrors have a cleanup task");
     assert_eq!(scheduled.state, ChunkTaskState::Pending);
-    assert_eq!(
-        scheduled.eligible_at_ms,
-        converted.cleanup_intents[0].not_before_ms
-    );
+    assert!(scheduled.eligible_at_ms <= wall_ms());
+    assert_eq!(converted.cleanup_intents[0].not_before_ms, 0);
+    test.observe(chunk_id).await;
 }
 
 /// A deleted chunk gives up its layout at once and its blocks at their reuse
@@ -357,21 +375,17 @@ async fn a_deleted_chunk_keeps_its_segments_until_their_reuse_time() {
     assert_eq!(deleted.modify_ts, live.modify_ts + 1);
     assert_eq!(deleted.cleanup_intents.len(), 1);
     assert_eq!(deleted.cleanup_intents[0].retired_segments, segments);
-    let due_ms = deleted.cleanup_intents[0].not_before_ms;
-    assert!(
-        (before_ms + LONG_REUSE_DELAY_MS..=after_ms + LONG_REUSE_DELAY_MS).contains(&due_ms),
-        "reusable at {due_ms}, deleted between {before_ms} and {after_ms}"
-    );
-    let scheduled = test.task().await.expect("the deleted chunk has a cleanup task");
+    assert_eq!(deleted.cleanup_intents[0].not_before_ms, 0);
+    let scheduled = test.task().await.unwrap();
+    assert!((before_ms..=after_ms).contains(&scheduled.eligible_at_ms));
     assert_eq!(scheduled.state, ChunkTaskState::Pending);
-    assert_eq!(scheduled.eligible_at_ms, due_ms);
-
-    // A task run before the reuse time frees nothing, and a repeated delete
-    // returns the same record.
-    test.run_task_at(due_ms).await.unwrap();
+    let observed = wall_ms();
+    test.run_task_at(wall_ms()).await.unwrap();
+    let armed = test.handler.query_chunk(&test.chunk_id).await.unwrap();
+    let due = armed.cleanup_intents[0].not_before_ms;
+    assert!((observed + LONG_REUSE_DELAY_MS..=wall_ms() + LONG_REUSE_DELAY_MS).contains(&due));
     assert_eq!(test.task().await.unwrap().last_error_code, WAITING_FOR_REUSE_TIME);
-    assert_eq!(test.handler.delete_chunk(&test.chunk_id).await.unwrap(), deleted);
-    assert_eq!(test.handler.query_chunk(&test.chunk_id).await.unwrap(), deleted);
+    assert_eq!(test.handler.delete_chunk(&test.chunk_id).await.unwrap(), armed);
 }
 
 /// With the reuse time behind it the cleanup task frees the deleted chunk.
@@ -380,6 +394,7 @@ async fn the_cleanup_task_frees_a_deleted_chunk() {
     let test = TestCleanup::start(Duration::ZERO).await;
     let deleted = test.handler.delete_chunk(&test.chunk_id).await.unwrap();
     assert_eq!(deleted.cleanup_intents.len(), 1);
+    test.observe(test.chunk_id).await;
     tokio::time::sleep(Duration::from_millis(5)).await;
     test.run_task_at(wall_ms()).await.unwrap();
     let freed = test.handler.query_chunk(&test.chunk_id).await.unwrap();
@@ -419,16 +434,13 @@ async fn strips_trimmed_by_a_seal_wait_for_their_reuse_time() {
     assert_eq!(mirrors(&sealed.strips[0]), mirrors(&chunk.strips[0]));
     assert_eq!(sealed.cleanup_intents.len(), 1);
     assert_eq!(sealed.cleanup_intents[0].retired_segments, trimmed);
-    let due_ms = sealed.cleanup_intents[0].not_before_ms;
-    assert!(
-        (before_ms + LONG_REUSE_DELAY_MS..=after_ms + LONG_REUSE_DELAY_MS).contains(&due_ms),
-        "reusable at {due_ms}, sealed between {before_ms} and {after_ms}"
-    );
+    assert_eq!(sealed.cleanup_intents[0].not_before_ms, 0);
+    test.observe(id).await;
     let scheduled = test
         .tasks
         .get(&id, TASK_KIND_CLEANUP_CHUNK, &id)
         .await
         .unwrap()
         .expect("the trimmed strips have a cleanup task");
-    assert_eq!(scheduled.eligible_at_ms, due_ms);
+    assert!((before_ms..=after_ms).contains(&scheduled.eligible_at_ms));
 }

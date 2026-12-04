@@ -44,9 +44,10 @@ void CapturedWriteOperation::State::begin_relocated_read(DurableCapturedFrame va
 {
     PageLoadLimits loads;
     loads.max_frame_bytes = limits.write.max_frame_bytes;
-    loads.max_blob_bytes =
-        ((durable_page_bytes(limits.write.max_frame_bytes) + limits.write.iu_size - 1) / limits.write.iu_size) *
-        limits.write.iu_size;
+    loads.max_blob_bytes  = limits.write.padded_blob_bytes(limits.write.max_frame_bytes);
+    if (limits.write.chunk_backed) {
+        loads.max_chunk_blob_bytes = loads.max_blob_bytes;
+    }
 
     OverflowPageBlock source{.page_block    = value.page_block,
                              .next          = value.next_overflow,

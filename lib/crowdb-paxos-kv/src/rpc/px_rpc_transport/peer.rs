@@ -21,7 +21,9 @@ const LISTENER_REQUEST: u16 = FBMsgType::EPeerListenerRequest.0 as u16;
 const LISTENER_RESPONSE: u16 = FBMsgType::EPeerListenerResponse.0 as u16;
 
 impl PxRpcTransport {
-    pub(crate) fn for_snapshot_join() -> Self {
+    /// Connect an unpublished replica to the peer listener advertised by a store.
+    #[must_use]
+    pub fn for_recovery() -> Self {
         Self {
             discover_peer_listener: true,
             ..Self::new()
@@ -31,7 +33,7 @@ impl PxRpcTransport {
     #[cfg(feature = "test-util")]
     #[must_use]
     pub fn with_peer_discovery_for_tests() -> Self {
-        Self::for_snapshot_join()
+        Self::for_recovery()
     }
 
     pub(crate) fn register_listener_discovery(server: &Arc<RpcServer>, port: u16) {

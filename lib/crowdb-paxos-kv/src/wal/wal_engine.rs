@@ -226,6 +226,8 @@ impl WalEngine {
         let batch_bytes = config.wal_flush_batch_bytes;
         let segment_size = config.wal_segment_size;
         let backend = match backend.as_ref() {
+            #[cfg(unix)]
+            IoBackend::LocalVolumes(set) => Arc::new(IoBackend::LocalVolumes(set.writer(group_id, &config)?)),
             IoBackend::MemBlock(device) => {
                 Arc::new(IoBackend::MemBlock(device.with_segment_size(segment_size)?))
             }
@@ -246,10 +248,6 @@ impl WalEngine {
                 }
             };
 
-            // macOS skips per-write fsync because APFS makes it prohibitively
-            // expensive. The shutdown flush (flush_all) remains durable.
-            let skip_runtime_fsync = config.wal_skip_fsync || cfg!(target_os = "macos");
-
             let active_tail = Arc::new(arc_swap::ArcSwapOption::empty());
             let (writer_tx, task) = spawn_pipeline_writer(
                 idx,
@@ -265,7 +263,7 @@ impl WalEngine {
                 flush_count.clone(),
                 records_flushed.clone(),
                 watchdog_wakeups.clone(),
-                skip_runtime_fsync,
+                config.wal_skip_fsync,
                 Arc::clone(&fsync_summary),
                 Arc::clone(&write_bandwidth),
                 pending_entries
@@ -557,6 +555,9 @@ impl WalEngine {
     }
 
     /// Set the next segment id (used after replay to resume from the highest seen).
+    pub(super) fn min_retention_ms(&self) -> u64 {
+        self.config.wal_min_retention_secs.saturating_mul(1000)
+    }
     pub fn set_next_segment_id(&self, id: u64) {
         self.next_segment_id.store(id, Ordering::Release);
     }
@@ -580,6 +581,8 @@ impl WalEngine {
     #[must_use]
     pub fn backend_label(&self) -> &'static str {
         match self.backend.as_ref() {
+            #[cfg(unix)]
+            IoBackend::LocalVolumes(_) | IoBackend::LocalHost(_) => "local-volume",
             IoBackend::File => "file",
             IoBackend::Uring(_) => "uring",
             IoBackend::MemBlock(_) => "mem",
@@ -622,6 +625,8 @@ impl WalEngine {
             IoBackend::MemBlock(dev) => Some(BlockDeviceSnapshot {
                 rmw_count: dev.rmw_count(),
             }),
+            #[cfg(unix)]
+            IoBackend::LocalVolumes(_) | IoBackend::LocalHost(_) => None,
             IoBackend::File | IoBackend::Uring(_) => None,
         }
     }

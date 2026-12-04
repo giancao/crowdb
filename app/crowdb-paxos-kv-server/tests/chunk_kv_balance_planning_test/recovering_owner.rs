@@ -42,14 +42,15 @@ async fn renewing_recovery_process_is_not_dead_when_discovery_is_stale() {
             boot_nonce: [9; 16],
         },
         expires_at_ms: now + 60_000,
-        prior_exclusion_deadline_ms: now - 1,
+        prior_exclusion_deadline_ms: 1,
         grant_sequence: 0,
         grant_expires_at_ms: 0,
         revoked: false,
     };
     lease.validate().unwrap();
-    for expiry in [now + 60_000, now - 1] {
+    for (expiry, prior) in [(now + 60_000, 1), (1, now + 60_000), (1, 1)] {
         lease.expires_at_ms = expiry;
+        lease.prior_exclusion_deadline_ms = prior;
         fixture
             .control
             .put_batch(vec![(
@@ -64,7 +65,7 @@ async fn renewing_recovery_process_is_not_dead_when_discovery_is_stale() {
             .scan_all_prefix(Bytes::from(ChunkKvTransferKey::text_prefix_all()), 16)
             .await
             .unwrap();
-        if expiry > now {
+        if expiry.max(prior) > now {
             assert!(
                 transfers.is_empty(),
                 "a live recovery boot must retain its assigned WAL"

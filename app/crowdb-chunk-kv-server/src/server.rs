@@ -424,6 +424,7 @@ impl ChunkKvService {
                 .identity
                 .process_epoch,
             capacity_bytes,
+            max_hosted_partitions: self.max_partitions as u64,
             durable_bytes,
             request_rate,
             hosted,
@@ -445,6 +446,17 @@ impl ChunkKvService {
         max_samples: usize,
     ) -> std::future::Ready<Result<ChunkKvExtra, ChunkKvError>> {
         let mut observation = self.registry_observation(capacity_bytes, request_rate);
+        let catalog = self.catalog.load_full();
+        let split_parents: HashSet<_> = catalog
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                let overlay = entry.artifact.tail_overlay.as_ref()?;
+                (overlay.source_partition_id != entry.partition_id)
+                    .then_some((overlay.source_partition_id, entry.transition_id))
+            })
+            .collect();
+
         let partitions = self.partitions.load_full();
         if max_samples >= 2 {
             self.load_sampling.launch(Arc::clone(&partitions), max_samples);
@@ -481,15 +493,15 @@ impl ChunkKvService {
                         low: snapshot.partition_id.low,
                     },
                     snapshot.ownership_epoch,
-                )) || self
-                    .catalog
-                    .load()
+                )) || catalog
                     .entry_for_partition(Id128 {
                         high: snapshot.partition_id.high,
                         low: snapshot.partition_id.low,
                     })
                     .is_some_and(|entry| {
-                        entry.artifact.tail_overlay.is_none() && partition_matches_entry(partition, entry)
+                        entry.artifact.tail_overlay.is_none()
+                            && !split_parents.contains(&(entry.partition_id, entry.transition_id))
+                            && partition_matches_entry(partition, entry)
                     }),
             });
         }
@@ -562,6 +574,9 @@ impl ChunkKvService {
     pub fn hosts_catalog_assignment(&self, entry: &ChunkKvRangeCatalogEntry) -> bool {
         self.hosted_partition(entry.partition_id)
             .is_some_and(|partition| local_partition_for_entry(&partition, entry).is_some())
+            || self
+                .staged_split_writer(entry.partition_id, entry.owner_epoch)
+                .is_some_and(|p| partition_matches_entry(&p, entry))
             || self.local_split_writer(entry).is_some()
     }
 

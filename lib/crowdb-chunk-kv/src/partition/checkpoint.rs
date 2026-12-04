@@ -53,6 +53,39 @@ impl Partition {
         }
     }
 
+    /// Finishes a bounded parent-prune pass after the child has its own durable
+    /// checkpoint. Keeps the exact source pin until the clean catalog is installed.
+    /// # Errors
+    /// Rejects stale epochs, unrelated pins, mismatched ranges and failed checkpoints.
+    pub async fn prune_split_parent(
+        &self,
+        ownership_epoch: u64,
+        transition: TransitionId,
+        end: &[u8],
+        cutover: u64,
+    ) -> Result<bool> {
+        let _maintenance = self.split_transition.lock().await;
+        self.validate_epoch(ownership_epoch)?;
+        if self.lifecycle() != PartitionLifecycle::Serving
+            || self.range.load().end.as_deref() != Some(end)
+            || self.checkpoint_pin_generation.load(Ordering::Acquire) == 0
+            || self.checkpoint_pin_transition_high.load(Ordering::Acquire) != transition.high
+            || self.checkpoint_pin_transition_low.load(Ordering::Acquire) != transition.low
+        {
+            return Err(ChunkKvError::SplitRetry(
+                "retained parent does not hold this split pin".into(),
+            ));
+        }
+        if !self.tree.prune_suffix(end, cutover).await? {
+            return Ok(false);
+        }
+        let checkpoint = self.create_checkpoint().await?;
+        if checkpoint.applied_seq < cutover {
+            return Err(ChunkKvError::ApplyStateUnknown);
+        }
+        Ok(true)
+    }
+
     pub(super) async fn create_checkpoint(&self) -> Result<Checkpoint> {
         let replay_offset = self.retry_replay_offset.load(Ordering::Acquire);
         self.journal.checkpoint().await?;
@@ -184,13 +217,35 @@ impl Partition {
             ));
         }
         self.tree.pin_generation(transition_id, generation).await?;
+        self.remember_checkpoint_pin(transition_id, generation);
+        Ok(())
+    }
+
+    /// Restores checkpoint suppression on a cold parent from its durable
+    /// split pin before the recovered handle becomes visible to serving.
+    ///
+    /// # Errors
+    /// Rejects an invalid pin or a partition that has already started serving.
+    pub fn restore_split_parent_pin(&mut self, transition_id: TransitionId, generation: u64) -> Result<()> {
+        if self.lifecycle() != PartitionLifecycle::Prepared
+            || generation == 0
+            || (transition_id.high == 0 && transition_id.low == 0)
+        {
+            return Err(ChunkKvError::InvalidRequest(
+                "invalid recovered split parent pin".into(),
+            ));
+        }
+        self.remember_checkpoint_pin(transition_id, generation);
+        Ok(())
+    }
+
+    fn remember_checkpoint_pin(&self, transition_id: TransitionId, generation: u64) {
         self.checkpoint_pin_transition_high
             .store(transition_id.high, Ordering::Relaxed);
         self.checkpoint_pin_transition_low
             .store(transition_id.low, Ordering::Relaxed);
         self.checkpoint_pin_generation
             .store(generation, Ordering::Release);
-        Ok(())
     }
 
     /// Releases this partition tree's durable generation pin after the

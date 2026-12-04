@@ -134,8 +134,33 @@ TEST(SnapshotMetadataFrame, ContentBeyondOneFrameIsCutByRawBytesAcrossEveryWindo
             ASSERT_TRUE(read_in_windows(padded, window, &reader, &decoded).ok());
             EXPECT_TRUE(reader.complete());
             EXPECT_EQ(decoded, content);
+            uint32_t expected_crc = 0;
+            for (size_t offset = 0; offset < stored.size(); offset += kMaxFrameBytes) {
+                const auto length = std::min(kMaxFrameBytes, stored.size() - offset) - kFrameFooterBytes;
+                expected_crc      = common::crc32c_update(expected_crc, stored.data() + offset, length);
+            }
+            EXPECT_EQ(writer.reference_crc(), expected_crc);
+            EXPECT_EQ(reader.reference_crc(), expected_crc);
         }
     }
+}
+
+TEST(SnapshotMetadataFrame, ValidReplacementOfAMiddleFrameChangesTheParentReference)
+{
+    const auto id           = metadata_frame_id(MetadataKind::kDirectory, 0);
+    auto       content      = pattern((2 * kMaxFramePayloadBytes) + 1);
+    uint32_t   original_crc = 0;
+    auto       stored       = test_metadata::framed(content, MetadataKind::kDirectory, 0, &original_crc);
+    content[kMaxFramePayloadBytes] ^= 1;
+    const auto replacement = test_metadata::framed(content, MetadataKind::kDirectory, 0);
+    std::copy_n(replacement.data() + kMaxFrameBytes, kMaxFrameBytes, stored.data() + kMaxFrameBytes);
+
+    MetadataFrameReader  reader(content.size(), id);
+    std::vector<uint8_t> decoded;
+    ASSERT_TRUE(read_in_windows(stored, 4096, &reader, &decoded).ok());
+    ASSERT_TRUE(reader.complete());
+    EXPECT_EQ(decoded, content);
+    EXPECT_NE(reader.reference_crc(), original_crc);
 }
 
 TEST(SnapshotMetadataFrame, ReaderRejectsDamageWrongOwnerWrongLengthAndMissingTail)

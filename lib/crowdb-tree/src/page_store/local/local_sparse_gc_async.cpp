@@ -43,8 +43,7 @@ struct SparseSelection : std::enable_shared_from_this<SparseSelection>
                 const auto index = next++;
                 ++visits;
                 result.next_block = next < end ? next : 0;
-                uint64_t offset   = 0;
-                if (!store->file_for_offset(index * bytes, &offset, backend)) {
+                if (!store->has_block(static_cast<uint32_t>(index), backend)) {
                     continue;
                 }
                 auto status = ledger->exclude_allocations(

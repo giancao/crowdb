@@ -71,6 +71,23 @@ Status append_range(const PageState &source, const PageKeyRange &range, const Pa
 }
 } // namespace
 
+Status clip_leaf_prefix(const std::shared_ptr<const PageState> &source, Slice end, const PageMaintenanceLimits &limits,
+                        PageVersion version, std::shared_ptr<const PageState> *out)
+{
+    if (!source || out == nullptr || !source->range.contains(end)) {
+        return Status::invalid_argument("prefix boundary is outside the leaf");
+    }
+    auto page   = detail::reserved_shared<PageState>(limits.metadata, limits.metadata);
+    page->range = source->range;
+    page->range.upper.emplace(end, limits.metadata);
+    set_version(page.get(), version);
+    auto status = append_range(*source, page->range, limits, page.get());
+    if (status.ok()) {
+        *out = std::move(page);
+    }
+    return status;
+}
+
 LeafSplitResult split_leaf_ranges(const LeafLayoutPlan &layout, std::span<const SplitTarget> targets,
                                   const PageMaintenanceLimits &limits)
 {

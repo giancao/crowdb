@@ -147,6 +147,12 @@ cache_max_pages = 256
 # holds more Tree space and more WAL.
 min_retained_roots = 3
 root_retention_duration_ms = 3_600_000
+# Closed page strips observed during Chunk range retirement. Zero interval disables automatic relocation.
+page_relocation_candidate_limit = 32
+page_relocation_reply_limit = 8
+page_relocation_min_age_ms = 7_200_000
+page_relocation_density_percent = 30
+page_relocation_interval_ms = 21_600_000
 # Split/merge thresholds for the physical primary record region, not logical leaf limits.
 # Split is capped by frame/format capacity. Merge=0 disables merging; merged
 # output must also fit the hysteresis target of about 75% of the split threshold.

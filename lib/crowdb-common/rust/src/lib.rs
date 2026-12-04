@@ -22,6 +22,8 @@ pub mod config;
 pub mod ec;
 pub mod ec_isal;
 pub mod hash_slot;
+#[cfg(unix)]
+pub mod local_disk;
 pub mod logging;
 pub mod metrics;
 pub mod report;

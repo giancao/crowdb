@@ -1,5 +1,6 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
+#include "rpc_chunk_sparse_strips.h"
 #include "rpc_chunk_transport_internal.h"
 
 #include <algorithm>
@@ -26,8 +27,10 @@ bool wire_ranges(std::span<const ChunkByteRange> ranges, std::vector<crowdb::chu
 } // namespace
 
 void RpcChunkTransport::submit_delete_chunk_ranges(ChunkId id, std::span<const ChunkByteRange> ranges,
-                                                   bool *chunk_deleted, ChunkTransportCompletion completion)
+                                                   ChunkRangeDeletion       result_observation,
+                                                   ChunkTransportCompletion completion)
 try {
+    auto *chunk_deleted = result_observation.chunk_deleted;
     if (chunk_deleted != nullptr) {
         *chunk_deleted = false;
     }
@@ -56,7 +59,8 @@ try {
     impl_->submit_chunkdb<FBDeleteChunkRangeResponse>(
         id, request_id, crowdb::rpc::proto::FBMsgType_EDeleteChunkRangeRequest,
         {builder.GetBufferPointer(), builder.GetSize()}, completion.allocations,
-        [owner = impl_, id, chunk_deleted, completion](Status status, RpcResult result) {
+        [owner = impl_, id, chunk_deleted, completion, candidates = result_observation.candidates,
+         cleared = std::move(wire)](Status status, RpcResult result) {
             try {
                 if (status.ok()) {
                     const auto *response = verified_response<FBDeleteChunkRangeResponse>(result.control);
@@ -65,6 +69,9 @@ try {
                     if (status.code() == Code::kNotFound) {
                         // No chunk of this identity holds anything to mark.
                         owner->forget(id);
+                        if (candidates) {
+                            observe_sparse_page_strips(*candidates, id, nullptr, {}, 0);
+                        }
                         status = Status::Ok();
                         if (chunk_deleted != nullptr) {
                             *chunk_deleted = true;
@@ -72,6 +79,9 @@ try {
                     }
                     else if (status.ok()) {
                         status = Impl::range_deletion_applied(*owner, id, response->chunk(), chunk_deleted);
+                        if (status.ok() && candidates) {
+                            observe_sparse_page_strips(*candidates, id, response->chunk(), cleared, wall_time_ms());
+                        }
                     }
                 }
                 completion.complete(std::move(status));

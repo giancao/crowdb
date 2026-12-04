@@ -208,33 +208,36 @@ impl ChunkKvStorage {
         writer_lease_ms: u64,
         mirrors: u32,
     ) -> Result<Self, StorageRuntimeError> {
-        Self::from_parts_with_root_retention_for_tests(
+        Self::from_parts_with_tuning_for_tests(
             kv,
             chunk_io,
             metadata_store_id,
             writer_lease_ms,
             mirrors,
-            1,
-            0,
+            crowdb_tree_ffi::TreeTuningOptions {
+                min_retained_roots: 1,
+                root_retention_duration_ms: 0,
+                ..Default::default()
+            },
         )
         .await
     }
 
-    /// Like `from_parts_parallel_for_tests`, with an explicit root retention policy.
+    /// Like `from_parts_parallel_for_tests`, with explicit Tree tuning.
     /// # Errors
     /// Returns native route, shared host budget, or storage initialization errors.
-    pub async fn from_parts_with_root_retention_for_tests(
+    pub async fn from_parts_with_tuning_for_tests(
         kv: Arc<crowdb_paxos_kv_client::PaxosKvClient>,
         chunk_io: crowdb_chunk_client::ChunkIoClient,
         metadata_store_id: u64,
         writer_lease_ms: u64,
         mirrors: u32,
-        min_retained_roots: u32,
-        root_retention_duration_ms: u64,
+        tuning: crowdb_tree_ffi::TreeTuningOptions,
     ) -> Result<Self, StorageRuntimeError> {
-        let mut native = crowdb_tree_ffi::Config::default();
-        native.tuning.min_retained_roots = min_retained_roots;
-        native.tuning.root_retention_duration_ms = root_retention_duration_ms;
+        let native = crowdb_tree_ffi::Config {
+            tuning,
+            ..Default::default()
+        };
         Self::from_parts_with_options(
             kv,
             chunk_io,

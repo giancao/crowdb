@@ -22,6 +22,7 @@ struct LocalRecoveryLimits
 
 struct LocalRecoveryResult
 {
+    bool                                     incomplete_history = false;
     Status                                   status;
     std::shared_ptr<ExtentLedger>            ledger;
     std::shared_ptr<LocalCheckpointRegistry> registry;

@@ -113,6 +113,12 @@ pub async fn set_journal_aside(
     group_id: u64,
     replica_id: u64,
 ) -> io::Result<Option<PathBuf>> {
+    if let IoBackend::LocalHost(host) = backend {
+        return Ok(host.archive(store_id, group_id, replica_id)?.then(|| {
+            super::startup::store_wal_root(wal_root, store_id)
+                .join(format!("group{group_id}.damaged-r{replica_id}"))
+        }));
+    }
     let store_root = super::startup::store_wal_root(wal_root, store_id);
     let journal = store_root.join(format!("group{group_id}"));
     if !backend.exists(&journal).await {
@@ -173,6 +179,9 @@ pub async fn journal_was_set_aside(
     group_id: u64,
     replica_id: u64,
 ) -> io::Result<bool> {
+    if let IoBackend::LocalHost(host) = backend {
+        return host.archived(store_id, group_id, replica_id);
+    }
     let store_root = super::startup::store_wal_root(wal_root, store_id);
     if backend.exists(store_root.join(format!("group{group_id}"))).await || !backend.exists(&store_root).await
     {

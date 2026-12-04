@@ -58,6 +58,7 @@ async fn a_paused_cleanup_rpc_allows_an_independent_write_and_replays_a_complete
     let id = retired.id.unwrap();
     test.seal(&retired).await;
     test.retire(id, 0, STRIP_BYTES).await;
+    test.handler.run_due_cleanup(&id).await.unwrap();
     let persisted = test.harness.store.get_chunk(&id).await.unwrap();
     let intent = &persisted.cleanup_intents[0];
     tokio::time::sleep(Duration::from_millis(

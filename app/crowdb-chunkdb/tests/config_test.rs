@@ -362,10 +362,10 @@ fn writer_liveness_defaults_and_keeps_a_renewal_window() {
     assert!(config.validate().is_err());
 }
 
-/// The oldest write this `ChunkDB` takes a `DiskIO` to admit is ten minutes
+/// The oldest write this `ChunkDB` takes a `DiskIO` to admit is five minutes
 /// unless the configuration names another age. Zero is rejected.
 #[test]
-fn write_request_age_defaults_to_ten_minutes_and_is_not_zero() {
+fn write_request_age_defaults_to_five_minutes_and_is_not_zero() {
     use crowdb_chunkdb::lifecycle::DEFAULT_WRITE_REQUEST_AGE_MS;
 
     let mut config = ChunkdbConfig::default();
@@ -373,7 +373,7 @@ fn write_request_age_defaults_to_ten_minutes_and_is_not_zero() {
         config.lifecycle.max_write_request_age_ms,
         DEFAULT_WRITE_REQUEST_AGE_MS
     );
-    assert_eq!(DEFAULT_WRITE_REQUEST_AGE_MS, 10 * 60 * 1_000);
+    assert_eq!(DEFAULT_WRITE_REQUEST_AGE_MS, 5 * 60 * 1_000);
     config.validate().expect("the default age validates");
 
     let named: ChunkdbConfig = toml::from_str("[lifecycle]\nmax_write_request_age_ms = 5000\n").unwrap();

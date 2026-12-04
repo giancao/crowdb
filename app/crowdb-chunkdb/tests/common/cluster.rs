@@ -40,7 +40,7 @@ use crowdb_protocol::common::{DiskId, HwStatus, NodeValue, RackValue};
 use crowdb_protocol::diskdb::rpc::{DiskGroupValue, DiskType, DiskValue, Segment};
 
 pub struct KvCluster {
-    memory_store: Arc<crowdb_paxos_kv::cluster::PxKvStore>,
+    pub(crate) memory_store: Arc<crowdb_paxos_kv::cluster::PxKvStore>,
     pub(crate) endpoint: String,
 }
 

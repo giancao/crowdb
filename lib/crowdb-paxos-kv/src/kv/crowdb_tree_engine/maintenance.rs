@@ -73,7 +73,9 @@ impl CrowdbTreeEngine {
         let pending = Arc::clone(&self.maintenance_pending);
         let attempt = begin(&pending);
         KVFuture::Pending(Box::pin(async move {
-            let report = if durable {
+            let report = if durable && tree.handle().page_relocation_due() {
+                tree.flush_with_page_relocation_report().await
+            } else if durable {
                 tree.flush_with_persistent_report().await
             } else {
                 tree.writeback_report().await

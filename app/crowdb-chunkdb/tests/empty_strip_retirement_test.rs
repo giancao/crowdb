@@ -220,14 +220,13 @@ async fn an_emptied_strip_of_a_sealed_chunk_leaves_the_layout() {
     assert_eq!(holed.acknowledged_cursor, sealed.acknowledged_cursor);
     assert_eq!(holed.cleanup_intents.len(), 1);
     assert_eq!(holed.cleanup_intents[0].retired_segments, middle);
-    let due_ms = holed.cleanup_intents[0].not_before_ms;
-    assert!((before_ms + 1..=wall_ms() + 1).contains(&due_ms));
+    assert_eq!(holed.cleanup_intents[0].not_before_ms, 0);
     let task = test
         .cleanup_task(id)
         .await
         .expect("the retired strip has a cleanup task");
     assert_eq!(task.state, ChunkTaskState::Pending);
-    assert_eq!(task.eligible_at_ms, due_ms);
+    assert!((before_ms..=wall_ms()).contains(&task.eligible_at_ms));
 
     // The retired range has no unit left to clear: repeating it changes nothing.
     assert!(!test.retire(id, STRIP_BYTES, STRIP_BYTES).await);
@@ -248,6 +247,7 @@ async fn an_emptied_strip_of_a_sealed_chunk_leaves_the_layout() {
     );
     assert!(!test.retire(id, 0, STRIP_BYTES).await);
 
+    test.run_cleanup_at(wall_ms()).await;
     tokio::time::sleep(Duration::from_millis(5)).await;
     test.run_cleanup_at(wall_ms()).await;
     let cleaned = test.handler.query_chunk(&id).await.unwrap();
@@ -285,10 +285,8 @@ async fn a_seal_retires_the_strips_emptied_while_the_chunk_was_active() {
     assert_eq!(sealed.acknowledged_cursor, active.acknowledged_cursor);
     assert_eq!(sealed.cleanup_intents.len(), 1);
     assert_eq!(sealed.cleanup_intents[0].retired_segments, first);
-    assert_eq!(
-        test.cleanup_task(id).await.unwrap().eligible_at_ms,
-        sealed.cleanup_intents[0].not_before_ms
-    );
+    assert!(test.cleanup_task(id).await.unwrap().eligible_at_ms <= wall_ms());
+    assert_eq!(sealed.cleanup_intents[0].not_before_ms, 0);
     assert_eq!(test.handler.query_chunk(&id).await.unwrap(), sealed);
 
     let written = test.written_chunk(2).await;
@@ -386,7 +384,7 @@ async fn restarted_cleanup_releases_an_active_retired_strip_only_after_its_windo
     assert!(!test.retire(id, 0, STRIP_BYTES).await);
     let retired = test.handler.query_chunk(&id).await.unwrap();
     assert_eq!(retired.cleanup_intents.len(), 1);
-    let due = retired.cleanup_intents[0].not_before_ms;
+    assert_eq!(retired.cleanup_intents[0].not_before_ms, 0);
     let fresh =
         ChunkdbHarness::start_with_reuse_delays(&test.cluster, Duration::from_millis(1), window).await;
     assert_eq!(fresh.handler.query_chunk(&id).await.unwrap(), retired);
@@ -395,8 +393,6 @@ async fn restarted_cleanup_releases_an_active_retired_strip_only_after_its_windo
         .replace(default_binding_table(STORE_ID, DATA_GROUP_ID))
         .unwrap();
     let tasks = Arc::new(TaskStore::new(test.cluster.make_crowdb_client(), bindings));
-    let ready = tasks.scan_ready(due - 1, 16).await.unwrap();
-    assert!(ready.iter().all(|task| task.kind != TASK_KIND_CLEANUP_CHUNK));
     let manager = Arc::new(TaskManager::new(Arc::clone(&tasks), 99, 30_000));
     let executor = TaskExecutor::new(
         Arc::clone(&manager),
@@ -427,10 +423,17 @@ async fn restarted_cleanup_releases_an_active_retired_strip_only_after_its_windo
         }
     };
     // Before disk ownership is discovered, preserve the exact intent and retry.
-    let pending = run_task(due).await;
+    let armed_task = run_task(wall_ms()).await;
+    let armed = fresh.handler.query_chunk(&id).await.unwrap();
+    assert!(armed.cleanup_intents[0].not_before_ms >= wall_ms().saturating_sub(500));
+    assert_eq!(
+        armed.cleanup_intents[0].retired_segments,
+        retired.cleanup_intents[0].retired_segments
+    );
+    let pending = run_task(armed_task.eligible_at_ms).await;
     assert_eq!(pending.state, ChunkTaskState::RetryWait);
     assert!(pending.last_error.contains("no disk-group mapping"));
-    assert_eq!(fresh.handler.query_chunk(&id).await.unwrap(), retired);
+    assert_eq!(fresh.handler.query_chunk(&id).await.unwrap(), armed);
     let other_sealed = fresh
         .handler
         .seal_chunk_bytes(&other.id.unwrap(), other.acknowledged_cursor)

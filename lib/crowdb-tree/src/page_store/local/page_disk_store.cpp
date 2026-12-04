@@ -159,6 +159,25 @@ Status PageDiskStore::open_mem(uint32_t iu_size, std::unique_ptr<PageDiskStore> 
     return Status::Ok();
 }
 
+Status PageDiskStore::open_local_medium(std::shared_ptr<PageStoreMedium> medium, uint32_t iu_size, uint64_t block_size,
+                                        std::unique_ptr<PageDiskStore> *out)
+{
+    if (!medium || out == nullptr || iu_size == 0 || block_size == 0 || ((block_size % iu_size) != 0)) {
+        return Status::invalid_argument();
+    }
+    std::shared_ptr<detail::AllocationAccount> allocations;
+    auto                                       status = detail::AllocationAccount::create_unbound(&allocations);
+    if (!status.ok()) {
+        return status;
+    }
+    detail::PageStoreObjectStorage storage(sizeof(PageDiskStore), alignof(PageDiskStore), allocations);
+    auto *store = ::new (storage.get()) PageDiskStore(allocations, std::move(medium), iu_size, false);
+    (void)storage.release();
+    store->block_size_ = block_size;
+    out->reset(store);
+    return Status::Ok();
+}
+
 // ── Dump utility ───────────────────────────────────────────────────
 
 Status dump_block_file(const std::string &path, uint32_t iu_size, std::string *out)

@@ -91,6 +91,10 @@ int32_t ct_bind_flush_threshold(ct_tree *tree, uint64_t threshold, void (*wake)(
 int32_t ct_flush_report_async(ct_tree *tree, ct_future **out);
 int32_t ct_writeback_async(ct_tree *tree, ct_future **out);
 int32_t ct_flush_with_persistent_report_async(ct_tree *tree, ct_future **out);
+// A nonpersistent checkpoint is writeback. Relocation requires persistence.
+int32_t ct_checkpoint_report_with_options_async(ct_tree *tree, int persistent, int with_page_relocation,
+                                                ct_future **out);
+int     ct_page_relocation_due(ct_tree *tree);
 
 // Initialize struct_size=sizeof(*out), version=1. A poll error leaves the
 // future and output unchanged. done=0 retains the future. done=1 copies the

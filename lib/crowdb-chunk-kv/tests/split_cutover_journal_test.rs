@@ -218,6 +218,7 @@ async fn recover_after_interrupt(state: TestCrashState) {
         .checkpoint(state.checkpoint.replay_offset)
         .await
         .unwrap();
+    let parent_pinned_generation = state.checkpoint.root_manifest_generation;
     let parent = Partition::recover_prepared_assignment(
         state.plan.parent_id,
         PartitionRange::default(),
@@ -262,7 +263,7 @@ async fn recover_after_interrupt(state: TestCrashState) {
         crowdb_chunk_kv::PartitionLifecycle::Prepared
     );
     let prepared = parent
-        .resume_split_child_session(state.plan, child.clone(), artifact)
+        .resume_split_child_session(state.plan, child.clone(), artifact, parent_pinned_generation)
         .await
         .unwrap();
     assert_eq!(prepared.artifact.cutover_seq, 3);

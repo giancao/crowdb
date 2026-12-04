@@ -9,3 +9,5 @@ pub mod member_routes;
 pub mod reconcile;
 pub mod restore;
 pub mod startup;
+
+mod segment_tail;

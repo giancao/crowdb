@@ -383,6 +383,38 @@ impl ChunkKvStorage {
         &self,
         entry: &ChunkKvRangeCatalogEntry,
     ) -> Result<Partition, StorageRuntimeError> {
+        self.recover_assignment(entry, None).await
+    }
+
+    /// Reopens a retained parent while the published child depends on its WAL.
+    ///
+    /// # Errors
+    /// Fails recovery if the parent marker or its durable generation pin is missing.
+    pub async fn recover_split_parent(
+        &self,
+        entry: &ChunkKvRangeCatalogEntry,
+        split_id: crowdb_protocol::chunk_kv::Id128,
+    ) -> Result<Partition, StorageRuntimeError> {
+        if entry.transition_id != Some(split_id) || entry.artifact.tail_overlay.is_some() {
+            return Err(StorageRuntimeError::Partition(
+                "split parent marker conflicts with its child".into(),
+            ));
+        }
+        self.recover_assignment(
+            entry,
+            Some(TransitionId {
+                high: split_id.high,
+                low: split_id.low,
+            }),
+        )
+        .await
+    }
+
+    async fn recover_assignment(
+        &self,
+        entry: &ChunkKvRangeCatalogEntry,
+        parent_pin: Option<TransitionId>,
+    ) -> Result<Partition, StorageRuntimeError> {
         let stream_name = entry.artifact.stream_name;
         let record = self
             .streams
@@ -409,8 +441,29 @@ impl ChunkKvStorage {
                 entry.owner_epoch
             ))
         })?;
-        let (page_store, catalog, materialized) =
-            self.open_assignment_tree(entry, record.metadata_group_id).await?;
+        let recovered = self
+            .recover_open_assignment(entry, record.metadata_group_id, stream.clone(), parent_pin)
+            .await;
+        if let Err(error) = &recovered {
+            // A failed replay never installed this writer. Release it so a
+            // retry by this same process can claim the stream again.
+            stream.release_writer().await.map_err(|release| {
+                StorageRuntimeError::Stream(format!(
+                    "{error}; could not release the failed recovery writer: {release}"
+                ))
+            })?;
+        }
+        recovered
+    }
+
+    async fn recover_open_assignment(
+        &self,
+        entry: &ChunkKvRangeCatalogEntry,
+        metadata_group_id: u64,
+        stream: ChunkStream,
+        parent_pin: Option<TransitionId>,
+    ) -> Result<Partition, StorageRuntimeError> {
+        let (page_store, catalog, materialized) = self.open_assignment_tree(entry, metadata_group_id).await?;
         // A materialized overlay is recovered like an assignment without one:
         // from the newest root and this partition's own WAL.
         if let Some(overlay) = entry.artifact.tail_overlay.as_ref().filter(|_| !materialized) {
@@ -438,7 +491,7 @@ impl ChunkKvStorage {
             Self::complete_tree_recovery(&partition, &page_store, &catalog).await?;
             return Ok(partition);
         }
-        let partition = Partition::recover_native_latest_prepared_assignment(
+        let mut partition = Partition::recover_native_latest_prepared_assignment(
             PartitionId {
                 high: entry.partition_id.high,
                 low: entry.partition_id.low,
@@ -456,6 +509,21 @@ impl ChunkKvStorage {
         )
         .await
         .map_err(|error| assignment_recovery_error(entry, &error))?;
+        if let Some(id) = parent_pin {
+            partition
+                .restore_split_parent_pin(
+                    id,
+                    root_catalog::pinned_generation(
+                        &self.kv,
+                        self.metadata_store_id,
+                        metadata_group_id,
+                        entry.artifact.tree_id,
+                        id,
+                    )
+                    .await?,
+                )
+                .map_err(|error| assignment_recovery_error(entry, &error))?;
+        }
         Self::complete_tree_recovery(&partition, &page_store, &catalog).await?;
         Ok(partition)
     }

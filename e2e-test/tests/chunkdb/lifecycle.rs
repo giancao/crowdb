@@ -70,6 +70,7 @@ async fn allocate_seal_delete_preserves_physical_placement_and_free_facts() {
         Strip::MirrorStrip(mirror) => &mirror.segments,
         Strip::EcStrip(_) => panic!("expected mirror placement"),
     };
+    let earliest_free_ms = wall_ms() + 7_000;
     let deleted = client
         .delete_chunk(DeleteChunkRequest { chunk_id: Some(id) })
         .await
@@ -82,7 +83,7 @@ async fn allocate_seal_delete_preserves_physical_placement_and_free_facts() {
     assert_eq!(&deleted.cleanup_intents[1].retired_segments, segments);
     // The running ChunkDB frees both once the reuse time has passed: the
     // layout validity and the write age of the fixture, seven seconds.
-    wait_cleaned(&client, id).await;
+    wait_cleaned(&client, id, segments, earliest_free_ms).await;
     assert_free_facts(segments).await;
     assert_free_facts(&trimmed).await;
     for disk_id in allocations
@@ -293,9 +294,18 @@ async fn verify_range_notification(client: &ChunkdbClient) {
     assert_eq!(retired.state, ChunkState::Deleted as i32);
 }
 
+fn wall_ms() -> u64 {
+    u64::try_from(std::time::UNIX_EPOCH.elapsed().unwrap().as_millis()).unwrap()
+}
+
 /// Waits until the cleanup task of the chunk has finished every cleanup
 /// intent, without a restart or another request that changes the chunk.
-async fn wait_cleaned(client: &ChunkdbClient, id: crowdb_protocol::common::ChunkId) -> Chunk {
+async fn wait_cleaned(
+    client: &ChunkdbClient,
+    id: crowdb_protocol::common::ChunkId,
+    deleted: &[crowdb_protocol::diskdb::rpc::Segment],
+    earliest_free_ms: u64,
+) -> Chunk {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let chunk = client
@@ -304,6 +314,15 @@ async fn wait_cleaned(client: &ChunkdbClient, id: crowdb_protocol::common::Chunk
             .unwrap()
             .chunk
             .unwrap();
+        if let Some(intent) = chunk
+            .cleanup_intents
+            .iter()
+            .find(|i| i.retired_segments == deleted)
+        {
+            assert!(intent.not_before_ms == 0 || intent.not_before_ms >= earliest_free_ms);
+        } else {
+            assert!(wall_ms() >= earliest_free_ms, "deletion intent retired early");
+        }
         if chunk.cleanup_intents.is_empty() {
             return chunk;
         }

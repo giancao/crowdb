@@ -15,6 +15,10 @@ pub struct Cli {
     #[arg(long)]
     pub config: std::path::PathBuf,
 
+    /// Format the configured zero-filled local intervals, then exit.
+    #[arg(long)]
+    pub format_local_volumes: bool,
+
     /// Enable console logging (stdout) in addition to file logging.
     #[arg(short = 'l', long)]
     pub log: bool,

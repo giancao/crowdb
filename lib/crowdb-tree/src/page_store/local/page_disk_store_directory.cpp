@@ -300,11 +300,15 @@ Status PageDiskStore::delete_block(uint32_t block_idx)
 
 Status PageDiskStore::delete_block(uint32_t block_idx, const std::shared_ptr<AllocationBudget> &budget)
 try {
+    if (history_read_only_.load()) {
+        return Status::corruption("incomplete local Tree history is protected");
+    }
     if (!detail::valid_block_budget(*this, budget)) {
         return Status::invalid_argument("backend allocation budget belongs to another store");
     }
     if (!blocks_) {
-        return Status::invalid_argument("delete_block requires an array of blocks");
+        return medium_ && block_size_ != 0 ? medium_->release_block(block_idx)
+                                           : Status::invalid_argument("delete_block requires an array of blocks");
     }
     return blocks_->erase(block_idx, block_path(block_idx, budget).c_str(), budget);
 }
@@ -403,6 +407,9 @@ std::optional<uint32_t> PageDiskStore::next_file_index(uint64_t                 
 {
     uint32_t                    index = 0;
     std::shared_ptr<FileMedium> file;
+    if (!blocks_ && medium_ && block_size_ != 0) {
+        return medium_->next_block(first);
+    }
     if (blocks_ && blocks_->next(&first, &index, &file, budget)) {
         return index;
     }

@@ -994,6 +994,17 @@ ct_status ct_materialize_ownership(ct_tree *t, uint64_t *bytes_written, int32_t 
     return to_status(status);
 }
 
+ct_status ct_prune_suffix(ct_tree *t, const uint8_t *end, size_t length, uint64_t cutover, int32_t *complete)
+{
+    if (t == nullptr || (end == nullptr && length != 0) || complete == nullptr) {
+        return static_cast<ct_status>(Code::kInvalidArgument);
+    }
+    bool done   = false;
+    auto status = t->tree->prune_suffix(Slice(end, length), cutover, &done);
+    *complete   = done ? 1 : 0;
+    return to_status(status);
+}
+
 uint64_t ct_last_applied_slot(const ct_tree *t)
 {
     return t == nullptr ? 0 : t->tree->last_applied_slot();

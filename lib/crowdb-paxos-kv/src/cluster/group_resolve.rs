@@ -19,12 +19,15 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::cluster::group::PxGroup;
+
+mod segment_recovery;
 use crate::paxos::resolve::{
     decide_slot, PxResolveAnswer, PxResolveQueryReply, PxSlotAnswer, PxSlotReply, PxSlotVerdict,
     MAX_RESOLVE_QUERY_SLOTS,
 };
 use crate::paxos::roles::{PxLogEntry, PxProposalNumber, SlotIndex};
 use crate::paxos::PxNodeId;
+pub use segment_recovery::SegmentRecoveryWindow;
 
 /// Payload bytes of fetched entries that may wait for the apply loop. A
 /// round fetches no more once this much is staged.
@@ -236,7 +239,7 @@ impl PxGroup {
         }
         let local = self.local_resolve_reply(start, end).await;
         let asked = self
-            .resolve_ask(start, end, decided_through, settle_at_quorum, local)
+            .resolve_ask(start, end, decided_through, settle_at_quorum, Some(local))
             .await;
 
         let mut buffer = Vec::new();
@@ -305,17 +308,32 @@ impl PxGroup {
         end: SlotIndex,
         decided_through: SlotIndex,
         settle_at_quorum: bool,
-        local: PxResolveQueryReply,
+        local: Option<PxResolveQueryReply>,
     ) -> Asked {
         let replica = &self.local_replica;
         let epoch = self.membership_epoch();
         // What is known to be decided is read before any member is asked.
+        let trust_local = local.is_some();
         let mut asked = Asked {
             quorum: self.quorum(),
-            decided_through: decided_through.max(replica.known_commit_slot()),
-            noted: replica.gap_slots.lock().range(start..=end).copied().collect(),
-            local,
-            local_voting: replica.voting,
+            decided_through: if trust_local {
+                decided_through.max(replica.known_commit_slot())
+            } else {
+                decided_through
+            },
+            noted: if trust_local {
+                replica.gap_slots.lock().range(start..=end).copied().collect()
+            } else {
+                BTreeSet::new()
+            },
+            local: local.unwrap_or(PxResolveQueryReply {
+                contiguous_applied: 0,
+                trim_slot: SlotIndex::MAX,
+                highest_accepted_slot: 0,
+                slots: Vec::new(),
+                journal_bytes: 0,
+            }),
+            local_voting: trust_local && replica.voting,
             replies: Vec::new(),
         };
         let mut queries: FuturesUnordered<_> = self
@@ -385,7 +403,7 @@ impl PxGroup {
             .map(|(entry, _)| (entry.slot, entry))
             .collect();
         // Applied here: every slot was decided before the members are asked.
-        let asked = self.resolve_ask(start, end, end, false, local).await;
+        let asked = self.resolve_ask(start, end, end, false, Some(local)).await;
         let mut buffer = Vec::new();
         let mut entries = BTreeMap::new();
         let mut wanted: Vec<(SlotIndex, PxProposalNumber)> = Vec::new();

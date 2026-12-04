@@ -121,8 +121,36 @@ pub async fn run_gc_with_watermark(wal: &WalEngine, gc_slot: u64) -> io::Result<
         })
         .collect();
 
-    // Check min_retention.
-    // For V1, skip retention check (it requires file mtime which SimDisk doesn't have).
+    #[cfg(unix)]
+    if let super::IoBackend::LocalVolumes(set) = backend.as_ref() {
+        use super::local_volume::GcRelease;
+        // Removing the durable binding is the commit. Busy readers keep their
+        // own segment; other eligible segments can still be returned to the pool.
+        let now = super::record::write_time_debug_ms();
+        let mut retired = vec![Vec::new(); disk_paths.len()];
+        let mut failure = None;
+        for (id, disk, _) in eligible {
+            match super::block_backend::blocking_io(|| {
+                set.release_for_gc(&disk_paths[disk], id, now, wal.min_retention_ms())
+            }) {
+                Ok(GcRelease::Busy) => continue,
+                Ok(GcRelease::Released) => unlinked += 1,
+                Ok(GcRelease::Absent) => {}
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            }
+            wal.index().remove_segment(disk, id);
+            retired[disk].push(id);
+        }
+        for (disk, ids) in retired.into_iter().enumerate() {
+            if !ids.is_empty() {
+                wal.notify_unlinked(disk, ids);
+            }
+        }
+        return failure.map_or(Ok(unlinked), Err);
+    }
 
     // Record the removal in each disk's segment metadata before any file
     // goes away: a sealed segment whose file is missing without that record

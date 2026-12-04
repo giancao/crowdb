@@ -21,6 +21,7 @@ namespace crowdb::tree
 {
 class AllocationBudget;
 class ChunkPhysicalRegistry;
+class SparsePageStrips;
 } // namespace crowdb::tree
 
 namespace crowdb::tree::detail
@@ -73,6 +74,12 @@ struct ChunkAllocationIdentity
     uint64_t owner_epoch    = 0;
     uint64_t created_ms     = 0;
     uint64_t physical_bytes = 0;
+};
+
+struct ChunkRangeDeletion
+{
+    bool             *chunk_deleted = nullptr;
+    SparsePageStrips *candidates    = nullptr;
 };
 
 struct ChunkLayout
@@ -288,10 +295,10 @@ class ChunkTransport
         return Status::not_supported();
     }
 
-    virtual void submit_delete_chunk_ranges(ChunkId id, std::span<const ChunkByteRange> ranges, bool *chunk_deleted,
-                                            ChunkTransportCompletion completion)
+    virtual void submit_delete_chunk_ranges(ChunkId id, std::span<const ChunkByteRange> ranges,
+                                            ChunkRangeDeletion result, ChunkTransportCompletion completion)
     {
-        completion.complete(delete_chunk_ranges(id, ranges, chunk_deleted));
+        completion.complete(delete_chunk_ranges(id, ranges, result.chunk_deleted));
     }
 
   private:

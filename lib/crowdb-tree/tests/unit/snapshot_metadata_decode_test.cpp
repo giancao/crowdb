@@ -21,11 +21,6 @@ void put_u32(std::span<uint8_t> bytes, size_t offset, uint32_t value)
     }
 }
 
-void header_crc(std::span<uint8_t> bytes, size_t offset)
-{
-    put_u32(bytes, offset, common::crc32c(bytes.data(), offset));
-}
-
 std::vector<uint8_t> segment(std::vector<uint64_t> words, uint32_t live)
 {
     std::vector<uint8_t> output;
@@ -36,8 +31,8 @@ std::vector<uint8_t> segment(std::vector<uint64_t> words, uint32_t live)
 }
 
 const std::vector<DirEntry> kEntries{
-    {.seg_idx = 1, .generation = 2, .image_addr = 8192,  .image_len = 8228, .image_crc = 42 },
-    {.seg_idx = 7, .generation = 5, .image_addr = 20480, .image_len = 8228, .image_crc = 123}
+    {.seg_idx = 1, .generation = 2, .image_addr = 8192,  .image_len = 8224, .image_crc = 42 },
+    {.seg_idx = 7, .generation = 5, .image_addr = 20480, .image_len = 8224, .image_crc = 123}
 };
 
 std::vector<uint8_t> directory(const std::vector<DirEntry> &entries = kEntries)
@@ -75,8 +70,7 @@ TEST(SnapshotMetadataDecode, SegmentMatchesLocalFormatAndIgnoresIuPadding)
         EXPECT_EQ(header.generation, 7U);
         EXPECT_EQ(header.slot_count, expected.size());
         EXPECT_EQ(header.live_count, 2U);
-        EXPECT_EQ(header.format_version, 1U);
-        EXPECT_EQ(header.body_crc, common::crc32c(input.data() + 32, expected.size() * sizeof(uint64_t)));
+        EXPECT_EQ(header.format_version, 3U);
     }
     MappingSegmentImageHeader header;
     EXPECT_TRUE(decode_segment_into(segment({}, 0), &header, {}).ok());
@@ -97,31 +91,21 @@ TEST(SnapshotMetadataDecode, SegmentTruncationAndOutputCapacityAreCheckedWithout
     EXPECT_EQ(decode_segment_into(input, nullptr, words).code(), Code::kInvalidArgument);
 }
 
-TEST(SnapshotMetadataDecode, SegmentRejectsMagicCrcVersionFlagsCountsAndIllegalWords)
+TEST(SnapshotMetadataDecode, SegmentRejectsMagicVersionFlagsCountsAndIllegalWords)
 {
     const auto                valid = segment({slot_word::pack_unloaded(1, 1)}, 1);
     std::array<uint64_t, 1>   words{42};
     MappingSegmentImageHeader header{.seg_idx = 99};
-    for (const size_t offset : {0U, 28U, 32U, 40U}) {
-        auto input = valid;
-        input[offset] ^= 1;
-        EXPECT_EQ(decode_segment_into(input, &header, words).code(), Code::kCorruption);
-    }
-    for (const auto [offset, value] : std::array<std::pair<size_t, uint32_t>, 6>{
-             {{4, 3}, {4, 0x10002}, {4, 0x10001}, {20, UINT32_MAX}, {24, 0}, {24, 2}}
+    for (const auto [offset, value] : std::array<std::pair<size_t, uint32_t>, 7>{
+             {{0, 0}, {4, 1}, {4, 2}, {4, 0x10003}, {24, UINT32_MAX}, {28, 0}, {28, 2}}
     }) {
         auto input = valid;
         put_u32(input, offset, value);
-        header_crc(input, 28);
         EXPECT_EQ(decode_segment_into(input, &header, words).code(), Code::kCorruption);
     }
     for (const uint64_t word : {uint64_t{4}, uint64_t{6}, uint64_t{8}, slot_word::pack_unloaded(1, 0), uint64_t{2}}) {
         EXPECT_EQ(decode_segment_into(segment({word}, 1), &header, words).code(), Code::kCorruption);
     }
-    auto legacy_ref = segment({(uint64_t{1} << 24) | uint64_t{10}}, 1);
-    put_u32(legacy_ref, 4, 1);
-    header_crc(legacy_ref, 28);
-    EXPECT_EQ(decode_segment_into(legacy_ref, &header, words).code(), Code::kCorruption);
     EXPECT_EQ(header.seg_idx, 99U);
     EXPECT_EQ(words[0], 42U);
 }
@@ -132,7 +116,7 @@ TEST(SnapshotMetadataDecode, DirectoryRoundTripsEveryWindowSizeIncludingEmptyDir
         const auto input = directory(entries);
         const auto bytes = static_cast<uint32_t>(input.size());
         uint32_t   count = UINT32_MAX;
-        ASSERT_TRUE(directory_entry_count(std::span(input).first(16), bytes, &count).ok());
+        ASSERT_TRUE(directory_entry_count(std::span(input).first(12), bytes, &count).ok());
         ASSERT_EQ(count, entries.size());
         for (size_t window = 1; window <= input.size() + 1; ++window) {
             std::vector<DirEntry> output(entries.size());
@@ -144,7 +128,6 @@ TEST(SnapshotMetadataDecode, DirectoryRoundTripsEveryWindowSizeIncludingEmptyDir
             ASSERT_TRUE(decoder.complete());
             EXPECT_TRUE(decoder.finish().ok());
             EXPECT_TRUE(decoder.next({}).ok());
-            EXPECT_EQ(decoder.crc(), common::crc32c(input.data(), input.size()));
             expect_entries(output, entries);
         }
     }
@@ -168,15 +151,14 @@ TEST(SnapshotMetadataDecode, DirectoryHeaderValidatesFlagsCountsAndExactLength)
     const auto valid = directory();
     const auto bytes = static_cast<uint32_t>(valid.size());
     uint32_t   count = 99;
-    for (size_t length = 0; length < 16; ++length) {
+    for (size_t length = 0; length < 12; ++length) {
         EXPECT_EQ(directory_entry_count(std::span(valid).first(length), bytes, &count).code(), Code::kCorruption);
     }
     for (const auto [offset, value] : std::array<std::pair<size_t, uint32_t>, 6>{
-             {{0, 0}, {4, 2}, {4, 0x10001}, {8, UINT32_MAX}, {8, 1}}
+             {{0, 0}, {4, 1}, {4, 2}, {4, 0x10003}, {8, UINT32_MAX}, {8, 1}}
     }) {
         auto input = valid;
         put_u32(input, offset, value);
-        header_crc(input, 12);
         EXPECT_EQ(directory_entry_count(input, bytes, &count).code(), Code::kCorruption);
         std::array<DirEntry, 2> output{};
         DirectoryDecoder        decoder(output, bytes);
@@ -211,25 +193,6 @@ TEST(SnapshotMetadataDecode, DirectoryRejectsTruncatedOversizedInputAndInsuffici
     for (const uint32_t bytes : {0U, 19U, 21U, UINT32_MAX}) {
         EXPECT_EQ(DirectoryDecoder(output, bytes).finish().code(), Code::kCorruption);
     }
-}
-
-TEST(SnapshotMetadataDecode, DirectoryRejectsHeaderBodyTrailerCrcAndReservedEntryBits)
-{
-    const auto valid = directory();
-    for (const size_t offset : {12U, 16U, 80U}) {
-        auto input = valid;
-        input[offset] ^= 1;
-        std::array<DirEntry, 2> output{};
-        DirectoryDecoder        decoder(output, static_cast<uint32_t>(input.size()));
-        EXPECT_EQ(decoder.next(input).code(), Code::kCorruption);
-        EXPECT_EQ(decoder.finish().code(), Code::kCorruption);
-    }
-    auto input = valid;
-    input[20]  = 1;
-    put_u32(input, input.size() - 4, common::crc32c(input.data() + 16, input.size() - 20));
-    std::array<DirEntry, 2> output{};
-    DirectoryDecoder        decoder(output, static_cast<uint32_t>(input.size()));
-    EXPECT_EQ(decoder.next(input).code(), Code::kCorruption);
 }
 
 TEST(SnapshotMetadataDecode, CommitRecordDecoderChecksFrameMagicFormatAndCatalogLengthWithoutChangingFailedOutput)
@@ -290,13 +253,13 @@ TEST(SnapshotMetadataDecode, RootRecordRoundTripsEveryField)
         .commit_time_ms    = 1'700'000'000'123,
         .segment_slots     = 1024,
         .segdir_addr       = 8192,
-        .segdir_len        = 84,
+        .segdir_len        = 76,
         .segdir_crc        = 42,
         .leaf_count        = 4,
         .inner_count       = 1,
         .root_summary      = IndexSummary{.live_kv = 4, .live_key_bytes = 6, .live_value_bytes = 42, .exact = true},
         .summaries_addr    = 12288,
-        .summaries_len     = 32,
+        .summaries_len     = 40,
         .summaries_crc     = 77
     };
     std::array<uint8_t, kRootRecordBytes> bytes{};
@@ -310,13 +273,13 @@ TEST(SnapshotMetadataDecode, RootRecordRoundTripsEveryField)
     EXPECT_EQ(output.commit_time_ms, 1'700'000'000'123U);
     EXPECT_EQ(output.segment_slots, 1024U);
     EXPECT_EQ(output.segdir_addr, 8192U);
-    EXPECT_EQ(output.segdir_len, 84U);
+    EXPECT_EQ(output.segdir_len, 76U);
     EXPECT_EQ(output.segdir_crc, 42U);
     EXPECT_EQ(output.leaf_count, 4U);
     EXPECT_EQ(output.inner_count, 1U);
     EXPECT_EQ(output.root_summary, root.root_summary);
     EXPECT_EQ(output.summaries_addr, 12288U);
-    EXPECT_EQ(output.summaries_len, 32U);
+    EXPECT_EQ(output.summaries_len, 40U);
     EXPECT_EQ(output.summaries_crc, 77U);
     auto absent         = root;
     absent.root_summary = std::nullopt;

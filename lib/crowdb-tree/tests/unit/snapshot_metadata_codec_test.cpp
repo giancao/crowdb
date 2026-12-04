@@ -17,13 +17,10 @@ TEST(SnapshotMetadataCodec, SegmentMatchesLocalFormatWithoutTouchingPadding)
         const MappingSegmentImageHeader header{.seg_idx = 4, .generation = 9, .slot_count = 4, .live_count = 1};
         const std::vector<uint64_t>     words{slot_word::kEmpty, word, 0, 0};
         std::vector<uint8_t>            expected;
-        uint32_t                        expected_crc = 0;
-        encode_segment_image(header, words, &expected, &expected_crc);
+        encode_segment_image(header, words, &expected);
         std::vector<uint8_t> output(expected.size() + 11, 0xAA);
-        uint32_t             crc = 0;
-        ASSERT_TRUE(encode_segment_into(header, words, output, &crc).ok());
+        ASSERT_TRUE(encode_segment_into(header, words, output).ok());
         EXPECT_TRUE(std::equal(expected.begin(), expected.end(), output.begin()));
-        EXPECT_EQ(crc, expected_crc);
         EXPECT_EQ(output.back(), 0xAA);
     }
 }
@@ -33,21 +30,19 @@ TEST(SnapshotMetadataCodec, RejectsInvalidSegmentAndInsufficientOutput)
     MappingSegmentImageHeader header{.slot_count = 1, .live_count = 1};
     std::vector<uint64_t>     words{slot_word::pack_unloaded(1, 1)};
     std::vector<uint8_t>      output(segment_image_encoded_size(1) - 1);
-    uint32_t                  crc = 0;
-    EXPECT_EQ(encode_segment_into(header, words, output, &crc).code(), Code::kInvalidArgument);
+    EXPECT_EQ(encode_segment_into(header, words, output).code(), Code::kInvalidArgument);
     output.resize(output.size() + 1);
     header.live_count = 2;
-    EXPECT_EQ(encode_segment_into(header, words, output, &crc).code(), Code::kInvalidArgument);
+    EXPECT_EQ(encode_segment_into(header, words, output).code(), Code::kInvalidArgument);
     header.live_count = 1;
-    EXPECT_EQ(encode_segment_into(header, {}, output, &crc).code(), Code::kInvalidArgument);
-    EXPECT_EQ(encode_segment_into(header, words, output, nullptr).code(), Code::kInvalidArgument);
+    EXPECT_EQ(encode_segment_into(header, {}, output).code(), Code::kInvalidArgument);
 }
 
 TEST(SnapshotMetadataCodec, DirectoryMatchesExistingEncodingAcrossEveryPartialPiece)
 {
     const std::vector<DirEntry> entries{
-        {.seg_idx = 0, .generation = 2, .image_addr = 8192,  .image_len = 8228, .image_crc = 42 },
-        {.seg_idx = 7, .generation = 5, .image_addr = 20480, .image_len = 8228, .image_crc = 123}
+        {.seg_idx = 0, .generation = 2, .image_addr = 8192,  .image_len = 8224, .image_crc = 42 },
+        {.seg_idx = 7, .generation = 5, .image_addr = 20480, .image_len = 8224, .image_crc = 123}
     };
     for (const auto count : {size_t{0}, entries.size()}) {
         const std::vector<DirEntry> input(entries.begin(), entries.begin() + static_cast<ptrdiff_t>(count));
@@ -68,7 +63,6 @@ TEST(SnapshotMetadataCodec, DirectoryMatchesExistingEncodingAcrossEveryPartialPi
                 }
             }
             EXPECT_EQ(output, expected);
-            EXPECT_EQ(encoder.crc(), common::crc32c(expected.data(), expected.size()));
             size_t written = 1;
             ASSERT_TRUE(encoder.next(piece, &written).ok());
             EXPECT_EQ(written, 0U);
@@ -127,8 +121,8 @@ TEST(SnapshotMetadataCodec, RootCatalogListsRootsBehindTheCommitRecord)
         ASSERT_TRUE(encode_commit_record_into(record, slot).ok());
         ASSERT_TRUE(store.write_at(commit_record_slot(sequence) * 4096, slot.data(), slot.size()).ok());
     };
-    const RootRecord first{.snapshot_seq = 1, .last_applied_slot = 10, .commit_time_ms = 1000, .segdir_len = 20};
-    const RootRecord second{.snapshot_seq = 2, .last_applied_slot = 20, .commit_time_ms = 2000, .segdir_len = 20};
+    const RootRecord first{.snapshot_seq = 1, .last_applied_slot = 10, .commit_time_ms = 1000, .segdir_len = 12};
+    const RootRecord second{.snapshot_seq = 2, .last_applied_slot = 20, .commit_time_ms = 2000, .segdir_len = 12};
     commit(1, 8192, {first});
     commit(2, 12288, {first, second});
     CommitRecord record;

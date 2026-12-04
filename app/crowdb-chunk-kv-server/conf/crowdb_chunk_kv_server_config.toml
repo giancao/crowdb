@@ -31,8 +31,8 @@ max_split_catchup_lag_records = 1_024
 shutdown_drain_timeout_ms = 30_000
 # How long this server lets the writes of a writer that lost its authority age
 # out before it takes over. Must not be less than max_write_request_age_ms of
-# any DiskIO in the cluster; thirty seconds is the most either may name.
-max_write_request_age_ms = 30_000
+# any DiskIO in the cluster; sixty seconds is the most either may name.
+max_write_request_age_ms = 60_000
 
 [storage]
 # Paxos KV store containing the range catalog and durable root metadata.
@@ -291,6 +291,12 @@ cache_max_pages = 256
 # history back. Retained roots keep their Tree chunks allocated.
 min_retained_roots = 3
 root_retention_duration_ms = 3_600_000
+# Closed page strips observed during Chunk range retirement. Zero interval disables automatic relocation.
+page_relocation_candidate_limit = 32
+page_relocation_reply_limit = 8
+page_relocation_min_age_ms = 7_200_000
+page_relocation_density_percent = 30
+page_relocation_interval_ms = 21_600_000
 # Split/merge thresholds for the physical primary record region, not logical leaf limits.
 # Split is capped by frame/format capacity. Merge=0 disables merging; merged
 # output must also fit the hysteresis target of about 75% of the split threshold.

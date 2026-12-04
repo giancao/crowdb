@@ -173,7 +173,17 @@ impl TransitionProcessor {
                 .release_split_generation_pin(machine.transition())
                 .await?;
         }
-        if machine.transition().parent_owner.instance_id != self.instance_id {
+        if machine.transition().recovery_assignment.is_some()
+            && matches!(
+                machine.transition().phase,
+                SplitPhase::ParentPreparing | SplitPhase::ChildPrepared
+            )
+        {
+            self.executor
+                .release_excluded_split_writers(machine.transition())
+                .await?;
+        }
+        if machine.transition().preparing_owner().instance_id != self.instance_id {
             return Ok(());
         }
         if machine.transition().phase == SplitPhase::Planned {
@@ -192,6 +202,11 @@ impl TransitionProcessor {
                 .ok_or_else(|| {
                     MonitorError::PlanFailed("split transition disappeared during preparation".into())
                 })?;
+            if latest.recovery_assignment != machine.transition().recovery_assignment {
+                return Err(MonitorError::PlanFailed(
+                    "split recovery owner changed during preparation".into(),
+                ));
+            }
             if latest.handoff_proof.is_some() {
                 machine = SplitStateMachine::restore(latest)?;
                 revision = latest_revision;

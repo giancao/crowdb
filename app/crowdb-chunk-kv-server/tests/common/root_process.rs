@@ -76,6 +76,13 @@ pub fn now() -> u64 {
         .try_into()
         .unwrap()
 }
+fn past_exclusion_boundary() -> u64 {
+    now()
+        - crowdb_protocol::timing::MAX_WRITE_CLOCK_SKEW_MS
+        - crowdb_protocol::timing::write_request_age_ms()
+        - 1
+}
+
 pub async fn process(kv: &Arc<PaxosKvClient>, instance: u64) -> Arc<StreamProcessAuthority> {
     let now = now();
     let lease = StreamProcessLeaseClient::new(kv.clone())
@@ -91,7 +98,7 @@ pub async fn process(kv: &Arc<PaxosKvClient>, instance: u64) -> Arc<StreamProces
 pub async fn expire(kv: &Arc<PaxosKvClient>, process: &StreamProcessAuthority) {
     process.fence();
     let mut lease = process.status(Instant::now()).lease;
-    lease.expires_at_ms = now() - 60_000;
+    lease.expires_at_ms = past_exclusion_boundary();
     let key = StreamProcessLeaseKey {
         purpose: StreamPurpose::Wal,
         instance_id: lease.identity.instance_id,
@@ -161,7 +168,7 @@ pub async fn age_operation_release(kv: &PaxosKvClient, stage: StageId) {
     };
     let mut bytes = value.to_vec();
     assert_eq!(bytes.len(), 84);
-    bytes[8..16].copy_from_slice(&(now() - 60_000).to_le_bytes());
+    bytes[8..16].copy_from_slice(&(past_exclusion_boundary()).to_le_bytes());
     let checksum = crowdb_tree_ffi::crc32c(&bytes[..80]);
     bytes[80..].copy_from_slice(&checksum.to_le_bytes());
     kv.put_cas(0, 1, &key, &bytes, revision).await.unwrap();

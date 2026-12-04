@@ -85,6 +85,16 @@ class PageStoreMedium
     // Durability barrier.
     virtual Status fsync() = 0;
 
+    [[nodiscard]] virtual std::optional<uint32_t> next_block(uint64_t /*first*/) const
+    {
+        return std::nullopt;
+    }
+
+    virtual Status release_block(uint32_t /*block*/)
+    {
+        return Status::not_supported();
+    }
+
     // Current logical size in bytes.
     [[nodiscard]] virtual uint64_t size() const = 0;
 };
@@ -214,6 +224,26 @@ class PageDiskStore : public PageStore
     // Open an in-memory store (MemoryMedium, iu_size=1). Replaces PageMemStore.
     static Status open_mem(uint32_t iu_size, std::unique_ptr<PageDiskStore> *out);
 
+    [[nodiscard]] bool uses_local_volume() const
+    {
+        return medium_ && block_size_ != 0;
+    }
+
+    void protect_unverified_history()
+    {
+        if (uses_local_volume()) {
+            history_read_only_.store(true);
+        }
+    }
+
+    static Status open_local_medium(std::shared_ptr<PageStoreMedium> medium, uint32_t iu_size, uint64_t block_size,
+                                    std::unique_ptr<PageDiskStore> *out);
+
+    [[nodiscard]] bool has_block(uint32_t index, const std::shared_ptr<AllocationBudget> &budget) const
+    {
+        return next_file_index(index, budget) == index;
+    }
+
     Status                 write_at(uint64_t off, const uint8_t *buf, size_t len) override;
     Status                 read_at(uint64_t off, uint8_t *buf, size_t len) const override;
     Status                 sync() override;
@@ -310,7 +340,8 @@ class PageDiskStore : public PageStore
                   uint32_t group_id, uint64_t block_size, uint32_t iu_size,
                   std::shared_ptr<PageStoreReleaseService> release);
 
-    [[nodiscard]] int fd() const;    // returns -1 if no FileMedium
+    [[nodiscard]] int fd() const; // returns -1 if no FileMedium
+    std::atomic<bool> history_read_only_{false};
     uint64_t          capacity_ = 0; // probed fixed device size; 0 = unknown
 
     // Array-of-blocks management

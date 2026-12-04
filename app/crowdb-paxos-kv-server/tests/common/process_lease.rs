@@ -21,6 +21,7 @@ impl TestProcessLease {
             extra: Some(ServiceExtra {
                 chunk_kv: Some(ChunkKvExtra {
                     process_epoch: 1,
+                    max_hosted_partitions: 8,
                     ..ChunkKvExtra::default()
                 }),
                 ..ServiceExtra::default()

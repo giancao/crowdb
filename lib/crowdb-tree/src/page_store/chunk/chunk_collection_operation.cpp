@@ -118,7 +118,7 @@ struct ChunkCollectionOperation::State : std::enable_shared_from_this<State>
             if (!retirement) {
                 auto status = ChunkRootRetirement::create(
                     page_store_state->domain, page_store_state->caught_up_generation.load(std::memory_order_acquire),
-                    budget.bytes, &retirement);
+                    budget.bytes, &retirement, page_store_state->sparse_strips.get());
                 if (!status.ok()) {
                     advance(Phase::kSweep, std::move(status));
                     return;
@@ -127,6 +127,7 @@ struct ChunkCollectionOperation::State : std::enable_shared_from_this<State>
             retirement->submit_step(false, then(&retirement_stepped));
             return;
         }
+        page_store_state->collector.candidates = page_store_state->sparse_strips.get();
         page_store_state->collector.submit_step(
             domain.catalog, domain.transport, domain.tree, domain.epoch, budget.bytes, &progress,
             domain.physical_registry,

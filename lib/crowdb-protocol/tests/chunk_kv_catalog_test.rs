@@ -227,6 +227,7 @@ fn split_transition_requires_retained_parent_and_exact_child_cutover() {
         planned_at_ms: 0,
         phase: SplitPhase::ParentPreparing,
         handoff_proof: None,
+        recovery_assignment: None,
         readiness_proof: None,
         failure: None,
     };

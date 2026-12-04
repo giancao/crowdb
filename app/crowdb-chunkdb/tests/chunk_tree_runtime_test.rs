@@ -1,10 +1,14 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! Real KV, `ChunkDB` and `DiskDB` handlers with the existing volatile `DiskIO` wire
-//! fixture. This proves the host factory/catalog/Tree path, not disk durability.
+//! Real KV, `ChunkDB` and `DiskDB` handlers. Most cases use the volatile `DiskIO` wire fixture.
+//! The file-backed GC case also launches the `DiskIO` server against temporary disk images.
 
 mod common;
+#[path = "chunk_tree_runtime_test/file_disks.rs"]
+mod file_disks;
+#[path = "chunk_tree_runtime_test/sparse_relocation.rs"]
+mod sparse_relocation;
 
 use common::cluster::{seed_hardware, ChunkdbHarness, DiskdbServer, KvCluster};
 use common::diskio_stub::TestDiskio;
@@ -38,14 +42,17 @@ async fn storage_retaining_roots(
     process: &Arc<StreamProcessAuthority>,
     min_retained_roots: u32,
 ) -> ChunkKvStorage {
-    let storage = ChunkKvStorage::from_parts_with_root_retention_for_tests(
+    let storage = ChunkKvStorage::from_parts_with_tuning_for_tests(
         kv,
         io.clone(),
         0,
         300_000,
         2,
-        min_retained_roots,
-        0,
+        crowdb_tree_ffi::TreeTuningOptions {
+            min_retained_roots,
+            root_retention_duration_ms: 0,
+            ..Default::default()
+        },
     )
     .await
     .unwrap();
@@ -55,8 +62,9 @@ async fn storage_retaining_roots(
 
 struct TestRuntimeStack {
     cluster: KvCluster,
-    _diskdb: DiskdbServer,
+    diskdb: DiskdbServer,
     _disks: Vec<TestDiskio>,
+    _file_disks: Option<file_disks::FileDisks>,
     harness: ChunkdbHarness,
     rpc: Arc<crowdb_rpc_ffi::RpcServer>,
     io: ChunkIoClient,
@@ -64,23 +72,60 @@ struct TestRuntimeStack {
 }
 impl TestRuntimeStack {
     async fn start() -> Self {
+        Self::configured(false, None).await.0
+    }
+
+    async fn configured(
+        gc: bool,
+        diskio: Option<&std::path::Path>,
+    ) -> (Self, Option<Arc<crowdb_chunkdb::task::TaskStore>>) {
         let cluster = KvCluster::start_pinned().await;
-        seed_hardware(&cluster.make_hardware_client()).await;
-        let diskdb = DiskdbServer::start(&cluster).await;
         let mut disks = Vec::new();
-        for index in 0..4_u64 {
-            disks.push(
-                TestDiskio::start(
-                    &cluster.make_service_registry_client(),
-                    2000 + index,
-                    100 + index,
-                    10 + index,
-                    1000 + index,
-                )
-                .await,
+        let (diskdb, file_disks) = if let Some(binary) = diskio {
+            let (diskdb, process) = file_disks::start(&cluster, binary).await;
+            (diskdb, Some(process))
+        } else {
+            seed_hardware(&cluster.make_hardware_client()).await;
+            let diskdb = DiskdbServer::start(&cluster).await;
+            for index in 0..4_u64 {
+                disks.push(
+                    TestDiskio::start(
+                        &cluster.make_service_registry_client(),
+                        2000 + index,
+                        100 + index,
+                        10 + index,
+                        1000 + index,
+                    )
+                    .await,
+                );
+            }
+            (diskdb, None)
+        };
+        let (harness, tasks) = if gc {
+            use crowdb_chunkdb::routing::{default_binding_table, BindingCache};
+            use std::time::Duration;
+            let bindings = BindingCache::new();
+            bindings.replace(default_binding_table(0, 1)).unwrap();
+            let tasks = Arc::new(crowdb_chunkdb::task::TaskStore::new(
+                cluster.make_crowdb_client(),
+                bindings,
+            ));
+            let mut harness = ChunkdbHarness::start_with_reuse_delays(
+                &cluster,
+                Duration::from_secs(1),
+                Duration::from_millis(file_disks::WRITE_AGE_MS),
+            )
+            .await;
+            harness.handler = Arc::new(
+                Arc::try_unwrap(harness.handler)
+                    .ok()
+                    .unwrap()
+                    .with_placement_tasks(tasks.clone()),
             );
-        }
-        let harness = ChunkdbHarness::start(&cluster).await;
+            (harness, Some(tasks))
+        } else {
+            (ChunkdbHarness::start(&cluster).await, None)
+        };
         let rpc = Arc::new(crowdb_rpc_ffi::RpcServer::new(None));
         rpc.listen("127.0.0.1", 0).unwrap();
         let mut metrics = MetricsRegistry::new();
@@ -109,15 +154,19 @@ impl TestRuntimeStack {
             .unwrap();
         hash_slots.initialize_service_epochs().await.unwrap();
         let (io, process) = runtime_clients(cluster.make_crowdb_client(), 71).await;
-        Self {
-            cluster,
-            _diskdb: diskdb,
-            _disks: disks,
-            harness,
-            rpc,
-            io,
-            process,
-        }
+        (
+            Self {
+                _file_disks: file_disks,
+                cluster,
+                diskdb,
+                _disks: disks,
+                harness,
+                rpc,
+                io,
+                process,
+            },
+            tasks,
+        )
     }
 }
 
@@ -970,6 +1019,51 @@ fn kind_usage(chunks: &[crowdb_protocol::chunkdb::rpc::Chunk], kind: ChunkType) 
     usage
 }
 
+/// Bitmap occupancy is an upper bound on the latest root's use. Measure density
+/// separately from age: this workload closes its strips within a few seconds.
+fn print_closed_page_density(chunks: &[crowdb_protocol::chunkdb::rpc::Chunk], updates: u64, range: u64) {
+    let mut closed = Vec::new();
+    for chunk in chunks.iter().filter(|chunk| {
+        chunk.chunk_type == ChunkType::BtreePage as i32 && chunk.state != ChunkState::Deleted as i32
+    }) {
+        let id = chunk.id.expect("stored chunk id");
+        for strip in &chunk.strips {
+            let end = (u64::from(strip.chunk_offset) + u64::from(strip.capacity)) * 1024;
+            if !chunk
+                .closed_strip_sequence
+                .is_some_and(|seq| strip.strip_sequence <= seq)
+                || end > chunk.acknowledged_cursor
+            {
+                continue;
+            }
+            let units: u64 = strip
+                .usage_bitmap
+                .iter()
+                .map(|byte| u64::from(byte.count_ones()))
+                .sum();
+            let live = units * u64::from(chunk.bitmap_unit_bytes);
+            let capacity = u64::from(strip.capacity) * 1024;
+            assert!(live <= capacity);
+            closed.push((
+                (strip.create_ts_ms, id.high, id.low, strip.chunk_offset),
+                live,
+                capacity,
+            ));
+        }
+    }
+    closed.sort_unstable();
+    let prefix = closed
+        .iter()
+        .take(8)
+        .take_while(|(key, live, capacity)| key.0 != 0 && *live > 0 && live * 10 < capacity * 3)
+        .count();
+    let occupancy: Vec<_> = closed
+        .iter()
+        .map(|(_, live, capacity)| (live, capacity))
+        .collect();
+    println!("updates={updates} range={range} closed_strip_bytes={occupancy:?} sparse_prefix={prefix}");
+}
+
 /// One pseudo-random step; the measurement needs repeatable keys and values
 /// that do not compress.
 fn next_random(state: &mut u64) -> u64 {
@@ -1087,18 +1181,10 @@ async fn page_chunks_of_one_writer_grow_by_appended_strips() {
     assert!(sealed >= written, "sealed={sealed} written={written}");
 }
 
-/// A measurement, not a contract; run it by name with `--ignored --nocapture`.
-/// One partition holds a fixed set of keys. Every round overwrites some of
-/// them, checkpoints, and runs maintenance until nothing is left to do. The
-/// catalog keeps one root with no minimum age, so whatever a collection that
-/// marks whole stages deleted can mark is marked. `ratio` is the Tree storage
-/// still allocated over the same data right after its first checkpoint. The
-/// writer appends to chunks it keeps open, and `ChunkDB` gives back no strip
-/// of an open chunk, so `allocated` only grows here. The other numbers tell
-/// what marking has reached and what a reclaim of emptied strips could give
-/// back: `confirmed` bytes the writer wrote, `live` those of them not marked
-/// deleted (which stages with only some live pages keep), and how many of the
-/// strips that are full hold no live unit at all.
+/// Measures physical allocation and bitmap occupancy after every four checkpoints.
+/// The fixture retains one root with no minimum age. The final sample shows
+/// the closed page strips in creation order so a dense oldest strip cannot
+/// disappear from an estimate of relocation opportunities.
 ///
 /// Each workload runs on a stack of its own and stays short: nothing renews
 /// the process lease of this fixture, and its WAL writer goes stale about
@@ -1152,6 +1238,9 @@ async fn measure_tree_storage_kept_by_partly_live_stages() {
             }
             if round % 4 == 0 {
                 let chunks = stack.harness.store.list_chunks(None, 100_000).await.unwrap();
+                if round == ROUNDS {
+                    print_closed_page_density(&chunks, updates, range);
+                }
                 let live = |kind: ChunkType| {
                     chunks
                         .iter()
@@ -1324,6 +1413,7 @@ fn live_split_transition(bootstrap: &BootstrapPartitionConfig) -> crowdb_protoco
         planned_at_ms: 0,
         phase: SplitPhase::ParentPreparing,
         handoff_proof: None,
+        recovery_assignment: None,
         readiness_proof: None,
         failure: None,
     }
@@ -1435,6 +1525,9 @@ fn split_child_entry_with_overlay(
     }
 }
 
+#[path = "chunk_tree_runtime_test/split_owner.rs"]
+mod split_owner;
+
 /// The owner of a split child copies what the child inherited, checkpoints,
 /// and only then does the catalog drop the child's overlay. Here the owner
 /// restarts in between: the entry it recovers still names the overlay and its
@@ -1443,93 +1536,7 @@ fn split_child_entry_with_overlay(
 /// opened at the base it could never persist another root.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_split_child_restarted_after_its_materialization_checkpoint_keeps_checkpointing() {
-    use crowdb_chunk_kv_server::Group0ControlStore;
-
-    let stack = TestRuntimeStack::start().await;
-    let host = storage(&stack.cluster, &stack.io, &stack.process).await;
-    let bootstrap = BootstrapPartitionConfig {
-        partition_id: Id128 { high: 17, low: 18 },
-        tree_id: 42,
-        stream_name: StreamName { high: 19, low: 20 },
-        owner_epoch: 1,
-        metadata_group_id: 1,
-    };
-    let put = |sequence, key: &[u8], fill| {
-        (
-            RequestId {
-                client_high: 99,
-                client_low: 1,
-                client_sequence: sequence,
-            },
-            MutationOperation::Put {
-                key: key.to_vec(),
-                value: vec![fill; 20_000],
-            },
-        )
-    };
-    let parent = host.bootstrap_partition(&bootstrap).await.unwrap();
-    parent.activate_recovered(1).unwrap();
-    for (sequence, key) in [(1, b"a"), (2, b"z")] {
-        let (request, operation) = put(sequence, key, b'v');
-        parent.mutate(1, request, operation).await.unwrap();
-    }
-    parent.checkpoint(1).await.unwrap();
-    let transition = live_split_transition(&bootstrap);
-    Group0ControlStore::from_client(stack.cluster.make_crowdb_client())
-        .persist_split_transition(&transition, 0)
-        .await
-        .unwrap();
-    let prepared = host.prepare_split(&parent, &transition, 8).await.unwrap();
-    let artifact = prepared.artifact.clone();
-    let child = prepared.child.open_warmed(PartitionConfig::default()).unwrap();
-    parent.complete_local_split_handoff(&artifact).await.unwrap();
-
-    let mut passes = 0;
-    while !child.materialize_split_ownership(1).await.unwrap().complete {
-        passes += 1;
-        assert!(passes < 1_024, "materialization did not finish");
-    }
-    let materialized = child.checkpoint(1).await.unwrap();
-    assert!(materialized.root_manifest_generation > artifact.child.root_manifest_generation);
-    assert!(materialized.applied_seq >= artifact.cutover_seq);
-    // One record that only the child's own WAL holds.
-    let (request, operation) = put(3, b"zz", b'w');
-    child.mutate(1, request, operation).await.unwrap();
-
-    let retained = parent.split_ingress().unwrap().retained_parent();
-    child.suspend_for_shutdown(1).await.unwrap();
-    retained.suspend_for_shutdown(2).await.unwrap();
-    tokio::task::spawn_blocking(move || drop((child, retained, parent)))
-        .await
-        .unwrap();
-    host.drain_pin_releases().await;
-    drop(host);
-
-    // The catalog was not republished: the child still reads through its parent.
-    let entry = split_child_entry_with_overlay(&transition, &artifact.child);
-    let host = storage(&stack.cluster, &stack.io, &stack.process).await;
-    let recovered = host.recover_partition(&entry).await.unwrap();
-    assert!(
-        !recovered.is_prepared_split_child(),
-        "the child was recovered at its base, through the overlay"
-    );
-    recovered.activate_recovered(1).unwrap();
-    for (key, fill) in [(b"z".as_slice(), b'v'), (b"zz", b'w')] {
-        assert_eq!(
-            recovered.get(1, key, None).await.unwrap().unwrap().value,
-            vec![fill; 20_000]
-        );
-    }
-    let (request, operation) = put(4, b"zzz", b'x');
-    recovered.mutate(1, request, operation).await.unwrap();
-    let next = recovered.checkpoint(1).await.unwrap();
-    assert!(next.root_manifest_generation > materialized.root_manifest_generation);
-
-    recovered.suspend_for_shutdown(1).await.unwrap();
-    tokio::task::spawn_blocking(move || drop(recovered))
-        .await
-        .unwrap();
-    host.drain_pin_releases().await;
+    Box::pin(split_owner::check_split_recovery(true)).await;
 }
 
 #[test]

@@ -1,8 +1,10 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 #include "btree/tree_core_access.h"
+#include "common/test_metadata_frame.h"
 #include "crowdb-tree/page_store/page_disk_store.h"
 #include "snapshot/root_catalog.h"
+#include "snapshot_publication_test_support.h"
 #include "test_tmp.h"
 
 #include <gtest/gtest.h>
@@ -11,7 +13,7 @@ namespace crowdb::tree
 {
 namespace
 {
-TEST(LocalRuntimeReopen, RootRestoresSummaryOverridesAndProtectsTheirExtent)
+void reopen_local_summaries(uint64_t first)
 {
     tree_test::TempDir             directory("local_reopen_index_summaries_");
     std::unique_ptr<PageDiskStore> store;
@@ -23,6 +25,12 @@ TEST(LocalRuntimeReopen, RootRestoresSummaryOverridesAndProtectsTheirExtent)
     config.inner_max_keys   = 3;
     std::unique_ptr<Crowdbtree> tree;
     ASSERT_TRUE(Crowdbtree::open(config, &tree).ok());
+    if (first != 0) {
+        auto &publisher = TreeCoreAccess::get(*tree)->publisher();
+        auto  seeded    = test_snapshot_publication::publish(
+            publisher, {.expected_next_page_id = publisher.capture()->next_page_id, .next_page_id = first});
+        ASSERT_TRUE(seeded.status.ok()) << seeded.status.to_string();
+    }
     Batch initial;
     for (size_t i = 0; i < 100; ++i) {
         initial.ops.push_back({.key = std::to_string(1000 + i), .kind = OpKind::kPut, .value = std::string(60, 'a')});
@@ -46,9 +54,16 @@ TEST(LocalRuntimeReopen, RootRestoresSummaryOverridesAndProtectsTheirExtent)
     ASSERT_TRUE(Crowdbtree::open(config, &tree).ok());
     const auto restored = TreeCoreAccess::get(*tree)->capture();
     EXPECT_EQ(restored->index_summaries.size(), saved->index_summaries.size());
-    for (uint64_t pid = 0; pid < saved->next_page_id; ++pid) {
+    EXPECT_EQ(latest.summaries_len, saved->index_summaries.size() * 40U);
+    EXPECT_EQ(restored->index_summaries.find(0), saved->index_summaries.find(0));
+    EXPECT_EQ(restored->next_page_id, saved->next_page_id);
+    EXPECT_EQ(tree->get_view("1001").value().to_string(), std::string(59, 'b'));
+    size_t found = 0;
+    for (uint64_t pid = first; pid < saved->next_page_id; ++pid) {
+        found += static_cast<size_t>(saved->index_summaries.find(pid).has_value());
         EXPECT_EQ(restored->index_summaries.find(pid), saved->index_summaries.find(pid));
     }
+    EXPECT_EQ(found, saved->index_summaries.size());
     const auto reopen_sequence = TreeCoreAccess::get(*tree)->snapshot_sequence();
     uint64_t   sequence        = 0;
     ASSERT_TRUE(tree->flush_with_persistent(nullptr, &sequence).ok());
@@ -62,10 +77,32 @@ TEST(LocalRuntimeReopen, RootRestoresSummaryOverridesAndProtectsTheirExtent)
     std::vector<uint8_t> bytes(store->iu_size());
     auto                &device = static_cast<PageStore &>(*store);
     ASSERT_TRUE(device.read_at(current->summaries_addr, bytes.data(), bytes.size()).ok());
+    ASSERT_LE(current->summaries_len + protocol::kFrameHeaderBytes + protocol::kFrameFooterBytes, bytes.size());
+    EXPECT_EQ(current->summaries_crc,
+              protocol::read_u32_le(bytes.data() + protocol::kFrameHeaderBytes + current->summaries_len));
+    // Leave the referenced frames valid and change only their parent reference.
+    for (auto field : {&snapshot::RootRecord::segdir_crc, &snapshot::RootRecord::summaries_crc}) {
+        auto stale = *current;
+        stale.*field ^= 1;
+        ASSERT_TRUE(test_metadata::rewrite_root(device, store->iu_size(), stale).ok());
+        EXPECT_EQ(Crowdbtree::open(config, &tree).code(), Code::kCorruption);
+        EXPECT_FALSE(tree);
+        ASSERT_TRUE(test_metadata::rewrite_root(device, store->iu_size(), *current).ok());
+    }
     bytes[0] ^= 1;
     ASSERT_TRUE(device.write_at(current->summaries_addr, bytes.data(), bytes.size()).ok());
     EXPECT_EQ(Crowdbtree::open(config, &tree).code(), Code::kCorruption);
     EXPECT_FALSE(tree);
+}
+
+TEST(LocalRuntimeReopen, RootRestoresSummaryOverridesAndProtectsTheirExtent)
+{
+    reopen_local_summaries(0);
+}
+
+TEST(LocalRuntimeReopen, SparseHighPageIdsAndIndexSummariesSurviveTwoCommittedRoots)
+{
+    reopen_local_summaries(uint64_t{1} << 56U);
 }
 
 void expect_canonical_native(Crowdbtree &tree, bool expect_inner, bool expect_overflow)

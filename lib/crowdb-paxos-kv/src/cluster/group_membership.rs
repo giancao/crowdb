@@ -784,7 +784,7 @@ impl PxGroup {
         use crate::rpc::px_rpc_transport::ReplicaDestination;
         use crate::rpc::PxRpcTransport;
 
-        let transport = PxRpcTransport::for_snapshot_join();
+        let transport = PxRpcTransport::for_recovery();
         let next = slot.saturating_add(1);
         let mut epoch = self.membership_epoch();
         // The member answers for its own epoch only; it names it once.
@@ -835,7 +835,7 @@ impl PxGroup {
             return Err("snapshot join: invalid transfer configuration".to_string());
         }
         let import_started = std::time::Instant::now();
-        let transport = PxRpcTransport::for_snapshot_join();
+        let transport = PxRpcTransport::for_recovery();
         'restart: for attempt in 0..restart_attempts {
             let begin = transport
                 .snapshot_begin(peer_endpoint, self.group_id, chunk_bytes as u32)

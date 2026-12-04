@@ -249,7 +249,7 @@ TEST(LocalCheckpoint, EmptyCapturedViewCommitsAnEmptyDirectory)
     test.run(&done);
     ASSERT_EQ(done.values.load(), 1U) << done.status.to_string();
     EXPECT_EQ(test.registry->durable_coverage(), 12U);
-    EXPECT_EQ(test.operation->result().checkpoint->root.segdir_len, 20U);
+    EXPECT_EQ(test.operation->result().checkpoint->root.segdir_len, 12U);
     // The empty directory and the root catalog.
     EXPECT_EQ(test.source.ledger->stats().protected_ranges, 2U);
 }

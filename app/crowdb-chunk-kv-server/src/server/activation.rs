@@ -5,8 +5,7 @@
 
 use super::{ChunkKvError, ChunkKvService};
 use crowdb_protocol::chunk_kv::{
-    ChunkKvRangeCatalogPartitionState, Id128, KeyRange, SplitPhase, SplitTransition, TransferPhase,
-    TransferTransition,
+    ChunkKvRangeCatalogPartitionState, Id128, SplitPhase, SplitTransition, TransferPhase, TransferTransition,
 };
 
 impl ChunkKvService {
@@ -50,35 +49,17 @@ impl ChunkKvService {
         let entry = catalog
             .entry_for_partition(partition_id)
             .ok_or(ChunkKvError::OutOfRange)?;
-        let (range, owner, epoch, artifact) = if partition_id == transition.parent_id {
-            (
-                KeyRange {
-                    start: transition.parent_range.start.clone(),
-                    end: Some(transition.split_key.clone()),
-                },
-                &transition.parent_owner,
-                transition.parent_next_epoch,
-                &transition.retained_parent_artifact,
-            )
-        } else if partition_id == transition.child.partition_id {
-            (
-                transition.child.range.clone(),
-                &transition.child.owner,
-                transition.child.owner_epoch,
-                &transition.child.artifact,
-            )
-        } else {
-            return Err(ChunkKvError::OutOfRange);
-        };
+        let parent = catalog
+            .entry_for_partition(transition.parent_id)
+            .ok_or(ChunkKvError::OutOfRange)?;
+        let child = catalog
+            .entry_for_partition(transition.child.partition_id)
+            .ok_or(ChunkKvError::OutOfRange)?;
         if transition.phase != SplitPhase::CatalogCommitted
-            || entry.transition_id != Some(transition.transition_id)
-            || entry.range != range
-            || entry.owner.instance_id != owner.instance_id
-            || owner.instance_id != self.instance_id
-            || epoch != owner_epoch
-            || entry.owner_epoch != epoch
-            || &entry.artifact != artifact
-            || entry.state != ChunkKvRangeCatalogPartitionState::Serving
+            || (partition_id != parent.partition_id && partition_id != child.partition_id)
+            || entry.owner.instance_id != self.instance_id
+            || entry.owner_epoch != owner_epoch
+            || !transition.matches_marked_pair(parent, child)
         {
             return Err(ChunkKvError::NotServing(
                 "committed split does not prove this serving assignment".into(),
@@ -88,7 +69,7 @@ impl ChunkKvService {
         let partition = partitions.get(&partition_id).ok_or(ChunkKvError::OutOfRange)?;
         // A writer recovered from a root that already contains the overlay
         // carries no overlay artifact; it is an ordinary recovered assignment.
-        if artifact.tail_overlay.is_none() || !partition.is_prepared_split_child() {
+        if entry.artifact.tail_overlay.is_none() || !partition.is_prepared_split_child() {
             partition.activate_recovered(owner_epoch)
         } else {
             partition.activate_recovered_overlay(owner_epoch)
@@ -132,16 +113,27 @@ impl ChunkKvService {
             .activate_recovered(owner_epoch)
     }
 
-    /// Returns the transition needed to prove a recovered overlay assignment.
-    /// A materialized split half can retain the pair's transition marker until
-    /// its sibling is materialized, but already uses independent recovery.
+    /// Returns the transition proving an overlay writer or its retained split parent.
     #[must_use]
     pub fn catalog_overlay_transition_id(&self, partition_id: Id128) -> Option<Id128> {
-        self.catalog
-            .load()
-            .entry_for_partition(partition_id)
-            .filter(|entry| entry.artifact.tail_overlay.is_some())
-            .and_then(|entry| entry.transition_id)
+        let catalog = self.catalog.load();
+        let index = catalog
+            .entries
+            .iter()
+            .position(|entry| entry.partition_id == partition_id)?;
+        let entry = &catalog.entries[index];
+        let marker = entry.transition_id?;
+        if entry.artifact.tail_overlay.is_some() {
+            return Some(marker);
+        }
+        let child = catalog.entries.get(index + 1)?;
+        (child.transition_id == Some(marker)
+            && child
+                .artifact
+                .tail_overlay
+                .as_ref()
+                .is_some_and(|overlay| overlay.source_partition_id == partition_id))
+        .then_some(marker)
     }
 
     /// Activates a recovered overlay only when a committed transfer exactly

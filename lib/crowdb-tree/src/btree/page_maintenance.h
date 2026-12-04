@@ -141,6 +141,8 @@ struct LeafMergeInput
 PageMaintenanceResult coalesce_overlays(std::shared_ptr<const PageState> page, const PageMaintenanceLimits &limits,
                                         uint64_t representation_id, uint64_t first_run_id);
 LeafLayoutPlan        plan_leaf_layout(std::shared_ptr<const PageState> page, const PageMaintenanceLimits &limits);
+Status clip_leaf_prefix(const std::shared_ptr<const PageState> &source, Slice end, const PageMaintenanceLimits &limits,
+                        PageVersion version, std::shared_ptr<const PageState> *out);
 LeafSplitResult       split_leaf_ranges(const LeafLayoutPlan &layout, std::span<const SplitTarget> targets,
                                         const PageMaintenanceLimits &limits);
 PageMaintenanceResult plan_leaf_merge(const LeafMergeInput &input, const PageMaintenanceLimits &limits,

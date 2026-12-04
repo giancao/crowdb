@@ -7,8 +7,7 @@
 
 namespace crowdb::tree::snapshot
 {
-inline constexpr size_t kIndexSummaryRecordBytes      = 32;
-inline constexpr size_t kChunkIndexSummaryRecordBytes = 40;
+inline constexpr size_t kWideIndexSummaryRecordBytes = 40;
 
 inline void encode_summary_counts(uint8_t *out, const IndexSummary &summary)
 {
@@ -29,7 +28,7 @@ inline bool decode_summary_counts(const uint8_t *in, uint64_t flags, IndexSummar
     return true;
 }
 
-// Local summary records and the inline root-summary presence field use 32 bits.
+// The inline root summary uses a 32-bit presence field.
 inline void encode_index_summary(uint8_t *out, uint32_t pid, const IndexSummary &summary)
 {
     frame_put_u32(out, 0, pid);
@@ -43,14 +42,14 @@ inline bool decode_index_summary(const uint8_t *in, uint32_t *pid, IndexSummary 
     return decode_summary_counts(in + 8, frame_u32(in, 4), out);
 }
 
-inline void encode_chunk_index_summary(uint8_t *out, uint64_t pid, const IndexSummary &summary)
+inline void encode_wide_index_summary(uint8_t *out, uint64_t pid, const IndexSummary &summary)
 {
     frame_put_u64(out, 0, pid);
     frame_put_u64(out, 8, summary.exact ? 1 : 0);
     encode_summary_counts(out + 16, summary);
 }
 
-inline bool decode_chunk_index_summary(const uint8_t *in, uint64_t *pid, IndexSummary *out)
+inline bool decode_wide_index_summary(const uint8_t *in, uint64_t *pid, IndexSummary *out)
 {
     *pid = frame_u64(in, 0);
     return decode_summary_counts(in + 16, frame_u64(in, 8), out);

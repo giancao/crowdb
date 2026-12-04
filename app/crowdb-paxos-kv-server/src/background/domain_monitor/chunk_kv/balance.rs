@@ -175,20 +175,26 @@ async fn planning_state(
         }
     }
     for (transition, _) in read_splits(control).await? {
-        for partition_id in [transition.parent_id, transition.child.partition_id] {
-            remember_change(&mut state.last_changed_ms, partition_id, transition.planned_at_ms);
-        }
-        if !matches!(
-            transition.phase,
-            SplitPhase::CatalogCommitted | SplitPhase::Aborted
-        ) {
-            state.pending_split_increase = state.pending_split_increase.saturating_add(1);
-            state.active_partitions.insert(transition.parent_id);
-            state.busy_owners.insert(transition.parent_owner.instance_id);
-            state.busy_owners.insert(transition.child.owner.instance_id);
-        }
+        note_split(&mut state, &transition);
     }
     Ok(state)
+}
+
+fn note_split(state: &mut PlanningState, transition: &crowdb_protocol::chunk_kv::SplitTransition) {
+    for partition_id in [transition.parent_id, transition.child.partition_id] {
+        remember_change(&mut state.last_changed_ms, partition_id, transition.planned_at_ms);
+    }
+    if !matches!(
+        transition.phase,
+        SplitPhase::CatalogCommitted | SplitPhase::Aborted
+    ) {
+        state.pending_split_increase = state.pending_split_increase.saturating_add(1);
+        state.active_partitions.insert(transition.parent_id);
+        let successor = transition.child_writer_owner().instance_id;
+        state
+            .busy_owners
+            .extend([transition.parent_owner.instance_id, successor]);
+    }
 }
 
 fn remember_change(changes: &mut HashMap<Id128, u64>, partition_id: Id128, planned_at_ms: u64) {

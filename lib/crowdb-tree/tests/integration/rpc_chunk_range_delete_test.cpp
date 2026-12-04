@@ -47,7 +47,8 @@ struct TestRangeDeleteStack
 
     Status retire(std::span<const ChunkByteRange> ranges)
     {
-        return await_chunk_rpc<&RpcChunkTransport::submit_delete_chunk_ranges>(*transport, id, ranges, &deleted);
+        return await_chunk_rpc<&RpcChunkTransport::submit_delete_chunk_ranges>(
+            *transport, id, ranges, ChunkRangeDeletion{.chunk_deleted = &deleted});
     }
 };
 

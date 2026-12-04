@@ -53,6 +53,12 @@ class MetadataFrameWriter
         return content_ == 0 && phase_ == Phase::kHeader && piece_size_ == 0;
     }
 
+    // Once complete, CRC of the concatenated frame headers and stored payloads.
+    [[nodiscard]] uint32_t reference_crc() const noexcept
+    {
+        return reference_crc_;
+    }
+
     // `fill(std::span<uint8_t>)` writes the next content bytes into the whole
     // span and returns a Status. Stops when the window is full or the object ends.
     template <class Fill> Status next(std::span<uint8_t> output, size_t *written, Fill &&fill)
@@ -101,10 +107,12 @@ class MetadataFrameWriter
     uint64_t                                                 content_    = 0;
     uint64_t                                                 frame_      = 0;
     std::array<uint8_t, crowdb::protocol::kFrameFooterBytes> piece_{};
-    size_t                                                   piece_size_   = 0;
-    size_t                                                   piece_offset_ = 0;
-    uint32_t                                                 crc_          = 0;
-    Phase                                                    phase_        = Phase::kHeader;
+    size_t                                                   piece_size_    = 0;
+    size_t                                                   piece_offset_  = 0;
+    uint32_t                                                 crc_           = 0;
+    size_t                                                   covered_bytes_ = 0;
+    uint32_t                                                 reference_crc_ = 0;
+    Phase                                                    phase_         = Phase::kHeader;
 };
 
 // Verifies the write frames of one metadata object read as windows of any
@@ -118,6 +126,11 @@ class MetadataFrameReader
     [[nodiscard]] bool complete() const noexcept
     {
         return !failed_ && content_ == 0 && phase_ == Phase::kHeader && piece_offset_ == 0;
+    }
+
+    [[nodiscard]] uint32_t reference_crc() const noexcept
+    {
+        return reference_crc_;
     }
 
     // `sink(std::span<const uint8_t>)` consumes content bytes and returns a
@@ -166,19 +179,22 @@ class MetadataFrameReader
     uint64_t                                                 content_ = 0;
     uint64_t                                                 frame_   = 0;
     std::array<uint8_t, crowdb::protocol::kFrameFooterBytes> piece_{};
-    size_t                                                   piece_offset_ = 0;
-    uint32_t                                                 crc_          = 0;
-    Phase                                                    phase_        = Phase::kHeader;
-    bool                                                     failed_       = false;
+    size_t                                                   piece_offset_  = 0;
+    uint32_t                                                 crc_           = 0;
+    size_t                                                   covered_bytes_ = 0;
+    uint32_t                                                 reference_crc_ = 0;
+    Phase                                                    phase_         = Phase::kHeader;
+    bool                                                     failed_        = false;
 };
 
 // One metadata object that fits a single frame, written into `output`.
 // Returns the framed length; `output` needs metadata_framed_bytes(content.size()).
 [[nodiscard]] size_t write_metadata_frame(std::span<const uint8_t> content, crowdb::protocol::FrameChunkId id,
-                                          std::span<uint8_t> output) noexcept;
+                                          std::span<uint8_t> output, uint32_t *frame_crc = nullptr) noexcept;
 
 // The content of a single-frame metadata object at the start of `input`.
 // Empty when the bytes are not that object's frame.
 [[nodiscard]] std::span<const uint8_t> read_metadata_frame(std::span<const uint8_t>       input,
-                                                           crowdb::protocol::FrameChunkId id) noexcept;
+                                                           crowdb::protocol::FrameChunkId id,
+                                                           uint32_t                      *frame_crc = nullptr) noexcept;
 } // namespace crowdb::tree::snapshot

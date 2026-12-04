@@ -13,7 +13,7 @@ namespace crowdb::tree::snapshot
 {
 constexpr uint32_t kCommitRecordMagic        = 0x52435443; // 'CTCR' little-endian
 constexpr uint32_t kRootCatalogMagic         = 0x54525443; // 'CTRT' little-endian
-constexpr uint32_t kFormatVersion            = 8;
+constexpr uint32_t kFormatVersion            = 9;
 constexpr uint64_t kCommitRecordSlotBytes    = 4096;
 constexpr size_t   kCommitRecordContentBytes = 32;
 constexpr size_t   kRootCatalogHeaderBytes   = 8;

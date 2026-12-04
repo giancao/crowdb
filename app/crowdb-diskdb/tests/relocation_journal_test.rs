@@ -450,6 +450,29 @@ async fn relocation_restart_matrix_resumes_every_durable_phase() {
         ) {
             alloc::commit_blocks(&dg, &[target], &kv, &metrics).await.unwrap();
         }
+        if initial_phase == RelocationJournalPhase::Published {
+            // The chunk subsequently deleted this target before the journal resumed.
+            alloc::commit_blocks(&dg, &[target], &kv, &metrics).await.unwrap();
+            alloc::free_blocks(&dg, &[target], &kv).await.unwrap();
+            let disk_id = target.disk_id.unwrap();
+            let disk = dg.get_disk(disk_id).unwrap();
+            let zone = Arc::clone(&disk.zones.load()[target.zone_index as usize]);
+            crowdb_diskdb::recovery::compaction::compact_zone(
+                &kv,
+                dg.bind(),
+                disk_id,
+                &zone,
+                target.zone_index,
+                &metrics,
+            )
+            .await
+            .unwrap();
+            assert!(kv
+                .get_busy(dg.bind(), &disk_id, target.zone_index, target.unit_offset)
+                .await
+                .unwrap()
+                .is_none());
+        }
         if initial_phase == RelocationJournalPhase::SourceFreed {
             alloc::free_blocks(&dg, &[source], &kv).await.unwrap();
         }

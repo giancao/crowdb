@@ -284,7 +284,17 @@ pub(super) async fn remove_store_files(
     // Delete the WAL store dir (cascades all group subdirs). It goes last:
     // a journal directory is what a restore finds a leftover by.
     let wal_store_dir = crate::recovery::startup::store_wal_root(&state.config.wal_root, sid);
-    if let Err(e) = state.wal_backend.remove_dir_all(&wal_store_dir).await {
+    let removed = if let crowdb_paxos_kv::wal::IoBackend::LocalHost(host) = state.wal_backend.as_ref() {
+        host.groups().and_then(|groups| {
+            groups
+                .into_iter()
+                .filter(|(s, _)| *s == sid)
+                .try_for_each(|(_, g)| host.remove_group(sid, g))
+        })
+    } else {
+        state.wal_backend.remove_dir_all(&wal_store_dir).await
+    };
+    if let Err(e) = removed {
         if e.kind() != std::io::ErrorKind::NotFound {
             return Err(err_json(
                 StatusCode::INTERNAL_SERVER_ERROR,

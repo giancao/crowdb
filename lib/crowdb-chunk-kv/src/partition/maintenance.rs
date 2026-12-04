@@ -59,6 +59,10 @@ impl Partition {
         let tree = self.tree.collect_storage().await?;
         self.metrics
             .collect_tree_storage(tree.roots_retired, tree.stages_removed);
-        Ok(pending || tree.more)
+        let relocate = self.tree.page_relocation_due();
+        if relocate {
+            self.create_checkpoint().await?;
+        }
+        Ok(pending || tree.more || relocate)
     }
 }

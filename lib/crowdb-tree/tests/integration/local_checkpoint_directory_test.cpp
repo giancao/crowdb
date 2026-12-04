@@ -92,7 +92,7 @@ DurableCapturedFrame rewrite_leaf(TestCheckpoint &test, const TreeRoot &tree, ui
 TEST(LocalCheckpoint, SparseMappingStreamsDirectoryAcrossWindowsAndEnforcesSegmentCap)
 {
     TestCheckpoint test;
-    // 385 mapping segment entries require 12,340 logical directory bytes, crossing
+    // 385 mapping segment entries require 12,332 logical directory bytes, crossing
     // the single 12,288-byte aligned metadata window.
     constexpr size_t leaves = 384;
     ASSERT_TRUE(test.source
@@ -108,7 +108,7 @@ TEST(LocalCheckpoint, SparseMappingStreamsDirectoryAcrossWindowsAndEnforcesSegme
     test.run(&done);
     ASSERT_EQ(done.values.load(), 1U) << done.status.to_string();
     const auto &anchor = test.operation->result().checkpoint->root;
-    EXPECT_EQ(anchor.segdir_len, 12340U);
+    EXPECT_EQ(anchor.segdir_len, 12332U);
     EXPECT_EQ(anchor.leaf_count, leaves);
     EXPECT_EQ(anchor.inner_count, 1U);
     EXPECT_EQ(test.store->events.size(), leaves + 7);

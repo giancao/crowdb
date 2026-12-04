@@ -388,6 +388,9 @@ try {
     if (config.page_store != nullptr && !bootstrap.local && !bootstrap.chunk) {
         return Status::invalid_argument("runtime local PageStore requires recovery and an allocation domain");
     }
+    if (config.page_relocation.density_percent > 100) {
+        return Status::invalid_argument("page relocation density exceeds 100 percent");
+    }
     auto execution_status = validate_tree_execution(config.execution);
     if (!execution_status.ok()) {
         return execution_status;

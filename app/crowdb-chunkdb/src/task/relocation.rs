@@ -50,6 +50,9 @@ impl RelocateSegmentTaskHandler {
         let mut payload = decode_payload(&task.payload)?;
         let chunk = match self.lifecycle.query_chunk(&payload.chunk_id).await {
             Ok(chunk) => chunk,
+            Err(LifecycleError::ChunkNotFound) if payload.expected_modify_ts.is_some() => {
+                return Ok(Execution::Retry)
+            }
             Err(LifecycleError::ChunkNotFound) => {
                 self.finish(task, &mut payload, RelocateSegmentTaskDisposition::Stale)
                     .await?;
@@ -64,18 +67,25 @@ impl RelocateSegmentTaskHandler {
                 self.lifecycle
                     .confirm_tentative_segments(vec![payload.target])
                     .await?;
-                if payload.source_free_not_before_ms == 0 {
-                    payload.source_free_not_before_ms = self.lifecycle.reuse_not_before_ms(now_ms());
-                    self.checkpoint(task, &payload).await?;
-                }
-                if now_ms() < payload.source_free_not_before_ms {
-                    return Ok(Execution::Retry);
-                }
-                self.finish(task, &mut payload, RelocateSegmentTaskDisposition::Published)
-                    .await?;
-                Ok(Execution::Complete)
+                self.finish_published(task, &mut payload).await
             }
             (None, None) => {
+                if payload.source_free_not_before_ms != 0
+                    || chunk.last_strip_replacement == Some(payload.operation_id)
+                    || chunk
+                        .cleanup_intents
+                        .iter()
+                        .any(|intent| intent.retired_segments.contains(&payload.target))
+                {
+                    return self.finish_published(task, &mut payload).await;
+                }
+                if let Some(expected) = payload.expected_modify_ts {
+                    // A single different transition can prove our replacement lost its CAS.
+                    // With more transitions the target may have been published and retired.
+                    if chunk.modify_ts != expected.saturating_add(1) {
+                        return Ok(Execution::Retry);
+                    }
+                }
                 self.finish(task, &mut payload, RelocateSegmentTaskDisposition::Stale)
                     .await?;
                 Ok(Execution::Complete)
@@ -96,7 +106,8 @@ impl RelocateSegmentTaskHandler {
                 }
                 payload.expected_modify_ts = Some(chunk.modify_ts);
                 payload.strip_index = Some(u32::try_from(strip_index).unwrap_or(u32::MAX));
-                payload.source_free_not_before_ms = self.lifecycle.reuse_not_before_ms(now_ms());
+                // Recovery starts the reuse window after it observes the published target.
+                payload.source_free_not_before_ms = 0;
                 self.checkpoint(task, &payload).await?;
                 self.lifecycle
                     .publish_relocation_chunk_strip_range(
@@ -114,6 +125,23 @@ impl RelocateSegmentTaskHandler {
                 Ok(Execution::Retry)
             }
         }
+    }
+
+    async fn finish_published(
+        &self,
+        task: &ChunkTaskValue,
+        payload: &mut RelocateSegmentTaskPayload,
+    ) -> Result<Execution, RelocateSegmentTaskError> {
+        if payload.source_free_not_before_ms == 0 {
+            payload.source_free_not_before_ms = self.lifecycle.reuse_not_before_ms(now_ms());
+            self.checkpoint(task, payload).await?;
+        }
+        if now_ms() < payload.source_free_not_before_ms {
+            return Ok(Execution::Retry);
+        }
+        self.finish(task, payload, RelocateSegmentTaskDisposition::Published)
+            .await?;
+        Ok(Execution::Complete)
     }
 
     async fn checkpoint(

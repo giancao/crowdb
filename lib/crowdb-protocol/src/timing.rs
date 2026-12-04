@@ -10,7 +10,7 @@ pub const DEFAULT_WRITER_LIVENESS_MS: u64 = 15 * 60 * 1_000;
 
 /// The oldest write a `DiskIO` may still admit, and the most a service may
 /// name as its own [`write_request_age_ms`].
-pub const MAX_WRITE_REQUEST_AGE_MS: u64 = 30_000;
+pub const MAX_WRITE_REQUEST_AGE_MS: u64 = 60_000;
 
 static WRITE_REQUEST_AGE_MS: AtomicU64 = AtomicU64::new(MAX_WRITE_REQUEST_AGE_MS);
 
@@ -54,5 +54,5 @@ pub const MAX_WRITE_CLOCK_SKEW_MS: u64 = 1_000;
 pub const DEFAULT_SELF_FENCE_MARGIN_MS: u64 = 1_000;
 /// Extra delay before an expired liveness task reads an abandoned tail.
 /// Request age bounds late admission. Ordered drains must separately wait
-/// for already submitted backend IO before a final frame scan or reuse.
+/// for already submitted backend IO before a final frame scan.
 pub const DEFAULT_FINALIZER_SCANNER_MARGIN_MS: u64 = 1_000;

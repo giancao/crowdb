@@ -98,10 +98,10 @@ class TestFixedTransport final : public ChunkTransport
         return unknown_delete ? Status::unavailable() : Status::Ok();
     }
 
-    void submit_delete_chunk_ranges(ChunkId chunk, std::span<const ChunkByteRange> ranges, bool *chunk_deleted,
+    void submit_delete_chunk_ranges(ChunkId chunk, std::span<const ChunkByteRange> ranges, ChunkRangeDeletion result,
                                     ChunkTransportCompletion complete) override
     {
-        auto status = delete_chunk_ranges(chunk, ranges, chunk_deleted);
+        auto status = delete_chunk_ranges(chunk, ranges, result.chunk_deleted);
         if (status.ok() && after_range_delete_async && after_range_delete_async(complete)) {
             return;
         }

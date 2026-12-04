@@ -33,11 +33,11 @@ Status ChunkRootRecovery::summaries_loaded()
 {
     detail::ReservedVector<IndexSummaries::Change> changes{
         detail::ReservationAllocator<IndexSummaries::Change>(window_)};
-    changes.reserve(index_bytes_.size() / snapshot::kChunkIndexSummaryRecordBytes);
-    for (size_t offset = 0; offset < index_bytes_.size(); offset += snapshot::kChunkIndexSummaryRecordBytes) {
+    changes.reserve(index_bytes_.size() / snapshot::kWideIndexSummaryRecordBytes);
+    for (size_t offset = 0; offset < index_bytes_.size(); offset += snapshot::kWideIndexSummaryRecordBytes) {
         uint64_t     pid;
         IndexSummary summary;
-        if (!snapshot::decode_chunk_index_summary(index_bytes_.data() + offset, &pid, &summary) ||
+        if (!snapshot::decode_wide_index_summary(index_bytes_.data() + offset, &pid, &summary) ||
             pid >= root_.identity.next_page_id || pid == root_.identity.root_page_id ||
             (!changes.empty() && changes.back().pid >= pid)) {
             return Status::corruption("invalid Chunk index summary record");

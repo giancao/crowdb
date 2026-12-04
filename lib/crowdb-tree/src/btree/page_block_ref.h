@@ -12,6 +12,7 @@ namespace crowdb::tree
 class PageBlockMetricExtent;
 struct OverflowPageBlockSet;
 struct ChunkPageBlock;
+struct ChunkStripExclusions;
 [[nodiscard]] bool chunk_page_block_matches(const ChunkPageBlock &, uint64_t domain, uint64_t length) noexcept;
 [[nodiscard]] bool same_chunk_page_block(const std::shared_ptr<const ChunkPageBlock> &,
                                          const std::shared_ptr<const ChunkPageBlock> &) noexcept;
@@ -90,15 +91,36 @@ struct PageBlockExclusion
     uint64_t address = 0;
     uint64_t length  = 0;
 
-    [[nodiscard]] bool overlaps(uint64_t begin, uint64_t bytes) const noexcept
+    std::shared_ptr<const ChunkStripExclusions> strips = nullptr;
+
+    [[nodiscard]] bool active() const noexcept
+    {
+        return length != 0 || strips != nullptr;
+    }
+
+    [[nodiscard]] static bool intersect(uint64_t address, uint64_t length, uint64_t begin, uint64_t bytes) noexcept
     {
         return length != 0 && bytes != 0 && (begin >= address ? begin - address < length : address - begin < bytes);
     }
 
+    [[nodiscard]] bool overlaps(uint64_t begin, uint64_t bytes) const noexcept
+    {
+        return intersect(address, length, begin, bytes);
+    }
+
     [[nodiscard]] bool overlaps(const PageBlockRef &page_block) const noexcept
     {
-        return page_block.storage == PageBlockStorage::kDurableBlob && page_block.reloadable() &&
-               overlaps(page_block.address, page_block.length);
+        if (page_block.storage == PageBlockStorage::kDurableBlob) {
+            return length != 0 && page_block.reloadable() && overlaps(page_block.address, page_block.length);
+        }
+        return strips && page_block.storage == PageBlockStorage::kChunkPack && page_block.reloadable() &&
+               overlaps_chunk(*page_block.chunk);
     }
+
+    // A reused primary must also be rebound when a selected overflow moves.
+    [[nodiscard]] bool affects_chunk_primary(const PageBlockRef &primary) const noexcept;
+
+  private:
+    [[nodiscard]] bool overlaps_chunk(const ChunkPageBlock &page_block) const noexcept;
 };
 } // namespace crowdb::tree

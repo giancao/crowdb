@@ -142,6 +142,11 @@ struct LocalOpen : std::enable_shared_from_this<LocalOpen>
 
     void validate_graph()
     {
+        if (recovery->result().incomplete_history) {
+            if (auto *disk = dynamic_cast<PageDiskStore *>(config.page_store)) {
+                disk->protect_unverified_history();
+            }
+        }
         local->ledger      = recovery->result().ledger;
         local->checkpoints = recovery->result().registry;
         local->inherited   = recovery->result().latest;
@@ -418,7 +423,8 @@ Status TreeCore::open_local_async(const Config &config, PageStore::RuntimeOpenCo
     if (!status.ok() || !complete || !config.page_store_owner) {
         return Status::invalid_argument();
     }
-    if (dynamic_cast<PageMemStore *>(config.page_store) != nullptr) {
+    const auto *disk = dynamic_cast<PageDiskStore *>(config.page_store);
+    if (dynamic_cast<PageMemStore *>(config.page_store) != nullptr || (disk != nullptr && disk->uses_local_volume())) {
         return submit_local_open(config, std::move(complete));
     }
 #ifdef CROWDB_HAVE_LIBURING

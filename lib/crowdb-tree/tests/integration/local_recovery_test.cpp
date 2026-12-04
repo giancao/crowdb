@@ -1,7 +1,6 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 #include "common/test_metadata_frame.h"
-#include "crowdb-common/crc32c.h"
 #include "crowdb-tree/maptable/mapping_persist.h"
 #include "crowdb-tree/maptable/mapping_slot.h"
 #include "local_recovery_test_support.h"
@@ -39,8 +38,7 @@ void write_directory(TestRecovery &test, const std::vector<DirEntry> &entries)
     std::vector<uint8_t> bytes;
     encode_segment_directory(entries, &bytes);
     test.root.segdir_len = static_cast<uint32_t>(bytes.size());
-    test.root.segdir_crc = common::crc32c(bytes.data(), bytes.size());
-    bytes                = test_metadata::framed(bytes, snapshot::MetadataKind::kDirectory, 0);
+    bytes                = test_metadata::framed(bytes, snapshot::MetadataKind::kDirectory, 0, &test.root.segdir_crc);
     bytes.resize(round_up_to_iu(bytes.size(), 4096));
     ASSERT_TRUE(test.store->device->write_at(test.root.segdir_addr, bytes.data(), bytes.size()).ok());
     test.write_root();
@@ -60,10 +58,10 @@ void write_segment(TestRecovery &test, DirEntry &entry, const MappingSegmentImag
                    const std::vector<uint64_t> &words)
 {
     std::vector<uint8_t> bytes;
-    encode_segment_image(header, words, &bytes, &entry.image_crc);
+    encode_segment_image(header, words, &bytes);
     entry.image_len = static_cast<uint32_t>(bytes.size());
     // The frame names the segment the directory entry refers to.
-    bytes = test_metadata::framed(bytes, snapshot::MetadataKind::kSegment, entry.seg_idx);
+    bytes = test_metadata::framed(bytes, snapshot::MetadataKind::kSegment, entry.seg_idx, &entry.image_crc);
     bytes.resize(round_up_to_iu(bytes.size(), 4096));
     ASSERT_TRUE(test.store->device->write_at(entry.image_addr, bytes.data(), bytes.size()).ok());
 }
@@ -180,6 +178,24 @@ TEST(LocalRecovery, RecoveredRegistryCanCommitTheNextCheckpointAndAdvanceDurable
     test.original.expect_read("reopened");
 }
 
+TEST(LocalRecovery, CheckpointReferencesMatchTheStoredDirectoryAndSegmentFooters)
+{
+    TestRecovery test;
+    test.checkpoint();
+    const auto entries = read_directory(test);
+    ASSERT_EQ(entries.size(), 1U);
+    const auto expect_footer = [&](uint64_t address, uint32_t payload_bytes, uint32_t reference) {
+        ASSERT_LE(payload_bytes, protocol::kMaxFramePayloadBytes);
+        std::array<uint8_t, sizeof(uint32_t)> crc{};
+        ASSERT_TRUE(
+            test.store->device->read_at(address + protocol::kFrameHeaderBytes + payload_bytes, crc.data(), crc.size())
+                .ok());
+        EXPECT_EQ(reference, protocol::read_u32_le(crc.data()));
+    };
+    expect_footer(test.root.segdir_addr, test.root.segdir_len, test.root.segdir_crc);
+    expect_footer(entries.front().image_addr, entries.front().image_len, entries.front().image_crc);
+}
+
 TEST(LocalRecovery, SegmentGenerationIsIndependentOfTheRootSequence)
 {
     for (const uint64_t generation : {uint64_t{0}, uint64_t{77}}) {
@@ -269,12 +285,16 @@ TEST(LocalRecovery, RejectsUnsupportedCommitRecordVersionEvenWithoutACurrentRoot
         auto encoded = test_metadata::framed(content, snapshot::MetadataKind::kCommitRecord, slot);
         encoded.resize(slot_bytes);
         ASSERT_TRUE(test.store->device->write_at(slot * slot_bytes, encoded.data(), encoded.size()).ok());
+        std::vector<snapshot::RootRecord> roots;
+        EXPECT_EQ(snapshot::read_root_catalog(*test.store->device, test.store->device->iu_size(), &roots).code(),
+                  Code::kNotSupported);
+        EXPECT_TRUE(roots.empty());
         EXPECT_EQ(recover(test).code(), Code::kNotSupported);
         EXPECT_FALSE(test.operation->result().latest);
     }
 }
 
-TEST(LocalRecovery, ChecksSegmentIdentityGenerationBodyCrcAndLiveCountAgainstDirectory)
+TEST(LocalRecovery, ChecksSegmentIdentityGenerationFrameCrcAndLiveCountAgainstDirectory)
 {
     for (size_t mode = 0; mode < 4; ++mode) {
         TestRecovery test;

@@ -95,7 +95,8 @@ class ChunkRootRetirement : public std::enable_shared_from_this<ChunkRootRetirem
     ChunkRootRetirement(ConstructionKey /*unused*/, std::shared_ptr<const PageChunkStoreDomain> domain,
                         uint64_t caught_up, std::shared_ptr<AllocationBudget> budget);
     static Status create(std::shared_ptr<const PageChunkStoreDomain> domain, uint64_t caught_up,
-                         std::shared_ptr<AllocationBudget> budget, std::shared_ptr<ChunkRootRetirement> *out);
+                         std::shared_ptr<AllocationBudget> budget, std::shared_ptr<ChunkRootRetirement> *out,
+                         SparsePageStrips *candidates = nullptr);
     // One bounded step: one catalog call, one segment read or one range
     // deletion. The caller repeats until done() or a failure.
     void submit_step(bool stopped, AsyncCompletion complete) noexcept;
@@ -157,6 +158,7 @@ class ChunkRootRetirement : public std::enable_shared_from_this<ChunkRootRetirem
     void   forgot(Status status);
     void   finish();
 
+    SparsePageStrips                           *candidates_ = nullptr;
     std::shared_ptr<const PageChunkStoreDomain> domain_;
     std::shared_ptr<AllocationBudget>           budget_;
     uint64_t                                    caught_up_ = 0;

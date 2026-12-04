@@ -70,7 +70,7 @@ impl WalSegment {
         let filename = format!("seg-{segment_id:07}.ck");
         let path = dir.join(filename);
         backend.create_dir_all(dir).await?;
-        let file = backend.open(&path, OpenOptions::create_rw()).await?;
+        let file = backend.new_segment(&path, epoch).await?;
         // The file's directory entry must survive a power loss before any
         // record in it is acknowledged.
         backend.sync_dir(dir).await?;
@@ -90,6 +90,10 @@ impl WalSegment {
             voted_for: 0,
             sealed: false,
         })
+    }
+
+    pub(super) fn reserve_batch(&mut self, end: u64) -> io::Result<()> {
+        self.file.reserve_batch(end)
     }
 
     /// Epoch carried by every frame of this segment.
@@ -310,13 +314,18 @@ impl SegmentReader {
                 )
             })?;
         let mut file = backend.open(path, OpenOptions::read_only()).await?;
+        let epoch = match &file.inner {
+            #[cfg(unix)]
+            super::WalFileInner::Local(f) => Some(f.epoch),
+            _ => None,
+        };
         let file_len = file.len().await?;
         Ok(Self {
             file,
             path: path.to_path_buf(),
             segment_id,
             group_id,
-            epoch: None,
+            epoch,
             offset: 0,
             file_len,
             buffer: read_buffer::SegmentReadBuffer::default(),

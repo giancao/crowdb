@@ -276,6 +276,7 @@ pub struct Chunk {
 pub struct StripCleanupIntent {
     pub operation_id: Option<ChunkId>,
     pub retired_segments: Vec<Segment>,
+    /// Zero until a cleanup worker observes the retired layout in durable metadata.
     pub not_before_ms: u64,
 }
 

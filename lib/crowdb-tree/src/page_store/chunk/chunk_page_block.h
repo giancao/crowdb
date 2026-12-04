@@ -31,6 +31,25 @@ struct PageChunkStoreDomain
     [[nodiscard]] bool supported() const noexcept;
 };
 
+// Immutable logical ranges of closed BtreePage strips selected for a checkpoint.
+struct ChunkStripExclusions
+{
+    struct Strip
+    {
+        detail::ChunkId        chunk;
+        detail::ChunkByteRange range;
+        uint64_t               created_ms                      = 0;
+        bool                   operator==(const Strip &) const = default;
+    };
+
+    explicit ChunkStripExclusions(const std::shared_ptr<AllocationBudget> &budget)
+        : ranges(MetadataAllocator<Strip>(budget))
+    {
+    }
+
+    std::vector<Strip, MetadataAllocator<Strip>> ranges;
+};
+
 // Filled privately by the writer before its completion publishes a const view.
 // BtreePage packs locate page blocks holding individual page frames; a page
 // segment groups page frames. Mapping segments use PageIndex packs; other PageIndex metadata

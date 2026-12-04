@@ -3,11 +3,81 @@
 
 use std::sync::Arc;
 
-use crowdb_paxos_kv::paxos::roles::PxBallot;
+use bytes::Bytes;
+use crowdb_paxos_kv::paxos::roles::{PxBallot, PxLogEntry};
+use crowdb_paxos_kv::wal::pipeline_backend::WalBlockAlignment;
 use crowdb_paxos_kv::wal::record::WALRecord;
 use crowdb_paxos_kv::wal::replay::replay_group;
 use crowdb_paxos_kv::wal::segment::WalSegment;
-use crowdb_paxos_kv::wal::{IoBackend, OpenOptions};
+use crowdb_paxos_kv::wal::{BlockDevice, IoBackend, OpenOptions, WalConfig, WalEngine};
+
+#[tokio::test]
+async fn short_physical_io_retries_in_a_new_segment_and_recovers_all_acked_bytes() {
+    const ROOT: &str = "CROWDB_TEST_SHORT_IO_ROOT";
+    const MODE: &str = "CROWDB_TEST_SHORT_IO_MODE";
+    let records = [1_u8, 2].map(|value| {
+        WALRecord::from_accepted(
+            1,
+            &PxLogEntry {
+                slot: u64::from(value),
+                term: 7,
+                ballot: PxBallot::new(3, 1),
+                payload: Bytes::from(vec![value; 200]).into(),
+            },
+        )
+    });
+    if let Some(root) = std::env::var_os(ROOT) {
+        let root = std::path::PathBuf::from(root);
+        let mode = std::env::var(MODE).unwrap();
+        let aligned = match mode.as_str() {
+            "unaligned-write" => WalBlockAlignment::Unaligned,
+            "aligned-read" | "aligned-write" => WalBlockAlignment::default_aligned(),
+            other => panic!("unknown fault {other}"),
+        };
+        let device = BlockDevice::with_alignment(aligned, false);
+        let backend = Arc::new(IoBackend::BlockDevice(device.clone()));
+        let wal = WalEngine::create(backend, WalConfig::with_root(root.clone()), 1)
+            .await
+            .unwrap();
+        let first = wal.append(&records[0]).await.unwrap();
+        device.shorten_next_io_for_tests(mode != "aligned-read", 1);
+        let second = wal.append(&records[1]).await.unwrap();
+        assert_ne!(first.segment_id, second.segment_id);
+        std::fs::write(root.join("ack"), []).unwrap();
+        std::future::pending::<()>().await;
+        unreachable!();
+    }
+    for mode in ["unaligned-write", "aligned-write", "aligned-read"] {
+        let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("block-wal-short");
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "block_restore_test::short_physical_io_retries_in_a_new_segment_and_recovers_all_acked_bytes",
+            ])
+            .env(ROOT, root.path())
+            .env(MODE, mode)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(40), async {
+            while !root.path().join("ack").exists() {
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "writer exited before ACK ({mode})"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        child.kill().await.unwrap();
+        let disks = [root.path().to_path_buf()];
+        let recovered = replay_group(&Arc::new(IoBackend::block_device()), &disks, 1)
+            .await
+            .unwrap();
+        assert_eq!(recovered.records, records, "{mode}");
+    }
+}
 
 #[tokio::test]
 async fn direct_block_replay_recovers_sealed_and_unsealed_records() {

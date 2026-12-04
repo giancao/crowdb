@@ -60,6 +60,7 @@ async fn chunk_kv_raw_observation_preserves_load_and_partition_state() {
         process_epoch: 1,
         node_id: Some(1),
         http_endpoint: Some("http://127.0.0.1:15508".into()),
+        max_hosted_partitions: 8,
         capacity_bytes: 10_000,
         durable_bytes: 4_000,
         request_rate: 37,

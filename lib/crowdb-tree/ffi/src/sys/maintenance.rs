@@ -53,6 +53,13 @@ extern "C" {
     ) -> i32;
     pub fn ct_flush_report_async(tree: *mut ct_tree, out: *mut *mut ct_future) -> i32;
     pub fn ct_writeback_async(tree: *mut ct_tree, out: *mut *mut ct_future) -> i32;
+    pub fn ct_checkpoint_report_with_options_async(
+        tree: *mut ct_tree,
+        persistent: c_int,
+        with_page_relocation: c_int,
+        out: *mut *mut ct_future,
+    ) -> i32;
+    pub fn ct_page_relocation_due(tree: *mut ct_tree) -> c_int;
     pub fn ct_flush_with_persistent_report_async(tree: *mut ct_tree, out: *mut *mut ct_future) -> i32;
     pub fn ct_future_poll_flush_report(
         future: *mut ct_future,

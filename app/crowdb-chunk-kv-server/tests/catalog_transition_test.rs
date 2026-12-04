@@ -243,6 +243,7 @@ fn prepared_split() -> SplitTransition {
         planned_at_ms: 0,
         phase: SplitPhase::ChildPrepared,
         handoff_proof: None,
+        recovery_assignment: None,
         readiness_proof: Some(SplitReadinessProof {
             cutover_seq: 55,
             parent_next_epoch: 4,

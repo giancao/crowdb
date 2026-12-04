@@ -274,9 +274,15 @@ pub struct ct_tree_tuning {
     pub memtable_flush_count: u32,
     pub min_retained_roots: u32,
     pub root_retention_duration_ms: u64,
+    pub page_relocation_candidate_limit: u32,
+    pub page_relocation_reply_limit: u32,
+    pub page_relocation_min_age_ms: u64,
+    pub page_relocation_density_percent: u32,
+    pub page_relocation_interval_ms: u64,
 }
 
 extern "C" {
+    #[link_name = "ct_tree_tuning_default_v2"]
     pub fn ct_tree_tuning_default(out: *mut ct_tree_tuning);
 }
 
@@ -353,6 +359,13 @@ extern "C" {
     pub fn ct_chunk_page_store_get_manifest_generation(
         store: *const ct_page_store,
         generation: *mut u64,
+    ) -> c_int;
+    pub fn ct_prune_suffix(
+        tree: *mut ct_tree,
+        end: *const u8,
+        length: usize,
+        cutover: u64,
+        complete: *mut i32,
     ) -> c_int;
     pub fn ct_materialize_ownership(tree: *mut ct_tree, bytes_written: *mut u64, complete: *mut i32)
         -> c_int;

@@ -25,7 +25,8 @@ CapturedLayoutPlanner::CapturedLayoutPlanner(uint64_t next_page_id, uint64_t pag
 
 std::optional<size_t> CapturedLayoutPlanner::allocation_bound(uint64_t next_page_id, size_t max_segments) noexcept
 {
-    const auto segments = (next_page_id + kMappingSegmentSize - 1) / kMappingSegmentSize;
+    const auto segments =
+        (next_page_id / kMappingSegmentSize) + static_cast<uint64_t>(next_page_id % kMappingSegmentSize != 0);
     const auto rebase_segments =
         (next_page_id / MappingTable::kFanout) + static_cast<uint64_t>(next_page_id % MappingTable::kFanout != 0);
     const auto max_rebase_segments =
@@ -75,7 +76,7 @@ Status CapturedLayoutPlanner::accept(CapturedFrameResult::Plan page)
     ++plan_.primary_frames;
     // Relocation can replace overflow dependencies while keeping the primary
     // bytes. Such receipts still require a rebase and keep the full allowance.
-    if (page.reused_primary && limits_.frames.exclusion.length == 0) {
+    if (page.reused_primary && !limits_.frames.exclusion.active()) {
         ++plan_.reused_primary_frames;
     }
     else {

@@ -262,16 +262,21 @@ impl KvRootCatalogStore {
         .await
     }
 
-    pub(super) async fn release_generation(&self, tree_id: u64, high: u64, low: u64) -> Result<(), CtError> {
+    pub(in super::super) async fn release_generation(
+        &self,
+        tree_id: u64,
+        high: u64,
+        low: u64,
+    ) -> Result<(), CtError> {
         if tree_id != self.tree_id || (high == 0 && low == 0) {
             return Err(CtError::InvalidArgument);
         }
         self.authority_mutation(|| async {
-            let (authority_key, authority, revision) = self.retention_authority().await?;
             let key = catalog_pin_key(tree_id, high, low);
             if self.get(&key).await.map_err(|_| CtError::Unavailable)?.is_none() {
                 return Ok(());
             }
+            let (authority_key, authority, revision) = self.retention_authority().await?;
             let ops = [
                 BatchOp::Put {
                     key: Bytes::from(authority_key.clone()),

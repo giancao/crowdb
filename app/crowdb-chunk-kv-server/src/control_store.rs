@@ -270,9 +270,12 @@ impl Group0ControlStore {
             if current == *transition {
                 return Ok(revision);
             }
-            if revision != expected_revision {
+            if revision != expected_revision
+                || current.target != transition.target
+                || current.target_epoch != transition.target_epoch
+            {
                 return Err(MonitorError::PlanFailed(
-                    "transfer transition revision conflict".into(),
+                    "transfer transition revision or target assignment conflict".into(),
                 ));
             }
         } else if expected_revision != 0 {
@@ -388,6 +391,9 @@ impl Group0ControlStore {
         if let Some((current, revision)) = self.load_split_transition(transition.transition_id).await? {
             if current == *transition {
                 return Ok(revision);
+            }
+            if current.phase == crowdb_protocol::chunk_kv::SplitPhase::Aborted {
+                return Err(MonitorError::PlanFailed("aborted split cannot resume".into()));
             }
             if !current.preserves_handoff(transition) {
                 return Err(MonitorError::PlanFailed(

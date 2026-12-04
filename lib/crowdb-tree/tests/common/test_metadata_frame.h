@@ -14,7 +14,7 @@ namespace crowdb::tree::test_metadata
 {
 // The stored write frames of one Local metadata object.
 [[nodiscard]] inline std::vector<uint8_t> framed(std::span<const uint8_t> content, snapshot::MetadataKind kind,
-                                                 uint64_t identity)
+                                                 uint64_t identity, uint32_t *reference_crc = nullptr)
 {
     std::vector<uint8_t>          output(snapshot::metadata_framed_bytes(content.size()));
     snapshot::MetadataFrameWriter writer(content.size(), snapshot::metadata_frame_id(kind, identity));
@@ -31,6 +31,9 @@ namespace crowdb::tree::test_metadata
                     .ok());
     EXPECT_EQ(written, output.size());
     EXPECT_TRUE(writer.complete());
+    if (reference_crc != nullptr) {
+        *reference_crc = writer.reference_crc();
+    }
     return output;
 }
 

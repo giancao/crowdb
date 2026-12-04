@@ -194,7 +194,7 @@ struct ChunkCollector::AsyncStep : std::enable_shared_from_this<AsyncStep>
             return;
         }
         submit_reclaim_retired_stage(catalog, transport, tree, epoch, stage->id, budget, registry, &reclaimed,
-                                     reply(&receive<&AsyncStep::stage_reclaimed>));
+                                     reply(&receive<&AsyncStep::stage_reclaimed>), cursor->candidates);
     }
 
     void pins_pruned(Status status)

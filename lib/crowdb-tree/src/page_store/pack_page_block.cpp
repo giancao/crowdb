@@ -1,9 +1,12 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 #include "btree/allocation_bound.h"
+#include "btree/overflow_page_block.h"
 #include "chunk/chunk_frame.h"
 #include "chunk/chunk_page_block.h"
 #include "chunk/chunk_physical_registry.h"
+
+#include <algorithm>
 
 namespace crowdb::tree
 {
@@ -24,6 +27,29 @@ bool chunk_page_block_matches(const ChunkPageBlock &page_block, uint64_t domain,
            length == pack.length && length <= detail::kMaxChunkPackBytes && detail::valid_page_purpose(pack.purpose) &&
            detail::chunk_purpose(pack.chunk) == pack.purpose &&
            pack.offset <= UINT64_MAX - detail::chunk_framed_length(pack.length, pack.purpose);
+}
+
+bool PageBlockExclusion::overlaps_chunk(const ChunkPageBlock &page_block) const noexcept
+{
+    const auto &pack = page_block.pack;
+    if (pack.purpose != PagePurpose::kBtreePage) {
+        return false;
+    }
+    const auto bytes = detail::chunk_allocated_length(pack.length, pack.purpose);
+    return std::any_of(strips->ranges.begin(), strips->ranges.end(), [&](const auto &strip) {
+        return strip.chunk == pack.chunk && intersect(strip.range.offset, strip.range.length, pack.offset, bytes);
+    });
+}
+
+bool PageBlockExclusion::affects_chunk_primary(const PageBlockRef &primary) const noexcept
+{
+    if (overlaps(primary)) {
+        return true;
+    }
+    return primary.overflow &&
+           std::any_of(primary.overflow->pages.begin(), primary.overflow->pages.end(), [&](const auto &entry) {
+               return entry.second.page_block && overlaps(*entry.second.page_block);
+           });
 }
 
 std::array<uint64_t, 8> chunk_page_block_identity(const ChunkPageBlock &page_block) noexcept

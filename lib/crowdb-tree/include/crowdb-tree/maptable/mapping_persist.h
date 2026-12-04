@@ -21,55 +21,43 @@ namespace crowdb::tree
 
 // ── Mapping segment image ─────────────────────────────────────────────
 
+inline constexpr uint16_t kMappingFormatVersion        = 3;
+inline constexpr size_t   kMappingImageHeaderBytes     = 32;
+inline constexpr size_t   kMappingDirectoryHeaderBytes = 12;
+inline constexpr size_t   kMappingDirectoryEntryBytes  = 32;
+
 struct MappingSegmentImageHeader
 {
     uint16_t format_version = 0;
     uint16_t flags          = 0;
-    uint32_t seg_idx        = 0;
+    uint64_t seg_idx        = 0;
     uint64_t generation     = 0;
     uint32_t slot_count     = 0;
     uint32_t live_count     = 0;
-    // Decode-only: the body CRC decode_segment_image already validated
-    // internally, surfaced so a caller holding a DirEntry can additionally
-    // cross-check DirEntry::image_crc against the image it actually read
-    // (catches a directory pointing at the wrong/stale image address, which
-    // a bare "did this blob decode" check can't). Left 0 by
-    // encode_segment_image (only decode fills it in).
-    uint32_t body_crc = 0;
 };
 
-// Encodes `words` (exactly `hdr.slot_count` packed slot words, mapping_slot.h
-// encoding) as a self-describing, CRC-protected image. Appends to `*out`
-// (does not clear it first) so callers can size/allocate from the result.
-// `out_body_crc`, if non-null, receives the body-only CRC (over the packed
-// words, not the header) -- callers persisting a mapping segment directory entry
-// need exactly this value (DirEntry::image_crc) without re-reading the
-// image back from the store.
+// Appends the image payload. The enclosing PageIndex frame protects these bytes.
 void encode_segment_image(const MappingSegmentImageHeader &hdr, const std::vector<uint64_t> &words,
-                          std::vector<uint8_t> *out, uint32_t *out_body_crc = nullptr);
+                          std::vector<uint8_t> *out);
 
-// Decodes an image produced by encode_segment_image. Validates the header
-// CRC, the magic, and the body CRC; `buf`/`len` may be longer than the
-// logical image (e.g. IU-padded) -- only the first
-// `header + slot_count*8 + 4` bytes are consumed.
+// Decodes the logical image at the start of a potentially IU-padded buffer.
 Status decode_segment_image(const uint8_t *buf, size_t len, MappingSegmentImageHeader *hdr_out,
                             std::vector<uint64_t> *words_out);
 
-// Exact encoded size for a `slot_count`-word image (header + body + trailer).
-// Callers use this to size the allocation before encode_segment_image runs.
-[[nodiscard]] size_t segment_image_encoded_size(uint32_t slot_count);
+[[nodiscard]] constexpr size_t segment_image_encoded_size(uint32_t slot_count)
+{
+    return kMappingImageHeaderBytes + (static_cast<size_t>(slot_count) * sizeof(uint64_t));
+}
 
 // ── Mapping segment directory ──────────────────────────────────────────
 
 struct DirEntry
 {
-    uint32_t seg_idx    = 0;
+    uint64_t seg_idx    = 0;
     uint64_t generation = 0;
     uint64_t image_addr = 0;
     uint32_t image_len  = 0; // logical (unpadded) length of the mapping segment image
-    uint32_t image_crc  = 0; // the image's own body_crc, duplicated here so a
-                             // directory-only scan can sanity-check without
-                             // re-reading every image
+    uint32_t image_crc  = 0; // CRC from the image frame footer
 };
 
 // Encodes the full directory (every live mapping segment). Appends to `*out`.

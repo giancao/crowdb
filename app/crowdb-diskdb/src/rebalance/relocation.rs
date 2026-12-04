@@ -23,7 +23,7 @@ use crowdb_protocol::diskdb::rpc::{
 use crowdb_protocol::key::RelocationJournalKey;
 
 use crate::bg_task::BgCtx;
-use crate::model::alloc::{allocate_blocks, commit_blocks, free_blocks};
+use crate::model::alloc::{allocate_blocks, commit_blocks, free_blocks, FreeError};
 use crate::model::disk_group::DdbDiskGroup;
 
 #[derive(Debug, thiserror::Error)]
@@ -318,9 +318,11 @@ impl RelocationWorker {
                     }
                 }
                 RelocationJournalPhase::Published => {
-                    commit_blocks(dg, &[target(value)?], &ctx.kv, &ctx.metrics)
-                        .await
-                        .map_err(|error| RelocationWorkerError::Finalize(error.to_string()))?;
+                    match commit_blocks(dg, &[target(value)?], &ctx.kv, &ctx.metrics).await {
+                        // The published target may already have retired and been compacted.
+                        Ok(_) | Err(FreeError::NotBusy { .. } | FreeError::IncarnationMismatch) => {}
+                        Err(error) => return Err(RelocationWorkerError::Finalize(error.to_string())),
+                    }
                     self.checkpoint(ctx, dg, key, value, RelocationJournalPhase::TargetConfirmed)
                         .await?;
                 }

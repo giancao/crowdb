@@ -196,6 +196,20 @@ struct LiveCatchupStorage {
 
 #[async_trait]
 impl TransitionStorage for LiveCatchupStorage {
+    async fn recover_split_parent(
+        &self,
+        _: &ChunkKvRangeCatalogEntry,
+        _: Id128,
+    ) -> Result<Partition, MonitorError> {
+        panic!("unexpected reassignment")
+    }
+    async fn recover_handoff_child(&self, _: &SplitTransition) -> Result<Partition, MonitorError> {
+        panic!("unexpected reassignment")
+    }
+    async fn release_aborted_child_pin(&self, _: &SplitTransition) -> Result<(), MonitorError> {
+        panic!("unexpected split abort")
+    }
+
     async fn recover_partition(&self, _entry: &ChunkKvRangeCatalogEntry) -> Result<Partition, MonitorError> {
         self.recover_calls.fetch_add(1, Ordering::Relaxed);
         Ok(self.recovered.clone())
@@ -234,6 +248,20 @@ impl TransitionStorage for LiveCatchupStorage {
 
 #[async_trait]
 impl TransitionStorage for FakeStorage {
+    async fn recover_split_parent(
+        &self,
+        _: &ChunkKvRangeCatalogEntry,
+        _: Id128,
+    ) -> Result<Partition, MonitorError> {
+        panic!("unexpected reassignment")
+    }
+    async fn recover_handoff_child(&self, _: &SplitTransition) -> Result<Partition, MonitorError> {
+        panic!("unexpected reassignment")
+    }
+    async fn release_aborted_child_pin(&self, _: &SplitTransition) -> Result<(), MonitorError> {
+        panic!("unexpected split abort")
+    }
+
     async fn recover_partition(&self, _entry: &ChunkKvRangeCatalogEntry) -> Result<Partition, MonitorError> {
         Ok(self.recovered.clone())
     }
@@ -396,6 +424,7 @@ fn split_transition() -> SplitTransition {
         planned_at_ms: 0,
         phase: SplitPhase::ParentPreparing,
         handoff_proof: None,
+        recovery_assignment: None,
         readiness_proof: None,
         failure: None,
     }
@@ -796,6 +825,7 @@ async fn repeated_local_split_uses_current_retained_writer() {
         planned_at_ms: 0,
         phase: SplitPhase::ParentPreparing,
         handoff_proof: None,
+        recovery_assignment: None,
         readiness_proof: None,
         failure: None,
     };

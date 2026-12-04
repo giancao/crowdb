@@ -218,7 +218,10 @@ async fn exact_seal_resumes_cleanup_after_block_owner_discovery_failure() {
         .unwrap();
     let id = chunk.id.unwrap();
     harness.pool.update_disk_id_lookup(&[]);
-    let error = harness.handler.seal_chunk_bytes(&id, 17).await.unwrap_err();
+    let sealed = harness.handler.seal_chunk_bytes(&id, 17).await.unwrap();
+    assert_eq!(sealed.cleanup_intents[0].not_before_ms, 0);
+    assert!(harness.handler.run_due_cleanup(&id).await.unwrap().is_some());
+    let error = harness.handler.run_due_cleanup(&id).await.unwrap_err();
     assert!(matches!(error, LifecycleError::Cleanup(_)), "{error}");
     let published = harness.handler.query_chunk(&id).await.unwrap();
     assert_eq!(published.state, ChunkState::Sealed as i32);

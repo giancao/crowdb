@@ -310,6 +310,17 @@ impl Crowdbtree {
         Ok((bytes_written, complete != 0))
     }
 
+    /// Runs one bounded suffix-pruning pass on the retained split parent.
+    /// # Errors
+    /// Returns a storage error or a retryable publication conflict.
+    pub fn prune_suffix(&self, end: &[u8], cutover: u64) -> Result<bool, CtError> {
+        let mut complete = 0;
+        check(unsafe {
+            sys::ct_prune_suffix(self.as_ptr(), end.as_ptr(), end.len(), cutover, &mut complete)
+        })?;
+        Ok(complete != 0)
+    }
+
     /// Materialize the durable snapshot view (key-sorted, includes tombstones).
     pub fn snapshot_view(&self) -> Result<(u64, Vec<ViewEntry>), CtError> {
         let mut view: *mut sys::ct_view = std::ptr::null_mut();

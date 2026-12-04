@@ -199,6 +199,24 @@ struct ct_options
 
 // ── Lifecycle + durability ────────────────────────────────────────
 ct_status ct_page_store_open_mem(uint32_t iu_size, ct_page_store **out);
+
+// Storage owner supplies aligned logical I/O over its local block address table.
+// On success the store retains context until the last Tree or page-store handle exits.
+typedef struct ct_local_medium
+{
+    void *context;
+    void (*release)(void *);
+    ct_status (*write)(void *, uint64_t, const uint8_t *, size_t);
+    ct_status (*read)(void *, uint64_t, uint8_t *, size_t, size_t *);
+    ct_status (*sync)(void *);
+    uint64_t (*size)(void *);
+    uint64_t (*next_block)(void *, uint64_t);
+    ct_status (*delete_block)(void *, uint32_t);
+} ct_local_medium;
+
+ct_status ct_page_store_open_local(const ct_local_medium *medium, uint32_t iu, uint64_t block_bytes,
+                                   ct_page_store **out);
+ct_status ct_local_empty_commits(uint32_t iu, uint8_t *output, size_t bytes);
 ct_status ct_retain_mem_page_store(ct_tree *tree, ct_page_store **out);
 void      ct_page_store_free(ct_page_store *store);
 
@@ -339,6 +357,7 @@ ct_status ct_flush_with_persistent(ct_tree *t, uint64_t *out_last_applied);
 ct_status ct_flush_with_persistent_info(ct_tree *t, uint64_t *out_persistent_sequence, uint64_t *out_last_applied);
 ct_status ct_durable_state(const ct_tree *t, uint64_t *out_persistent_sequence, uint64_t *out_last_applied);
 ct_status ct_materialize_ownership(ct_tree *t, uint64_t *bytes_written, int32_t *complete);
+ct_status ct_prune_suffix(ct_tree *t, const uint8_t *end, size_t length, uint64_t cutover, int32_t *complete);
 uint64_t  ct_last_applied_slot(const ct_tree *t);
 size_t    ct_frozen_table_count(const ct_tree *t);
 // gc_slot = min(snapshot_slot, safe_slot); see crowdb::tree::set_gc_watermark.

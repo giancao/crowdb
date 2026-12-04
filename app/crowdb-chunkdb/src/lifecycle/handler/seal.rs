@@ -3,12 +3,12 @@
 
 //! Exact byte sealing and retirement of unused strips.
 
+use super::cleanup::CleanupPass;
 use super::{
     extract_segments, reservation, seal_written_strips, unix_time_ms, CacheHint, Chunk, ChunkId, ChunkState,
     LifecycleError, LifecycleHandler, LockPolicy, ProtoChunkState, Segment, StripReservationState,
 };
 use crowdb_protocol::chunkdb::rpc::{ChunkStrip, StripReservationGroup};
-use std::collections::HashSet;
 use tracing::info;
 
 impl LifecycleHandler {
@@ -80,7 +80,8 @@ impl LifecycleHandler {
         if is_replayed_seal(&chunk, seal_bytes, seal_length) {
             // Metadata publication can outlive a failed block cleanup or reply.
             // Resume the exact seal without changing its durable byte boundary.
-            self.finish_seal_cleanup(&mut chunk).await?;
+            self.reconcile_cleanup_intents(&mut chunk, CleanupPass::Seal)
+                .await?;
             if let Some(ref mut g) = guard {
                 g.refresh(chunk.clone());
             }
@@ -152,7 +153,8 @@ impl LifecycleHandler {
         if let Some(ref mut g) = guard {
             g.refresh(chunk.clone());
         }
-        self.finish_seal_cleanup(&mut chunk).await?;
+        self.reconcile_cleanup_intents(&mut chunk, CleanupPass::Seal)
+            .await?;
         if let Some(ref mut g) = guard {
             g.refresh(chunk.clone());
         }
@@ -178,35 +180,6 @@ impl LifecycleHandler {
                     }
                 }
             }
-        }
-        Ok(())
-    }
-
-    pub(super) async fn finish_seal_cleanup(&self, chunk: &mut Chunk) -> Result<(), LifecycleError> {
-        let now_ms = unix_time_ms();
-        let current_segments: HashSet<_> = chunk.strips.iter().flat_map(extract_segments).collect();
-        let mut pending = Vec::new();
-        for intent in &chunk.cleanup_intents {
-            if intent.not_before_ms > now_ms {
-                pending.push(intent.clone());
-                continue;
-            }
-            let retired = intent
-                .retired_segments
-                .iter()
-                .filter(|segment| !current_segments.contains(segment))
-                .copied()
-                .collect();
-            self.allocator
-                .pool()
-                .free_blocks(retired)
-                .await
-                .map_err(LifecycleError::Cleanup)?;
-        }
-        if pending.len() != chunk.cleanup_intents.len() {
-            chunk.cleanup_intents = pending;
-            chunk.modify_ts = chunk.modify_ts.saturating_add(1);
-            self.store.put_chunk(chunk).await?;
         }
         Ok(())
     }

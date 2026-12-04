@@ -173,6 +173,15 @@ impl PartitionTree for MemoryPartitionTree {
         self.tree_id
     }
 
+    async fn prune_suffix(&self, end: &[u8], cutover: u64) -> Result<bool> {
+        let mut values = self.values.write().await;
+        if self.last_applied.load(Ordering::Acquire) < cutover {
+            return Ok(false);
+        }
+        values.split_off(end);
+        Ok(true)
+    }
+
     async fn get(&self, key: &[u8]) -> Result<Option<ValueRevision>> {
         Ok(self.values.read().await.get(key).cloned())
     }

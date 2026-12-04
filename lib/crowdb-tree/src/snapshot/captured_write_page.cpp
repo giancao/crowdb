@@ -106,7 +106,7 @@ void CapturedWriteOperation::State::begin_write()
         return;
     }
     if (frame->reuse) {
-        if (limits.frames.exclusion.length != 0) {
+        if (limits.frames.exclusion.active()) {
             auto rebound = rebind_primary();
             if (!rebound.ok()) {
                 finish(std::move(rebound));
