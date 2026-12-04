@@ -94,12 +94,21 @@ fn exactly_filled_units_need_no_padding_and_reach_exact_capacity() {
 }
 
 #[test]
-fn nonzero_padding_is_rejected_and_unaligned_scan_keeps_contiguous_frames() {
+fn a_stray_byte_in_padding_ends_the_prefix_after_its_object_and_unaligned_scan_keeps_contiguous_frames() {
     let (mut first, first_encoded) = padded_object(1000, 0x31);
     first[first_encoded + 3] = 1;
+    let unit = first.len();
     let (second, _) = padded_object(100, 0x32);
     let image = [first, second].concat();
+    // The object's frame matches, so its unit is the chunk's; what follows
+    // the stray byte is not looked at.
     let mut scanner = FramePrefixScanner::new(config(image.len(), 0)).unwrap();
+    assert_eq!(scanner.push(0, &image, 16).unwrap().extents.len(), 1);
+    let summary = scanner.finish().unwrap();
+    assert_eq!(summary.stop, FrameScanStop::NotOfChunk);
+    assert_eq!(summary.physical_end, unit as u64);
+    // With the second object required, the prefix does not reach it.
+    let mut scanner = FramePrefixScanner::new(config(image.len(), image.len())).unwrap();
     let error = scanner.push(0, &image, 16).unwrap_err();
     assert!(matches!(error, FrameScanError::Frame { .. }), "{error}");
 

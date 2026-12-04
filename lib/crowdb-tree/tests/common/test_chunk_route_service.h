@@ -76,6 +76,12 @@ struct TestChunkRouteService
     // which placement the strips are on: another value is other segments.
     std::atomic<uint32_t> stale_advances{0};
     std::atomic<uint32_t> placement{0};
+    // Valid lengths recorded: the requests seen, the last length and version
+    // asked with, and how many more to answer as made from an older record.
+    std::atomic<uint32_t> records{0};
+    std::atomic<uint64_t> record_length{0};
+    std::atomic<uint64_t> record_modify_ts{0};
+    std::atomic<uint32_t> stale_records{0};
     // The strip a cursor advance closed, and how long a queried layout holds.
     std::atomic<uint32_t>                      advance_closed{0};
     std::atomic<uint64_t>                      layout_validity_ms{0};
@@ -138,6 +144,28 @@ struct TestChunkRouteService
             else {
                 acknowledged.store(request->acknowledged_cursor());
                 advance_closed.store(request->closed_strip_sequence());
+            }
+        }
+        else if (message == FBMsgType_ERecordChunkValidLengthRequest) {
+            if (!verifier.VerifyBuffer<FBRecordChunkValidLengthRequest>(nullptr)) {
+                return;
+            }
+            const auto *request = flatbuffers::GetRoot<FBRecordChunkValidLengthRequest>(control);
+            low                 = request->chunk_id()->low();
+            record_length.store(request->valid_length());
+            record_modify_ts.store(request->expected_modify_ts());
+            records.fetch_add(1);
+            if (stale_records.load() != 0) {
+                // Another change moved the record on first.
+                stale_records.fetch_sub(1);
+                modify_ts.fetch_add(1);
+            }
+            else if (!sealed.load() && request->valid_length() > acknowledged.load() &&
+                     request->expected_modify_ts() == modify_ts.load()) {
+                // Like ChunkDB: only an active chunk, only forward, only from
+                // the current record. Everything else leaves it as it is.
+                acknowledged.store(request->valid_length());
+                modify_ts.fetch_add(1);
             }
         }
         else if (message == FBMsgType_EAppendChunkRequest) {
@@ -236,6 +264,11 @@ struct TestChunkRouteService
                 0, 0, chunk));
             response_type = FBMsgType_EAdvanceChunkWriteResponse;
         }
+        else if (message == FBMsgType_ERecordChunkValidLengthRequest) {
+            // Always the record as it is afterwards, changed or not.
+            builder.Finish(CreateFBRecordChunkValidLengthResponse(builder, request_id, 0, code, 0, 0, 0, chunk));
+            response_type = FBMsgType_ERecordChunkValidLengthResponse;
+        }
         else if (message == FBMsgType_EDeleteChunkRangeRequest) {
             const FBInt128 id(0x0200'0000'0000'0042ULL,
                               low + (uint64_t{range_reply == TestRangeReply::OtherChunk} * 2));
@@ -332,7 +365,7 @@ struct TestChunkRouteFixture
             for (auto message :
                  {FBMsgType_EAllocateChunkRequest, FBMsgType_EQueryChunkRequest, FBMsgType_EAdvanceChunkWriteRequest,
                   FBMsgType_ESealChunkRequest, FBMsgType_EDeleteChunkRequest, FBMsgType_EDeleteChunkRangeRequest,
-                  FBMsgType_EAppendChunkRequest}) {
+                  FBMsgType_EAppendChunkRequest, FBMsgType_ERecordChunkValidLengthRequest}) {
                 crowdb_rpc_server_register_handler(service.server, message, TestChunkRouteService::handle, &service,
                                                    nullptr);
             }

@@ -43,14 +43,14 @@ class RpcChunkTransport final : public ChunkTransport
     void   submit_delete_chunk(ChunkId id, ChunkTransportCompletion completion) override;
     void   submit_append_strips(ChunkId id, uint64_t bytes, ChunkTransportCompletion completion) override;
     Status record_written(ChunkId id, uint64_t boundary) override;
+    [[nodiscard]] bool abandoned(ChunkId id) const noexcept override;
     void submit_verify_fixed_read_fence_from(ChunkId id, uint64_t from_offset, uint32_t mirrors, ChunkIoContext context,
                                              ChunkTransportCompletion completion) const override;
     void submit_delete_chunk_ranges(ChunkId id, std::span<const ChunkByteRange> ranges, bool *chunk_deleted,
                                     ChunkTransportCompletion completion) override;
     void submit_advance_write(ChunkId id, uint64_t expected, uint64_t acknowledged,
                               ChunkTransportCompletion completion) override;
-    void submit_seal_chunk(ChunkId id, uint64_t epoch, uint64_t acknowledged,
-                           ChunkTransportCompletion completion) override;
+    void submit_seal_chunk(ChunkId id, uint64_t epoch, uint64_t written, ChunkTransportCompletion completion) override;
 
     [[nodiscard]] bool valid() const;
     // Renews the lease of an open chunk now instead of when its timer is due.

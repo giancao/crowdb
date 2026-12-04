@@ -63,8 +63,24 @@ impl LifecycleHandler {
                 "range deletion requires a bitmap chunk".into(),
             ));
         }
-        // Only a confirmed range can be retired, on active and sealed chunks
-        // alike: a zero bit beyond the cursor means unwritten.
+        // The owner of an open chunk keeps its write position in memory and
+        // tells ChunkDB only when the record is updated anyway, as it is
+        // here. What it knows to be written is recorded first; if no unit
+        // changes, nothing is persisted and the record stays as it was.
+        let mut recorded = None;
+        if chunk.state == ChunkState::Active as i32 && request.valid_length > chunk.acknowledged_cursor {
+            if request.valid_length > u64::from(chunk.capacity).saturating_mul(1024) {
+                return Err(LifecycleError::InvalidRequest(
+                    "valid length exceeds the chunk's capacity".into(),
+                ));
+            }
+            recorded = Some(chunk.clone());
+            let from = chunk.acknowledged_cursor;
+            chunk_bitmap::mark_written(&mut chunk, from, request.valid_length);
+            chunk.acknowledged_cursor = request.valid_length;
+        }
+        // Only a recorded range can be retired, on active and sealed chunks
+        // alike: a zero bit beyond the recorded length means unwritten.
         let confirmed = chunk_bitmap::align_up(chunk.acknowledged_cursor, unit);
         let mut spans = Vec::with_capacity(request.ranges.len());
         for range in &request.ranges {
@@ -88,7 +104,7 @@ impl LifecycleHandler {
             // Every unit was already clear: repeating a retirement is a no-op.
             return Ok(DeleteChunkRangeResponse {
                 reclaimed: false,
-                chunk: Some(chunk),
+                chunk: Some(recorded.unwrap_or(chunk)),
             });
         }
         if request.expected_modify_ts != 0 && chunk.modify_ts != request.expected_modify_ts {

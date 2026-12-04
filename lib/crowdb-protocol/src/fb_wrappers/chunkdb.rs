@@ -13,7 +13,7 @@
 use crate::chunkdb_fb::{
     FBAdvanceChunkWriteResponse, FBAllocateChunkResponse, FBAppendChunkResponse, FBChunk, FBChunkdbRetCode,
     FBDeleteChunkRangeResponse, FBDeleteChunkResponse, FBListChunksResponse, FBQueryChunkResponse,
-    FBSealChunkResponse,
+    FBRecordChunkValidLengthResponse, FBSealChunkResponse,
 };
 use flatbuffers::Vector;
 
@@ -37,6 +37,45 @@ impl<'a> FBAdvanceChunkWriteResponseRef<'a> {
     pub fn new(buf: &'a [u8]) -> Self {
         Self {
             root: parse_root::<FBAdvanceChunkWriteResponse>(buf),
+        }
+    }
+    pub fn valid(&self) -> bool {
+        self.root.is_some()
+    }
+    pub fn ret_code(&self) -> FBChunkdbRetCode {
+        self.root.map_or(FBChunkdbRetCode::Internal, |r| r.ret_code())
+    }
+    pub fn error_msg(&self) -> Option<&'a str> {
+        self.root.and_then(|r| r.error_msg())
+    }
+    pub fn request_id(&self) -> Option<u64> {
+        self.root.map(|r| r.id())
+    }
+    pub fn ok(&self) -> bool {
+        self.root.is_some_and(|r| is_ok(r.ret_code()))
+    }
+    pub fn range_start(&self) -> u32 {
+        self.root.map_or(0, |r| r.range_start())
+    }
+    pub fn range_end(&self) -> u32 {
+        self.root.map_or(0, |r| r.range_end())
+    }
+    pub fn chunk(&self) -> Option<FBChunk<'a>> {
+        self.root.and_then(|r| r.chunk())
+    }
+}
+
+// ── FBRecordChunkValidLengthResponseRef ──────────────────────────────
+
+/// Zero-copy view over an `FBRecordChunkValidLengthResponse` control buffer.
+pub struct FBRecordChunkValidLengthResponseRef<'a> {
+    root: Option<FBRecordChunkValidLengthResponse<'a>>,
+}
+
+impl<'a> FBRecordChunkValidLengthResponseRef<'a> {
+    pub fn new(buf: &'a [u8]) -> Self {
+        Self {
+            root: parse_root::<FBRecordChunkValidLengthResponse>(buf),
         }
     }
     pub fn valid(&self) -> bool {

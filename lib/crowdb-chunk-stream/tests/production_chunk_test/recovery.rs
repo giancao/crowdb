@@ -50,12 +50,16 @@ async fn recover_case(shorter: bool, corrupt: bool) {
     let memory = MemoryStreamStore::new(1024);
     cold.bind_writer(name, 10, memory.claim_writer(name, 10).await.unwrap());
     let recovered = cold.recover_tail(name, 10, &active).await.unwrap();
-    assert_eq!(
-        recovered.physical_end,
-        if shorter { first_end } else { final_end }
-    );
-    assert_eq!(recovered.logical_end, if shorter { 5 } else { 11 });
-    assert_eq!(recovered.extents.len(), if shorter { 1 } else { 2 });
+    // A replica whose first append does not carry a matching checksum holds
+    // none of this chunk's data, and the shortest replica that reads decides.
+    let (physical, logical, extents) = match (shorter, corrupt) {
+        (_, true) => (0, 0, 0),
+        (true, false) => (first_end, 5, 1),
+        (false, false) => (final_end, 11, 2),
+    };
+    assert_eq!(recovered.physical_end, physical);
+    assert_eq!(recovered.logical_end, logical);
+    assert_eq!(recovered.extents.len(), extents);
     assert_eq!(allocator.advance_calls.load(Ordering::Acquire), 0);
     cold.seal(active.chunk_id, 10, recovered.physical_end)
         .await
@@ -83,7 +87,7 @@ async fn cold_adapter_uses_the_shortest_healthy_complete_prefix() {
 }
 
 #[tokio::test]
-async fn cold_adapter_does_not_turn_a_corrupt_replica_into_an_empty_tail() {
+async fn cold_adapter_ends_the_tail_where_a_replica_that_reads_stops_matching() {
     recover_case(false, true).await;
 }
 

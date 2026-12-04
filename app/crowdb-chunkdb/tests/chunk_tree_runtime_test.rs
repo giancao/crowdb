@@ -710,6 +710,117 @@ async fn maintenance_clears_the_pages_a_retired_root_dropped_while_their_stages_
     );
 }
 
+/// The Tree chunks of one writer that are still open.
+async fn open_tree_chunks(stack: &TestRuntimeStack) -> Vec<crowdb_protocol::chunkdb::rpc::Chunk> {
+    let mut chunks: Vec<_> = stack
+        .harness
+        .store
+        .list_chunks(None, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|chunk| {
+            chunk.state == ChunkState::Active as i32
+                && (chunk.chunk_type == ChunkType::BtreePage as i32
+                    || chunk.chunk_type == ChunkType::PageIndex as i32)
+        })
+        .collect();
+    chunks.sort_by_key(|chunk| chunk.id.map(|id| (id.high, id.low)));
+    chunks
+}
+
+/// Runs `ChunkDB`'s finalize task of `chunk` now instead of when it is due.
+async fn finalize_now(stack: &TestRuntimeStack, chunk: &crowdb_protocol::chunkdb::rpc::Chunk) {
+    use common::cluster::{DATA_GROUP_ID, STORE_ID};
+    use crowdb_chunkdb::{
+        conversion::io::ConversionDiskIo,
+        finalize::FinalizeChunkTaskHandler,
+        routing::{default_binding_table, BindingCache},
+        task::{TaskHandler, TaskOutcome, TaskStore},
+    };
+    use crowdb_protocol::chunk_task::TASK_KIND_FINALIZE_CHUNK;
+    let id = chunk.id.unwrap();
+    let bindings = BindingCache::new();
+    bindings
+        .replace(default_binding_table(STORE_ID, DATA_GROUP_ID))
+        .unwrap();
+    let mut task = TaskStore::new(stack.cluster.make_crowdb_client(), bindings)
+        .get(&id, TASK_KIND_FINALIZE_CHUNK, &id)
+        .await
+        .unwrap()
+        .expect("an open chunk has its finalize task");
+    task.eligible_at_ms = 0;
+    let io = Arc::new(
+        ConversionDiskIo::connect(
+            &stack.cluster.make_service_registry_client(),
+            &stack.cluster.make_hardware_client(),
+        )
+        .await
+        .unwrap(),
+    );
+    let outcome = FinalizeChunkTaskHandler::new(Arc::clone(&stack.harness.handler), io)
+        .execute(&task)
+        .await;
+    assert!(matches!(outcome, TaskOutcome::Complete), "{id:?}: {outcome:?}");
+}
+
+/// The writer keeps where it wrote in memory, so the records of its open
+/// chunks say nothing was written however many roots it published. `ChunkDB`'s
+/// task, which takes over a chunk whose writer is gone, finds where each ends
+/// by its frames and seals there. That covers every place the roots list:
+/// each of them reads afterwards, on a host of its own, within the seals.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chunkdb_finds_where_open_tree_chunks_end_and_every_published_root_reads_within_it() {
+    let stack = TestRuntimeStack::start().await;
+    let host = storage_retaining_roots(&stack.cluster, &stack.io, &stack.process, 3).await;
+    let bootstrap = BootstrapPartitionConfig {
+        partition_id: Id128 { high: 17, low: 18 },
+        tree_id: 42,
+        stream_name: StreamName { high: 19, low: 20 },
+        owner_epoch: 1,
+        metadata_group_id: 1,
+    };
+    let (partition, pages, checkpoints) = checkpoint_values(&host, &bootstrap, 3).await;
+    let open = open_tree_chunks(&stack).await;
+    for purpose in [ChunkType::BtreePage, ChunkType::PageIndex] {
+        assert!(
+            open.iter().any(|chunk| chunk.chunk_type == purpose as i32),
+            "{purpose:?}: {open:?}"
+        );
+    }
+    // Three roots are published and nothing about them was persisted here.
+    assert!(
+        open.iter().all(|chunk| chunk.acknowledged_cursor == 0),
+        "{open:?}"
+    );
+    for chunk in &open {
+        finalize_now(&stack, chunk).await;
+        let sealed = stack
+            .harness
+            .handler
+            .query_chunk(&chunk.id.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(sealed.state, ChunkState::Sealed as i32, "{sealed:?}");
+        assert!(sealed.acknowledged_cursor > 0, "{sealed:?}");
+    }
+    // The writer finds its chunks sealed when it closes, and leaves them so.
+    partition.suspend_for_shutdown(1).await.unwrap();
+    tokio::task::spawn_blocking(move || drop((partition, pages)))
+        .await
+        .unwrap();
+    host.drain_pin_releases().await;
+    drop(host);
+    for checkpoint in checkpoints {
+        let generation = checkpoint.root_manifest_generation;
+        assert_eq!(
+            root_value(&stack, 3, generation).await,
+            Ok((20_000, u8::try_from(generation).unwrap())),
+            "generation {generation}"
+        );
+    }
+}
+
 /// What the chunks of one kind that still exist hold.
 #[derive(Default)]
 struct KindUsage {
@@ -828,11 +939,11 @@ async fn page_chunks_of_one_writer_grow_by_appended_strips() {
         pages.iter().all(|chunk| chunk.state == ChunkState::Active as i32),
         "{pages:?}"
     );
-    let confirmed: u64 = pages.iter().map(|chunk| chunk.acknowledged_cursor).sum();
+    // The writer keeps where it wrote in memory. While its chunks are open
+    // their records only show the strips they grew by.
     let written = ROUNDS * KEYS * u64::try_from(VALUE_BYTES).unwrap();
-    assert!(confirmed >= written, "confirmed={confirmed} written={written}");
     let capacity: u64 = pages.iter().map(|chunk| u64::from(chunk.capacity) * 1024).sum();
-    assert!(capacity >= confirmed, "capacity={capacity} confirmed={confirmed}");
+    assert!(capacity >= written, "capacity={capacity} written={written}");
     assert!(pages.iter().any(|chunk| chunk.strips.len() > 1), "{pages:?}");
     for key in [0, KEYS / 2, KEYS - 1] {
         let value = partition
@@ -848,6 +959,18 @@ async fn page_chunks_of_one_writer_grow_by_appended_strips() {
         .await
         .unwrap();
     host.drain_pin_releases().await;
+    // Closing sealed each chunk where its writer stopped.
+    let chunks = stack.harness.store.list_chunks(None, 1_000).await.unwrap();
+    let pages: Vec<_> = chunks
+        .iter()
+        .filter(|chunk| chunk.chunk_type == ChunkType::BtreePage as i32)
+        .collect();
+    assert!(
+        pages.iter().all(|chunk| chunk.state == ChunkState::Sealed as i32),
+        "{pages:?}"
+    );
+    let sealed: u64 = pages.iter().map(|chunk| chunk.acknowledged_cursor).sum();
+    assert!(sealed >= written, "sealed={sealed} written={written}");
 }
 
 /// A measurement, not a contract; run it by name with `--ignored --nocapture`.

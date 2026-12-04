@@ -124,31 +124,34 @@ TEST_F(RpcChunkFixedIo, ReadRequiresNewServerReceiptAndKeepsOriginalRequestAge)
               Code::kNotSupported);
 }
 
-TEST_F(RpcChunkFixedIo, TheWriterReadsWhatItWroteBeforeTheCursorIsAdvanced)
+// ChunkDB's record of an open chunk says nothing about where its writer got
+// to: the writer keeps that in memory and does not persist it for a root. A
+// read is bounded by the chunk's layout, and what comes back is checked
+// against the frame's checksum and chunk id by the reader of the pack.
+TEST_F(RpcChunkFixedIo, AnOpenChunkIsReadWithinItsLayoutWhateverLengthChunkDbRecorded)
 {
     const ChunkIoContext context{.created_ms = 1234};
     io.age_receipt.store(true);
     std::array<uint8_t, 4> data{};
-    auto                   read = [&] {
-        return await_chunk_rpc<&RpcChunkTransport::submit_read_fixed_mirror>(*transport, id, 0, 0, data.data(),
+    auto                   read = [&](uint64_t offset) {
+        return await_chunk_rpc<&RpcChunkTransport::submit_read_fixed_mirror>(*transport, id, 0, offset, data.data(),
                                                                              data.size(), context);
     };
-    // Nothing is written yet and nothing is acknowledged.
-    EXPECT_EQ(read().code(), Code::kUnavailable);
-    // Every advance persists the chunk record, so the writer records what it
-    // wrote and reads it back without one.
-    ASSERT_TRUE(transport->record_written(id, 4).ok());
-    ASSERT_TRUE(read().ok());
+    ASSERT_TRUE(read(0).ok());
     EXPECT_EQ(data, (std::array<uint8_t, 4>{1, 2, 3, 4}));
     EXPECT_EQ(fixture.services[0].advances.load(), 0U);
-    // The boundary stays inside the chunk, and only an open chunk of this
-    // writer has one.
+    EXPECT_EQ(fixture.services[0].acknowledged.load(), 0U);
+    // Past the strips the chunk has there is nothing to read.
+    EXPECT_EQ(read(uint64_t{TestChunkRouteService::kStripKb} * 1024).code(), Code::kUnavailable);
+    // The boundary the writer records stays inside the chunk, and only an
+    // open chunk of this writer has one.
+    ASSERT_TRUE(transport->record_written(id, 4).ok());
     EXPECT_EQ(transport->record_written(id, (uint64_t{TestChunkRouteService::kStripKb} * 1024) + 1).code(),
               Code::kInvalidArgument);
     EXPECT_EQ(transport->record_written(ChunkId(0x0200'0000'0000'0042ULL, 146), 4).code(), Code::kUnavailable);
 }
 
-TEST_F(RpcChunkFixedIo, AReaderLooksAgainOnceWhenTheCursorMovedPastItsCachedLayout)
+TEST_F(RpcChunkFixedIo, AnotherProcessReadsAnOpenChunkWithoutAskingForItsLengthAndASealedOneUpToItsSeal)
 {
     const ChunkIoContext context{.created_ms = 1234};
     io.age_receipt.store(true);
@@ -160,23 +163,26 @@ TEST_F(RpcChunkFixedIo, AReaderLooksAgainOnceWhenTheCursorMovedPastItsCachedLayo
     ASSERT_TRUE(await_chunk_rpc<&RpcChunkTransport::submit_query_chunk>(*reader, id, &layout).ok());
     EXPECT_EQ(layout.acknowledged_bytes, 0U);
     EXPECT_FALSE(layout.sealed);
-    // The writer advances after the reader cached that layout.
-    ASSERT_TRUE(await_chunk_rpc<&RpcChunkTransport::submit_advance_write>(*transport, id, 0, 4).ok());
     const auto             queries = service.queries.load();
     std::array<uint8_t, 8> data{};
-    auto                   read = [&](size_t length) {
-        return await_chunk_rpc<&RpcChunkTransport::submit_read_fixed_mirror>(*reader, id, 0, 0, data.data(), length,
+    auto                   read = [&](RpcChunkTransport &from, uint64_t offset, size_t length) {
+        return await_chunk_rpc<&RpcChunkTransport::submit_read_fixed_mirror>(from, id, 0, offset, data.data(), length,
                                                                              context);
     };
-    ASSERT_TRUE(read(4).ok());
+    // Nothing was recorded on ChunkDB, and the cached layout is enough.
+    ASSERT_TRUE(read(*reader, 0, 4).ok());
+    EXPECT_EQ(service.queries.load(), queries);
+    // Outside the cached layout: one fresh look, in case strips were
+    // appended, then the refusal.
+    EXPECT_EQ(read(*reader, uint64_t{TestChunkRouteService::kStripKb} * 1024, 4).code(), Code::kUnavailable);
     EXPECT_EQ(service.queries.load(), queries + 1);
-    // Inside the refreshed layout no further query is made.
-    ASSERT_TRUE(read(4).ok());
-    EXPECT_EQ(service.queries.load(), queries + 1);
-    // Past the cursor even after a fresh look: one query, then the refusal.
-    EXPECT_EQ(read(8).code(), Code::kUnavailable);
-    EXPECT_EQ(service.queries.load(), queries + 2);
     EXPECT_EQ(service.seals.load(), 0U);
+    // A sealed chunk ends at its seal.
+    service.acknowledged.store(4);
+    service.sealed.store(true);
+    const auto late = connect();
+    ASSERT_TRUE(read(*late, 0, 4).ok());
+    EXPECT_EQ(read(*late, 0, 8).code(), Code::kUnavailable);
 }
 
 TEST_F(RpcChunkFixedIo, TheFenceOfAppendedStripsLeavesTheOlderOnesOut)

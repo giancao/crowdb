@@ -112,6 +112,10 @@ impl StreamChunkStore for TestGrowingChunks {
         self.store.seal(chunk, epoch, cursor).await
     }
 
+    async fn record_valid_length(&self, chunk: ChunkId, physical_end: u64) -> Result<()> {
+        self.store.record_valid_length(chunk, physical_end).await
+    }
+
     async fn read(&self, chunk: ChunkId, offset: u64, length: usize) -> Result<Bytes> {
         self.store.read(chunk, offset, length).await
     }

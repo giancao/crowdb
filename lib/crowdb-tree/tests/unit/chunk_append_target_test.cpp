@@ -37,11 +37,6 @@ std::vector<ChunkAppendTargets::Open> pending(const ChunkAppendTargets &targets,
     const auto                              count = targets.pending(which, out);
     return {out.begin(), out.begin() + count};
 }
-
-std::vector<ChunkAppendTargets::Open> unconfirmed(const ChunkAppendTargets &targets)
-{
-    return pending(targets, Pending::kUnconfirmed);
-}
 } // namespace
 
 TEST(ChunkAppendTargets, BatchesOfAPipeGoBehindOneAnotherAndGrowTheChunkByWholeSteps)
@@ -74,7 +69,6 @@ TEST(ChunkAppendTargets, AFullChunkIsReplacedAndWaitsToBeSealedWhereItsWritingSt
 {
     ChunkAppendTargets targets;
     append(targets, 3 * kStep, chunk(1));
-    targets.confirmed(chunk(1), 2 * kStep);
     // More than the chunk may still take: a new one takes the batch.
     const auto place = append(targets, 2 * kStep, chunk(2));
     EXPECT_EQ(place.chunk, chunk(2));
@@ -83,7 +77,6 @@ TEST(ChunkAppendTargets, AFullChunkIsReplacedAndWaitsToBeSealedWhereItsWritingSt
     const auto replaced = pending(targets, Pending::kReplaced);
     ASSERT_EQ(replaced.size(), 1U);
     EXPECT_EQ(replaced[0].chunk, chunk(1));
-    EXPECT_EQ(replaced[0].confirmed, 2 * kStep);
     EXPECT_EQ(replaced[0].written, 3 * kStep);
     // A batch that fills the chunk exactly still goes into it.
     ChunkAppendTargets exact;
@@ -133,55 +126,21 @@ TEST(ChunkAppendTargets, AFailedBatchEndsItsChunkWhereTheLastGoodBatchStopped)
     EXPECT_EQ(replaced[0].written, 0U);
 }
 
-TEST(ChunkAppendTargets, WhatIsWrittenStaysUnconfirmedUntilTheCursorIsSeenThere)
-{
-    ChunkAppendTargets targets;
-    EXPECT_TRUE(unconfirmed(targets).empty());
-    append(targets, 8192, chunk(1));
-    auto pending = unconfirmed(targets);
-    ASSERT_EQ(pending.size(), 1U);
-    EXPECT_EQ(pending[0].chunk, chunk(1));
-    EXPECT_EQ(pending[0].confirmed, 0U);
-    EXPECT_EQ(pending[0].written, 8192U);
-    targets.confirmed(chunk(1), 8192);
-    EXPECT_TRUE(unconfirmed(targets).empty());
-    // A batch written after the cursor moved is pending again, from there.
-    append(targets, 4096, chunk(2));
-    pending = unconfirmed(targets);
-    ASSERT_EQ(pending.size(), 1U);
-    EXPECT_EQ(pending[0].confirmed, 8192U);
-    EXPECT_EQ(pending[0].written, 12288U);
-    // A cursor reported behind the known one changes nothing.
-    targets.confirmed(chunk(1), 4096);
-    EXPECT_EQ(unconfirmed(targets)[0].confirmed, 8192U);
-}
-
-TEST(ChunkAppendTargets, AReplacedChunkIsUnconfirmedUntilItsCursorCatchesUpAndListedUntilItIsSealed)
+TEST(ChunkAppendTargets, AnOpenChunkIsNotListedForARootAndAReplacedOneIsUntilItIsSealed)
 {
     ChunkAppendTargets targets;
     append(targets, 3 * kStep, chunk(1));
-    targets.confirmed(chunk(1), kStep);
+    // A root has nothing to do for a chunk that stays open.
+    EXPECT_TRUE(pending(targets, Pending::kReplaced).empty());
+    EXPECT_EQ(pending(targets, Pending::kAll).size(), 1U);
     append(targets, 2 * kStep, chunk(2));
-    // The new chunk and the one it replaced are both behind.
-    auto behind = unconfirmed(targets);
-    ASSERT_EQ(behind.size(), 2U);
-    EXPECT_EQ(behind[0].chunk, chunk(2));
-    EXPECT_FALSE(behind[0].replaced);
-    EXPECT_EQ(behind[1].chunk, chunk(1));
-    EXPECT_TRUE(behind[1].replaced);
-    EXPECT_EQ(behind[1].confirmed, kStep);
-    EXPECT_EQ(behind[1].written, 3 * kStep);
-    // A cursor short of what was written keeps it unconfirmed.
-    targets.confirmed(chunk(1), 2 * kStep);
-    EXPECT_EQ(unconfirmed(targets).size(), 2U);
-    targets.confirmed(chunk(1), 3 * kStep);
-    behind = unconfirmed(targets);
-    ASSERT_EQ(behind.size(), 1U);
-    EXPECT_EQ(behind[0].chunk, chunk(2));
-    // It still waits for its seal, and a close meets it too.
+    // The replaced one waits for its seal where its writing stopped, and a
+    // close meets both.
     auto replaced = pending(targets, Pending::kReplaced);
     ASSERT_EQ(replaced.size(), 1U);
-    EXPECT_EQ(replaced[0].confirmed, 3 * kStep);
+    EXPECT_EQ(replaced[0].chunk, chunk(1));
+    EXPECT_TRUE(replaced[0].replaced);
+    EXPECT_EQ(replaced[0].written, 3 * kStep);
     EXPECT_EQ(pending(targets, Pending::kAll).size(), 2U);
     targets.closed(chunk(1));
     EXPECT_TRUE(pending(targets, Pending::kReplaced).empty());
@@ -192,7 +151,6 @@ TEST(ChunkAppendTargets, AClosedChunkLeavesItsPipeWithoutOne)
 {
     ChunkAppendTargets targets;
     append(targets, 8192, chunk(1));
-    targets.confirmed(chunk(1), 8192);
     targets.closed(chunk(1));
     EXPECT_TRUE(pending(targets, Pending::kAll).empty());
     // The next batch starts a chunk, and nothing is left to replace.

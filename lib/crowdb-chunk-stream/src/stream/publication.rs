@@ -16,7 +16,9 @@ pub(super) async fn publish_state(state: &mut WorkerState) -> Result<()> {
         .as_ref()
         .ok_or(StreamError::WriteStalled)?
         .check()?;
-    super::checkpoint::flush(state).await?;
+    // The writer's position in the tail chunk is not persisted on ChunkDB:
+    // the stream's own record, published below, says where its data ends,
+    // and the writer seals the chunk there when it is done with it.
     let _timer = PhaseTimer::start(&perf().publish);
     let build = PhaseTimer::start(&perf().record_build);
     let (tail, previous) = build_records(state)?;

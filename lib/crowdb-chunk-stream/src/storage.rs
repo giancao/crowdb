@@ -136,6 +136,12 @@ pub trait StreamChunkStore: Send + Sync {
     /// Renews the one Active-chunk liveness task without advancing its cursor.
     async fn renew_liveness(&self, chunk_id: ChunkId, writer_epoch: u64) -> Result<()>;
     async fn seal(&self, chunk_id: ChunkId, writer_epoch: u64, cursor: u64) -> Result<()>;
+    /// Records on the chunk that it holds valid data up to `physical_end`
+    /// and leaves it open. A writer that takes a stream over does not own
+    /// the chunk the previous writer left: only a chunk's own writer seals
+    /// it, or `ChunkDB`'s task once that writer is gone. A later seal cannot
+    /// go below the recorded length.
+    async fn record_valid_length(&self, chunk_id: ChunkId, physical_end: u64) -> Result<()>;
     async fn read(&self, chunk_id: ChunkId, physical_offset: u64, length: usize) -> Result<Bytes>;
     /// Reads and validates a public stream frame before its payload is exposed.
     ///

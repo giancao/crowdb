@@ -23,7 +23,6 @@ mod capacity;
 mod capacity_plan;
 #[cfg(feature = "test-util")]
 pub use capacity_plan::capacity_target_for_tests;
-mod checkpoint;
 mod collection;
 mod liveness;
 mod observation;
@@ -222,7 +221,6 @@ struct WorkerState {
     owner_session: [u8; 16],
     extents: Vec<Extent>,
     mirror_shadow: MirrorShadow,
-    checkpoint: Option<checkpoint::PendingCheckpoint>,
     capacity_preparation: Option<preparation::CapacityPreparation>,
     capacity_failure: Option<(ChunkId, StreamError)>,
     capacity_exhausted: Option<ChunkId>,
@@ -349,7 +347,6 @@ impl ChunkStream {
             collection_after: None,
             extents: Vec::new(),
             mirror_shadow: MirrorShadow::default(),
-            checkpoint: None,
             capacity_preparation: None,
             capacity_failure: None,
             capacity_exhausted: None,

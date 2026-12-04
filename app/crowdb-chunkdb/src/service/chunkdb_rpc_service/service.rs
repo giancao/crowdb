@@ -170,6 +170,15 @@ impl ChunkdbRpcService {
             ),
         );
         server.register_handler(
+            FBMsgType::ERecordChunkValidLengthRequest.0 as u16,
+            Self::make_handler(
+                Arc::clone(self),
+                Arc::clone(server),
+                RequestKind::RecordChunkValidLength,
+                Self::handle_record_valid_length,
+            ),
+        );
+        server.register_handler(
             FBMsgType::EReserveStripGroupRequest.0 as u16,
             Self::make_handler(
                 Arc::clone(self),

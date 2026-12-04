@@ -528,6 +528,13 @@ impl ChunkAllocator for MetricsChunkAllocator {
         self.inner.advance_chunk_write(req).await
     }
 
+    async fn record_chunk_valid_length(
+        &self,
+        req: crowdb_protocol::chunkdb::rpc::RecordChunkValidLengthRequest,
+    ) -> Result<crowdb_protocol::chunkdb::rpc::RecordChunkValidLengthResponse> {
+        self.inner.record_chunk_valid_length(req).await
+    }
+
     async fn seal_chunk(&self, req: SealChunkRequest) -> Result<SealChunkResponse> {
         let mut operation = self.metrics.chunk_seal.start();
         let result = self.inner.seal_chunk(req).await;

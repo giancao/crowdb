@@ -25,6 +25,86 @@ fn ranges(id: ChunkId, ranges: &[(u32, u32)]) -> DeleteChunkRangeRequest {
             .map(|&(offset, size)| ChunkRange { offset, size })
             .collect(),
         expected_modify_ts: 0,
+        valid_length: 0,
+    }
+}
+
+/// The owner of an open chunk keeps where it wrote in memory and persists it
+/// only with an update the record gets anyway. A range deletion is one: it
+/// carries the position, and the record is raised to it before the ranges are
+/// checked, in the one write.
+#[tokio::test]
+async fn a_range_deletion_brings_the_writers_position_along_in_the_same_update() {
+    let cluster = KvCluster::start_pinned().await;
+    seed_hardware(&cluster.make_hardware_client()).await;
+    let _diskdb = DiskdbServer::start(&cluster).await;
+    let harness = ChunkdbHarness::start(&cluster).await;
+    let handler = &harness.handler;
+    for purpose in [ChunkType::BtreePage, ChunkType::PageIndex] {
+        let chunk = handler
+            .allocate_chunk(
+                None,
+                UNIT_SIZE_BYTES / 1024,
+                1,
+                StripType::Mirror,
+                0,
+                0,
+                3,
+                purpose,
+                17,
+                30_000,
+            )
+            .await
+            .unwrap();
+        let id = chunk.id.unwrap();
+        assert_eq!(chunk.acknowledged_cursor, 0, "{purpose:?}");
+        // Without the position the range lies past everything recorded.
+        assert!(
+            matches!(
+                handler.delete_chunk_range(&range(id, 4096, 4096)).await,
+                Err(LifecycleError::StateConflict)
+            ),
+            "{purpose:?}"
+        );
+        assert_eq!(handler.query_chunk(&id).await.unwrap(), chunk, "{purpose:?}");
+        // Six units are written; the second and third are retired.
+        let mut request = ranges(id, &[(4096, 2 * 4096)]);
+        request.valid_length = 6 * 4096;
+        let cleared = handler.delete_chunk_range(&request).await.unwrap().chunk.unwrap();
+        assert_eq!(cleared.acknowledged_cursor, 6 * 4096, "{purpose:?}");
+        assert_eq!(cleared.strips[0].usage_bitmap[0], 0b0011_1001, "{purpose:?}");
+        assert_eq!(cleared.modify_ts, chunk.modify_ts + 1, "{purpose:?}");
+        assert_eq!(cleared.writer_epoch, chunk.writer_epoch, "{purpose:?}");
+        assert_eq!(handler.query_chunk(&id).await.unwrap(), cleared, "{purpose:?}");
+        // A request that clears nothing persists nothing, a longer position
+        // included.
+        let mut again = ranges(id, &[(4096, 4096)]);
+        again.valid_length = 8 * 4096;
+        assert_eq!(
+            handler.delete_chunk_range(&again).await.unwrap().chunk.unwrap(),
+            cleared,
+            "{purpose:?}"
+        );
+        assert_eq!(handler.query_chunk(&id).await.unwrap(), cleared, "{purpose:?}");
+        // What the chunk was never given cannot be written.
+        let mut beyond = ranges(id, &[(0, 4096)]);
+        beyond.valid_length = u64::from(cleared.capacity) * 1024 + 4096;
+        assert!(
+            matches!(
+                handler.delete_chunk_range(&beyond).await,
+                Err(LifecycleError::InvalidRequest(_))
+            ),
+            "{purpose:?}"
+        );
+        // A sealed chunk has its length: the position changes nothing.
+        let sealed = handler.seal_chunk_bytes(&id, 6 * 4096).await.unwrap();
+        let mut late = ranges(id, &[(5 * 4096, 4096)]);
+        late.valid_length = 8 * 4096;
+        let after = handler.delete_chunk_range(&late).await.unwrap().chunk.unwrap();
+        assert_eq!(
+            after.acknowledged_cursor, sealed.acknowledged_cursor,
+            "{purpose:?}"
+        );
     }
 }
 

@@ -39,6 +39,11 @@ pub enum FrameScanStop {
     Running,
     Failed,
     Unwritten,
+    /// What follows the prefix is not a frame of this chunk: its checksum or
+    /// its chunk id does not match, or it is no frame at all. A block keeps
+    /// what its previous owner wrote until the new one writes over it, so
+    /// this is where the chunk's data ends on this replica.
+    NotOfChunk,
     IncompleteAtCapacity,
     ExactCapacity,
 }

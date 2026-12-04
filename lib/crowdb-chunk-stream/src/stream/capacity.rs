@@ -90,7 +90,6 @@ pub(super) async fn rollover(state: &mut WorkerState) -> Result<()> {
         .chunks
         .seal(active.chunk_id, state.writer_epoch, active.acknowledged_cursor)
         .await?;
-    state.checkpoint = None;
     let tail = state.tail_view.load(Ordering::Acquire);
     state.progress.logical_tail = tail;
     let mut successor = successor::take(state).await?;

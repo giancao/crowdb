@@ -239,6 +239,53 @@ impl ChunkdbRpcTransport {
         })
     }
 
+    /// Raise the valid length an unsealed chunk's record gives to what the
+    /// caller found. The reply carries the record as it is afterwards.
+    pub async fn send_record_chunk_valid_length(
+        &self,
+        rpc_endpoint: &str,
+        req: &crowdb_protocol::chunkdb::rpc::RecordChunkValidLengthRequest,
+    ) -> Result<crowdb_protocol::chunkdb::rpc::RecordChunkValidLengthResponse> {
+        use crowdb_protocol::chunkdb_fb::{
+            FBRecordChunkValidLengthRequest, FBRecordChunkValidLengthRequestArgs,
+        };
+        use crowdb_protocol::fb_wrappers::chunkdb::FBRecordChunkValidLengthResponseRef;
+        let req_id = self.next_id();
+        let conn = self.conn_for(rpc_endpoint)?;
+        let mut builder = FlatBufferBuilder::new();
+        let chunk_id = req.chunk_id.as_ref().map(|id| FBInt128::new(id.high, id.low));
+        let fb_req = FBRecordChunkValidLengthRequest::create(
+            &mut builder,
+            &FBRecordChunkValidLengthRequestArgs {
+                id: req_id,
+                rpc_create_nano: 0,
+                chunk_id: chunk_id.as_ref(),
+                expected_modify_ts: req.expected_modify_ts,
+                valid_length: req.valid_length,
+            },
+        );
+        builder.finish(fb_req, None);
+        let response = call_rpc(
+            self,
+            &conn,
+            req_id,
+            Buffer::from_bytes(builder.finished_data()),
+            FBMsgType::ERecordChunkValidLengthRequest.0 as u16,
+            rpc_endpoint,
+        )
+        .await?;
+        let response = FBRecordChunkValidLengthResponseRef::new(response.bytes());
+        if !response.valid() {
+            return Err(ChunkdbClientError::Rpc(
+                "record_chunk_valid_length response malformed".into(),
+            ));
+        }
+        check_ret_code(response.ret_code(), response.error_msg())?;
+        Ok(crowdb_protocol::chunkdb::rpc::RecordChunkValidLengthResponse {
+            chunk: response.chunk().map(|chunk| parse_fb_chunk(&chunk)).transpose()?,
+        })
+    }
+
     // ── AppendChunk ───────────────────────────────────────────────
 
     /// Send an `AppendChunk` request via crowdb-rpc.
@@ -594,6 +641,7 @@ impl ChunkdbRpcTransport {
             chunk_id: chunk_id_off.as_ref(),
             ranges: Some(ranges),
             expected_modify_ts: req.expected_modify_ts,
+            valid_length: req.valid_length,
         };
         let fb_req = FBDeleteChunkRangeRequest::create(&mut builder, &args);
         builder.finish(fb_req, None);

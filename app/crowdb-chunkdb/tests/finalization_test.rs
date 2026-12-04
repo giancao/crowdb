@@ -353,6 +353,7 @@ async fn finalizer_keeps_a_retired_range_cleared_while_recovering_later_writes()
                 size: 1000,
             }],
             expected_modify_ts: 0,
+            valid_length: 0,
         })
         .await
         .unwrap();
@@ -738,5 +739,119 @@ async fn the_finalize_deadline_follows_the_configured_writer_liveness() {
             "liveness {liveness_ms}: due {} after an allocation between {before} and {after}",
             task.eligible_at_ms
         );
+    }
+}
+
+/// What a Tree chunk on reused blocks looks like to the finalizer: every
+/// frame the writer confirmed is there, and the unit after the last one still
+/// holds what the previous owner of the block wrote.
+async fn finalize_tree_chunk_with_tail(tail: Vec<u8>) -> (TaskOutcome, crowdb_protocol::chunkdb::rpc::Chunk) {
+    let cluster = KvCluster::start_pinned().await;
+    let hardware = cluster.make_hardware_client();
+    seed_hardware(&hardware).await;
+    let _diskdb = DiskdbServer::start(&cluster).await;
+    let service = cluster.make_service_registry_client();
+    let mut diskio = Vec::new();
+    for index in 0..4 {
+        diskio.push(
+            common::diskio_stub::TestDiskio::start(
+                &service,
+                9000 + index,
+                100 + index,
+                10 + index,
+                1000 + index,
+            )
+            .await,
+        );
+    }
+    let harness = ChunkdbHarness::start(&cluster).await;
+    let io = Arc::new(ConversionDiskIo::connect(&service, &hardware).await.unwrap());
+    let chunk = harness
+        .handler
+        .allocate_chunk(
+            None,
+            1,
+            1,
+            StripType::Mirror,
+            0,
+            0,
+            3,
+            ChunkType::BtreePage,
+            1,
+            60_000,
+        )
+        .await
+        .unwrap();
+    let id = chunk.id.unwrap();
+    let mut image = compressed_tree_pack(id);
+    let confirmed = image.len() as u64;
+    image.extend_from_slice(&tail);
+    let strip = &chunk.strips[0];
+    let Some(crowdb_protocol::chunkdb::rpc::Strip::MirrorStrip(mirrors)) = &strip.strip else {
+        panic!("expected mirrors");
+    };
+    for segment in &mirrors.segments {
+        io.write_segment(
+            segment,
+            u64::from(strip.unit_kb) * 1024,
+            bytes::Bytes::from(image.clone()),
+        )
+        .await
+        .unwrap();
+    }
+    harness
+        .handler
+        .advance_chunk_write(&id, 1, chunk.modify_ts, confirmed, None, 60_000)
+        .await
+        .unwrap();
+    let bindings = BindingCache::new();
+    bindings
+        .replace(default_binding_table(STORE_ID, DATA_GROUP_ID))
+        .unwrap();
+    let mut task = TaskStore::new(cluster.make_crowdb_client(), bindings)
+        .get(&id, TASK_KIND_FINALIZE_CHUNK, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    task.eligible_at_ms = 0;
+    let outcome = FinalizeChunkTaskHandler::new(Arc::clone(&harness.handler), io)
+        .execute(&task)
+        .await;
+    (outcome, harness.handler.query_chunk(&id).await.unwrap())
+}
+
+/// A block is not cleared between owners. After the last frame its writer
+/// confirmed, a Tree chunk on reused blocks still holds what the block's
+/// previous owner wrote: a whole frame of another chunk, or anything at all.
+/// Neither carries this chunk's id under a matching checksum, so the chunk's
+/// data ends before it and the chunk is sealed there.
+#[tokio::test]
+async fn finalizer_seals_a_tree_chunk_before_what_a_previous_owner_left_on_its_blocks() {
+    use crowdb_protocol::frame::{encode_frame_parts, FrameExtension, FrameType};
+    let other = crowdb_protocol::common::ChunkId {
+        high: ((ChunkType::BtreePage as u64) << 56) | 7,
+        low: 9,
+    };
+    let mut frame = encode_frame_parts(
+        FrameType::BtreePage,
+        FrameExtension::None,
+        other,
+        &[0x7A_u8; 16],
+        &[0x43_u8; 3000],
+        true,
+        1,
+    )
+    .unwrap();
+    frame.resize(frame.len().next_multiple_of(4096), 0);
+    for tail in [frame, vec![0xAB; 4096], vec![0; 4096]] {
+        let first = tail[0];
+        let (outcome, chunk) = finalize_tree_chunk_with_tail(tail).await;
+        assert!(
+            matches!(outcome, TaskOutcome::Complete),
+            "tail {first:#x}: {outcome:?}"
+        );
+        assert_eq!(chunk.state, ChunkState::Sealed as i32, "tail {first:#x}");
+        assert_eq!(chunk.acknowledged_cursor, 4 * 4096, "tail {first:#x}");
+        assert_eq!(chunk.strips[0].usage_bitmap[0], 0b0000_1111, "tail {first:#x}");
     }
 }

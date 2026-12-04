@@ -34,13 +34,11 @@ struct ChunkAppendPlace
 // starts with none, so it never continues a chunk of its predecessor.
 //
 // A pipe runs one batch at a time and is the only one to move its targets on.
-// A root commit and a close read them from other threads to bring ChunkDB's
-// record of each chunk up to what was written; snapshots are replaced by
-// compare-and-swap.
+// A root commit and a close read them from other threads to end the chunks
+// that get no more writes; snapshots are replaced by compare-and-swap.
 //
-// A replaced chunk gets no more writes. It stays listed until it is sealed:
-// a root may list pages in it, and no root is published above a cursor
-// ChunkDB did not persist.
+// A replaced chunk gets no more writes. It stays listed until its writer has
+// sealed it where it wrote.
 class ChunkAppendTargets
 {
   public:
@@ -49,9 +47,10 @@ class ChunkAppendTargets
     struct Open
     {
         ChunkId  chunk;
-        uint64_t capacity  = 0; // bytes of strips asked for so far
-        uint64_t written   = 0; // every mirror holds the bytes below it
-        uint64_t confirmed = 0; // ChunkDB's cursor as this writer last saw it
+        uint64_t capacity = 0; // bytes of strips asked for so far
+        // Every mirror holds the bytes below it. Only the writer knows this
+        // while the chunk is open: it is not persisted on ChunkDB.
+        uint64_t written = 0;
         // A batch into the chunk failed: nothing more goes behind it.
         bool broken = false;
         // A newer chunk took its place; it waits to be sealed.
@@ -60,9 +59,8 @@ class ChunkAppendTargets
 
     // Which chunks a listing gives.
     enum class Pending : uint8_t {
-        kUnconfirmed, // those whose cursor is behind what was written
-        kReplaced,    // those a newer chunk replaced
-        kAll,         // every chunk listed here, for a close
+        kReplaced, // those a newer chunk replaced
+        kAll,      // every chunk listed here, for a close
     };
 
     // Chooses where the batch of `bytes` goes. `fresh` names the chunk to
@@ -73,10 +71,12 @@ class ChunkAppendTargets
     void written(size_t pipe, PagePurpose purpose, const ChunkAppendPlace &place, uint64_t bytes);
     // The batch failed or its outcome is unknown.
     void failed(size_t pipe, PagePurpose purpose, const ChunkAppendPlace &place);
-    // ChunkDB's cursor of `chunk` now stands at `cursor`.
-    void confirmed(ChunkId chunk, uint64_t cursor);
-    // `chunk` was sealed or deleted: it is listed no more.
+    // `chunk` was sealed or deleted, or its writer gave it up: it is listed
+    // no more.
     void closed(ChunkId chunk);
+    // The writer gave up `chunk` while it was open: nothing more goes into
+    // it, and the next batch of its pipe starts a new chunk.
+    void abandon(ChunkId chunk);
     // Fills `out` with the chunks `which` asks for and returns how many it
     // wrote; there may be more.
     size_t pending(Pending which, std::span<Open> out) const;

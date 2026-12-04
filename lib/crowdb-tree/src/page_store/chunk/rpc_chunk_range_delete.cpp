@@ -43,8 +43,16 @@ try {
     const auto                     wire_ranges_offset = builder.CreateVectorOfStructs(wire);
     // No layout precondition: the ranges name bytes no root lists any more,
     // whatever the chunk's strips look like by now.
-    builder.Finish(
-        CreateFBDeleteChunkRangeRequest(builder, request_id, monotonic_nanos(), &wire_id, wire_ranges_offset, 0));
+    // ChunkDB's record of a chunk this writer has open is behind what the
+    // writer wrote: nothing brings it up when a root is published. This
+    // request updates the record anyway, so it carries the position along.
+    uint64_t          written = 0;
+    Impl::RemoteChunk open;
+    if (impl_->cached(id, &open) && !open.layout.sealed && open.self_fence_deadline_ms != 0) {
+        written = open.written_bytes;
+    }
+    builder.Finish(CreateFBDeleteChunkRangeRequest(builder, request_id, monotonic_nanos(), &wire_id, wire_ranges_offset,
+                                                   0, written));
     impl_->submit_chunkdb<FBDeleteChunkRangeResponse>(
         id, request_id, crowdb::rpc::proto::FBMsgType_EDeleteChunkRangeRequest,
         {builder.GetBufferPointer(), builder.GetSize()}, completion.allocations,

@@ -20,10 +20,18 @@ class TestRootTransport : public detail::ChunkTransport
     std::function<void()>                                              before_allocate;
     std::function<void()>                                              before_write;
     // The next mirror writes, cursor advances and seals that fail, by count.
-    size_t                                                          fail_writes          = 0;
-    size_t                                                          fail_advances        = 0;
-    size_t                                                          fail_seals           = 0;
-    size_t                                                          fail_range_deletions = 0;
+    size_t fail_writes          = 0;
+    size_t fail_advances        = 0;
+    size_t fail_seals           = 0;
+    size_t fail_range_deletions = 0;
+    // The writer's lease on every chunk it holds ran out.
+    bool lease_lost = false;
+
+    [[nodiscard]] bool abandoned(detail::ChunkId /*unused*/) const noexcept override
+    {
+        return lease_lost;
+    }
+
     std::function<bool(detail::ChunkTransportCompletion)>           after_allocate_async;
     std::function<bool(uint32_t, detail::ChunkTransportCompletion)> after_write_async;
     std::function<bool(detail::ChunkTransportCompletion)>           after_read_async;

@@ -210,22 +210,32 @@ TEST(TreeCoreChunkIncremental, CheckpointsShareOpenChunksWhichCloseSealsAndAReop
     EXPECT_LE(chunks, 4U);
     EXPECT_GT(test.backend.catalog->records.size(), chunks);
     EXPECT_EQ(transport.seals, 0U);
-    // A root commit advances the cursor of a chunk once, not once per batch.
-    EXPECT_LE(transport.advances, kCheckpoints * chunks);
-    // Every batch written before the last commit lies below the cursor of
-    // its chunk, which is still open.
-    for (const auto &[stage, record] : test.backend.catalog->records) {
+    // A root commit tells ChunkDB nothing about a chunk that stays open: the
+    // writer keeps where it wrote in memory.
+    EXPECT_EQ(transport.advances, 0U);
+    const auto records = test.backend.catalog->records;
+    for (const auto &[stage, record] : records) {
         (void)stage;
         detail::ChunkLayout layout;
         if (!transport.query_chunk({record.chunk_high, record.chunk_low}, &layout).ok()) {
             continue;
         }
-        EXPECT_GE(layout.acknowledged_bytes, record.offset + record.capacity);
         EXPECT_FALSE(layout.sealed);
     }
     test.tree.reset();
-    // Closing sealed each open chunk where its writing stopped.
+    // Closing sealed each open chunk where its writing stopped, which is
+    // past every batch written into it.
     EXPECT_EQ(transport.seals, chunks);
+    EXPECT_EQ(transport.advances, 0U);
+    for (const auto &[stage, record] : records) {
+        (void)stage;
+        detail::ChunkLayout layout;
+        if (!transport.query_chunk({record.chunk_high, record.chunk_low}, &layout).ok()) {
+            continue;
+        }
+        EXPECT_TRUE(layout.sealed);
+        EXPECT_GE(layout.acknowledged_bytes, record.offset + record.capacity);
+    }
     ASSERT_TRUE(test.open().ok());
     EXPECT_EQ(test.tree->get_view("key").value().to_string(),
               std::string(20000, static_cast<char>('a' + kCheckpoints)));

@@ -416,6 +416,23 @@ pub struct AdvanceChunkWriteResponse {
     pub chunk: Option<Chunk>,
 }
 
+/// Raises the valid length an unsealed chunk's record gives to what a
+/// reader found. `expected_modify_ts` is the version of the record the
+/// reader looked at.
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+pub struct RecordChunkValidLengthRequest {
+    pub chunk_id: Option<ChunkId>,
+    pub expected_modify_ts: u64,
+    pub valid_length: u64,
+}
+
+/// The chunk's record after the request, changed or not. The caller compares
+/// its cursor with the length it found.
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+pub struct RecordChunkValidLengthResponse {
+    pub chunk: Option<Chunk>,
+}
+
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct QueryChunkRequest {
     pub chunk_id: Option<ChunkId>,
@@ -526,6 +543,9 @@ pub struct DeleteChunkRangeRequest {
     pub ranges: Vec<ChunkRange>,
     /// Optional layout precondition. Zero lets ChunkDB qualify its current layout.
     pub expected_modify_ts: u64,
+    /// What the sender knows to be written, zero when it knows nothing. An
+    /// Active chunk's recorded length is raised to it in the same mutation.
+    pub valid_length: u64,
 }
 
 impl DeleteChunkRangeRequest {
@@ -536,6 +556,7 @@ impl DeleteChunkRangeRequest {
             chunk_id: Some(chunk_id),
             ranges: vec![ChunkRange { offset, size }],
             expected_modify_ts: 0,
+            valid_length: 0,
         }
     }
 }

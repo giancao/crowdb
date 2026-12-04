@@ -49,6 +49,16 @@ struct TestAdvanceStack
         return await_chunk_rpc<&RpcChunkTransport::submit_append_strips>(*transport, id, bytes);
     }
 
+    // Lets the writer's lease on the chunk run out: every renewal meets a
+    // newer record until the transport gives the chunk up.
+    void lose_lease()
+    {
+        service().stale_advances.store(100);
+        transport->renew_liveness_for_tests(id);
+        EXPECT_TRUE(eventually([&] { return transport->abandoned(id); }));
+        service().stale_advances.store(0);
+    }
+
     // Polls until `done` holds; a renewal reports to nobody.
     template <class Done> bool eventually(Done done)
     {
@@ -156,5 +166,55 @@ TEST(RpcChunkAdvance, ALeaseRenewalThatCannotGetThroughFencesTheChunk)
     EXPECT_EQ(stack.service().advances.load(), 4U);
     EXPECT_EQ(stack.append(1).code(), Code::kUnavailable);
     EXPECT_EQ(stack.service().appends.load(), 0U);
+}
+
+// The writer wrote and every mirror answered, then its lease ran out before
+// it advanced the cursor. It is not the owner any more, so it cannot advance;
+// it records the length it wrote, which anyone who found it may do.
+TEST(RpcChunkAdvance, AWriterWhoseLeaseRanOutRecordsWhatItWroteInsteadOfAdvancing)
+{
+    TestAdvanceStack stack;
+    EXPECT_FALSE(stack.transport->abandoned(stack.id));
+    stack.lose_lease();
+    const auto advances = stack.service().advances.load();
+    const auto version  = stack.service().modify_ts.load();
+    ASSERT_TRUE(stack.advance(0, 4096).ok());
+    EXPECT_EQ(stack.service().advances.load(), advances);
+    EXPECT_EQ(stack.service().records.load(), 1U);
+    EXPECT_EQ(stack.service().record_length.load(), 4096U);
+    EXPECT_EQ(stack.service().record_modify_ts.load(), version);
+    EXPECT_EQ(stack.service().acknowledged.load(), 4096U);
+    // The chunk stays given up, and a cursor that is there needs no request.
+    EXPECT_TRUE(stack.transport->abandoned(stack.id));
+    ASSERT_TRUE(stack.advance(0, 4096).ok());
+    EXPECT_EQ(stack.service().records.load(), 1U);
+    EXPECT_EQ(stack.append(1).code(), Code::kUnavailable);
+}
+
+TEST(RpcChunkAdvance, ARecordedLengthThatMeetsANewerRecordIsAskedAgainFromIt)
+{
+    TestAdvanceStack stack;
+    stack.lose_lease();
+    stack.service().stale_records.store(1);
+    ASSERT_TRUE(stack.advance(0, 4096).ok());
+    EXPECT_EQ(stack.service().records.load(), 2U);
+    EXPECT_EQ(stack.service().record_modify_ts.load(), stack.service().modify_ts.load() - 1);
+    EXPECT_EQ(stack.service().acknowledged.load(), 4096U);
+}
+
+TEST(RpcChunkAdvance, ALengthThatCannotBeRecordedLeavesTheWriteUnconfirmed)
+{
+    TestAdvanceStack stack;
+    stack.lose_lease();
+    // The record keeps moving under the writer.
+    stack.service().stale_records.store(100);
+    EXPECT_EQ(stack.advance(0, 4096).code(), Code::kUnavailable);
+    EXPECT_EQ(stack.service().acknowledged.load(), 0U);
+    // ChunkDB's task sealed the chunk short of what the writer wrote.
+    stack.service().stale_records.store(0);
+    stack.service().sealed.store(true);
+    const auto records = stack.service().records.load();
+    EXPECT_EQ(stack.advance(0, 4096).code(), Code::kUnavailable);
+    EXPECT_EQ(stack.service().records.load(), records);
 }
 } // namespace crowdb::tree::detail

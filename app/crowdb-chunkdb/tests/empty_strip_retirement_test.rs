@@ -138,6 +138,7 @@ impl TestRetirement {
                 chunk_id: Some(id),
                 ranges: vec![ChunkRange { offset, size }],
                 expected_modify_ts: 0,
+                valid_length: 0,
             })
             .await
             .unwrap()

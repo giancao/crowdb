@@ -5,7 +5,7 @@ use crowdb_chunkdb_client::{ChunkdbClient, ChunkdbClientError, ChunkdbRpcTranspo
 use crowdb_paxos_kv_client::{GetOutcome, ReadMode, ServiceRegistryClient};
 use crowdb_protocol::chunkdb::rpc::{
     AllocateChunkRequest, Chunk, ChunkRange, ChunkState, ChunkType, DeleteChunkRangeRequest,
-    DeleteChunkRequest, QueryChunkRequest, SealChunkRequest, Strip, StripType,
+    DeleteChunkRequest, QueryChunkRequest, RecordChunkValidLengthRequest, SealChunkRequest, Strip, StripType,
 };
 use crowdb_protocol::key::{BinaryKey, FreeBlockKey};
 use std::sync::Arc;
@@ -87,6 +87,7 @@ async fn verify_deleted_notification(client: &ChunkdbClient, deleted: &Chunk) {
         chunk_id: deleted.id,
         ranges: vec![ChunkRange { offset: 0, size: 1 }],
         expected_modify_ts: deleted.modify_ts,
+        valid_length: 0,
     };
     assert!(matches!(
         client
@@ -117,6 +118,32 @@ async fn verify_deleted_notification(client: &ChunkdbClient, deleted: &Chunk) {
     );
 }
 
+/// Anyone may record the valid length it found on an unsealed chunk. The
+/// request names no writer, and a request made from an older record changes
+/// nothing and brings the current record back.
+async fn verify_valid_length_record(client: &ChunkdbClient, allocated: &Chunk, unit: u64) {
+    let record = |expected_modify_ts, valid_length| async move {
+        client
+            .record_chunk_valid_length(RecordChunkValidLengthRequest {
+                chunk_id: allocated.id,
+                expected_modify_ts,
+                valid_length,
+            })
+            .await
+            .unwrap()
+            .chunk
+            .unwrap()
+    };
+    let recorded = record(allocated.modify_ts, unit).await;
+    assert_eq!(recorded.id, allocated.id);
+    assert_eq!(recorded.state, ChunkState::Active as i32);
+    assert_eq!(recorded.acknowledged_cursor, unit);
+    assert_eq!(recorded.modify_ts, allocated.modify_ts + 1);
+    assert_eq!(recorded.writer_epoch, allocated.writer_epoch);
+    assert_eq!(record(allocated.modify_ts, 2 * unit).await, recorded);
+    assert_eq!(record(recorded.modify_ts, unit).await, recorded);
+}
+
 async fn verify_range_notification(client: &ChunkdbClient) {
     // Range retirement clears bitmap units, so it needs a bitmap chunk.
     let unit = ChunkType::S3Shared.bitmap_unit_bytes();
@@ -137,6 +164,7 @@ async fn verify_range_notification(client: &ChunkdbClient) {
         .chunk
         .unwrap();
     let id = allocated.id.unwrap();
+    verify_valid_length_record(client, &allocated, u64::from(unit)).await;
     let sealed = client
         .seal_chunk(SealChunkRequest {
             chunk_id: Some(id),
@@ -164,6 +192,7 @@ async fn verify_range_notification(client: &ChunkdbClient) {
                     size: 234,
                 }],
                 expected_modify_ts: sealed.modify_ts,
+                valid_length: 0,
             })
             .await,
         Err(ChunkdbClientError::InvalidArgument(_))
@@ -176,6 +205,7 @@ async fn verify_range_notification(client: &ChunkdbClient) {
             size: 234,
         }],
         expected_modify_ts: sealed.modify_ts,
+        valid_length: 0,
     };
     // Other units of the chunk stay valid: the strip is not reclaimed.
     assert!(
@@ -205,6 +235,7 @@ async fn verify_range_notification(client: &ChunkdbClient) {
                 },
             ],
             expected_modify_ts: retired_range.modify_ts,
+            valid_length: 0,
         })
         .await
         .unwrap();

@@ -5,13 +5,15 @@ use super::{
     frame_error, FramePrefixScanner, FrameScanBatch, FrameScanError, FrameScanMode, FrameScanStop,
     MAX_FRAME_SCAN_EXTENTS, MAX_FRAME_SCAN_INPUT_BYTES,
 };
-use crate::frame::{frame_length_from_prefix, FRAME_HEADER_PREFIX_BYTES};
+use crate::frame::{frame_length_from_prefix, FrameError, FRAME_HEADER_PREFIX_BYTES};
 
 impl FramePrefixScanner {
     /// Parses at most a 1 MiB input window and emits at most 1,024 complete
     /// extents. Resume unconsumed bytes at the returned contiguous input offset.
     /// # Errors
-    /// Rejects invalid bounds/budgets, gaps, corruption, wrong roles and identities.
+    /// Rejects invalid bounds/budgets and gaps, and anything that is not a
+    /// frame of this chunk before the required end. Past the required end such
+    /// bytes end the prefix instead, with the `NotOfChunk` stop.
     /// Discard the scanner after any error; a partial failed observation is invalid.
     pub fn push(
         &mut self,
@@ -69,23 +71,34 @@ impl FramePrefixScanner {
                 self.check_required()?;
                 break;
             }
-            let length =
-                frame_length_from_prefix(&self.buffer).map_err(|error| frame_error(frame_start, error))?;
+            let length = match frame_length_from_prefix(&self.buffer) {
+                Ok(length) => length,
+                Err(error) => {
+                    self.end_before_foreign_bytes(frame_start, error)?;
+                    break;
+                }
+            };
             if frame_start
                 .checked_add(length as u64)
                 .map_or(true, |end| end > self.config.physical_limit)
             {
-                return Err(frame_error(
-                    frame_start,
-                    crate::frame::FrameError::InvalidRegionLength,
-                ));
+                self.end_before_foreign_bytes(frame_start, FrameError::InvalidRegionLength)?;
+                break;
             }
             self.copy_scan_input(input, &mut result.consumed, length);
             if self.buffer.len() < length {
                 break;
             }
             let mut bytes = std::mem::take(&mut self.buffer);
-            let extent = self.accept_scan_frame(frame_start, &bytes)?;
+            let extent = match self.accept_scan_frame(frame_start, &bytes) {
+                Ok(extent) => extent,
+                // Arithmetic on the scan's own bounds is not about the bytes.
+                Err(FrameScanError::Frame { offset, source }) if source != FrameError::LengthOverflow => {
+                    self.end_before_foreign_bytes(offset, source)?;
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
             bytes.clear();
             self.buffer = bytes;
             if let Some(extent) = extent {
@@ -111,10 +124,9 @@ impl FramePrefixScanner {
         let count =
             usize::try_from(to_boundary).map_or(usize::MAX, |bytes| bytes.min(input.len() - *consumed));
         if input[*consumed..*consumed + count].iter().any(|byte| *byte != 0) {
-            return Err(frame_error(
-                self.input_end,
-                crate::frame::FrameError::InvalidRegionLength,
-            ));
+            // Neither padding nor, starting with a zero byte, a frame.
+            self.end_before_foreign_bytes(self.input_end, FrameError::InvalidRegionLength)?;
+            return Ok(true);
         }
         *consumed += count;
         self.input_end += count as u64;
@@ -122,6 +134,29 @@ impl FramePrefixScanner {
             self.physical_end = self.input_end;
         }
         Ok(true)
+    }
+
+    /// What starts at `offset` is not a frame of this chunk: `source` says
+    /// why. Only a frame whose checksum and chunk id both match is the
+    /// chunk's data, and a block is not cleared between owners, so past the
+    /// required end this is where the chunk's data ends. Before the required
+    /// end it means data the chunk confirmed is not on this replica.
+    fn end_before_foreign_bytes(&mut self, offset: u64, source: FrameError) -> Result<(), FrameScanError> {
+        let align = u64::from(self.config.align);
+        let mut end = self.physical_end;
+        if align != 0 && self.config.mode == FrameScanMode::Ordinary && end % align != 0 {
+            // The rest of the unit a complete frame ends in belongs to it,
+            // whatever those bytes are.
+            end = (end / align + 1)
+                .saturating_mul(align)
+                .min(self.config.physical_limit);
+        }
+        if end < self.config.required_end {
+            return Err(frame_error(offset, source));
+        }
+        self.physical_end = end;
+        self.stop = FrameScanStop::NotOfChunk;
+        Ok(())
     }
 
     fn copy_scan_input(&mut self, input: &[u8], consumed: &mut usize, target: usize) {

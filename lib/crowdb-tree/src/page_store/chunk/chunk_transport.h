@@ -216,7 +216,10 @@ class ChunkTransport
     // Brings the chunk's persisted cursor up to `acknowledged`. `expected` is
     // the cursor the caller last knew. A cursor that already stands at or
     // above `acknowledged` is success, whoever moved it: a lease renewal,
-    // another advance, or the seal of the chunk.
+    // another advance, or the seal of the chunk. A writer whose lease on the
+    // chunk ran out is no longer its owner; what it wrote is still there, so
+    // it records that length the way any reader of an unsealed chunk may,
+    // and that is success too.
     virtual void submit_advance_write(ChunkId id, uint64_t expected, uint64_t acknowledged,
                                       ChunkTransportCompletion completion)
     {
@@ -260,6 +263,14 @@ class ChunkTransport
     virtual void submit_append_strips(ChunkId id, uint64_t bytes, ChunkTransportCompletion completion)
     {
         completion.complete(append_strips(id, bytes));
+    }
+
+    // Whether this writer gave up the open chunk: its lease ran out. It
+    // writes no more into it and does not seal it; ChunkDB's own task seals a
+    // chunk whose owner is gone.
+    [[nodiscard]] virtual bool abandoned(ChunkId /*unused*/) const noexcept
+    {
+        return false;
     }
 
     // Records that every mirror of an open chunk holds its bytes below

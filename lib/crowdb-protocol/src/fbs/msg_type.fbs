@@ -122,6 +122,8 @@ enum FBMsgType : int16 {
     EDeleteChunkResponse = 3309,
     EDeleteChunkRangeRequest = 3310,
     EDeleteChunkRangeResponse = 3311,
+    ERecordChunkValidLengthRequest = 3312,
+    ERecordChunkValidLengthResponse = 3313,
     EListChunksRequest = 3314,
     EListChunksResponse = 3315,
     EAdvanceChunkWriteRequest = 3316,

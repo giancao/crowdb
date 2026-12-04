@@ -249,8 +249,10 @@ impl ChunkStream {
                         .map_err(|_| StreamError::Corruption("recovered append length".into()))?,
                 );
             }
+            // The chunk belongs to the writer that left it. This one only
+            // records how far its data is valid; `ChunkDB` seals it.
             chunks
-                .seal(descriptor.chunk_id, writer_epoch, recovered.physical_end)
+                .record_valid_length(descriptor.chunk_id, recovered.physical_end)
                 .await?;
             completed.logical_end = Some(recovered.logical_end);
             completed.mappings = crowdb_protocol::chunk_stream::StreamMappings::new(&lengths)

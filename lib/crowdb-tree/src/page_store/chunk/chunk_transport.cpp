@@ -14,7 +14,8 @@ namespace crowdb::tree::detail
 {
 uint64_t MemoryChunkTransport::Chunk::written_units() const noexcept
 {
-    return (layout.acknowledged_bytes + kChunkBitmapUnitBytes - 1) / kChunkBitmapUnitBytes;
+    // What the writer wrote counts whether or not the record was brought up to it.
+    return (std::max(layout.acknowledged_bytes, written) + kChunkBitmapUnitBytes - 1) / kChunkBitmapUnitBytes;
 }
 
 uint64_t MemoryChunkTransport::Chunk::live_units() const noexcept
@@ -205,11 +206,12 @@ Status MemoryChunkTransport::query_chunk(ChunkId chunk_id, ChunkLayout *layout) 
 Status MemoryChunkTransport::seal_chunk(ChunkId chunk_id, uint64_t owner_epoch, uint64_t acknowledged_bytes)
 {
     return mutate(chunk_id, [owner_epoch, acknowledged_bytes](Chunk &chunk) {
-        if (chunk.deleted || chunk.owner_epoch != owner_epoch ||
-            chunk.layout.acknowledged_bytes != acknowledged_bytes) {
-            return Status::unavailable("chunk seal is fenced by owner epoch or cursor");
+        if (chunk.deleted || chunk.owner_epoch != owner_epoch || acknowledged_bytes > chunk.layout.logical_capacity) {
+            return Status::unavailable("chunk seal is fenced by owner epoch or capacity");
         }
-        chunk.layout.sealed = true;
+        // The owner seals where it wrote; the recorded length may be behind.
+        chunk.layout.acknowledged_bytes = std::max(chunk.layout.acknowledged_bytes, acknowledged_bytes);
+        chunk.layout.sealed             = true;
         // A seal also reclaims what range deletions emptied while it was open.
         chunk.delete_when_empty();
         return Status::Ok();
@@ -244,6 +246,11 @@ Status MemoryChunkTransport::delete_chunk_ranges(ChunkId chunk_id, std::span<con
             return Status::Ok();
         }
         const uint64_t unit = kChunkBitmapUnitBytes;
+        // The writer's position goes along with the request, as it does over
+        // RPC: the record of an open chunk is brought up to it first.
+        if (!chunk.layout.sealed) {
+            chunk.layout.acknowledged_bytes = std::max(chunk.layout.acknowledged_bytes, chunk.written);
+        }
         // Every range is checked before any unit changes.
         for (const auto &range : ranges) {
             if (range.length == 0 || range.offset % unit != 0 || range.length > UINT64_MAX - range.offset) {

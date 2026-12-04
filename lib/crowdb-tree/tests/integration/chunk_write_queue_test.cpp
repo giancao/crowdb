@@ -213,7 +213,10 @@ void close_writes(test_chunk::TestRootPageStore &backend)
 }
 } // namespace
 
-TEST(ChunkWriteQueue, BatchesAppendToOneOpenChunkAndOneAdvanceConfirmsThemAll)
+// The writer keeps where it wrote in memory. Nothing about a chunk that stays
+// open is persisted on ChunkDB when a root is published; the writer seals it
+// where it wrote once it gets no more writes.
+TEST(ChunkWriteQueue, BatchesAppendToOneOpenChunkAndARootTellsChunkDbNothingAboutIt)
 {
     test_chunk::TestRootPageStore                  backend;
     TestChunkWrites                                writes(1);
@@ -244,22 +247,19 @@ TEST(ChunkWriteQueue, BatchesAppendToOneOpenChunkAndOneAdvanceConfirmsThemAll)
         ASSERT_TRUE(read_chunk_page_block(*packs[i], output, backend.credits.credits.reservation()).ok());
         EXPECT_EQ(output, test_page::on_chunk(inputs[i], packs[i]->pack.chunk));
     }
-    // One advance covers the three batches; with nothing new there is none.
-    ASSERT_TRUE(confirm(backend).ok());
-    EXPECT_EQ(backend.transport->advances, 1U);
-    auto layout = layout_of(backend, packs[0]->pack.chunk);
-    EXPECT_EQ(layout.acknowledged_bytes, 3U * 4096U);
-    EXPECT_FALSE(layout.sealed);
+    // A root finds nothing to do for the open chunk, by either entry.
     ASSERT_TRUE(confirm(backend).ok());
     ASSERT_TRUE(confirm_chunk_writes(*backend.domain).ok());
-    EXPECT_EQ(backend.transport->advances, 1U);
+    auto layout = layout_of(backend, packs[0]->pack.chunk);
+    EXPECT_EQ(layout.acknowledged_bytes, 0U);
+    EXPECT_FALSE(layout.sealed);
     const auto later = write_one(writes, backend, inputs[0]);
     EXPECT_EQ(later->pack.offset, 3U * 4096U);
     ASSERT_TRUE(confirm_chunk_writes(*backend.domain).ok());
-    EXPECT_EQ(backend.transport->advances, 2U);
-    EXPECT_EQ(layout_of(backend, later->pack.chunk).acknowledged_bytes, 4U * 4096U);
-    // Closing seals the chunk where its writing stopped.
+    EXPECT_EQ(layout_of(backend, later->pack.chunk).acknowledged_bytes, 0U);
+    // Closing seals the chunk where its writing stopped, in one request.
     close_writes(backend);
+    EXPECT_EQ(backend.transport->advances, 0U);
     EXPECT_EQ(backend.transport->seals, 1U);
     layout = layout_of(backend, later->pack.chunk);
     EXPECT_TRUE(layout.sealed);
@@ -267,7 +267,7 @@ TEST(ChunkWriteQueue, BatchesAppendToOneOpenChunkAndOneAdvanceConfirmsThemAll)
     writes.binding->drain();
 }
 
-TEST(ChunkWriteQueue, ANewChunkTakesTheBatchThatDoesNotFitAndTheFullOneIsSealedWithTheNextConfirmation)
+TEST(ChunkWriteQueue, ANewChunkTakesTheBatchThatDoesNotFitAndTheFullOneIsSealedWithTheNextRoot)
 {
     test_chunk::TestRootPageStore backend;
     backend.domain->max_chunk_bytes = 2 * 4096;
@@ -284,18 +284,18 @@ TEST(ChunkWriteQueue, ANewChunkTakesTheBatchThatDoesNotFitAndTheFullOneIsSealedW
     // The batch itself asked ChunkDB for nothing about the full chunk.
     EXPECT_EQ(backend.transport->advances, 0U);
     EXPECT_EQ(backend.transport->seals, 0U);
-    // The confirmation advances both chunks and seals the full one where
-    // its writing stopped.
+    // The next root seals the full one where its writing stopped and
+    // leaves the open one alone.
     ASSERT_TRUE(confirm(backend).ok());
-    EXPECT_EQ(backend.transport->advances, 2U);
+    EXPECT_EQ(backend.transport->advances, 0U);
     EXPECT_EQ(backend.transport->seals, 1U);
     const auto full = layout_of(backend, packs[0]->pack.chunk);
     EXPECT_TRUE(full.sealed);
     EXPECT_EQ(full.acknowledged_bytes, 2U * 4096U);
     const auto open = layout_of(backend, packs[2]->pack.chunk);
     EXPECT_FALSE(open.sealed);
-    EXPECT_EQ(open.acknowledged_bytes, 4096U);
-    // It is sealed once: later confirmations leave it alone.
+    EXPECT_EQ(open.acknowledged_bytes, 0U);
+    // It is sealed once: later roots leave it alone.
     ASSERT_TRUE(confirm(backend).ok());
     EXPECT_EQ(backend.transport->seals, 1U);
     std::array<uint8_t, 128> output{};
@@ -304,7 +304,7 @@ TEST(ChunkWriteQueue, ANewChunkTakesTheBatchThatDoesNotFitAndTheFullOneIsSealedW
     writes.binding->drain();
 }
 
-TEST(ChunkWriteQueue, AFailedBatchEndsItsChunkAndItsRangeIsNeverConfirmed)
+TEST(ChunkWriteQueue, AFailedBatchEndsItsChunkWhichItsWriterSealsWhereTheLastGoodBatchStopped)
 {
     test_chunk::TestRootPageStore backend;
     TestChunkWrites               writes(1);
@@ -315,32 +315,20 @@ TEST(ChunkWriteQueue, AFailedBatchEndsItsChunkAndItsRangeIsNeverConfirmed)
     std::shared_ptr<ChunkPageBlock> failed;
     EXPECT_FALSE(writes.submit(backend, input, &failed).get().ok());
     const auto third = write_one(writes, backend, input);
-    // The next batch went into a new chunk. The confirmation seals the old
-    // one where the last good batch stopped, below the failed batch's range.
+    // The next batch went into a new chunk. The writer knows where its last
+    // good batch stopped and seals the old chunk there with the next root,
+    // below the failed batch's range.
     EXPECT_NE(third->pack.chunk, first->pack.chunk);
     EXPECT_EQ(third->pack.offset, 0U);
     ASSERT_TRUE(confirm(backend).ok());
     const auto ended = layout_of(backend, first->pack.chunk);
     EXPECT_TRUE(ended.sealed);
     EXPECT_EQ(ended.acknowledged_bytes, 4096U);
-    EXPECT_EQ(layout_of(backend, third->pack.chunk).acknowledged_bytes, 4096U);
+    EXPECT_EQ(backend.transport->advances, 0U);
+    EXPECT_FALSE(layout_of(backend, third->pack.chunk).sealed);
     std::array<uint8_t, 128> output{};
     ASSERT_TRUE(read_chunk_page_block(*first, output, backend.credits.credits.reservation()).ok());
     EXPECT_EQ(output, test_page::on_chunk(input, first->pack.chunk));
-    writes.binding->drain();
-}
-
-TEST(ChunkWriteQueue, ACursorThatCannotBeAdvancedFailsTheConfirmation)
-{
-    test_chunk::TestRootPageStore backend;
-    TestChunkWrites               writes(1);
-    const auto                    pack = write_one(writes, backend, test_page::member<128>());
-    backend.transport->fail_advances   = 1;
-    EXPECT_EQ(confirm(backend).code(), Code::kUnavailable);
-    EXPECT_EQ(layout_of(backend, pack->pack.chunk).acknowledged_bytes, 0U);
-    // What was written stays pending: the next attempt confirms it.
-    ASSERT_TRUE(confirm(backend).ok());
-    EXPECT_EQ(layout_of(backend, pack->pack.chunk).acknowledged_bytes, 4096U);
     writes.binding->drain();
 }
 
@@ -352,22 +340,56 @@ TEST(ChunkWriteQueue, AReplacedChunkThatCannotBeSealedDoesNotHoldTheRootBackAndI
     const auto      first  = write_one(writes, backend, test_page::member<128>());
     const auto      second = write_one(writes, backend, test_page::member<128>());
     ASSERT_NE(second->pack.chunk, first->pack.chunk);
-    // Both cursors come up; the seal of the full chunk does not get through.
+    // The seal of the full chunk does not get through.
     backend.transport->fail_seals = 1;
     ASSERT_TRUE(confirm(backend).ok());
-    EXPECT_EQ(backend.transport->advances, 2U);
     auto full = layout_of(backend, first->pack.chunk);
     EXPECT_FALSE(full.sealed);
-    EXPECT_EQ(full.acknowledged_bytes, 4096U);
-    // The next confirmation has no cursor to move and tries the seal again.
+    EXPECT_EQ(full.acknowledged_bytes, 0U);
+    // The next root tries the seal again.
     ASSERT_TRUE(confirm(backend).ok());
-    EXPECT_EQ(backend.transport->advances, 2U);
+    EXPECT_EQ(backend.transport->advances, 0U);
     EXPECT_EQ(backend.transport->seals, 2U);
-    EXPECT_TRUE(layout_of(backend, first->pack.chunk).sealed);
+    full = layout_of(backend, first->pack.chunk);
+    EXPECT_TRUE(full.sealed);
+    EXPECT_EQ(full.acknowledged_bytes, 4096U);
     // Closing seals the open chunk and has nothing left of the full one.
     close_writes(backend);
     EXPECT_EQ(backend.transport->seals, 3U);
     EXPECT_TRUE(layout_of(backend, second->pack.chunk).sealed);
+    writes.binding->drain();
+}
+
+// A writer whose lease on a chunk ran out is no longer its owner. A root
+// still lists what it wrote there, but it puts nothing more into the chunk,
+// records nothing about it and does not seal it: ChunkDB's own task finds
+// where it ends.
+TEST(ChunkWriteQueue, AChunkItsWriterGaveUpIsLeftAloneAndTheNextBatchStartsANewOne)
+{
+    test_chunk::TestRootPageStore backend;
+    TestChunkWrites               writes(1);
+    const auto                    input = test_page::member<128>(1);
+    const auto                    first = write_one(writes, backend, input);
+    backend.transport->lease_lost       = true;
+    ASSERT_TRUE(confirm(backend).ok());
+    EXPECT_EQ(backend.transport->advances, 0U);
+    EXPECT_EQ(layout_of(backend, first->pack.chunk).acknowledged_bytes, 0U);
+    // The next batch does not try the chunk again.
+    const auto writes_before = backend.transport->writes;
+    const auto second        = write_one(writes, backend, input);
+    EXPECT_NE(second->pack.chunk, first->pack.chunk);
+    EXPECT_EQ(second->pack.offset, 0U);
+    EXPECT_EQ(backend.transport->allocations, 2U);
+    EXPECT_EQ(backend.transport->writes - writes_before, 2U);
+    // Neither the root that follows nor the close seals a chunk the writer
+    // no longer owns, and they do not keep asking.
+    ASSERT_TRUE(confirm(backend).ok());
+    close_writes(backend);
+    EXPECT_EQ(backend.transport->seals, 0U);
+    EXPECT_FALSE(layout_of(backend, first->pack.chunk).sealed);
+    EXPECT_FALSE(layout_of(backend, second->pack.chunk).sealed);
+    std::array<detail::ChunkAppendTargets::Open, 4> listed;
+    EXPECT_EQ(backend.domain->append->pending(detail::ChunkAppendTargets::Pending::kAll, listed), 0U);
     writes.binding->drain();
 }
 } // namespace crowdb::tree

@@ -161,14 +161,6 @@ async fn write_batch(
     for request in requests {
         request.authority.check_ack().map_err(BatchFailure::Other)?;
     }
-    super::checkpoint::record(
-        state,
-        active.chunk_id,
-        expected_cursor,
-        new_cursor,
-        &encoded.views,
-    );
-
     let _view_timer = PhaseTimer::start(&perf().local_view);
     state.read_view.load().append(&encoded.extents, logical_cursor);
     state.extents.extend(encoded.extents);

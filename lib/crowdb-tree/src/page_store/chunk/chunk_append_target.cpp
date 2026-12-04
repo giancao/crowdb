@@ -42,9 +42,8 @@ void ChunkAppendTargets::install(Slot &target, const ChunkAppendPlace &place, Op
         const bool same = current && current->chunk == place.chunk;
         if (same) {
             // The batch went behind the previous one: the strips asked for so
-            // far and the cursor carry over.
-            next.capacity  = current->capacity + place.grow;
-            next.confirmed = current->confirmed;
+            // far carry over.
+            next.capacity = current->capacity + place.grow;
         }
         if (!target.compare_exchange_weak(current, std::make_shared<const Open>(next), std::memory_order_release,
                                           std::memory_order_acquire)) {
@@ -92,9 +91,7 @@ template <class Edit> void ChunkAppendTargets::edit_replaced(ChunkId chunk, Edit
                 kept.push_back(entry);
                 continue;
             }
-            const auto before = entry;
             if (edit(entry)) {
-                changed = changed || entry.confirmed != before.confirmed;
                 kept.push_back(entry);
             }
             else {
@@ -116,23 +113,19 @@ template <class Edit> void ChunkAppendTargets::edit_replaced(ChunkId chunk, Edit
     }
 }
 
-void ChunkAppendTargets::confirmed(ChunkId chunk, uint64_t cursor)
+void ChunkAppendTargets::abandon(ChunkId chunk)
 {
     for (auto &target : open_) {
         auto current = target.load(std::memory_order_acquire);
-        while (current && current->chunk == chunk && current->confirmed < cursor) {
-            auto next      = *current;
-            next.confirmed = cursor;
+        while (current && current->chunk == chunk && !current->broken) {
+            auto next   = *current;
+            next.broken = true;
             if (target.compare_exchange_weak(current, std::make_shared<const Open>(next), std::memory_order_release,
                                              std::memory_order_acquire)) {
                 break;
             }
         }
     }
-    edit_replaced(chunk, [cursor](Open &entry) {
-        entry.confirmed = std::max(entry.confirmed, cursor);
-        return true;
-    });
 }
 
 void ChunkAppendTargets::closed(ChunkId chunk)
@@ -152,8 +145,7 @@ size_t ChunkAppendTargets::pending(Pending which, std::span<Open> out) const
 {
     size_t     count = 0;
     const auto wants = [which](const Open &chunk) {
-        return which == Pending::kAll || (which == Pending::kReplaced && chunk.replaced) ||
-               (which == Pending::kUnconfirmed && chunk.confirmed < chunk.written);
+        return which == Pending::kAll || (which == Pending::kReplaced && chunk.replaced);
     };
     for (const auto &target : open_) {
         const auto current = target.load(std::memory_order_acquire);

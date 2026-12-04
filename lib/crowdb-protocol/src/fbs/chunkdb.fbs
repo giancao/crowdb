@@ -322,6 +322,29 @@ table FBAdvanceChunkWriteResponse {
     chunk:FBChunk;
 }
 
+// ── RecordChunkValidLength ───────────────────────────
+
+// Anyone who found that an unsealed chunk holds valid data beyond the length
+// its record gives may raise the record to what it found. The request names
+// no writer: it renews no lease and seals nothing.
+table FBRecordChunkValidLengthRequest {
+    id:uint64;
+    rpc_create_nano:uint64;
+    chunk_id:crowdb.rpc.proto.FBInt128;
+    expected_modify_ts:uint64;
+    valid_length:uint64;
+}
+
+table FBRecordChunkValidLengthResponse {
+    id:uint64;
+    rpc_create_nano:uint64;
+    ret_code:FBChunkdbRetCode;
+    error_msg:string;
+    range_start:uint32;
+    range_end:uint32;
+    chunk:FBChunk;
+}
+
 // ── QueryChunk ───────────────────────────────────────────────────
 
 table FBQueryChunkRequest {
@@ -446,6 +469,11 @@ table FBDeleteChunkRangeRequest {
     ranges:[FBChunkRange];
     // Zero lets ChunkDB qualify and atomically fence the current layout.
     expected_modify_ts:uint64;
+    // What the sender knows to be written, zero when it knows nothing. The
+    // owner keeps its position in memory; this mutation carries it along, and
+    // an Active chunk's recorded length is raised to it before the ranges
+    // are checked against that length.
+    valid_length:uint64;
 }
 
 table FBDeleteChunkRangeResponse {

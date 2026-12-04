@@ -516,6 +516,66 @@ impl LifecycleHandler {
         Ok(())
     }
 
+    /// Record the valid length someone found on an unsealed chunk.
+    ///
+    /// The record's cursor only moves forward, and only on an active chunk
+    /// whose record is still the one the caller looked at. Every other case
+    /// leaves the chunk as it is and returns its record: the caller compares
+    /// the cursor with what it found and decides whether to ask again. No
+    /// writer is named, so no lease is renewed and no strip is closed; the
+    /// chunk is not sealed, and a later seal cannot go below this length.
+    pub async fn record_chunk_valid_length(
+        &self,
+        chunk_id: &ChunkId,
+        expected_modify_ts: u64,
+        valid_length: u64,
+    ) -> Result<Chunk, LifecycleError> {
+        self.check_range(chunk_id)?;
+        let mut guard = if let Some(locks) = &self.locks {
+            Some(
+                locks
+                    .acquire(chunk_id, &self.store, &LockPolicy::default(), CacheHint::Cache)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let mut chunk = match &guard {
+            Some(guard) => guard
+                .chunk()
+                .unwrap_or_else(|| unreachable!("acquire guarantees chunk on Ok"))
+                .clone(),
+            None => self.store.get_chunk(chunk_id).await?,
+        };
+        let capacity_bytes = u64::from(chunk.capacity).saturating_mul(1024);
+        if valid_length > capacity_bytes {
+            return Err(LifecycleError::InvalidRequest(format!(
+                "valid length {valid_length} exceeds capacity {capacity_bytes}"
+            )));
+        }
+        if chunk.state != crowdb_protocol::chunkdb::rpc::ChunkState::Active as i32
+            || valid_length <= chunk.acknowledged_cursor
+            || chunk.modify_ts != expected_modify_ts
+        {
+            return Ok(chunk);
+        }
+        // Only the newly confirmed range is marked; earlier bits keep any clear.
+        let confirmed_from = chunk.acknowledged_cursor;
+        crowdb_protocol::chunk_bitmap::mark_written(&mut chunk, confirmed_from, valid_length);
+        chunk.acknowledged_cursor = valid_length;
+        chunk.modify_ts = chunk.modify_ts.saturating_add(1);
+        self.store.put_chunk(&chunk).await.map_err(|error| {
+            if let Some(guard) = &guard {
+                guard.invalidate();
+            }
+            error
+        })?;
+        if let Some(ref mut guard) = guard {
+            guard.refresh(chunk.clone());
+        }
+        Ok(chunk)
+    }
+
     /// Advance the durable cursor of an exclusively owned shared chunk.
     pub async fn advance_chunk_write(
         &self,
@@ -553,12 +613,14 @@ impl LifecycleHandler {
             return Err(LifecycleError::StateConflict);
         }
         let capacity_bytes = u64::from(chunk.capacity).saturating_mul(1024);
-        if acknowledged_cursor < chunk.acknowledged_cursor || acknowledged_cursor > capacity_bytes {
+        if acknowledged_cursor > capacity_bytes {
             return Err(LifecycleError::InvalidRequest(format!(
-                "acknowledged cursor {acknowledged_cursor} must not move behind {} within capacity {capacity_bytes}",
-                chunk.acknowledged_cursor
+                "acknowledged cursor {acknowledged_cursor} exceeds capacity {capacity_bytes}"
             )));
         }
+        // A reader may have recorded a longer valid length than this writer
+        // has confirmed so far. The record never moves back.
+        let acknowledged_cursor = acknowledged_cursor.max(chunk.acknowledged_cursor);
         if let Some(sequence) = closed_strip_sequence {
             if chunk
                 .closed_strip_sequence

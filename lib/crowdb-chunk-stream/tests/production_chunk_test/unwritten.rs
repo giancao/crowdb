@@ -219,15 +219,11 @@ async fn cross_strip_tail_header_survives_later_growth_and_the_next_append() {
                 + crowdb_protocol::frame::FRAME_FOOTER_BYTES) as u64
     );
     assert_eq!(allocator.advance_calls.load(Ordering::Acquire), 0);
+    // A checkpoint publishes the stream's record and leaves the chunk's own
+    // record where it was.
     stream.checkpoint().await.unwrap();
-    assert_eq!(
-        chunks.durable_cursor(chunk_id, 9).await.unwrap().offset,
-        complete_end
-            + 4
-            + (crowdb_protocol::frame::FRAME_EXTENDED_HEADER_BYTES
-                + crowdb_protocol::frame::FRAME_FOOTER_BYTES) as u64
-    );
-    assert_eq!(allocator.advance_calls.load(Ordering::Acquire), 1);
+    assert_eq!(chunks.durable_cursor(chunk_id, 9).await.unwrap().offset, 0);
+    assert_eq!(allocator.advance_calls.load(Ordering::Acquire), 0);
 }
 
 #[tokio::test]

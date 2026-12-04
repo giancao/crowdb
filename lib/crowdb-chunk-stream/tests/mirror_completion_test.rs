@@ -76,14 +76,15 @@ async fn acknowledged_multiframe_writes_survive_reopen_without_any_cursor_commit
 }
 
 #[tokio::test]
-async fn checkpoint_commits_many_appends_once_and_recovery_discards_an_incomplete_group() {
+async fn checkpoint_publishes_many_appends_without_a_cursor_advance_and_recovery_discards_an_incomplete_group(
+) {
     let (store, stream) = setup().await;
     for _ in 0..100 {
         stream.append(&[Bytes::from_static(b"good")]).await.unwrap();
     }
     assert_eq!(store.cursor_advance_count(), 0);
     assert_eq!(stream.checkpoint().await.unwrap(), 400);
-    assert_eq!(store.cursor_advance_count(), 1);
+    assert_eq!(store.cursor_advance_count(), 0);
     let active = store
         .active_checkpoint_for_tests(stream.stream_name())
         .await

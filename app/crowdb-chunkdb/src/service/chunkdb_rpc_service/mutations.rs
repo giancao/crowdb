@@ -790,6 +790,68 @@ impl ChunkdbRpcService {
         });
     }
 
+    // ── RecordChunkValidLength ─────────────────────────────
+
+    pub(super) fn handle_record_valid_length(
+        &self,
+        req: ServerRequest,
+        server: &Arc<RpcServer>,
+        mut request: RequestGuard,
+    ) {
+        let req_id = req.request_id;
+        let create_nano = req.rpc_create_nano;
+        let msg_type = FBMsgType::ERecordChunkValidLengthResponse.0 as u16;
+        let conn_handle_usize = req.conn_handle as usize;
+        let handler = Arc::clone(&self.handler);
+        let server = Arc::clone(server);
+        self.spawn(async move {
+            let Ok(fb_req) = flatbuffers::root::<crowdb_protocol::chunkdb_fb::FBRecordChunkValidLengthRequest>(
+                req.control(),
+            ) else {
+                submit_error(
+                    &server,
+                    conn_handle_usize as *mut std::ffi::c_void,
+                    req_id,
+                    create_nano,
+                    msg_type,
+                    FBChunkdbRetCode::InvalidArgument,
+                    "invalid request flatbuffer",
+                );
+                return;
+            };
+            let Some(chunk_id) = fb_req.chunk_id().map(|id| ChunkId {
+                high: id.high(),
+                low: id.low(),
+            }) else {
+                submit_error(
+                    &server,
+                    conn_handle_usize as *mut std::ffi::c_void,
+                    req_id,
+                    create_nano,
+                    msg_type,
+                    FBChunkdbRetCode::InvalidArgument,
+                    "missing chunk_id",
+                );
+                return;
+            };
+            let result = handler
+                .record_chunk_valid_length(&chunk_id, fb_req.expected_modify_ts(), fb_req.valid_length())
+                .await;
+            if result.is_ok() {
+                request.mark_success();
+            }
+            submit_chunk_result(
+                &server,
+                conn_handle_usize as *mut std::ffi::c_void,
+                req_id,
+                create_nano,
+                msg_type,
+                result,
+                false,
+            );
+        });
+    }
+
     // ── AppendChunk ───────────────────────────────────────────────
 
     pub(super) fn handle_append(
@@ -1057,6 +1119,7 @@ impl ChunkdbRpcService {
                     chunk_id: Some(chunk_id),
                     ranges,
                     expected_modify_ts: fb_req.expected_modify_ts(),
+                    valid_length: fb_req.valid_length(),
                 })
                 .await;
             let (code, message, range_start, range_end, reclaimed, chunk) = match result {

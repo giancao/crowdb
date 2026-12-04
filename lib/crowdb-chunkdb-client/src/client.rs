@@ -272,6 +272,19 @@ impl ChunkdbClient {
         .await
     }
 
+    /// Record the valid length a reader found on an unsealed chunk.
+    pub async fn record_chunk_valid_length(
+        &self,
+        req: crowdb_protocol::chunkdb::rpc::RecordChunkValidLengthRequest,
+    ) -> Result<crowdb_protocol::chunkdb::rpc::RecordChunkValidLengthResponse> {
+        let chunk_id = req.chunk_id;
+        self.with_rpc_retry(chunk_id.as_ref(), |transport, endpoint| {
+            let req = req.clone();
+            async move { transport.send_record_chunk_valid_length(&endpoint, &req).await }
+        })
+        .await
+    }
+
     /// Durably advance a shared chunk's fenced write cursor.
     pub async fn advance_chunk_write(
         &self,

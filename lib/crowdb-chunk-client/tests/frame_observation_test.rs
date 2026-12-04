@@ -48,8 +48,11 @@ async fn shortest_complete_replica_prefix_is_selected_and_replayed_without_histo
     assert_eq!(replay.read_bytes(), first.len() as u64);
 }
 
+/// A replica that cannot be read is left out. One that reads but whose second
+/// append does not carry a matching checksum holds this chunk's data up to
+/// the first append only, and the shortest of the replicas that read decides.
 #[tokio::test]
-async fn a_mid_scan_failure_and_a_corrupt_replica_never_force_a_shorter_prefix() {
+async fn a_replica_that_fails_to_read_is_left_out_and_one_that_ends_early_decides_the_prefix() {
     let first = Test::group(0, &vec![0x41; 1024]);
     let second = Test::group(first.len(), &vec![0x42; 100_000]);
     let prefix = [first.as_slice(), second.as_slice()].concat();
@@ -72,11 +75,15 @@ async fn a_mid_scan_failure_and_a_corrupt_replica_never_force_a_shorter_prefix()
     )
     .await
     .unwrap();
-    assert_eq!(selected.selected_index(), 0);
-    assert_eq!(selected.healthy_replicas(), 1);
-    assert_eq!(selected.failures().len(), 2);
-    assert_eq!(selected.observation().summary().physical_end, prefix.len() as u64);
-    assert_eq!(selected.observation().summary().logical_end, 101_024);
+    assert_eq!(selected.selected_index(), 2);
+    assert_eq!(selected.healthy_replicas(), 2);
+    assert_eq!(selected.failures().len(), 1);
+    assert_eq!(selected.observation().summary().physical_end, first.len() as u64);
+    assert_eq!(selected.observation().summary().logical_end, 1024);
+    assert_eq!(
+        selected.observation().summary().stop,
+        crowdb_protocol::frame::FrameScanStop::NotOfChunk
+    );
 }
 
 #[tokio::test]

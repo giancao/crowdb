@@ -5,24 +5,35 @@ use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 use crowdb_chunk_stream::{
-    memory::MemoryStreamStore, ChunkStream, CursorAdvance, StreamChunkStore, StreamConfig, StreamError,
-    StreamName, StreamPurpose, StreamRecord, StreamRecordState,
+    memory::MemoryStreamStore, ChunkStream, StreamChunkStore, StreamConfig, StreamError, StreamName,
+    StreamPurpose, StreamRecord, StreamRecordState,
 };
 use crowdb_protocol::frame::encode_append_group_views;
 
+// A stream writer does not persist where it wrote on the chunk's record: the
+// record's length stays where it was until the chunk is sealed, or until
+// someone who had to find the chunk's data records what it found. What the
+// writer appended after its last published stream record is found by its
+// frames when the stream is opened again.
+
 #[tokio::test]
-async fn durable_cursor_recovers_frames_without_a_new_record_publication() {
+async fn frames_under_a_recorded_valid_length_are_recovered_without_a_new_record_publication() {
     check_tail(true, false).await;
 }
 
 #[tokio::test]
-async fn an_old_checkpoint_cannot_authorize_discarding_synchronized_bytes() {
+async fn frames_written_after_the_published_record_are_recovered_though_nothing_was_recorded() {
     check_tail(false, false).await;
 }
 
 #[tokio::test]
-async fn a_durable_cursor_does_not_authorize_corrupt_unpublished_frames() {
+async fn a_recorded_valid_length_does_not_authorize_corrupt_unpublished_frames() {
     check_tail(true, true).await;
+}
+
+#[tokio::test]
+async fn unpublished_frames_that_do_not_match_end_the_tail_when_nothing_was_recorded() {
+    check_tail(false, true).await;
 }
 
 async fn initial_stream() -> (Arc<MemoryStreamStore>, ChunkStream, StreamName) {
@@ -53,7 +64,7 @@ async fn initial_stream() -> (Arc<MemoryStreamStore>, ChunkStream, StreamName) {
     (store, writer, name)
 }
 
-async fn check_tail(advance: bool, corrupt: bool) {
+async fn check_tail(recorded: bool, corrupt: bool) {
     let (store, writer, name) = initial_stream().await;
     let published = store
         .load_tail_for_tests(name)
@@ -81,21 +92,11 @@ async fn check_tail(advance: bool, corrupt: bool) {
         .write_groups_for_tests(name, 9, active.chunk_id, active.acknowledged_cursor, data.clone())
         .await
         .unwrap();
-    if advance {
-        assert_eq!(
-            store
-                .advance_cursor(
-                    name,
-                    9,
-                    active.chunk_id,
-                    active.acknowledged_cursor,
-                    end,
-                    crc32fast::hash(&data)
-                )
-                .await
-                .unwrap(),
-            CursorAdvance::Committed
-        );
+    // The writer checkpointed its stream record and persisted nothing on
+    // the chunk's own record.
+    assert_eq!(store.durable_cursor(active.chunk_id, 9).await.unwrap().offset, 0);
+    if recorded {
+        store.record_valid_length(active.chunk_id, end).await.unwrap();
     }
     if corrupt {
         store
@@ -118,10 +119,7 @@ async fn check_tail(advance: bool, corrupt: bool) {
         published
     );
     let observed = store.durable_cursor(active.chunk_id, 9).await.unwrap();
-    assert_eq!(
-        observed.offset,
-        if advance { end } else { active.acknowledged_cursor }
-    );
+    assert_eq!(observed.offset, if recorded { end } else { 0 });
     assert_eq!(writer.tail(), 3);
 
     let store_for_retention_check = store.clone();
@@ -135,19 +133,26 @@ async fn check_tail(advance: bool, corrupt: bool) {
         store,
     )
     .await;
-    if corrupt {
+    if corrupt && recorded {
+        // Data the chunk's record covers is missing.
         assert!(matches!(reopened, Err(StreamError::Corruption(_))));
         return;
     }
     let reopened = reopened.unwrap();
-    let expected = &b"oldnew"[..];
+    // Without a record of them, frames that do not match are not the
+    // chunk's data: the stream ends before them.
+    let expected = if corrupt { &b"old"[..] } else { &b"oldnew"[..] };
     assert!(!store_for_retention_check.is_released(active.chunk_id).await);
-    assert_eq!(
-        store_for_retention_check
-            .synchronized_bytes_for_tests(active.chunk_id)
-            .await,
-        retained_bytes
-    );
+    let kept = store_for_retention_check
+        .synchronized_bytes_for_tests(active.chunk_id)
+        .await;
+    if corrupt {
+        // What did not match is gone; what the record covers is untouched.
+        assert!(kept.len() < retained_bytes.len());
+        assert_eq!(kept[..], retained_bytes[..kept.len()]);
+    } else {
+        assert_eq!(kept, retained_bytes);
+    }
     assert_eq!(reopened.tail(), u64::try_from(expected.len()).unwrap());
     assert_eq!(reopened.read_at(0, expected.len()).await.unwrap(), expected);
     assert!(writer.append(&[Bytes::from_static(b"stale")]).await.is_err());

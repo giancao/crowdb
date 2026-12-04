@@ -97,6 +97,7 @@ struct Allocator {
     growth_resume: tokio::sync::Notify,
     conflict_advance_once: AtomicBool,
     advance_calls: AtomicUsize,
+    record_calls: AtomicUsize,
     fail_growth_once: AtomicBool,
     advance_during_growth: AtomicU64,
     conflict_replacement_once: AtomicBool,
@@ -121,6 +122,7 @@ impl Allocator {
             growth_resume: tokio::sync::Notify::new(),
             conflict_advance_once: AtomicBool::new(false),
             advance_calls: AtomicUsize::new(0),
+            record_calls: AtomicUsize::new(0),
             fail_growth_once: AtomicBool::new(false),
             advance_during_growth: AtomicU64::new(0),
             conflict_replacement_once: AtomicBool::new(false),
@@ -329,6 +331,27 @@ impl ChunkAllocator for Allocator {
             return Err(IoError::AllocationFailed("injected post-commit timeout".into()));
         }
         Ok(AdvanceChunkWriteResponse {
+            chunk: Some(chunk.clone()),
+        })
+    }
+
+    async fn record_chunk_valid_length(
+        &self,
+        request: crowdb_protocol::chunkdb::rpc::RecordChunkValidLengthRequest,
+    ) -> crowdb_chunk_client::Result<crowdb_protocol::chunkdb::rpc::RecordChunkValidLengthResponse> {
+        self.record_calls.fetch_add(1, Ordering::AcqRel);
+        let mut guard = self.chunk_for(request.chunk_id);
+        let chunk = &mut *guard;
+        // Like `ChunkDB`: only an active chunk, only forward, only from the
+        // record the caller looked at; otherwise the record comes back as it is.
+        if chunk.state == ChunkState::Active as i32
+            && request.valid_length > chunk.acknowledged_cursor
+            && request.expected_modify_ts == chunk.modify_ts
+        {
+            chunk.acknowledged_cursor = request.valid_length;
+            chunk.modify_ts += 1;
+        }
+        Ok(crowdb_protocol::chunkdb::rpc::RecordChunkValidLengthResponse {
             chunk: Some(chunk.clone()),
         })
     }
@@ -626,9 +649,18 @@ async fn production_store_writes_reads_advances_and_releases_one_mirror_chunk() 
             .unwrap(),
         Bytes::from_static(b"stream")
     );
-    assert!(store.release_trimmed(active.chunk_id, 6, end).await.is_err());
+    // A chunk with data is released only once it is sealed: until then the
+    // caller is told to come back, not that anything is corrupt.
+    assert!(matches!(
+        store.release_trimmed(active.chunk_id, 6, end).await,
+        Err(crowdb_chunk_stream::StreamError::ReadUnavailable(_))
+    ));
     store.seal(active.chunk_id, 9, end).await.unwrap();
-    assert!(store.release_trimmed(active.chunk_id, 6, end - 1).await.is_err());
+    // A seal below the end its stream recorded would have cut data off.
+    assert!(matches!(
+        store.release_trimmed(active.chunk_id, 6, end + 1).await,
+        Err(crowdb_chunk_stream::StreamError::Corruption(_))
+    ));
     assert_eq!(
         store
             .release_trimmed(active.chunk_id, 6, end)
@@ -644,6 +676,73 @@ async fn production_store_writes_reads_advances_and_releases_one_mirror_chunk() 
             .unwrap()
             .reclaimed_bytes,
         0
+    );
+}
+
+/// A writer that takes a stream over records how far the chunk its
+/// predecessor left is valid and does not seal it. `ChunkDB`'s own task
+/// seals it later, at the boundary that task found, and the chunk can be
+/// released from then on.
+#[tokio::test]
+async fn a_recorded_valid_length_leaves_the_chunk_open_until_it_is_sealed_elsewhere() {
+    let allocator = Arc::new(Allocator::new());
+    let disks = Arc::new(Disks::default());
+    let allocator_trait: Arc<dyn ChunkAllocator> = allocator.clone();
+    let disk_trait: Arc<dyn DiskWriter> = Arc::clone(&disks) as Arc<dyn DiskWriter>;
+    let store =
+        ProductionStreamChunkStore::new(allocator_trait, disk_trait, 30_000, ChunkReadPolicy::default())
+            .unwrap();
+    let name = StreamName { high: 1, low: 2 };
+    let active = store
+        .allocate_mirrored(name, 9, crowdb_protocol::chunk_stream::StreamPurpose::Stream)
+        .await
+        .unwrap();
+    let mut strip = TestGroupedStrip::default();
+    let end = strip.append(&store, name, 9, active.chunk_id, b"stream").await;
+    let record = || allocator.chunk.lock().unwrap().as_ref().unwrap().clone();
+    // The previous writer wrote and never advanced the cursor. Something
+    // else moved the record on since this store last saw it.
+    assert_eq!(record().acknowledged_cursor, 0);
+    allocator.chunk.lock().unwrap().as_mut().unwrap().modify_ts += 1;
+
+    store.record_valid_length(active.chunk_id, end).await.unwrap();
+    // The first request named the older record and changed nothing; the
+    // second, made from the record that came back, did.
+    assert_eq!(allocator.record_calls.load(Ordering::Acquire), 2);
+    let recorded = record();
+    assert_eq!(recorded.acknowledged_cursor, end);
+    assert_eq!(recorded.state, ChunkState::Active as i32);
+    // A length the record covers asks nothing.
+    store.record_valid_length(active.chunk_id, end).await.unwrap();
+    store.record_valid_length(active.chunk_id, end - 1).await.unwrap();
+    assert_eq!(allocator.record_calls.load(Ordering::Acquire), 2);
+
+    // The chunk is still open, so its release has to wait.
+    assert!(matches!(
+        store.release_trimmed(active.chunk_id, 6, end).await,
+        Err(crowdb_chunk_stream::StreamError::ReadUnavailable(_))
+    ));
+    // `ChunkDB`'s task seals it where it found the data to end, which may
+    // lie beyond what the stream recorded.
+    {
+        let mut guard = allocator.chunk.lock().unwrap();
+        let chunk = guard.as_mut().unwrap();
+        chunk.state = ChunkState::Sealed as i32;
+        chunk.acknowledged_cursor = end + 8;
+        chunk.modify_ts += 1;
+    }
+    // A sealed chunk cannot be said to hold more than its seal.
+    assert!(matches!(
+        store.record_valid_length(active.chunk_id, end + 64).await,
+        Err(crowdb_chunk_stream::StreamError::Corruption(_))
+    ));
+    assert_eq!(
+        store
+            .release_trimmed(active.chunk_id, 6, end)
+            .await
+            .unwrap()
+            .reclaimed_bytes,
+        end
     );
 }
 

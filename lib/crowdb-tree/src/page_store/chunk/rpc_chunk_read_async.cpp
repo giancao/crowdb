@@ -32,19 +32,22 @@ struct RpcChunkTransport::Impl::AsyncRead : std::enable_shared_from_this<AsyncRe
             return;
         }
         chunk = std::move(remote);
-        // A chunk need not be sealed to be read: the valid length is the
-        // persisted cursor, or what this process wrote into its own chunk.
-        const auto readable = chunk.readable_bytes();
+        // A chunk need not be sealed to be read. A root lists a place only
+        // once every mirror holds it, and what is read there has to carry
+        // the chunk's id under a matching checksum. So an open chunk is
+        // bounded by its layout, not by the length ChunkDB recorded, which
+        // its writer brings up only now and then; a sealed one by its seal.
+        const auto readable = chunk.layout.sealed ? chunk.layout.acknowledged_bytes : chunk.layout.logical_capacity;
         if (offset > readable || length > readable - offset) {
             if (std::exchange(from_cache, false)) {
-                // The writer may have advanced the cursor since the cached look.
+                // The writer may have appended strips since the cached look.
                 owner->submit_query_remote(chunk.layout.chunk_id, completion.allocations,
                                            [self = shared_from_this()](Status status, RemoteChunk fresh) {
                                                self->loaded(std::move(status), std::move(fresh));
                                            });
                 return;
             }
-            finish(Status::unavailable("tree chunk RPC read exceeds acknowledged cursor"));
+            finish(Status::unavailable("tree chunk RPC read lies outside the chunk"));
             return;
         }
         next();

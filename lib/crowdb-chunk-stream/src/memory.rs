@@ -595,6 +595,21 @@ impl StreamChunkStore for MemoryStreamStore {
         Ok(())
     }
 
+    async fn record_valid_length(&self, chunk_id: ChunkId, physical_end: u64) -> Result<()> {
+        let mut state = self.state.lock().await;
+        let chunk = state
+            .chunks
+            .get_mut(&chunk_id)
+            .ok_or_else(|| StreamError::ReadUnavailable("chunk is missing".into()))?;
+        if chunk.sealed && chunk.cursor < physical_end {
+            return Err(StreamError::Corruption(
+                "stream chunk was sealed below its recovered end".into(),
+            ));
+        }
+        chunk.cursor = chunk.cursor.max(physical_end);
+        Ok(())
+    }
+
     async fn seal(&self, chunk_id: ChunkId, writer_epoch: u64, cursor: u64) -> Result<()> {
         let mut state = self.state.lock().await;
         let chunk = state
@@ -662,10 +677,17 @@ impl StreamChunkStore for MemoryStreamStore {
             .chunks
             .get_mut(&chunk_id)
             .ok_or_else(|| StreamError::ReadUnavailable("chunk is missing".into()))?;
-        if !chunk.released && (!chunk.sealed || chunk.cursor != physical_end) {
-            return Err(StreamError::Corruption(
-                "chunk release requires its exact sealed boundary".into(),
-            ));
+        if !chunk.released && (physical_end != 0 || chunk.cursor != 0) {
+            if !chunk.sealed {
+                return Err(StreamError::ReadUnavailable(
+                    "chunk release waits for the chunk to be sealed".into(),
+                ));
+            }
+            if chunk.cursor < physical_end {
+                return Err(StreamError::Corruption(
+                    "chunk was sealed below the end its stream recorded".into(),
+                ));
+            }
         }
         let reclaimed_bytes = if chunk.released { 0 } else { chunk.cursor };
         chunk.released = true;

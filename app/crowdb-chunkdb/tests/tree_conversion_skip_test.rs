@@ -167,6 +167,7 @@ async fn conversion_carries_retired_ranges_and_a_replay_does_not_restore_them() 
             size: units * unit,
         }],
         expected_modify_ts: 0,
+        valid_length: 0,
     };
 
     // Two units at the start of the third mirror strip are retired first.
@@ -253,6 +254,7 @@ async fn a_range_retired_after_planning_refuses_the_publication_and_stays_retire
                 size: 2 * sealed.bitmap_unit_bytes,
             }],
             expected_modify_ts: 0,
+            valid_length: 0,
         })
         .await
         .unwrap();

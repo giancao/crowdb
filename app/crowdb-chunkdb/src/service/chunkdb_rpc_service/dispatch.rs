@@ -9,8 +9,9 @@ use crowdb_protocol::chunkdb_fb::{
     FBAllocateReplacementSegmentRequest, FBAppendChunkRequest, FBCompleteMirrorToEcConversionRequest,
     FBDeleteChunkRangeRequest, FBDeleteChunkRequest, FBDiscardReplacementSegmentRequest,
     FBMutateStripReservationRequest, FBPrepareMirrorToEcConversionRequest, FBQueryChunkRequest,
-    FBQuerySegmentOwnerRequest, FBRelocateSegmentHandoffRequest, FBReplaceChunkStripRangeRequest,
-    FBReserveStripGroupRequest, FBSealChunkRequest, FBTriggerConversionRequest,
+    FBQuerySegmentOwnerRequest, FBRecordChunkValidLengthRequest, FBRelocateSegmentHandoffRequest,
+    FBReplaceChunkStripRangeRequest, FBReserveStripGroupRequest, FBSealChunkRequest,
+    FBTriggerConversionRequest,
 };
 use crowdb_protocol::common::ChunkId;
 use crowdb_protocol::fb::FBMsgType;
@@ -34,6 +35,7 @@ pub(super) fn is_system_request(message: u16, control: &[u8]) -> bool {
     let chunk = chunk_request! {
         EAppendChunkRequest => FBAppendChunkRequest,
         EAdvanceChunkWriteRequest => FBAdvanceChunkWriteRequest,
+        ERecordChunkValidLengthRequest => FBRecordChunkValidLengthRequest,
         EReserveStripGroupRequest => FBReserveStripGroupRequest,
         EMutateStripReservationRequest => FBMutateStripReservationRequest,
         EQueryChunkRequest => FBQueryChunkRequest,
