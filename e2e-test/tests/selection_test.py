@@ -109,10 +109,10 @@ class SelectionTest(unittest.TestCase):
                             for case in diskdb))
         dataset = json.loads(self.invoke("--list", "--layer", "dataset"))
         self.assertCountEqual([case["scope"] for case in dataset],
-                          ["dataset.http", "dataset.http", "dataset.http", "dataset.sdk", "dataset.sdk"])
+                              ["dataset.http"] * 6 + ["dataset.sdk"] * 2)
         self.assertTrue(all(case["nodes"] == 13 for case in dataset))
         console = json.loads(self.invoke("--list", "--layer", "console"))
-        self.assertEqual(len(console), 159)
+        self.assertEqual(len(console), 163)
         wal_nodes = {"the_isolated_leader_loses_its_lease_and_is_removed": 4, "remove_leader_from_five_node_group_elects_new_leader": 6,
                      "quorum_grows_and_shrinks_while_the_group_is_written": 6,
                      "group_zero_loses_and_gains_a_member": 5,
@@ -129,7 +129,15 @@ class SelectionTest(unittest.TestCase):
         for case in console:
             if case["case"] == "console::cli_container::pending_free_accounting":
                 self.assertEqual(case["nodes"], 1)
-            elif case["case"] in ("console::cli_container::unreachable_member", "console::cli_container::recorded_install", "console::cli_container::group_deletion"):
+            elif case["case"] in (
+                "console::cli_container::unreachable_member",
+                "console::cli_container::recorded_install",
+                "console::cli_container::group_deletion",
+                "console::cli_container::group_zero_survivor",
+                "console::cli_container::healthy_migration",
+                "console::cli_container::frozen_system_leader",
+                "console::cli_container::stopped_system_follower",
+            ):
                 self.assertEqual(case["nodes"], 4)
             elif case["scope"] == "console.native.browser.six-node":
                 self.assertEqual(case["nodes"], 6)
@@ -145,7 +153,7 @@ class SelectionTest(unittest.TestCase):
                                  else 2 if case["scope"] == "console.browser.discovery"
                                  else 1 if case["scope"] in ("console.managed", "console.browser.shell", "console.browser.registry", "console.browser.kv", "console.browser.canvas", "console.browser.inspector", "console.clients") else 3)
         iceberg = json.loads(self.invoke("--list", "--layer", "iceberg"))
-        self.assertEqual(len(iceberg), 37)
+        self.assertEqual(len(iceberg), 38)
         gc = [case for case in iceberg if case["scope"] == "iceberg.gc"]
         self.assertEqual(len(gc), 7)
         self.assertIn("access_iceberg::gc::convergence::expired_inline_backlog_completes_with_foreground_progress",
