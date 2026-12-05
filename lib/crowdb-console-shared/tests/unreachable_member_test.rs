@@ -740,10 +740,12 @@ async fn two_removals_preserve_a_value_chosen_by_the_original_five() {
     for (index, store) in stores.iter().enumerate() {
         let group = store.get_group(1).unwrap();
         let entry = if index < 2 { &old } else { &chosen };
-        assert!(matches!(
-            group.local_replica().on_accept(entry).await,
-            PxAcceptReply::Accepted { .. }
-        ));
+        let reply = group
+            .local_replica()
+            .handle_accept(entry)
+            .await
+            .expect("persist accepted entry");
+        assert!(matches!(reply, PxAcceptReply::Accepted { .. }));
     }
     for store in &stores {
         let group = store.get_group(1).unwrap();

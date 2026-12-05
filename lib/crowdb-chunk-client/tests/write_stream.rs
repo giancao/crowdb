@@ -18,6 +18,7 @@ mod common;
 
 use allocator::{TestChunkAllocator as MockChunkAllocator, TestChunkState as MockChunkState};
 
+use std::collections::HashSet;
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -163,12 +164,15 @@ impl tokio::io::AsyncRead for ErrorReader {
 
 // ── Mock ChunkAllocator ──────────────────────────────────────────
 
-#[derive(Debug)]
-struct FailingChunkAllocator;
+#[derive(Debug, Default)]
+struct FailingChunkAllocator {
+    unconfirmed: Mutex<HashSet<ChunkId>>,
+}
 
 #[async_trait]
 impl ChunkAllocator for FailingChunkAllocator {
-    async fn allocate_chunk(&self, _req: AllocateChunkRequest) -> Result<AllocateChunkResponse> {
+    async fn allocate_chunk(&self, req: AllocateChunkRequest) -> Result<AllocateChunkResponse> {
+        self.unconfirmed.lock().unwrap().insert(req.chunk_id.unwrap());
         Err(IoError::AllocationFailed("injected allocation failure".into()))
     }
 
@@ -184,8 +188,9 @@ impl ChunkAllocator for FailingChunkAllocator {
         unreachable!()
     }
 
-    async fn delete_chunk(&self, _req: DeleteChunkRequest) -> Result<DeleteChunkResponse> {
-        unreachable!()
+    async fn delete_chunk(&self, req: DeleteChunkRequest) -> Result<DeleteChunkResponse> {
+        assert!(self.unconfirmed.lock().unwrap().remove(&req.chunk_id.unwrap()));
+        Ok(DeleteChunkResponse { chunk: None })
     }
 }
 
@@ -408,6 +413,23 @@ async fn write_stream_propagates_source_error_and_aborts() {
 }
 
 #[tokio::test]
+async fn write_stream_discards_unsealed_chunks_before_returning_a_final_seal_error() {
+    let chunkdb = MockChunkAllocator::new();
+    chunkdb.snapshot().fail_seal = true;
+    let tmp = test_dirs::tempdir_in_test_data("chunk-client");
+    let diskio = LocalFileDiskWriter::new(tmp.path());
+    let mut writer = make_writer(chunkdb.clone(), diskio, ec_4_1(), test_config(1024 * 1024));
+
+    let result = writer.write_stream(b"payload".as_slice(), Some(7)).await;
+
+    assert!(matches!(result, Err(IoError::WriteFailed(message)) if message == "injected seal failure"));
+    let state = chunkdb.snapshot();
+    assert_eq!(state.seal_calls, 1);
+    assert!(!state.chunks.is_empty());
+    assert!(state.chunks.values().all(|(_, _, deleted)| *deleted));
+}
+
+#[tokio::test]
 async fn write_stream_returns_allocation_error_when_fetch_is_backpressured() {
     let tmp = test_dirs::tempdir_in_test_data("chunk-client");
     let diskio = LocalFileDiskWriter::new(tmp.path());
@@ -415,12 +437,8 @@ async fn write_stream_returns_allocation_error_when_fetch_is_backpressured() {
         max_cached_buffer: 4096,
         ..(*test_config(4096)).clone()
     });
-    let mut writer = LargeAsyncObjectWriter::new(
-        Arc::new(FailingChunkAllocator),
-        Arc::new(diskio),
-        ec_4_1(),
-        config,
-    );
+    let allocator = Arc::new(FailingChunkAllocator::default());
+    let mut writer = LargeAsyncObjectWriter::new(allocator.clone(), Arc::new(diskio), ec_4_1(), config);
 
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(1),
@@ -430,6 +448,7 @@ async fn write_stream_returns_allocation_error_when_fetch_is_backpressured() {
     .expect("allocation failure must cancel the backpressured fetch stage");
 
     assert!(matches!(result, Err(IoError::AllocationFailed(_))));
+    assert!(allocator.unconfirmed.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

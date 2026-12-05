@@ -144,9 +144,9 @@ default = { depends-on = ["build"] }
 ################################################################################
 test = "python tools/pixi-tasks/test.py"
 test-suite = { cmd = "python tools/pixi-tasks/test.py all", depends-on = ["build"] }
-test-cpp = { cmd = "python tools/pixi-tasks/test.py unit cpp", depends-on = ["build-native"] }
+test-cpp = "bash tools/pixi-tasks/build-cpp.sh --tests-only && python tools/pixi-tasks/test.py unit cpp"
 test-core = { cmd = "python tools/pixi-tasks/test.py unit core" }
-test-storage = { cmd = "python tools/pixi-tasks/test.py unit storage", depends-on = ["build-native"] }
+test-storage = "python tools/pixi-tasks/test.py unit storage"
 test-access = { cmd = "python tools/pixi-tasks/test.py unit access" }
 test-console = { cmd = "python tools/pixi-tasks/test.py unit console" }
 test-console-ui = { cmd = "python tools/pixi-tasks/test.py unit ui", depends-on = ["install-console-ui-deps"] }

@@ -186,19 +186,28 @@ class NodeWebCluster(Cluster):
         if any(type(value) is not int for value in (node, store, group)) or not 0 <= node < self.voters:
             raise ValueError("journal damage needs an owned voter, a store and a group")
         super().control({"action": "stop", "node": node})
-        # One byte of the first record of the newest segment that holds
-        # several records. The stop sealed it, so the byte is below a seal length:
-        # damage, where a segment a crash left would end at that record.
-        script = ('my @s = sort grep { -s $_ > 400 } glob("$ARGV[0]/seg-*.ck"); die "no segment" unless @s; '
-                  'open(my $f, "+<", $s[-1]) or die $!; binmode $f; seek($f, 40, 0); read($f, my $b, 1); '
-                  'seek($f, 40, 0); print $f chr(ord($b) ^ 1); close $f or die $!; print $s[-1];')
+        directory = f"kv/node-{self.node_ids[node]}/waldata/store{store}/group{group}"
+        journal = self.data_paths[node] / directory
+        segments = set(journal.glob("seg-*.ck"))
+        target = max((path for path in segments if path.stat().st_size > 40), default=None)
+        if target is None:
+            raise AssertionError(f"no written WAL segment for store {store}, group {group} on node {node}")
+        # Recovery seals the old segments before opening a new writer. A stopped
+        # container can otherwise leave a crash tail whose truncation is valid.
+        super().control({"action": "start", "node": node})
+        wait(lambda: set(journal.glob("seg-*.ck")) - segments, bool, "new WAL writer after replay")
+        super().control({"action": "stop", "node": node})
+        # Damage one byte of the first record below the segment's seal length.
+        script = ('open(my $f, "+<", $ARGV[0]) or die $!; binmode $f; seek($f, 40, 0) or die $!; '
+                  'read($f, my $b, 1) == 1 or die "no record"; seek($f, 40, 0) or die $!; '
+                  'print $f chr(ord($b) ^ 1); close $f or die $!; print $ARGV[0];')
         helper = f"{self.run_id}-journal-damage-{node}"
         self.containers.append(helper)
         segment = self.command(
             "run", "--rm", "--name", helper, "--label", f"{LABEL}={self.run_id}", "--network", "none",
             "--entrypoint", "/usr/bin/perl", "--cpu-shares", "1024", "--memory", "64m",
             "--mount", f"type=bind,source={self.data_paths[node]},target=/opt/crowdb/data", self.image,
-            "-e", script, f"/opt/crowdb/data/kv/node-{self.node_ids[node]}/waldata/store{store}/group{group}")
+            "-e", script, f"/opt/crowdb/data/{directory}/{target.name}")
         self.containers.remove(helper)
         super().control({"action": "start", "node": node})
         return {"segment": segment}

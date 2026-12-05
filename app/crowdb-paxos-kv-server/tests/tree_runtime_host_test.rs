@@ -263,29 +263,53 @@ async fn configured_intervals_restore_sealed_wal_and_quarantine_an_active_vote(
     let restored = start(&registry).await?;
     assert_eq!(restored.local_replica().current_term_snapshot(), 7);
     assert_eq!(restored.local_replica().voted_for(), Some(28));
-    restored
-        .local_replica()
-        .wal()
-        .unwrap()
-        .append(&WALRecord::from_vote_granted(11, 8, 29))
-        .await?;
+    let wal = restored.local_replica().wal().unwrap();
+    wal.append(&WALRecord::from_vote_granted(11, 8, 29)).await?;
+    snapshot_active_wal(wal, &mut cfg, tmp.path()).await?;
     drop(restored);
-    // Dropping the previous group releases the Tree and WAL writers asynchronously.
-    let error = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            match start(&registry).await {
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => tokio::task::yield_now().await,
-                result => break result.unwrap_err(),
-            }
-        }
-    })
-    .await?;
+    drop(registry);
+    let registry = PaxosKvStoreRegistry::try_with_config(cfg.clone())?;
+    assert_unsealed_vote_on_disk(&registry).await?;
+    let error = start(&registry).await.unwrap_err();
     assert!(
         error.to_string().contains("replica 1 requires replacement"),
         "{error}"
     );
     assert_eq!(scan_backend_groups(&registry).await?.len(), 1);
     assert!(!cfg.wal_root.join("store1/group11").exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn snapshot_active_wal(
+    wal: &crowdb_paxos_kv::wal::WalEngine,
+    cfg: &mut PaxosKvConfig,
+    root: &std::path::Path,
+) -> std::io::Result<()> {
+    wal.flush_all().await?;
+    // Capture the durable media while the writers are idle and the vote is
+    // still unsealed. Closing a live writer can seal its segment.
+    for (index, disk) in cfg.node.local_intervals.iter_mut().enumerate() {
+        let snapshot = root.join(format!("crash-disk{index}"));
+        std::fs::copy(&disk.path, &snapshot)?;
+        disk.path = snapshot;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn assert_unsealed_vote_on_disk(registry: &PaxosKvStoreRegistry) -> std::io::Result<()> {
+    use crowdb_paxos_kv::wal::{replay::replay_group, IoBackend};
+    let IoBackend::LocalHost(host) = registry.wal_backend.as_ref() else {
+        unreachable!()
+    };
+    let (set, _) = host.group(1, 11, 1, registry.config.wal.wal_segment_size, false)?;
+    let paths = set.pipeline_paths().to_vec();
+    let replay = replay_group(&Arc::new(IoBackend::LocalVolumes(set)), &paths, 11).await?;
+    assert!(replay
+        .pending_entries
+        .iter()
+        .any(|p| p.unsealed && p.entry.vote == Some((8, 29))));
     Ok(())
 }
 
@@ -317,7 +341,6 @@ async fn lose_active_vote(
             IoBackend, WALRecord, WalEngine,
         },
     };
-    use std::time::Duration;
     let mut cfg = config(root);
     cfg.wal_backend = "local-volume".into();
     cfg.node.wal_backend = cfg.wal_backend.clone();
@@ -327,7 +350,7 @@ async fn lose_active_vote(
     let bytes = 4 * 1024 * 1024;
     std::fs::File::create(&path)?.set_len(bytes)?;
     cfg.node.local_intervals = vec![LocalIntervalConfig {
-        path: path.clone(),
+        path,
         start: 4096,
         end: bytes - 4096,
         block_bytes: 16384,
@@ -342,22 +365,21 @@ async fn lose_active_vote(
     let mut wal_cfg = cfg.wal.clone();
     wal_cfg.wal_disks = set.pipeline_paths().to_vec();
     let wal = WalEngine::create(Arc::new(IoBackend::LocalVolumes(set)), wal_cfg.clone(), 11).await?;
-    wal.append(&WALRecord::from_vote_granted(11, 7, 2)).await?;
+    let vote = wal.append(&WALRecord::from_vote_granted(11, 7, 2)).await?;
+    snapshot_active_wal(&wal, &mut cfg, root).await?;
     drop(wal);
     drop(host);
-    let disk = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            match open_local_disk(&path, std::slice::from_ref(&(4096..bytes - 4096)), 4096, true) {
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => tokio::task::yield_now().await,
-                r => break r,
-            }
-        }
-    })
-    .await??
+    let interval = &cfg.node.local_intervals[0];
+    let disk = open_local_disk(
+        &interval.path,
+        std::slice::from_ref(&(interval.start..interval.end)),
+        interval.alignment,
+        true,
+    )?
     .remove(0);
     let v = LocalVolume::open(disk)?;
     let id = v.instances(Wal).next().unwrap().0;
-    let block = v.binding(Wal, id, 1)?;
+    let block = v.binding(Wal, id, vote.segment_id)?;
     block.write_at(0, &[0; 4096])?;
     block.sync()?;
     Ok((cfg, wal_cfg))
@@ -463,10 +485,22 @@ async fn isolated_zero_tail_recovers_when_the_other_voter_starts_later(
     let peer_c = reboot_sealed_peer(tmp.path(), 3, c, &membership, &chosen).await?;
     peer_b.start().await?;
     let registry = Arc::new(PaxosKvStoreRegistry::try_with_config(cfg)?);
+    let IoBackend::LocalHost(host) = registry.wal_backend.as_ref() else {
+        unreachable!()
+    };
+    let (set, _) = host.group(3, 11, 1, 16384, false)?;
+    // Retain a read handle to the WAL. Repair releases its Tree writer asynchronously.
+    let backend = Arc::new(IoBackend::LocalVolumes(set));
+    let replay = replay_group(&backend, &wal_cfg.wal_disks, 11).await?;
+    assert!(replay.records.is_empty());
+    assert!(replay
+        .pending_entries
+        .iter()
+        .any(|e| e.unsealed && e.entry.segment_id == 1 && e.entry.record_count == 0));
     load_local_groups(&scan_backend_groups(&registry).await?, &registry).await?;
     assert!(registry
         .damaged_group(3, 11)
-        .unwrap()
+        .expect("the zeroed active WAL must isolate this replica")
         .reason
         .contains("trusted quorum false"));
     assert!(registry.get_store(3).unwrap().get_group(11).is_none());
@@ -488,11 +522,7 @@ async fn isolated_zero_tail_recovers_when_the_other_voter_starts_later(
             registry.damaged_group(3, 11)
         ))
     })?;
-    let IoBackend::LocalHost(host) = registry.wal_backend.as_ref() else {
-        unreachable!()
-    };
-    let (set, _) = host.group(3, 11, 1, 16384, false)?;
-    let replay = replay_group(&Arc::new(IoBackend::LocalVolumes(set)), &wal_cfg.wal_disks, 11).await?;
+    let replay = replay_group(&backend, &wal_cfg.wal_disks, 11).await?;
     assert_eq!(replay.records, [WALRecord::from_accepted(11, &chosen)]);
     assert!(replay
         .pending_entries

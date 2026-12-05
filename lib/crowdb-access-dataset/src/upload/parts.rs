@@ -12,6 +12,11 @@ use crowdb_chunk_client::{ChunkIoWriter, FramedWriteBuffer, IoError, SmallWriteI
 use crowdb_protocol::chunkdb::rpc::Location;
 use std::sync::Arc;
 
+pub(super) enum CompletionRequest {
+    Multipart,
+    Direct,
+}
+
 impl DatasetUploads {
     /// # Errors
     /// Rejects divergent bytes, expiry, invalid sizes and storage failures.
@@ -280,8 +285,14 @@ impl DatasetUploads {
             return Err(UploadError::Conflict);
         }
         session.md5 = self.verify_completion(&session, &parts).await?;
-        self.publish_complete(location, &stored.bytes, session, parts)
-            .await
+        self.publish_complete(
+            location,
+            &stored.bytes,
+            session,
+            parts,
+            CompletionRequest::Multipart,
+        )
+        .await
     }
 
     pub(super) async fn publish_complete(
@@ -290,6 +301,7 @@ impl DatasetUploads {
         expected: &[u8],
         mut session: UploadRecord,
         parts: Vec<UploadPart>,
+        request: CompletionRequest,
     ) -> Result<UploadRecord, UploadError> {
         session.state = UploadState::Complete;
         let complete = encode_session(&session)?;
@@ -299,6 +311,8 @@ impl DatasetUploads {
             .await
         {
             Ok(outcome) => outcome,
+            // A multipart client can retry completion without resending the body.
+            Err(error) if matches!(request, CompletionRequest::Multipart) => return Err(error.into()),
             Err(error) => {
                 if let Ok(Some(observed)) = self.store.get(location).await {
                     if observed.bytes == complete {

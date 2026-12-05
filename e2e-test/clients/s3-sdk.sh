@@ -10,7 +10,12 @@ client_root=${CROWDB_E2E_CLIENT_ROOT:-$PIXI_PROJECT_ROOT/e2e-test/clients}
 client="$client_root/s3-$language"
 if [[ "$mode" == prepare ]]; then
     case "$language" in
-        java) cd "$client"; mvn -q --batch-mode package dependency:build-classpath -Dmdep.outputFile=target/classpath ;;
+        java)
+            cd "$client"
+            mvn --batch-mode --no-transfer-progress compile \
+                org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath \
+                -Dmdep.outputFile=target/classpath
+            ;;
         js) cd "$client"; npm ci --ignore-scripts; npm run build ;;
         go) cd "$client"; go build -mod=readonly -o sdk-check . ;;
     esac

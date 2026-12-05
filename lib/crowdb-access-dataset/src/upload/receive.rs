@@ -3,7 +3,7 @@
 
 //! One Dataset write consumes one object or one MPU part.
 
-use super::parts::{validate, PartInput};
+use super::parts::{validate, CompletionRequest, PartInput};
 use super::{decode_session, DatasetUploads, UploadError, UploadPart, UploadRecord, UploadState};
 use bytes::{Bytes, BytesMut};
 use crowdb_chunk_client::{ChunkIoWriter, PreparedLargeWrite};
@@ -57,8 +57,14 @@ impl DatasetUploads {
                 Ok(session)
             }
             UploadState::Open if now < session.expires_at => {
-                self.publish_complete(location, &stored.bytes, session, vec![part])
-                    .await
+                self.publish_complete(
+                    location,
+                    &stored.bytes,
+                    session,
+                    vec![part],
+                    CompletionRequest::Direct,
+                )
+                .await
             }
             _ => Err(UploadError::Conflict),
         }

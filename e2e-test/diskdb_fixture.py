@@ -30,7 +30,7 @@ rpc_workers = 2
 http_listen_addr = "0.0.0.0:7101"
 rpc_listen_addr = "{address}:7102"
 instance_id = "999"
-kv_server_mgmt_seeds = ["{self.origins[0]}"]
+kv_server_mgmt_seeds = {json.dumps(self.origins)}
 [storage]
 zone_size_bytes = 134217728
 block_size_bytes = 1048576

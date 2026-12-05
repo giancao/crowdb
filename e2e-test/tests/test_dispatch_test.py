@@ -49,7 +49,6 @@ class TestDispatchTest(unittest.TestCase):
         cache = (ROOT / '.github/actions/compilation-cache/action.yml').read_text()
         self.assertIn('cache-targets: false', cache)
         self.assertIn('default: ${{ github.job }}', cache)
-        self.assertIn('key: ${{ inputs.key }}', cache)
         self.assertIn('cmd-format: "pixi run {0}"', cache)
         self.assertIn('cache-workspace-crates: true', cache)
         self.assertIn('cache-directories: ${{ inputs.directories }}', cache)
@@ -70,7 +69,7 @@ class TestDispatchTest(unittest.TestCase):
     def test_access_cache_and_test_profile_bound_disk_without_narrowing_tasks(self):
         cache = (ROOT / '.github/actions/compilation-cache/action.yml').read_text()
         self.assertIn('default: release-ci-v1', cache)
-        self.assertIn("shared-key: ${{ inputs.family }}-${{ hashFiles('pixi.lock') }}", cache)
+        self.assertIn("shared-key: ${{ inputs.family }}-${{ inputs.key }}-${{ hashFiles('pixi.lock') }}", cache)
         access = self.job('AccessTests')
         self.assertRegex(access, r'(?m)^      CARGO_PROFILE_TEST_STRIP: debuginfo$')
         self.assertRegex(access, r'(?m)^      CARGO_BUILD_JOBS: "4"$')
@@ -198,12 +197,15 @@ class TestDispatchTest(unittest.TestCase):
         directory = ROOT / "lib/crowdb-tree/build"
         listing = {"tests": [
             {"name": "Tree.ExactBytes", "command": [str(directory / "crowdb_tree_tests")]},
+            {"name": "crowdbcommon_tests_NOT_BUILT", "properties": [
+                {"name": "WORKING_DIRECTORY", "value": str(directory / "crowdb-common-build")}]},
             {"name": "Rpc.Retry[1]", "command": ["cmake", "-D",
                 f"TEST_EXECUTABLE={directory / 'crowdb-rpc-build/crowdb_rpc_tests'}"]}]}
         with patch.object(dispatch.subprocess, "check_output", return_value=json.dumps(listing)):
             command = dispatch.ctest_command("lib/crowdb-tree/build")
         self.assertIsNone(re.search(command[-1], "Tree.ExactBytes"))
         self.assertIsNotNone(re.search(command[-1], "Rpc.Retry[1]"))
+        self.assertIsNotNone(re.search(command[-1], "crowdbcommon_tests_NOT_BUILT"))
         self.assertIsNone(re.search(command[-1], "Rpc.Retry1"))
 
     def test_ctest_refuses_ambiguous_domain_ownership(self):

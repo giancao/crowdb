@@ -9,6 +9,8 @@ use std::sync::Arc;
 use crate::mgmt::{Error, Result};
 use crate::{CrowdbSysmdClient, GroupMembershipClient, GroupOperationClient, PaxosKvClient};
 
+pub(super) const LIVE_KV_SERVER: &str = "live kv-server for node";
+
 /// Where the management address of a node's kv-server is found.
 #[derive(Clone, Debug)]
 pub enum NodeDirectory {
@@ -66,7 +68,7 @@ impl MembershipContext {
     /// Rejects a node that has no kv-server, or more than one registered.
     pub async fn node_mgmt_url(&self, node_id: u64) -> Result<String> {
         let not_found = || Error::NotFound {
-            kind: "live kv-server for node".into(),
+            kind: LIVE_KV_SERVER.into(),
             id: node_id.to_string(),
         };
         match &self.nodes {
@@ -91,7 +93,7 @@ impl MembershipContext {
                 let endpoint = endpoints.next().ok_or_else(not_found)?;
                 if endpoints.next().is_some() {
                     return Err(Error::Conflict {
-                        kind: "live kv-server for node".into(),
+                        kind: LIVE_KV_SERVER.into(),
                         id: node_id.to_string(),
                     });
                 }

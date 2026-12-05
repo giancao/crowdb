@@ -277,9 +277,15 @@ test('confirms replacement of a damaged voter and removal of an unreachable vote
     await page.getByTestId('domain-kv').click();
     // Replica 3 also exists in Group 0. Scope the menu to the business group.
     const groupItem = aside.getByTestId('tree-node-G-7-70');
-    const lost = groupItem.getByText('LR-3', { exact: true });
+    const replicaRow = (id: number) => groupItem.getByTestId(`tree-node-LR-7-70-${id}`).getByRole('treeitem');
+    const openDeleteDialog = async (id: number) => {
+      await expect(page.locator('.crowdb-console')).toHaveAttribute('data-management', 'authorized', { timeout: 30_000 });
+      await replicaRow(id).click({ button: 'right' });
+      await page.getByRole('menuitem', { name: 'Delete Replica', exact: true }).click();
+      return page.getByRole('dialog', { name: 'Delete Replica' });
+    };
     await expect(groupItem.getByTestId('replica-damaged')).toBeVisible();
-    await lost.click({ button: 'right' });
+    await replicaRow(3).click({ button: 'right' });
     await page.getByRole('menuitem', { name: 'Replace Damaged Replica…' }).click();
     const replace = page.getByRole('dialog', { name: 'Replace damaged replica 3?' });
     await expect(replace).toContainText('The damaged journal is kept');
@@ -290,21 +296,24 @@ test('confirms replacement of a damaged voter and removal of an unreachable vote
         r.replica_id === 4 && r.state === 'running');
     }, { timeout: 30_000, intervals: [100] }).toBe(true);
     await witness();
+    const returned = replicaRow(4);
+    // The replacement also displays unknown health while it is catching up.
+    await expect(returned.getByTitle('Healthy', { exact: true })).toBeVisible({ timeout: 30_000 });
     const control = process.env.CROWDB_E2E_CONTROL;
     await containerControl(control, { action: 'pause', node: 2 });
     try {
-      const returned = groupItem.getByText('LR-4', { exact: true });
       await expect.poll(async () => (await group()).replicas.find((r: {replica_id: number}) => r.replica_id === 4)?.state,
         { timeout: 10_000, intervals: [100] }).toBe('unknown');
-      await returned.click({ button: 'right' });
-      await page.getByRole('menuitem', { name: 'Delete Replica', exact: true }).click();
-      const remove = page.getByRole('dialog', { name: 'Delete Replica' });
+      // The menu uses the sidebar snapshot. The health badge is icon-only,
+      // while an unknown role has the same title and displays a question mark.
+      const unknownHealth = returned.getByTitle('Unknown', { exact: true }).filter({ hasText: /^$/ });
+      await expect(unknownHealth).toBeVisible({ timeout: 30_000 });
+      const remove = await openDeleteDialog(4);
       await expect(remove).toContainText('The node of replica 4 does not answer.');
       await expect(remove).toContainText('2 voters remaining. Tolerated voter failures: 0.');
       await remove.getByRole('button', { name: 'Cancel' }).click();
       expect((await group()).replicas).toHaveLength(3);
-      await returned.click({ button: 'right' });
-      await page.getByRole('menuitem', { name: 'Delete Replica', exact: true }).click();
+      await openDeleteDialog(4);
       const request = page.waitForRequest(r => r.method() === 'DELETE' && r.url().endsWith('/replicas/4?unreachable=true'));
       await remove.getByRole('button', { name: 'Delete Replica' }).click();
       await request;
@@ -315,9 +324,8 @@ test('confirms replacement of a damaged voter and removal of an unreachable vote
       await containerControl(control, { action: 'unpause', node: 2 });
     }
     await expect(page.getByRole('dialog', {name:'Delete Replica'})).toBeHidden({timeout:30_000});
-    await groupItem.getByText('LR-1', { exact: true }).click({ button: 'right' });
-    await page.getByRole('menuitem', { name: 'Delete Replica', exact: true }).click();
-    const shrink = page.getByRole('dialog', { name: 'Delete Replica' });
+    await expect(returned).toHaveCount(0, { timeout: 30_000 });
+    const shrink = await openDeleteDialog(1);
     await expect(shrink).toContainText('1 voter remaining. Tolerated voter failures: 0.');
     await shrink.getByRole('button', { name: 'Cancel' }).click();
     expect((await group()).replicas).toHaveLength(2);

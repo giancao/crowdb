@@ -115,6 +115,8 @@ fn native_host_and_tree_resource_samples_keep_distinct_limits_and_scopes() {
         ..Config::default()
     })
     .unwrap();
+    // Opening the tree may still hold a CPU queue slot until its callback returns.
+    runtime.drain_cpu();
     let host = runtime.resource_usage().unwrap();
     let first = tree.resource_usage().unwrap();
     let second = tree.resource_usage().unwrap();

@@ -35,14 +35,21 @@ if(APPLE)
 else()
   set(CROWDB_PAXOS_KV_CLIENT_FFI_LIB ${CROWDB_ROOT_DIR}/target/${CARGO_PROFILE}/libcrowdb_paxos_kv_client.so)
 endif()
-add_custom_target(crowdb-paxos-kv-client-ffi
-  BYPRODUCTS ${CROWDB_PAXOS_KV_CLIENT_FFI_LIB}
-  COMMAND pixi run cargo build -p crowdb-paxos-kv-client --features ffi
-          $<$<STREQUAL:${CARGO_PROFILE},release>:--release>
-  WORKING_DIRECTORY ${CROWDB_ROOT_DIR}
-  COMMENT "Building crowdb-paxos-kv-client (Rust cdylib with ffi feature)"
-  VERBATIM
-)
+option(CROWDB_USE_PREBUILT_PAXOS_KV_CLIENT "Link the Paxos KV client built by the enclosing runtime build" OFF)
+if(CROWDB_USE_PREBUILT_PAXOS_KV_CLIENT)
+  if(NOT EXISTS "${CROWDB_PAXOS_KV_CLIENT_FFI_LIB}")
+    message(FATAL_ERROR "Missing prebuilt Paxos KV client: ${CROWDB_PAXOS_KV_CLIENT_FFI_LIB}")
+  endif()
+else()
+  add_custom_target(crowdb-paxos-kv-client-ffi
+    BYPRODUCTS ${CROWDB_PAXOS_KV_CLIENT_FFI_LIB}
+    COMMAND pixi run cargo build -p crowdb-paxos-kv-client --features ffi
+            $<$<STREQUAL:${CARGO_PROFILE},release>:--release>
+    WORKING_DIRECTORY ${CROWDB_ROOT_DIR}
+    COMMENT "Building crowdb-paxos-kv-client (Rust cdylib with ffi feature)"
+    VERBATIM
+  )
+endif()
 
 # ── Source files (exclude dio_main.cpp from the library) ──────────
 file(GLOB_RECURSE CROWDB_DISKIO_SRC CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp)
@@ -68,7 +75,9 @@ target_include_directories(crowdb-diskio PRIVATE
   ${CMAKE_CURRENT_BINARY_DIR}/crowdb-rpc-build/generated
 )
 target_link_libraries(crowdb-diskio PRIVATE crowdb-diskio-lib ${CROWDB_PAXOS_KV_CLIENT_FFI_LIB} ${CMAKE_DL_LIBS})
-add_dependencies(crowdb-diskio crowdb-paxos-kv-client-ffi)
+if(TARGET crowdb-paxos-kv-client-ffi)
+  add_dependencies(crowdb-diskio crowdb-paxos-kv-client-ffi)
+endif()
 set_target_properties(crowdb-diskio PROPERTIES
   BUILD_RPATH ${CROWDB_ROOT_DIR}/target/${CARGO_PROFILE}
 )

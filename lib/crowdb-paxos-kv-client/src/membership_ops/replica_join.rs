@@ -448,12 +448,12 @@ where
 /// The first interval between two attempts of a write to Group 0 that
 /// follows an install. It doubles after every attempt that fails, up to
 /// [`POST_INSTALL_RETRY_MAX`].
-const POST_INSTALL_RETRY_FIRST: Duration = Duration::from_millis(200);
+pub(super) const POST_INSTALL_RETRY_FIRST: Duration = Duration::from_millis(200);
 
 /// The longest interval between two attempts. The attempts do not end: a
 /// change whose members have installed only goes forward, and a write that
 /// was given up would not be made when Group 0 answers again.
-const POST_INSTALL_RETRY_MAX: Duration = Duration::from_secs(5 * 60);
+pub(super) const POST_INSTALL_RETRY_MAX: Duration = Duration::from_secs(5 * 60);
 
 /// Whether a failed write to Group 0 is repeated. Everything is, except
 /// what Group 0 or the client decided about the record itself: a lost

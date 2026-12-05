@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use crowdb_chunk_client::{ChunkAllocator, Result};
+use crowdb_chunk_client::{ChunkAllocator, IoError, Result};
 use crowdb_protocol::chunkdb::rpc::Strip as StripOneof;
 use crowdb_protocol::chunkdb::rpc::{
     AllocateChunkRequest, AllocateChunkResponse, AppendChunkRequest, AppendChunkResponse, Chunk, ChunkStrip,
@@ -32,6 +32,7 @@ pub(crate) struct TestChunkState {
     pub(crate) allocated_strip_counts: Vec<u32>,
     pub(crate) append_calls: usize,
     pub(crate) seal_calls: usize,
+    pub(crate) fail_seal: bool,
     pub(crate) delete_calls: usize,
 }
 
@@ -227,6 +228,9 @@ impl ChunkAllocator for TestChunkAllocator {
     async fn seal_chunk(&self, req: SealChunkRequest) -> Result<SealChunkResponse> {
         let mut st = self.state.lock().unwrap();
         st.seal_calls += 1;
+        if st.fail_seal {
+            return Err(IoError::WriteFailed("injected seal failure".into()));
+        }
         let chunk_id = req.chunk_id.unwrap_or_default();
         let entry = st
             .chunks

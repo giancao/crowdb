@@ -104,9 +104,8 @@ class S3ClientTestCase(unittest.TestCase):
                 connection.sock.shutdown(SHUT_WR)
                 return None
             if outer_chunked:
-                connection.request(method, path, iter([body]), dict(request.headers.items()),
-                                   encode_chunked=True)
-                response = connection.getresponse()
+                response = request_response(connection, method, path, iter([body]),
+                                            dict(request.headers.items()), encode_chunked=True)
             elif slow_chunk_size:
                 connection.putrequest(method, path, skip_host=True)
                 for name, value in request.headers.items():

@@ -212,7 +212,8 @@ def main():
         started = time.monotonic()
         bundle_iceberg_java(bundle)
         timings["iceberg_java_build"] = time.monotonic() - started
-    if any(case.scope == "iceberg.sdk.rck" for case in selected):
+    rck_selected = any(case.scope == "iceberg.sdk.rck" for case in selected)
+    if rck_selected:
         started = time.monotonic()
         bundle_iceberg_rck(bundle)
         timings["iceberg_rck_source"] = time.monotonic() - started
@@ -242,6 +243,14 @@ def main():
                 executable_digests[name] = hashlib.file_digest(executable, "sha256").hexdigest()
     (run_root / "client-identity.json").write_text(json.dumps({"sha256": client_digest,
         "revision": revision, "source_sha256": client_source.hexdigest(), "executables": executable_digests}, indent=2))
+    if rck_selected:
+        # Resolve and compile the pinned harness before starting the 14 service nodes.
+        rck = (bundle / "clients/iceberg-rck").resolve()
+        started = time.monotonic()
+        subprocess.run(["pixi", "run", "-e", "iceberg-e2e", str(rck / "source/gradlew"),
+                        "-p", str(rck / "source"), "--init-script", str(rck / "init.gradle"),
+                        "--no-daemon", ":iceberg-open-api:prepareRck"], check=True, timeout=1800)
+        timings["iceberg_rck_build"] = time.monotonic() - started
     started = time.monotonic()
     timings["status"] = "failed"
     try:

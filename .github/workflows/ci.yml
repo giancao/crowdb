@@ -55,16 +55,31 @@ jobs:
         sudo apt-get clean
         df -h /
     - name: Install system dependencies
-      run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      run: sudo apt-get update && sudo apt-get install -y protobuf-compiler ccache
     - uses: prefix-dev/setup-pixi@v0.8.1
       with:
         pixi-version: v0.84.2
     - name: Cache compilation
       uses: ./.github/actions/compilation-cache
+      with:
+        family: cpp-ffi-v2
+        directories: target/debug
+    - name: Cache C++ compiler outputs
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/ccache
+        key: cpp-ccache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.lock') }}-${{ github.sha }}
+        restore-keys: cpp-ccache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.lock') }}-
     - name: Clean env
       run: pixi run clean --runtime-only
     - name: Run C++ and FFI tests
+      env:
+        CMAKE_CXX_COMPILER_LAUNCHER: ccache
+        CCACHE_COMPILERCHECK: content
+        CCACHE_MAXSIZE: 1G
       run: pixi run test-cpp
+    - name: Report compiler cache usage
+      run: ccache --show-stats
     - name: Capture runner state on failure
       if: failure()
       run: |
@@ -320,6 +335,11 @@ jobs:
         path: target
     - name: Import shared release image
       run: pixi run --locked --manifest-path container/oci-image/pixi.toml -e image-import import "$PWD/target/crowdb.oci.tar" --image crowdb-node:dev
+    - name: Cache S3 Java SDK dependencies
+      uses: actions/cache@v4
+      with:
+        path: ~/.m2/repository
+        key: s3-java-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('e2e-test/clients/s3-java/pom.xml', 'pixi.lock') }}
     - name: Run complete S3 acceptance
       run: pixi run test-e2e-s3
     - name: Capture runner state on failure
@@ -389,6 +409,16 @@ jobs:
       if: matrix.partition == 'iceberg-sdk'
       uses: actions/cache@v4
       with: *iceberg-java-cache
+    - name: Cache Apache Iceberg RCK dependencies
+      if: matrix.partition == 'iceberg-sdk'
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.gradle/wrapper/dists
+          ~/.gradle/caches/modules-2/files-2.1
+          ~/.gradle/caches/modules-2/metadata-*
+          ~/.gradle/caches/build-cache-1
+        key: iceberg-rck-gradle-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('e2e-test/client.py', 'e2e-test/clients/iceberg-rck/init.gradle', 'pixi.lock') }}
     - name: Run Iceberg acceptance
       env:
         E2E_PARTITION: ${{ matrix.partition }}

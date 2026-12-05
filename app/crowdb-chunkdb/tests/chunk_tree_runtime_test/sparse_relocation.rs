@@ -243,7 +243,7 @@ async fn serving_tree(stack: &TestRuntimeStack) -> (ChunkKvStorage, Partition) {
 async fn verify_reopen(
     stack: &TestRuntimeStack,
     old_generation: u64,
-    idle_generation: u64,
+    final_generation: u64,
     expected: &[Vec<u8>],
 ) {
     // Read through a newly opened Tree after the old physical blocks have become reusable.
@@ -254,7 +254,7 @@ async fn verify_reopen(
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(reopened.root_manifest_generation().unwrap(), idle_generation);
+    assert_eq!(reopened.root_manifest_generation().unwrap(), final_generation);
     assert!(!reopened.page_relocation_due());
     for (key, value) in expected.iter().enumerate() {
         assert_eq!(
@@ -342,14 +342,17 @@ async fn check_flow(binary: Option<&Path>) {
     tree.unpin_generation(pin).await.unwrap();
     drain(&partition).await;
     let (segments, zones) = reclaim_and_compact(&stack, tasks, candidates).await;
-    eprintln!("pinned_generation={old_generation} idle_generation={idle_generation} applied={} replay={} reclaimed_mirror_segments={segments} compacted_zones={zones}", after.applied_seq, after.replay_offset);
     partition.suspend_for_shutdown(1).await.unwrap();
+    // Maintenance after releasing the read view and catalog pin can publish another root.
+    let final_generation = tree.root_manifest_generation().unwrap();
+    assert!(final_generation >= idle_generation);
+    eprintln!("pinned_generation={old_generation} idle_generation={idle_generation} final_generation={final_generation} applied={} replay={} reclaimed_mirror_segments={segments} compacted_zones={zones}", after.applied_seq, after.replay_offset);
     tokio::task::spawn_blocking(move || drop(partition))
         .await
         .unwrap();
     host.drain_pin_releases().await;
     drop(host);
-    verify_reopen(&stack, old_generation, idle_generation, &expected).await;
+    verify_reopen(&stack, old_generation, final_generation, &expected).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

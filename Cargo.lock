@@ -1152,6 +1152,7 @@ dependencies = [
  "arc-swap",
  "bytes",
  "criterion",
+ "crossbeam-epoch",
  "crossbeam-skiplist",
  "crowdb-common",
  "crowdb-paxos-kv",

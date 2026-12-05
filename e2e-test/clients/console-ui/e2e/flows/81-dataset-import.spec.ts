@@ -50,7 +50,7 @@ test('Dataset native: import', async ({ page, request }) => {
     expect(await center.evaluate(element => ({ left: element.scrollLeft, overflow: element.scrollWidth > element.clientWidth }))).toEqual({ left: 0, overflow: false });
     await expect(center.getByRole('button', { name: 'Add Sample', exact: true })).toBeInViewport();
   });
-  const payload = Buffer.alloc(4 * 1024 * 1024 + 17, 0xa5);
+  const payload = Buffer.alloc(8 * 1024 * 1024 + 17, 0xa5);
   await addField(page, 'payload');
   await step('mutation response', async () => {
     const responses: import('@playwright/test').Response[] = [];

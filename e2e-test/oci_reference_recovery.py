@@ -10,6 +10,7 @@ import time
 import uuid
 from urllib.parse import urlparse
 
+import default_ports
 from fixture import HTTP, LABEL, request, wait
 from profiles.node import request as admission_request
 from profiles.setup_choices import diskless_policy
@@ -79,6 +80,20 @@ def cluster_report(cluster, index):
 def authority(report):
     return next((value for value in report['observation']['dependencies']
                  if value['id'] == 'cluster/authority'), None)
+
+
+def wait_for_access(cluster, item, address, iceberg):
+    # After readdressing, S3 and Iceberg recover independently of management quorum.
+    url = f'http://{address}:{default_ports.ACCESS_SERVER_HEALTH_HTTP_BASE}/_crowdb/health/ready'
+
+    def observe():
+        health = json.loads(cluster.command('exec', item['Id'], 'curl', '--silent', '--show-error',
+                                            '--max-time', '3', url))
+        if not health['ready']:
+            return health
+        return protocols.call(iceberg['uri'], '/v1/config', token=iceberg['token'], expected=(200, 503))
+
+    wait(observe, lambda result: bool(result.get('endpoints')), f'S3 and Iceberg readiness at {address}', seconds=60)
 
 
 def no_old_transports(addresses):
@@ -197,6 +212,8 @@ def verify(cluster, cluster_id, witness, credentials):
     assert not set(old_ips) & set(current_ips)
     unreachable = no_old_transports(old_ips)
     assert [protocols.credentials(cluster, index) for index in range(3)] == credentials
+    for item, address, private in zip(items, current_ips, credentials):
+        wait_for_access(cluster, item, address, private['iceberg'])
     protocols.read_witnesses(cluster, witness)
     (cluster.artifacts / 'cold-recovery-proof.json').write_text(json.dumps(dict(
         cluster_id=cluster_id, identities=after, initial_voters=3, confirmed_contacts=4,

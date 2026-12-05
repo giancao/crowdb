@@ -74,14 +74,20 @@ def ctest_command(directory):
     listing = json.loads(subprocess.check_output(
         ["ctest", "--test-dir", directory, "--show-only=json-v1"], cwd=ROOT, text=True))
     own, nested = set(), set()
+    owner = (ROOT / directory).resolve()
     for test in listing["tests"]:
         arguments = test.get("command", [])
         if not arguments:
+            # CTest registers a placeholder for an unbuilt GoogleTest binary in a nested project.
+            properties = {item["name"]: item["value"] for item in test.get("properties", [])}
+            if test["name"].endswith("_NOT_BUILT") and "WORKING_DIRECTORY" in properties:
+                if owner in Path(properties["WORKING_DIRECTORY"]).resolve().parents:
+                    nested.add(test["name"])
+                    continue
             raise ValueError(f"CTest has no executable: {test['name']}")
         executable = next((arg.removeprefix("TEST_EXECUTABLE=") for arg in arguments
                            if arg.startswith("TEST_EXECUTABLE=")), arguments[0])
         parent = Path(executable).resolve().parent
-        owner = (ROOT / directory).resolve()
         if not parent.is_relative_to(owner):
             raise ValueError(f"CTest executable has unknown ownership: {test['name']}")
         target = own if parent == owner else nested

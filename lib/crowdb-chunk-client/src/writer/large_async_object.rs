@@ -440,7 +440,10 @@ impl LargeAsyncObjectWriter {
         self.assembly_copy_bytes += fetch_stats.assembly_copy_bytes;
         self.assembly_copy_time += fetch_stats.assembly_copy_time;
 
-        self.seal_current().await?;
+        if let Err(error) = self.seal_current().await {
+            self.discard_pipeline().await;
+            return Err(error);
+        }
         self.stop_chunk_prefetch().await;
 
         Ok(std::mem::take(&mut self.locations))

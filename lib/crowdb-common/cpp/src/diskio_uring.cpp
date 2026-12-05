@@ -502,29 +502,21 @@ void DiskIOUring::submit_lockfree(Pipeline &p, int fd, std::function<void(int)> 
 void DiskIOUring::submit_entry(Pipeline &p, int fd, CallbackEntry *entry, const void *context,
                                void (*prepare)(const void *, struct io_uring_sqe *))
 {
-    // Increment in-flight count for this fd.
-    if (fd >= 0 && fd < fd_table_size_) {
-        fd_in_flight_[fd].fetch_add(1, std::memory_order_acq_rel);
-    }
-    total_in_flight_.fetch_add(1, std::memory_order_relaxed);
-    uring_in_flight.fetch_add(1, std::memory_order_relaxed);
-
-    // CAS loop: check capacity BEFORE claiming a slot.
-    bool observed_full = false;
-    for (int attempt = 0; attempt < 1000; ++attempt) {
-        unsigned tail = p.sq_tail.load(std::memory_order_acquire);
-        unsigned head = io_uring_load_sq_head(&p.ring);
-
-        if (tail - head >= p.ring.sq.ring_entries) {
-            // SQ full — wake poll thread, yield, retry.
-            if (!observed_full) {
+    track_submission(fd);
+    for (;;) {
+        unsigned   tail = p.sq_tail.load(std::memory_order_acquire);
+        unsigned   head = io_uring_load_sq_head(&p.ring);
+        const bool full = tail - head >= p.ring.sq.ring_entries;
+        // Keep later writes, fsyncs and cancels behind entries waiting for an SQ slot.
+        if (full || p.queued_entries.load(std::memory_order_acquire) != 0) {
+            if (full) {
+                entry->observed_full = true;
                 uring_sq_full_metric().inc();
                 sq_full_count_.fetch_add(1, std::memory_order_relaxed);
-                observed_full = true;
             }
-            mark_pending(p);
-            std::this_thread::yield();
-            continue;
+            prepare(context, &entry->command);
+            queue_submission(p, entry);
+            return;
         }
 
         if (p.sq_tail.compare_exchange_weak(tail, tail + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
@@ -539,24 +531,20 @@ void DiskIOUring::submit_entry(Pipeline &p, int fd, CallbackEntry *entry, const 
             return;
         }
     }
-
-    // All retries failed (SQ persistently full).
-    complete_entry(entry, -ENOMEM);
-    delete_entry(entry);
-    if (fd >= 0 && fd < fd_table_size_) {
-        fd_in_flight_[fd].fetch_sub(1, std::memory_order_acq_rel);
-    }
-    total_in_flight_.fetch_sub(1, std::memory_order_relaxed);
-    uring_in_flight.fetch_sub(1, std::memory_order_relaxed);
 }
 
-void DiskIOUring::enqueue_owned(Pipeline &pipeline, CallbackEntry *entry)
+void DiskIOUring::track_submission(int fd)
 {
-    if (entry->fd >= 0) {
-        fd_in_flight_[entry->fd].fetch_add(1, std::memory_order_acq_rel);
+    if (fd >= 0 && fd < fd_table_size_) {
+        fd_in_flight_[fd].fetch_add(1, std::memory_order_acq_rel);
     }
     total_in_flight_.fetch_add(1, std::memory_order_relaxed);
     uring_in_flight.fetch_add(1, std::memory_order_relaxed);
+}
+
+void DiskIOUring::queue_submission(Pipeline &pipeline, CallbackEntry *entry)
+{
+    pipeline.queued_entries.fetch_add(1, std::memory_order_acq_rel);
     auto *head = pipeline.owned_incoming.load(std::memory_order_relaxed);
     do {
         entry->next_free = head;
@@ -604,6 +592,7 @@ void DiskIOUring::submit_pending_owned(Pipeline &p)
         entry->next_free   = nullptr;
         io_uring_sqe_set_data(sqe, entry);
         p.sqe_ready[idx].store(true, std::memory_order_release);
+        p.queued_entries.fetch_sub(1, std::memory_order_acq_rel);
     }
 }
 

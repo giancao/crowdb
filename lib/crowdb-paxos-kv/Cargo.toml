@@ -47,6 +47,7 @@ crossbeam-skiplist = "0.1"
 getrandom = "0.2"
 
 [dev-dependencies]
+crossbeam-epoch = "0.9"
 crowdb-common = { workspace = true, features = ["test-util"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time", "test-util", "process"] }
 criterion = { version = "0.8", features = ["html_reports"] }

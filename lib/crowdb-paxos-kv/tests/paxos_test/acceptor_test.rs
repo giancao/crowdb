@@ -418,11 +418,15 @@ async fn reclaimed_slots_release_payload_owners_while_acceptor_stays_live() {
         }
     }
     assert_eq!(acc.retained_slots(), 1);
-    assert!(
-        dropped.load(Ordering::Relaxed) >= 8192 - 1024,
-        "reclaimed payload owners remain live: {} released",
-        dropped.load(Ordering::Relaxed)
-    );
+    // SkipMap unlinks a slot immediately, but its default epoch collector
+    // releases the payload only after readers pinned before removal leave.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while dropped.load(Ordering::Relaxed) < 8191 && std::time::Instant::now() < deadline {
+        crossbeam_epoch::pin().flush();
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    assert_eq!(dropped.load(Ordering::Relaxed), 8191);
+    assert!(acc.accepted_at(8192).is_some());
 }
 
 /// Steady-state proposals of every term use ballot `(0, leader_id)`. The

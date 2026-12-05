@@ -29,6 +29,15 @@ class S3HttpExchangeTest(unittest.TestCase):
         with self.assertRaisesRegex(BrokenPipeError, 'incomplete body'):
             exchange.request_response(connection, 'PUT', '/key', b'body', {})
 
+    def test_chunked_upload_reads_an_early_error_without_resending(self):
+        connection = Mock()
+        connection.request.side_effect = BrokenPipeError('peer rejected upload')
+        connection.getresponse.return_value.status = 400
+        body = iter([b'body'])
+        response = exchange.request_response(connection, 'PUT', '/key', body, {}, encode_chunked=True)
+        self.assertEqual(response.status, 400)
+        connection.request.assert_called_once_with('PUT', '/key', body=body, headers={}, encode_chunked=True)
+
     def test_disconnect_without_an_http_response_still_fails(self):
         connection = Mock()
         connection.request.side_effect = BrokenPipeError('incomplete body')

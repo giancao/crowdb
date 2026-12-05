@@ -1520,6 +1520,25 @@ async fn wait_for_installed_members(servers: &[ServerClient], group: u64, ready:
     .expect("the returned node is reconciled by the cleanup worker");
 }
 
+async fn wait_for_registrations(
+    context: &crowdb_paxos_kv_client::membership_ops::MembershipContext,
+    nodes: &[u64],
+    present: bool,
+) {
+    let deadline = Instant::now() + super::web_voters::RECOVERY;
+    loop {
+        let registered = context.kv_server_nodes().await.unwrap();
+        if nodes.iter().all(|node| registered.contains(node) == present) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected registration of {nodes:?} to be {present}, found {registered:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 async fn wait_for_frozen_member(
     context: &crowdb_paxos_kv_client::membership_ops::MembershipContext,
     group: u64,
@@ -1602,6 +1621,10 @@ async fn frozen_removal(
         .unwrap();
     control_until("pause", frozen, "paused").await;
     let context = ctx.membership_ops();
+    if frozen == removed_node && supersede {
+        // Exercise resumption after discovery has forgotten the frozen member.
+        wait_for_registrations(&context, &[frozen], false).await;
+    }
     let original = submission::submit(&context, STORE, group, remove_kind(replica(removed_node), false))
         .await
         .unwrap();
@@ -1686,12 +1709,16 @@ async fn a_frozen_staying_or_removed_member_returns_or_is_removed_without_its_no
         201,
     )
     .await;
+    let registry = ctx.membership_ops();
     for (group, removed, supersede) in [
         (71, others[1], false),
         (72, frozen, false),
         (73, others[1], true),
         (74, frozen, true),
     ] {
+        // A paused process can outlive its KV registration. Creating a group
+        // needs all four live endpoints, including the node just unpaused.
+        wait_for_registrations(&registry, &[1, 2, 3, 4], true).await;
         request(
             &http,
             &base,

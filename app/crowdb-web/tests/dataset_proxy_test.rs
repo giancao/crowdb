@@ -104,14 +104,16 @@ async fn private_origin_bearer_and_metadata_bounds_are_enforced() {
 }
 
 #[tokio::test]
-async fn complete_snapshot_inputs_get_eight_mib_without_expanding_upload_part_limits() {
+async fn snapshot_inputs_and_upload_parts_accept_eight_mib_with_bounded_metadata() {
     let (app, task, _node) = fixture().await;
     let root = "/api/access/dataset/api/dataset/v2/namespaces/dataset-ns/datasets/example";
     let snapshot = "11111111111111111111111111111111";
     for (suffix, bytes, expected) in [
         (format!("/snapshots/{snapshot}"), 6 * 1024 * 1024, 200),
         (format!("/snapshots/{snapshot}"), 8 * 1024 * 1024 + 1, 400),
-        (format!("/uploads/{snapshot}/parts/0"), 4 * 1024 * 1024 + 1, 400),
+        (format!("/uploads/{snapshot}/parts/0"), 8 * 1024 * 1024, 200),
+        (format!("/uploads/{snapshot}/parts/1"), 8 * 1024 * 1024 + 1, 400),
+        (format!("/uploads/{snapshot}"), 4 * 1024 * 1024 + 1, 400),
     ] {
         let response = app
             .clone()

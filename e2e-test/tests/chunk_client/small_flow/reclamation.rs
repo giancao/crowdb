@@ -68,7 +68,19 @@ async fn reclaiming_a_small_object_retires_its_units_and_keeps_its_neighbours() 
     );
     assert_eq!(stack.query_chunk(&locations[1]).await, cleared);
     stack.client.shutdown_small_writes().await.unwrap();
-    let sealed = stack.query_chunk(middle).await;
+    // Sealing retires unused prefetched strips. Their cleanup worker also updates
+    // the chunk revision, so take the no-write baseline after it finishes.
+    let sealed = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let chunk = stack.query_chunk(middle).await;
+            if chunk.cleanup_intents.is_empty() {
+                break chunk;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("retired prefetched strips should finish cleanup");
     assert_eq!(sealed.state, ChunkState::Sealed as i32);
     assert_eq!(sealed.acknowledged_cursor, 4 * 4096);
     assert_eq!(sealed.strips[0].usage_bitmap[0], 0b0000_1001);

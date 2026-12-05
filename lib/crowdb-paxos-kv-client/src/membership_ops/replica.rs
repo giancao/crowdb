@@ -1611,19 +1611,35 @@ pub async fn finish_recorded_change(
     let Some(change) = recorded_change(ctx, store_id, group_id).await? else {
         return Ok(None);
     };
-    let outcome = if change.adds {
-        match plan_addition(ctx, store_id, group_id, change.node_id, None).await {
-            Ok(plan) => run_add_replica(ctx, &plan, progress).await.map(|_| ()),
-            Err(error) => Err(error),
+    let mut delay = replica_join::POST_INSTALL_RETRY_FIRST;
+    loop {
+        let outcome = if change.adds {
+            match plan_addition(ctx, store_id, group_id, change.node_id, None).await {
+                Ok(plan) => run_add_replica(ctx, &plan, progress).await.map(|_| ()),
+                Err(error) => Err(error),
+            }
+        } else {
+            remove_replica_reporting(ctx, store_id, group_id, change.replica_id, progress).await
+        };
+        let Err(error) = outcome else { break };
+        // A frozen member may lose its registration before the executor even
+        // obtains a management client. The recorded epoch still owns the change.
+        let missing =
+            matches!(&error, Error::NotFound { kind, .. } if kind == super::context::LIVE_KV_SERVER);
+        if missing {
+            let step = if change.adds {
+                ChangeStep::Promoting
+            } else {
+                ChangeStep::Removing
+            };
+            progress(step, &format!("waiting for registration: no answer ({error})"));
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(replica_join::POST_INSTALL_RETRY_MAX);
         }
-    } else {
-        remove_replica_reporting(ctx, store_id, group_id, change.replica_id, progress).await
-    };
-    if let Err(error) = outcome {
-        // Two coordinators may work on one recorded change: the one that
-        // finds the record changed lost nothing.
+        // A concurrent coordinator may already have completed or superseded this epoch.
         match recorded_change(ctx, store_id, group_id).await {
-            Ok(now) if now != Some(change) => {}
+            Ok(now) if now != Some(change) => break,
+            Ok(_) if missing => {}
             _ => return Err(error),
         }
     }

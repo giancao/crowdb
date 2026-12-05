@@ -28,7 +28,7 @@ for binary in \
     crowdb-chunkdb crowdb-chunk-kv-server crowdb-access-server \
     crowdb-web; do
     if [[ "$binary" == crowdb-diskio ]]; then
-        source="$build_root/app/crowdb-diskio/build/crowdb-diskio"
+        source=${2:-"$build_root/app/crowdb-diskio/build/crowdb-diskio"}
     else
         source="$build_root/target/release/$binary"
     fi
