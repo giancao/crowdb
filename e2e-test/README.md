@@ -79,6 +79,15 @@ Artifacts under `.crowdb-runtime/artifacts/container-e2e/run-*` retain image con
 
 CI exports reports and redacted text diagnostics with `pixi run python e2e-test/publish.py --source .crowdb-runtime/artifacts/container-e2e --output target/container-e2e-public`. The output must be a fresh directory outside the original runs. Mounted node data, generated server configuration, client build trees and private credentials remain in the original host directories; they are excluded from upload. JSON measurements retain their original status/count/timing values. Local raw logs and crash data remain available for investigation.
 
+On Linux, full `pixi run clean` also removes current-user `crowdb-*` entries directly under `/tmp`, including test reports and logs from those scratch directories. Git repositories and paths in use are preserved. RPC port lock files are removed only while the cleaner holds the lock. Use `--tmp-only --dry-run` to preview that sweep.
+
+Use `--e2e-artifacts` for file-disk cleanup that retains reports and logs. It accepts explicit artifacts or `run-*` directories, including custom locations selected by `--artifacts`. This mode preserves separately configured `--data-root` data. Either cleanup mode may use `sudo` for files inside container-owned directories.
+
+```sh
+pixi run clean --tmp-only --dry-run
+pixi run clean --e2e-artifacts .crowdb-runtime/artifacts/container-e2e
+```
+
 ## Component ownership
 
 - Public server flows have one owner in the domain registry. Retired host launchers and overlapping acceptance files are removed.

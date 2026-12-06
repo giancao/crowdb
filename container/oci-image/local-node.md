@@ -31,7 +31,7 @@ The same Access service exposes S3 at 7135, Iceberg at 8135 and Dataset at 9135.
 
 Use the client origins returned by the credential command. Iceberg metadata and Parquet URLs and Dataset payload references must be reachable from the client; changing Docker port mappings without changing the accepted public origins before first startup produces unreachable references. Internal service addresses remain independent of public origins.
 
-All members of one local cluster share the accepted client credential set. Retain each member's own data volume across stop and image replacement. Default `oci-clean` preserves running clusters and removes stopped clusters, their owned data, and unused Docker containers, networks, volumes and build cache. Use `--cluster NAME` to explicitly stop and remove one cluster, or `--all` to stop and remove all recorded clusters. Use `--keep-data` to retain volumes and restart receipts. See the [cleanup contract](../oci-image/README.md#local-cluster-shortcuts). Ordinary `docker compose down` also preserves its named volumes.
+All members of one local cluster share the accepted client credential set. Retain each member's own data volume across stop and image replacement. Default `oci-clean` preserves running clusters and removes stopped clusters, their owned data, unused Docker containers, networks, volumes and build cache, and unused local CROWDB intermediate images. Use `--cluster NAME` to explicitly stop and remove one cluster, or `--all` to stop and remove all recorded clusters. Use `--keep-data` to retain volumes and restart receipts. See the [cleanup contract](../oci-image/README.md#local-cluster-shortcuts). Ordinary `docker compose down` also preserves its named volumes.
 
 ## Tested S3 client recipes
 

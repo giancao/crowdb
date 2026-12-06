@@ -3,10 +3,15 @@
 """Scoped Docker stop, cleanup and ownership-aware image garbage collection."""
 
 import json
+import re
 import stat
 
-from docker_local_state import RECORDS, check_daemon, load, record_path, require_owned
+from docker_local_state import RECORDS, check_daemon, labels, load, record_path, require_owned
 from host_cleanup import selected_records
+
+IMAGE_SOURCE = "org.opencontainers.image.source"
+CROWDB_SOURCE = "https://github.com/buzzcrow/crowdb"
+LOCAL_IMAGE_TAG = re.compile(r"crowdb-[a-z0-9][a-z0-9._-]*:[\w.-]+", re.ASCII)
 
 
 def selected(cluster, all_clusters, directory=RECORDS):
@@ -84,25 +89,40 @@ def owned_binding(record, directory):
     return path
 
 
-def image_garbage(docker, directory=RECORDS, runtime=None):
-    # Only dangling CROWDB images are garbage. Receipts retain image identity
-    # even after their last container is cleaned; a stopped foreign user also
-    # protects an image. Docker's non-force removal handles reference races.
+def image_garbage(docker, directory=RECORDS, runtime=None, *, include_tagged=False, dry_run=False):
+    # Receipts keep their image even after the last container is cleaned.
     runtime = docker.identity() if runtime is None else runtime
     if docker.identity() != runtime:
         raise ValueError("Docker endpoint/context changed before image cleanup")
     retained = {record["image_id"] for record in selected(None, True, directory)}
     retained.update(record['image_id'] for record in selected_records(None, directory.parents[1]))
-    candidates = docker.call("image", "ls", "-q", "--filter", "dangling=true", "--filter",
-                             "label=org.opencontainers.image.source=https://github.com/buzzcrow/crowdb").splitlines()
-    for identity in candidates:
+    filters = [] if include_tagged else ["--filter", "dangling=true"]
+    candidates = docker.call("image", "ls", "-q", "--no-trunc", *filters, "--filter",
+                             f"label={IMAGE_SOURCE}={CROWDB_SOURCE}").splitlines()
+    for identity in dict.fromkeys(candidates):
         item = json.loads(docker.call("image", "inspect", identity))[0]
-        if item.get("Config", {}).get("Labels", {}).get("org.opencontainers.image.source") != "https://github.com/buzzcrow/crowdb":
+        if labels(item, "image").get(IMAGE_SOURCE) != CROWDB_SOURCE or item["Id"] in retained:
             continue
-        if item["Id"] in retained or docker.call("ps", "-aq", "--filter", "ancestor=" + item["Id"]):
+        tags = item.get("RepoTags") or []
+        if tags and (not include_tagged or any(
+                not LOCAL_IMAGE_TAG.fullmatch(tag) or tag.startswith("crowdb-node:") for tag in tags)):
             continue
-        if item.get("RepoTags") or item.get("RepoDigests"):
+        # Docker also reports repository digests for local archive imports.
+        # Keep digest references outside the eligible repositories or pointing
+        # to a manifest digest distinct from the local image config ID.
+        local_digests = {tag.split(":", 1)[0] + "@" + item["Id"] for tag in tags}
+        if set(item.get("RepoDigests") or []) - local_digests:
             continue
-        if docker.identity() != runtime:
-            raise ValueError("Docker endpoint/context changed during image cleanup")
-        docker.call("image", "rm", item["Id"])
+        # Docker requires tag removals when a single image has several tags.
+        # Recheck each tag and all containers before the non-force removal.
+        for reference in sorted(tags) or [item["Id"]]:
+            if docker.identity() != runtime:
+                raise ValueError("Docker endpoint/context changed during image cleanup")
+            if docker.call("ps", "-aq", "--filter", "ancestor=" + item["Id"]):
+                break
+            if tags and json.loads(docker.call("image", "inspect", reference))[0]["Id"] != item["Id"]:
+                raise ValueError(f"Docker tag {reference} changed during image cleanup")
+            action = "Would remove" if dry_run else "Removing"
+            print(f"{action} CROWDB Docker image: {reference}", flush=True)
+            if not dry_run:
+                docker.call("image", "rm", "--no-prune", reference)

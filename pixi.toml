@@ -131,7 +131,9 @@ auditwheel = ">=6, <7"
 # Host setup, frontend dependencies and profiling tools.
 install-deps = { cmd = "bash tools/pixi-tasks/install-deps.sh" }
 install-console-ui-deps = { cmd = "npm ci", cwd = "app/crowdb-web/ui" }
-# Stop services and remove build products/runtime state; --runtime-only preserves build products and persistent clusters.
+# Stop services and remove build products, runtime state and unused crowdb-* temporary paths.
+# --runtime-only stops ephemeral services; --e2e-artifacts [--dry-run] [DIR...] targets only E2E test disks.
+# --tmp-only [--dry-run] targets temporary paths, preserving Git repositories and active paths.
 clean = { cmd = "bash tools/pixi-tasks/clean-build.sh" }
 # Build the native libraries used by the C++ and storage component gates.
 build-native = "bash tools/pixi-tasks/build-cpp.sh"
@@ -212,9 +214,10 @@ oci-run-1c = "python container/oci-image/docker-local.py run --nodes 1"
 oci-run-3c = "python container/oci-image/docker-local.py run --nodes 3"
 # Stop defaults to --cluster local; --all selects every recorded local cluster.
 oci-stop = "python container/oci-image/docker-local.py stop"
-# Clean stopped clusters and unused Docker containers, networks, volumes and build cache.
+# Clean stopped clusters and unused Docker containers, networks, volumes, local test images and build cache.
 # Running clusters are preserved; --cluster/--all explicitly stop selected clusters.
 # --keep-data preserves volumes, node data and restart receipts.
+# --images-only [--dry-run] targets unused local CROWDB images and preserves crowdb-node:dev.
 oci-clean = "python container/oci-image/clean.py"
 
 ################################################################################

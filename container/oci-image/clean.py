@@ -22,14 +22,25 @@ def main(argv=None):
     scope.add_argument('--cluster', help='stop and clean only this recorded cluster')
     scope.add_argument('--all', action='store_true',
                        help='stop and clean every recorded cluster, then clean unused Docker resources')
+    scope.add_argument('--images-only', action='store_true',
+                       help='clean unused local CROWDB Docker images only')
     data = parser.add_mutually_exclusive_group()
     data.add_argument('--keep-data', action='store_true', help='preserve data and restart receipts')
     data.add_argument('--delete-data', action='store_true',
                       help='delete stopped-cluster data and unused Docker volumes (default)')
     parser.add_argument('--runtime-root', type=Path, default=RECORDS.parents[1])
+    parser.add_argument('--dry-run', action='store_true',
+                        help='list image cleanup candidates with --images-only')
     args = parser.parse_args(argv)
+    if args.dry_run and not args.images_only:
+        parser.error('--dry-run requires --images-only')
+    if args.images_only and (args.keep_data or args.delete_data):
+        parser.error('--images-only does not accept cluster data options')
     stop_running = args.cluster is not None or args.all
     directory = args.runtime_root / 'persistent/oci-clusters'
+    if args.images_only:
+        image_garbage(Docker(), directory, include_tagged=True, dry_run=args.dry_run)
+        return
     if args.cluster is None:
         records = selected(None, True, directory)
     else:
@@ -92,9 +103,9 @@ def main(argv=None):
             collect(docker, retained + (records if args.keep_data else []),
                     retained_hosts + (hosts if args.keep_data else []),
                     delete_data=not args.keep_data, runtime=runtime_identity)
-        image_garbage(docker, directory, runtime=runtime_identity)
+        image_garbage(docker, directory, runtime=runtime_identity, include_tagged=args.cluster is None)
     else:
-        print('No local Docker runtime selected; skipped dangling Docker image cleanup')
+        print('No local Docker runtime selected; skipped Docker image cleanup')
 
 
 if __name__ == '__main__':

@@ -261,7 +261,40 @@ class DockerLocalTest(unittest.TestCase):
             path.chmod(0o600)
             image_garbage(self.docker, directory)
         removals = [call.args for call in self.docker.call.call_args_list if call.args[:2] == ("image", "rm")]
-        self.assertEqual(removals, [("image", "rm", "sha256:garbage")])
+        self.assertEqual(removals, [("image", "rm", "--no-prune", "sha256:garbage")])
+
+    def test_tagged_garbage_removes_only_unused_local_intermediate_images(self):
+        image = {"Id": "sha256:local", "RepoTags": ["crowdb-pr:final", "crowdb-pr:reviewed"],
+                 "RepoDigests": ["crowdb-pr@sha256:local"],
+                 "Config": {"Labels": {"org.opencontainers.image.source": "https://github.com/buzzcrow/crowdb"}}}
+        images = {
+            "sha256:local": image,
+            "sha256:dev": dict(image, Id="sha256:dev", RepoTags=["crowdb-pr:alias", "crowdb-node:dev"], RepoDigests=[]),
+            "sha256:registry": dict(image, Id="sha256:registry", RepoTags=["crowdb-pr:registry"],
+                                    RepoDigests=["ghcr.io/buzzcrow/crowdb@sha256:manifest"]),
+            "sha256:used": dict(image, Id="sha256:used", RepoTags=["crowdb-pr:used"], RepoDigests=[]),
+            "sha256:foreign": dict(image, Id="sha256:foreign", RepoTags=["crowdb-pr:foreign"],
+                                   RepoDigests=[], Config={"Labels": None}),
+        }
+
+        def call(*args):
+            if args[:2] == ("image", "ls"):
+                return "\n".join([*images, "sha256:local"])
+            if args[:2] == ("image", "inspect"):
+                return json.dumps([images.get(args[2], image)])
+            if args[:2] == ("ps", "-aq"):
+                return "container" if args[-1] == "ancestor=sha256:used" else ""
+            return ""
+
+        self.docker.call.side_effect = call
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary) / 'persistent/oci-clusters'
+            image_garbage(self.docker, directory, include_tagged=True, dry_run=True)
+            self.assertFalse(any(entry.args[:2] == ("image", "rm") for entry in self.docker.call.call_args_list))
+            image_garbage(self.docker, directory, include_tagged=True)
+        removals = [entry.args for entry in self.docker.call.call_args_list if entry.args[:2] == ("image", "rm")]
+        self.assertEqual(removals, [("image", "rm", "--no-prune", "crowdb-pr:final"),
+                                    ("image", "rm", "--no-prune", "crowdb-pr:reviewed")])
 
 
 if __name__ == "__main__":

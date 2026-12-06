@@ -19,7 +19,12 @@ def observation(cluster):
     for index in range(3):
         endpoint = cluster.endpoint(index)
         status = json.loads(cluster.invoke("cluster", "status", "--json", endpoint=endpoint))
-        assert status["phase"] == "ready" and status["observation"]["cluster_id"] == cluster.cluster_id
+        observed_id = status["observation"]["cluster_id"]
+        assert observed_id == cluster.cluster_id, (endpoint, observed_id, cluster.cluster_id)
+        # Status reports a snapshot, including temporary degradation during
+        # automatic range transitions. Require readiness within the original budget.
+        if status["phase"] != "ready":
+            cluster.check_ready(endpoint=endpoint)
         for domain in ("rack", "node"):
             assert "1" in cluster.invoke("cluster", domain, "list", endpoint=endpoint)
         assert "store 0" in cluster.invoke("cluster", "topology", "--node", "1", endpoint=endpoint)

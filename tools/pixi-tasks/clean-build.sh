@@ -4,8 +4,15 @@
 set -euo pipefail
 cd "${PIXI_PROJECT_ROOT:?}"
 
+if [[ ${1:-} == --e2e-artifacts ]]; then
+    shift
+    exec python container/oci-image/clean-test-disks.py "$@"
+fi
+if [[ ${1:-} == --tmp-only ]]; then
+    exec python container/oci-image/clean-test-disks.py "$@"
+fi
 if [[ $# -gt 1 || ( $# -eq 1 && $1 != --runtime-only ) ]]; then
-    echo 'usage: pixi run clean [--runtime-only]' >&2
+    echo 'usage: pixi run clean [--runtime-only | --tmp-only [--dry-run] | --e2e-artifacts [--dry-run] [DIR...]]' >&2
     exit 2
 fi
 bash tools/pixi-tasks/clean-env.sh
@@ -51,6 +58,8 @@ sudo rm -rf -- "$PIXI_PROJECT_ROOT/.crowdb-runtime"
 # ── Rust build artifacts ──
 echo "[clean] cargo clean"
 sudo env "PATH=$PATH" "$(command -v cargo)" clean
+echo "[clean] Dataset SDK build artifacts"
+sudo rm -rf -- sdk/target
 echo "[clean] tarpaulin report"
 sudo rm -f tarpaulin-report.html
 
@@ -78,5 +87,8 @@ find . \( -name .pixi -o -name node_modules -o -name target -o -name .git \) -pr
 echo "[clean] .DS_Store"
 find . \( -name .pixi -o -name node_modules -o -name target -o -name .git \) -prune \
   -o -name .DS_Store -print0 2>/dev/null | xargs -0 sudo rm -f 2>/dev/null || true
+
+echo "[clean] CrowDB temporary files"
+python container/oci-image/clean-test-disks.py --tmp-only
 
 echo "[clean] done"

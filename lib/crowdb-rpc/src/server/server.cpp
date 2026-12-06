@@ -16,6 +16,7 @@
 #include <netinet/tcp.h>
 #include <sys/file.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -87,7 +88,17 @@ bool RpcServer::listen(const std::string &addr, int port)
     if (port != 0) {
         const std::string lock_path = "/tmp/crowdb-rpc-port-" + std::to_string(port) + ".lock";
         listener_lock_fd_           = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0600);
-        if (listener_lock_fd_ < 0 || ::flock(listener_lock_fd_, LOCK_EX | LOCK_NB) < 0) {
+        bool acquired               = listener_lock_fd_ >= 0 && ::flock(listener_lock_fd_, LOCK_EX | LOCK_NB) == 0;
+        if (acquired) {
+            // A concurrent clean may have unlinked the file between open and flock.
+            struct stat locked_file{}, current_file{};
+            acquired = ::fstat(listener_lock_fd_, &locked_file) == 0 && ::lstat(lock_path.c_str(), &current_file) == 0;
+            if (acquired && (locked_file.st_dev != current_file.st_dev || locked_file.st_ino != current_file.st_ino)) {
+                errno    = EAGAIN;
+                acquired = false;
+            }
+        }
+        if (!acquired) {
             const int error = errno;
             CRB_LOG_ERROR("rpc server listener lease failed: port={} errno={} ({})", port, error, std::strerror(error));
             if (listener_lock_fd_ >= 0) {
