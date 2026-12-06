@@ -5,16 +5,20 @@ use super::*;
 use crowdb_paxos_kv::kv::CrowdbTreeEngine;
 use crowdb_paxos_kv::wal::gc::run_gc_pass;
 
-#[tokio::test]
-async fn restored_wal_keeps_old_segments_visible_to_safe_reclamation() {
-    let temp = crowdb_test_harness::test_dirs::tempdir_in_test_data("startup-wal-reclamation");
-    let config = PaxosKvConfig {
-        wal_root: temp.path().join("wal"),
-        config_root: temp.path().join("conf"),
-        data_root: temp.path().join("data"),
-        ..PaxosKvConfig::for_tests()
-    };
-    let backend = Arc::new(IoBackend::File);
+/// Segments that hold records, and indexed slots.
+fn retained(wal: &WalEngine) -> (usize, usize) {
+    let segments = wal.index().segments_snapshot();
+    (
+        segments
+            .iter()
+            .filter(|segment| segment.record_count != 0)
+            .count(),
+        wal.index().slot_count(),
+    )
+}
+
+/// Slots 1 to 20 accepted in term 3, over several small segments.
+async fn journal_twenty_accepted_slots(backend: &Arc<IoBackend>, config: &PaxosKvConfig) {
     let mut wal_config = WalConfig::with_root(store_wal_root(&config.wal_root, 0));
     wal_config.wal_segment_size = 256;
     let wal = WalEngine::create(backend.clone(), wal_config, 1).await.unwrap();
@@ -28,7 +32,19 @@ async fn restored_wal_keeps_old_segments_visible_to_safe_reclamation() {
         wal.append(&WALRecord::from_accepted(1, &entry)).await.unwrap();
     }
     wal.seal_all().await.unwrap();
-    drop(wal);
+}
+
+#[tokio::test]
+async fn restored_wal_keeps_old_segments_visible_to_safe_reclamation() {
+    let temp = crowdb_test_harness::test_dirs::tempdir_in_test_data("startup-wal-reclamation");
+    let config = PaxosKvConfig {
+        wal_root: temp.path().join("wal"),
+        config_root: temp.path().join("conf"),
+        data_root: temp.path().join("data"),
+        ..PaxosKvConfig::for_tests()
+    };
+    let backend = Arc::new(IoBackend::File);
+    journal_twenty_accepted_slots(&backend, &config).await;
     let group = create_group_with_wal(
         0,
         1,
@@ -36,7 +52,7 @@ async fn restored_wal_keeps_old_segments_visible_to_safe_reclamation() {
         PxLocalReplicaRole::Leader,
         &config,
         backend.clone(),
-        CrowdbTreeBackend::Block,
+        CrowdbTreeStoreKind::Disk,
     )
     .await
     .unwrap();
@@ -52,6 +68,14 @@ async fn restored_wal_keeps_old_segments_visible_to_safe_reclamation() {
         0,
         "no durable Tree coverage yet"
     );
+    // The restore applies nothing. The accepted slots reach the Tree once
+    // they are named chosen, which writes nothing to the journal.
+    let replica = group.local_replica();
+    for slot in 1..=20 {
+        let accepted = replica.accepted_at(slot).await.unwrap();
+        assert!(replica.on_chosen_notice(slot, accepted.number()));
+    }
+    replica.await_apply_fence(20).await;
     let engine = group.local_replica().learner.engine();
     engine.flush_async().unwrap().await.unwrap().status().unwrap();
     let report = engine.persist_snapshot_async().unwrap().await.unwrap();
@@ -63,8 +87,11 @@ async fn restored_wal_keeps_old_segments_visible_to_safe_reclamation() {
         .unwrap()
         .handle();
     let close = tree.close_result().unwrap();
-    let release = tree.backend_release_service().unwrap();
+    let release = tree.page_store_release_service().unwrap();
     drop(tree);
+    // The apply loop holds the Tree.
+    let report = group.shutdown(std::time::Duration::from_secs(5)).await;
+    assert!(report.is_clean(), "{:?}", report.errors);
     drop(group);
     close.wait().await.unwrap();
     release.shutdown().await;
@@ -75,7 +102,7 @@ async fn restored_wal_keeps_old_segments_visible_to_safe_reclamation() {
         PxLocalReplicaRole::Leader,
         &config,
         backend.clone(),
-        CrowdbTreeBackend::Block,
+        CrowdbTreeStoreKind::Disk,
     )
     .await
     .unwrap();
@@ -85,11 +112,11 @@ async fn restored_wal_keeps_old_segments_visible_to_safe_reclamation() {
         20,
         "restored durable floor must be immediately available"
     );
-    assert_eq!(
-        run_gc_pass(restarted_wal, 1).await.unwrap(),
-        0,
-        "lagging learner still blocks GC"
-    );
+    // A lagging learner blocks GC of every segment that holds records. The
+    // empty segments earlier starts left behind hold nothing to retain.
+    let before = retained(restarted_wal);
+    run_gc_pass(restarted_wal, 1).await.unwrap();
+    assert_eq!(retained(restarted_wal), before);
     assert!(
         run_gc_pass(restarted_wal, 20).await.unwrap() > 0,
         "safe old segments must be reclaimable after restart"

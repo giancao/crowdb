@@ -44,7 +44,7 @@ TEST_F(DiskioSynchronizedWrite, ReplyWaitsForBothWriteAndFlush)
     EXPECT_EQ(released, 1);
 }
 
-TEST_F(DiskioSynchronizedWrite, BufferedWriteDoesNotFlush)
+TEST_F(DiskioSynchronizedWrite, BufferedDummyWriteDoesNotFlush)
 {
     server.handle_write(request(false), connection.get());
     engine.write_done(32);
@@ -52,6 +52,63 @@ TEST_F(DiskioSynchronizedWrite, BufferedWriteDoesNotFlush)
     ASSERT_EQ(transport.replies.size(), 1);
     EXPECT_FALSE(transport.reply()->sync_completed());
     EXPECT_EQ(released, 1);
+}
+
+TEST_F(DiskioSynchronizedWrite, BufferedFileWriteWaitsForFsyncEvenWithDirectIo)
+{
+    disk->backing = dio::DiskType::File;
+    disk->direct  = true;
+    server.handle_write(request(false), connection.get());
+    engine.write_done(32);
+    EXPECT_TRUE(transport.replies.empty());
+    ASSERT_EQ(engine.flushes.size(), 1);
+    engine.flush_done(0);
+    ASSERT_EQ(transport.replies.size(), 1);
+    EXPECT_EQ(transport.reply()->ret_code(), dproto::FBDiskIoRetCode_Success);
+    EXPECT_FALSE(transport.reply()->sync_completed());
+}
+
+TEST_F(DiskioSynchronizedWrite, BufferedFileWriteReportsFsyncFailure)
+{
+    disk->backing = dio::DiskType::File;
+    server.handle_write(request(false), connection.get());
+    engine.write_done(32);
+    ASSERT_EQ(engine.flushes.size(), 1);
+    engine.flush_done(-EIO);
+    ASSERT_EQ(transport.replies.size(), 1);
+    EXPECT_EQ(transport.reply()->ret_code(), dproto::FBDiskIoRetCode_FsyncFailed);
+    EXPECT_FALSE(transport.reply()->sync_completed());
+}
+
+TEST_F(DiskioSynchronizedWrite, DirectBlockWriteConfirmsDurabilityWithoutFlush)
+{
+    disk->backing = dio::DiskType::Block;
+    disk->direct  = true;
+    server.handle_write(request(true), connection.get());
+    EXPECT_TRUE(transport.replies.empty());
+    engine.write_done(32);
+    EXPECT_TRUE(engine.flushes.empty());
+    ASSERT_EQ(transport.replies.size(), 1);
+    EXPECT_EQ(transport.reply()->ret_code(), dproto::FBDiskIoRetCode_Success);
+    EXPECT_TRUE(transport.reply()->sync_completed());
+}
+
+TEST_F(DiskioSynchronizedWrite, StandaloneFsyncOnDirectBlockConfirmsCompletedWrites)
+{
+    disk->backing = dio::DiskType::Block;
+    disk->direct  = true;
+    flatbuffers::FlatBufferBuilder builder;
+    rpc::proto::FBInt128           identity(1, 2);
+    builder.Finish(dproto::CreateFBDiskFsyncRequest(builder, 41, 0, &identity));
+    auto *frame       = new rpc::Frame;
+    frame->request_id = 41;
+    frame->control.assign(builder.GetBufferPointer(), builder.GetBufferPointer() + builder.GetSize());
+    server.handle_fsync(frame, connection.get());
+    EXPECT_TRUE(engine.flushes.empty());
+    ASSERT_EQ(transport.replies.size(), 1);
+    const auto *reply = flatbuffers::GetRoot<dproto::FBDiskFsyncResponse>(transport.replies.front()->control->data);
+    EXPECT_EQ(reply->id(), 41);
+    EXPECT_EQ(reply->ret_code(), dproto::FBDiskIoRetCode_Success);
 }
 
 TEST_F(DiskioSynchronizedWrite, FailedWriteDoesNotFlushOrSucceed)

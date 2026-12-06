@@ -121,7 +121,7 @@ async fn verify_public_services(address: &str) {
         .json()
         .await
         .unwrap();
-    assert_eq!(mode, serde_json::json!({"mode":"node","readonly":false}));
+    assert_eq!(mode, serde_json::json!({"mode":"node"}));
     for (path, expected) in [
         ("/api/stores", 422),
         ("/api/racks", 400),
@@ -171,8 +171,8 @@ async fn verify_layout() {
             .unwrap();
         for chunk in listed.chunks {
             let index = match ChunkType::try_from(chunk.chunk_type) {
-                Ok(ChunkType::S3) => 0,
-                Ok(ChunkType::IcebergTable) => 1,
+                Ok(ChunkType::S3Dedicated | ChunkType::S3Shared) => 0,
+                Ok(ChunkType::IcebergTableDedicated | ChunkType::IcebergTableShared) => 1,
                 _ => continue,
             };
             seen[index] = true;

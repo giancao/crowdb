@@ -86,9 +86,12 @@ pub enum ChunkType {
     BtreePage = 2,
     PageIndex = 3,
     Stream = 4,
-    S3 = 5,
-    IcebergTable = 6,
-    Dataset = 7,
+    S3Dedicated = 5,
+    S3Shared = 6,
+    IcebergTableDedicated = 7,
+    IcebergTableShared = 8,
+    DatasetDedicated = 9,
+    DatasetShared = 10,
 }
 impl_enum_conversions!(
     ChunkType,
@@ -96,10 +99,48 @@ impl_enum_conversions!(
     BtreePage = 2,
     PageIndex = 3,
     Stream = 4,
-    S3 = 5,
-    IcebergTable = 6,
-    Dataset = 7
+    S3Dedicated = 5,
+    S3Shared = 6,
+    IcebergTableDedicated = 7,
+    IcebergTableShared = 8,
+    DatasetDedicated = 9,
+    DatasetShared = 10
 );
+
+impl ChunkType {
+    #[must_use]
+    pub const fn is_shared_object(self) -> bool {
+        matches!(
+            self,
+            Self::S3Shared | Self::IcebergTableShared | Self::DatasetShared
+        )
+    }
+
+    /// Shared business chunks and both Tree purposes record logical-range
+    /// validity in bitmap strips; every other type uses ordinary strips.
+    #[must_use]
+    pub const fn uses_bitmap(self) -> bool {
+        matches!(
+            self,
+            Self::BtreePage
+                | Self::PageIndex
+                | Self::S3Shared
+                | Self::IcebergTableShared
+                | Self::DatasetShared
+        )
+    }
+
+    /// Granularity a writer selects when creating a chunk of this type;
+    /// zero for types without a bitmap.
+    #[must_use]
+    pub const fn bitmap_unit_bytes(self) -> u32 {
+        if self.uses_bitmap() {
+            crate::chunk_bitmap::BITMAP_UNIT_BYTES
+        } else {
+            0
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[repr(i32)]
@@ -127,6 +168,7 @@ pub enum StripReservationAction {
     Cancel = 2,
     Renew = 3,
     Publish = 4,
+    ReplaceParity = 5,
 }
 impl_enum_conversions!(
     StripReservationAction,
@@ -134,7 +176,8 @@ impl_enum_conversions!(
     Confirm = 1,
     Cancel = 2,
     Renew = 3,
-    Publish = 4
+    Publish = 4,
+    ReplaceParity = 5
 );
 
 // ── Strip types ─────────────────────────────────────────────────
@@ -224,12 +267,16 @@ pub struct Chunk {
     pub last_strip_replacement: Option<ChunkId>,
     /// Stream/Wal owner identity; other chunk types leave this empty.
     pub owner_key: Vec<u8>,
+    /// Immutable bitmap granularity inherited by every strip; zero means the
+    /// chunk has no bitmap.
+    pub bitmap_unit_bytes: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct StripCleanupIntent {
     pub operation_id: Option<ChunkId>,
     pub retired_segments: Vec<Segment>,
+    /// Zero until a cleanup worker observes the retired layout in durable metadata.
     pub not_before_ms: u64,
 }
 
@@ -249,6 +296,9 @@ pub struct Location {
     pub length: u64,
     pub logical_offset: u64,
     pub logical_length: u64,
+    /// Bytes after the encoded `length` that the same allocation owns up to the
+    /// next bitmap unit boundary. Zero for chunks without a bitmap.
+    pub padding_length: u32,
 }
 
 // ── RPC request/response types ──────────────────────────────────
@@ -269,10 +319,14 @@ pub struct AllocateChunkRequest {
     pub writer_lease_ms: u64,
     /// Stable logical owner identity for attributed shared chunks.
     pub owner_key: Vec<u8>,
+    /// Bitmap granularity fixed for the chunk; zero for types without a bitmap.
+    pub bitmap_unit_bytes: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct AllocateChunkResponse {
+    /// Remaining write authority at reply creation, capped by the requested lease.
+    pub writer_lease_remaining_ms: u64,
     pub chunk: Option<Chunk>,
 }
 
@@ -352,6 +406,7 @@ pub struct MutateStripReservationRequest {
     pub acknowledged_cursor: u64,
     pub closed_strip_sequence: Option<u32>,
     pub lease_ms: u64,
+    pub failed_parity: Option<Segment>,
 }
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
@@ -372,6 +427,25 @@ pub struct AdvanceChunkWriteRequest {
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct AdvanceChunkWriteResponse {
+    /// Remaining write authority at reply creation, capped by the requested lease.
+    pub writer_lease_remaining_ms: u64,
+    pub chunk: Option<Chunk>,
+}
+
+/// Raises the valid length an unsealed chunk's record gives to what a
+/// reader found. `expected_modify_ts` is the version of the record the
+/// reader looked at.
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+pub struct RecordChunkValidLengthRequest {
+    pub chunk_id: Option<ChunkId>,
+    pub expected_modify_ts: u64,
+    pub valid_length: u64,
+}
+
+/// The chunk's record after the request, changed or not. The caller compares
+/// its cursor with the length it found.
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+pub struct RecordChunkValidLengthResponse {
     pub chunk: Option<Chunk>,
 }
 
@@ -465,21 +539,50 @@ pub struct DeleteChunkResponse {
     pub chunk: Option<Chunk>,
 }
 
-#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
-/// Exact half-open byte range `[chunk_offset, chunk_offset + chunk_size)`.
+/// The most ranges one `DeleteChunkRangeRequest` may carry.
+pub const MAX_DELETE_CHUNK_RANGES: usize = 4096;
+
+/// Exact half-open byte range `[offset, offset + size)` of one chunk.
 /// Both fields are independent u32 byte values; no KiB conversion or rounding applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ChunkRange {
+    pub offset: u32,
+    pub size: u32,
+}
+
+/// Ranges of one chunk to retire. Every call persists the chunk record, so a
+/// caller with several ranges of a chunk sends them together: they are
+/// validated as a whole and cleared by one metadata mutation.
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct DeleteChunkRangeRequest {
     pub chunk_id: Option<ChunkId>,
-    pub chunk_offset: u32,
-    pub chunk_size: u32,
+    pub ranges: Vec<ChunkRange>,
     /// Optional layout precondition. Zero lets ChunkDB qualify its current layout.
     pub expected_modify_ts: u64,
+    /// What the sender knows to be written, zero when it knows nothing. An
+    /// Active chunk's recorded length is raised to it in the same mutation.
+    pub valid_length: u64,
+}
+
+impl DeleteChunkRangeRequest {
+    /// A request for the single range `[offset, offset + size)`.
+    #[must_use]
+    pub fn one(chunk_id: ChunkId, offset: u32, size: u32) -> Self {
+        Self {
+            chunk_id: Some(chunk_id),
+            ranges: vec![ChunkRange { offset, size }],
+            expected_modify_ts: 0,
+            valid_length: 0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct DeleteChunkRangeResponse {
-    /// True only after physical resources for the requested range are released.
+    /// True only after physical resources for the requested ranges are released.
     pub reclaimed: bool,
+    /// The chunk record after the call.
+    pub chunk: Option<Chunk>,
 }
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]

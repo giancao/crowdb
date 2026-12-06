@@ -4,13 +4,13 @@
 use crowdb_protocol::chunk_kv::{balance::BalanceWeights, ChunkKvRangeBalancePolicy, Id128, KeyRange};
 use serde::{Deserialize, Serialize};
 
+/// A key the configuration leaves out keeps its default, so a file that
+/// changes one of them names only that one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BalanceConfig {
-    #[serde(default = "crowdb_protocol::chunk_kv::balance::default_byte_weight_percent")]
     pub byte_weight_percent: u32,
-    #[serde(default = "crowdb_protocol::chunk_kv::balance::default_tolerance_percent")]
     pub imbalance_tolerance_percent: u32,
-    #[serde(default = "default_enabled")]
     pub enabled: bool,
     pub target_partitions_per_owner: usize,
     pub target_partition_bytes: u64,
@@ -32,10 +32,6 @@ impl Default for BalanceConfig {
             max_owner_request_rate: 0,
         }
     }
-}
-
-const fn default_enabled() -> bool {
-    true
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

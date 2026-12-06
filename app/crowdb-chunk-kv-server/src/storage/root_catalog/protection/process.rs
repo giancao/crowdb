@@ -68,13 +68,43 @@ impl KvRootCatalogStore {
         {
             return Err(CtError::Unavailable);
         }
-        self.recovered.store(Some(Arc::new(RecoveryReceipt {
+        self.record_recovery(RecoveryReceipt {
             root_generation,
             stream_high: snapshot.stream_name.high,
             stream_low: snapshot.stream_name.low,
             applied_seq: snapshot.applied_seq,
             replay_end: snapshot.journal_durable_offset,
-        })));
+        })
+        .await
+    }
+
+    /// Called once the cutover of a split child built by this process is
+    /// installed. Its root and the parent prefix were applied before it took
+    /// a request and its own WAL was empty at the cutover, so the receipt
+    /// names that frontier, not the progress the child has made since.
+    pub(in super::super::super) async fn complete_split_handoff(
+        &self,
+        child: &crowdb_chunk_kv::PreparedSplitWriterArtifact,
+    ) -> Result<(), CtError> {
+        if self.process.is_none() {
+            return Ok(());
+        }
+        self.check_process_owner()?;
+        if child.tree_id != self.tree_id || child.ownership_epoch != self.owner_epoch {
+            return Err(CtError::Unavailable);
+        }
+        self.record_recovery(RecoveryReceipt {
+            root_generation: child.root_manifest_generation,
+            stream_high: child.stream_name.high,
+            stream_low: child.stream_name.low,
+            applied_seq: child.applied_seq,
+            replay_end: 0,
+        })
+        .await
+    }
+
+    async fn record_recovery(&self, receipt: RecoveryReceipt) -> Result<(), CtError> {
+        self.recovered.store(Some(Arc::new(receipt)));
         let authority = self.protection_authority(false).await?;
         if authority.epoch < self.owner_epoch {
             return Ok(());

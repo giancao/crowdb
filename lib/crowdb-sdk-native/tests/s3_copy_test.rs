@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crowdb_access_s3::S3ErrorCode;
-use crowdb_protocol::frame::FRAME_V2_HEADER_BYTES;
+use crowdb_protocol::frame::FRAME_HEADER_BYTES;
 use crowdb_sdk_native::s3::{CopyMetadata, CopyOptions, EtagSelection, ReadPreconditions, UserMetadata};
 use crowdb_sdk_native::Error;
 use fixture::{context, fixture, options, read};
@@ -121,7 +121,7 @@ async fn copy_conditions_and_corrupt_source_stop_before_destination_publication(
     let entry = backend.data.front().unwrap();
     let key = *entry.key();
     let mut corrupt = entry.value().to_vec();
-    corrupt[FRAME_V2_HEADER_BYTES] ^= 1;
+    corrupt[FRAME_HEADER_BYTES] ^= 1;
     drop(entry);
     backend.data.insert(key, corrupt.into());
     assert_eq!(
@@ -160,21 +160,24 @@ async fn copied_data_remains_recoverable_after_a_lost_publication_reply() {
         .await
         .unwrap();
     loss.store(true, Ordering::Release);
+    let confirmed = client
+        .copy_object(
+            context(51),
+            b"bucket",
+            b"source",
+            b"bucket",
+            b"uncertain",
+            CopyOptions::default(),
+        )
+        .await
+        .unwrap();
     assert_eq!(
         client
-            .copy_object(
-                context(51),
-                b"bucket",
-                b"source",
-                b"bucket",
-                b"uncertain",
-                CopyOptions::default()
-            )
-            .await,
-        Err(Error::UncertainMutation {
-            request_id: 51,
-            reason: crowdb_sdk_native::error::MutationInterruption::Transport
-        })
+            .resolve_object(context(52), b"bucket", b"uncertain")
+            .await
+            .unwrap()
+            .metadata(),
+        &confirmed
     );
     loss.store(false, Ordering::Release);
     assert_eq!(read(&client, b"uncertain").await, b"original");

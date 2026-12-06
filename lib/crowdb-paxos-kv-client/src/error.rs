@@ -45,6 +45,13 @@ pub enum Error {
         expected_epoch: u64,
     },
 
+    #[error("membership operation of {store_id}/{group_id}: {reason}")]
+    OperationConflict {
+        store_id: u64,
+        group_id: u64,
+        reason: String,
+    },
+
     #[error("compare-and-set outcome is unknown; reconcile with a read")]
     OutcomeUnknown,
 

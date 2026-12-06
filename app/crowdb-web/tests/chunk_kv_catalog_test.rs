@@ -222,6 +222,7 @@ async fn verify_discovered_runtime(state: &AppState, app: &axum::Router, query: 
         instance_id: u64::MAX,
         rpc_endpoint: "127.0.0.1:41000".into(),
         last_heartbeat_ms: u64::try_from(now).unwrap(),
+        ttl_ms: 15_000,
         extra: Some(crowdb_protocol::common::ServiceExtra {
             chunk_kv: Some(crowdb_protocol::common::ChunkKvExtra {
                 process_epoch: 1,

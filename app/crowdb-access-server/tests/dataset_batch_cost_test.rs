@@ -26,13 +26,16 @@ async fn multipart_fields_use_one_upload_read_each_and_no_eof_query() {
     response(client.put(&root), 200).await;
     let upload = "11111111111111111111111111111111";
     let data = b"abcdefghij";
-    response(
-        client.post(format!("{root}/uploads")).json(&json!({
-            "id":upload,"length":10,"part_size":4,"md5":hex::encode(Md5::digest(data))
-        })),
-        200,
-    )
-    .await;
+    // Resume a pre-streaming upload whose non-final parts are four bytes.
+    let identity =
+        crowdb_access_dataset::DatasetIdentity::new(crowdb_access_dataset::NamespacePath::root(), "cost")
+            .unwrap();
+    let id = crowdb_access_dataset::OperationId::from_bytes(&[0x11; 16]).unwrap();
+    let key = crowdb_access_dataset::DatasetUploads::location(&identity, id).unwrap();
+    test.uploads
+        .create(&key, 10, 4, Md5::digest(data).into(), u64::MAX)
+        .await
+        .unwrap();
     for (index, part) in data.chunks(4).enumerate() {
         response(
             client

@@ -2,9 +2,7 @@
 // Licensed under the Apache License, Version 2.0.
 
 //! In-memory console operation inputs and topology snapshots. Durable cluster
-//! records live in Group 0; process launch policy uses `config::web`.
-
-use std::sync::atomic::AtomicU64;
+//! records live in Group 0.
 
 use crowdb_protocol::{NodeId, RackId};
 use serde::{Deserialize, Serialize};
@@ -12,10 +10,6 @@ use std::collections::BTreeMap;
 
 use crate::cluster::DiskGroupId;
 use crate::error::{Error, Result};
-
-pub mod web;
-
-static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Ephemeral inputs for cluster operations and bootstrap. This struct is not
 /// a durable topology store.

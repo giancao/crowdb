@@ -9,8 +9,7 @@ use crowdb_protocol::chunk_task::{
     ChunkTaskState, TASK_KIND_MIRROR_TO_EC, TASK_KIND_RELOCATE_SEGMENT, TASK_KIND_REPAIR_PLACEMENT,
     TASK_KIND_REPAIR_STRIP,
 };
-use crowdb_protocol::chunkdb::rpc::SegmentOwnerDisposition;
-use crowdb_protocol::chunkdb::rpc::Strip;
+use crowdb_protocol::chunkdb::rpc::{Chunk, SegmentOwnerDisposition, Strip};
 use crowdb_protocol::common::ChunkId;
 use crowdb_protocol::diskdb::rpc::Segment;
 
@@ -56,21 +55,21 @@ impl SegmentOwnerResolver {
         if segment.owner_chunk.as_ref() != Some(chunk_id) {
             return Err(SegmentOwnerError::OwnerMismatch);
         }
-        match self.lifecycle.query_chunk(chunk_id).await {
-            Ok(chunk)
-                if chunk
-                    .strips
-                    .iter()
-                    .flat_map(strip_segments)
-                    .any(|current| current == *segment) =>
-            {
-                return Ok(SegmentOwnerDisposition::Referenced)
-            }
-            Ok(_) => {}
+        let chunk = match self.lifecycle.query_chunk(chunk_id).await {
+            Ok(chunk) => chunk,
             Err(LifecycleError::ChunkNotFound) => return Ok(SegmentOwnerDisposition::Absent),
             Err(error) => return Err(error.into()),
+        };
+        if let Some(disposition) = chunk_ownership(&chunk, segment) {
+            return Ok(disposition);
         }
-
+        if self
+            .lifecycle
+            .reservation_holds_segment(chunk_id, segment)
+            .await?
+        {
+            return Ok(SegmentOwnerDisposition::TaskPending);
+        }
         for task in self.tasks.list_partition(chunk_id).await? {
             if !is_active(task.state) {
                 continue;
@@ -79,8 +78,25 @@ impl SegmentOwnerResolver {
                 return Ok(SegmentOwnerDisposition::TaskPending);
             }
         }
-        Ok(SegmentOwnerDisposition::Absent)
+        // A reservation or task can publish its segment and disappear between the reads.
+        let current = self.lifecycle.query_chunk(chunk_id).await?;
+        Ok(chunk_ownership(&current, segment).unwrap_or(SegmentOwnerDisposition::Absent))
     }
+}
+
+fn chunk_ownership(chunk: &Chunk, segment: &Segment) -> Option<SegmentOwnerDisposition> {
+    if chunk
+        .strips
+        .iter()
+        .any(|strip| strip_segments(strip).contains(segment))
+    {
+        return Some(SegmentOwnerDisposition::Referenced);
+    }
+    chunk
+        .cleanup_intents
+        .iter()
+        .any(|intent| intent.retired_segments.contains(segment))
+        .then_some(SegmentOwnerDisposition::TaskPending)
 }
 
 fn is_active(state: ChunkTaskState) -> bool {
@@ -125,7 +141,7 @@ fn task_owns_segment(kind: u16, payload: &[u8], segment: &Segment) -> Result<boo
             .map_err(|error| SegmentOwnerError::Checkpoint(error.to_string())),
         TASK_KIND_RELOCATE_SEGMENT => {
             serde_json::from_slice::<crowdb_protocol::chunk_task::RelocateSegmentTaskPayload>(payload)
-                .map(|checkpoint| checkpoint.target == *segment)
+                .map(|checkpoint| checkpoint.target == *segment || checkpoint.source == *segment)
                 .map_err(|error| SegmentOwnerError::Checkpoint(error.to_string()))
         }
         _ => Ok(false),

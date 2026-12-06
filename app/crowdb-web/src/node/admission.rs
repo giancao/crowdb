@@ -194,6 +194,12 @@ async fn admit_observed(
     }
     save(&path, &record)?;
     let setup = super::setup::accept(state, &record, &target, body.setup, body.expected_formation).await?;
+    // The confirmed record carries the listeners the node accepted: a console
+    // that did not run this admission has no other source for them.
+    (record.kv_management_port, record.kv_rpc_port) = setup.paxos_kv_ports().unwrap_or((
+        crowdb_protocol::PAXOS_KV_SERVER_MGMT_BASE,
+        crowdb_protocol::PAXOS_KV_SERVER_RPC_BASE,
+    ));
     target.ssh_password = None;
     target.ssh_key = None;
     target.ssh_credential_ref = Some("id_ed25519".into());
@@ -451,6 +457,8 @@ fn initial_record(
     } else {
         NodeRecord {
             web_port: 9090,
+            kv_management_port: crowdb_protocol::PAXOS_KV_SERVER_MGMT_BASE,
+            kv_rpc_port: crowdb_protocol::PAXOS_KV_SERVER_RPC_BASE,
             discovery_id: id.to_string(),
             node_id: next_node_id(config, &records(state)?)?,
             physical_host_id: physical_host.to_owned(),

@@ -39,7 +39,9 @@ impl TestNode {
                 "/stores/:sid/groups/:gid/join",
                 post(|State(state): State<TestNodeState>| async move {
                     state.created.store(true, Ordering::SeqCst);
-                    StatusCode::CREATED
+                    // What a node answers: where the replica starts from.
+                    let started = json!({"start": "snapshot", "start_slot": 0});
+                    (StatusCode::CREATED, Json(started))
                 }),
             )
             .route(
@@ -191,7 +193,7 @@ async fn verify_replica_discovery_failure(register_peer: bool, omit_peer: bool, 
         })
         .await
         .unwrap();
-    let result = kv_logical::add_replica(&ctx, 77, 7, 702, Some(701)).await;
+    let result = kv_logical::add_replica(&ctx, 77, 7, 702).await;
     assert!(
         result.is_err(),
         "incomplete replica discovery must not report success"

@@ -48,6 +48,7 @@ fn record(low: u64) -> StageRecord {
         chunk_high: 2_u64 << 56,
         chunk_low: low,
         capacity: 4096,
+        offset: 0,
         purpose: 2,
         state: StageState::Reserved,
         manifest_generation: 0,
@@ -120,6 +121,73 @@ async fn callback_stage_roundtrip_survives_reopen_and_retries_the_same_operation
         Some(writing)
     );
 }
+/// A writer puts its batches into one chunk one after another: each batch is
+/// a stage of its own that names the same chunk and owns its own range.
+#[tokio::test]
+async fn one_writer_stages_several_ranges_of_a_chunk_and_no_other_writer_can() {
+    let metadata = metadata::TestMetadata::start().await;
+    let store = open_root_catalog_for_tests(metadata.client.clone(), 0, 1, &entry(1))
+        .await
+        .unwrap();
+    let catalog = ChunkRootCatalog::open_callback(Arc::clone(&store)).unwrap();
+    let first = record(1);
+    catalog
+        .compare_stage_async(42, 1, None, Some(&first))
+        .await
+        .unwrap();
+    // The next batch of the same writer, right behind the first in the chunk.
+    let second = StageRecord {
+        id: StageId {
+            operation_low: 2,
+            ..first.id
+        },
+        offset: 4096,
+        ..first.clone()
+    };
+    catalog
+        .compare_stage_async(42, 1, None, Some(&second))
+        .await
+        .unwrap();
+    // Each stage moves on by itself.
+    let writing = next(&second, StageState::Writing);
+    catalog
+        .compare_stage_async(42, 1, Some(&second), Some(&writing))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.load_stage_async(42, first.id).await.unwrap(),
+        Some(first.clone())
+    );
+    assert_eq!(
+        store.load_stage_async(42, second.id).await.unwrap(),
+        Some(writing)
+    );
+
+    // A writer with another namespace cannot put a stage into the chunk.
+    for id in [
+        StageId {
+            operation_high: 101,
+            operation_low: 3,
+            ..first.id
+        },
+        StageId {
+            operation_low: (7 << 32) | 3,
+            ..first.id
+        },
+    ] {
+        let stranger = StageRecord {
+            id,
+            offset: 8192,
+            ..first.clone()
+        };
+        assert_eq!(
+            catalog.compare_stage_async(42, 1, None, Some(&stranger)).await,
+            Err(CtError::Unavailable),
+            "{id:?}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn epoch_fencing_rejects_stale_transitions_and_keeps_unresolved_allocations() {
     let metadata = metadata::TestMetadata::start().await;

@@ -37,14 +37,6 @@ struct Cli {
     #[arg(long)]
     config: PathBuf,
 
-    /// HTTP management listen address override.
-    #[arg(long)]
-    http_addr: Option<String>,
-
-    /// Data RPC listen address override.
-    #[arg(long)]
-    rpc_addr: Option<String>,
-
     /// Log directory.
     #[arg(long)]
     log_dir: Option<String>,
@@ -52,10 +44,6 @@ struct Cli {
     /// Also emit warning and error logs to the console.
     #[arg(short = 'l', long)]
     log: bool,
-
-    /// Perf log interval in seconds; zero disables periodic metrics.
-    #[arg(long, default_value_t = 1)]
-    metrics_interval: u64,
 
     /// Maximum log file size in MiB before rotation.
     #[arg(long, default_value_t = crowdb_common::logging::DEFAULT_LOG_MAX_FILE_MB)]
@@ -110,21 +98,16 @@ async fn main() -> std::process::ExitCode {
         "crowdb-chunk-kv-server-rpc",
     );
 
-    let mut config = match ChunkKvServerConfig::load(&args.config) {
+    let config = match ChunkKvServerConfig::load(&args.config) {
         Ok(config) => config,
         Err(error) => {
             error!(path = %args.config.display(), %error, "failed to load configuration");
             return std::process::ExitCode::FAILURE;
         }
     };
-    if let Some(http_addr) = args.http_addr {
-        config.http_listen_addr = http_addr;
-    }
-    if let Some(rpc_addr) = args.rpc_addr {
-        config.rpc_listen_addr = rpc_addr;
-    }
-    if let Err(error) = config.validate() {
-        error!(%error, "configuration overrides are invalid");
+    // Before any stream or catalog writer is waited for.
+    if let Err(error) = crowdb_protocol::timing::set_write_request_age_ms(config.max_write_request_age_ms) {
+        error!(%error, "failed to apply configuration");
         return std::process::ExitCode::FAILURE;
     }
 
@@ -150,7 +133,7 @@ async fn main() -> std::process::ExitCode {
 
     let mut metrics_runner = crowdb_chunk_kv_server::metrics::create_perf_log(
         &log_dir,
-        args.metrics_interval,
+        config.metrics.interval_secs,
         args.log_max_file_mb,
         args.log_max_files,
     )
@@ -258,7 +241,9 @@ async fn serve_host(
             instance_id,
             std::time::Instant::now() + std::time::Duration::from_secs(60),
             |pages| async move {
-                recover_assigned_partitions(recovery_storage, recovery_service, &pages, instance_id).await
+                recovery_service
+                    .recover_assigned_partitions(recovery_storage, &pages)
+                    .await
             },
         )
         .await
@@ -323,7 +308,6 @@ async fn serve_host(
     let refresh_storage = Arc::clone(&storage);
     let refresh_store = Arc::clone(&control_store);
     let refresh_config = config.clone();
-    let refresh_instance_id = config.instance_id;
     let watch = WatchNotifyClient::from_shared(Arc::clone(storage.kv()));
     let mut catalog_watch = match watch.subscribe(0, 0, ChunkKvRangeCatalogHeadKey.to_path().as_bytes()) {
         Ok(subscription) => Some(subscription),
@@ -385,13 +369,9 @@ async fn serve_host(
             }
             match refresh_catalog.load_current().await {
                 Ok(Some((head, pages))) => {
-                    let recovered = match recover_assigned_partitions(
-                        &refresh_storage,
-                        &refresh_service,
-                        &pages,
-                        refresh_instance_id,
-                    )
-                    .await
+                    let recovered = match refresh_service
+                        .recover_assigned_partitions(&refresh_storage, &pages)
+                        .await
                     {
                         Ok(recovered) => recovered,
                         Err(error) => {
@@ -820,30 +800,7 @@ async fn activate_granted_assignment(
             .activate_recovered_split_partition(assignment.partition_id, assignment.owner_epoch, &transition)
             .map_err(|error| error.to_string());
     }
-    service
-        .activate_recovered_partition(assignment.partition_id, assignment.owner_epoch)
-        .map_err(|error| error.to_string())
-}
-
-async fn recover_assigned_partitions(
-    storage: &ChunkKvStorage,
-    service: &ChunkKvService,
-    pages: &[ChunkKvRangeCatalogPage],
-    instance_id: u64,
-) -> Result<Vec<crowdb_chunk_kv::Partition>, crowdb_chunk_kv_server::StorageRuntimeError> {
-    let mut recovered = Vec::new();
-    for entry in pages.iter().flat_map(|page| &page.entries).filter(|entry| {
-        entry.owner.instance_id == instance_id
-            && !matches!(
-                entry.state,
-                ChunkKvRangeCatalogPartitionState::Retired | ChunkKvRangeCatalogPartitionState::Faulted
-            )
-    }) {
-        if !service.hosts_catalog_assignment(entry) {
-            recovered.push(storage.recover_partition(entry).await?);
-        }
-    }
-    Ok(recovered)
+    Err("catalog overlay transition record is absent".into())
 }
 
 fn wall_time_ms() -> u64 {

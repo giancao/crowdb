@@ -13,6 +13,7 @@
 mod discovery;
 pub(crate) mod group_creation;
 mod group_ops;
+mod local_roots;
 pub mod operation_registry;
 mod replica_ops;
 mod runtime_shutdown;
@@ -29,7 +30,6 @@ use axum::{Json, Router};
 use serde::Serialize;
 use utoipa::{OpenApi, ToSchema};
 
-use crowdb_paxos_kv::cluster::group_config::GroupConfigStore;
 use crowdb_paxos_kv::cluster::node_config::NodeConfigStore;
 use crowdb_paxos_kv::cluster::status::{GroupStatus, RemoteStatus, ReplicaStatus, StoreStatus};
 use crowdb_protocol::mgmt::{
@@ -57,7 +57,7 @@ pub(super) fn err_json(
 }
 
 /// Resolve the listen port for a new store using the shared priority:
-/// explicit port > port pool (`--ports`) > persisted config > OS-assigned (0).
+/// explicit port > port pool (`node.rpc_ports`) > persisted config > OS-assigned (0).
 /// Centralized so `/system/init` and `POST /stores` stay consistent — if
 /// store 0 used `0.0.0.0:0` while the port pool still held a port, the OS
 /// could assign the pool port to store 0, causing a later `add_store` to
@@ -84,55 +84,23 @@ pub(crate) async fn resolve_store_port(state: &RegistryArc, explicit: Option<u16
     }
 }
 
-/// Resolve the persisted listen port for `store_id` from the on-disk
-/// node config. Checks `node-config.json` first (the primary format),
-/// then falls back to legacy `store{S}_group{G}.json` files for
-/// migration. Returns `None` if no config exists or no valid endpoint
-/// is found.
+/// Resolve the persisted listen port for `store_id` from the group entries
+/// of `node-config.json`. Returns `None` if the store has no entry or no
+/// local member endpoint names a port.
 ///
 /// Priority: explicit port > persisted config port > OS-assigned (port 0).
 pub async fn persisted_port_for_store(config_root: &std::path::Path, store_id: u64) -> Option<u16> {
-    // Primary: node-config.json.
-    let node_store = NodeConfigStore::new(config_root);
-    if let Ok(config) = node_store.load().await {
-        if let Some(store_entry) = config.store(store_id) {
-            for group in &store_entry.groups {
-                if let Some(port) = extract_port_from_members(&group.members) {
-                    return Some(port);
-                }
-            }
-        }
-    }
-
-    // Fallback: legacy per-group config files.
-    let conf_dir = std::fs::read_dir(config_root).ok()?;
-    for entry in conf_dir.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if let Some(rest) = name.strip_prefix(&format!("store{store_id}_group")) {
-            if let Some(group_str) = rest.strip_suffix(".json") {
-                if let Ok(group_id) = group_str.parse::<u64>() {
-                    let store = GroupConfigStore::new(config_root, store_id, group_id);
-                    if let Ok(Some(config)) = store.load().await {
-                        if let Some(port) = extract_port_from_members(&config.members) {
-                            return Some(port);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Extract the first non-zero port from a list of group members.
-fn extract_port_from_members(
-    members: &[crowdb_paxos_kv::cluster::group_config::PxGroupMember],
-) -> Option<u16> {
-    members
-        .iter()
-        .find_map(|m| m.endpoint.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()))
-        .filter(|&p| p > 0)
+    let config = NodeConfigStore::new(config_root).load().await.ok()?;
+    config.store(store_id)?.groups.iter().find_map(|group| {
+        let local = group.members.iter().find(|m| m.replica_id == group.replica_id)?;
+        local
+            .endpoint
+            .rsplit_once(':')?
+            .1
+            .parse::<u16>()
+            .ok()
+            .filter(|p| *p != 0)
+    })
 }
 
 // ── Router ────────────────────────────────────────────────
@@ -140,6 +108,10 @@ fn extract_port_from_members(
 pub fn router(state: RegistryArc) -> Router {
     Router::new()
         .route("/health", get(system_init::health_check))
+        .route(
+            "/system/install-evidence",
+            get(system_bootstrap::install_evidence),
+        )
         .route("/system/init", post(system_init::system_init))
         .route("/system/join", post(system_join::join))
         .route("/system/prepare", post(system_bootstrap::prepare))
@@ -170,12 +142,28 @@ pub fn router(state: RegistryArc) -> Router {
             "/stores/:sid/groups/:gid/remotes/:rid",
             axum::routing::delete(replica_ops::remove_remote_replica),
         )
+        .route(
+            "/stores/:sid/groups/:gid/replicas/:rid/roots",
+            get(local_roots::list),
+        )
+        .route(
+            "/stores/:sid/groups/:gid/replicas/:rid/roots/:sequence/check",
+            get(local_roots::check),
+        )
+        .route(
+            "/stores/:sid/groups/:gid/replicas/:rid/roots/:sequence/latest",
+            post(local_roots::select),
+        )
         .route("/stores/:sid/groups/:gid/step-down", post(group_ops::step_down))
         .route(
             "/stores/:sid/groups/:gid/join",
             post(group_ops::join_group_via_snapshot),
         )
         .route("/stores/:sid/groups/:gid/flush", post(group_ops::flush_group))
+        .route(
+            "/stores/:sid/groups/:gid/decide-through",
+            post(group_ops::decide_through),
+        )
         .route(
             "/stores/:sid/groups/:gid/wipe-user-data",
             post(group_ops::wipe_user_data),
@@ -205,6 +193,10 @@ pub fn router(state: RegistryArc) -> Router {
         group_ops::remove_group,
         group_ops::join_group_via_snapshot,
         group_ops::flush_group,
+        local_roots::list,
+        local_roots::check,
+        local_roots::select,
+        group_ops::decide_through,
         group_ops::wipe_user_data,
         group_ops::step_down,
         group_ops::group_readiness,
@@ -234,12 +226,16 @@ pub fn router(state: RegistryArc) -> Router {
             AddStoreRequest,
             AddGroupRequest,
             crowdb_protocol::mgmt::JoinGroupRequest,
+            crowdb_protocol::mgmt::JoinGroupResult,
+            crowdb_protocol::mgmt::JoinStart,
             RemoteReplicaInfo,
             RemoteListResponse,
             TopologyResponse,
             StepDownRequest,
             StepDownResult,
-            group_ops::FlushResult,
+            crowdb_protocol::mgmt::FlushRequest,
+            crowdb_protocol::mgmt::FlushResult,
+            crowdb_protocol::mgmt::LocalRootInfo,
             WipeResult,
             group_ops::ReadinessResponse,
             group_ops::OperationResponse,

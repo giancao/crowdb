@@ -28,6 +28,10 @@ impl ContentMd5 {
         })
     }
 
+    pub(super) const fn expected(&self) -> Option<[u8; 16]> {
+        self.expected
+    }
+
     pub(super) const fn is_declared(&self) -> bool {
         self.expected.is_some()
     }

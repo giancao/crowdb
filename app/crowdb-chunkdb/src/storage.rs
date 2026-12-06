@@ -7,7 +7,6 @@
 //! routed KV group. Chunk records have one explicit, strictly decoded envelope.
 
 mod chunk_codec;
-pub mod range_retirement;
 pub mod reservation;
 mod scope;
 use chunk_codec::{decode_chunk, encode_chunk};
@@ -46,9 +45,9 @@ pub enum StoreError {
     OutcomeUnknown(String),
     #[error("serialization error: {0}")]
     Serde(String),
-    #[error("chunk is outside this runtime domain or service slot authority")]
+    #[error("chunk is outside this runtime domain or service hash slot authority")]
     Authority,
-    #[error("chunk slot {0} ownership changed before submission")]
+    #[error("chunk hash slot {0} ownership changed before submission")]
     OwnershipChanged(u16),
 }
 

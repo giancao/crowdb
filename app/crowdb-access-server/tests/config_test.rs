@@ -35,37 +35,39 @@ fn tracked_access_configs_load_and_set_bounded_read_resources() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let canonical: AccessConfig =
         load_from_file(&root.join("conf/crowdb_access_server_config.toml")).unwrap();
-    let container: AccessConfig =
-        load_from_file(&root.join("../../container/single-node-container/templates/access.toml")).unwrap();
-    for (config, expected_ec, expected_threshold, expected_budget) in
-        [(canonical, (8, 4), 7_549_748, 1), (container, (2, 1), 943_719, 0)]
-    {
-        assert_eq!(config.deployment.max_node_failures, expected_budget);
-        assert_eq!(config.read.stream_slots, 3);
-        assert_eq!(config.read.stream_window_bytes, 1024 * 1024);
-        assert_eq!(config.read.global_stream_bytes, 256 * 1024 * 1024);
-        assert_eq!(config.read.recovery_memory_bytes, 256 * 1024 * 1024);
-        assert_eq!(config.read.policy().stream_slots, 3);
-        assert_eq!(config.small_write.memory_budget_bytes, 1280 * 1024 * 1024);
-        assert_eq!(config.small_write.disk_block_bytes, 1024 * 1024);
-        assert_eq!(
-            (config.small_write.ec_data, config.small_write.ec_code),
-            expected_ec
-        );
-        assert_eq!(
-            (config.s3.ec_data, config.s3.ec_code),
-            (Some(expected_ec.0), Some(expected_ec.1))
-        );
-        assert_eq!(config.small_write.threshold_exclusive(), expected_threshold);
-        assert_eq!(config.small_write.policy().max_pipelines, 32);
-        assert!(config.s3.listen.is_some());
-        assert!(config.iceberg.listen.is_some());
-        assert_eq!(config.dataset.max_in_flight, 8);
-        assert_eq!(config.dataset.max_batch_size, 10_000);
-        assert_eq!(config.iceberg.native_budget_bytes, Some(256 * 1024 * 1024));
-        assert_eq!(config.s3.list_scan_bytes, Some(4 * 1024 * 1024));
-        assert_eq!(config.iceberg.gc.kv_bytes, Some(64 * 1024 * 1024));
-    }
+    let (config, expected_ec, expected_threshold, expected_budget) = (canonical, (8, 4), 7_549_748, 1);
+    assert_eq!(config.deployment.max_node_failures, expected_budget);
+    assert_eq!(config.read.stream_slots, 3);
+    assert_eq!(config.read.stream_window_bytes, 1024 * 1024);
+    assert_eq!(config.read.global_stream_bytes, 256 * 1024 * 1024);
+    assert_eq!(config.read.recovery_memory_bytes, 256 * 1024 * 1024);
+    assert_eq!(config.read.policy().stream_slots, 3);
+    assert_eq!(config.small_write.memory_budget_bytes, 1280 * 1024 * 1024);
+    assert_eq!(config.small_write.disk_block_bytes, 1024 * 1024);
+    assert_eq!(
+        (config.small_write.ec_data, config.small_write.ec_code),
+        expected_ec
+    );
+    assert_eq!(
+        (config.s3.ec_data, config.s3.ec_code),
+        (Some(expected_ec.0), Some(expected_ec.1))
+    );
+    assert_eq!(
+        config
+            .iceberg_large_write()
+            .unwrap()
+            .object_write_threshold(config.iceberg_small_write().threshold_ratio),
+        expected_threshold
+    );
+    assert_eq!(config.small_write.policy().max_pipelines, 32);
+    assert!(config.s3.listen.is_some());
+    assert!(config.iceberg.listen.is_some());
+    assert_eq!(config.dataset.max_in_flight, 8);
+    assert_eq!(config.dataset.max_batch_size, 10_000);
+    assert_eq!(config.iceberg.native_budget_bytes, Some(256 * 1024 * 1024));
+    assert_eq!(config.s3.list_scan_bytes, Some(4 * 1024 * 1024));
+    assert_eq!(config.iceberg.gc.kv_bytes, Some(64 * 1024 * 1024));
+    assert_eq!(config.iceberg.file_grant_ttl_ms, Some(1_800_000));
 }
 
 #[test]
@@ -117,18 +119,35 @@ fn dataset_listener_limits_are_bounded() {
 
 #[test]
 fn small_threshold_uses_strip_data_capacity_for_ec_and_mirror() {
-    let mut config = SmallWriteConfig {
-        ec_data: 8,
-        ec_code: 2,
-        ..SmallWriteConfig::default()
+    let mut config = AccessConfig::default();
+    let threshold = |config: &AccessConfig| {
+        config
+            .iceberg_large_write()
+            .unwrap()
+            .object_write_threshold(config.iceberg_small_write().threshold_ratio)
     };
-    assert_eq!(config.threshold_exclusive(), 7_549_748);
-    config.disk_block_bytes = 512 * 1024;
-    assert_eq!(config.threshold_exclusive(), 3_774_874);
-    config.conversion_enabled = false;
-    assert_eq!(config.threshold_exclusive(), 471_860);
-    config.disk_block_bytes = 1024 * 1024;
-    assert_eq!(config.threshold_exclusive(), 943_719);
+    assert_eq!(threshold(&config), 7_549_748);
+    config.iceberg.ec_data = Some(4);
+    assert_eq!(threshold(&config), 3_774_874);
+    config.small_write.disk_block_bytes = 512 * 1024;
+    config.iceberg.large_mirror_copies = Some(2);
+    assert_eq!(threshold(&config), 471_860);
+    config.small_write.disk_block_bytes = 1024 * 1024;
+    assert_eq!(threshold(&config), 943_719);
+}
+
+#[test]
+fn dataset_shared_capacity_matches_the_active_dedicated_layout() {
+    let mut config = AccessConfig::default();
+    for (data, mirrors, expected) in [(8, None, 7_549_748), (4, None, 3_774_874), (4, Some(2), 943_719)] {
+        config.small_write.ec_data = data;
+        config.dataset.large_mirror_copies = mirrors;
+        let boundary = config
+            .dataset_large_write()
+            .object_write_threshold(config.small_write.threshold_ratio);
+        assert_eq!(boundary, expected);
+        assert_eq!(config.dataset_small_write().object_limit, boundary - 1);
+    }
 }
 
 #[test]
@@ -190,10 +209,31 @@ fn independent_health_listener_rejects_data_listener_ports() {
 #[test]
 fn local_one_and_three_node_mirrors_are_explicit_and_never_relax_production() {
     use crowdb_access_server::config::DeploymentMode;
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../container/single-node-container/templates/access.toml");
+    // What the console generates for a local deployment, before the copies.
+    let local = r#"
+        [deployment]
+        mode = "local"
+        max_node_failures = 0
+        [common]
+        management_seeds = ["http://127.0.0.1:10135"]
+        [small_write]
+        conversion_enabled = false
+        mirror_copies = 1
+        ec_data = 2
+        ec_code = 1
+        [s3]
+        listen = "0.0.0.0:7135"
+        tenant = "default"
+        region = "us-east-1"
+        large_mirror_copies = 1
+        [iceberg]
+        listen = "0.0.0.0:8135"
+        large_mirror_copies = 1
+    "#;
+    let file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
+    std::fs::write(file.path(), local).unwrap();
     for copies in [1, 2] {
-        let mut config: AccessConfig = load_from_file(&path).unwrap();
+        let mut config: AccessConfig = load_from_file(file.path()).unwrap();
         config.small_write.mirror_copies = Some(copies);
         config.s3.small_write = None;
         config.iceberg.small_write = None;
@@ -205,7 +245,7 @@ fn local_one_and_three_node_mirrors_are_explicit_and_never_relax_production() {
         assert_eq!(dataset.mirror_copies, copies);
         assert_eq!(
             dataset.chunk_type,
-            crowdb_protocol::chunkdb::rpc::ChunkType::Dataset
+            crowdb_protocol::chunkdb::rpc::ChunkType::DatasetShared
         );
         assert!(!dataset.conversion_enabled);
         config.small_write.conversion_enabled = true;
@@ -227,4 +267,26 @@ fn dataset_reclaim_grace_is_configurable() {
     config.validate().unwrap();
     config.dataset.reclaim_grace_seconds = 0;
     assert!(config.validate().unwrap_err().contains("reclaim_grace_seconds"));
+}
+
+#[test]
+fn iceberg_file_grant_lifetime_is_thirty_minutes_unless_configured_within_bounds() {
+    let mut config = AccessConfig::default();
+    assert_eq!(config.iceberg_file_grant_ttl_ms(), 1_800_000);
+    for accepted in [1_000, 4_000, 1_800_000] {
+        config.iceberg.file_grant_ttl_ms = Some(accepted);
+        config.validate().unwrap();
+        assert_eq!(config.iceberg_file_grant_ttl_ms(), accepted);
+    }
+    for rejected in [0, 999, 1_800_001] {
+        config.iceberg.file_grant_ttl_ms = Some(rejected);
+        assert!(config.validate().unwrap_err().contains("file_grant_ttl_ms"));
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("access.toml");
+    std::fs::write(&path, "[iceberg]\nfile_grant_ttl_ms = 4000\n").unwrap();
+    let loaded: AccessConfig = load_from_file(&path).unwrap();
+    assert_eq!(loaded.iceberg_file_grant_ttl_ms(), 4_000);
+    std::fs::write(&path, "[iceberg]\nfile_grant_ttl_ms = 999\n").unwrap();
+    assert!(load_from_file::<AccessConfig>(&path).is_err());
 }

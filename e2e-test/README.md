@@ -79,6 +79,15 @@ Artifacts under `.crowdb-runtime/artifacts/container-e2e/run-*` retain image con
 
 CI exports reports and redacted text diagnostics with `pixi run python e2e-test/publish.py --source .crowdb-runtime/artifacts/container-e2e --output target/container-e2e-public`. The output must be a fresh directory outside the original runs. Mounted node data, generated server configuration, client build trees and private credentials remain in the original host directories; they are excluded from upload. JSON measurements retain their original status/count/timing values. Local raw logs and crash data remain available for investigation.
 
+On Linux, full `pixi run clean` also removes current-user `crowdb-*` entries directly under `/tmp`, including test reports and logs from those scratch directories. Git repositories and paths in use are preserved. RPC port lock files are removed only while the cleaner holds the lock. Use `--tmp-only --dry-run` to preview that sweep.
+
+Use `--e2e-artifacts` for file-disk cleanup that retains reports and logs. It accepts explicit artifacts or `run-*` directories, including custom locations selected by `--artifacts`. This mode preserves separately configured `--data-root` data. Either cleanup mode may use `sudo` for files inside container-owned directories.
+
+```sh
+pixi run clean --tmp-only --dry-run
+pixi run clean --e2e-artifacts .crowdb-runtime/artifacts/container-e2e
+```
+
 ## Component ownership
 
 - Public server flows have one owner in the domain registry. Retired host launchers and overlapping acceptance files are removed.
@@ -125,6 +134,7 @@ The other native scopes reuse three formal nodes with all 18 typed services:
 - `console.native.recovery`: every typed service restart, the live authority leader, old/new container PIDs, exact inventory and durable object bytes.
 - `console.native.browser.s3`: host-browser multipart upload, HEAD, preview, physical placement/navigation and deletion.
 - `console.native.load`: production 32-MiB Chunk-KV load, heartbeat/lease bounds, retained-byte scale and exact data after owner restart.
+- `console.native.retention`: with a one-root, five-second retention override, the owners' periodic maintenance retires the roots the count balance leaves behind and ChunkDB deletes the Tree chunks only they referenced; every record stays readable.
 
 Disk capacities are declared per fixture and recorded with endpoints; mounted sparse files and public deployment use the same values. No image rebuild or server test mode is needed for a capacity profile.
 
@@ -134,12 +144,12 @@ pixi run test-container-e2e --scope console.native --cpus 8 --memory-mib 16384 -
 ```
 
 - `console.browser.shell` runs shell navigation and embedding checks with the pinned host browser against an ordinary release Web container. Each case has its own network, data mount and browser workspace; server ports stay fixed. The Web/KV node reserves at least 2 CPU plus the host browser (2.5 CPU / 2560 MiB total). A 4 CPU budget runs one case; 6 CPU allows two. The proxy page must be ready before the embedding navigation is checked.
-- `console.browser.registry` covers the empty shell, datacenter rack menu, ownership-probe scope, persisted Access-only listener plan and fixed-slot warning, plus duplicate rack/node rejection. It uses public HTTP setup and fixed Access ports 9000/9001/9002/9003; dependencies remain unprovisioned and the Access service stays waiting.
+- `console.browser.registry` covers the empty shell, datacenter rack menu, ownership-probe scope, persisted Access-only listener plan and hash slot warning, plus duplicate rack/node rejection. It uses public HTTP setup and fixed Access ports 9000/9001/9002/9003; dependencies remain unprovisioned and the Access service stays waiting.
 - `console.browser.kv` covers real KV pagination, binary representation and automatic scans. `console.browser.canvas` covers fit, pan, collapsed children and navigation state. These owned Web nodes deploy one ordinary KV server at fixed 7000/7001 using durable defaults.
 - `console.browser.logical` covers Store/Group/Replica creation, duplicate Group rejection and deletion. `console.browser.node` covers physical/logical jumps and remote-proxy removal without deleting the logical member. Each owns three manual release containers, admitted through SSH and bootstrapped through the public API. At least 1 CPU / 2048 MiB per node plus its host browser reserves 3.5 CPU / 6656 MiB per case. KV uses fixed 10000/10100 node ports.
 - Host shell/registry/KV/canvas clients run in batches bounded by the same case slots. All batch containers start before clients run concurrently; all clients finish before any batch network is removed. Other selected server cases finish first. This prevents Docker bridge churn during browser mutations without retries or relaxed UI deadlines. Failed clients and partial startup still clean up.
 - Backend-unavailable checks use a closed container listener at port 9091 so Chromium does not need to authorize a private-IP page accessing loopback.
-- `console.managed` runs both full-stack managed browser flows. Its mounted Web template sets readonly false, matching the editable single-container default; an explicit readonly template remains available for the release browser case. Both use the same image; physical capabilities remain restricted. The host control channel pauses/resumes only the current owned KV service PID.
+- `console.managed` runs both full-stack managed browser flows. Both use the same image; physical capabilities remain restricted. The host control channel pauses/resumes only the current owned KV service PID.
 - These accepted cases are included once in `console.operations`; managed browser and native UI owners are included in the complete Console domain.
 
 ```sh
@@ -154,15 +164,15 @@ pixi run test-container-e2e --scope console.browser --concurrency 2 --cpus 8 --m
 
 ## Console WAL recovery
 
-- `console.operations` includes the public Web WAL recovery flows. Single-node recovery uses the normal standalone Web and its packaged KV child; `console.web.wal` uses 3/5/6 separate KV containers and one writable Web.
-- Rack/node, Group-0 and store/group creation use the public Web APIs. Clients inspect Accepted records in the mounted WAL and require unchanged max slots after stopping and restarting every voter, then verify exact values/deletions.
-- Multi-node profiles select the supported file-WAL backend from the same release image; standalone recovery retains the normal child defaults. KV storage remains durable. Internal ports are fixed; batch lifecycle validates all voter labels before mutation and leaves Web running.
+- `console.operations` includes the public Web WAL recovery flows. Every `console.web.*` case runs on admitted OCI nodes: each node's monitor starts its Web and its KV service. `console.web.node` uses one node; `console.web.wal` uses one to six voters that hold Group 0 and one more node, admitted after them, whose Web serves the case while voters are stopped.
+- Racks are created and nodes admitted through the public Web APIs before Group 0 is initialized; store and group creation use the same APIs. Clients inspect Accepted records in the mounted WAL and require unchanged max slots after stopping and restarting every voter, then verify exact values/deletions.
+- The KV services use the release defaults: the block-device WAL and the default election settings. The waits in these cases are derived from those settings. KV listeners are fixed at 7000/7001; batch lifecycle validates all voter labels before mutation and leaves the console node running.
 
 ## Deployment flows
 
-- The canonical deployment layer has 33 named owners. It covers service selection, hardware/KV/logical bootstrap, interruption and persistent recovery, fourteen supervised child crash/hang cases, invalid inputs, official host SDKs, protocol layouts, runtime permissions, readonly release browser behavior, terminal restart exhaustion, durable identity rejection, lifecycle log/secret checks, anonymous-volume policy, Monitor death, occupied protocol listeners and disabled single-node split planning.
+- The canonical deployment layer has 33 named owners. It covers service selection, hardware/KV/logical bootstrap, interruption and persistent recovery, fourteen supervised child crash/hang cases, invalid inputs, official host SDKs, protocol layouts, runtime permissions, release browser behavior, terminal restart exhaustion, durable identity rejection, lifecycle log/secret checks, anonymous-volume policy, Monitor death, occupied protocol listeners and disabled single-node split planning.
 - Complete service fixtures reserve 2 CPUs/2048 MiB for the node plus a host client. Occupied-listener checks reserve an additional 0.5 CPU/512 MiB release process sharing only the owned node's network namespace; the other protocol and health listener remain unoccupied. Independent scenarios keep private networks, credentials and mounts.
-- `container/single-node-container/tests/container-e2e.sh` delegates to this layer. It owns no server launch, client, published port or assertion. Build/import the formal artifact before invoking the canonical runner.
+- `container/oci-image/tests/container-e2e.sh` delegates to this layer. It owns no server launch, client, published port or assertion. Build/import the formal artifact before invoking the canonical runner.
 - Browser clients use the pinned `clients/console-ui` package and the installed system browser. Each fixture prepares its own host workspace. Signals pass through label/PID/executable guards. Default anonymous-volume policy is an explicit exception to data bind mounts; logs/crash files are copied to host artifacts before its owned volume is removed.
 - Domain, client and fixture timings remain in each run's `results.json`. Manual admission, native host and ecosystem profiles require explicit selection; the checked Pixi/CI map defines automatic coverage.
 

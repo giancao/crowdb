@@ -616,7 +616,7 @@ impl ChunkdbRpcService {
                 req_id,
                 create_nano,
                 msg_type,
-                result,
+                result.map(|chunk| (chunk, 0)),
                 false,
             );
         });
@@ -703,6 +703,7 @@ impl ChunkdbRpcService {
                         .owner_key()
                         .map(|value| value.iter().collect())
                         .unwrap_or_default(),
+                    fb_req.bitmap_unit_bytes(),
                 )
                 .await;
             if result.is_ok() {
@@ -714,7 +715,10 @@ impl ChunkdbRpcService {
                 req_id,
                 create_nano,
                 msg_type,
-                result,
+                result.map(|chunk| {
+                    let deadline = handler.allocation_grant_deadline(&chunk);
+                    (chunk, deadline.saturating_sub(unix_time_ms()))
+                }),
                 true,
             );
         });
@@ -765,7 +769,7 @@ impl ChunkdbRpcService {
             let closed_sequence =
                 (fb_req.closed_strip_sequence() != u32::MAX).then(|| fb_req.closed_strip_sequence());
             let result = handler
-                .advance_chunk_write(
+                .advance_chunk_write_with_grant(
                     &chunk_id,
                     fb_req.writer_epoch(),
                     fb_req.expected_modify_ts(),
@@ -783,7 +787,69 @@ impl ChunkdbRpcService {
                 req_id,
                 create_nano,
                 msg_type,
-                result,
+                result.map(|(chunk, deadline)| (chunk, deadline.saturating_sub(unix_time_ms()))),
+                false,
+            );
+        });
+    }
+
+    // ── RecordChunkValidLength ─────────────────────────────
+
+    pub(super) fn handle_record_valid_length(
+        &self,
+        req: ServerRequest,
+        server: &Arc<RpcServer>,
+        mut request: RequestGuard,
+    ) {
+        let req_id = req.request_id;
+        let create_nano = req.rpc_create_nano;
+        let msg_type = FBMsgType::ERecordChunkValidLengthResponse.0 as u16;
+        let conn_handle_usize = req.conn_handle as usize;
+        let handler = Arc::clone(&self.handler);
+        let server = Arc::clone(server);
+        self.spawn(async move {
+            let Ok(fb_req) = flatbuffers::root::<crowdb_protocol::chunkdb_fb::FBRecordChunkValidLengthRequest>(
+                req.control(),
+            ) else {
+                submit_error(
+                    &server,
+                    conn_handle_usize as *mut std::ffi::c_void,
+                    req_id,
+                    create_nano,
+                    msg_type,
+                    FBChunkdbRetCode::InvalidArgument,
+                    "invalid request flatbuffer",
+                );
+                return;
+            };
+            let Some(chunk_id) = fb_req.chunk_id().map(|id| ChunkId {
+                high: id.high(),
+                low: id.low(),
+            }) else {
+                submit_error(
+                    &server,
+                    conn_handle_usize as *mut std::ffi::c_void,
+                    req_id,
+                    create_nano,
+                    msg_type,
+                    FBChunkdbRetCode::InvalidArgument,
+                    "missing chunk_id",
+                );
+                return;
+            };
+            let result = handler
+                .record_chunk_valid_length(&chunk_id, fb_req.expected_modify_ts(), fb_req.valid_length())
+                .await;
+            if result.is_ok() {
+                request.mark_success();
+            }
+            submit_chunk_result(
+                &server,
+                conn_handle_usize as *mut std::ffi::c_void,
+                req_id,
+                create_nano,
+                msg_type,
+                result.map(|chunk| (chunk, 0)),
                 false,
             );
         });
@@ -926,7 +992,7 @@ impl ChunkdbRpcService {
                 req_id,
                 create_nano,
                 msg_type,
-                result,
+                result.map(|chunk| (chunk, 0)),
                 false,
             );
         });
@@ -989,7 +1055,7 @@ impl ChunkdbRpcService {
                 req_id,
                 create_nano,
                 msg_type,
-                result,
+                result.map(|chunk| (chunk, 0)),
                 false,
             );
         });
@@ -1039,22 +1105,41 @@ impl ChunkdbRpcService {
                 );
                 return;
             };
+            // One more than the limit is enough for the handler to reject the
+            // request without copying an oversized vector.
+            let ranges = fb_req.ranges().map_or_else(Vec::new, |ranges| {
+                ranges
+                    .iter()
+                    .take(crowdb_protocol::chunkdb::rpc::MAX_DELETE_CHUNK_RANGES + 1)
+                    .map(|range| crowdb_protocol::chunkdb::rpc::ChunkRange {
+                        offset: range.offset(),
+                        size: range.size(),
+                    })
+                    .collect()
+            });
             let result = handler
                 .delete_chunk_range(&crowdb_protocol::chunkdb::rpc::DeleteChunkRangeRequest {
                     chunk_id: Some(chunk_id),
-                    chunk_offset: fb_req.chunk_offset(),
-                    chunk_size: fb_req.chunk_size(),
+                    ranges,
                     expected_modify_ts: fb_req.expected_modify_ts(),
+                    valid_length: fb_req.valid_length(),
                 })
                 .await;
-            let (code, message, range_start, range_end, reclaimed) = match result {
+            let (code, message, range_start, range_end, reclaimed, chunk) = match result {
                 Ok(result) => {
                     request.mark_success();
-                    (FBChunkdbRetCode::Success, None, 0, 0, result.reclaimed)
+                    (
+                        FBChunkdbRetCode::Success,
+                        None,
+                        0,
+                        0,
+                        result.reclaimed,
+                        result.chunk,
+                    )
                 }
                 Err(error) => {
                     let (code, message, start, end) = map_error(&error);
-                    (code, Some(message), start, end, false)
+                    (code, Some(message), start, end, false, None)
                 }
             };
             let ctrl = build_delete_range_response(
@@ -1065,6 +1150,7 @@ impl ChunkdbRpcService {
                 range_start,
                 range_end,
                 reclaimed,
+                chunk.as_ref(),
             );
             submit_fb_response(
                 &server,

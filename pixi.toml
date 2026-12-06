@@ -3,6 +3,8 @@ name = "crowdb-paxos-kv"
 version = "0.3.0"
 description = "CROWDB — distributed key-value store with multi-paxos groups"
 channels = ["conda-forge"]
+# The CI workflows pin the same pixi version.
+requires-pixi = ">=0.84.2"
 # Keep glibc requirement low (2.17 = CentOS 7 / Ubuntu 16.04 era) so that
 # Linux binaries built in this environment run on older distributions.
 # conda-forge packages are built against glibc 2.17 by default.
@@ -129,7 +131,9 @@ auditwheel = ">=6, <7"
 # Host setup, frontend dependencies and profiling tools.
 install-deps = { cmd = "bash tools/pixi-tasks/install-deps.sh" }
 install-console-ui-deps = { cmd = "npm ci", cwd = "app/crowdb-web/ui" }
-# Stop services and remove build products/runtime state; --runtime-only preserves build products and persistent clusters.
+# Stop services and remove build products, runtime state and unused crowdb-* temporary paths.
+# --runtime-only stops ephemeral services; --e2e-artifacts [--dry-run] [DIR...] targets only E2E test disks.
+# --tmp-only [--dry-run] targets temporary paths, preserving Git repositories and active paths.
 clean = { cmd = "bash tools/pixi-tasks/clean-build.sh" }
 # Build the native libraries used by the C++ and storage component gates.
 build-native = "bash tools/pixi-tasks/build-cpp.sh"
@@ -142,9 +146,9 @@ default = { depends-on = ["build"] }
 ################################################################################
 test = "python tools/pixi-tasks/test.py"
 test-suite = { cmd = "python tools/pixi-tasks/test.py all", depends-on = ["build"] }
-test-cpp = { cmd = "python tools/pixi-tasks/test.py unit cpp", depends-on = ["build-native"] }
+test-cpp = "bash tools/pixi-tasks/build-cpp.sh --tests-only && python tools/pixi-tasks/test.py unit cpp"
 test-core = { cmd = "python tools/pixi-tasks/test.py unit core" }
-test-storage = { cmd = "python tools/pixi-tasks/test.py unit storage", depends-on = ["build-native"] }
+test-storage = "python tools/pixi-tasks/test.py unit storage"
 test-access = { cmd = "python tools/pixi-tasks/test.py unit access" }
 test-console = { cmd = "python tools/pixi-tasks/test.py unit console" }
 test-console-ui = { cmd = "python tools/pixi-tasks/test.py unit ui", depends-on = ["install-console-ui-deps"] }
@@ -166,8 +170,9 @@ test-e2e-console = "python tools/pixi-tasks/test.py e2e console"
 test-e2e-deployment = "python tools/pixi-tasks/test.py e2e deployment"
 test-container-e2e = "python e2e-test/run.py"
 test-container-e2e-fixture = "env PYTHONPATH=e2e-test python -m unittest discover -s e2e-test/tests -p '*_test.py' -v"
+test-measurement-fixture = "python tools/benchmark/fixture-smoke.py"
 test-oci-image = "pixi run --manifest-path container/oci-image/pixi.toml test"
-test-single-node-container = { cmd = "bash container/single-node-container/tests/release-policy.sh && bash container/single-node-container/tests/image-smoke.sh && bash container/single-node-container/tests/container-e2e.sh", depends-on = ["install-deps"] }
+test-oci-image-acceptance = { cmd = "pixi run --manifest-path container/oci-image/pixi.toml test && bash container/oci-image/tests/image-smoke.sh && bash container/oci-image/tests/container-e2e.sh", depends-on = ["install-deps"] }
 
 ################################################################################
 # Tools — format, lint, architecture checks and source line counts
@@ -209,9 +214,10 @@ oci-run-1c = "python container/oci-image/docker-local.py run --nodes 1"
 oci-run-3c = "python container/oci-image/docker-local.py run --nodes 3"
 # Stop defaults to --cluster local; --all selects every recorded local cluster.
 oci-stop = "python container/oci-image/docker-local.py stop"
-# Clean stopped clusters and unused Docker containers, networks, volumes and build cache.
+# Clean stopped clusters and unused Docker containers, networks, volumes, local test images and build cache.
 # Running clusters are preserved; --cluster/--all explicitly stop selected clusters.
 # --keep-data preserves volumes, node data and restart receipts.
+# --images-only [--dry-run] targets unused local CROWDB images and preserves crowdb-node:dev.
 oci-clean = "python container/oci-image/clean.py"
 
 ################################################################################

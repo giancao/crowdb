@@ -48,12 +48,9 @@ impl Default for DeploymentConfig {
 /// Top-level configuration for a chunkdb instance.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChunkdbConfig {
-    /// Explicit service ownership policy; existing deployments remain fixed.
-    #[serde(default)]
-    pub service_ownership: ServiceOwnershipPolicy,
     /// Optional explicit initialization; omitted on restart of an initialized cluster.
     #[serde(default)]
-    pub slot_bootstrap: Option<crowdb_protocol::chunk_slot::ChunkSlotBootstrap>,
+    pub hash_slot_bootstrap: Option<crowdb_protocol::chunk_hash_slot::ChunkHashSlotBootstrap>,
     #[serde(default)]
     pub deployment: DeploymentConfig,
     #[serde(default)]
@@ -76,14 +73,8 @@ pub struct ChunkdbConfig {
     pub reservation: ReservationConfig,
     #[serde(default)]
     pub conversion_io: ConversionIoConfig,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ServiceOwnershipPolicy {
-    #[default]
-    Fixed,
-    Dynamic,
+    #[serde(default)]
+    pub metrics: crowdb_common::config::MetricsConfig,
 }
 
 /// DiskIO transport used by background conversion and repair.
@@ -117,6 +108,32 @@ pub struct PlacementConfig {
     pub allow_degraded_failure_domains: bool,
     /// Failure-domain ordering for new strips and policy-less replacements.
     pub failure_domain_priority: FailureDomainPriority,
+}
+
+impl ChunkdbConfig {
+    /// The domain monitor this instance asks Group 0 to run for `ChunkDB`
+    /// hash slot ownership. Every instance of a cluster must describe the same
+    /// monitor.
+    #[must_use]
+    pub fn ownership_monitor_descriptor(&self) -> crowdb_protocol::chunk_kv::DomainMonitorDescriptor {
+        use crowdb_protocol::chunk_kv::{DomainFailurePolicy, DomainMonitorDescriptor};
+        let dead_after_ms = u64::from(self.server.ownership_dead_after_secs) * 1_000;
+        DomainMonitorDescriptor {
+            domain: "chunkdb".into(),
+            service_registry_name: "chunkdb".into(),
+            driver_version: 3,
+            capability_version: 1,
+            heartbeat_interval_ms: self.server.ownership_monitor_tick_ms,
+            suspect_after_ms: u64::from(self.server.ownership_suspect_after_secs) * 1_000,
+            dead_after_ms,
+            lease_duration_ms: dead_after_ms + 5_000,
+            max_clock_skew_ms: 1_000,
+            self_fence_margin_ms: 1_000,
+            failure_policy: DomainFailurePolicy::AutomaticSharedStorage,
+            balance_policy: "dynamic-service-hash-slots-v1".into(),
+            chunk_kv_range_balance: None,
+        }
+    }
 }
 
 impl BaseConfig for ChunkdbConfig {
@@ -171,6 +188,7 @@ impl BaseConfig for ChunkdbConfig {
         if self.topology.refresh_interval_secs == 0 {
             return Err("topology.refresh_interval_secs must be > 0".into());
         }
+        self.server.validate_timing()?;
         if self.server.kv_pool_size == 0
             || self.server.kv_rpc_workers == 0
             || self.server.diskdb_pool_size == 0
@@ -196,6 +214,7 @@ impl BaseConfig for ChunkdbConfig {
 
 /// Low-rate cross-disk-group placement rebalance policy.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PlacementRebalanceConfig {
     pub enabled: bool,
     pub scan_interval_secs: u64,
@@ -235,6 +254,7 @@ impl PlacementRebalanceConfig {
 
 /// Bounded background convergence for temporarily degraded EC placement.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PlacementRepairConfig {
     pub enabled: bool,
     pub max_concurrency: usize,
@@ -263,6 +283,7 @@ impl PlacementRepairConfig {
 /// Cluster-wide reservation capacity divided deterministically among live
 /// ChunkDB instances. The sum of instance shares never exceeds either limit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ReservationConfig {
     pub max_blocks: u64,
     pub max_bytes: u64,
@@ -293,6 +314,7 @@ impl ReservationConfig {
 
 /// Background repair policy for strips marked unavailable by readers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RepairConfig {
     pub enabled: bool,
     /// Test/development escape hatch for clusters without a spare failure domain.
@@ -430,6 +452,81 @@ pub struct ServerConfig {
     /// Default: 10.
     #[serde(default = "default_keepalive_interval_secs")]
     pub keepalive_interval_secs: u32,
+    /// Seconds until the next attempt after a heartbeat that was not
+    /// written. Default: 1.
+    #[serde(default = "default_keepalive_retry_interval_secs")]
+    pub keepalive_retry_interval_secs: u32,
+    /// Seconds readers count this instance as live after a heartbeat;
+    /// written into its registration. Must exceed `keepalive_interval_secs +
+    /// keepalive_retry_interval_secs`, so that one heartbeat that was not
+    /// written is retried before the registration expires. To stay live
+    /// across a Group 0 election it must also cover the election time of
+    /// Group 0, five seconds with the default lease and election timeout;
+    /// that part depends on the KV servers and is not checked here.
+    /// Default: 20.
+    #[serde(default = "default_keepalive_ttl_secs")]
+    pub keepalive_ttl_secs: u32,
+    /// Tick of the `ChunkDB` domain monitor under dynamic service ownership,
+    /// in milliseconds. The monitor moves at most 64 hash slots a tick: the hash slots
+    /// of an owner that stopped move after its dead threshold plus one tick
+    /// for every 64 of them. Must not exceed `ownership_suspect_after_secs`.
+    /// Default: 1000.
+    #[serde(default = "default_ownership_monitor_tick_ms")]
+    pub ownership_monitor_tick_ms: u64,
+    /// Seconds without a heartbeat after which the domain monitor gives this
+    /// instance no further hash slots. Must exceed `keepalive_interval_secs +
+    /// keepalive_retry_interval_secs`. To keep a live instance from becoming
+    /// suspect across a Group 0 election it must also cover the election
+    /// time of Group 0, five seconds with the default lease and election
+    /// timeout; that part depends on the KV servers and is not checked here.
+    /// Every instance of a cluster uses the same value. Default: 20.
+    #[serde(default = "default_ownership_suspect_after_secs")]
+    pub ownership_suspect_after_secs: u32,
+    /// Seconds without a heartbeat after which the domain monitor moves the
+    /// hash slots of this instance to other instances. Must not be below
+    /// `ownership_suspect_after_secs`. Every instance of a cluster uses the
+    /// same value. Default: 30.
+    #[serde(default = "default_ownership_dead_after_secs")]
+    pub ownership_dead_after_secs: u32,
+}
+
+impl ServerConfig {
+    fn validate_timing(&self) -> Result<(), String> {
+        if self.keepalive_interval_secs != 0
+            && (self.keepalive_retry_interval_secs == 0
+                || u64::from(self.keepalive_ttl_secs)
+                    <= u64::from(self.keepalive_interval_secs)
+                        + u64::from(self.keepalive_retry_interval_secs))
+        {
+            return Err(
+                "server.keepalive_ttl_secs must exceed keepalive_interval_secs + a positive keepalive_retry_interval_secs"
+                    .into(),
+            );
+        }
+        if self.keepalive_interval_secs != 0
+            && u64::from(self.ownership_suspect_after_secs)
+                <= u64::from(self.keepalive_interval_secs) + u64::from(self.keepalive_retry_interval_secs)
+        {
+            return Err(
+                "server.ownership_suspect_after_secs must exceed keepalive_interval_secs + keepalive_retry_interval_secs"
+                    .into(),
+            );
+        }
+        if self.ownership_dead_after_secs < self.ownership_suspect_after_secs {
+            return Err(
+                "server.ownership_dead_after_secs must not be below ownership_suspect_after_secs".into(),
+            );
+        }
+        if self.ownership_monitor_tick_ms == 0
+            || self.ownership_monitor_tick_ms > u64::from(self.ownership_suspect_after_secs) * 1_000
+        {
+            return Err(
+                "server.ownership_monitor_tick_ms must be positive and within ownership_suspect_after_secs"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
 }
 
 const fn default_client_pool_size() -> usize {
@@ -446,6 +543,26 @@ const fn default_client_rpc_workers() -> u32 {
 
 fn default_keepalive_interval_secs() -> u32 {
     10
+}
+
+fn default_keepalive_retry_interval_secs() -> u32 {
+    1
+}
+
+fn default_keepalive_ttl_secs() -> u32 {
+    20
+}
+
+fn default_ownership_monitor_tick_ms() -> u64 {
+    1_000
+}
+
+fn default_ownership_suspect_after_secs() -> u32 {
+    20
+}
+
+fn default_ownership_dead_after_secs() -> u32 {
+    30
 }
 
 fn default_rpc_listen_addr() -> String {
@@ -465,26 +582,37 @@ impl Default for ServerConfig {
             diskdb_pool_size: default_client_pool_size(),
             diskdb_rpc_workers: default_client_rpc_workers(),
             keepalive_interval_secs: default_keepalive_interval_secs(),
+            keepalive_retry_interval_secs: default_keepalive_retry_interval_secs(),
+            keepalive_ttl_secs: default_keepalive_ttl_secs(),
+            ownership_monitor_tick_ms: default_ownership_monitor_tick_ms(),
+            ownership_suspect_after_secs: default_ownership_suspect_after_secs(),
+            ownership_dead_after_secs: default_ownership_dead_after_secs(),
         }
     }
 }
 
 /// Topology cache refresh configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TopologyConfig {
+    /// Seconds between two refreshes of the topology snapshot. A refresh is
+    /// also when the liveness of every `DiskIO` registration is sampled, so
+    /// the interval stays well inside the registration TTL of `DiskIO`.
+    /// Default: 1.
     pub refresh_interval_secs: u32,
 }
 
 impl Default for TopologyConfig {
     fn default() -> Self {
         Self {
-            refresh_interval_secs: 30,
+            refresh_interval_secs: 1,
         }
     }
 }
 
 /// Lifecycle lock + cache configuration (R100).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LifecycleConfig {
     /// Max entries in the chunk payload cache.
     pub cache_capacity: usize,
@@ -495,10 +623,31 @@ pub struct LifecycleConfig {
     /// Minimum lifetime of a retired strip layout before block reuse.
     #[serde(default = "default_layout_validity_ms")]
     pub layout_validity_ms: u64,
+    /// How long an Active chunk stays with a writer that has stopped
+    /// confirming. The finalizer takes the chunk this long after the last
+    /// renewal; a writer's mutation renews from four fifths of it and is
+    /// refused one clock skew and one fence margin before it runs out.
+    #[serde(default = "default_writer_liveness_ms")]
+    pub writer_liveness_ms: u64,
+    /// The oldest write this `ChunkDB` takes a `DiskIO` to still admit. The
+    /// finalizer waits it out after a writer's deadline, and blocks of a
+    /// retired layout stay allocated for it after the layout's validity. It
+    /// must not be less than the `max_write_request_age_ms` of any `DiskIO`
+    /// of the cluster; a larger value only seals and frees later.
+    #[serde(default = "default_max_write_request_age_ms")]
+    pub max_write_request_age_ms: u64,
 }
 
 const fn default_layout_validity_ms() -> u64 {
     30_000
+}
+
+const fn default_writer_liveness_ms() -> u64 {
+    crate::lifecycle::DEFAULT_WRITER_LIVENESS_MS
+}
+
+const fn default_max_write_request_age_ms() -> u64 {
+    crate::lifecycle::DEFAULT_WRITE_REQUEST_AGE_MS
 }
 
 impl Default for LifecycleConfig {
@@ -508,6 +657,8 @@ impl Default for LifecycleConfig {
             sweep_chunk_lock_interval_secs: 60,
             lock_hold_warn_threshold_ms: 1000,
             layout_validity_ms: default_layout_validity_ms(),
+            writer_liveness_ms: default_writer_liveness_ms(),
+            max_write_request_age_ms: default_max_write_request_age_ms(),
         }
     }
 }
@@ -522,6 +673,15 @@ impl LifecycleConfig {
         }
         if self.layout_validity_ms == 0 {
             return Err("lifecycle.layout_validity_ms must be > 0".into());
+        }
+        if self.writer_liveness_ms < crate::lifecycle::MIN_WRITER_LIVENESS_MS {
+            return Err(format!(
+                "lifecycle.writer_liveness_ms must be at least {}",
+                crate::lifecycle::MIN_WRITER_LIVENESS_MS
+            ));
+        }
+        if self.max_write_request_age_ms == 0 {
+            return Err("lifecycle.max_write_request_age_ms must be > 0".into());
         }
         Ok(())
     }

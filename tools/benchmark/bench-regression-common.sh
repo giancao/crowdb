@@ -14,8 +14,16 @@ REGRESSION_CONFIG="${REGRESSION_CONFIG:-$REGRESSION_LOG_ROOT/console.toml}"
 REGRESSION_CLI="${REGRESSION_CLI:-./target/release/crowdb-cli}"
 export REGRESSION_CLI
 
+# The services of a measurement run in containers of this node image; only the
+# fixture and the client are built and run on the host.
+export CROWDB_REGRESSION_IMAGE="${CROWDB_REGRESSION_IMAGE:-crowdb-node:dev}"
+
 regression_init() {
     mkdir -p "$REGRESSION_LOG_ROOT"
+    if ! docker image inspect "$CROWDB_REGRESSION_IMAGE" >/dev/null 2>&1; then
+        echo "ERROR: node image $CROWDB_REGRESSION_IMAGE is not loaded; build it with: pixi run oci-build" >&2
+        exit 2
+    fi
     if [ -z "${CROWDB_REGRESSION_FIXTURE_BIN:-}" ]; then
         pixi run cargo build --release -p crowdb-console-shared --example regression-fixture --features test-util
     fi

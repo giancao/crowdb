@@ -53,13 +53,6 @@ describe('InitializationProgress', () => {
     expect(screen.getByRole('status')).toHaveTextContent('Preparing selected nodes');
   });
 
-  it('keeps retry disabled in readonly mode', async () => {
-    observe.mockResolvedValue({ phase: 'failed', members: [1], error: 'failed' });
-    render(<InitializationProgress readonly />);
-    await act(async () => {});
-    expect(screen.getByRole('button', { name: 'Retry accepted initialization' })).toBeDisabled();
-  });
-
   it('offers recovery for a retained bootstrap even without a progress observation', async () => {
     observe.mockResolvedValue({ phase: 'idle' });
     vi.mocked(initCluster).mockResolvedValue({ phase: 'preparing' });

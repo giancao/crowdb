@@ -174,16 +174,12 @@ async fn non_voting_remote_accept_does_not_count_toward_quorum() {
     follower_store.join().await;
 }
 
-/// Unit-level coverage for the membership-epoch fence:
-/// a leader whose `membership_epoch`
-/// does not exactly match a voting remote's own epoch must have its
-/// Prepare/Accept rejected by that remote (not silently counted toward
-/// quorum, and not treated as a ballot conflict). The rejection triggers
-/// epoch convergence — the side with the lower epoch adopts the higher
-/// one — so the very next retry within the same `propose()` call reaches
-/// quorum normally, mirroring the self-healing behavior described in §6.3.
-#[tokio::test]
-async fn membership_epoch_mismatch_fences_prepare_and_accept_until_epochs_match() {
+/// A leader whose `membership_epoch` does not exactly match a voting
+/// remote's is not answered by it. The leader stops: it keeps its epoch and
+/// its voting set, and the remote keeps its own. Proposals go through once
+/// both are in the same epoch. `force_classic` runs Prepare first; otherwise
+/// the leader goes to Accept.
+async fn membership_epoch_mismatch_stops_the_proposer(force_classic: bool) {
     let _net = crate::common::net_lock::lock().await;
 
     // Real, running voting follower -- pinned at epoch 1 as if its own
@@ -198,44 +194,29 @@ async fn membership_epoch_mismatch_fences_prepare_and_accept_until_epochs_match(
         .listen_addr()
         .expect("follower store started")
         .to_string();
+    let follower = follower_store.get_group(1).expect("follower group");
     let voting_remote = PxRemoteReplica::new(2, follower_endpoint);
-    voting_remote.set_rpc_transport(Arc::new(PxRpcTransport::new()));
+    voting_remote.set_rpc_transport(Arc::new(PxRpcTransport::with_peer_discovery_for_tests()));
 
     let local = PxLocalReplica::new(1, PxLocalReplicaRole::Leader);
     let mut group = PxGroup::new(1, local);
-    // Force the Prepare phase to run too (not just Accept), so both
-    // fence sites in `group.rs` (`run_prepare_phase`/`run_accept_phase`)
-    // are exercised, not just the Phase-2-only leader fast path.
-    group.set_force_classic(true);
+    group.set_force_classic(force_classic);
     group.set_remote_replicas(vec![voting_remote]);
-
-    // Leader starts at epoch 0; the follower is already at epoch 1.
-    // The exact-match fence rejects the first Prepare/Accept, but the
-    // follower's response carries its higher epoch, which the leader
-    // adopts via `adopt_membership_epoch` — so the retry within the
-    // same `propose()` call converges and quorum is reached.
     assert_eq!(group.membership_epoch(), 0);
     assert_eq!(group.quorum(), 2);
 
-    match group
-        .propose(encode_put_payload(b"key", b"payload"), Some(1), Some(1))
-        .await
-    {
-        ProposeResult::Chosen { .. } => {}
-        other => panic!(
-            "expected Chosen after epoch convergence, got {other:?}; \
-             the fence should reject the first attempt but self-heal on retry"
-        ),
-    }
+    assert!(matches!(
+        group
+            .propose(encode_put_payload(b"key", b"payload"), Some(1), Some(1))
+            .await,
+        ProposeResult::NotLeader { .. }
+    ));
+    assert_eq!(group.membership_epoch(), 0, "the proposer keeps its epoch");
+    assert_eq!(follower.membership_epoch(), 1, "the voter keeps its epoch");
+    assert!(follower.local_replica().accepted_at(1).await.is_none());
 
-    // The leader's epoch must have converged upward to the follower's.
-    assert_eq!(
-        group.membership_epoch(),
-        1,
-        "leader should have adopted the follower's higher epoch"
-    );
-
-    // A second proposal at the now-matching epoch must succeed normally.
+    // Both in epoch 1: the same leader proposes again.
+    group.set_membership_epoch(1);
     match group
         .propose(encode_put_payload(b"key", b"payload2"), Some(1), Some(2))
         .await
@@ -246,6 +227,16 @@ async fn membership_epoch_mismatch_fences_prepare_and_accept_until_epochs_match(
 
     follower_store.stop();
     follower_store.join().await;
+}
+
+#[tokio::test]
+async fn membership_epoch_mismatch_stops_the_proposer_in_prepare() {
+    membership_epoch_mismatch_stops_the_proposer(true).await;
+}
+
+#[tokio::test]
+async fn membership_epoch_mismatch_stops_the_proposer_in_accept() {
+    membership_epoch_mismatch_stops_the_proposer(false).await;
 }
 
 #[tokio::test]

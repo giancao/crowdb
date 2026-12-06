@@ -86,16 +86,16 @@ async fn prepare(client: &DatasetClient) -> Result<String, Failure> {
                 .create_upload(&UploadRequest {
                     id: id.clone(),
                     length: u64::try_from(size)?,
-                    part_size: 1024 * 1024,
-                    md5: hex::encode(Md5::digest(&data)),
+                    part_size: 5 << 20,
+                    md5: Some(hex::encode(Md5::digest(&data))),
                 })
                 .await?;
-            for (part, offset) in (0..size).step_by(1024 * 1024).enumerate() {
+            for (part, offset) in (0..size).step_by(5 << 20).enumerate() {
                 client
                     .upload_part(
                         &id,
                         u32::try_from(part)?,
-                        data.slice(offset..size.min(offset + 1024 * 1024)),
+                        data.slice(offset..size.min(offset + (5 << 20))),
                     )
                     .await?;
             }

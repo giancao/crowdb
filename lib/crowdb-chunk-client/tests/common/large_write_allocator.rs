@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use crowdb_chunk_client::{ChunkAllocator, Result};
+use crowdb_chunk_client::{ChunkAllocator, IoError, Result};
 use crowdb_protocol::chunkdb::rpc::Strip as StripOneof;
 use crowdb_protocol::chunkdb::rpc::{
     AllocateChunkRequest, AllocateChunkResponse, AppendChunkRequest, AppendChunkResponse, Chunk, ChunkStrip,
@@ -32,6 +32,7 @@ pub(crate) struct TestChunkState {
     pub(crate) allocated_strip_counts: Vec<u32>,
     pub(crate) append_calls: usize,
     pub(crate) seal_calls: usize,
+    pub(crate) fail_seal: bool,
     pub(crate) delete_calls: usize,
 }
 
@@ -122,7 +123,7 @@ impl ChunkAllocator for TestChunkAllocator {
             capacity,
             sealed_length: 0,
             strips: vec![strip.clone()],
-            chunk_type: ChunkType::S3 as i32,
+            chunk_type: ChunkType::S3Dedicated as i32,
             writer_epoch: req.writer_epoch,
             acknowledged_cursor: 0,
             closed_strip_sequence: None,
@@ -131,11 +132,15 @@ impl ChunkAllocator for TestChunkAllocator {
             cleanup_intents: vec![],
             last_strip_replacement: None,
             owner_key: req.owner_key,
+            bitmap_unit_bytes: 0,
         };
 
         st.chunks
             .insert((chunk_id.high, chunk_id.low), (vec![strip], 0, false));
-        Ok(AllocateChunkResponse { chunk: Some(chunk) })
+        Ok(AllocateChunkResponse {
+            writer_lease_remaining_ms: req.writer_lease_ms,
+            chunk: Some(chunk),
+        })
     }
 
     async fn append_chunk(&self, req: AppendChunkRequest) -> Result<AppendChunkResponse> {
@@ -223,6 +228,9 @@ impl ChunkAllocator for TestChunkAllocator {
     async fn seal_chunk(&self, req: SealChunkRequest) -> Result<SealChunkResponse> {
         let mut st = self.state.lock().unwrap();
         st.seal_calls += 1;
+        if st.fail_seal {
+            return Err(IoError::WriteFailed("injected seal failure".into()));
+        }
         let chunk_id = req.chunk_id.unwrap_or_default();
         let entry = st
             .chunks

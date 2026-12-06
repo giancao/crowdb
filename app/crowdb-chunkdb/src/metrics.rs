@@ -20,6 +20,7 @@ pub enum RequestKind {
     ReserveStripGroup,
     MutateStripReservation,
     AdvanceChunkWrite,
+    RecordChunkValidLength,
     QueryChunk,
     SealChunk,
     DeleteChunk,
@@ -30,12 +31,13 @@ pub enum RequestKind {
 }
 
 impl RequestKind {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::AllocateChunk,
         Self::AppendChunk,
         Self::ReserveStripGroup,
         Self::MutateStripReservation,
         Self::AdvanceChunkWrite,
+        Self::RecordChunkValidLength,
         Self::QueryChunk,
         Self::SealChunk,
         Self::DeleteChunk,
@@ -52,6 +54,7 @@ impl RequestKind {
             Self::ReserveStripGroup => "reserve_strip_group",
             Self::MutateStripReservation => "mutate_strip_reservation",
             Self::AdvanceChunkWrite => "advance_chunk_write",
+            Self::RecordChunkValidLength => "record_chunk_valid_length",
             Self::QueryChunk => "query_chunk",
             Self::SealChunk => "seal_chunk",
             Self::DeleteChunk => "delete_chunk",
@@ -74,7 +77,7 @@ struct RequestMetric {
 
 /// Uniform completed-request count, inflight, and error metrics.
 pub struct RequestMetrics {
-    methods: [RequestMetric; 12],
+    methods: [RequestMetric; 13],
 }
 
 impl RequestMetrics {

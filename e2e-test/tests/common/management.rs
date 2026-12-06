@@ -5,10 +5,13 @@ use reqwest::{Client, Method};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
-pub(crate) fn addresses(count: usize) -> Vec<String> {
+pub(crate) fn fixture_addresses() -> Vec<String> {
     super::logging::init();
-    let addresses: Vec<String> =
-        serde_json::from_str(&std::env::var("CROWDB_E2E_RPC").expect("fixture IPs")).unwrap();
+    serde_json::from_str(&std::env::var("CROWDB_E2E_RPC").expect("fixture IPs")).unwrap()
+}
+
+pub(crate) fn addresses(count: usize) -> Vec<String> {
+    let addresses = fixture_addresses();
     assert_eq!(addresses.len(), count, "case needs its declared node profile");
     addresses
 }

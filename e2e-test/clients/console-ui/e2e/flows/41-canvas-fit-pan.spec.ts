@@ -2,27 +2,18 @@
 // Licensed under the Apache License, Version 2.0.
 // Baseline: fit 1.6s, collapse 4.9s, pan 1.0s, navigation 2.0s (2026-10-15)
 
-import { test, expect, consoleBaseURL } from '../fixtures/realBackend';
-import { createRack, createNode, deployNodeServer, stopNodeServer } from '../fixtures/localSetup';
+import { test, expect } from '../fixtures/realBackend';
+import { fixtureNode } from '../fixtures/localSetup';
 import { step } from '../fixtures/stepTimer';
 import { javascriptErrors } from '../fixtures/javascriptErrors';
 
-// One rack/node/server shared by every test in this file so the canvas
-// has content in Cluster and Capacity views (IDs reused from the former
-// 48-canvas-fit-pan spec so they stay unique).
-const apiBase = consoleBaseURL();
+// The fixture's rack, node and KV service give the canvas its content in
+// the Cluster and Capacity views.
+const rackId = 'R-1';
+const nodeId = `N-${fixtureNode}`;
+const serverId = `PKV-${fixtureNode}`;
 
 test.describe('canvas · fit + pan', () => {
-  test.beforeAll(async () => {
-    await step('canvas: create rack', () => createRack(apiBase, { id: 480, name: 'Rack 480' }));
-    await step('canvas: create node', () => createNode(apiBase, { id: 480, rack_id: 480 }));
-    await step('canvas: deploy server', () => deployNodeServer(apiBase, 480));
-  });
-
-  test.afterAll(async () => {
-    await step('canvas: stop server', () => stopNodeServer(apiBase, 480));
-  });
-
   test('Fit All is available in every view and autofit centers nodes on load', async ({ page }) => {
     const noErrors = javascriptErrors(page);
     // --- Fit All button visible/enabled in Cluster domain with content ---
@@ -41,7 +32,7 @@ test.describe('canvas · fit + pan', () => {
     await page.getByTestId('domain-kv').click();
     await expect(page.locator('.react-flow')).toBeHidden();
 
-    // Group 0 is not initialized: the KV panel must report unavailable.
+    // The KV view has no canvas; its tree keeps the datacenter root.
     await page.getByTestId('domain-kv').click();
     await expect(page.getByRole('treeitem').filter({ hasText: /^datacenter$/i })).toBeVisible({ timeout: 3_000 });
 
@@ -79,9 +70,9 @@ test.describe('canvas · fit + pan', () => {
 
   test('parent cards collapse children, retain nested state and keep context menus', async ({ page }) => {
     await step('canvas: goto collapse', () => page.goto('/'));
-    const rack = page.locator('.react-flow__node[data-id="R-480"]');
-    const node = page.locator('.react-flow__node[data-id="N-480"]');
-    const server = page.locator('.react-flow__node[data-id="PKV-480"]');
+    const rack = page.locator(`.react-flow__node[data-id="${rackId}"]`);
+    const node = page.locator(`.react-flow__node[data-id="${nodeId}"]`);
+    const server = page.locator(`.react-flow__node[data-id="${serverId}"]`);
     await expect(rack).toBeVisible();
     await expect(node).toBeVisible();
     await expect(server).toHaveCount(0);
@@ -89,22 +80,22 @@ test.describe('canvas · fit + pan', () => {
     await node.click({ position: { x: 5, y: 5 } });
     await expect(scope.getByRole('button', { name: 'Cluster', exact: true })).toHaveAttribute('aria-current', 'page');
     await expect(page.getByRole('complementary', { name: 'Entity inspector' })).toBeVisible();
-    await node.getByRole('button', { name: 'Open N-480', exact: true }).click();
-    await expect(scope.getByRole('button', { name: 'N-480', exact: true })).toHaveAttribute('aria-current', 'page');
+    await node.getByRole('button', { name: `Open ${nodeId}`, exact: true }).click();
+    await expect(scope.getByRole('button', { name: nodeId, exact: true })).toHaveAttribute('aria-current', 'page');
     await page.getByRole('button', { name: 'Close inspector', exact: true }).click();
-    await expect(scope.getByRole('button', { name: 'N-480', exact: true })).toHaveAttribute('aria-current', 'page');
+    await expect(scope.getByRole('button', { name: nodeId, exact: true })).toHaveAttribute('aria-current', 'page');
     await page.getByTestId('fit-all-btn').click();
     await expect(server).toHaveCount(0);
-    await node.getByRole('button', { name: 'Expand N-480 children', exact: true }).click();
+    await node.getByRole('button', { name: `Expand ${nodeId} children`, exact: true }).click();
     await expect(server).toBeVisible();
-    await node.getByRole('button', { name: 'Collapse N-480 children', exact: true }).click();
+    await node.getByRole('button', { name: `Collapse ${nodeId} children`, exact: true }).click();
     await expect(server).toHaveCount(0);
-    await rack.getByRole('button', { name: 'Collapse R-480 children', exact: true }).click();
+    await rack.getByRole('button', { name: `Collapse ${rackId} children`, exact: true }).click();
     await expect(node).toHaveCount(0);
     await page.locator('header').getByRole('button', { name: 'Refresh', exact: true }).click();
     await expect(page.locator('header').getByRole('button', { name: 'Refresh', exact: true })).toBeEnabled();
     await expect(node).toHaveCount(0);
-    await rack.getByRole('button', { name: 'Expand R-480 children', exact: true }).click();
+    await rack.getByRole('button', { name: `Expand ${rackId} children`, exact: true }).click();
     await expect(node).toBeVisible();
     await expect(server).toHaveCount(0);
     await page.getByTestId('domain-kv').click();
@@ -116,7 +107,7 @@ test.describe('canvas · fit + pan', () => {
     await expect(page.getByRole('menu')).toBeVisible();
     await expect(server).toHaveCount(0);
     await page.keyboard.press('Escape');
-    await node.getByRole('button', { name: 'Expand N-480 children', exact: true }).click();
+    await node.getByRole('button', { name: `Expand ${nodeId} children`, exact: true }).click();
     await expect(server).toBeVisible();
   });
 
@@ -178,7 +169,7 @@ test.describe('canvas · fit + pan', () => {
     const pannedTransform = await viewport.evaluate((el) => (el as HTMLElement).style.transform);
     expect(pannedTransform).not.toEqual(fittedTransform);
 
-    // Switch to KV view, whose authority has not been initialized.
+    // Switch to the KV view, which has no canvas.
     await page.getByTestId('domain-kv').click();
     await expect(page.getByRole('treeitem').filter({ hasText: /^datacenter$/i })).toBeVisible({ timeout: 3_000 });
 

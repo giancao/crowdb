@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use crowdb_common::config::{load_from_file, to_toml, watch, BaseConfig};
+use crowdb_common::config::{load_from_file, load_with_unknown_keys, to_toml, watch, BaseConfig};
 use crowdb_test_harness::test_dirs::tempdir_in_test_data;
 use serde::{Deserialize, Serialize};
 
@@ -47,6 +47,24 @@ fn load_from_file_valid() {
     assert_eq!(config.interval_secs, 10);
     assert_eq!(config.label, "test");
     assert_eq!(config.runtime_root, PathBuf::from("default-root"));
+}
+
+#[test]
+fn a_key_the_config_does_not_define_is_named_and_does_not_fail_the_load() {
+    let dir = tempdir_in_test_data("config-test");
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        "interval_secs = 10\nlable = \"misspelled\"\nruntime_root = \"/elsewhere\"\n[extra]\nvalue = 1\n",
+    )
+    .unwrap();
+    let (config, mut unknown) = load_with_unknown_keys::<MockConfig>(&path).unwrap();
+    unknown.sort();
+    assert_eq!(unknown, ["extra", "lable", "runtime_root"]);
+    assert_eq!(config.interval_secs, 10);
+    assert_eq!(config.label, "");
+    assert_eq!(config.runtime_root, PathBuf::from("default-root"));
+    assert_eq!(load_from_file::<MockConfig>(&path).unwrap(), config);
 }
 
 #[test]

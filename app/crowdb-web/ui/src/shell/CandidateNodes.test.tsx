@@ -30,7 +30,7 @@ beforeEach(() => {
 afterEach(() => { vi.useRealTimers(); vi.resetAllMocks(); });
 
 function renderCandidates() {
-  return render(<DomainProvider><SelectionProvider><CandidateProvider active><div className="crowdb-console">
+  return render(<DomainProvider><SelectionProvider><CandidateProvider><div className="crowdb-console">
     <aside aria-label="Candidate sidebar"><CandidateNodes racks={[{ id: 1, name: 'Default', nodes: [] }]} deployment={{ phase: 'active', available: true }} /></aside>
     <CandidateProperties id="fresh" />
   </div></CandidateProvider></SelectionProvider></DomainProvider>);

@@ -114,7 +114,7 @@ pub(super) async fn add_store(
         ));
     }
 
-    // Port priority: explicit request > port pool (--ports) > persisted
+    // Port priority: explicit request > port pool (node.rpc_ports) > persisted
     // config file > OS-assigned (0). Delegated to `resolve_store_port` so
     // `/system/init` and `POST /stores` stay consistent.
     let port = super::resolve_store_port(&state, req.port, req.store_id).await;
@@ -259,6 +259,18 @@ pub(super) async fn remove_store_files(
     state: &RegistryArc,
     sid: u64,
 ) -> Result<(), super::system_bootstrap::ManagementError> {
+    // The store's entry goes first, as a group's does in `remove_group`: a
+    // crash after it leaves directories without entries, which the next
+    // restore deletes.
+    let node_config_store =
+        crowdb_paxos_kv::cluster::node_config::NodeConfigStore::new(&state.config.config_root);
+    node_config_store.remove_store(sid).await.map_err(|error| {
+        err_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to update node config: {error}"),
+        )
+    })?;
+
     let engine_store_dir = state.config.data_root.join(format!("store{sid}"));
     if let Err(e) = tokio::fs::remove_dir_all(&engine_store_dir).await {
         if e.kind() != std::io::ErrorKind::NotFound {
@@ -269,9 +281,20 @@ pub(super) async fn remove_store_files(
         }
     }
 
-    // Delete the WAL store dir (cascades all group subdirs).
+    // Delete the WAL store dir (cascades all group subdirs). It goes last:
+    // a journal directory is what a restore finds a leftover by.
     let wal_store_dir = crate::recovery::startup::store_wal_root(&state.config.wal_root, sid);
-    if let Err(e) = state.wal_backend.remove_dir_all(&wal_store_dir).await {
+    let removed = if let crowdb_paxos_kv::wal::IoBackend::LocalHost(host) = state.wal_backend.as_ref() {
+        host.groups().and_then(|groups| {
+            groups
+                .into_iter()
+                .filter(|(s, _)| *s == sid)
+                .try_for_each(|(_, g)| host.remove_group(sid, g))
+        })
+    } else {
+        state.wal_backend.remove_dir_all(&wal_store_dir).await
+    };
+    if let Err(e) = removed {
         if e.kind() != std::io::ErrorKind::NotFound {
             return Err(err_json(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -279,14 +302,5 @@ pub(super) async fn remove_store_files(
             ));
         }
     }
-
-    // Update node-config.json so the store does not resurrect on restart.
-    let node_config_store =
-        crowdb_paxos_kv::cluster::node_config::NodeConfigStore::new(&state.config.config_root);
-    node_config_store.remove_store(sid).await.map_err(|error| {
-        err_json(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to update node config: {error}"),
-        )
-    })
+    Ok(())
 }

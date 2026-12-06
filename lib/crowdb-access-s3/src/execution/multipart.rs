@@ -61,7 +61,7 @@ impl S3Executor {
             content_type: metadata.content_type,
             attributes: metadata.user_metadata.encode().map_err(MultipartFailure::S3)?,
             max_parts: 10_000,
-            max_part_bytes: 5 << 30,
+            max_part_bytes: crowdb_access_multipart::MAX_PART_BYTES,
             max_object_bytes: 5 << 40,
             max_staged_bytes: 10_000 * (5 << 30),
             part_count: 0,

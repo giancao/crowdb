@@ -46,6 +46,7 @@ class CliClient:
             str(self.bundle / "crowdb-cli"), "--management-endpoint", endpoint, *arguments]
         result = subprocess.run(command, env=self.environment(),
                                 capture_output=True, text=True, timeout=210)
+        self.last_stderr = result.stderr
         output = result.stdout + result.stderr
         (self.artifacts / f"client-cli-{self.phase_number}.log").write_text(redact(output))
         (self.artifacts / f"client-cli-{self.phase_number}.json").write_text(json.dumps({

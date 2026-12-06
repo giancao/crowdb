@@ -72,7 +72,7 @@ test.describe('cluster · node inspect & cross-jump', () => {
       // store 266, then group 2660 / replica 26600 on n26a, then a peer on n26b.
       await createStore(baseURL!, 266, [1]);
       await addGroup(baseURL!, 266, 2660, 26600, [1]);
-      await addReplica(baseURL!, 266, 2660, 2, 26601);
+      await addReplica(baseURL!, 266, 2660, 2);
     });
 
     const api = await apiContext(baseURL!);

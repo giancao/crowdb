@@ -50,8 +50,8 @@ async fn import(client: &v2::ControlClient) -> Result<(v2::OpaqueId, v2::OpaqueI
     let upload = v2::CreateUpload {
         id: v2::OpaqueId::random(),
         length: 4.into(),
-        part_size: 2,
-        md5: "8d777f385d3dfec8815d20f7496026dc".into(),
+        part_size: 4,
+        md5: Some("8d777f385d3dfec8815d20f7496026dc".into()),
     };
     // A remote source adapter supplies a replayable reader and trusted length/digest.
     client.upload_reader(&mut &b"data"[..], &upload).await?;
@@ -76,7 +76,7 @@ async fn import(client: &v2::ControlClient) -> Result<(v2::OpaqueId, v2::OpaqueI
                 value: v2::SnapshotValue::Upload {
                     id: upload.id.clone(),
                     length: upload.length,
-                    md5: upload.md5.clone(),
+                    md5: upload.md5.clone().unwrap(),
                 },
             }],
         }],

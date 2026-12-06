@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
-#include "backend/chunk/chunk_collector.h"
 #include "c_api_maintenance_internal.h"
+#include "page_store/chunk/chunk_collector.h"
 
 namespace crowdb::tree::c_api_detail
 {
@@ -12,6 +12,7 @@ void store_report(ct_future_impl &result, const detail::ChunkCollectionProgress 
                                                        .version                = 1,
                                                        .terminal_status        = static_cast<int32_t>(terminal.code()),
                                                        .more                   = report.more ? 1U : 0U,
+                                                       .roots_retired          = report.roots_retired,
                                                        .candidates_examined    = report.candidates_examined,
                                                        .reference_windows      = report.reference_windows,
                                                        .stages_examined        = report.stages_examined,

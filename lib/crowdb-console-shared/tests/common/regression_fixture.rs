@@ -1,7 +1,8 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! Explicit test-owned native environment for regression measurement scripts.
+//! The test-owned environment of the regression measurement scripts: services in
+//! containers of the node image, with the Group 0 preparation they need.
 
 mod regression;
 

@@ -7,8 +7,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use crowdb_chunk_stream::memory::MemoryStreamStore;
 use crowdb_chunk_stream::{
-    ChunkStream, CursorAdvance, ReadHint, StreamChunkStore, StreamConfig, StreamError, StreamMetadataStore,
-    StreamName, StreamRecord, StreamRecordState, StreamRegistry,
+    ChunkStream, ReadHint, StreamChunkStore, StreamConfig, StreamError, StreamMetadataStore, StreamName,
+    StreamRecord, StreamRecordState, StreamRegistry,
 };
 
 fn stream_record(name: StreamName) -> StreamRecord {
@@ -58,7 +58,6 @@ async fn first_append_has_no_timer_and_publishes_only_chunk_attachment() {
 
     assert_eq!((range.begin, range.end), (0, 4));
     assert_eq!(store.chunk_write_count(), 1);
-    assert_eq!(store.cursor_advance_count(), 0);
     assert_eq!(store.metadata_publish_count(), 1);
     assert_eq!(stream.read_at(0, 4).await.unwrap(), Bytes::from_static(b"abcd"));
 }
@@ -68,7 +67,6 @@ async fn idle_active_chunk_renews_liveness_without_advancing_cursor() {
     let store = Arc::new(MemoryStreamStore::new(64));
     let stream = create_stream(&store, 64, StreamConfig::default()).await;
     stream.append(&[Bytes::from_static(b"idle")]).await.unwrap();
-    assert_eq!(store.cursor_advance_count(), 0);
     tokio::time::advance(Duration::from_secs(12 * 60)).await;
     tokio::task::yield_now().await;
     assert_eq!(
@@ -76,7 +74,6 @@ async fn idle_active_chunk_renews_liveness_without_advancing_cursor() {
         2,
         "active and candidate chunks renew independently"
     );
-    assert_eq!(store.cursor_advance_count(), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -267,7 +264,6 @@ async fn queued_requests_aggregate_after_an_inflight_batch() {
         vec![(1, 2), (2, 3), (3, 4)]
     );
     assert_eq!(store.chunk_write_count(), 3);
-    assert_eq!(store.cursor_advance_count(), 0);
     assert_eq!(stream.read_at(0, 4).await.unwrap(), Bytes::from_static(b"abcd"));
 }
 
@@ -355,24 +351,18 @@ async fn cross_chunk_read_runs_with_bounded_concurrency_and_ordered_output() {
 }
 
 #[tokio::test]
-async fn ambiguous_checkpoint_is_resolved_without_resubmitting_append() {
+async fn checkpoint_preserves_mirror_writes_across_metadata_retry() {
     let committed_store = Arc::new(MemoryStreamStore::new(32));
-    committed_store
-        .queue_cursor_outcome(CursorAdvance::Ambiguous, true)
-        .await;
     let committed = create_stream(&committed_store, 32, StreamConfig::default()).await;
     assert_eq!(
         committed.append(&[Bytes::from_static(b"yes")]).await.unwrap().end,
         3
     );
-    assert_eq!(committed_store.cursor_advance_count(), 0);
-    committed.checkpoint().await.unwrap();
+    committed_store.fail_next_publish();
+    assert_eq!(committed.checkpoint().await.unwrap(), 3);
     assert_eq!(committed_store.chunk_write_count(), 1);
 
     let absent_store = Arc::new(MemoryStreamStore::new(31));
-    absent_store
-        .queue_cursor_outcome(CursorAdvance::Ambiguous, false)
-        .await;
     let absent = create_stream(&absent_store, 31, StreamConfig::default()).await;
     assert_eq!(absent.append(&[Bytes::from_static(b"no")]).await.unwrap().end, 2);
     assert_eq!(absent.tail(), 2);
@@ -384,7 +374,6 @@ async fn ambiguous_checkpoint_is_resolved_without_resubmitting_append() {
             .begin,
         2
     );
-    assert_eq!(absent_store.cursor_advance_count(), 0);
     absent.checkpoint().await.unwrap();
     assert_eq!(absent_store.chunk_write_count(), 2);
 }
@@ -447,7 +436,11 @@ async fn trim_hides_prefix_before_reclaiming_complete_chunks() {
     let first = stream.append(&[Bytes::from_static(b"abcd")]).await.unwrap();
     stream.append(&[Bytes::from_static(b"ef")]).await.unwrap();
 
-    assert_eq!(stream.trim_prefix(4).await.unwrap(), 51);
+    assert_eq!(
+        stream.trim_prefix(4).await.unwrap(),
+        4 + (crowdb_protocol::frame::FRAME_EXTENDED_HEADER_BYTES + crowdb_protocol::frame::FRAME_FOOTER_BYTES)
+            as u64
+    );
     assert!(store.is_released(first.chunk_id.unwrap()).await);
     assert!(matches!(
         stream.read_at(0, 1).await,
@@ -644,7 +637,11 @@ async fn higher_epoch_reopens_same_bytes_and_fences_old_writer() {
         .await
         .unwrap();
     assert_eq!(new.tail(), 3);
-    assert!(store.durable_cursor(old_chunk, 10).await.unwrap().sealed);
+    // The new writer does not seal the chunk its predecessor left: it only
+    // records how far the data in it is valid.
+    let left = store.durable_cursor(old_chunk, 10).await.unwrap();
+    assert!(!left.sealed);
+    assert!(left.offset > 0);
     assert_eq!(
         old.append(&[Bytes::from_static(b"stale")]).await,
         Err(StreamError::StaleWriter)

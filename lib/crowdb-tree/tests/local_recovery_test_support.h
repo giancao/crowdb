@@ -2,6 +2,7 @@
 // Licensed under the Apache License, Version 2.0.
 #pragma once
 
+#include "common/test_metadata_frame.h"
 #include "local_checkpoint_test_support.h"
 #include "snapshot/local_recovery.h"
 
@@ -83,12 +84,18 @@ struct TestRecovery
     LoadCredits                                       credits;
     std::shared_ptr<TestRecoveryStore>                store = std::make_shared<TestRecoveryStore>();
     std::shared_ptr<LocalRecoveryOperation>           operation;
-    snapshot::CommitAnchor                            anchor;
+    snapshot::RootRecord                              root;
     std::map<uint64_t, std::pair<uint64_t, uint64_t>> locations;
 
-    TestRecovery()
+    explicit TestRecovery(RootRetentionPolicy retention = {}) : original(retention)
     {
         store->device = original.store->device;
+    }
+
+    // Stores the modified `root` back into the committed catalog.
+    void write_root()
+    {
+        ASSERT_TRUE(test_metadata::rewrite_root(*store->device, 4096, root).ok());
     }
 
     void checkpoint(std::string value = "v")
@@ -98,10 +105,10 @@ struct TestRecovery
         original.run(&done);
         ASSERT_EQ(done.values.load(), 1U) << done.status.to_string();
         const auto image = original.operation->result().checkpoint;
-        anchor           = image->anchor;
+        root             = image->root;
         locations.clear();
         for (const auto &[pid, frame] : image->pages->frames) {
-            locations.emplace(pid, std::pair(frame.backing->address, frame.backing->length));
+            locations.emplace(pid, std::pair(frame.page_block->address, frame.page_block->length));
         }
     }
 
@@ -114,7 +121,7 @@ struct TestRecovery
         original.registry.reset();
         original.source.ledger.reset();
         return LocalRecoveryOperation::create(store, original.source.runtime, original.source.lane,
-                                              {.backend_id = 9, .generation = 2, .file_size = store->device->size()},
+                                              {.page_store_id = 9, .generation = 2, .file_size = store->device->size()},
                                               limits, credits.credits, &operation);
     }
 

@@ -28,7 +28,7 @@ interface S3Query {
   selected: ObjectRow | null; upload: { key: string; id: string; marker?: string } | null;
 }
 const BUCKET_PAGE = 20;
-export function S3View({ active, readonly, onChunk }: { active: boolean; readonly: boolean; onChunk: (id: string) => void }) {
+export function S3View({ active, onChunk }: { active: boolean; onChunk: (id: string) => void }) {
   const { log } = useActivity();
   const { checkpoint } = useDomain();
   const restoreQuery = useRef<(query: S3Query) => void>(() => {});
@@ -165,7 +165,7 @@ export function S3View({ active, readonly, onChunk }: { active: boolean; readonl
   const tree: TreeNode[] = [{ id: 's3-root', type: 'S3', label: 'S3', selected: !bucket, icon: <Database className="tw-h-4 tw-w-4 tw-text-muted" />, children: treeNames.map(name => ({ id: name, type: 'S3', label: name, selected: name === bucket, icon: <Folder className="tw-h-4 tw-w-4 tw-text-muted" /> })) }];
   const scope = selected ? 'Object' : bucket ? 'Bucket' : 'S3';
   const paging = <nav aria-label="Bucket pages" className="tw-flex tw-gap-2"><button className={buttonClass} disabled={busy || !bucketPrevious.length} onClick={() => { checkpoint(); const trail = bucketPrevious.slice(0, -1); void run(async () => { await listBuckets(bucketPrevious.at(-1), bucketListedPrefix); setBucketPrevious(trail); }, 'Previous buckets'); }}>Previous buckets</button><button className={buttonClass} disabled={busy || !bucketNext} onClick={() => { checkpoint(); const trail = [...bucketPrevious, bucketCursor]; void run(async () => { await listBuckets(bucketNext!, bucketListedPrefix); setBucketPrevious(trail); }, 'Next buckets'); }}>Next buckets</button></nav>;
-  const resourceMenu = useS3Menu(readonly, connected, async (target, action) => {
+  const resourceMenu = useS3Menu(connected, async (target, action) => {
     if (action === 'abort') { await listUploads(undefined, target.bucket); return; }
     if (action === 'create' || action === 'delete-bucket') { if (target.bucket === bucket) root(); await listBuckets(undefined, bucketListedPrefix); }
     else if (target.bucket === bucket) {

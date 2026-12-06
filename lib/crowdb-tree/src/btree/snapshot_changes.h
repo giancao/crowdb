@@ -43,16 +43,15 @@ class SnapshotChangeEffects
     return SnapshotChangeEffects(left) | SnapshotChangeEffects(right);
 }
 
-// Compact logical identities never own a PublishedPage, source or value buffer.
+// Compact logical identities never own a PageEntry, source or value buffer.
 struct SnapshotPageIdentity
 {
     PageKeyRange range{};
-    uint64_t     content       = 0;
-    uint64_t     route         = 0;
-    uint64_t     revision      = 0;
-    uint64_t     right_sibling = UINT64_MAX;
-    uint32_t     level         = 0;
-    bool         present       = false;
+    uint64_t     content  = 0;
+    uint64_t     route    = 0;
+    uint64_t     revision = 0;
+    uint32_t     level    = 0;
+    bool         present  = false;
 };
 
 struct SnapshotPageChange
@@ -75,7 +74,7 @@ class SnapshotChanges
     using Owner = std::shared_ptr<const Node>;
 
   public:
-    static constexpr uint64_t                  kPageLimit = uint64_t{1} << 30;
+    static constexpr uint64_t                  kPageLimit = kInvalidPageId;
     [[nodiscard]] SnapshotChanges              replace(SnapshotPageChange                       change,
                                                        const std::shared_ptr<AllocationBudget> &metadata = {}) const;
     [[nodiscard]] const SnapshotPageChange    *get(uint64_t pid) const noexcept;

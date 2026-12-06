@@ -235,7 +235,6 @@ pub(super) async fn rotate_externally_sealed_active(state: &mut WorkerState) -> 
     }
 
     let tail = state.tail_view.load(Ordering::Acquire);
-    state.checkpoint = None;
     state.progress.active = None;
     state.progress.logical_tail = tail;
     let mut successor = successor::take(state).await?;
@@ -308,7 +307,6 @@ async fn process_close(state: &mut WorkerState) -> Result<()> {
         let tail = state.tail_view.load(Ordering::Acquire);
         state.progress.logical_tail = tail;
     }
-    state.checkpoint = None;
     state.progress.closed = true;
     publish_state(state).await?;
     if let Some(authority) = &state.authority {

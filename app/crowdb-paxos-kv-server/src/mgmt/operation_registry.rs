@@ -195,6 +195,7 @@ fn now_ms() -> u64 {
 pub struct AppState {
     pub(crate) registry: Arc<crate::store_registry::PaxosKvStoreRegistry>,
     pub(crate) operations: Arc<OperationRegistry>,
+    pub(crate) authority: Arc<crowdb_paxos_kv_client::PaxosKvClient>,
 }
 
 impl std::ops::Deref for AppState {
@@ -207,8 +208,21 @@ impl std::ops::Deref for AppState {
 impl AppState {
     #[must_use]
     pub fn new(registry: Arc<crate::store_registry::PaxosKvStoreRegistry>) -> Self {
+        let seeds = registry.config.node.group0_management_seeds.clone();
+        let client =
+            crowdb_paxos_kv_client::PaxosKvClient::new(crowdb_paxos_kv_client::ClientConfig::new(seeds));
+        Self::with_authority(registry, Arc::new(client))
+    }
+
+    /// Use the node's Group 0 client for conditional topology mutations.
+    #[must_use]
+    pub fn with_authority(
+        registry: Arc<crate::store_registry::PaxosKvStoreRegistry>,
+        authority: Arc<crowdb_paxos_kv_client::PaxosKvClient>,
+    ) -> Self {
         Self {
             registry,
+            authority,
             operations: Arc::new(OperationRegistry::new()),
         }
     }
@@ -230,6 +244,9 @@ impl AppState {
         registry: Arc<crate::store_registry::PaxosKvStoreRegistry>,
         operations: Arc<OperationRegistry>,
     ) -> Self {
-        Self { registry, operations }
+        Self {
+            operations,
+            ..Self::new(registry)
+        }
     }
 }

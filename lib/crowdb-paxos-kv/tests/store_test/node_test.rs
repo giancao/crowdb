@@ -133,7 +133,7 @@ async fn classic_prepare_and_accept_track_state() {
     let accepted = node.accepted_at(5).await.expect("accepted entry present");
     assert_eq!(accepted.payload, entry.payload);
     let promised = node.promised_at(5).await.expect("promised ballot present");
-    assert_eq!(promised.round, ballot.round);
+    assert_eq!(promised.ballot.round, ballot.round);
     assert!(node.is_leader());
 }
 

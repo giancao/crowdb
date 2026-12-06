@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use crowdb_paxos_kv::cluster::{PxLocalReplica, PxLocalReplicaRole};
-use crowdb_paxos_kv::paxos::roles::{PxBallot, PxLogEntry};
+use crowdb_paxos_kv::paxos::roles::{PxBallot, PxLogEntry, PxProposalNumber};
 use crowdb_paxos_kv::wal::record::{RecordType, WALRecord};
 use crowdb_paxos_kv::wal::replay::replay_group;
 use crowdb_paxos_kv::wal::{IoBackend, MemBlockDevice, WalConfig, WalEngine};
@@ -67,11 +67,12 @@ async fn compaction_preserves_accepted_value_below_an_independent_higher_promise
         .await
         .unwrap();
     assert_eq!(replica.accepted_at(1).await, highest.to_log_entry());
-    assert_eq!(replica.promised_at(1).await, Some(PxBallot::new(20, 7)));
     assert_eq!(
-        replica.learner.engine_get(b"k").await,
-        Some((1, b"highest".to_vec()))
+        replica.promised_at(1).await,
+        Some(PxProposalNumber::new(20, PxBallot::new(20, 7)))
     );
+    // Accepted is not chosen: the restore applies nothing.
+    assert!(replica.learner.engine_get(b"k").await.is_none());
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -113,4 +114,46 @@ async fn equal_ballot_compaction_keeps_the_last_verified_accept() {
     wal.seal_all().await.unwrap();
     let replay = replay_group(&backend, &config.wal_disks, 1).await.unwrap();
     assert_eq!(replay.records, vec![latest]);
+}
+
+/// The slot holds an accept of term 1 under ballot `(9, 7)` and an accept of
+/// term 2 under ballot `(0, 7)`: an acceptor takes the later term's proposal
+/// without a Prepare. Replay restores the later term's value and promise in
+/// whichever order the records are read.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn compaction_orders_proposals_by_term_before_ballot() {
+    for later_term_first in [false, true] {
+        let (backend, config, wal) = fixture().await;
+        let earlier = accepted(9, 1, b"earlier-term");
+        let later = accepted(0, 2, b"later-term");
+        let mut records = vec![
+            earlier,
+            WALRecord::from_promised(1, 1, 1, PxBallot::new(9, 7)),
+            later.clone(),
+        ];
+        if later_term_first {
+            records.reverse();
+        }
+        for record in &records {
+            wal.append(record).await.unwrap();
+        }
+        wal.seal_all().await.unwrap();
+        let replay = replay_group(&backend, &config.wal_disks, 1).await.unwrap();
+        assert_eq!(
+            replay
+                .records
+                .iter()
+                .filter(|record| record.record_type == RecordType::Accepted)
+                .collect::<Vec<_>>(),
+            [&later]
+        );
+        let replica = PxLocalReplica::restore_from_replay(7, PxLocalReplicaRole::Follower, &replay)
+            .await
+            .unwrap();
+        assert_eq!(replica.accepted_at(1).await, later.to_log_entry());
+        assert_eq!(
+            replica.promised_at(1).await,
+            Some(PxProposalNumber::new(2, PxBallot::new(0, 7)))
+        );
+    }
 }

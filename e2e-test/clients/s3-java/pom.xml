@@ -10,6 +10,15 @@
     <dependency><groupId>software.amazon.awssdk</groupId><artifactId>url-connection-client</artifactId><version>${aws.version}</version></dependency>
     <dependency><groupId>org.slf4j</groupId><artifactId>slf4j-nop</artifactId><version>2.0.17</version></dependency>
   </dependencies>
+  <profiles>
+    <profile>
+      <id>github-actions-central</id>
+      <activation><property><name>env.GITHUB_ACTIONS</name><value>true</value></property></activation>
+      <properties><central.url>https://maven-central.storage-download.googleapis.com/maven2/</central.url></properties>
+      <repositories><repository><id>central</id><url>${central.url}</url></repository></repositories>
+      <pluginRepositories><pluginRepository><id>central</id><url>${central.url}</url></pluginRepository></pluginRepositories>
+    </profile>
+  </profiles>
   <build><plugins>
     <plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-compiler-plugin</artifactId><version>3.14.0</version></plugin>
     <plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-dependency-plugin</artifactId><version>3.8.1</version></plugin>

@@ -16,6 +16,23 @@ impl HttpClient {
         mode: (bool, bool),
         query: &[(&str, &str)],
     ) -> Result<reqwest::Response, Error> {
+        self.headers_with(method, path, content_type, mode, query, None, || {
+            Ok(body.clone().into())
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn headers_with(
+        &self,
+        method: &str,
+        path: &[&str],
+        content_type: &str,
+        mode: (bool, bool),
+        query: &[(&str, &str)],
+        length: Option<u64>,
+        mut body: impl FnMut() -> Result<reqwest::Body, Error>,
+    ) -> Result<reqwest::Response, Error> {
         let (retry, streaming) = mode;
         let url = self.request_url(path, query)?;
         let method = Method::from_bytes(method.as_bytes()).map_err(|_| Error::Invalid("method".into()))?;
@@ -37,12 +54,15 @@ impl HttpClient {
                 .inner
                 .request(method.clone(), url.clone())
                 .header("content-type", content_type)
-                .body(body.clone())
+                .body(body()?)
                 .timeout(if streaming {
                     remaining
                 } else {
                     self.config.request_timeout.min(remaining)
                 });
+            if let Some(length) = length {
+                request = request.header(reqwest::header::CONTENT_LENGTH, length);
+            }
             if let Some(token) = self
                 .credentials
                 .bearer()

@@ -144,7 +144,7 @@ def provision(media, data, node, cluster, request, wait):
     request("/api/stores", {"store_id": 41, "nodes": [node]})
     request("/api/stores/41/groups", {"group_id": 1, "replica_id": 41, "nodes": [node]})
     request(f"/api/nodes/{node}/disk-groups", {"id": 1, "name": "Supplied media", "store_id": 41, "group_id": 1})
-    request(f"/api/nodes/{node}/diskdb/deploy", {"rpc_port": 7100, "keepalive_interval_secs": 1})
+    request(f"/api/nodes/{node}/diskdb/deploy", {"rpc_port": 7100})
     inventory = request(f"/api/nodes/{node}/disk-inventory")
     operations = []
     for name in ("supplied-file.img", "supplied-loop", "supplied-nonblank.img"):

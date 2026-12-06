@@ -5,7 +5,7 @@ use super::responses::build_error_response;
 use super::{
     build_accepted_response, px_error_to_ret_code, record_group_context, spawn_request, warn, Arc, Buffer,
     FBAcceptRequest, FBKvRetCode, FBMsgType, PxAcceptReply, PxBallot, PxLocalReplica, PxLogEntry,
-    PxRpcService, ReplicaHandler, ServerRequest,
+    PxRpcService, Refusal, ReplicaHandler, ServerRequest,
 };
 use bytes::Bytes;
 
@@ -54,7 +54,6 @@ impl PxRpcService {
             let responder_epoch = group.membership_epoch();
 
             if membership_epoch != responder_epoch {
-                let converged_epoch = group.adopt_membership_epoch(membership_epoch);
                 warn!(
                     group_id,
                     slot,
@@ -62,8 +61,7 @@ impl PxRpcService {
                     leader_id,
                     proposer_epoch = membership_epoch,
                     responder_epoch,
-                    converged_epoch,
-                    "accept rejected by membership-epoch fence; adopting higher epoch from proposer"
+                    "accept rejected by membership-epoch fence"
                 );
                 let term = group.local_replica().current_term_snapshot();
                 let ctrl = build_accepted_response(
@@ -79,9 +77,8 @@ impl PxRpcService {
                     0,
                     0,
                     term,
-                    false,
                     responder_epoch,
-                    true,
+                    Refusal::EpochMismatch,
                 );
                 reply(req, ctrl);
                 return;
@@ -102,8 +99,13 @@ impl PxRpcService {
             };
             let replica = group.local_replica();
             let result = <PxLocalReplica as ReplicaHandler>::on_accept(replica, &entry, group_id).await;
-            let (rejected, rejected_round, rejected_leader_id, term_stale, reply_term) = match result {
-                Ok(PxAcceptReply::Accepted { .. }) => (false, 0, 0, false, replica.current_term_snapshot()),
+            let (rejected, rejected_round, rejected_leader_id, refusal, reply_term) = match result {
+                Ok(PxAcceptReply::Accepted { .. }) => {
+                    (false, 0, 0, Refusal::None, replica.current_term_snapshot())
+                }
+                Ok(PxAcceptReply::Decided { .. }) => {
+                    (false, 0, 0, Refusal::Decided, replica.current_term_snapshot())
+                }
                 Ok(PxAcceptReply::Rejected { current_promised, .. }) => {
                     warn!(
                         group_id,
@@ -116,7 +118,7 @@ impl PxRpcService {
                         true,
                         current_promised.round,
                         current_promised.leader_id,
-                        false,
+                        Refusal::None,
                         replica.current_term_snapshot(),
                     )
                 }
@@ -125,7 +127,7 @@ impl PxRpcService {
                         group_id,
                         slot, new_term, "accept rejected by term fence; proposer should step down"
                     );
-                    (false, 0, 0, true, new_term)
+                    (false, 0, 0, Refusal::TermStale, new_term)
                 }
                 Ok(PxAcceptReply::EpochMismatch { .. }) => {
                     unreachable!("on_accept does not produce EpochMismatch")
@@ -145,9 +147,8 @@ impl PxRpcService {
                         0,
                         0,
                         replica.current_term_snapshot(),
-                        false,
                         responder_epoch,
-                        false,
+                        Refusal::None,
                     );
                     reply(req, ctrl);
                     return;
@@ -166,9 +167,8 @@ impl PxRpcService {
                 rejected_round,
                 rejected_leader_id,
                 reply_term,
-                term_stale,
                 responder_epoch,
-                false,
+                refusal,
             );
             reply(req, ctrl);
         });

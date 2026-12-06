@@ -9,6 +9,72 @@ use crate::cluster::group_election::LeaderElection;
 use crate::paxos::roles::SlotIndex;
 use crate::paxos::PxNodeId;
 
+/// Where a test can hold an election attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ElectionGatePoint {
+    /// The `PreVote` round is won; the replica is not a candidate yet.
+    BeforeCandidacy,
+    /// The candidate has its quorum of votes; it is not leader yet.
+    BeforeLeader,
+}
+
+pub(crate) struct ResolveFetchGate {
+    pub received: tokio::sync::oneshot::Sender<()>,
+    pub release: tokio::sync::oneshot::Receiver<()>,
+}
+
+pub(crate) struct ElectionGate {
+    point: ElectionGatePoint,
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
+impl PxGroup {
+    /// Hold the next election attempt when it reaches `point`. The receiver
+    /// resolves once the attempt is held there; the attempt goes on when the
+    /// sender is used or dropped.
+    pub fn set_election_gate_for_tests(
+        &self,
+        point: ElectionGatePoint,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release) = tokio::sync::oneshot::channel();
+        *self.election_gate.lock() = Some(ElectionGate {
+            point,
+            entered,
+            release,
+        });
+        (entered_rx, release_tx)
+    }
+
+    /// Wait at `point` if a test armed a gate there.
+    pub(crate) async fn pass_election_gate(&self, point: ElectionGatePoint) {
+        let gate = {
+            let mut armed = self.election_gate.lock();
+            if armed.as_ref().is_some_and(|gate| gate.point == point) {
+                armed.take()
+            } else {
+                None
+            }
+        };
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            let _ = gate.release.await;
+        }
+    }
+
+    /// One election attempt as the election driver runs it when the
+    /// deadline fires. Wraps the internal [`Self::run_election_attempt`].
+    pub async fn run_election_attempt_for_tests(self: &std::sync::Arc<Self>) {
+        let cfg = self.election_config();
+        self.run_election_attempt(&cfg, &tokio_util::sync::CancellationToken::new())
+            .await;
+    }
+}
+
 /// Test-only hooks (compiled under the `test-util` feature). These expose
 /// crate-internal mechanisms — the proposer admission semaphore, a single
 /// repair step, and peer-applied injection — to integration tests under
@@ -79,6 +145,84 @@ impl PxGroup {
         self.repair_gate.store(3, std::sync::atomic::Ordering::Release);
     }
 
+    /// Make the candidate of `term` leader as a won election does, with the
+    /// frontiers its voters reported. Wraps the internal
+    /// [`Self::finalize_leader`].
+    pub fn finalize_leader_for_tests(&self, term: u64, peer_floor: u64, peer_ceiling: u64) {
+        self.finalize_leader(term, peer_floor, peer_ceiling);
+    }
+
+    /// Prove what a restarted replica's journal accepted the way a
+    /// single-member group does in production: the replica is elected and
+    /// recovers its open prefix.
+    ///
+    /// # Panics
+    /// Panics if the replica cannot stand for the next term or its recovery
+    /// does not complete.
+    pub async fn elect_and_recover_for_tests(&self) {
+        use super::group_election::LeaderElection;
+        let term = crate::paxos::next_election_term(self.local_replica().current_term_snapshot())
+            .expect("a term is left in the epoch");
+        assert!(self.local_replica().become_candidate(term));
+        self.finalize_leader(term, 0, 0);
+        self.pending_leader_handoff.lock().take();
+        self.run_bulk_phase1(
+            term,
+            0,
+            0,
+            self.election_config(),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        assert!(self.leader_read_ready(), "recovery did not complete");
+    }
+
+    /// [`Self::elect_and_recover_for_tests`] on a new group around `replica`.
+    pub async fn recover_single_for_tests(
+        group_id: u64,
+        replica: super::local_replica::PxLocalReplica,
+    ) -> std::sync::Arc<Self> {
+        let group = std::sync::Arc::new(Self::new(group_id, replica));
+        group.set_self_weak();
+        group.elect_and_recover_for_tests().await;
+        group
+    }
+
+    /// One step of the resolve driver. Wraps the internal
+    /// [`Self::resolve_step`].
+    pub async fn resolve_step_for_tests(&self) -> crate::cluster::group_resolve::ResolveStep {
+        self.resolve_step(0).await
+    }
+
+    /// Suspend a fetched reply before the requesting learner can stage it.
+    pub fn hold_resolve_fetch_for_tests(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (received, ready) = tokio::sync::oneshot::channel();
+        let (resume, release) = tokio::sync::oneshot::channel();
+        *self.resolve_fetch_gate.lock() = Some(ResolveFetchGate { received, release });
+        (ready, resume)
+    }
+
+    /// Payload bytes still waiting for ordered apply.
+    pub fn staged_bytes_for_tests(&self) -> usize {
+        self.local_replica().learner.staged_bytes()
+    }
+
+    /// One resolve round over `start..=end`. Wraps the internal
+    /// [`Self::resolve_range`].
+    pub async fn resolve_range_for_tests(
+        &self,
+        start: SlotIndex,
+        end: SlotIndex,
+        decided_through: SlotIndex,
+    ) -> crate::cluster::group_resolve::ResolveRound {
+        self.resolve_range(start, end, decided_through, false, 0).await
+    }
+
     /// Run one background-repair step, returning the slot that was filled
     /// (`Some`) or `None` when there was no gap to repair / repair did not
     /// choose. Wraps the internal [`Self::repair_once`].
@@ -102,6 +246,13 @@ impl PxGroup {
     /// internal [`Self::note_peer_durable`].
     pub fn note_peer_durable_for_tests(&self, peer_id: PxNodeId, durable: SlotIndex) {
         self.note_peer_durable(peer_id, durable);
+    }
+
+    /// Inject the coverage of the oldest persistent root a peer retains,
+    /// normally driven by the leader heartbeat round. Wraps the internal
+    /// [`Self::note_peer_retained`].
+    pub fn note_peer_retained_for_tests(&self, peer_id: PxNodeId, retained: SlotIndex) {
+        self.note_peer_retained(peer_id, retained);
     }
 
     /// Clear all peer-applied/-durable tracking and reset the published

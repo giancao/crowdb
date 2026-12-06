@@ -10,6 +10,45 @@ use super::{
 };
 
 impl ChunkKvService {
+    /// Opens the exact locally assigned writers, restoring split-parent pins before replay.
+    ///
+    /// # Errors
+    /// Returns a storage error if any required writer or generation cannot be recovered.
+    pub async fn recover_assigned_partitions(
+        &self,
+        storage: &crate::ChunkKvStorage,
+        pages: &[ChunkKvRangeCatalogPage],
+    ) -> Result<Vec<Partition>, crate::StorageRuntimeError> {
+        let split_parents: HashMap<_, _> = pages
+            .iter()
+            .flat_map(|page| &page.entries)
+            .filter_map(|entry| {
+                let overlay = entry.artifact.tail_overlay.as_ref()?;
+                (overlay.source_partition_id != entry.partition_id)
+                    .then_some((overlay.source_partition_id, entry.transition_id?))
+            })
+            .collect();
+        let mut recovered = Vec::new();
+        for entry in pages.iter().flat_map(|page| &page.entries).filter(|entry| {
+            entry.owner.instance_id == self.instance_id
+                && !matches!(
+                    entry.state,
+                    crowdb_protocol::chunk_kv::ChunkKvRangeCatalogPartitionState::Retired
+                        | crowdb_protocol::chunk_kv::ChunkKvRangeCatalogPartitionState::Faulted
+                )
+        }) {
+            if !self.hosts_catalog_assignment(entry) {
+                let partition = if let Some(id) = split_parents.get(&entry.partition_id) {
+                    storage.recover_split_parent(entry, *id).await?
+                } else {
+                    storage.recover_partition(entry).await?
+                };
+                recovered.push(partition);
+            }
+        }
+        Ok(recovered)
+    }
+
     /// Replaces the hosted snapshot with exactly the local, recoverable
     /// assignments from a validated catalog.
     ///

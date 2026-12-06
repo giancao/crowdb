@@ -7,7 +7,7 @@ use crowdb_access_iceberg::catalog::{
 };
 use crowdb_access_iceberg::file::{
     FileBlockStore, FileGrantError, FileGrantIssuer, FileOperation, FileRecord, FileRepository, FileSealer,
-    MultipartLister, MultipartPartStore, MultipartRepository, RangeError, FILE_GRANT_TTL_MS,
+    MultipartLister, MultipartPartStore, MultipartRepository, RangeError,
 };
 use crowdb_access_iceberg::key::OperationId;
 use crowdb_access_iceberg::storage::{default_large_write, own_large_write};
@@ -86,6 +86,7 @@ impl FileHttp {
         store: Arc<Store>,
         blocks: Arc<dyn FileBlockStore>,
         secret: [u8; 32],
+        grant_ttl_ms: u64,
         region: String,
         native_allocator: Option<Arc<NativeBodyAllocator>>,
     ) -> Result<Self, FileGrantError> {
@@ -97,6 +98,7 @@ impl FileHttp {
         {
             return Err(FileGrantError::Invalid);
         }
+        let large_write = default_large_write();
         Ok(Self {
             list_tokens: crowdb_access_iceberg::file::FileListTokens::new(secret)
                 .map_err(|_| FileGrantError::Invalid)?,
@@ -105,40 +107,39 @@ impl FileHttp {
             multipart: MultipartRepository::new(store.clone()),
             lister: MultipartLister::new(store),
             blocks,
-            issuer: FileGrantIssuer::new(secret, FILE_GRANT_TTL_MS)?,
+            issuer: FileGrantIssuer::new(secret, grant_ttl_ms)?,
             responses: FileResponseBudget::new(super::file_body::MAX_RESPONSES)
                 .map_err(|_| FileGrantError::Invalid)?,
             uploads: FileUploadBudget::new(64).map_err(|_| FileGrantError::Invalid)?,
-            small_threshold_exclusive: crate::config::SmallWriteConfig::default().threshold_exclusive(),
-            large_write: default_large_write(),
+            small_threshold_exclusive: large_write
+                .object_write_threshold(crowdb_chunk_client::config::DEFAULT_OBJECT_THRESHOLD_RATIO),
+            large_write,
             native_allocator,
             upload_metrics: Arc::new(UploadFlowMetrics::default()),
             region,
             limits: FileServiceLimits {
-                max_request_bytes: 1024 * 1024 * 1024,
+                max_request_bytes: crowdb_access_multipart::MAX_PART_BYTES,
                 max_file_bytes: 1024 * 1024 * 1024 * 1024,
-                max_part_bytes: 1024 * 1024 * 1024,
-                max_staged_bytes: 1024 * 1024 * 1024 * 1024,
+                max_part_bytes: crowdb_access_multipart::MAX_PART_BYTES,
+                max_staged_bytes: 10_000 * crowdb_access_multipart::MAX_PART_BYTES,
             },
         })
     }
 
-    pub(super) fn set_small_threshold(&mut self, threshold_exclusive: usize) -> Result<(), FileGrantError> {
-        if threshold_exclusive == 0 || threshold_exclusive > 32 * 1024 * 1024 {
-            return Err(FileGrantError::Invalid);
-        }
-        self.small_threshold_exclusive = threshold_exclusive;
-        Ok(())
-    }
-
-    pub(super) fn set_large_write(&mut self, mut policy: LargeWritePolicy) -> Result<(), FileGrantError> {
-        if policy.ec_scheme.data_num == 0
+    pub(super) fn set_large_write(
+        &mut self,
+        mut policy: LargeWritePolicy,
+        threshold_ratio: f64,
+    ) -> Result<(), FileGrantError> {
+        if !(threshold_ratio > 0.0 && threshold_ratio <= 1.0)
+            || policy.ec_scheme.data_num == 0
             || policy.ec_scheme.code_num == 0
             || policy.client.read_buffer_size == 0
         {
             return Err(FileGrantError::Invalid);
         }
         own_large_write(&mut policy);
+        self.small_threshold_exclusive = policy.object_write_threshold(threshold_ratio);
         self.large_write = policy;
         Ok(())
     }
@@ -156,6 +157,7 @@ impl FileHttp {
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse::<u64>().ok());
         if matches!(operation, FileOperation::Put | FileOperation::UploadPart)
+            && request.version() != hyper::Version::HTTP_2
             && !streaming
             && !request
                 .headers()
@@ -164,9 +166,11 @@ impl FileHttp {
                 .is_some_and(|value| value.split(',').any(|part| part.trim() == "aws-chunked"))
         {
             self.native_allocator.as_ref().and_then(|allocator| {
-                if let Some(length) = declared_receive
-                    .and_then(|length| usize::try_from(length).ok())
-                    .filter(|length| *length > 0 && *length < self.small_threshold_exclusive)
+                if let Some(length) = crowdb_chunk_client::config::shared_object_length(
+                    declared_receive,
+                    self.small_threshold_exclusive,
+                )
+                .filter(|length| *length > 0)
                 {
                     crate::http_receive::install_small_body_receive_provider(request, allocator, length)
                 } else {
@@ -293,12 +297,9 @@ impl FileHttp {
             multipart::signed_digest(request.headers().get("x-amz-content-sha256"))?
         };
         let (parts, body) = request.into_parts();
-        let mut body = UploadBody::new(body, &parts.headers, streaming, admission.request_byte_limit())
+        let mut body = UploadBody::for_request(body, &parts, streaming, admission.request_byte_limit())
             .map_err(multipart::encoding_error)?
             .with_metrics(super::metrics::record_request_bytes);
-        if digest.is_none() && !body.has_integrity() {
-            return Err(FileS3ErrorCode::InvalidRequest);
-        }
         let length = body.decoded_length();
         let owner = crowdb_access_iceberg::file::FileIdentity {
             table: file_request.location.table(),

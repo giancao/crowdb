@@ -48,7 +48,7 @@ class NativeBatchTest(TestCase):
                  patch("scenarios.allocate_cluster", side_effect=lambda case, *_: Fixture(case)):
                 run_cases("image", root, root, 3)
         self.assertEqual(events[:3], [("start", cli.name), ("client", cli.name), ("close", cli.name)])
-        self.assertEqual(events[3:5], [("start", native.name), ("start", browser.name)])
+        self.assertEqual(sorted(events[3:5]), sorted([("start", native.name), ("start", browser.name)]))
         self.assertLess(events.index(("client", native.name)), events.index(("close", browser.name)))
         self.assertLess(events.index(("client", browser.name)), events.index(("close", native.name)))
         self.assertLess(events.index(("close", cli.name)), events.index(("start", native.name)))

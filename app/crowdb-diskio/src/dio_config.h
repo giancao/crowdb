@@ -68,19 +68,29 @@ struct DioConfig
     // Group-0 sync (optional). When kv_seeds is non-empty, diskio
     // connects to group-0, fetches its disk list, and heartbeats.
     std::vector<std::string> kv_seeds;
-    uint64_t                 instance_id         = 0;
-    uint64_t                 rack_id             = 0;
-    uint64_t                 dg_id               = 0;
-    uint32_t                 sync_interval_ms    = 5000; // keepalive period
-    bool                     auto_discover_disks = false;
+    uint64_t                 instance_id      = 0;
+    uint64_t                 rack_id          = 0;
+    uint64_t                 dg_id            = 0;
+    uint32_t                 sync_interval_ms = 5000; // keepalive period
+    // How long readers count this instance as live after a heartbeat; written
+    // into its registration. Must exceed sync_interval_ms, the interval at
+    // which a heartbeat that was not written is tried again. To stay live
+    // across a Group 0 election it must also cover two intervals plus the
+    // election time of Group 0, five seconds with the default lease and
+    // election timeout; that part depends on the KV servers and is not checked.
+    uint32_t registration_ttl_ms = 20000;
+    bool     auto_discover_disks = true;
 
     // Metrics logging. When metrics_interval_secs > 0, system metrics
     // (CPU, RSS, TCP, DRAM BW) are flushed to a log file every interval.
+    // The directory is the `--log-dir` argument, not a configuration key.
     std::string metrics_log_dir =
         (crowdb::common::runtime_root() / "persistent" / "manual" / "diskio" / "log").string();
     uint32_t metrics_interval_secs = 5; // 0 disables metrics logging
 
-    // Parse CLI args. Returns true on success, false on error (msg in err).
+    // Load the file named by the required `--config <path>`, the only
+    // source of configuration, and take the log directory from the optional
+    // `--log-dir <dir>`. Returns false on error (msg in err).
     static bool parse_args(int argc, char *argv[], DioConfig &out, std::string &err);
 
     // Overlay a TOML file on compiled defaults. Assignment to out is

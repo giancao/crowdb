@@ -95,16 +95,27 @@ async fn write(
     let request = UploadRequest {
         id: id.clone(),
         length: SIZE as u64,
-        part_size: 1024 * 1024,
-        md5: hex::encode(hash.finalize()),
+        part_size: 5 << 20,
+        md5: Some(hex::encode(hash.finalize())),
     };
     client.create_upload(&request).await?;
-    let receipt = client.upload_part(&id, 0, Bytes::from(bytes)).await?;
+    let receipt = client
+        .upload_part(&id, 0, Bytes::from(vec![0x5a; 5 << 20]))
+        .await?;
     assert_eq!(receipt.index, 0);
     assert!(client.complete_upload(&id).await.is_err());
     // Resume a partially accepted upload with the same stable identity.
-    let complete = client.upload_file(&input, &id).await?;
-    assert_eq!(complete.parts.len(), 10);
+    let complete = client
+        .upload_file_with_options(
+            input,
+            &id,
+            crowdb_sdk_dataset::UploadOptions {
+                part_size: 5 << 20,
+                concurrency: 1,
+            },
+        )
+        .await?;
+    assert_eq!(complete.parts.len(), 2);
     let publication = publication(&id, dataset.latest.clone());
     let prepared = client.prepare(&publication).await?;
     assert!(!prepared.is_latest);

@@ -8,11 +8,11 @@
 # ample resources first, then reduce resources using the measured curves.
 # Sizes are integer bytes; 1 MiB = 1,048,576 bytes. Tune threads, queues and budgets
 # together for the whole process and all of its Trees.
-# --election-profile replaces the entire [election] table below. Omit that flag
-# when tuning maintenance intervals in this file.
+# A top-level election_profile key (default, test or e2e) replaces the entire
+# [election] table below. Omit that key when tuning maintenance intervals in
+# this file.
 
-# Preserve the default ACK/apply modes when introducing a configuration file.
-wal_early_ack = true
+# Preserve the default apply mode when introducing a configuration file.
 async_engine_apply = true
 
 # Keep Tree field additions, removals, renames and explanations in sync with:
@@ -92,10 +92,10 @@ buffer_pool_bytes = 67_108_864
 # remains inline with the default frame size.
 max_inline_value = 0
 # LZ4 trades CPU for storage bandwidth/space. Keep compression fixed in comparisons.
-compression_lz4 = false
+compression_lz4 = true
 # Local block allocation/reclamation unit; ignored by file/mem-block and injected Chunk storage.
 block_size = 67_108_864
-# 0 = backend default: block 4 KiB, mem-block 1 byte, Chunk 64 KiB. A nonzero value
+# 0 = backend default: block 4 KiB, mem-block 1 byte, Chunk 4 KiB. A nonzero value
 # must be a power of two that divides frame_bytes.
 iu_size = 0
 
@@ -139,6 +139,20 @@ maintenance_max_steps = 1_024
 maintenance_metadata_bytes = 1_048_576
 # Decoded-cache page limit. Check this together with buffer_pool_bytes.
 cache_max_pages = 256
+# Persistent root retention of a Local page store. A commit retires a root
+# beyond the newest min_retained_roots once it is older than
+# root_retention_duration_ms; the count is a lower bound, and a duration of 0
+# leaves the count as the only condition. Retained roots keep their pages, and
+# the WAL is kept from the lowest coverage among them, so a longer duration
+# holds more Tree space and more WAL.
+min_retained_roots = 3
+root_retention_duration_ms = 3_600_000
+# Closed page strips observed during Chunk range retirement. Zero interval disables automatic relocation.
+page_relocation_candidate_limit = 32
+page_relocation_reply_limit = 8
+page_relocation_min_age_ms = 7_200_000
+page_relocation_density_percent = 30
+page_relocation_interval_ms = 21_600_000
 # Split/merge thresholds for the physical primary record region, not logical leaf limits.
 # Split is capped by frame/format capacity. Merge=0 disables merging; merged
 # output must also fit the hysteresis target of about 75% of the split threshold.
@@ -175,6 +189,18 @@ event_write = false
 send_queue_capacity = 4_096
 # Unary scan payload limit for mixed workloads; independent of checkpoint frame size.
 scan_byte_budget = 3_670_016
+# Seconds between two heartbeats of this server's registration in Group 0.
+# 0 writes no registration.
+keepalive_interval_secs = 10
+# Seconds between attempts while a heartbeat is not written.
+keepalive_retry_interval_secs = 1
+# Seconds readers count this server as live after a heartbeat. Must exceed
+# keepalive_interval_secs + keepalive_retry_interval_secs + the time Group 0
+# takes to elect a leader ([election] lease_duration_ms + election_max_ms).
+keepalive_ttl_secs = 20
+# Seconds between two discoveries of the domain monitor descriptors in Group 0.
+# 0 runs no domain monitor.
+binding_monitor_interval_secs = 1
 
 [election]
 # Watchdog/idle maintenance interval; source rotation also signals maintenance.
@@ -197,3 +223,7 @@ wal_segment_size = 67_108_864
 # WAL batch size and low-traffic flush watchdog; affect consensus input cost.
 wal_flush_batch_bytes = 65_536
 wal_flush_watchdog_ms = 100
+
+[metrics]
+# Seconds between two flushes of the metrics log; 0 writes none.
+interval_secs = 5

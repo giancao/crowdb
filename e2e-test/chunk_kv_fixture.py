@@ -8,6 +8,7 @@ import time
 
 from allocation import node_data, start_node
 from chunkdb_fixture import ChunkdbStorageCluster
+from diskio_config import WRITE_REQUEST_AGE_MS
 from fixture import HTTP, wait
 
 
@@ -32,6 +33,7 @@ http_advertise_addr = "{address}:7401"
 group0_mgmt_seeds = {seeds}
 catalog_refresh_interval_ms = 200
 rpc_workers = 1
+max_write_request_age_ms = {WRITE_REQUEST_AGE_MS}
 [balance]
 enabled = false
 target_partitions_per_owner = 1

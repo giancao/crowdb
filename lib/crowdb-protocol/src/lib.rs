@@ -312,13 +312,16 @@ pub use crate::types::diskdb_util::{
 pub mod common_type;
 pub use common_type::{DiskGroupId, GroupId, InstanceId, NodeId, RackId, ReplicaId, StoreId};
 
+pub mod chunk_bitmap;
 pub mod chunk_domain;
+pub mod chunk_hash_slot;
 pub mod chunk_id;
-pub mod chunk_slot;
 pub mod owner_fence;
 pub use chunk_id::{
     generate as generate_chunk_id, is_zero as is_zero_chunk, ChunkIdParts, CHUNK_TYPE_BTREE_PAGE,
-    CHUNK_TYPE_ICEBERG_TABLE, CHUNK_TYPE_PAGE_INDEX, CHUNK_TYPE_S3, CHUNK_TYPE_STREAM, CHUNK_TYPE_WAL,
+    CHUNK_TYPE_DATASET_DEDICATED, CHUNK_TYPE_DATASET_SHARED, CHUNK_TYPE_ICEBERG_TABLE_DEDICATED,
+    CHUNK_TYPE_ICEBERG_TABLE_SHARED, CHUNK_TYPE_PAGE_INDEX, CHUNK_TYPE_S3_DEDICATED, CHUNK_TYPE_S3_SHARED,
+    CHUNK_TYPE_STREAM, CHUNK_TYPE_WAL,
 };
 
 pub mod key;
@@ -336,10 +339,11 @@ pub use sysdata::{DiskGroupEntry, DiskdbOwnerEntry, KVGroupBindEntry};
 pub mod mgmt;
 pub use mgmt::{
     AddGroupInitialRole, AddGroupRequest, AddStoreRequest, CrowdbTreeStatsView, ElectionStateView,
-    GroupStatus, HealthResponse, InflightStatus, KvStoreStatus, MetricField, MetricPoint, MetricsResponse,
-    MetricsSnapshot, ReadStateView, RemoteListResponse, RemoteReplicaInfo, RemoteStatus, ReplicaStatus,
-    StatusLevel, StepDownRequest, StepDownResult, StoreDetail, StoreListResponse, StoreStatus, StoreSummary,
-    SystemInitRequest, SystemInitResponse, TopologyResponse, WipeResult,
+    FlushRequest, FlushResult, GroupStatus, HealthResponse, InflightStatus, KvStoreStatus, MetricField,
+    MetricPoint, MetricsResponse, MetricsSnapshot, ReadStateView, RemoteListResponse, RemoteReplicaInfo,
+    RemoteStatus, ReplicaStatus, StatusLevel, StepDownRequest, StepDownResult, StoreDetail,
+    StoreListResponse, StoreStatus, StoreSummary, SystemInitRequest, SystemInitResponse, TopologyResponse,
+    WipeResult,
 };
 
 pub mod bitmap;

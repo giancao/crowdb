@@ -7,7 +7,7 @@ use super::writer::WriterOwner;
 use super::KvRootCatalogStore;
 use bytes::Bytes;
 use crowdb_paxos_kv_client::BatchOp;
-use crowdb_protocol::timing::{MAX_WRITE_CLOCK_SKEW_MS, MAX_WRITE_REQUEST_AGE_MS};
+use crowdb_protocol::timing::{write_request_age_ms, MAX_WRITE_CLOCK_SKEW_MS};
 use crowdb_tree_ffi::chunk::stage::StageId;
 use crowdb_tree_ffi::CtError;
 
@@ -51,7 +51,7 @@ impl KvRootCatalogStore {
         let released_at = decode_receipt(&bytes, owner)?;
         let deadline = released_at
             .checked_add(MAX_WRITE_CLOCK_SKEW_MS)
-            .and_then(|value| value.checked_add(MAX_WRITE_REQUEST_AGE_MS))
+            .and_then(|value| value.checked_add(write_request_age_ms()))
             .ok_or(CtError::Corruption)?;
         if super::writer::wall_time_ms()? >= deadline {
             return Ok(true);

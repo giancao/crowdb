@@ -8,7 +8,9 @@ import time
 
 from fixture import request, wait
 from console_cli_io_fault import DiskIoOutage
-from console_cli_readiness import OUTAGE_SECONDS, observe_unavailable
+from console_cli_readiness import observe_unavailable
+
+TERMINAL_OUTCOME = "writer outcome requires durable replay; stopping for supervisor restart"
 
 
 def health_snapshot(cluster, label):
@@ -27,13 +29,19 @@ def health_snapshot(cluster, label):
     return observed
 
 
-def block_and_write(cluster, outage):
+def chunk_kv_logs(cluster, identities, nodes):
+    return [cluster.command("exec", identity, "sh", "-c",
+                            f"cat /opt/crowdb/data/log/chunk-kv-{node}/crowdb-chunk-kv-server-[0-9]*.log")
+            for identity, node in zip(identities, nodes)]
+
+
+def block_and_write(cluster, outage, exercised):
     with (cluster.artifacts / "fault-s3.log").open("w") as output:
         clients = []
         try:
             with outage:
                 outage.verify()
-                print("Blocked three owned DiskIO listeners across the 30-second I/O deadline", flush=True)
+                print("Blocked three owned DiskIO listeners until a writer's outcome is terminal", flush=True)
                 for number in range(3):
                     clients.append(subprocess.Popen(cluster.arguments("s3", "object", "put",
                         "writer-recovery", f"during-{number}", "--text", "during-fault"),
@@ -44,7 +52,7 @@ def block_and_write(cluster, outage):
                     stdout=output, stderr=output))
                 observe_unavailable(cluster.artifacts,
                                     lambda: health_snapshot(cluster, "paused"),
-                                    len(cluster.servers))
+                                    len(cluster.servers), exercised)
                 outage.verify()
         finally:
             for client in clients:
@@ -86,6 +94,21 @@ def placement_settled(catalog):
             in ("no improving target", "insufficient benefit") for entry in entries))
 
 
+def placement_complete(catalog):
+    """The count balance is done: every owner has its share and nothing moves.
+
+    The balance report covers moves only. A split toward the policy's
+    partition count is planned separately and shows in the catalog only when
+    it publishes, so a settled catalog below that count can sit just before a
+    split. At the count the policy asks for, no further split is planned.
+    """
+    if not placement_settled(catalog):
+        return False  # Also the case while no balance report describes this catalog.
+    balance = catalog["balance"]
+    target = len(balance["owners"]) * int(balance["policy"]["target_partitions_per_owner"])
+    return len(catalog["entries"]) >= target
+
+
 def terminal_writer_recovery(cluster, cluster_id):
     origin = f"http://{cluster.addresses[0]}:6135"
     inputs = cluster.state()
@@ -93,8 +116,8 @@ def terminal_writer_recovery(cluster, cluster_id):
     cluster.invoke("s3", "bucket", "put", "writer-recovery")
     cluster.invoke("s3", "object", "put", "writer-recovery", "before",
                    "--text", "acknowledged-before-fault")
-    catalog = wait(lambda: request(origin, "/api/chunk-kv/catalog"), placement_settled,
-                   "terminal writer fault requires settled ChunkKV placement", seconds=180)
+    catalog = wait(lambda: request(origin, "/api/chunk-kv/catalog"), placement_complete,
+                   "terminal writer fault requires the complete ChunkKV count balance", seconds=180)
     (cluster.artifacts / "placement-before-fault.json").write_text(json.dumps(catalog, indent=2))
     before = request(origin, "/api/servers")
     processes_before = managed_processes(cluster)
@@ -109,8 +132,11 @@ def terminal_writer_recovery(cluster, cluster_id):
         pauses.append((identities[index], pid))
     (cluster.artifacts / "fault-injection.json").write_text(json.dumps({
         "diskio_processes": pauses, "fault": "owned-namespace DiskIO packet drop",
-        "outage_seconds": OUTAGE_SECONDS}, indent=2))
-    block_and_write(cluster, DiskIoOutage(cluster))
+        "held_until": TERMINAL_OUTCOME}, indent=2))
+    nodes = [cluster.read_owned("node-binding.json", index)["node_id"] for index in range(3)]
+    # The outage lasts until a write caught in it ends without a known outcome.
+    block_and_write(cluster, DiskIoOutage(cluster), lambda: any(
+        TERMINAL_OUTCOME in log for log in chunk_kv_logs(cluster, identities, nodes)))
     # No application traffic until independent health observation reports recovery.
     started = time.monotonic()
     try:
@@ -133,15 +159,10 @@ def terminal_writer_recovery(cluster, cluster_id):
     access = lambda rows: {key: value for key, value in rows.items() if key.startswith("access-")}
     assert len(access(processes_before)) == 3 and access(processes_before) == access(processes_after), (
         "healthy Access processes restarted", processes_before, processes_after)
-    recovery_logs = []
-    for index, name in enumerate(cluster.servers):
-        node = cluster.read_owned("node-binding.json", index)["node_id"]
-        log = cluster.command("exec", identities[index], "sh", "-c",
-            f"cat /opt/crowdb/data/log/chunk-kv-{node}/crowdb-chunk-kv-server-[0-9]*.log")
+    recovery_logs = chunk_kv_logs(cluster, identities, nodes)
+    for node, log in zip(nodes, recovery_logs):
         (cluster.artifacts / f"chunk-session-{node}.log").write_text(log)
-        recovery_logs.append(log)
-    assert any("writer outcome requires durable replay; stopping for supervisor restart" in log
-               for log in recovery_logs), "fault did not exercise terminal writer replay"
+    assert any(TERMINAL_OUTCOME in log for log in recovery_logs), "fault did not exercise terminal writer replay"
     cluster.invoke("s3", "object", "put", "writer-recovery", "after",
                    "--text", "acknowledged-after-fault")
     for address in cluster.addresses:

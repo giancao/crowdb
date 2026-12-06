@@ -107,7 +107,6 @@ void encode_leaf_body(const LeafBase *leaf, std::vector<uint8_t> *body)
 {
     body->push_back(static_cast<uint8_t>(page_type::kLeafBase));
     put_u64(body, leaf->page_id);
-    put_u64(body, leaf->right_sibling());
     const auto &entries = leaf->entries();
     put_u32(body, static_cast<uint32_t>(entries.size()));
     for (const auto &e : entries) {
@@ -143,9 +142,8 @@ void encode_inner_body(const InnerBase *inner, std::vector<uint8_t> *body)
 
 Status decode_leaf_body(Reader *r, uint64_t self_page_id, PageBase **out)
 {
-    uint64_t right_sibling = 0;
-    uint32_t count         = 0;
-    if (!r->u64(&right_sibling) || !r->u32(&count)) {
+    uint32_t count = 0;
+    if (!r->u32(&count)) {
         return Status::corruption("leaf header");
     }
     std::vector<uint32_t> klens(count);
@@ -166,7 +164,7 @@ Status decode_leaf_body(Reader *r, uint64_t self_page_id, PageBase **out)
             return Status::corruption("leaf cell");
         }
     }
-    LeafBase *leaf = LeafBase::build(std::move(entries), right_sibling); // NOLINT(performance-move-const-arg)
+    LeafBase *leaf = LeafBase::build(std::move(entries)); // NOLINT(performance-move-const-arg)
     leaf->page_id  = self_page_id;
     *out           = leaf;
     return Status::Ok();

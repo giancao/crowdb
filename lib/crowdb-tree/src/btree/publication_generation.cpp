@@ -10,13 +10,13 @@
 
 namespace crowdb::tree
 {
-std::optional<size_t> PublicationCoordinator::replacement_allocation_bound(const MappingView &mapping,
-                                                                           size_t             sources) noexcept
+std::optional<size_t> PublicationCoordinator::replacement_allocation_bound(const MappingTable &mapping,
+                                                                           size_t              sources) noexcept
 {
     using detail::shared_allocation_bound;
     detail::AllocationBound bound(sizeof(Root) + shared_allocation_bound<Replacement>() +
-                                  shared_allocation_bound<CheckpointLedger>() +
-                                  shared_allocation_bound<PublishedTreeState>() + PublishedSources::allocation_bound());
+                                  shared_allocation_bound<CheckpointLedger>() + shared_allocation_bound<TreeRoot>() +
+                                  PublishedSources::allocation_bound());
     bound.add_product(sources, sizeof(std::shared_ptr<MemTable>));
     // Each pending member has a red-black node plus the resource charge header.
     size_t pages = 0;
@@ -46,7 +46,7 @@ try {
         return Status::invalid_argument("replacement inheritance differs from its local source catalog");
     }
     auto prepared             = detail::reserved_shared<Replacement>(bootstrap.metadata);
-    prepared->state           = detail::reserved_shared<PublishedTreeState>(bootstrap.metadata, *bootstrap.initial);
+    prepared->state           = detail::reserved_shared<TreeRoot>(bootstrap.metadata, *bootstrap.initial);
     auto &state               = *prepared->state;
     state.gc_floor            = 0;
     state.checkpoint_token    = 0;
@@ -78,6 +78,9 @@ try {
     if (page_cache_) {
         prepared->residency = page_cache_->residency()->prepare_replacement(state.mapping, bootstrap.metadata);
     }
+    // A replacement generation is published with its own mapping, whatever
+    // root its candidate was copied from. Taken once the mapping is final.
+    state.published                      = state.mapping;
     prepared->root                       = Root::create(prepared->state, bootstrap.metadata);
     prepared->root->checkpoint_allocator = prepared->checkpoint;
     *out                                 = std::move(prepared);
@@ -98,6 +101,7 @@ void PublicationCoordinator::install_replacement(std::shared_ptr<Replacement> re
     checkpoint_ = std::move(replacement->checkpoint);
     auto *next  = std::exchange(replacement->root, nullptr);
     auto *old   = root_.exchange(next, std::memory_order_acq_rel);
+    record_published(*next->state);
     PageCacheResidency::publish(std::move(replacement->residency));
 
     old->state->retirement.mark();

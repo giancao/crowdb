@@ -2,24 +2,51 @@
 // Licensed under the Apache License, Version 2.0.
 
 import { useEffect, useState, useMemo } from 'react';
-import { FolderTree, Monitor, Database, Boxes, HardDrive, Cog, Rocket, Building2, ExternalLink } from 'lucide-react';
+import { FolderTree, Monitor, Database, Boxes, HardDrive, Cog, Rocket, Building2, ExternalLink, RefreshCw, ShieldAlert, AlertTriangle } from 'lucide-react';
 import { useDomain, useNavigationSnapshot } from '../contexts/DomainContext';
 import { Tree, TreeNode } from '../components/Tree';
 import { Button } from '../components/ui/Button';
 import { Domain, Rack, EnrichedStoreView, NodeStore, CrowdbKVServerView, NodeHealth, DiskdbInstanceInfo, CapacityUsageResponse, HardwareCapacitySummary } from '../types';
 import { crowdbKvServerByNodeId } from '../data/crowdbKvServers';
 import { DEFAULT_DC_ID, DEFAULT_DC_NAME } from '../data/defaultDatacenter';
-import { groupLabel, localReplicaLabel, nodeLabel, rackLabel, storeLabel, toUiHealth, toUiReplicaRole, toUiRole } from '../utils/entityDisplay';
+import { changeStopped, membershipChanging, groupLabel, isCatchingUpReplica, isDamagedReplica, localReplicaLabel, nodeLabel, rackLabel, storeLabel, toUiHealth, toUiReplicaRole, toUiRole } from '../utils/entityDisplay';
 import type { NodeDiskGroups } from '../data/useCapacityTree';
 import type { NodeDeploymentStatus, ServerSummary } from '../api';
 import { isAuxiliaryKind, serviceInstanceLabel } from '../services/client';
-import { serviceOrder, type NodeServicePlan, type ServiceKind } from '../services/useNodeServicePlans';
+import type { ServiceKind } from '../services/kinds';
 import { domainTabs } from './domainTabs';
 import { CandidateNodes } from './CandidateNodes';
 import { storageTree } from './storageTree';
 import type { CandidateSummary } from '../storage/types';
 
 /** Fixed UI-only datacenter root wrapping the rack/store children. */
+/** `Damaged` or `Catching up` in the place of the role of a replica that is no running member. */
+function replicaStateSuffix(replica: { state?: string | null }) {
+  if (isDamagedReplica(replica)) return <span data-testid="replica-damaged"
+    className="tw-inline-flex tw-items-center tw-gap-1 tw-px-1 tw-py-0.5 tw-text-xs tw-rounded tw-bg-red-500/10 tw-text-red-500 tw-border tw-border-red-500/30">
+    <ShieldAlert className="tw-h-3 tw-w-3" aria-hidden="true" />Damaged</span>;
+  if (isCatchingUpReplica(replica)) return <span data-testid="replica-catching-up"
+    className="tw-inline-flex tw-items-center tw-gap-1 tw-px-1 tw-py-0.5 tw-text-xs tw-rounded tw-bg-blue-500/10 tw-text-blue-500 tw-border tw-border-blue-500/30">
+    <RefreshCw className="tw-h-3 tw-w-3" aria-hidden="true" />Catching up</span>;
+  return undefined;
+}
+
+/** Whether a replica runs as a member: only then it has a role to show. */
+function hasRole(replica: { state?: string | null }) {
+  return !isDamagedReplica(replica) && !isCatchingUpReplica(replica);
+}
+
+/** Next to the health of a group: its membership change stopped, its membership changes, or the last change failed. */
+function groupChangeSuffix(group: { change?: { state: string }; membership_state?: string }) {
+  if (changeStopped(group.change)) return <span data-testid="group-change-stopped" role="img" aria-label="Membership change stopped" className="tw-text-amber-500">
+    <AlertTriangle className="tw-h-3.5 tw-w-3.5" aria-hidden="true" /></span>;
+  if (membershipChanging(group)) return <span data-testid="group-change-running" role="img" aria-label="Membership change in progress" className="tw-text-blue-500">
+    <RefreshCw className="tw-h-3.5 tw-w-3.5" aria-hidden="true" /></span>;
+  if (group.change?.state === 'failed') return <span data-testid="group-change-failed" role="img" aria-label="Last membership change failed" className="tw-text-amber-500">
+    <AlertTriangle className="tw-h-3.5 tw-w-3.5" aria-hidden="true" /></span>;
+  return undefined;
+}
+
 function datacenterRoot(children: TreeNode[]): TreeNode {
   return {
     id: `DC-${DEFAULT_DC_ID}`,
@@ -35,7 +62,6 @@ interface SidebarProps {
   addNodeRequest?: { rackId: number; nonce: number };
   candidateSummaries?: Record<number, CandidateSummary>;
   onCandidatesChanged?: () => void;
-  nodeManagement?: boolean;
   nodeAuthority?: NodeDeploymentStatus;
   allServers?: ServerSummary[];
   racks?: Rack[];
@@ -45,7 +71,6 @@ interface SidebarProps {
   nodeHealthById?: Record<string, NodeHealth>;
   loading?: boolean;
   readonly?: boolean;
-  candidateReadonly?: boolean;
   /** Candidate branch stays expandable while loading, but not when its list is empty. */
   candidateHasNodes?: boolean;
   width?: number;
@@ -63,15 +88,12 @@ interface SidebarProps {
   diskdbNodeIds?: Set<number>;
   diskdbHealthById?: Map<number, string>;
   diskdbInstanceIdByNodeId?: Map<number, string>;
-  /** Durable deployment plans make queued and failed services visible before a process registers. */
-  servicePlans?: Record<number, NodeServicePlan>;
 }
 
 export function Sidebar({
   addNodeRequest,
   candidateSummaries = {},
   onCandidatesChanged,
-  nodeManagement = false,
   nodeAuthority,
   allServers = [],
   racks = [],
@@ -81,7 +103,6 @@ export function Sidebar({
   nodeHealthById = {},
   loading,
   readonly,
-  candidateReadonly,
   candidateHasNodes = true,
   width = 280,
   clusterInitialized = true,
@@ -97,7 +118,6 @@ export function Sidebar({
   diskdbNodeIds,
   diskdbHealthById,
   diskdbInstanceIdByNodeId = new Map(),
-  servicePlans = {},
 }: SidebarProps) {
   const { domain } = useDomain();
   const help = domainTabs.find(tab => tab.domain === domain);
@@ -119,25 +139,20 @@ export function Sidebar({
           const children: TreeNode[] = [];
           const nodeServices = allServers.filter(service => service.node_id === nodeId && service.id);
           const actualByKind = new Map(nodeServices.map(service => [service.service_type, service]));
-          const plan = servicePlans[nodeId];
-          const kinds: ServiceKind[] = plan ? [...serviceOrder] : [];
-          if (!plan) {
-            for (const service of nodeServices) if (isAuxiliaryKind(service.service_type)) kinds.push(service.service_type);
-            // Keep a registered KV service visible after it is stopped. The
-            // physical node projection may omit `kv_server` while the process
-            // is down, but `/api/servers` still owns the deployment record and
-            // the restart action must remain available for that record.
-            if (serverByNodeId.has(nodeId) || nodeServices.some(service => service.service_type === 'paxos-kv')) {
-              kinds.push('paxos-kv');
-            }
-            if (diskdbNodeIds?.has(nodeId)) kinds.push('diskdb');
+          const kinds: ServiceKind[] = [];
+          for (const service of nodeServices) if (isAuxiliaryKind(service.service_type)) kinds.push(service.service_type);
+          // Keep a registered KV service visible after it is stopped. The
+          // physical node projection may omit `kv_server` while the process
+          // is down, but `/api/servers` still owns the deployment record and
+          // the restart action must remain available for that record.
+          if (serverByNodeId.has(nodeId) || nodeServices.some(service => service.service_type === 'paxos-kv')) {
+            kinds.push('paxos-kv');
           }
+          if (diskdbNodeIds?.has(nodeId)) kinds.push('diskdb');
           for (const kind of [...new Set(kinds)]) {
             const service = actualByKind.get(kind);
-            const step = plan?.[kind];
             const rawId = service?.id ?? `${kind}-${nodeId}`;
-            const health = service ? toUiHealth(service.health)
-              : step?.state === 'failed' ? 'Failed' : step?.state === 'warning' ? 'Healthy' : 'Unknown';
+            const health = service ? toUiHealth(service.health) : 'Unknown';
             const childrenEntry: TreeNode = {
               id: kind === 'diskdb' ? `DDB-${nodeId}` : `SERVICE-${rawId}`,
               rawId,
@@ -146,7 +161,6 @@ export function Sidebar({
               serviceType: kind,
               icon: <Cog className="tw-h-4 tw-w-4 tw-text-muted" />,
               health,
-              title: step?.detail ? `${serviceInstanceLabel(kind, rawId)} · ${step.detail}` : undefined,
               parentIds: { rack_id: rack.id, node_id: nodeId },
             };
             if (kind === 'diskdb') {
@@ -190,11 +204,11 @@ export function Sidebar({
           };
         }),
       })));
-      if (nodeManagement) root.children!.push({
+      root.children!.push({
         id: 'NODE-CANDIDATES', label: 'Candidate nodes', type: 'Datacenter', navigationOnly: true,
         icon: <Monitor className="tw-h-4 tw-w-4 tw-text-muted" />,
         childrenContent: candidateHasNodes ? <CandidateNodes deployment={nodeAuthority} addNodeRequest={addNodeRequest} racks={racks}
-          readonly={candidateReadonly} onChange={onCandidatesChanged} /> : undefined,
+          onChange={onCandidatesChanged} /> : undefined,
       });
       return [root];
     }
@@ -215,6 +229,7 @@ export function Sidebar({
           label: groupLabel(String(group.group_id)),
           type: 'Group' as const,
           icon: <Boxes className="tw-h-4 tw-w-4 tw-text-muted" />,
+          suffix: groupChangeSuffix(group),
           health: toUiHealth(group.state),
           parentIds: { store_id: String(store.store_id) },
           children: (group.replicas || []).map((replica) => ({
@@ -223,7 +238,8 @@ export function Sidebar({
             label: localReplicaLabel(replica.replica_id),
             type: 'Replica' as const,
             icon: <HardDrive className="tw-h-4 tw-w-4 tw-text-muted" />,
-            role: toUiRole(String(replica.role)),
+            role: hasRole(replica) ? toUiRole(String(replica.role)) : undefined,
+            suffix: replicaStateSuffix(replica),
             health: toUiHealth(String(replica.state)),
             parentIds: { store_id: String(store.store_id), group_id: String(group.group_id), node_id: String(replica.node_id) },
           })),
@@ -250,6 +266,7 @@ export function Sidebar({
             label: groupLabel(gid),
             type: 'Group' as const,
             icon: <Boxes className="tw-h-4 tw-w-4 tw-text-muted" />,
+            suffix: groupChangeSuffix(group),
             health: toUiHealth(group.state),
             parentIds: { store_id: sid },
             children: replicas.map((r) => ({
@@ -258,7 +275,8 @@ export function Sidebar({
               label: localReplicaLabel(r.replica_id),
               type: 'Replica' as const,
               icon: <HardDrive className="tw-h-4 tw-w-4 tw-text-muted" />,
-              role: toUiReplicaRole(String(r.role), String(r.state)),
+              role: hasRole(r) ? toUiReplicaRole(String(r.role), String(r.state)) : undefined,
+              suffix: replicaStateSuffix(r),
               health: toUiHealth(String(r.state)),
               parentIds: { store_id: sid, group_id: gid, node_id: String(r.node_id ?? '') },
             })),
@@ -266,7 +284,7 @@ export function Sidebar({
         }),
       };
     }))];
-  }, [allServers, nodeHealthById, nodeStores, serverByNodeId, stores, domain, racks, diskdbInstances, capacityUsage, hardwareCapacity, nodeDiskGroups, diskdbNodeIds, diskdbHealthById, diskdbInstanceIdByNodeId, onLoadNodeDisks, onLoadGroupDisks, servicePlans, candidateSummaries, nodeManagement, nodeAuthority, addNodeRequest, candidateReadonly, candidateHasNodes, onCandidatesChanged]);
+  }, [allServers, nodeHealthById, nodeStores, serverByNodeId, stores, domain, racks, diskdbInstances, capacityUsage, hardwareCapacity, nodeDiskGroups, diskdbNodeIds, diskdbHealthById, diskdbInstanceIdByNodeId, onLoadNodeDisks, onLoadGroupDisks, candidateSummaries, nodeAuthority, addNodeRequest, candidateHasNodes, onCandidatesChanged]);
 
   const expandedIds = useMemo(() => {
     const ids: string[] = [];

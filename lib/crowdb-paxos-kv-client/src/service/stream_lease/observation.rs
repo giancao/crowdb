@@ -13,6 +13,8 @@ use crowdb_protocol::{
 
 impl StreamProcessLeaseClient {
     /// Publish one WAL owner's observation only while its exact boot is current.
+    /// The registration stays live for `ttl_ms`, which the owner takes from
+    /// its process lease: longer than the interval of its heartbeats.
     /// # Errors
     /// Rejects expired/replaced boots, malformed observations and unavailable CAS.
     pub async fn publish_chunk_kv_observation(
@@ -21,6 +23,7 @@ impl StreamProcessLeaseClient {
         endpoint: &str,
         observation: &ChunkKvExtra,
         now_ms: u64,
+        ttl_ms: u64,
     ) -> Result<()> {
         if identity.purpose != StreamPurpose::Wal || observation.process_epoch != identity.process_epoch {
             return Err(invalid("observation differs from its WAL process"));
@@ -29,6 +32,7 @@ impl StreamProcessLeaseClient {
             instance_id: identity.instance_id,
             rpc_endpoint: endpoint.into(),
             last_heartbeat_ms: now_ms,
+            ttl_ms,
             extra: Some(ServiceExtra {
                 diskdb: None,
                 kv_server: None,

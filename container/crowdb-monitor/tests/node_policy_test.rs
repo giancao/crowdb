@@ -4,7 +4,7 @@
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 
-use crowdb_monitor::{accept_node_policy, read_node_policy, BootstrapSession, LivenessServer, NodeIdentity};
+use crowdb_monitor::{accept_node_policy, read_node_policy, LivenessServer, NodeIdentity};
 use crowdb_protocol::mgmt::node::deployment::NodeDeploymentOverrides;
 
 #[path = "common/run_root.rs"]
@@ -111,8 +111,6 @@ fn incompatible_overrides_preserve_policy_and_retained_identity_bytes() {
         assert_eq!(fs::read(root.path().join("node-policy.json")).unwrap(), before);
         assert_eq!(NodeIdentity::load_or_create(root.path()).unwrap(), identity);
     }
-    assert!(BootstrapSession::open(root.path(), b"profile", b"config", &["kv"]).is_err());
-    assert!(!root.path().join("bootstrap").exists());
 }
 
 #[test]

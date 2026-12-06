@@ -6,7 +6,7 @@ mod owner_fence_server;
 
 use bytes::Bytes;
 use crowdb_paxos_kv_client::{BatchOp, Error, KvCompareObservation, PaxosKvRpcTransport};
-use crowdb_protocol::chunk_slot::{ChunkServiceIncarnation, ChunkSlotAuthority};
+use crowdb_protocol::chunk_hash_slot::{ChunkHashSlotAuthority, ChunkServiceIncarnation};
 use owner_fence_server::TestOwnerFenceServer;
 use std::time::Duration;
 
@@ -106,10 +106,10 @@ async fn absent_and_existing_empty_values_remain_distinct_through_batch_delete()
 async fn owner_and_record_conditions_identify_the_key_that_actually_failed() {
     let test = TestOwnerFenceServer::start().await;
     let fence = b"/chunkdb/ownership-fence/0";
-    let current = ChunkSlotAuthority::new(4, ChunkServiceIncarnation::try_from([1; 16]).unwrap(), 1)
+    let current = ChunkHashSlotAuthority::new(4, ChunkServiceIncarnation::try_from([1; 16]).unwrap(), 1)
         .unwrap()
         .to_fence_value();
-    let stale = ChunkSlotAuthority::new(3, ChunkServiceIncarnation::try_from([2; 16]).unwrap(), 1)
+    let stale = ChunkHashSlotAuthority::new(3, ChunkServiceIncarnation::try_from([2; 16]).unwrap(), 1)
         .unwrap()
         .to_fence_value();
     let owner = test.client.put_cas(1, 1, fence, &current, 0).await.unwrap();

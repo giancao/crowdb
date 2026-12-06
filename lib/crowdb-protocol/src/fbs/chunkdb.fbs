@@ -65,9 +65,12 @@ enum FBChunkType : int16 {
     BtreePage = 2,
     PageIndex = 3,
     Stream = 4,
-    S3 = 5,
-    IcebergTable = 6,
-    Dataset = 7,
+    S3Dedicated = 5,
+    S3Shared = 6,
+    IcebergTableDedicated = 7,
+    IcebergTableShared = 8,
+    DatasetDedicated = 9,
+    DatasetShared = 10,
 }
 
 // ── Strip types ──────────────────────────────────────────────────
@@ -142,6 +145,8 @@ table FBChunk {
     cleanup_intents:[FBStripCleanupIntent];
     last_strip_replacement:crowdb.rpc.proto.FBInt128;
     owner_key:[ubyte];
+    // Zero means the chunk has no bitmap.
+    bitmap_unit_bytes:uint32;
 }
 
 table FBStripCleanupIntent {
@@ -166,6 +171,7 @@ table FBAllocateChunkRequest {
     writer_epoch:uint64;
     writer_lease_ms:uint64;
     owner_key:[ubyte];
+    bitmap_unit_bytes:uint32;
 }
 
 table FBAllocateChunkResponse {
@@ -176,6 +182,7 @@ table FBAllocateChunkResponse {
     range_start:uint32;
     range_end:uint32;
     chunk:FBChunk;
+    writer_lease_remaining_ms:uint64;
 }
 
 // ── AppendChunk ──────────────────────────────────────────────────
@@ -220,6 +227,7 @@ enum FBStripReservationAction : ubyte {
     Cancel = 2,
     Renew = 3,
     Publish = 4,
+    ReplaceParity = 5,
 }
 
 table FBStripReservationGroup {
@@ -280,6 +288,7 @@ table FBMutateStripReservationRequest {
     acknowledged_cursor:uint64;
     closed_strip_sequence:uint32 = 4294967295;
     lease_ms:uint64;
+    failed_parity:crowdb.diskdb.proto.FBSegment;
 }
 
 table FBMutateStripReservationResponse {
@@ -307,6 +316,30 @@ table FBAdvanceChunkWriteRequest {
 }
 
 table FBAdvanceChunkWriteResponse {
+    id:uint64;
+    rpc_create_nano:uint64;
+    ret_code:FBChunkdbRetCode;
+    error_msg:string;
+    range_start:uint32;
+    range_end:uint32;
+    chunk:FBChunk;
+    writer_lease_remaining_ms:uint64;
+}
+
+// ── RecordChunkValidLength ───────────────────────────
+
+// Anyone who found that an unsealed chunk holds valid data beyond the length
+// its record gives may raise the record to what it found. The request names
+// no writer: it renews no lease and seals nothing.
+table FBRecordChunkValidLengthRequest {
+    id:uint64;
+    rpc_create_nano:uint64;
+    chunk_id:crowdb.rpc.proto.FBInt128;
+    expected_modify_ts:uint64;
+    valid_length:uint64;
+}
+
+table FBRecordChunkValidLengthResponse {
     id:uint64;
     rpc_create_nano:uint64;
     ret_code:FBChunkdbRetCode;
@@ -425,14 +458,26 @@ table FBDeleteChunkResponse {
 
 // ── DeleteChunkRange ─────────────────────────────────────────────
 
+// One byte range of a chunk: [offset, offset + size).
+struct FBChunkRange {
+    offset:uint32;
+    size:uint32;
+}
+
 table FBDeleteChunkRangeRequest {
     id:uint64;
     rpc_create_nano:uint64;
     chunk_id:crowdb.rpc.proto.FBInt128;
-    chunk_offset:uint32;
-    chunk_size:uint32;
+    // Ranges of this one chunk. They are validated together and cleared by
+    // one metadata mutation; one invalid range rejects them all.
+    ranges:[FBChunkRange];
     // Zero lets ChunkDB qualify and atomically fence the current layout.
     expected_modify_ts:uint64;
+    // What the sender knows to be written, zero when it knows nothing. The
+    // owner keeps its position in memory; this mutation carries it along, and
+    // an Active chunk's recorded length is raised to it before the ranges
+    // are checked against that length.
+    valid_length:uint64;
 }
 
 table FBDeleteChunkRangeResponse {
@@ -443,6 +488,9 @@ table FBDeleteChunkRangeResponse {
     range_start:uint32;
     range_end:uint32;
     reclaimed:bool = false;
+    // The chunk record after the call. A writer that still appends to the
+    // chunk takes its next modify_ts from here.
+    chunk:FBChunk;
 }
 
 // ── Replacement Allocation + Fenced Range Swap ─────────────────

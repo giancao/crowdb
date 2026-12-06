@@ -160,16 +160,6 @@ async fn build(
         }
         choices["kind"] = public_name;
         choices["instance_id"] = json!(node.id);
-        choices
-            .as_object_mut()
-            .expect("default service choices")
-            .remove("keepalive_interval_secs");
-        if selected.kind != SetupServiceKind::Chunkdb {
-            choices
-                .as_object_mut()
-                .expect("default service choices")
-                .remove("dynamic_ownership");
-        }
         if selected.kind == SetupServiceKind::ChunkKv {
             metadata(state, binding, &mut choices).await?;
         }
@@ -195,7 +185,7 @@ async fn build(
             super::remote::prepare_credentials(state, binding, &node, &body).await?;
         }
         let configuration =
-            super::remote::configuration(state, &node, &id, &binding.management_seeds, &body).await?;
+            super::remote::configuration(state, &node, &binding.management_seeds, &body).await?;
         let configuration = if selected.kind == SetupServiceKind::ChunkKv {
             catalog::configure(state, binding, configuration).await?
         } else {

@@ -12,7 +12,7 @@ use bytes::Bytes;
 use crate::Result;
 use crowdb_protocol::chunkdb::rpc::Location as ProtoLocation;
 use crowdb_protocol::common::ChunkId;
-use crowdb_protocol::frame::{FrameError, FrameMagic};
+use crowdb_protocol::frame::{FrameError, FrameType};
 
 /// One owner-backed logical payload whose physical frame regions can be
 /// finalized in place and sliced into immutable write views.
@@ -27,8 +27,8 @@ pub trait FramedWriteBuffer: Send {
     /// cannot prepare early may use the default and finalize in the writer.
     fn prepare_frames(
         &mut self,
-        _magic: FrameMagic,
-        _write_time_ms: u64,
+        _magic: FrameType,
+        _write_time_debug_ms: u64,
     ) -> std::result::Result<(), FrameError> {
         Ok(())
     }
@@ -36,9 +36,9 @@ pub trait FramedWriteBuffer: Send {
     fn finalize_frame(
         &mut self,
         index: usize,
-        magic: FrameMagic,
+        magic: FrameType,
         chunk_id: ChunkId,
-        write_time_ms: u64,
+        write_time_debug_ms: u64,
     ) -> std::result::Result<Range<usize>, FrameError>;
     /// Map a finalized physical range to immutable zero-copy owner views.
     fn views(&self, range: Range<usize>) -> std::result::Result<Vec<Bytes>, FrameError>;

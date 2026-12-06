@@ -18,21 +18,21 @@ TEST(ChunkCollector, ReferencedOrPinnedStageRemainsUntilActualOwnersRelease)
     for (size_t step = 0; step < 12; ++step) {
         ASSERT_TRUE(collector.step(*catalog, transport, 17, 1, budget, &progress).ok());
     }
-    EXPECT_EQ(transport.deletions, 0U);
+    EXPECT_EQ(transport.range_deletions, 0U);
     EXPECT_EQ(catalog->largest_pin_window, 64U);
     EXPECT_GT(catalog->pin_calls, 1U);
     catalog->references = 0;
     for (size_t step = 0; step < 12; ++step) {
         ASSERT_TRUE(collector.step(*catalog, transport, 17, 1, budget, &progress).ok());
     }
-    EXPECT_EQ(transport.deletions, 0U);
+    EXPECT_EQ(transport.range_deletions, 0U);
     catalog->pins = 0;
     for (size_t step = 0; step < 12 && catalog->record; ++step) {
         ASSERT_TRUE(collector.step(*catalog, transport, 17, 1, budget, &progress).ok());
     }
     EXPECT_FALSE(catalog->record);
-    EXPECT_EQ(transport.drains, 1U);
-    EXPECT_EQ(transport.deletions, 1U);
+    EXPECT_EQ(transport.drains, 0U);
+    EXPECT_EQ(transport.range_deletions, 1U);
     EXPECT_EQ(progress.logical_capacity_bytes, 4096U);
     EXPECT_EQ(progress.stages_removed, 1U);
 }
@@ -65,7 +65,7 @@ TEST(ChunkCollector, UnknownReferenceReleaseReloadsSameCandidateBeforeAdvancing)
     EXPECT_EQ(catalog->references, 0U);
     EXPECT_EQ(catalog->release_calls, 2U);
     EXPECT_FALSE(catalog->record);
-    EXPECT_EQ(transport.deletions, 1U);
+    EXPECT_EQ(transport.range_deletions, 1U);
 }
 
 TEST(ChunkCollector, UnknownPhysicalDeleteKeepsIdentityForTheNextAcceptedPass)
@@ -89,7 +89,7 @@ TEST(ChunkCollector, UnknownPhysicalDeleteKeepsIdentityForTheNextAcceptedPass)
     ASSERT_TRUE(collector.step(*catalog, transport, 17, 2, budget, &progress).ok());
     EXPECT_FALSE(catalog->record);
     EXPECT_EQ(progress.logical_capacity_bytes, 4096U);
-    EXPECT_EQ(transport.deletions, 2U);
+    EXPECT_EQ(transport.range_deletions, 2U);
 }
 
 TEST(ChunkCollector, MissingRecoveryProofCannotRetireOrDeleteOlderStages)
@@ -103,12 +103,12 @@ TEST(ChunkCollector, MissingRecoveryProofCannotRetireOrDeleteOlderStages)
     ChunkCollectionProgress progress;
     ASSERT_TRUE(collector.step(*catalog, transport, 17, 2, budget, &progress).ok());
     EXPECT_EQ(collector.step(*catalog, transport, 17, 2, budget, &progress).code(), Code::kUnavailable);
-    EXPECT_EQ(transport.deletions, 0U);
+    EXPECT_EQ(transport.range_deletions, 0U);
     catalog->recovered = true;
     for (size_t step = 0; step < 8 && catalog->record; ++step) {
         ASSERT_TRUE(collector.step(*catalog, transport, 17, 2, budget, &progress).ok());
     }
     EXPECT_FALSE(catalog->record);
-    EXPECT_EQ(transport.deletions, 1U);
+    EXPECT_EQ(transport.range_deletions, 1U);
 }
 } // namespace crowdb::tree::detail

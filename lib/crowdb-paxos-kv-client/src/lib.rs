@@ -20,10 +20,14 @@
 mod binding;
 mod client;
 mod config;
+pub mod corr_id;
 mod error;
 mod hardware;
 mod membership;
+pub mod membership_ops;
 mod metrics;
+pub mod mgmt;
+mod operation;
 mod service;
 mod transport;
 
@@ -33,9 +37,9 @@ mod transport;
 pub mod ffi;
 
 pub use binding::{
-    compute_sub_range_assignment, BindingMonitor, BindingStrategy, ChunkServiceHandoffSnapshot,
-    ChunkServiceSnapshot, ChunkSlotMapClient, ChunkdbRangeBinding, ChunkdbRangeStrategy, MonitorTickResult,
-    RangeBindingClient, RangeRouteError, DEFAULT_SUB_RANGE_COUNT,
+    compute_sub_range_assignment, BindingMonitor, BindingStrategy, ChunkHashSlotMapClient,
+    ChunkServiceHandoffSnapshot, ChunkServiceSnapshot, ChunkdbRangeBinding, ChunkdbRangeStrategy,
+    MonitorTickResult, RangeBindingClient, RangeRouteError, DEFAULT_SUB_RANGE_COUNT,
 };
 pub use client::{
     new_client_id, BatchOp, GetOutcome, JournalOp, JournalScanOutcome, PaxosKvClient, ScanDirection,
@@ -50,7 +54,8 @@ pub use hardware::{
 };
 pub use membership::{GroupMembershipClient, GroupMembershipSnapshot};
 pub use metrics::{ClientMetrics, ClientMetricsSnapshot, LeaderChangeEpisode, WindowLatencySnapshot};
-pub use service::registry::DEFAULT_TTL_MS as SERVICE_INSTANCE_TTL_MS;
+pub use operation::{GroupDeletion, GroupOperationClient, GroupOperationSnapshot};
+pub use service::registry::DEFAULT_REGISTRATION_TTL_MS;
 pub use service::{
     DomainMonitorClient, ServiceDiscoveryClient, ServiceRegistryClient, StreamProcessAuthority,
     StreamProcessContext, StreamProcessLeaseClient, StreamProcessLeaseError, StreamProcessLeaseStatus,

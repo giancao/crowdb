@@ -5,7 +5,7 @@ use super::memory_kv::TestKvCluster;
 use crowdb_console_shared::{
     config::{NodeEntry, RackEntry, ServerEntry},
     deployment::{
-        registry::{NodeRegistry, NODES_KEY},
+        registry::{NodeRecord, NodeRegistry, NODES_KEY},
         PreparedBootstrap,
     },
     ConsoleConfig,
@@ -56,7 +56,23 @@ impl TestStorageApi {
             NODES_KEY,
             &serde_json::to_vec(&NodeRegistry {
                 cluster_id: prepared.identity.cluster_id.clone(),
-                nodes: vec![],
+                // The node this console runs on is an admitted member.
+                nodes: vec![NodeRecord {
+                    discovery_id: "discovery-2".into(),
+                    node_id: 2,
+                    physical_host_id: "host-2".into(),
+                    rack_id: 1,
+                    host: "127.0.0.1".into(),
+                    web_port: 9090,
+                    kv_management_port: 10135,
+                    kv_rpc_port: 11135,
+                    ssh_port: 22,
+                    ssh_user: "crowdb".into(),
+                    operation_id: "admit-2".into(),
+                    host_key: None,
+                    confirmed: true,
+                    cancelled: false,
+                }],
             })
             .unwrap(),
             None,

@@ -1,14 +1,14 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-#include "backend/chunk/rpc_chunk_allocation.h"
-#include "backend/chunk/rpc_chunk_transport.h"
 #include "chunkdb_generated.h"
 #include "common/test_chunk_route_service.h"
 #include "crowdb-rpc/c_api.h"
 #include "diskdb_generated.h"
 #include "diskio_generated.h"
 #include "msg_type_generated.h"
+#include "page_store/chunk/rpc_chunk_allocation.h"
+#include "page_store/chunk/rpc_chunk_transport.h"
 
 #include <gtest/gtest.h>
 
@@ -94,7 +94,7 @@ extern "C" void handle_allocate(uint64_t request_id, uint64_t /*unused*/, uint16
     const auto *request = flatbuffers::GetRoot<FBAllocateChunkRequest>(control);
     state->request_valid.store(request->chunk_id() != nullptr && request->write_granularity() == 1024U &&
                                    request->strip_count() == 4 && request->strip_type() == FBStripType_Mirror &&
-                                   request->copy_count() == 3 &&
+                                   request->copy_count() == 3 && request->bitmap_unit_bytes() == 4096U &&
                                    (request->chunk_type() == FBChunkType_BtreePage ||
                                     request->chunk_type() == crowdb::chunkdb::proto::FBChunkType_PageIndex) &&
                                    request->writer_epoch() == 17,
@@ -114,10 +114,11 @@ extern "C" void handle_allocate(uint64_t request_id, uint64_t /*unused*/, uint16
                                           FBStripBody_FBMirrorStrip, mirror.Union());
     const auto strips =
         builder.CreateVector(std::vector<flatbuffers::Offset<crowdb::chunkdb::proto::FBChunkStrip>>{strip});
-    const auto chunk    = CreateFBChunk(builder, &chunk_id, 3, FBChunkState_Active, 1, 0, 256U * 1024U, 0, strips,
-                                        request->chunk_type(), 17, 4);
-    const auto response = CreateFBAllocateChunkResponse(
-        builder, request_id, 0, crowdb::chunkdb::proto::FBChunkdbRetCode_Success, 0, 0, 0, chunk);
+    const auto chunk = CreateFBChunk(builder, &chunk_id, 3, FBChunkState_Active, 1, 0, 256U * 1024U, 0, strips,
+                                     request->chunk_type(), 17, 4);
+    const auto response =
+        CreateFBAllocateChunkResponse(builder, request_id, 0, crowdb::chunkdb::proto::FBChunkdbRetCode_Success, 0, 0, 0,
+                                      chunk, request->writer_lease_ms());
     builder.Finish(response);
     static_cast<void>(crowdb_rpc_server_submit_response(state->server, connection, builder.GetBufferPointer(),
                                                         builder.GetSize(), nullptr, 0, FBMsgType_EAllocateChunkResponse,
@@ -283,7 +284,7 @@ TEST(RpcChunkTransport, ResolvesEachChunkOwnerAndReleasesRouteLeases)
         ASSERT_TRUE(await_chunk_rpc<&RpcChunkTransport::submit_allocate_fixed_chunk>(
                         transport, allocated, 4U * 1024U * 1024U, 17, PagePurpose::kBtreePage)
                         .ok());
-        EXPECT_TRUE(await_chunk_rpc<&RpcChunkTransport::submit_advance_write>(transport, allocated, 0, 4).ok());
+        EXPECT_TRUE(transport.record_written(allocated, 4).ok());
         EXPECT_TRUE(await_chunk_rpc<&RpcChunkTransport::submit_seal_chunk>(transport, allocated, 17, 4).ok());
         ChunkLayout other;
         EXPECT_TRUE(
@@ -291,7 +292,7 @@ TEST(RpcChunkTransport, ResolvesEachChunkOwnerAndReleasesRouteLeases)
                 .ok());
         EXPECT_EQ(other.chunk_id.low, 101);
         EXPECT_EQ(fixture.services[0].allocations.load(), 1U);
-        EXPECT_EQ(fixture.services[0].advances.load(), 1U);
+        EXPECT_EQ(fixture.services[0].advances.load(), 0U);
         EXPECT_EQ(fixture.services[0].seals.load(), 1U);
         EXPECT_EQ(fixture.services[0].sealed_bytes.load(), 4U);
         EXPECT_EQ(fixture.services[1].queries.load(), 1U);
@@ -341,7 +342,7 @@ TEST(RpcChunkTransport, DoesNotResubmitAllocationAfterAnUnknownOutcome)
     EXPECT_EQ(fixture.services[0].allocations.load(), 1U);
     EXPECT_EQ(fixture.services[1].allocations.load(), 0U);
     EXPECT_EQ(fixture.refreshes.load(), 1U);
-    EXPECT_TRUE(await_route_counts(fixture, 1, 0));
+    EXPECT_TRUE(await_route_counts(fixture, 0, 0));
 }
 
 } // namespace

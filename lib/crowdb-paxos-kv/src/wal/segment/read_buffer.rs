@@ -7,7 +7,7 @@ use bytes::Bytes;
 
 use crate::wal::WalFile;
 
-const READ_AHEAD: usize = 1024 * 1024;
+pub(super) const READ_AHEAD: usize = 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct SegmentReadBuffer {

@@ -7,12 +7,11 @@
 //!
 //! Covers general-value tests and `PxSlotNode` integration scenarios.
 
-use crowdb_paxos_kv::paxos::roles::{PxBallot, PxLogEntry};
+use crowdb_paxos_kv::paxos::roles::{PxBallot, PxLogEntry, PxProposalNumber};
 use crowdb_paxos_kv::paxos::slot_list::PxSlotList;
-use crowdb_paxos_kv::paxos::slot_node::PxSlotNode;
+use crowdb_paxos_kv::paxos::slot_node::{PxSlotNode, PxSlotState};
 
 const SLOT_CHUNK_SIZE: usize = 1024;
-use std::ptr::null_mut;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 // ---------- general value tests ----------
@@ -257,11 +256,10 @@ fn slot_node_insert_and_promise() {
     let guard = list.insert_if_empty(5, PxSlotNode::default());
     let node: &PxSlotNode = &guard;
 
-    let ballot = PxBallot::new(1, 1);
-    let result = node.cas_promised(null_mut(), ballot);
-    assert!(result.is_ok());
+    let number = PxProposalNumber::new(1, PxBallot::new(1, 1));
+    assert!(node.replace(None, PxSlotState::new(number, None)));
 
-    assert_eq!(node.promised(), Some(&ballot));
+    assert_eq!(node.state().map(PxSlotState::promised), Some(number));
     drop(guard);
 }
 
@@ -274,10 +272,13 @@ fn slot_node_accept_after_promise() {
     let ballot = PxBallot::new(2, 1);
     let entry = make_entry(7, ballot);
 
-    node.cas_promised(null_mut(), ballot).unwrap();
-    node.cas_accepted(null_mut(), entry.clone()).unwrap();
+    assert!(node.replace(None, PxSlotState::new(entry.number(), None)));
+    let promised = node.state();
+    assert!(node.replace(promised, PxSlotState::new(entry.number(), Some(entry.clone()))));
+    // The state the accept replaced is no longer the one to replace.
+    assert!(!node.replace(promised, PxSlotState::new(entry.number(), None)));
 
-    assert_eq!(node.accepted(), Some(&entry));
+    assert_eq!(node.state().and_then(PxSlotState::accepted), Some(&entry));
     drop(guard);
 }
 
@@ -286,13 +287,14 @@ fn slot_node_duplicate_insert_returns_same() {
     let list = PxSlotList::new();
     let g1 = list.insert_if_empty(3, PxSlotNode::default());
     let node1: &PxSlotNode = &g1;
-    node1.cas_promised(null_mut(), PxBallot::new(1, 1)).unwrap();
+    let number = PxProposalNumber::new(1, PxBallot::new(1, 1));
+    assert!(node1.replace(None, PxSlotState::new(number, None)));
     drop(g1);
 
     let g2 = list.insert_if_empty(3, PxSlotNode::default());
     let node2: &PxSlotNode = &g2;
     // The node returned by duplicate insert is the same one
-    assert_eq!(node2.promised(), Some(&PxBallot::new(1, 1)));
+    assert_eq!(node2.state().map(PxSlotState::promised), Some(number));
     drop(g2);
 }
 
@@ -302,14 +304,18 @@ fn slot_node_multiple_slots() {
     for i in 0..50u64 {
         let guard = list.insert_if_empty(i, PxSlotNode::default());
         let node: &PxSlotNode = &guard;
-        node.cas_promised(null_mut(), PxBallot::new(i, i)).unwrap();
+        let number = PxProposalNumber::new(i, PxBallot::new(i, i));
+        assert!(node.replace(None, PxSlotState::new(number, None)));
         drop(guard);
     }
 
     for i in 0..50u64 {
         let guard = list.get(i).unwrap();
         let node: &PxSlotNode = &guard;
-        assert_eq!(node.promised(), Some(&PxBallot::new(i, i)));
+        assert_eq!(
+            node.state().map(PxSlotState::promised),
+            Some(PxProposalNumber::new(i, PxBallot::new(i, i)))
+        );
     }
 }
 
@@ -319,7 +325,8 @@ fn slot_node_trim_and_reclaim_with_live_refs() {
     for i in 0..(SLOT_CHUNK_SIZE as u64) {
         let guard = list.insert_if_empty(i, PxSlotNode::default());
         let node: &PxSlotNode = &guard;
-        node.cas_promised(null_mut(), PxBallot::new(i, 1)).unwrap();
+        let number = PxProposalNumber::new(i, PxBallot::new(i, 1));
+        assert!(node.replace(None, PxSlotState::new(number, None)));
         drop(guard);
     }
 

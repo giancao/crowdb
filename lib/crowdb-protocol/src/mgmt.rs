@@ -167,6 +167,33 @@ pub struct JoinGroupRequest {
     pub peer_endpoint: String,
     #[serde(default)]
     pub bootstrap: Option<SystemBootstrapIdentity>,
+    /// The membership boundary of the epoch the members are in, read from
+    /// the supplying member's group status. The joining replica catches up
+    /// in that epoch and, like its members, decides nothing at or below it.
+    #[serde(default)]
+    pub membership_boundary_slot: u64,
+}
+
+/// Where a joining replica starts from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum JoinStart {
+    /// A snapshot imported from the supplying member.
+    Snapshot,
+    /// The Tree the node already held for the group.
+    LocalTree,
+    /// The replica had joined before this request.
+    AlreadyJoined,
+}
+
+/// `POST /stores/{sid}/groups/{gid}/join` reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
+pub struct JoinGroupResult {
+    pub start: JoinStart,
+    /// The slot the replica's Tree covers when the join returns.
+    pub start_slot: u64,
 }
 
 // ── Step-down ───────────────────────────────────────────────────
@@ -187,6 +214,54 @@ pub struct StepDownResult {
     pub accepted: bool,
     pub current_term: u64,
     pub current_leader_id: u64,
+}
+
+/// `POST /stores/{sid}/groups/{gid}/decide-through` body.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
+pub struct DecideThroughRequest {
+    /// Every slot up to this one is to be decided before the next
+    /// membership change.
+    pub boundary_slot: u64,
+}
+
+/// `POST /stores/{sid}/groups/{gid}/decide-through` response.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
+pub struct DecideThroughResult {
+    /// `false` when this replica does not lead or is still recovering.
+    pub leader: bool,
+    /// Every slot up to the boundary is chosen on the leader. `false` while
+    /// its repair is still filling slots: ask again.
+    pub done: bool,
+    pub contiguous_chosen: u64,
+}
+
+// ── Flush ───────────────────────────────────────────────────────
+
+/// `POST /stores/{sid}/groups/{gid}/flush` body. A request without a body
+/// is an ordinary flush.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
+pub struct FlushRequest {
+    /// Run one flush with persistent and return when it has ended: the
+    /// replica's durable coverage then includes what it had applied. An
+    /// ordinary flush gives no durability.
+    #[serde(default)]
+    pub persistent: bool,
+}
+
+/// `POST /stores/{sid}/groups/{gid}/flush` response.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
+pub struct FlushResult {
+    pub store_id: u64,
+    pub group_id: u64,
+    pub accepted: bool,
+    /// The slot up to which the replica's Tree is durable, as the group
+    /// status reports it. Only a persistent flush advances it.
+    #[serde(default)]
+    pub durable_slot: u64,
 }
 
 // ── Wipe user data ──────────────────────────────────────────────
@@ -229,6 +304,41 @@ pub struct SystemBootstrapIdentity {
     pub operation_id: String,
     pub configuration_digest: String,
 }
+
+/// Local evidence for resuming an already chosen Group 0 install without a leader.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemInstallEvidence {
+    pub bootstrap: SystemBootstrapIdentity,
+    pub replica_id: u64,
+    pub epoch: u64,
+    pub boundary: u64,
+    pub members: Vec<RemoteReplicaInfo>,
+    pub applied_membership: Option<crate::kv_membership::GroupMembership>,
+    pub durable_slot: u64,
+}
+
+impl SystemInstallEvidence {
+    /// Compare the same persisted participant state at evidence collection and installation.
+    ///
+    /// # Errors
+    /// Returns a serialization error if evidence cannot be encoded.
+    pub fn fingerprint(&self) -> Result<String, serde_json::Error> {
+        use sha2::{Digest, Sha256};
+        Ok(format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&(
+                &self.bootstrap,
+                self.replica_id,
+                self.epoch,
+                self.boundary,
+                &self.members,
+                &self.applied_membership
+            ))?)
+        ))
+    }
+}
+
+pub const SYSTEM_INSTALL_CONDITION: &str = "x-crowdb-system-install-condition";
 
 /// Reserve bootstrap ownership without creating stores or starting elections.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -326,6 +436,32 @@ pub struct StoreStatus {
     pub messages: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<GroupStatus>,
+    /// Groups of this store that the node hosts but does not run: their
+    /// journal was found damaged at startup. They are not in `groups`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub damaged_groups: Vec<DamagedGroupStatus>,
+}
+
+/// A group whose journal the node found damaged at startup. The replica
+/// answers no request until it is replaced under a new replica id.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
+pub struct DamagedGroupStatus {
+    pub group_id: u64,
+    /// The replica id the node holds for this group.
+    pub replica_id: u64,
+    /// The damaged segments and what is wrong with each.
+    pub reason: String,
+    pub detected_unix_ms: u64,
+}
+
+/// One retained Local Tree root. The last row of a root listing is latest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
+pub struct LocalRootInfo {
+    pub snapshot_seq: u64,
+    pub last_applied_slot: u64,
+    pub commit_time_ms: u64,
 }
 
 /// One group within a `StoreStatus`.
@@ -355,6 +491,24 @@ pub struct GroupStatus {
     /// slot). `None` until the group's read-registry handles are wired.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_state: Option<ReadStateView>,
+    /// Membership epoch this replica has installed.
+    #[serde(default)]
+    pub membership_epoch: u64,
+    /// Boundary the installed epoch came with: this configuration decides
+    /// nothing at or below it.
+    #[serde(default)]
+    pub membership_boundary_slot: u64,
+    /// Highest slot this replica accepted, promised or applied. The next
+    /// boundary is the highest report of the members that installed.
+    #[serde(default)]
+    pub membership_boundary_report: u64,
+    /// Slot up to which this replica's Tree is durable.
+    #[serde(default)]
+    pub durable_slot: u64,
+    /// How long a leader lease of this group can outlive its last renewal:
+    /// the next membership change starts no sooner after a boundary is fixed.
+    #[serde(default)]
+    pub membership_change_wait_ms: u64,
 }
 
 /// Inflight admission status snapshot.

@@ -2,7 +2,7 @@
 // Licensed under the Apache License, Version 2.0.
 #include "flush_subtree.h"
 #include "page_load.h"
-#include "snapshot/primary_backing.h"
+#include "snapshot/primary_page_block.h"
 
 #include <algorithm>
 #include <limits>
@@ -25,7 +25,7 @@ void FlushBatch::State::Subtree::prepare_builder()
         owner.metadata, owner.captured, owner.coverage_record, limits, [this](uint64_t *output) {
             auto next = owner.next_pid.load(std::memory_order_relaxed);
             do {
-                if (next >= MappingView::kPageLimit) {
+                if (next >= MappingTable::kPageLimit) {
                     return Status::resource_exhausted("flush PID space exhausted");
                 }
             } while (!owner.next_pid.compare_exchange_weak(next, next + 1, std::memory_order_relaxed));
@@ -90,7 +90,45 @@ void FlushBatch::State::Subtree::leaf()
         return;
     }
     prepare_builder();
-    const auto &input = range && range->prepared_page ? range->prepared_page : expected;
+    const auto &input     = range && range->prepared_page ? range->prepared_page : expected;
+    const auto  candidate = owner.options.layout_candidate_bytes;
+    if (candidate != 0 && input->metrics.page_size_estimate_bytes < candidate) {
+        // The leaf cannot have reached the ordinary split size. It keeps its
+        // route and reads no base; the round that lays it out makes its size
+        // and counts exact again.
+        output.pids.clear();
+        output.separators.clear();
+        output.pids.push_back(pid);
+        auto result = input == expected ? Status::Ok() : builder->replace(pid, input);
+        if (result.ok()) {
+            result = coalesce_leaf(builder->options.pages);
+        }
+        if (const auto kept = builder->lookup(pid); result.ok() && kept != expected) {
+            // More than one page of estimated bytes: whoever writes this leaf
+            // lays it out first.
+            const bool split = !kept->metrics.page_size_known &&
+                               kept->metrics.page_size_estimate_bytes > builder->options.pages.target_page_bytes;
+            if (kept == input || kept->metrics.split_candidate != split) {
+                auto page = detail::reserved_shared<PageEntry>(builder->options.metadata, *kept);
+                page->primary.reset();
+                page->metrics.consolidate_candidate = false;
+                page->metrics.split_candidate       = split;
+                page->metrics.split_ready           = false;
+                result                              = builder->replace(pid, std::move(page));
+            }
+        }
+        if (!result.ok()) {
+            complete(std::move(result));
+            return;
+        }
+#ifdef CROWDB_TREE_TEST_UTIL
+        if (owner.options.after_page_for_tests) {
+            owner.options.after_page_for_tests(pid, 0);
+        }
+#endif
+        finish_pages();
+        return;
+    }
     if (!loaded_leaf) {
         loaded_leaf =
             detail::reserved_shared<PageState>(builder->options.metadata, *input->leaf, builder->options.metadata);
@@ -121,7 +159,8 @@ void FlushBatch::State::Subtree::leaf()
     limits.max_sources = std::max(limits.max_sources, loaded_leaf->bases.size() + loaded_leaf->overlays.size());
     if (!layout) {
         layout_metrics.emplace(owner.publisher.work_metrics(), TreeStage::PageLayout, tree_metrics_now_ns());
-        layout = detail::reserved_unique<detail::SplitWindowCursor>(owner.metadata, loaded_leaf, limits);
+        layout = detail::reserved_unique<detail::SplitWindowCursor>(owner.metadata, loaded_leaf, limits,
+                                                                    owner.options.persistent);
     }
     auto result = layout->advance_complete();
     if (!result.ok()) {
@@ -134,6 +173,10 @@ void FlushBatch::State::Subtree::leaf()
     }
     if (layout_metrics) {
         (void)layout_metrics->finish(TreeOutcome::Success, tree_metrics_now_ns());
+    }
+    if (candidate != 0 && !layout->layout().separators.empty() && layout->whole_bytes() < candidate) {
+        // The estimate overstated the leaf: it stays whole, now with exact sizes.
+        layout->keep_whole();
     }
     std::optional<TreeMetricsOperation> split_metrics;
     if (!layout->layout().separators.empty()) {
@@ -155,9 +198,13 @@ void FlushBatch::State::Subtree::leaf()
         complete(std::move(result));
         return;
     }
+    // An ordinary flush may already have recorded the smaller size, so a
+    // persistent round offers every leaf it lays out to the sibling merge
+    // and lets the final sizes decide.
     shrank =
         output.pids.size() == 1 &&
-        ((expected->metrics.kv_known && layout->layout().statistics.front().kv_count < expected->metrics.kv_count) ||
+        (owner.options.persistent ||
+         (expected->metrics.kv_known && layout->layout().statistics.front().kv_count < expected->metrics.kv_count) ||
          (collect_tombstone && expected->metrics.page_size_known &&
           layout->layout().primary_bytes.front() < expected->metrics.page_size_bytes));
     result = coalesce_leaf(limits);
@@ -184,7 +231,7 @@ std::optional<Status> FlushBatch::State::Subtree::load() noexcept
         if (expected->level != 0) {
             if (auto *loader = dynamic_cast<AsyncStorePageLoader *>(owner.options.loader.get())) {
                 return loader->read_inner(
-                    expected->inner_backing, &inner,
+                    expected->inner_page_block, &inner,
                     [this, keep = owner.weak_from_this().lock()](Status result, InnerDecode decode) noexcept {
                         status       = std::move(result);
                         decode_index = std::move(decode);
@@ -192,8 +239,8 @@ std::optional<Status> FlushBatch::State::Subtree::load() noexcept
                     });
             }
             index_load_events.store(0, std::memory_order_relaxed);
-            owner.options.loader->load_inner(expected->inner_backing, [this, keep = owner.weak_from_this().lock()](
-                                                                          Status result, auto page) noexcept {
+            owner.options.loader->load_inner(expected->inner_page_block, [this, keep = owner.weak_from_this().lock()](
+                                                                             Status result, auto page) noexcept {
                 status = std::move(result);
                 inner  = std::move(page);
                 if (status.ok() && !inner) {
@@ -208,10 +255,11 @@ std::optional<Status> FlushBatch::State::Subtree::load() noexcept
             }
             return std::nullopt;
         }
-        const bool shared_backing =
+        const bool shared_page_block =
             std::ranges::any_of(loaded_leaf->bases, [](const BaseRef &base) { return base.clipped && !base.resident; });
-        const auto &loader = !shared_backing && owner.options.consolidation_loader ? owner.options.consolidation_loader
-                                                                                   : owner.options.loader;
+        const auto &loader = !shared_page_block && owner.options.consolidation_loader
+                               ? owner.options.consolidation_loader
+                               : owner.options.loader;
         return read_leaf_bases(*loader, *loaded_leaf, builder->options.metadata,
                                [this, keep = owner.weak_from_this().lock()](Status result, LeafDecode decode) noexcept {
                                    status       = std::move(result);
@@ -285,9 +333,16 @@ Status FlushBatch::State::Subtree::coalesce_leaf(const PageMaintenanceLimits &li
                     page->metrics.overlay_entries, TreeWorkCause::Flush);
         record_work(owner.publisher.work_metrics(), TreeWorkCounter::CoalesceOutputEntries, output_entries,
                     TreeWorkCause::Flush);
-        LeafLayoutStats stats{.kv_count = page->metrics.kv_count, .kv_bytes = page->metrics.kv_bytes};
-        auto result = builder->make_leaf(output_pid, page, std::move(compacted.page),
-                                         page->metrics.page_size_bytes - compacted.removed_primary_bytes, {}, &stats);
+        LeafLayoutStats stats{.kv_count  = page->metrics.kv_count,
+                              .kv_bytes  = page->metrics.kv_bytes,
+                              .key_bytes = page->metrics.key_bytes};
+        // A leaf that was not laid out carries an estimate, which stays one.
+        const bool exact = page->metrics.page_size_known && page->metrics.kv_known;
+        auto       result =
+            exact ? builder->make_leaf(output_pid, page, std::move(compacted.page),
+                                       page->metrics.page_size_bytes - compacted.removed_primary_bytes, {}, &stats)
+                  : builder->make_leaf(output_pid, page, std::move(compacted.page), std::nullopt, {}, nullptr,
+                                       compacted.removed_primary_bytes);
         if (!result.ok()) {
             return result;
         }

@@ -73,16 +73,11 @@ fn validate_origin(origin: &str) -> Result<String, ApiError> {
 
 fn origin(state: &AppState, protocol: &str) -> Result<Option<String>, ApiError> {
     let environment = protocol_environment(protocol).ok_or_else(|| err_400("Unknown Access protocol"))?;
-    if state.node_monitor_url.is_some() {
-        if let Some(value) = crate::services::access::origin(state, protocol) {
-            return validate_origin(&value).map(Some);
-        }
+    if let Some(value) = crate::services::access::origin(state, protocol) {
+        return validate_origin(&value).map(Some);
     }
     if let Ok(value) = std::env::var(environment) {
         return validate_origin(&value).map(Some);
-    }
-    if state.managed_mode {
-        return Ok(None);
     }
     if let Some(value) = crate::services::access::origin(state, protocol) {
         return validate_origin(&value).map(Some);
@@ -102,7 +97,7 @@ pub(crate) async fn connections(State(state): State<AppState>) -> Result<Json<Va
     Ok(Json(
         json!({"iceberg":iceberg,"s3":origin(&state,"s3")?,"dataset":origin(&state,"dataset")?,
         "iceberg_ready":reader.is_some() && iceberg.is_some(),
-        "configurable":!state.managed_mode,"max_request_bytes":BODY_LIMIT}),
+        "configurable":true,"max_request_bytes":BODY_LIMIT}),
     ))
 }
 
@@ -153,7 +148,7 @@ pub(crate) async fn configure(
     }
     let environment =
         protocol_environment(&connection.protocol).ok_or_else(|| err_400("Unknown Access protocol"))?;
-    if state.managed_mode || std::env::var_os(environment).is_some() {
+    if std::env::var_os(environment).is_some() {
         return Err((
             StatusCode::CONFLICT,
             Json(ErrorBody {

@@ -46,8 +46,6 @@ pub use runtime::{
 };
 #[cfg(feature = "test-util")]
 pub use runtime::{publish_file_for_tests, resume_file_operations_for_tests};
-#[cfg(feature = "test-util")]
-pub use startup::accept_startup_mode_for_tests;
 pub use startup::{
     accept_node_policy, accept_node_policy_with_port_offset, read_node_policy,
     resolve_node_policy_with_port_offset,
@@ -59,14 +57,6 @@ pub use candidates::CandidateCache;
 pub use discovery::{DiscoveryConfig, DiscoveryError, NodeDiscovery, NODE_SERVICE_TYPE};
 
 pub use identity::{NodeIdentity, NodeIdentityError};
-
-#[cfg(feature = "test-util")]
-pub(crate) fn write_single_binding(
-    root: &std::path::Path,
-    binding: &crowdb_protocol::mgmt::node::NodeBinding,
-) -> std::io::Result<()> {
-    durable::write(&root.join("node-binding.json"), binding)
-}
 
 #[cfg(feature = "test-util")]
 pub use runtime::NodeServiceForTests;

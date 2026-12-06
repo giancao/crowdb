@@ -9,62 +9,91 @@
 namespace crowdb::protocol
 {
 
-[[nodiscard]] inline FrameError parse_frame_role(std::span<const uint8_t> bytes, FrameMagic magic,
-                                                 size_t payload_offset, FrameGroupFields *out)
-{
-    if (payload_offset == kFrameV2HeaderBytes && bytes[14] == 0 && magic != FrameMagic::StreamV2) {
-        *out = {};
-        return FrameError::Ok;
-    }
-    if (payload_offset != kFrameGroupHeaderBytes || magic != FrameMagic::StreamV2 ||
-        (bytes[14] != 1 && bytes[14] != 2)) {
-        return FrameError::InvalidRole;
-    }
-    *out = {.role  = static_cast<FrameRole>(bytes[14]),
-            .value = read_u64_le(bytes.data() + 15),
-            .count = read_u32_le(bytes.data() + 23)};
-    if (out->count == 0 || (out->role == FrameRole::Head && out->value == 0)) {
-        return FrameError::InvalidGroup;
-    }
-    return FrameError::Ok;
-}
-
-[[nodiscard]] inline FrameError parse_frame(std::span<const uint8_t> bytes, FrameChunkId expected_chunk_id,
-                                            ParsedFrame *out)
+// Physical length of the frame that starts with these bytes. Only the magic,
+// type, flags and stored length are read, so a scanner can size its read.
+[[nodiscard]] inline FrameError frame_length_from_prefix(std::span<const uint8_t> bytes, size_t *length)
 {
     if (bytes.size() < kFrameHeaderPrefixBytes) {
         return FrameError::Incomplete;
     }
-    const uint16_t magic_value  = read_u16_le(bytes.data());
-    const auto     parsed_magic = frame_magic(magic_value);
-    if (!parsed_magic.has_value()) {
+    if (bytes[0] != kFrameMagic[0] || bytes[1] != kFrameMagic[1]) {
         return FrameError::UnknownMagic;
     }
-    const uint16_t payload_offset = read_u16_le(bytes.data() + 2);
-    const uint16_t payload_size   = read_u16_le(bytes.data() + 4);
-    if (payload_offset < kFrameHeaderPrefixBytes) {
-        return FrameError::InvalidPayloadOffset;
+    if (!frame_type(bytes[2]).has_value()) {
+        return FrameError::UnknownType;
     }
-    if (payload_offset != kFrameV2HeaderBytes && payload_offset != kFrameGroupHeaderBytes) {
-        return FrameError::InvalidPayloadOffset;
+    const uint8_t flags = bytes[3];
+    if ((flags & ~(kFrameFlagExtended | kFrameFlagContinuation)) != 0 || flags == kFrameFlagContinuation) {
+        return FrameError::InvalidFlags;
     }
-    const size_t physical_length = static_cast<size_t>(payload_offset) + payload_size + kFrameFooterBytes;
-    if (physical_length > kMaxFrameBytes) {
+    const size_t header   = (flags & kFrameFlagExtended) == 0 ? kFrameHeaderBytes : kFrameExtendedHeaderBytes;
+    const size_t physical = header + read_u16_le(bytes.data() + 5) + kFrameFooterBytes;
+    if (physical > kMaxFrameBytes) {
         return FrameError::FrameTooLarge;
+    }
+    if (length != nullptr) {
+        *length = physical;
+    }
+    return FrameError::Ok;
+}
+
+// Parse and range-check a complete header, including its frame extension.
+[[nodiscard]] inline FrameError parse_frame_header(std::span<const uint8_t> bytes, FrameHeader *out)
+{
+    if (const auto error = frame_length_from_prefix(bytes, nullptr); error != FrameError::Ok) {
+        return error;
+    }
+    const uint8_t flags = bytes[3];
+    const size_t  size  = (flags & kFrameFlagExtended) == 0 ? kFrameHeaderBytes : kFrameExtendedHeaderBytes;
+    if (bytes.size() < size) {
+        return FrameError::Incomplete;
+    }
+    if (bytes[4] > static_cast<uint8_t>(FrameCodec::Lz4)) {
+        return FrameError::UnsupportedTransform;
+    }
+    const auto type = frame_type(bytes[2]);
+    if (!type.has_value()) {
+        return FrameError::UnknownType;
+    }
+    FrameHeader header{.type         = *type,
+                       .extension    = {},
+                       .codec        = static_cast<FrameCodec>(bytes[4]),
+                       .stored_bytes = read_u16_le(bytes.data() + 5),
+                       .clear_bytes  = read_u16_le(bytes.data() + 7),
+                       .raw_bytes    = read_u16_le(bytes.data() + 9)};
+    if ((flags & kFrameFlagExtended) != 0) {
+        header.extension = {.kind  = (flags & kFrameFlagContinuation) == 0 ? FrameExtensionKind::First
+                                                                           : FrameExtensionKind::Continuation,
+                            .value = read_u64_le(bytes.data() + 11),
+                            .count = read_u32_le(bytes.data() + 19)};
+    }
+    if (const auto error = validate_frame_header(header); error != FrameError::Ok) {
+        return error;
+    }
+    if (out != nullptr) {
+        *out = header;
+    }
+    return FrameError::Ok;
+}
+
+// Parse and verify one complete frame: header ranges, CRC, then the id and the
+// type it implies. The payload is returned as stored; nothing is decompressed.
+[[nodiscard]] inline FrameError parse_frame(std::span<const uint8_t> bytes, FrameChunkId expected_chunk_id,
+                                            ParsedFrame *out)
+{
+    size_t physical_length = 0;
+    if (const auto error = frame_length_from_prefix(bytes, &physical_length); error != FrameError::Ok) {
+        return error;
+    }
+    FrameHeader header;
+    if (const auto error = parse_frame_header(bytes, &header); error != FrameError::Ok) {
+        return error;
     }
     if (bytes.size() < physical_length) {
         return FrameError::Incomplete;
     }
-    const size_t     footer_start = physical_length - kFrameFooterBytes;
-    const auto       magic        = *parsed_magic;
-    FrameGroupFields group;
-    const FrameError role_error = parse_frame_role(bytes, magic, payload_offset, &group);
-    if (role_error != FrameError::Ok) {
-        return role_error;
-    }
-    const uint32_t crc          = crowdb::common::crc32c(bytes.data(), footer_start);
-    const uint32_t expected_crc = read_u32_le(bytes.data() + footer_start);
-    if (crc != expected_crc) {
+    const size_t footer_start = physical_length - kFrameFooterBytes;
+    if (crowdb::common::crc32c(bytes.data(), footer_start) != read_u32_le(bytes.data() + footer_start)) {
         return FrameError::ChecksumMismatch;
     }
     const FrameChunkId chunk_id{
@@ -74,29 +103,32 @@ namespace crowdb::protocol
     if (chunk_id != expected_chunk_id) {
         return FrameError::ChunkIdMismatch;
     }
+    if (!frame_type_matches_id(header.type, chunk_id)) {
+        return FrameError::TypeMismatch;
+    }
     if (out != nullptr) {
+        // Nothing checks the writer's time.
+        uint64_t write_time = 0;
+        for (uint32_t index = 0; index != 6; ++index) {
+            write_time |= static_cast<uint64_t>(bytes[footer_start + 20 + index]) << (index * 8U);
+        }
         *out = ParsedFrame{
-            .header =
-                {
-                         .magic          = *parsed_magic,
-                         .payload_offset = payload_offset,
-                         .payload_size   = payload_size,
-                         .write_time_ms  = read_u64_le(bytes.data() + 6),
-                         },
-            .group           = group,
-            .payload         = bytes.subspan(payload_offset, payload_size),
-            .chunk_id        = chunk_id,
-            .physical_length = physical_length,
+            .header              = header,
+            .payload             = bytes.subspan(header.header_bytes(), header.stored_bytes),
+            .chunk_id            = chunk_id,
+            .write_time_debug_ms = write_time,
+            .physical_length     = physical_length,
         };
     }
     return FrameError::Ok;
 }
 
+// Untransformed frames of one object whose length its location supplies.
 [[nodiscard]] inline FrameError parse_frames(std::span<const uint8_t> bytes, FrameChunkId expected_chunk_id,
-                                             FrameMagic expected_magic, size_t logical_length,
+                                             FrameType expected_type, size_t logical_length,
                                              std::vector<uint8_t> *payload)
 {
-    if (payload == nullptr || framed_physical_length(logical_length, kFrameV2HeaderBytes) != bytes.size()) {
+    if (payload == nullptr || framed_physical_length(logical_length) != bytes.size()) {
         return FrameError::Incomplete;
     }
     payload->clear();
@@ -108,8 +140,9 @@ namespace crowdb::protocol
         if (error != FrameError::Ok) {
             return error;
         }
-        if (frame.header.magic != expected_magic || frame.physical_length > bytes.size() - offset) {
-            return FrameError::UnknownMagic;
+        if (frame.header.type != expected_type || frame.header.extension.kind != FrameExtensionKind::None ||
+            frame.header.codec != FrameCodec::None || frame.physical_length > bytes.size() - offset) {
+            return FrameError::InvalidExtension;
         }
         payload->insert(payload->end(), frame.payload.begin(), frame.payload.end());
         offset += frame.physical_length;
@@ -125,13 +158,12 @@ namespace crowdb::protocol
 {
     size_t offset = 0;
     while (offset < bytes.size()) {
-        const auto remaining = bytes.subspan(offset);
-        if (remaining.size() < kFrameHeaderPrefixBytes) {
-            return FrameError::Incomplete;
+        const auto remaining       = bytes.subspan(offset);
+        size_t     physical_length = 0;
+        if (const auto error = frame_length_from_prefix(remaining, &physical_length); error != FrameError::Ok) {
+            return error;
         }
-        const size_t physical_length = static_cast<size_t>(read_u16_le(remaining.data() + 2)) +
-                                       read_u16_le(remaining.data() + 4) + kFrameFooterBytes;
-        if (physical_length > remaining.size() || physical_length < kFrameHeaderPrefixBytes + kFrameFooterBytes) {
+        if (physical_length > remaining.size()) {
             return FrameError::Incomplete;
         }
         const size_t     footer_start = physical_length - kFrameFooterBytes;

@@ -62,6 +62,8 @@ async fn setup() -> (TestPreparationAuthority, NodeRuntimeObservation) {
             cluster_id: authority.bootstrap.identity.cluster_id.clone(),
             nodes: vec![NodeRecord {
                 web_port: 9090,
+                kv_management_port: 10135,
+                kv_rpc_port: 11135,
                 discovery_id: discovery_id.clone(),
                 node_id: 2,
                 physical_host_id: "owned-host".into(),

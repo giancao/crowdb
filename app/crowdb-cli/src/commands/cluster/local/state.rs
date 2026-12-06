@@ -33,6 +33,11 @@ pub(super) struct Launch {
     pub image_id: String,
     pub cpus: f64,
     pub memory_mib: u64,
+    /// The host directory of service override files that every node
+    /// container carries read-only. Its files are read by the node when a
+    /// service starts, so the record holds the path and not their content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overrides: Option<String>,
 }
 
 pub(super) fn directory() -> PathBuf {

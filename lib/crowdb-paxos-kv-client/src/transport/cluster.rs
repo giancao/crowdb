@@ -309,6 +309,18 @@ impl PaxosKvClusterMetaClient {
                 })
                 .collect());
         }
+        self.list_replica_records_in_group(store_id, group_id).await
+    }
+
+    /// Read every materialized replica identity, including one left by a partial publication.
+    ///
+    /// # Errors
+    /// Propagates Group 0 read and decode errors.
+    pub async fn list_replica_records_in_group(
+        &self,
+        store_id: StoreId,
+        group_id: GroupId,
+    ) -> Result<Vec<ReplicaValue>> {
         let entries =
             scan_prefix::<ReplicaValue>(&self.kv, &KvReplicaKey::text_prefix_for_group(store_id, group_id))
                 .await?;

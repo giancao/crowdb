@@ -8,7 +8,7 @@ use crowdb_chunk_client::{
 };
 use crowdb_common::ec::{encode_parity_from_shards, EcScheme};
 use crowdb_protocol::chunkdb::rpc::{Chunk, ChunkState, EcState, Location, Strip};
-use crowdb_protocol::frame::{ChunkLocation, MAX_FRAME_V2_PAYLOAD_BYTES};
+use crowdb_protocol::frame::{ChunkLocation, MAX_FRAME_PAYLOAD_BYTES};
 use std::sync::Arc;
 const MIB: usize = 1024 * 1024;
 fn ec_4_1() -> EcScheme {
@@ -21,7 +21,8 @@ fn ec_4_1() -> EcScheme {
 fn small_policy() -> SmallWritePolicy {
     SmallWritePolicy {
         mirror_copies: 2,
-        ..SmallWritePolicy::new(crowdb_protocol::chunkdb::rpc::ChunkType::S3)
+        writer_lease: std::time::Duration::from_secs(20),
+        ..SmallWritePolicy::new(crowdb_protocol::chunkdb::rpc::ChunkType::S3Shared)
     }
 }
 
@@ -29,7 +30,7 @@ fn policy(max_chunk_size: u64) -> LargeWritePolicy {
     LargeWritePolicy {
         ec_scheme: ec_4_1(),
         client: Arc::new(ChunkClientConfig {
-            chunk_type: crowdb_protocol::chunkdb::rpc::ChunkType::S3,
+            chunk_type: crowdb_protocol::chunkdb::rpc::ChunkType::S3Dedicated,
             large_mirror_copies: None,
             max_chunk_size,
             prefetch_strips_per_chunk: 2,
@@ -187,7 +188,7 @@ async fn large_raw_buffers_submit_complete_mirror_strips_concurrently() {
     let mut configured = policy(16 * MIB as u64);
     Arc::get_mut(&mut configured.client).unwrap().large_mirror_copies = Some(2);
     let mut writer = stack.client.prepare_large_write(None, configured);
-    let block = Bytes::from(vec![0x5a; 16 * MAX_FRAME_V2_PAYLOAD_BYTES]);
+    let block = Bytes::from(vec![0x5a; 16 * MAX_FRAME_PAYLOAD_BYTES]);
     for _ in 0..8 {
         assert_eq!(
             writer.on_data(block.clone()).await.unwrap(),
@@ -212,7 +213,7 @@ async fn large_write_rotates_chunks_without_losing_data() {
     let data = make_test_data(20 * MIB);
     let mut configured = policy(8 * MIB as u64);
     Arc::get_mut(&mut configured.client).unwrap().chunk_type =
-        crowdb_protocol::chunkdb::rpc::ChunkType::IcebergTable;
+        crowdb_protocol::chunkdb::rpc::ChunkType::IcebergTableDedicated;
     let result = stack
         .client
         .prepare_large_write(Some(data.len() as u64), configured)
@@ -239,11 +240,11 @@ async fn large_write_rotates_chunks_without_losing_data() {
         let chunk = stack.query_chunk(location).await;
         assert_eq!(
             chunk.chunk_type,
-            crowdb_protocol::chunkdb::rpc::ChunkType::IcebergTable as i32
+            crowdb_protocol::chunkdb::rpc::ChunkType::IcebergTableDedicated as i32
         );
         assert_eq!(
             chunk.id.unwrap().high >> 56,
-            crowdb_protocol::chunkdb::rpc::ChunkType::IcebergTable as u64
+            crowdb_protocol::chunkdb::rpc::ChunkType::IcebergTableDedicated as u64
         );
         assert_eq!(chunk.state, ChunkState::Sealed as i32);
         assert_eq!(
@@ -296,7 +297,7 @@ async fn large_write_rotates_chunks_without_losing_data() {
     let mut streamed = Vec::new();
     while let Some(part) = stream.next_chunk().await {
         let part = part.unwrap();
-        assert!(part.len() <= MAX_FRAME_V2_PAYLOAD_BYTES);
+        assert!(part.len() <= MAX_FRAME_PAYLOAD_BYTES);
         streamed.extend_from_slice(&part);
     }
     assert_eq!(streamed, data);

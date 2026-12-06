@@ -4,7 +4,7 @@
 //! One-way watch subscription and push routing.
 
 use super::{
-    debug, record_group_context, request_span, Arc, Buffer, FBMsgType, FlatBufferBuilder,
+    debug, record_group_context, request_span, warn, Arc, Buffer, FBMsgType, FlatBufferBuilder,
     PaxosKvRpcForwarder, PaxosKvRpcService, RpcServer,
 };
 use crowdb_protocol::kv_client_fb::{
@@ -84,7 +84,15 @@ impl PaxosKvRpcService {
                 .send_watch_notify_error(server, &conn, group_id, &hint, "");
             return;
         }
-        let conn = Connection::from_handle(conn_handle_usize as crowdb_rpc_ffi::sys::crowdb_rpc_conn_t);
+        // Pushes outlive this request, so the watcher holds the connection
+        // itself; a borrowed handle would dangle once the client disconnects.
+        let conn = match req.retain_connection() {
+            Ok(conn) => conn,
+            Err(error) => {
+                warn!(group_id, %error, "watch subscribe: connection cannot be retained");
+                return;
+            }
+        };
         let target = Arc::new(crate::cluster::watch_registry::CrowdbRpcPushTarget::new(
             conn,
             Arc::clone(&self.forwarder.rpc),

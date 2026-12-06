@@ -40,8 +40,12 @@ impl SplitStateMachine {
     pub fn next_action(&self) -> SplitAction {
         match self.transition.phase {
             SplitPhase::Planned | SplitPhase::ParentPreparing => SplitAction::PrepareParent {
-                instance_id: self.transition.parent_owner.instance_id,
-                owner_epoch: self.transition.parent_epoch,
+                instance_id: self.transition.preparing_owner().instance_id,
+                owner_epoch: self
+                    .transition
+                    .recovery_assignment
+                    .as_ref()
+                    .map_or(self.transition.parent_epoch, |a| a.parent_epoch),
             },
             SplitPhase::ChildPrepared => SplitAction::PublishCatalog,
             SplitPhase::CatalogCommitted => SplitAction::Complete,
@@ -141,6 +145,7 @@ impl SplitStateMachine {
     /// Returns an error after commit or for an empty/conflicting reason.
     pub fn abort(&mut self, reason: &str) -> Result<(), MonitorError> {
         if reason.is_empty()
+            || self.transition.readiness_proof.is_some()
             || self.transition.phase == SplitPhase::CatalogCommitted
             || self.transition.handoff_proof.is_some()
         {

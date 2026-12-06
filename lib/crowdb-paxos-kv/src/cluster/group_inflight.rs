@@ -173,7 +173,7 @@ pub(crate) struct RemoteFoldCtx {
 
 /// Accumulator for the prepare/accept reply fold. Replaces the triplicated
 /// inline `match` over `PxPrepareReply` / `PxAcceptReply` in
-/// `run_prepare_phase` and `run_accept_phase` (both R16a and R16b paths).
+/// `run_prepare_phase` and `run_accept_phase`.
 ///
 /// `accepted` counts promises (prepare) or accepts (accept) from voting
 /// replicas only. `local_folded` is set once the local reply has been
@@ -184,6 +184,8 @@ pub(crate) struct ReplyFold {
     pub(crate) highest_rejected_round: Option<u64>,
     pub(crate) highest_seen_term: Option<u64>,
     pub(crate) epoch_mismatch: Option<u64>,
+    /// A member has applied the slot.
+    pub(crate) decided: bool,
     pub(crate) adopted: Option<PxLogEntry>,
     pub(crate) local_folded: bool,
 }
@@ -195,6 +197,7 @@ impl ReplyFold {
             highest_rejected_round: None,
             highest_seen_term: None,
             epoch_mismatch: None,
+            decided: false,
             adopted: None,
             local_folded: false,
         }
@@ -233,6 +236,7 @@ impl ReplyFold {
             PxPrepareReply::EpochMismatch { .. } => {
                 unreachable!("local on_prepare does not produce EpochMismatch")
             }
+            PxPrepareReply::Decided { .. } => self.decided = true,
         }
         self.local_folded = true;
     }
@@ -267,12 +271,12 @@ impl ReplyFold {
                 );
                 self.epoch_mismatch = Some(responder_epoch);
             }
+            PxPrepareReply::Decided { .. } => self.decided = true,
         }
     }
 
-    /// Fold the local accept reply (R16a `Ok` arm and R16b infallible path
-    /// share this — the reply-arm logic is identical). `EpochMismatch` is
-    /// unreachable on the local acceptor.
+    /// Fold the local accept reply. `EpochMismatch` is unreachable on the
+    /// local acceptor.
     pub(crate) fn fold_accept_local(&mut self, voting: bool, reply: &PxAcceptReply) {
         match reply {
             PxAcceptReply::Accepted { .. } => {
@@ -289,6 +293,7 @@ impl ReplyFold {
             PxAcceptReply::EpochMismatch { .. } => {
                 unreachable!("local on_accept does not produce EpochMismatch")
             }
+            PxAcceptReply::Decided { .. } => self.decided = true,
         }
         self.local_folded = true;
     }
@@ -320,6 +325,7 @@ impl ReplyFold {
                 );
                 self.epoch_mismatch = Some(*responder_epoch);
             }
+            PxAcceptReply::Decided { .. } => self.decided = true,
         }
     }
 }

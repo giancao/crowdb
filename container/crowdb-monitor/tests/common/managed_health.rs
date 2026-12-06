@@ -51,7 +51,6 @@ impl TestManagedHealth {
         profile.paths.data_root = root.to_path_buf();
         profile.paths.install_root = root.parent().unwrap().to_path_buf();
         profile.paths.bin_root = root.join("bin");
-        profile.paths.template_root = root.join("templates");
         profile.paths.log_root = root.join("log");
         profile.paths.run_root = directory.path().join("run");
         std::fs::create_dir_all(&profile.paths.log_root).unwrap();
@@ -62,7 +61,6 @@ impl TestManagedHealth {
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
         for service in &mut profile.services {
             service.program.clone_from(&program);
-            service.config_template = None;
             if matches!(service.id.as_str(), "web" | "kv" | "chunkdb") {
                 service.probe.target = format!("http://{address}/health");
                 service.additional_probes.clear();

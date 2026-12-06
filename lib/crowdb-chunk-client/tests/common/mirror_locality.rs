@@ -33,7 +33,7 @@ impl DiskWriter for TestLocalityDiskIo {
         let bytes = self.bytes.slice(offset..offset + length);
         if self.corrupt == Some(id) {
             let mut bytes = bytes.to_vec();
-            bytes[crowdb_protocol::frame::FRAME_V2_HEADER_BYTES] ^= 1;
+            bytes[crowdb_protocol::frame::FRAME_HEADER_BYTES] ^= 1;
             Ok(Bytes::from(bytes))
         } else {
             Ok(bytes)
@@ -51,8 +51,11 @@ pub(super) fn fixture(
     Arc<SequenceAllocator>,
     Bytes,
 ) {
-    let id = ChunkId { high: 83, low: 89 };
-    let frame = Bytes::from(encode_frame(FrameMagic::RepoSmallV2, id, b"exact payload", 1).unwrap());
+    let id = ChunkId {
+        high: (6 << 56) + 83,
+        low: 89,
+    };
+    let frame = Bytes::from(encode_frame(FrameType::S3Shared, id, b"exact payload", 1).unwrap());
     // Metadata deliberately starts in another rack, followed by a sibling
     // node in the preferred rack and finally the preferred node itself.
     let replicas = vec![segment(1), segment(2), segment(3)];
@@ -75,6 +78,7 @@ pub(super) fn fixture(
         first: chunk.clone(),
         current: Mutex::new(chunk),
         first_layout_validity_ms: 1_000,
+        report_gate: None,
         full_reply: None,
         full_calls: AtomicUsize::new(0),
     });
@@ -112,10 +116,13 @@ pub(super) async fn read(reader: &ChunkReader, frame: &Bytes) {
     assert_eq!(
         reader
             .read_verified_frame(
-                ChunkId { high: 83, low: 89 },
+                ChunkId {
+                    high: (6 << 56) + 83,
+                    low: 89,
+                },
                 0,
                 frame.len() as u64,
-                FrameMagic::RepoSmallV2,
+                FrameType::S3Shared,
             )
             .await
             .unwrap(),

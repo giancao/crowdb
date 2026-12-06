@@ -217,6 +217,99 @@ async fn maintenance_pass_persists_snapshot_and_gcs_wal_segments_once_safe() {
     }));
 }
 
+/// The Tree retains its previous persistent root, so a reopen may fall back
+/// to it: WAL reclamation stops at that root's coverage instead of the newest
+/// snapshot. The acceptor's in-memory history is still trimmed to the newest
+/// snapshot.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn wal_reclamation_stops_at_the_oldest_retained_tree_root() {
+    let backend = sim_backend();
+    let disks = vec![PathBuf::from("/wal")];
+    let config = WalConfig {
+        wal_disks: disks.clone(),
+        wal_segment_size: 200,
+        ..Default::default()
+    };
+    let wal = WalEngine::create(backend.clone(), config, 1).await.unwrap();
+    for slot in 1..=20u64 {
+        let entry = PxLogEntry {
+            slot,
+            ballot: PxBallot::new(0, 1),
+            term: 1,
+            payload: Bytes::from("data").into(),
+        };
+        wal.append(&WALRecord::from_accepted(1, &entry)).await.unwrap();
+    }
+    wal.seal_all().await.unwrap();
+
+    let engine_dir = crowdb_test_harness::test_dirs::tempdir_in_test_data("maintenance-retained-root");
+    let engine = open_file_engine(engine_dir.path());
+    let empty_replay = replay_group(&backend, &[PathBuf::from("/empty")], 1)
+        .await
+        .unwrap();
+    let mut replica = PxLocalReplica::restore_from_replay_with_engine(
+        1,
+        PxLocalReplicaRole::Leader,
+        &empty_replay,
+        Box::new(engine),
+    )
+    .await
+    .unwrap();
+    replica.set_wal(wal.clone());
+    apply_through_with_engine(&replica, 10).await;
+
+    let mut group = PxGroup::new(1, replica);
+    group.set_election_config(PxElectionConfig {
+        snapshot_slot_threshold: 1,
+        ..PxElectionConfig::for_tests()
+    });
+    group.note_peer_applied_for_tests(999, 999);
+    group.run_maintenance_pass_for_tests().await;
+    assert_eq!(wal.snapshot_slot(), 10);
+    assert_eq!(
+        group.local_replica().learner.engine().oldest_retained_coverage(),
+        Some(10)
+    );
+    assert_eq!(group.local_reclamation_slot_for_tests(), 10);
+
+    for slot in 11..=20u64 {
+        group
+            .local_replica()
+            .learner
+            .learn(
+                PxLogEntry {
+                    slot,
+                    ballot: PxBallot::new(0, 1),
+                    term: 1,
+                    payload: Bytes::from(encode_put_payload(format!("k{slot}").as_bytes(), b"v")).into(),
+                },
+                &[],
+            )
+            .await;
+    }
+    group.note_peer_applied_for_tests(999, 999);
+    assert_eq!(group.group_safe_slot(), 20);
+    group.run_maintenance_pass_for_tests().await;
+
+    // The newest snapshot covers slot 20, but the root at slot 10 is retained.
+    assert_eq!(wal.snapshot_slot(), 20);
+    assert_eq!(
+        group.local_replica().learner.engine().oldest_retained_coverage(),
+        Some(10)
+    );
+    assert_eq!(group.local_reclamation_slot_for_tests(), 10);
+    // The slots after the oldest retained root stay answerable: a member
+    // that reopens on such a root asks the others for them.
+    assert_eq!(group.local_replica().acceptor.trim_slot(), 10);
+    let result = replay_group(&backend, &disks, 1).await.unwrap();
+    for slot in 11..=20u64 {
+        assert!(
+            result.records.iter().any(|record| record.slot == slot),
+            "slot {slot} is above the oldest retained root and must stay in the WAL"
+        );
+    }
+}
+
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn maintenance_snapshot_metrics_count_zero_result_as_failure() {
     let backend = sim_backend();

@@ -2,8 +2,8 @@
 // Licensed under the Apache License, Version 2.0.
 
 use crowdb_console_shared::clients::http::ServerClient;
-use crowdb_console_shared::lifecycle;
 use crowdb_console_shared::mgmt::{AddGroupRequest, AddStoreRequest};
+use crowdb_console_shared::ops::cluster;
 use crowdb_paxos_kv_client::{ClientConfig, GetOutcome, PaxosKvClient, ReadMode};
 use std::time::Duration;
 
@@ -43,9 +43,14 @@ async fn put_get_delete_cycle() {
     )
     .await
     .expect("add_group");
-    lifecycle::wait_for_leader(&mgmt_url, store_id, group_id, Duration::from_secs(5))
-        .await
-        .expect("wait_for_leader");
+    cluster::wait_for_leader(
+        std::slice::from_ref(&mgmt_url),
+        store_id,
+        group_id,
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("wait_for_leader");
 
     let endpoint = store_rpc_endpoint(&mgmt_url, store_id).await;
     // `PaxosKvClient` normally discovers leaders via `/topology`; here we

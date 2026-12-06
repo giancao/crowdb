@@ -29,8 +29,8 @@ pub use perf::{register_stream_perf_metrics, stream_perf_metrics};
 pub use production::ProductionStreamRuntime;
 pub use production_chunk::ProductionStreamChunkStore;
 pub use storage::{
-    CursorAdvance, DurableCursor, MirrorStripImage, RecoveredStreamTail, StreamChunkStore,
-    StreamMetadataStore, StreamMirrorWrite, StreamRegistry, TrimmedChunk,
+    DurableCursor, MirrorStripImage, RecoveredStreamTail, StreamChunkStore, StreamMetadataStore,
+    StreamMirrorWrite, StreamRegistry, TrimmedChunk,
 };
 #[cfg(feature = "test-util")]
 pub use stream::capacity_target_for_tests;

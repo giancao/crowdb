@@ -1,13 +1,10 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-use super::{operation::Operation, Failure};
-use crate::{
-    error::{err_400, err_409},
-    state::AppState,
-};
+use super::Failure;
+use crate::{error::err_409, state::AppState};
 use axum::{extract::State, Json};
-use crowdb_console_shared::{config::ServiceType, ConsoleConfig};
+use crowdb_console_shared::ConsoleConfig;
 use crowdb_protocol::ServicePort;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -63,7 +60,6 @@ fn next(used: &mut HashSet<u16>, service: ServicePort) -> Result<u16, Failure> {
 pub(super) async fn get(State(state): State<AppState>) -> Result<Json<Value>, Failure> {
     let config = state.config.read().unwrap().clone();
     let mut used = occupied(&config);
-    used.extend(super::plans::reserved_ports(&state)?);
     let mut result = BTreeMap::new();
     for (kind, listeners) in [
         (
@@ -118,37 +114,7 @@ pub(super) async fn get(State(state): State<AppState>) -> Result<Json<Value>, Fa
         for (field, service) in listeners {
             value[field] = json!(next(&mut used, service)?);
         }
-        if kind == "chunkdb" {
-            if let Some(server) = config
-                .servers
-                .iter()
-                .find(|server| server.service_type == ServiceType::Chunkdb)
-            {
-                value["dynamic_ownership"] = json!(config
-                    .local_launches
-                    .get(&server.id)
-                    .and_then(|launch| launch.env.get("CROWDB_CHUNKDB_OWNERSHIP_POLICY"))
-                    .is_some_and(|policy| policy == "dynamic"));
-            }
-        }
         result.insert(kind, value);
     }
     Ok(Json(json!(result)))
-}
-
-pub(crate) fn claim_ports(state: &AppState, ports: &[u16]) -> Result<Operation, Failure> {
-    if ports.contains(&0) || ports.iter().collect::<HashSet<_>>().len() != ports.len() {
-        return Err(err_400("Listeners must use distinct, nonzero ports"));
-    }
-    let operation = Operation::claim(
-        state,
-        ports.iter().map(|port| format!("listener/{port}")).collect(),
-    )?;
-    let used = occupied(&state.config.read().unwrap());
-    if ports.iter().any(|port| used.contains(port) || !available(*port)) {
-        return Err(err_409(
-            "A listener port is already in use; reopen the dialog for fresh defaults",
-        ));
-    }
-    Ok(operation)
 }

@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Dialog } from '../Dialog';
 import { Input, Select } from '../ui/Input';
 import { useToast } from '../../contexts/ToastContext';
-import { addGroup } from '../../api';
+import { addGroup, getFreeKvIds } from '../../api';
 import { Node, EnrichedStoreView, CrowdbKVServerView } from '../../types';
 import { isCrowdbKVServerAvailable } from '../../data/crowdbKvServers';
 
@@ -86,6 +86,21 @@ export function AddGroupDialog({
     setSelectedNodeIds(resolveDefaultNodeIds(selectedStoreId, false));
   }, [isOpen, selectedStoreId]);
 
+  // The ids offered are the backend's, for the store that is selected: it knows what would refuse the group.
+  // What the user typed stays.
+  const editedRef = useRef({ group: false, replica: false });
+  const offer = (store: string) => getFreeKvIds(store)
+    .then((ids) => {
+      if (!editedRef.current.group && ids.group_id != null) setGroupId(String(ids.group_id));
+      if (!editedRef.current.replica && ids.replica_id != null) setReplicaId(String(ids.replica_id));
+    })
+    .catch(() => undefined);
+  useEffect(() => {
+    if (!isOpen || !selectedStoreId) return;
+    editedRef.current = { group: false, replica: false };
+    void offer(selectedStoreId);
+  }, [isOpen, selectedStoreId]);
+
   const handleSubmit = async () => {
     if (!valid || !selectedStoreId) return;
     setIsLoading(true);
@@ -102,6 +117,8 @@ export function AddGroupDialog({
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to create group';
       error(message);
+      // An id was taken meanwhile: offer the next ones.
+      if (/already exists/i.test(message)) { editedRef.current = { group: false, replica: false }; void offer(selectedStoreId); }
     } finally {
       setIsLoading(false);
     }
@@ -150,14 +167,14 @@ export function AddGroupDialog({
           placeholder="80"
           inputMode="numeric"
           value={groupId}
-          onChange={(e) => setGroupId(e.target.value)}
+          onChange={(e) => { editedRef.current.group = true; setGroupId(e.target.value); }}
         />
         <Input
           label="Starting Replica ID (numeric)"
           placeholder="800"
           inputMode="numeric"
           value={replicaId}
-          onChange={(e) => setReplicaId(e.target.value)}
+          onChange={(e) => { editedRef.current.replica = true; setReplicaId(e.target.value); }}
         />
         <div className="tw-space-y-2">
           <label className="tw-text-xs tw-font-medium tw-text-text">

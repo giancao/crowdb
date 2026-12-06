@@ -10,15 +10,17 @@ use crowdb_chunkdb::{
 };
 use crowdb_chunkdb_client::{ChunkdbClient, ChunkdbRpcTransport};
 use crowdb_paxos_kv::cluster::paxos_kv_server::PaxosKvServer;
-use crowdb_paxos_kv_client::{ChunkSlotMapClient, ClientConfig, PaxosKvClient, ServiceRegistryClient};
+use crowdb_paxos_kv_client::{ChunkHashSlotMapClient, ClientConfig, PaxosKvClient, ServiceRegistryClient};
 use crowdb_protocol::{
     chunk_domain::ChunkDomain,
-    chunk_id::CHUNK_TYPE_S3,
-    chunk_slot::{ChunkSlotBootstrap, ChunkStorageGroup},
+    chunk_hash_slot::{ChunkHashSlotBootstrap, ChunkStorageGroup},
+    chunk_id::CHUNK_TYPE_S3_DEDICATED,
     chunkdb::rpc::{Chunk, ChunkState},
     common::ChunkId,
 };
 
+#[path = "common/hash_slot_groups.rs"]
+mod hash_slot_groups;
 #[path = "common/readiness_failures.rs"]
 mod readiness_failures;
 #[path = "common/readiness_registry.rs"]
@@ -26,20 +28,18 @@ mod readiness_registry;
 #[path = "common/runtime_context.rs"]
 #[allow(dead_code)]
 mod runtime_context;
-#[path = "common/slot_groups.rs"]
-mod slot_groups;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn readiness_reads_both_domains_without_scanning_or_mutating_the_catalog() {
-    let test = slot_groups::TestGroups::start().await;
-    let layout = ChunkSlotBootstrap {
+    let test = hash_slot_groups::TestGroups::start().await;
+    let layout = ChunkHashSlotBootstrap {
         service_instances: vec![1],
         storage_groups: vec![ChunkStorageGroup {
             store_id: 0,
             group_id: 1,
         }],
     };
-    ChunkSlotMapClient::new(Arc::clone(&test.kv))
+    ChunkHashSlotMapClient::new(Arc::clone(&test.kv))
         .initialize_service(&layout.service_map().unwrap())
         .await
         .unwrap();
@@ -110,17 +110,17 @@ async fn readiness_reads_both_domains_without_scanning_or_mutating_the_catalog()
 async fn seed_catalog(store: &ChunkStore, count: u64) {
     for low in 1..=count {
         let id = ChunkId {
-            high: u64::from(CHUNK_TYPE_S3) << 56,
+            high: u64::from(CHUNK_TYPE_S3_DEDICATED) << 56,
             low,
         };
-        let mut task = slot_groups::finalize(id);
+        let mut task = hash_slot_groups::finalize(id);
         task.eligible_at_ms = u64::MAX;
         store
             .create_chunk_with_finalize_task(
                 &Chunk {
                     id: Some(id),
                     modify_ts: 1,
-                    chunk_type: i32::from(CHUNK_TYPE_S3),
+                    chunk_type: i32::from(CHUNK_TYPE_S3_DEDICATED),
                     state: ChunkState::Sealed as i32,
                     ..Default::default()
                 },

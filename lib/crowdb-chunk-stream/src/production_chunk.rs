@@ -3,7 +3,7 @@
 
 //! Lock-free production chunk-store adapter for direct mirrored streams.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,13 +20,10 @@ use crowdb_protocol::chunkdb::rpc::{
 };
 use crowdb_protocol::common::ChunkId;
 
-use crate::{
-    CursorAdvance, DurableCursor, Result, StreamChunkStore, StreamError, StreamMirrorWrite, TrimmedChunk,
-};
+use crate::{DurableCursor, Result, StreamChunkStore, StreamError, StreamMirrorWrite, TrimmedChunk};
 
 mod allocation;
 mod authority;
-mod cursor;
 mod growth;
 mod progress;
 mod recovery;
@@ -36,14 +33,11 @@ use progress::{admit_write, write_cursor};
 struct ChunkStateView {
     chunk: ArcSwap<Chunk>,
     modify_ts: AtomicU64,
-    persisted_cursor: AtomicU64,
     synchronized_cursor: AtomicU64,
     writer_started: AtomicBool,
     fresh_grouped_allocation: AtomicBool,
     initialized_capacity: AtomicU64,
     sealed: AtomicBool,
-    last_checksum: AtomicU32,
-    has_checksum: AtomicBool,
 }
 
 /// Production `StreamChunkStore` using direct mirrored writes and the
@@ -159,14 +153,11 @@ impl ProductionStreamChunkStore {
         }
         let view = Arc::new(ChunkStateView {
             modify_ts: AtomicU64::new(chunk.modify_ts),
-            persisted_cursor: AtomicU64::new(chunk.acknowledged_cursor),
             synchronized_cursor: AtomicU64::new(chunk.acknowledged_cursor),
             writer_started: AtomicBool::new(false),
             fresh_grouped_allocation: AtomicBool::new(false),
             initialized_capacity: AtomicU64::new(0),
             sealed: AtomicBool::new(chunk.state == ChunkState::Sealed as i32),
-            last_checksum: AtomicU32::new(0),
-            has_checksum: AtomicBool::new(false),
             chunk: ArcSwap::from_pointee(chunk),
         });
         let installed = self.chunks.get_or_insert(key, view);
@@ -214,9 +205,6 @@ fn update_state(state: &ChunkStateView, chunk: Chunk) {
     });
     let chunk = state.chunk.load_full();
     state.modify_ts.fetch_max(chunk.modify_ts, Ordering::AcqRel);
-    state
-        .persisted_cursor
-        .fetch_max(chunk.acknowledged_cursor, Ordering::AcqRel);
     state
         .synchronized_cursor
         .fetch_max(chunk.acknowledged_cursor, Ordering::AcqRel);
@@ -384,31 +372,6 @@ impl StreamChunkStore for ProductionStreamChunkStore {
         Ok(())
     }
 
-    async fn advance_cursor(
-        &self,
-        stream_name: StreamName,
-        writer_epoch: u64,
-        chunk_id: ChunkId,
-        expected_cursor: u64,
-        new_cursor: u64,
-        checksum: u32,
-    ) -> Result<CursorAdvance> {
-        self.advance_active_cursor(
-            stream_name,
-            AdvanceChunkWriteRequest {
-                chunk_id: Some(chunk_id),
-                writer_epoch,
-                expected_modify_ts: 0,
-                acknowledged_cursor: new_cursor,
-                closed_strip_sequence: None,
-                writer_lease_ms: self.writer_lease_ms,
-            },
-            expected_cursor,
-            checksum,
-        )
-        .await
-    }
-
     async fn durable_cursor(&self, chunk_id: ChunkId, writer_epoch: u64) -> Result<DurableCursor> {
         let response = self
             .allocator
@@ -427,10 +390,6 @@ impl StreamChunkStore for ProductionStreamChunkStore {
         update_state(&state, chunk.clone());
         Ok(DurableCursor {
             offset: chunk.acknowledged_cursor,
-            last_advance_checksum: state
-                .has_checksum
-                .load(Ordering::Acquire)
-                .then(|| state.last_checksum.load(Ordering::Acquire)),
             sealed: chunk.state == ChunkState::Sealed as i32,
         })
     }
@@ -501,6 +460,57 @@ impl StreamChunkStore for ProductionStreamChunkStore {
         ))
     }
 
+    async fn record_valid_length(&self, chunk_id: ChunkId, physical_end: u64) -> Result<()> {
+        let state = self.state(chunk_id).await?;
+        let mut chunk = state.chunk.load_full().as_ref().clone();
+        // The record may move under this call: `ChunkDB` answers with the
+        // record as it is, and a newer one is asked again from.
+        for _ in 0..3 {
+            if chunk.state == ChunkState::Deleted as i32 {
+                return if physical_end == 0 {
+                    Ok(())
+                } else {
+                    Err(StreamError::Corruption(
+                        "deleted stream chunk held recovered data".into(),
+                    ))
+                };
+            }
+            if chunk.acknowledged_cursor >= physical_end {
+                return Ok(());
+            }
+            if chunk.state != ChunkState::Active as i32 {
+                return Err(StreamError::Corruption(
+                    "stream chunk was sealed below its recovered end".into(),
+                ));
+            }
+            let response = self
+                .allocator
+                .record_chunk_valid_length(crowdb_protocol::chunkdb::rpc::RecordChunkValidLengthRequest {
+                    chunk_id: Some(chunk_id),
+                    expected_modify_ts: chunk.modify_ts,
+                    valid_length: physical_end,
+                })
+                .await
+                .map_err(io_error)?;
+            chunk = response
+                .chunk
+                .ok_or_else(|| StreamError::Corruption("valid length reply carried no chunk".into()))?;
+            if chunk.id != Some(chunk_id) {
+                return Err(StreamError::Corruption(
+                    "valid length reply named a different chunk".into(),
+                ));
+            }
+            update_state(&state, chunk.clone());
+        }
+        if chunk.acknowledged_cursor >= physical_end {
+            Ok(())
+        } else {
+            Err(StreamError::ReadUnavailable(
+                "stream chunk record kept changing while its valid length was recorded".into(),
+            ))
+        }
+    }
+
     async fn seal(&self, chunk_id: ChunkId, writer_epoch: u64, cursor: u64) -> Result<()> {
         let _timer = crate::perf::PhaseTimer::start(&crate::perf::perf().seal);
         let state = self.state(chunk_id).await?;
@@ -558,6 +568,7 @@ impl StreamChunkStore for ProductionStreamChunkStore {
                     length,
                     logical_offset: 0,
                     logical_length: length,
+                    padding_length: 0,
                 }],
                 0,
                 length,
@@ -625,10 +636,22 @@ impl StreamChunkStore for ProductionStreamChunkStore {
                 reclaimed_bytes: 0,
             });
         }
-        if chunk.state != ChunkState::Sealed as i32 || chunk.acknowledged_cursor != physical_end {
-            return Err(StreamError::Corruption(
-                "chunk release requires its exact sealed boundary".into(),
-            ));
+        // An empty chunk goes whatever its state: nothing in it was
+        // acknowledged. One with data has to be sealed first. A chunk that a
+        // writer took over from its predecessor is sealed by `ChunkDB`'s own
+        // task, later and at the boundary that task found, which is never
+        // below the length the stream recorded.
+        if physical_end != 0 || chunk.acknowledged_cursor != 0 {
+            if chunk.state != ChunkState::Sealed as i32 {
+                return Err(StreamError::ReadUnavailable(
+                    "chunk release waits for the chunk to be sealed".into(),
+                ));
+            }
+            if chunk.acknowledged_cursor < physical_end {
+                return Err(StreamError::Corruption(
+                    "chunk was sealed below the end its stream recorded".into(),
+                ));
+            }
         }
         self.allocator
             .delete_chunk(DeleteChunkRequest {

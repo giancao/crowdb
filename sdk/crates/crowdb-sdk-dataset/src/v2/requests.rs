@@ -137,18 +137,16 @@ impl ControlClient {
     /// # Errors
     /// Returns capability, part bounds, integrity or service errors.
     pub async fn upload_part(&self, id: &OpaqueId, index: u32, data: Bytes) -> Result<UploadPart, Error> {
-        if data.is_empty() || data.len() > 4 * 1024 * 1024 {
+        if data.is_empty() || data.len() as u64 > 5_u64 << 30 {
             return Err(Error::Limit);
         }
         self.require("uploads").await?;
         let bytes = self
             .inner
             .http
-            .request_idempotent(
-                "PUT",
+            .put_bytes(
                 &self.path(&["uploads", id.as_str(), "parts", &index.to_string()]),
                 data,
-                "application/octet-stream",
             )
             .await
             .map_err(|error| error.with_identity(id.as_str()))?;

@@ -12,6 +12,8 @@ use crowdb_access_s3::auth::{
     TrustedNetworkAuthenticator,
 };
 #[cfg(feature = "s3")]
+use crowdb_access_s3::execution::S3WritePolicy;
+#[cfg(feature = "s3")]
 use crowdb_access_s3::metadata::TenantId;
 #[cfg(feature = "s3")]
 use crowdb_access_s3::metrics::{DependencyHealth, S3Health, S3Metrics};
@@ -29,8 +31,6 @@ use crowdb_access_server::s3::{
 };
 #[cfg(feature = "s3")]
 use crowdb_access_server::storage::S3StorageClients;
-#[cfg(feature = "s3")]
-use crowdb_chunk_client::LargeWritePolicy;
 #[cfg(feature = "s3")]
 use crowdb_paxos_kv_client::{ClientConfig as KvConfig, PaxosKvClient};
 #[cfg(feature = "s3")]
@@ -195,9 +195,11 @@ async fn run_s3(
             access_config,
             tenant,
             continuation_key,
-            write_policies.small_threshold,
-            write_policies.large,
-        )?;
+            S3WritePolicy {
+                large_write: write_policies.large,
+                threshold_ratio: write_policies.threshold_ratio,
+            },
+        );
         let metrics = Arc::new(S3Metrics::default());
         let cleanup_backlog_limit = configured_u64(
             access_config.s3.cleanup_backlog_limit,
@@ -372,11 +374,9 @@ fn s3_service_config(
     access: &AccessConfig,
     tenant: TenantId,
     continuation_key: Vec<u8>,
-    small_write_limit: usize,
-    large_write: LargeWritePolicy,
-) -> Result<S3ServiceConfig, Box<dyn std::error::Error>> {
-    let mut config = S3ServiceConfig::basic(tenant, continuation_key, small_write_limit);
-    config.large_write = large_write;
+    write_policy: S3WritePolicy,
+) -> S3ServiceConfig {
+    let mut config = S3ServiceConfig::basic(tenant, continuation_key, write_policy);
     if let Some(limit) = access.s3.list_scan_items {
         config.list_scan_items = limit;
     }
@@ -386,11 +386,7 @@ fn s3_service_config(
     if let Some(ttl) = access.s3.continuation_ttl_seconds {
         config.continuation_ttl_seconds = ttl;
     }
-    config.small_object_limit =
-        configured_usize(access.s3.small_object_limit, "CROWDB_S3_SMALL_OBJECT_LIMIT")?
-            .unwrap_or(config.small_object_limit)
-            .min(small_write_limit.saturating_sub(1));
-    Ok(config)
+    config
 }
 
 #[cfg(feature = "s3")]

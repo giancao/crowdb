@@ -2,28 +2,28 @@
 // Licensed under the Apache License, Version 2.0.
 
 use crowdb_chunkdb::range_guard::RangeGuard;
-use crowdb_protocol::chunk_slot::ChunkSlot;
+use crowdb_protocol::chunk_hash_slot::ChunkHashSlot;
 use crowdb_protocol::common::ChunkId;
-#[path = "common/slot_groups.rs"]
-mod slot_groups;
+#[path = "common/hash_slot_groups.rs"]
+mod hash_slot_groups;
 #[path = "common/submission_epoch.rs"]
 mod submission_epoch;
 use submission_epoch::TestEpochLayout;
 
 #[tokio::test]
-async fn submission_checks_only_its_slot_owner_epoch_and_keeps_the_original_capture() {
+async fn submission_checks_only_its_hash_slot_owner_epoch_and_keeps_the_original_capture() {
     let guard = RangeGuard::new();
     let id = ChunkId { high: 1, low: 5 };
-    let slot = ChunkSlot::for_chunk(&id);
-    let other = ChunkSlot::all().find(|other| *other != slot).unwrap();
+    let hash_slot = ChunkHashSlot::for_chunk(&id);
+    let other = ChunkHashSlot::all().find(|other| *other != hash_slot).unwrap();
     guard
-        .install_dynamic(&TestEpochLayout::map(1, slot, 1, 1, 1), 1)
+        .install_dynamic(&TestEpochLayout::map(1, hash_slot, 1, 1, 1), 1)
         .unwrap();
     let captured = guard.capture();
     let other_changed = TestEpochLayout::map(2, other, 2, 2, 1);
     guard.install_dynamic(&other_changed, 1).unwrap();
     assert!(guard.check_submission(&id, &captured).is_ok());
-    let regrant = other_changed.reassign(&[(slot, 1)]).unwrap();
+    let regrant = other_changed.reassign(&[(hash_slot, 1)]).unwrap();
     guard.install_dynamic(&regrant, 1).unwrap();
     assert!(guard.check_submission(&id, &captured).is_err());
     let restarted = guard.capture();
@@ -40,26 +40,26 @@ async fn submission_checks_only_its_slot_owner_epoch_and_keeps_the_original_capt
     let bindings = regrant
         .bindings()
         .iter()
-        .map(|binding| crowdb_protocol::chunk_slot::ChunkSlotBinding {
+        .map(|binding| crowdb_protocol::chunk_hash_slot::ChunkHashSlotBinding {
             generation: head.generation,
-            owner: crowdb_protocol::chunk_slot::ChunkSlotAuthority::new(
+            owner: crowdb_protocol::chunk_hash_slot::ChunkHashSlotAuthority::new(
                 binding.owner.instance_id(),
-                crowdb_protocol::chunk_slot::ChunkServiceIncarnation::try_from([2; 16]).unwrap(),
+                crowdb_protocol::chunk_hash_slot::ChunkServiceIncarnation::try_from([2; 16]).unwrap(),
                 binding.owner.generation(),
             )
             .unwrap(),
-            slots: binding.slots.clone(),
+            hash_slots: binding.hash_slots.clone(),
         })
         .collect();
     guard
         .install_dynamic(
-            &crowdb_protocol::chunk_slot::ChunkSlotMap::new(head, bindings).unwrap(),
+            &crowdb_protocol::chunk_hash_slot::ChunkHashSlotMap::new(head, bindings).unwrap(),
             1,
         )
         .unwrap();
     assert!(guard.check_submission(&id, &restarted).is_ok());
     assert!(guard
-        .install_dynamic(&TestEpochLayout::map(5, slot, 1, 1, 1), 1)
+        .install_dynamic(&TestEpochLayout::map(5, hash_slot, 1, 1, 1), 1)
         .is_err());
 }
 
@@ -69,14 +69,14 @@ async fn stale_execution_cannot_write_metadata_reservations_or_tasks_and_fresh_e
     use crowdb_chunkdb::storage::{ChunkStore, StoreError};
     use crowdb_chunkdb::task::{TaskStore, TaskStoreError};
     use crowdb_protocol::chunk_domain::ChunkDomain;
-    use crowdb_protocol::chunk_slot::{ChunkSlotBootstrap, ChunkStorageGroup};
+    use crowdb_protocol::chunk_hash_slot::{ChunkHashSlotBootstrap, ChunkStorageGroup};
     use crowdb_protocol::chunkdb::rpc::{Chunk, StripReservationGroup};
     use std::sync::Arc;
-    let test = slot_groups::TestGroups::start().await;
+    let test = hash_slot_groups::TestGroups::start().await;
     let routes = BindingCache::new();
     routes
         .replace(BindingTable::new(
-            ChunkSlotBootstrap {
+            ChunkHashSlotBootstrap {
                 service_instances: vec![1],
                 storage_groups: vec![ChunkStorageGroup {
                     store_id: 0,
@@ -92,9 +92,9 @@ async fn stale_execution_cannot_write_metadata_reservations_or_tasks_and_fresh_e
             high: purpose << 56,
             low: 10,
         };
-        let slot = ChunkSlot::for_chunk(&id);
+        let hash_slot = ChunkHashSlot::for_chunk(&id);
         let guard = Arc::new(RangeGuard::new());
-        let initial = TestEpochLayout::map(1, slot, 1, 1, 1);
+        let initial = TestEpochLayout::map(1, hash_slot, 1, 1, 1);
         guard.install_dynamic(&initial, 1).unwrap();
         let store =
             ChunkStore::new(Arc::clone(&test.kv), routes.clone()).with_scope(Arc::clone(&guard), domain);
@@ -107,12 +107,12 @@ async fn stale_execution_cannot_write_metadata_reservations_or_tasks_and_fresh_e
             ..Default::default()
         };
         store
-            .create_chunk_with_finalize_task(&chunk, &slot_groups::finalize(id))
+            .create_chunk_with_finalize_task(&chunk, &hash_slot_groups::finalize(id))
             .await
             .unwrap();
         let stale = guard.capture();
         guard
-            .install_dynamic(&initial.reassign(&[(slot, 1)]).unwrap(), 1)
+            .install_dynamic(&initial.reassign(&[(hash_slot, 1)]).unwrap(), 1)
             .unwrap();
         let group = StripReservationGroup {
             chunk_id: Some(id),
@@ -158,12 +158,12 @@ async fn stale_execution_cannot_write_metadata_reservations_or_tasks_and_fresh_e
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn epoch_publication_does_not_drain_an_accepted_data_write_and_the_final_check_race_is_allowed() {
-    use crowdb_paxos_kv_client::{ChunkSlotMapClient, GetOutcome, ReadMode};
-    use crowdb_protocol::chunk_slot::{ChunkSlotBootstrap, ChunkStorageGroup};
+    use crowdb_paxos_kv_client::{ChunkHashSlotMapClient, GetOutcome, ReadMode};
+    use crowdb_protocol::chunk_hash_slot::{ChunkHashSlotBootstrap, ChunkStorageGroup};
     use std::{sync::Arc, time::Duration};
-    let test = slot_groups::TestGroups::start().await;
-    let maps = ChunkSlotMapClient::new(Arc::clone(&test.kv));
-    maps.initialize_layout(&ChunkSlotBootstrap {
+    let test = hash_slot_groups::TestGroups::start().await;
+    let maps = ChunkHashSlotMapClient::new(Arc::clone(&test.kv));
+    maps.initialize_layout(&ChunkHashSlotBootstrap {
         service_instances: vec![1],
         storage_groups: vec![ChunkStorageGroup {
             store_id: 0,
@@ -197,7 +197,7 @@ async fn epoch_publication_does_not_drain_an_accepted_data_write_and_the_final_c
     .unwrap();
     let moved = initial
         .authority()
-        .reassign(&[(ChunkSlot::for_chunk(&id), 2)])
+        .reassign(&[(ChunkHashSlot::for_chunk(&id), 2)])
         .unwrap();
     tokio::time::timeout(Duration::from_secs(2), maps.publish_service_epochs(&moved))
         .await
@@ -215,7 +215,7 @@ async fn epoch_publication_does_not_drain_an_accepted_data_write_and_the_final_c
     let successor = RangeGuard::new();
     successor.install_dynamic(&moved, 2).unwrap();
     successor.check_submission(&id, &successor.capture()).unwrap();
-    maps.publish_service_epochs(&moved.reassign(&[(ChunkSlot::for_chunk(&id), 1)]).unwrap())
+    maps.publish_service_epochs(&moved.reassign(&[(ChunkHashSlot::for_chunk(&id), 1)]).unwrap())
         .await
         .unwrap();
     test.kv

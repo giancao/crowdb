@@ -76,7 +76,7 @@ pub struct ChunkdbClient {
     /// `instance_id -> rpc_endpoint` cache.
     endpoint_cache: ArcSwap<HashMap<InstanceId, String>>,
     retry: RetryConfig,
-    /// Service slot authority is required for every client.
+    /// Service hash slot authority is required for every client.
     range_binding: RangeBindingClient,
     /// crowdb-rpc transport.
     rpc_transport: Arc<ChunkdbRpcTransport>,
@@ -127,7 +127,7 @@ impl ChunkdbClient {
         }
     }
 
-    /// Supply a shared service-slot routing client.
+    /// Supply a shared service hash slot routing client.
     #[must_use]
     pub fn with_range_binding(mut self, binding: RangeBindingClient) -> Self {
         self.range_binding = binding;
@@ -174,7 +174,7 @@ impl ChunkdbClient {
         self.range_binding
             .refresh()
             .await
-            .map_err(|error| ChunkdbClientError::Unreachable(format!("slot refresh failed: {error}")))?;
+            .map_err(|error| ChunkdbClientError::Unreachable(format!("hash slot refresh failed: {error}")))?;
         // The validated binding snapshot already contains the current registry
         // endpoints. Do not read that same registry a second time per refresh.
         let endpoints = self
@@ -190,23 +190,22 @@ impl ChunkdbClient {
         Ok(())
     }
 
-    /// Choose a live service owner with at least one slot for ID-less allocation.
+    /// Choose a live service owner with at least one hash slot for ID-less allocation.
     async fn first_endpoint(&self) -> Result<String> {
         self.refresh_endpoints_if_due().await;
         if self.range_binding.is_empty() {
-            self.range_binding
-                .refresh()
-                .await
-                .map_err(|error| ChunkdbClientError::Unreachable(format!("slot refresh failed: {error}")))?;
+            self.range_binding.refresh().await.map_err(|error| {
+                ChunkdbClientError::Unreachable(format!("hash slot refresh failed: {error}"))
+            })?;
         }
         let endpoints = self.endpoint_cache.load();
         self.range_binding
             .snapshot()
             .into_iter()
-            .filter(|binding| !binding.slots.is_empty())
+            .filter(|binding| !binding.hash_slots.is_empty())
             .find_map(|binding| endpoints.get(&binding.instance_id).cloned())
             .ok_or_else(|| {
-                ChunkdbClientError::Unreachable("no live chunkdb owner with assigned slots".into())
+                ChunkdbClientError::Unreachable("no live chunkdb owner with assigned hash slots".into())
             })
     }
 
@@ -218,10 +217,9 @@ impl ChunkdbClient {
     async fn cached_endpoints_for_chunk(&self, chunk_id: Option<&ChunkId>) -> Result<Vec<String>> {
         if let Some(id) = chunk_id {
             let binding = &self.range_binding;
-            let owner = binding
-                .route(id)
-                .await
-                .map_err(|error| ChunkdbClientError::Unreachable(format!("slot routing failed: {error}")))?;
+            let owner = binding.route(id).await.map_err(|error| {
+                ChunkdbClientError::Unreachable(format!("hash slot routing failed: {error}"))
+            })?;
             let cached = self.endpoint_cache.load();
             let endpoint = cached
                 .get(&owner.instance_id)
@@ -270,6 +268,19 @@ impl ChunkdbClient {
         self.with_rpc_retry(chunk_id.as_ref(), |transport, endpoint| {
             let req = req.clone();
             async move { transport.send_mutate_strip_reservation(&endpoint, &req).await }
+        })
+        .await
+    }
+
+    /// Record the valid length a reader found on an unsealed chunk.
+    pub async fn record_chunk_valid_length(
+        &self,
+        req: crowdb_protocol::chunkdb::rpc::RecordChunkValidLengthRequest,
+    ) -> Result<crowdb_protocol::chunkdb::rpc::RecordChunkValidLengthResponse> {
+        let chunk_id = req.chunk_id;
+        self.with_rpc_retry(chunk_id.as_ref(), |transport, endpoint| {
+            let req = req.clone();
+            async move { transport.send_record_chunk_valid_length(&endpoint, &req).await }
         })
         .await
     }

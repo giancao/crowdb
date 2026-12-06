@@ -23,41 +23,34 @@ pub(super) struct ReclamationCertificate {
 }
 
 impl PxGroup {
-    /// Every learner has applied this prefix, and snapshots retain it on the
-    /// leader plus a voting peer (or locally for a singleton voting group).
+    /// Every member, learners included, has applied this prefix and holds
+    /// it durably under every persistent root it retains. A member restarts
+    /// on one of those roots and proves the later slots against the others:
+    /// its own journal does not say which of its accepted values were
+    /// chosen. So no member's history is reclaimed above the lowest such
+    /// coverage; a member not heard from holds the boundary at zero.
     pub(crate) fn reclamation_certificate(&self) -> u64 {
         let local = self.local_replica();
         if self.tenure_cancel.is_cancelled() || local.role() != PxLocalReplicaRole::Leader {
             return 0;
         }
-        let local_durable = local.wal().map_or(0, |wal| wal.snapshot_slot());
-        let mut safe = local.contiguous_applied().min(local_durable);
+        let mut safe = local.contiguous_applied().min(local.retained_coverage());
         let applied = self.peer_applied.lock();
+        let retained = self.peer_retained.lock();
         for remote in &self.remote_replicas {
             if let RemoteReplicaKind::Real(remote) = remote {
-                safe = safe.min(applied.get(&remote.node_id).copied().unwrap_or(0));
+                safe = safe
+                    .min(applied.get(&remote.node_id).copied().unwrap_or(0))
+                    .min(retained.get(&remote.node_id).copied().unwrap_or(0));
             }
-        }
-        drop(applied);
-        if self.quorum() > 1 {
-            let durable = self.peer_durable.lock();
-            let witness = self
-                .remote_replicas
-                .iter()
-                .filter_map(|remote| match remote {
-                    RemoteReplicaKind::Real(remote) if remote.voting => {
-                        Some(durable.get(&remote.node_id).copied().unwrap_or(0))
-                    }
-                    _ => None,
-                })
-                .max()
-                .unwrap_or(0);
-            safe = safe.min(witness);
         }
         safe
     }
 
-    pub(crate) fn local_reclamation_slot(&self) -> u64 {
+    /// Exclusive boundary below which no learner needs this replica's
+    /// acceptor history: every configured learner has applied those slots
+    /// and the local engine holds them durably.
+    pub(crate) fn acceptor_trim_slot(&self) -> u64 {
         let local = self.local_replica();
         let certificate = if local.role() == PxLocalReplicaRole::Leader {
             self.reclamation_certificate()
@@ -80,6 +73,18 @@ impl PxGroup {
         certificate
             .min(local.contiguous_applied())
             .min(local.wal().map_or(0, |wal| wal.snapshot_slot()))
+    }
+
+    /// Exclusive boundary of WAL reclamation. The engine may reopen on an
+    /// older retained root and replay the WAL from that root's coverage on,
+    /// so the WAL is kept from there even where the acceptor is trimmed.
+    pub(crate) fn local_reclamation_slot(&self) -> u64 {
+        let reclaim = self.acceptor_trim_slot();
+        self.local_replica()
+            .learner
+            .engine()
+            .oldest_retained_coverage()
+            .map_or(reclaim, |floor| reclaim.min(floor))
     }
 
     pub(crate) fn record_reclamation_heartbeat(&self, request: &HeartbeatRequestPayload) {
@@ -126,6 +131,7 @@ impl PxGroup {
         {
             self.note_peer_applied(peer, reply.contiguous_applied);
             self.note_peer_durable(peer, reply.durable_snapshot_slot);
+            self.note_peer_retained(peer, reply.retained_coverage);
         }
     }
 

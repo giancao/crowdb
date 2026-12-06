@@ -119,7 +119,6 @@ impl TestIdleWriter {
         assert_eq!(self.stream.tail(), 0);
         assert_eq!(self.stream.metrics().completed, 0);
         assert_eq!(self.store.chunk_write_count(), 0);
-        assert_eq!(self.store.cursor_advance_count(), 0);
         assert_eq!(self.authority.releases.load(Ordering::Acquire), 0);
         assert!(!self.session.is_released());
     }
@@ -218,5 +217,4 @@ async fn transient_idle_liveness_failure_recovers_before_release_with_live_autho
     assert!(fixture.session.is_released());
     assert!(!fixture.authority.fenced.load(Ordering::Acquire));
     assert_eq!(fixture.store.chunk_write_count(), 0);
-    assert_eq!(fixture.store.cursor_advance_count(), 0);
 }

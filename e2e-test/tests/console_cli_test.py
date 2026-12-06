@@ -8,10 +8,41 @@ import unittest
 from unittest.mock import MagicMock, Mock, patch
 
 from console_cli_fixture import CliContainerCluster, LABEL, OWNER_LABEL
+from console_cli_operations import observation
 from console_cli_target import CliAttachedCluster
 from console_cli_recovery import health_snapshot
 from console_cli_io_fault import DiskIoOutage
 from fixture import Cluster
+
+
+class CliObservationTest(unittest.TestCase):
+    def test_degraded_snapshot_checks_readiness_on_the_same_endpoint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            endpoints = ["http://node1", "http://node2", "http://node3"]
+            cluster = Mock(root=Path(directory), cluster_id="owned")
+            cluster.endpoint.side_effect = endpoints.__getitem__
+
+            def invoke(*arguments, endpoint):
+                if arguments == ("cluster", "status", "--json"):
+                    phase = "degraded" if endpoint == endpoints[1] else "ready"
+                    return json.dumps({"phase": phase, "observation": {"cluster_id": "owned"}})
+                return "1 store 0"
+
+            cluster.invoke.side_effect = invoke
+            observation(cluster)
+            cluster.check_ready.assert_called_once_with(endpoint=endpoints[1])
+            self.assertEqual(cluster.invoke.call_count, 12)
+
+    def test_degraded_snapshot_for_another_cluster_fails_before_waiting(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cluster = Mock(root=Path(directory), cluster_id="owned")
+            cluster.endpoint.return_value = "http://node1"
+            cluster.invoke.return_value = json.dumps(
+                {"phase": "degraded", "observation": {"cluster_id": "foreign"}})
+            with self.assertRaisesRegex(AssertionError, "foreign"):
+                observation(cluster)
+            cluster.check_ready.assert_not_called()
+            cluster.invoke.assert_called_once_with("cluster", "status", "--json", endpoint="http://node1")
 
 
 class CliOwnershipTest(unittest.TestCase):

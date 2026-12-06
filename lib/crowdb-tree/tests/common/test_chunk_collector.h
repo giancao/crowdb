@@ -1,9 +1,9 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 #pragma once
-#include "backend/chunk/chunk_collector.h"
-#include "backend/chunk/chunk_pin_release.h"
-#include "common/test_chunk_stage_backend.h"
+#include "common/test_page_chunk_store_stage.h"
+#include "page_store/chunk/chunk_collector.h"
+#include "page_store/chunk/chunk_pin_release.h"
 
 namespace crowdb::tree::detail
 {
@@ -31,6 +31,22 @@ class TestCollectorCatalog final : public TestStageCatalog, public ChunkProtecti
     size_t                              pin_calls          = 0;
     size_t                              release_calls      = 0;
     uint32_t                            largest_pin_window = 0;
+    // Root retirement asked of this catalog: the bound of each request, how
+    // many sweep lookups had run when the last one came, and its answer.
+    std::vector<uint64_t> retire_requests;
+    mutable size_t        sweep_lookups             = 0;
+    size_t                lookups_before_retirement = 0;
+    uint64_t              retired_roots             = 0;
+    Status                retirement;
+
+    void submit_reclaim_before(uint64_t /*tree*/, uint64_t generation, uint64_t *retired,
+                               AsyncCompletion completion) override
+    {
+        retire_requests.push_back(generation);
+        lookups_before_retirement = sweep_lookups;
+        *retired                  = retirement.ok() ? retired_roots : 0;
+        completion.complete(retirement);
+    }
 
     ChunkProtectionCatalog *protection() noexcept override
     {
@@ -66,6 +82,7 @@ class TestCollectorCatalog final : public TestStageCatalog, public ChunkProtecti
     Status list_candidates(uint64_t /*tree*/, std::optional<ChunkStageId> after, uint32_t limit,
                            std::vector<ChunkCandidateStatus> *out) const override
     {
+        ++sweep_lookups;
         out->clear();
         if (limit != 0 && candidate && (!after || candidate->id > *after)) {
             out->push_back(*candidate);
@@ -76,6 +93,7 @@ class TestCollectorCatalog final : public TestStageCatalog, public ChunkProtecti
     Status list_stages(uint64_t /*tree*/, std::optional<ChunkStageId> after, uint32_t limit,
                        std::vector<ChunkStageRecord> *out) const override
     {
+        ++sweep_lookups;
         out->clear();
         if (limit != 0 && record && (!after || record->id > *after)) {
             out->push_back(*record);

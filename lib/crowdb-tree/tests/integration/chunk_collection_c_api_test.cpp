@@ -1,12 +1,13 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
-#include "backend/chunk/chunk_c_api_internal.h"
 #include "btree/tree_core_access.h"
 #include "c_api_internal.h"
 #include "common/test_chunk_collector.h"
 #include "crowdb-tree/btree/tree.h"
 #include "crowdb-tree/chunk_runtime_c_api.h"
 #include "load_budget_test_support.h"
+#include "page_store/chunk/chunk_c_api_internal.h"
+#include "page_store/chunk/page_chunk_store_state.h"
 
 #include <latch>
 
@@ -63,7 +64,7 @@ struct TestCollectionCAbi
                                                .iu_size         = 4096,
                                                .mirror_copies   = 2,
                                                .max_chunk_bytes = 256 * 1024 * 1024};
-        result = ct_chunk_runtime_page_store_open(runtime, &options, &roots, &chunks, &store);
+        result = ct_page_chunk_store_open(runtime, &options, &roots, &chunks, &store);
         if (result != 0) {
             return result;
         }
@@ -79,8 +80,15 @@ TEST(ChunkCollectionCAbi, TypedReportSurvivesTreeDrainAndRejectsWrongVersion)
 {
     TestCollectionCAbi test;
     ASSERT_EQ(test.open(), 0);
-    test.catalog->record = detail::test_collector_stage();
-    ct_future *future    = nullptr;
+    test.catalog->record        = detail::test_collector_stage();
+    test.catalog->retired_roots = 3;
+    // A store that has persisted a root, and whose pages in memory have
+    // caught up with it, asks the host to retire older ones.
+    const auto state =
+        std::dynamic_pointer_cast<PageChunkStoreState>(TreeCoreAccess::get(*c_api_tree(test.tree))->page_chunk_store());
+    state->root_generation.store(7, std::memory_order_release);
+    state->pages_installed(0);
+    ct_future *future = nullptr;
     ASSERT_EQ(ct_chunk_collect_async(test.tree, &future), 0);
     std::unique_ptr<ct_future, decltype(&ct_future_free)> handle(future, &ct_future_free);
     ct_chunk_collection_result_v1                         result{};
@@ -94,9 +102,10 @@ TEST(ChunkCollectionCAbi, TypedReportSurvivesTreeDrainAndRejectsWrongVersion)
     ASSERT_EQ(done, 1);
     EXPECT_EQ(handle.release(), future);
     EXPECT_EQ(result.terminal_status, 0);
+    EXPECT_EQ(result.roots_retired, 3U);
     EXPECT_EQ(result.stages_removed, 1U);
     EXPECT_EQ(result.logical_capacity_bytes, 4096U);
-    EXPECT_EQ(test.transport->deletions, 1U);
+    EXPECT_EQ(test.transport->range_deletions, 1U);
 }
 
 TEST(ChunkCollectionCAbi, DroppedFutureRetainsAcceptedDeleteThroughClose)
@@ -106,7 +115,7 @@ TEST(ChunkCollectionCAbi, DroppedFutureRetainsAcceptedDeleteThroughClose)
     test.catalog->record = detail::test_collector_stage();
     std::latch entered(1);
     std::latch release(1);
-    test.transport->before_drain = [&] {
+    test.transport->before_range_delete = [&] {
         entered.count_down();
         release.wait();
     };
@@ -117,7 +126,7 @@ TEST(ChunkCollectionCAbi, DroppedFutureRetainsAcceptedDeleteThroughClose)
     release.count_down();
     ct_close(test.tree);
     test.tree = nullptr;
-    EXPECT_EQ(test.transport->deletions, 1U);
+    EXPECT_EQ(test.transport->range_deletions, 1U);
     EXPECT_FALSE(test.catalog->record);
 }
 } // namespace crowdb::tree

@@ -26,7 +26,6 @@ async fn grouped_memory_progress_remains_local_until_an_explicit_seal() {
         offset += length;
         assert_eq!(store.durable_cursor(chunk.chunk_id, 9).await.unwrap().offset, 0);
     }
-    assert_eq!(store.cursor_advance_count(), 0);
     store.seal(chunk.chunk_id, 9, offset).await.unwrap();
     assert_eq!(
         store.durable_cursor(chunk.chunk_id, 9).await.unwrap().offset,

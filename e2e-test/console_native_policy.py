@@ -6,9 +6,9 @@ from allocation import LABEL
 from profiles.setup_choices import diskless_policy
 
 
-def accept(cluster, index, data, physical_host):
+def accept(cluster, index, data, physical_host, listeners=None):
     policy = cluster.artifacts / f"node-policy-{index}.toml"
-    policy.write_text(diskless_policy())
+    policy.write_text(diskless_policy(listeners))
     environment = ("CROWDB_DEPLOYMENT_MODE=production", "CROWDB_INITIAL_VOTERS=3",
         f"CROWDB_CLUSTER={cluster.run_id}", "CROWDB_SSH_PASSWORD=crowdb",
         f"CROWDB_PHYSICAL_HOST_ID={physical_host}",

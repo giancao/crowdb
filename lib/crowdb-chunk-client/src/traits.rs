@@ -48,6 +48,16 @@ pub trait ChunkAllocator: Send + Sync {
             "advance_chunk_write is unsupported by this allocator".into(),
         ))
     }
+    /// Records the valid length the caller found on an unsealed chunk. The
+    /// reply carries the chunk's record afterwards, changed or not.
+    async fn record_chunk_valid_length(
+        &self,
+        _req: crowdb_protocol::chunkdb::rpc::RecordChunkValidLengthRequest,
+    ) -> Result<crowdb_protocol::chunkdb::rpc::RecordChunkValidLengthResponse> {
+        Err(crate::IoError::Unsupported(
+            "recording a chunk's valid length".into(),
+        ))
+    }
     async fn seal_chunk(&self, req: SealChunkRequest) -> Result<SealChunkResponse>;
     async fn delete_chunk(&self, req: DeleteChunkRequest) -> Result<DeleteChunkResponse>;
     async fn delete_chunk_range(&self, _req: DeleteChunkRangeRequest) -> Result<DeleteChunkRangeResponse> {
@@ -123,6 +133,12 @@ impl<T: ChunkAllocator + ?Sized> ChunkAllocator for Arc<T> {
     async fn advance_chunk_write(&self, req: AdvanceChunkWriteRequest) -> Result<AdvanceChunkWriteResponse> {
         (**self).advance_chunk_write(req).await
     }
+    async fn record_chunk_valid_length(
+        &self,
+        req: crowdb_protocol::chunkdb::rpc::RecordChunkValidLengthRequest,
+    ) -> Result<crowdb_protocol::chunkdb::rpc::RecordChunkValidLengthResponse> {
+        (**self).record_chunk_valid_length(req).await
+    }
     async fn seal_chunk(&self, req: SealChunkRequest) -> Result<SealChunkResponse> {
         (**self).seal_chunk(req).await
     }
@@ -172,6 +188,19 @@ impl<T: ChunkAllocator + ?Sized> ChunkAllocator for Arc<T> {
 
 // ── Concrete impl for ChunkdbClient ──────────────────────────────
 
+fn writer_metadata_error(error: crowdb_chunkdb_client::ChunkdbClientError) -> crate::IoError {
+    if error.is_transient()
+        || matches!(
+            error,
+            crowdb_chunkdb_client::ChunkdbClientError::OutcomeUnknown(_)
+        )
+    {
+        crate::IoError::TransientMetadata(error.to_string())
+    } else {
+        error.into()
+    }
+}
+
 #[async_trait]
 impl ChunkAllocator for crowdb_chunkdb_client::ChunkdbClient {
     async fn ad_hoc_ec_recovery(&self, req: AdHocEcRecoveryRequest) -> Result<AdHocEcRecoveryResponse> {
@@ -193,7 +222,15 @@ impl ChunkAllocator for crowdb_chunkdb_client::ChunkdbClient {
         Ok(crowdb_chunkdb_client::ChunkdbClient::mutate_strip_reservation(self, req).await?)
     }
     async fn advance_chunk_write(&self, req: AdvanceChunkWriteRequest) -> Result<AdvanceChunkWriteResponse> {
-        Ok(crowdb_chunkdb_client::ChunkdbClient::advance_chunk_write(self, req).await?)
+        crowdb_chunkdb_client::ChunkdbClient::advance_chunk_write(self, req)
+            .await
+            .map_err(writer_metadata_error)
+    }
+    async fn record_chunk_valid_length(
+        &self,
+        req: crowdb_protocol::chunkdb::rpc::RecordChunkValidLengthRequest,
+    ) -> Result<crowdb_protocol::chunkdb::rpc::RecordChunkValidLengthResponse> {
+        Ok(crowdb_chunkdb_client::ChunkdbClient::record_chunk_valid_length(self, req).await?)
     }
     async fn seal_chunk(&self, req: SealChunkRequest) -> Result<SealChunkResponse> {
         Ok(crowdb_chunkdb_client::ChunkdbClient::seal_chunk(self, req).await?)
@@ -205,7 +242,9 @@ impl ChunkAllocator for crowdb_chunkdb_client::ChunkdbClient {
         Ok(crowdb_chunkdb_client::ChunkdbClient::delete_chunk_range(self, req).await?)
     }
     async fn query_chunk(&self, req: QueryChunkRequest) -> Result<QueryChunkResponse> {
-        Ok(crowdb_chunkdb_client::ChunkdbClient::query_chunk(self, req).await?)
+        crowdb_chunkdb_client::ChunkdbClient::query_chunk(self, req)
+            .await
+            .map_err(writer_metadata_error)
     }
     async fn allocate_replacement_segment(
         &self,

@@ -9,23 +9,32 @@ use axum::{
     http::StatusCode,
     Json,
 };
-use crowdb_protocol::mgmt::JoinGroupRequest;
+use crowdb_protocol::mgmt::{JoinGroupRequest, JoinGroupResult, JoinStart};
 
 pub(super) async fn join(
     State(state): State<RegistryArc>,
     Json(request): Json<JoinGroupRequest>,
-) -> Result<StatusCode, ManagementError> {
+) -> Result<(StatusCode, Json<JoinGroupResult>), ManagementError> {
     super::system_bootstrap::begin(&state)?
         .run(join_owned(state, request))
         .await
 }
 
-async fn join_owned(state: RegistryArc, request: JoinGroupRequest) -> Result<StatusCode, ManagementError> {
-    super::system_bootstrap::accept(&state, request.replica_id, request.bootstrap.as_ref()).await?;
+async fn join_owned(
+    state: RegistryArc,
+    request: JoinGroupRequest,
+) -> Result<(StatusCode, Json<JoinGroupResult>), ManagementError> {
+    super::system_bootstrap::accept_join(&state, request.replica_id, request.bootstrap.as_ref()).await?;
     let store = super::system_store::ensure(&state).await?;
     if let Some(group) = store.get_group(0) {
         return if group.local_replica().id == request.replica_id && request.bootstrap.is_some() {
-            Ok(StatusCode::OK)
+            Ok((
+                StatusCode::OK,
+                Json(JoinGroupResult {
+                    start: JoinStart::AlreadyJoined,
+                    start_slot: group.local_replica().contiguous_applied(),
+                }),
+            ))
         } else {
             Err(err_json(StatusCode::CONFLICT, "existing system replica differs"))
         };

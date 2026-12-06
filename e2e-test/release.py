@@ -11,6 +11,61 @@ from pathlib import Path
 from fixture import LABEL, docker
 
 
+# A complete topology of one node. A node profile has no tables for it, so it fails the decode.
+PRESET_TOPOLOGY = """
+[[nodes]]
+node_id = 1
+rack_id = 1
+
+[[groups]]
+store_id = 0
+group_id = 0
+replica_id = 1
+node_id = 1
+rpc_endpoint = "127.0.0.1:11135"
+role = "system"
+
+[[groups]]
+store_id = 0
+group_id = 1
+replica_id = 2
+node_id = 1
+rpc_endpoint = "127.0.0.1:11135"
+role = "data"
+
+[[disks]]
+disk_id = "00000000000000010000000000000001"
+disk_group_id = 101
+node_id = 1
+path = "/opt/crowdb/data/disks/disk-0001.img"
+capacity_bytes = 17179869184
+zone_size_bytes = 17179869184
+
+[[disks]]
+disk_id = "00000000000000010000000000000002"
+disk_group_id = 101
+node_id = 1
+path = "/opt/crowdb/data/disks/disk-0002.img"
+capacity_bytes = 17179869184
+zone_size_bytes = 17179869184
+
+[[disks]]
+disk_id = "00000000000000010000000000000003"
+disk_group_id = 101
+node_id = 1
+path = "/opt/crowdb/data/disks/disk-0003.img"
+capacity_bytes = 17179869184
+zone_size_bytes = 17179869184
+
+[[disks]]
+disk_id = "00000000000000010000000000000004"
+disk_group_id = 101
+node_id = 1
+path = "/opt/crowdb/data/disks/disk-0004.img"
+capacity_bytes = 17179869184
+zone_size_bytes = 17179869184
+"""
+
 def check_startup(image, artifacts):
     root = Path(artifacts) / "release-startup"
     root.mkdir()
@@ -65,25 +120,10 @@ def check_startup(image, artifacts):
                     "invalid or oversized text field")
         check("iceberg-writer-" + case, ["iceberg", "serve"], expected,
               environment=environment, entrypoint="/opt/crowdb/bin/crowdb-access-server")
-    old_config = root / "old-web.toml"
-    old_config.write_text("[[rack]]\nid = 1\n")
-    check("web-old-mixed-config", ["server", "web", "--config", "/opt/crowdb/etc/old-web.toml"],
-          ("version", "unknown field"), mounts=(
-              f"type=bind,source={old_config.resolve()},target=/opt/crowdb/etc/old-web.toml,readonly",))
-    managed_config = root / "managed-web.toml"
-    managed_config.write_text("version = 1\nmode = 'docker'\nbind = '127.0.0.1'\nport = 6135\n"
-        "group0_management_seeds = ['http://127.0.0.1:10000']\nui_root = '/opt/crowdb/ui'\n"
-        "monitor_status = '/opt/crowdb/run/status/monitor.json'\nlog_dir = '/opt/crowdb/data/log/web'\n"
-        "log_max_file_mb = 30\nlog_max_files = 5\n")
-    registry = root / "registry.toml"
-    registry.write_text("version = 1\n")
-    check("web-managed-registry", ["server", "web", "--config", "/opt/crowdb/etc/managed-web.toml",
-          "--registry", "/opt/crowdb/etc/registry.toml"], "docker web does not accept --registry", mounts=(
-              f"type=bind,source={managed_config.resolve()},target=/opt/crowdb/etc/managed-web.toml,readonly",
-              f"type=bind,source={registry.resolve()},target=/opt/crowdb/etc/registry.toml,readonly"))
     check("chunk-kv-missing-config", ["server", "chunk-kv", "--config", "/opt/crowdb/etc/missing.toml",
           "--log-dir", "/opt/crowdb/data/log/chunk-kv", "--log"], "failed to load configuration")
     check("managed-root", ["server", "paxos-kv"], "requires a separate data root")
+    check("web-without-configuration", ["server", "web"], "--config")
     profile = root / "invalid-profile.toml"
     profile.write_text("version = [\n")
     check("invalid-profile", [], "failed to decode deployment profile", mounts=(
@@ -91,14 +131,13 @@ def check_startup(image, artifacts):
         environment=("CROWDB_PROFILE_PATH=/opt/crowdb/etc/selected.toml",))
     repository = Path(__file__).resolve().parents[1]
     source = (repository / "container/oci-image/node-profile.toml").read_text()
-    catalog_error = "node profile requires the complete service catalog without preset topology or media"
+    catalog_error = "node profile requires the complete service catalog"
     for case, body, expected in (
             ("unknown-selected-service", source.replace('[[services]]\nid = "web"',
                 '[[services]]\nid = "unknown"', 1), catalog_error),
             ("missing-selected-dependency", source.replace('dependencies = ["kv"]',
                 'dependencies = ["missing"]', 1), "service diskdb has an invalid dependency"),
-            ("preset-selected-topology", (repository / "container/single-node-container/profile.toml").read_text(),
-                catalog_error)):
+            ("preset-selected-topology", source + PRESET_TOPOLOGY, "failed to decode deployment profile")):
         profile = root / f"{case}.toml"
         profile.write_text(body)
         check(case, [], expected, mounts=(

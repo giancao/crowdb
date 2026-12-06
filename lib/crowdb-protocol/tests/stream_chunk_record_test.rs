@@ -82,9 +82,7 @@ fn mapping_codec_preserves_group_boundaries_and_bounded_random_seek() {
                 );
             }
             logical += u64::from(length);
-            physical += FrameLayout::StreamGroupV2
-                .physical_length(u64::from(length))
-                .unwrap();
+            physical += FrameLayout::Extended.physical_length(u64::from(length)).unwrap();
         }
         assert_eq!(index.physical_end(), physical);
         assert!(index.locate(&decoded.mappings, logical).is_err());
@@ -194,9 +192,7 @@ fn stream_identity_record_has_an_id_key_and_preserves_consumer_creation_metadata
 fn full_chunk_mapping_sizes_and_seek_samples_stay_bounded() {
     use crowdb_protocol::chunk_stream::MAX_STREAM_CHUNK_BYTES;
     for length in [1_u32, 4096] {
-        let stride = FrameLayout::StreamGroupV2
-            .physical_length(u64::from(length))
-            .unwrap();
+        let stride = FrameLayout::Extended.physical_length(u64::from(length)).unwrap();
         let count = usize::try_from(MAX_STREAM_CHUNK_BYTES / stride).unwrap();
         let record = record(&vec![length; count]);
         let encoded = encode_stream_chunk_record(&record).unwrap();

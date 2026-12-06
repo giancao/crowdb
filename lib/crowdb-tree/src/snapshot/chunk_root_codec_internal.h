@@ -1,14 +1,23 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 #pragma once
-#include "backend/chunk/chunk_frame.h"
 #include "crowdb-common/crc32c.h"
+#include "page_store/chunk/chunk_frame.h"
 #include "snapshot/chunk_root_codec.h"
 
 namespace crowdb::tree::chunk_codec
 {
 inline constexpr uint64_t kRootMagic  = 0x33544F4F524B4843ULL;
-inline constexpr uint64_t kIndexMagic = 0x335845444E494843ULL;
+inline constexpr uint64_t kRootFormat = 1;
+// Word index of the commit time, after the summary and summaries reference.
+inline constexpr size_t   kRootOwnerEpochWord = 4;
+inline constexpr size_t   kRootCoverageWord   = 7;
+inline constexpr size_t   kRootCommitTimeWord = 29;
+inline constexpr uint64_t kIndexMagic         = 0x335845444E494843ULL;
+// Format 2 adds the marks: their count and a flag word in the header, and the
+// marks themselves between the header and the entries.
+inline constexpr uint64_t kIndexFormat       = 2;
+inline constexpr uint64_t kIndexMarksUnknown = 1;
 
 inline uint64_t word(std::span<const uint8_t> input, size_t index)
 {
@@ -51,7 +60,7 @@ inline bool valid_pack(const detail::ChunkFixedPackRef &pack, PagePurpose purpos
     return pack.stage.owner_epoch != 0 && (pack.stage.operation_high != 0 || pack.stage.operation_low != 0) &&
            pack.purpose == purpose && detail::chunk_purpose(pack.chunk) == purpose && pack.length != 0 &&
            pack.length <= detail::kMaxChunkPackBytes &&
-           pack.offset <= UINT64_MAX - detail::chunk_framed_length(pack.length);
+           pack.offset <= UINT64_MAX - detail::chunk_framed_length(pack.length, purpose);
 }
 
 inline void pack(std::span<uint8_t> out, const detail::ChunkFixedPackRef &ref)

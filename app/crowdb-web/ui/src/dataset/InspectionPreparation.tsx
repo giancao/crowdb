@@ -4,8 +4,8 @@ import { useState } from 'react';
 import { buttonClass, JsonView } from '../access/Workbench';
 import * as api from './api';
 
-export function InspectionPreparation({ dataset, snapshot, readonly, refreshed }: {
-  dataset: string; snapshot: string; readonly: boolean; refreshed: () => void;
+export function InspectionPreparation({ dataset, snapshot, refreshed }: {
+  dataset: string; snapshot: string; refreshed: () => void;
 }) {
   const [busy, setBusy] = useState(false); const [status, setStatus] = useState<unknown>(); const [error, setError] = useState('');
   const path = `${api.snapshotPath(dataset, snapshot)}/inspection`;
@@ -17,7 +17,7 @@ export function InspectionPreparation({ dataset, snapshot, readonly, refreshed }
   return <div className="tw-space-y-2">
     <p>Older Snapshots may require bounded metadata preparation. Unsupported records remain explicit.</p>
     <button className={buttonClass} disabled={busy} onClick={() => void run(false)}>Inspect metadata preparation</button>
-    {!readonly && <button className={buttonClass} disabled={busy} onClick={() => void run(true)}>Advance metadata preparation</button>}
+    <button className={buttonClass} disabled={busy} onClick={() => void run(true)}>Advance metadata preparation</button>
     {error && <p role="alert">{error}</p>}{status !== undefined && <JsonView value={status} />}
   </div>;
 }

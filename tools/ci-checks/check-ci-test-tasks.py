@@ -104,6 +104,7 @@ def main() -> int:
     required.update({
         ("default", "test-container-e2e"),
         ("default", "test-container-e2e-fixture"),
+        ("default", "test-measurement-fixture"),
         ("default", "test-console-ui"),
         ("s3-e2e", "test-boto3-copy-error"),
         ("default", "test-access-sdk"),
@@ -122,7 +123,7 @@ def main() -> int:
         return 1
 
     manual_tasks = {
-        "docker-preview.yml": {("default", "test-single-node-container")},
+        "docker-preview.yml": {("default", "test-oci-image-acceptance")},
     }
     for workflow, tasks in manual_tasks.items():
         manual_reachable = graph.reachable((workflows / workflow).read_text())

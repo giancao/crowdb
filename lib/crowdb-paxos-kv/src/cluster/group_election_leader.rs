@@ -65,7 +65,10 @@ impl PxGroup {
         // replies).
         let local_ceiling = replica.highest_seen_slot();
         let next_slot_minus_one = self.next_slot.load(Ordering::Acquire).saturating_sub(1);
-        let ceiling = local_ceiling.max(next_slot_minus_one).max(peer_ceiling);
+        let ceiling = local_ceiling
+            .max(next_slot_minus_one)
+            .max(peer_ceiling)
+            .max(self.membership_boundary_slot());
         let next = ceiling.saturating_add(1);
         let prev_next_slot = self.next_slot.fetch_max(next, Ordering::AcqRel);
         info!(
@@ -86,7 +89,19 @@ impl PxGroup {
             peer_floor,
             peer_ceiling,
         });
-        replica.become_leader();
+        // The votes were for `term`: a later term or a vote given since
+        // ends this candidacy.
+        if !replica.become_leader_in(term) {
+            self.pending_leader_handoff.lock().take();
+            info!(
+                g = self.group_id,
+                replica = replica.id,
+                term,
+                current_term = replica.current_term_snapshot(),
+                "election result discarded: no longer the candidate of its term"
+            );
+            return;
+        }
         self.proposing_term.store(term, Ordering::Release);
     }
 
@@ -355,6 +370,26 @@ impl PxGroup {
                 }
                 .instrument(tracing::Span::current()),
             ))
+        } else if self.has_open_prefix() {
+            // A replica that leads without having been elected, with slots
+            // its journal accepted and nothing proves chosen: recover them
+            // as an elected leader does. New proposals go above them.
+            let term = self.local_replica().current_term_snapshot();
+            self.next_slot.fetch_max(
+                self.local_replica().highest_seen_slot().saturating_add(1),
+                Ordering::AcqRel,
+            );
+            let group_for_task = self.clone();
+            let cfg_for_task = *cfg;
+            let cancel_for_task = tenure_cancel.clone();
+            Some(tokio::spawn(
+                async move {
+                    group_for_task
+                        .run_bulk_phase1(term, 0, 0, cfg_for_task, cancel_for_task)
+                        .await;
+                }
+                .instrument(tracing::Span::current()),
+            ))
         } else {
             self.leader_read_ready.store(true, Ordering::Release);
             None
@@ -402,15 +437,19 @@ impl PxGroup {
         let replica = self.local_replica();
         let group_id = self.group_id;
         let leader_id: PxNodeId = replica.id;
-        let leader_term = replica.current_term_snapshot();
+        // Role and term of one instant: a term read after stepping down is
+        // not a term this replica leads.
+        let election_state = replica.election_state_snapshot();
+        if election_state.role != PxLocalReplicaRole::Leader {
+            return;
+        }
+        let leader_term = election_state.current_term;
 
         // If we entered leader state while already in the Leader role (e.g., a
         // single-replica group created via the management API, or a leader
         // restored from replay), the proposing_term may not have been stamped.
         // Stamp it now so the proposal leadership gate opens.
-        if replica.is_leader() {
-            self.stamp_proposing_term(leader_term);
-        }
+        self.stamp_proposing_term(leader_term);
 
         // Reset lease state at the start of the tenure. The first heartbeat
         // round that gets quorum extends the lease and unlocks read fast-path.
@@ -428,12 +467,11 @@ impl PxGroup {
         // leader must start conservative (0) and re-establish it from fresh
         // heartbeats rather than overstate freshness for bounded-stale reads.
         self.reset_safe_slot_tracking();
-        // A single-replica group has no peers to repair from; the leader can
-        // serve reads immediately. Multi-replica leaders must finish bulk
-        // Phase 1 / the first heartbeat round before `leader_read_ready` is
-        // set by those paths.
+        // A single-replica group with nothing to recover can serve reads
+        // immediately. Any other leader must finish bulk Phase 1 before
+        // `leader_read_ready` is set by that path.
         self.leader_read_ready
-            .store(self.quorum() == 1, Ordering::Release);
+            .store(self.quorum() == 1 && !self.has_open_prefix(), Ordering::Release);
 
         // Per-leadership-tenure cancel token. Cancelled by the step-down
         // sequence; aborts in-flight bulk Phase 1 and any future

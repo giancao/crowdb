@@ -12,6 +12,7 @@ use crate::cluster::px_kv_store::{
     journal_scan_err, missing_group_response, scan_err, PxKvStore, ReadDecision,
 };
 use crate::kv::{Batch, Op};
+use crate::paxos::resolve::MAX_RESOLVE_QUERY_SLOTS;
 use bytes::Bytes;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -152,6 +153,8 @@ impl KvStore for PxKvStore {
         if let Some(delay) = test_delay {
             tokio::time::sleep(delay).await;
         }
+        #[cfg(feature = "test-util")]
+        self.get_hold.pass().await;
         let Some(operations) = self.group_operations(group_id) else {
             return missing_group_response(request_id, request_create_ms);
         };
@@ -631,28 +634,24 @@ impl KvStore for PxKvStore {
             };
         }
 
-        // Slot-ordered iteration over accepted entries. The acceptor
-        // holds every chosen entry on every replica (leader via
-        // `accept`, follower via `FetchGap` → `accept`), so this is a
-        // complete slot-ordered op log bounded by `contiguous_applied`.
-        // `end_slot_exclusive` = effective_max + 1 (effective_max is
-        // inclusive per the proto contract).
-        let end_exclusive = effective_max.saturating_add(1);
-        let entries = acceptor.accepted_iter_range(first_slot, end_exclusive);
-        // Restart can restore the applied prefix from the durable engine while
-        // its earlier WAL segments are already gone. The live trim watermark
-        // has not necessarily been restored or advanced by maintenance yet.
-        // Also cover reclamation racing the trim check above: copies of every
-        // applied slot, including NoOps, must exist before filtering by key.
-        let expected_entries = effective_max - first_slot + 1;
-        if u64::try_from(entries.len()).unwrap_or(u64::MAX) != expected_entries {
-            return journal_scan_err(
-                format!("journal_scan history is incomplete in slots {first_slot}..={effective_max}"),
-                String::new(),
-                true,
-                request_id,
-                request_create_ms,
-            );
+        // The applied slots in order, piece by piece. Where the acceptor's
+        // entry is known to be the chosen one it is read as it is. The rest
+        // (what a restart or a snapshot covered, and slots applied from
+        // another member's entry) is resolved against the members: the
+        // acceptor may hold another proposal there. Every applied slot,
+        // NoOps included, must be accounted for before filtering by key:
+        // reclamation may race the trim check above.
+        let mut pieces: Vec<(u64, u64, bool)> = Vec::new();
+        let mut cursor = first_slot;
+        for (start, end) in replica.learner.unheld_ranges(first_slot, effective_max) {
+            if start > cursor {
+                pieces.push((cursor, start - 1, true));
+            }
+            pieces.push((start, end, false));
+            cursor = end.saturating_add(1);
+        }
+        if cursor <= effective_max {
+            pieces.push((cursor, effective_max, true));
         }
 
         // Decode each slot's payload batch and emit matching ops in
@@ -661,30 +660,62 @@ impl KvStore for PxKvStore {
         let mut truncated = false;
         let mut last_op_slot = 0u64;
         let limit_usize = limit as usize;
-        for (slot, entry) in entries {
-            let batch = Batch::decode(&entry.payload.to_bytes());
-            for op in batch.ops {
-                if !key_prefix.is_empty() && !op.key.starts_with(key_prefix) {
-                    continue;
-                }
-                let (value, is_delete) = match op.op {
-                    Op::Put(v) => (v, false),
-                    Op::Delete => (Bytes::new(), true),
+        'pieces: for (piece_start, piece_end, held) in pieces {
+            let mut from = piece_start;
+            while from <= piece_end {
+                let to = if held {
+                    piece_end
+                } else {
+                    piece_end.min(from.saturating_add(MAX_RESOLVE_QUERY_SLOTS - 1))
                 };
-                last_op_slot = slot;
-                ops.push(crate::rpc::KvJournalOp {
-                    key: op.key,
-                    value,
-                    is_delete,
-                    slot,
-                });
-                if limit_usize != 0 && ops.len() >= limit_usize {
-                    truncated = true;
-                    break;
+                let entries = if held {
+                    // From memory, or from the journal once applied.
+                    replica
+                        .accepted_history(from, to)
+                        .await
+                        .map(|history| {
+                            history
+                                .into_iter()
+                                .map(|(entry, _)| (entry.slot, entry))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    group.resolve_applied_range(from, to).await.unwrap_or_default()
+                };
+                if u64::try_from(entries.len()).unwrap_or(u64::MAX) != to - from + 1 {
+                    return journal_scan_err(
+                        format!("journal_scan history is incomplete in slots {from}..={to}"),
+                        String::new(),
+                        true,
+                        request_id,
+                        request_create_ms,
+                    );
                 }
-            }
-            if truncated {
-                break;
+                for (slot, entry) in entries {
+                    let batch = Batch::decode(&entry.payload.to_bytes());
+                    for op in batch.ops {
+                        if !key_prefix.is_empty() && !op.key.starts_with(key_prefix) {
+                            continue;
+                        }
+                        let (value, is_delete) = match op.op {
+                            Op::Put(v) => (v, false),
+                            Op::Delete => (Bytes::new(), true),
+                        };
+                        last_op_slot = slot;
+                        ops.push(crate::rpc::KvJournalOp {
+                            key: op.key,
+                            value,
+                            is_delete,
+                            slot,
+                        });
+                        if limit_usize != 0 && ops.len() >= limit_usize {
+                            truncated = true;
+                            break 'pieces;
+                        }
+                    }
+                }
+                from = to.saturating_add(1);
             }
         }
 

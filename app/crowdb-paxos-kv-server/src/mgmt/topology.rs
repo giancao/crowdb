@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crowdb_paxos_kv::cluster::status::StoreStatus;
-use crowdb_protocol::mgmt::{MetricField, MetricPoint, MetricsResponse, TopologyResponse};
+use crowdb_protocol::mgmt::{
+    DamagedGroupStatus, MetricField, MetricPoint, MetricsResponse, StatusLevel, TopologyResponse,
+};
 
 use super::RegistryArc;
 
@@ -25,10 +27,35 @@ pub(super) async fn export_topology(State(state): State<RegistryArc>) -> impl In
     let stores: Vec<StoreStatus> = state
         .stores_snapshot()
         .values()
-        .map(|store| store.status())
+        .map(|store| with_damaged_groups(store.status(), &state))
         .collect();
     let body = serde_json::to_string_pretty(&TopologyResponse { stores }).unwrap();
     ([("content-type", "application/json")], body)
+}
+
+/// Add the groups of the store that do not run because their journal is
+/// damaged. They are not among the store's groups.
+fn with_damaged_groups(mut status: StoreStatus, state: &RegistryArc) -> StoreStatus {
+    for damaged in state.damaged_in_store(status.store_id) {
+        if status.status == StatusLevel::Ok {
+            status.status = StatusLevel::Degraded;
+        }
+        let source = match damaged.failure {
+            crate::recovery::damaged::RecoveryFailure::Journal => "journal",
+            crate::recovery::damaged::RecoveryFailure::Tree => "Tree",
+        };
+        status.messages.push(format!(
+            "group#{}: {source} damaged, replica {} is not running: {}",
+            damaged.group_id, damaged.replica_id, damaged.reason
+        ));
+        status.damaged_groups.push(DamagedGroupStatus {
+            group_id: damaged.group_id,
+            replica_id: damaged.replica_id,
+            reason: damaged.reason,
+            detected_unix_ms: damaged.detected_unix_ms,
+        });
+    }
+    status
 }
 
 /// Query params for `GET /metrics`.
@@ -47,6 +74,7 @@ struct MetricsWithRpcTransport {
     #[serde(flatten)]
     metrics: MetricsResponse,
     rpc_transport: std::collections::BTreeMap<u64, serde_json::Value>,
+    client_rpc_transport: std::collections::BTreeMap<u64, serde_json::Value>,
 }
 
 /// `GET /metrics` — structured snapshot of all registry metrics matching
@@ -85,17 +113,25 @@ pub(super) async fn metrics(
         metrics,
     };
     let body = if q.rpc_transport {
-        let rpc_transport = state
-            .stores_snapshot()
+        let stores = state.stores_snapshot();
+        let rpc_transport = stores
             .iter()
             .filter_map(|(&id, store)| {
                 let status = store.rpc_transport_status()?;
                 serde_json::from_slice(&status).ok().map(|status| (id, status))
             })
             .collect();
+        let client_rpc_transport = stores
+            .iter()
+            .filter_map(|(&id, store)| {
+                let status = store.client_rpc_transport_status()?;
+                serde_json::from_slice(&status).ok().map(|status| (id, status))
+            })
+            .collect();
         serde_json::to_string_pretty(&MetricsWithRpcTransport {
             metrics: snapshot,
             rpc_transport,
+            client_rpc_transport,
         })
     } else {
         serde_json::to_string_pretty(&snapshot)

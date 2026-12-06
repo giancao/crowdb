@@ -85,7 +85,7 @@ class TestWriteDisk final : public dio::Disk
 
     [[nodiscard]] dio::DiskType type() const override
     {
-        return dio::DiskType::Mem;
+        return backing;
     }
 
     [[nodiscard]] int fd() const override
@@ -95,7 +95,7 @@ class TestWriteDisk final : public dio::Disk
 
     [[nodiscard]] bool is_o_direct() const override
     {
-        return block > 1;
+        return direct || block > 1;
     }
 
     [[nodiscard]] size_t block_size() const override
@@ -118,7 +118,9 @@ class TestWriteDisk final : public dio::Disk
         return index == 0 ? &zones_.front() : nullptr;
     }
 
-    size_t block = 1;
+    dio::DiskType backing = dio::DiskType::Mem;
+    bool          direct  = false;
+    size_t        block   = 1;
 
   private:
     dio::IoEngine *engine_;

@@ -66,10 +66,6 @@ export function buildCrowdbKVServers(nodes: Node[], racks: Rack[]): CrowdbKVServ
     .filter((server): server is CrowdbKVServerView => server !== null);
 }
 
-export function crowdbKvServerNodeIds(servers: CrowdbKVServerView[]): Set<number> {
-  return new Set(servers.map((server) => server.node_id));
-}
-
 export function crowdbKvServerByNodeId(servers: CrowdbKVServerView[]): Map<number, CrowdbKVServerView> {
   return new Map(servers.map((server) => [server.node_id, server]));
 }

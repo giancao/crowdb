@@ -274,6 +274,10 @@ class Connection : public std::enable_shared_from_this<Connection>
     // (tcp_nodelay_ == false). No-op on non-Linux.
     bool quickack = false;
 
+    // Set while an I/O worker holds this connection for further read turns.
+    // The worker clears it before it returns the connection to its engine.
+    std::atomic<bool> read_queued{false};
+
     // User data slot (for caller-side bookkeeping).
     void *user_data = nullptr;
 

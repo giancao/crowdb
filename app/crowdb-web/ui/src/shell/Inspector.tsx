@@ -10,7 +10,7 @@ import { cn } from '../utils/cn';
 import { Domain, Node, Rack, EnrichedStoreView, CrowdbKVServerView, CapacityUsageResponse, DiskdbInstanceInfo, HardwareCapacitySummary, ElectionState, ReadState, ReplicaRole } from '../types';
 import { DEFAULT_DC_NAME } from '../data/defaultDatacenter';
 import { ActivityLog } from '../panels/ActivityLog';
-import { groupLabel, localReplicaLabel, nodeLabel, rackLabel, serverLabel, storeLabel } from '../utils/entityDisplay';
+import { changeStopped, changeTitle, membershipChangeLine, membershipChanging, groupLabel, isCatchingUpReplica, isDamagedReplica, localReplicaLabel, nodeLabel, rackLabel, serverLabel, storeLabel } from '../utils/entityDisplay';
 import { ElectionStateRegion, ReadStateRegion } from '../components/ConsensusState';
 import type { ServerSummary } from '../api';
 import { isAuxiliaryKind, serviceDisplayNames } from '../services/client';
@@ -53,9 +53,7 @@ function displayEntityId(entity: SelectedEntity): string {
 }
 
 interface InspectorProps {
-  recoveryReadonly?: boolean;
   nodeAuthority?: import('../api').NodeDeploymentStatus;
-  nodeManagement?: boolean;
   allServers?: ServerSummary[];
   readonly?: boolean;
   modules?: Record<string, boolean>;
@@ -75,7 +73,7 @@ interface InspectorProps {
  * Right-side inspector. Reacts to SelectionContext: Details + Activity for any
  * selection.
  */
-export function Inspector({ recoveryReadonly, nodeAuthority, allServers = [], readonly, modules: _modules, nodes = [], racks = [], servers = [], stores = [], capacityUsage = null, hardwareCapacity = null, diskdbInstances = [], width = 320, drawer = false, pendingSelectionRef, nodeManagement = false }: InspectorProps) {
+export function Inspector({ nodeAuthority, allServers = [], readonly, modules: _modules, nodes = [], racks = [], servers = [], stores = [], capacityUsage = null, hardwareCapacity = null, diskdbInstances = [], width = 320, drawer = false, pendingSelectionRef }: InspectorProps) {
   const { selectedEntity, clearSelection, selectEntity } = useSelection();
   const { setDomain } = useDomain();
   const [activeTab, setActiveTab] = useState<TabId>('details');
@@ -121,15 +119,15 @@ export function Inspector({ recoveryReadonly, nodeAuthority, allServers = [], re
       </div>
 
       <div className="tw-flex-1 tw-overflow-y-auto">
-        {activeTab === 'details' && nodeManagement && selectedEntity.type === 'Datacenter' && <InitializationProgress readonly={recoveryReadonly ?? readonly} deployment={nodeAuthority} />}
+        {activeTab === 'details' && selectedEntity.type === 'Datacenter' && <InitializationProgress deployment={nodeAuthority} />}
         {activeTab === 'details' && (
           selectedEntity.allocationBlock ? <div className="tw-p-4"><Fields stacked values={{ Disk: selectedEntity.id, Zone: selectedEntity.allocationBlock.zone, 'Block index': selectedEntity.allocationBlock.index, State: selectedEntity.allocationBlock.state, 'Allocation unit (bytes)': selectedEntity.allocationBlock.unitBytes, 'Zone offset (bytes)': selectedEntity.allocationBlock.zoneOffset, 'Disk offset (bytes)': selectedEntity.allocationBlock.diskOffset, Observation: selectedEntity.allocationBlock.stale ? 'Stale' : 'Observed' }} /></div>
-          : selectedEntity.section === 'discovery' ? <CandidateProperties id={selectedEntity.id} readonly={recoveryReadonly ?? readonly} />
+          : selectedEntity.section === 'discovery' ? <CandidateProperties id={selectedEntity.id} />
           : selectedEntity.type === 'Server' && isAuxiliaryKind(selectedEntity.serviceType)
             ? <ServiceProperties service={allServers.find(service => service.id === selectedEntity.id)} />
-            : <DetailsTab entity={selectedEntity} nodes={nodes} racks={racks} servers={servers} stores={stores} capacityUsage={capacityUsage} hardwareCapacity={hardwareCapacity} diskdbInstances={diskdbInstances} selectEntity={selectEntity} setDomain={setDomain} readonly={readonly} pendingSelectionRef={pendingSelectionRef} nodeManagement={nodeManagement} />
+            : <DetailsTab entity={selectedEntity} nodes={nodes} racks={racks} servers={servers} stores={stores} capacityUsage={capacityUsage} hardwareCapacity={hardwareCapacity} diskdbInstances={diskdbInstances} selectEntity={selectEntity} setDomain={setDomain} readonly={readonly} pendingSelectionRef={pendingSelectionRef} />
         )}
-        {activeTab === 'details' && nodeManagement && selectedEntity.type === 'Node' && selectedEntity.section !== 'discovery' && <NodeAdmissionProperties node={Number(selectedEntity.id)} racks={racks} readonly={readonly} />}
+        {activeTab === 'details' && selectedEntity.type === 'Node' && selectedEntity.section !== 'discovery' && <NodeAdmissionProperties node={Number(selectedEntity.id)} racks={racks} readonly={readonly} />}
         {activeTab === 'activity' && <ActivityLog />}
       </div>
     </aside>
@@ -167,7 +165,6 @@ function Tab({
 }
 
 interface DetailsTabProps {
-  nodeManagement?: boolean;
   entity: SelectedEntity;
   nodes: Node[];
   racks: Rack[];
@@ -182,7 +179,7 @@ interface DetailsTabProps {
   pendingSelectionRef?: MutableRefObject<SelectedEntity | null>;
 }
 
-function DetailsTab({ entity, nodes, racks, servers, stores, capacityUsage, hardwareCapacity, diskdbInstances, selectEntity, setDomain, pendingSelectionRef, nodeManagement }: DetailsTabProps) {
+export function DetailsTab({ entity, nodes, racks, servers, stores, capacityUsage, hardwareCapacity, diskdbInstances, selectEntity, setDomain, pendingSelectionRef }: DetailsTabProps) {
   const displayType = entity.type === 'Server'
     ? (entity.serviceType === 'diskdb' ? 'DiskDB' : 'KV')
     : entity.type;
@@ -285,7 +282,32 @@ function DetailsTab({ entity, nodes, racks, servers, stores, capacityUsage, hard
     ...Object.entries(entity.parentIds || {})
       .filter(([k, v]) => v && k !== 'disk_id')
       .map(([k, v]) => ({ label: `Parent: ${k}`, value: String(v) })),
-    ...(replica && typeof replica.engine_healthy === 'boolean'
+    ...(isDamagedReplica(replica)
+      ? [
+          { label: 'State', value: 'Damaged' },
+          { label: 'Damage', value: replica?.damage?.reason ?? 'Unknown' },
+          { label: 'Detected', value: replica?.damage ? new Date(replica.damage.detected_unix_ms).toISOString() : 'Unknown' },
+        ]
+      : []),
+    ...(entity.type === 'Group' && groupView?.change && changeStopped(groupView.change)
+      ? [{ label: 'Change stopped', value: groupView.change.error ?? 'Unknown' }]
+      : []),
+    ...(entity.type === 'Group' && !changeStopped(groupView?.change) && membershipChanging(groupView)
+      ? [{ label: 'Change', value: membershipChangeLine(groupView) ?? '' }]
+      : []),
+    ...(entity.type === 'Group' && groupView?.change?.state === 'failed'
+      ? [{ label: 'Last change failed', value: groupView.change.error ?? 'Unknown' }]
+      : []),
+    ...(entity.type === 'Group' && groupView?.change?.state === 'cancelled'
+      ? [{ label: 'Last change cancelled', value: changeTitle(groupView.change) }]
+      : []),
+    ...(isCatchingUpReplica(replica)
+      ? [
+          { label: 'State', value: 'Catching up' },
+          { label: 'Applied', value: `${replica?.applied ?? 'Unknown'} / ${replica?.catch_up_target ?? 'Unknown'}` },
+        ]
+      : []),
+    ...(replica && !isDamagedReplica(replica) && !isCatchingUpReplica(replica) && typeof replica.engine_healthy === 'boolean'
       ? [{ label: 'Engine Healthy', value: replica.engine_healthy ? 'Yes' : 'No' }]
       : []),
     ...(replica?.crowtree_stats
@@ -331,7 +353,10 @@ function DetailsTab({ entity, nodes, racks, servers, stores, capacityUsage, hard
           </div>
         ))}
       </dl>
-      {nodeManagement && entity.type === 'Disk' && entity.parentIds?.node_id !== undefined && entity.parentIds?.disk_group_id !== undefined &&
+      {isDamagedReplica(replica) && <p role="status" data-testid="replica-damaged-hint" className="tw-text-xs tw-text-red-500">
+        This replica does not vote. Right-click it and choose "Replace Damaged Replica…" to restore the group's redundancy. The damaged journal is kept on the node, renamed.
+      </p>}
+      {entity.type === 'Disk' && entity.parentIds?.node_id !== undefined && entity.parentIds?.disk_group_id !== undefined &&
         <DiskBackingProperties observationKey={entity} key={entity.id} nodeId={Number(entity.parentIds.node_id)} groupId={Number(entity.parentIds.disk_group_id)} diskId={entity.id} />}
 
       {dgDisks && dgDisks.length > 0 && (

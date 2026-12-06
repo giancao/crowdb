@@ -5,7 +5,7 @@ use super::{
     build_pre_vote_response, build_request_vote_response, build_step_down_response, px_error_to_ret_code,
     record_group_context, spawn_request, submit_error, submit_fb_response, Arc, FBKvRetCode, FBMsgType,
     FBPreVoteRequest, FBRequestVoteRequest, FBStepDownRequest, PxLocalReplica, PxRpcService, ReplicaHandler,
-    RpcServer, ServerRequest, StepDownRequestPayload, VoteRequestPayload,
+    RpcServer, ServerRequest, StepDownRequestPayload, VoteReply, VoteRequestPayload,
 };
 
 impl PxRpcService {
@@ -50,9 +50,14 @@ impl PxRpcService {
                 candidate_id: fb_req.candidate_id(),
                 accepted_log_tip_slot: fb_req.accepted_log_tip_slot(),
                 accepted_log_tip_term: fb_req.accepted_log_tip_term(),
+                membership_epoch: fb_req.membership_epoch(),
             };
             let replica = group.local_replica();
-            let reply = <PxLocalReplica as ReplicaHandler>::on_pre_vote(replica, payload, group_id).await;
+            let reply = if payload.membership_epoch == group.membership_epoch() {
+                <PxLocalReplica as ReplicaHandler>::on_pre_vote(replica, payload, group_id).await
+            } else {
+                Ok(VoteReply::OTHER_MEMBERSHIP_EPOCH)
+            };
             let ctrl = match reply {
                 Ok(r) => build_pre_vote_response(
                     req_id,
@@ -136,9 +141,14 @@ impl PxRpcService {
                 candidate_id: fb_req.candidate_id(),
                 accepted_log_tip_slot: fb_req.accepted_log_tip_slot(),
                 accepted_log_tip_term: fb_req.accepted_log_tip_term(),
+                membership_epoch: fb_req.membership_epoch(),
             };
             let replica = group.local_replica();
-            let reply = <PxLocalReplica as ReplicaHandler>::on_request_vote(replica, payload, group_id).await;
+            let reply = if payload.membership_epoch == group.membership_epoch() {
+                <PxLocalReplica as ReplicaHandler>::on_request_vote(replica, payload, group_id).await
+            } else {
+                Ok(VoteReply::OTHER_MEMBERSHIP_EPOCH)
+            };
             let ctrl = match reply {
                 Ok(r) => build_request_vote_response(
                     req_id,

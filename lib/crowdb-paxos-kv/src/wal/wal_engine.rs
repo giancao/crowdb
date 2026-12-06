@@ -24,10 +24,11 @@ use crate::paxos::PxGroupId;
 use super::index::{SegmentIndex, ShardedSegmentIndex, SlotLocation};
 use super::pipeline::WalPipeline;
 use super::pipeline_backend::{WalBlockAlignment, WalPipelineBackend};
-use super::pipeline_writer::{
-    spawn_pipeline_writer, EncodedRecord, PendingWrite, WriteCompletion, WriteRequest, WriterCommand,
-};
-use super::record::{WALRecord, WalRecordFormat};
+use super::pipeline_writer::{spawn_pipeline_writer, EncodedRecord, PendingWrite, WriterCommand};
+use super::record::WALRecord;
+use super::replay::PendingSealedEntry;
+use super::scan::{journal_bytes_from, read_slot_range_with_active, ActiveTail, SlotRangeRead};
+use super::segment_meta::SealedEntry;
 use super::IoBackend;
 
 /// Snapshot of WAL batch aggregation stats for observability/benchmarking.
@@ -162,11 +163,17 @@ impl WalEngine {
             group_id,
             initial_next_segment_id,
             SegmentIndex::new(),
+            Vec::new(),
         )
         .await
     }
 
     /// Resume a WAL with the verified index and next segment id recovered locally.
+    ///
+    /// `pending_entries` are the sealed entries replay calls for: segments
+    /// without a seal entry, and entries that miscount their segment. Each
+    /// disk's writer appends them and then starts a new segment: a segment
+    /// is never written again after a restart.
     ///
     /// # Errors
     /// Returns an error if recovered disks are unavailable or writers cannot start.
@@ -176,11 +183,21 @@ impl WalEngine {
         group_id: PxGroupId,
         max_segment_id: u64,
         index: SegmentIndex,
+        pending_entries: &[PendingSealedEntry],
     ) -> io::Result<Arc<Self>> {
         let next_segment_id = max_segment_id
             .checked_add(1)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "WAL segment id exhausted"))?;
-        Self::create_with_index(backend, config, group_id, next_segment_id.max(1), index).await
+        let mut by_disk = vec![Vec::new(); config.wal_disks.len()];
+        for segment in pending_entries {
+            by_disk
+                .get_mut(segment.disk_idx)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "replayed WAL disk is unavailable")
+                })?
+                .push(segment.entry);
+        }
+        Self::create_with_index(backend, config, group_id, next_segment_id.max(1), index, by_disk).await
     }
 
     async fn create_with_index(
@@ -189,6 +206,7 @@ impl WalEngine {
         group_id: PxGroupId,
         initial_next_segment_id: u64,
         recovered_index: SegmentIndex,
+        mut pending_entries: Vec<Vec<SealedEntry>>,
     ) -> io::Result<Arc<Self>> {
         let pipeline_count = config.wal_disks.len();
         let failed = Arc::new(AtomicBool::new(false));
@@ -208,6 +226,8 @@ impl WalEngine {
         let batch_bytes = config.wal_flush_batch_bytes;
         let segment_size = config.wal_segment_size;
         let backend = match backend.as_ref() {
+            #[cfg(unix)]
+            IoBackend::LocalVolumes(set) => Arc::new(IoBackend::LocalVolumes(set.writer(group_id, &config)?)),
             IoBackend::MemBlock(device) => {
                 Arc::new(IoBackend::MemBlock(device.with_segment_size(segment_size)?))
             }
@@ -227,17 +247,12 @@ impl WalEngine {
                     WalPipelineBackend::block(disk_path.to_string_lossy(), alignment)
                 }
             };
-            let record_format = select_record_format(config.wal_record_format);
 
-            // macOS skips per-write fsync because APFS makes it prohibitively
-            // expensive. The shutdown flush (flush_all) remains durable.
-            let skip_runtime_fsync = config.wal_skip_fsync || cfg!(target_os = "macos");
-
+            let active_tail = Arc::new(arc_swap::ArcSwapOption::empty());
             let (writer_tx, task) = spawn_pipeline_writer(
                 idx,
                 backend.clone(),
                 group_dir.clone(),
-                record_format,
                 group_id,
                 next_segment_id.clone(),
                 segment_size,
@@ -248,9 +263,14 @@ impl WalEngine {
                 flush_count.clone(),
                 records_flushed.clone(),
                 watchdog_wakeups.clone(),
-                skip_runtime_fsync,
+                config.wal_skip_fsync,
                 Arc::clone(&fsync_summary),
                 Arc::clone(&write_bandwidth),
+                pending_entries
+                    .get_mut(idx)
+                    .map(std::mem::take)
+                    .unwrap_or_default(),
+                Arc::clone(&active_tail),
             );
             writer_tasks.push(task);
 
@@ -258,7 +278,7 @@ impl WalEngine {
                 pipeline_path: group_dir,
                 backend: pipeline_backend,
                 writer_tx,
-                record_format,
+                active_tail,
             });
         }
 
@@ -311,7 +331,7 @@ impl WalEngine {
 
         // Encode the record using the format resolved for this pipeline. Binary
         // uses the zero-copy frame; text-line keeps the formatted line.
-        let encoded = EncodedRecord::encode(record, pipeline.record_format);
+        let encoded = EncodedRecord::encode(record);
 
         // Enqueue to the writer task and await the durable-flush ack.
         //
@@ -325,13 +345,14 @@ impl WalEngine {
             encoded,
             slot: record.slot,
             term: record.term,
-            is_vote: record.record_type == super::record::RecordType::VoteGranted,
-            completion: WriteCompletion::Ack(ack_tx),
+            vote: (record.record_type == super::record::RecordType::VoteGranted)
+                .then(|| record.voted_for_id().unwrap_or(0)),
+            ack: ack_tx,
         };
 
         pipeline
             .writer_tx
-            .send(WriterCommand::Write(WriteRequest::Encoded(pending)))
+            .send(WriterCommand::Write(pending))
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "WAL writer stopped"))?;
 
         // Ack contract (W3/W6): resolve only after durable flush.
@@ -355,27 +376,6 @@ impl WalEngine {
         Ok(loc)
     }
 
-    /// Enqueue the leader's local Accepted record after the early-ack decision.
-    /// The pipeline owns encoding, persistence, and reporting write failures.
-    pub(crate) fn enqueue_accepted(&self, record: WALRecord) -> io::Result<()> {
-        debug_assert_eq!(record.record_type, super::record::RecordType::Accepted);
-        if self.failed.load(Ordering::Acquire) {
-            return Err(io::Error::other("WAL disk failed"));
-        }
-        let pipeline = &self.pipelines[self.select_pipeline(&record)];
-        let timing = self
-            .append_summary
-            .get()
-            .map(|summary| (Instant::now(), Arc::clone(summary)));
-        pipeline
-            .writer_tx
-            .send(WriterCommand::Write(WriteRequest::EarlyAccepted {
-                record,
-                completion: WriteCompletion::Early(timing),
-            }))
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "WAL writer stopped"))
-    }
-
     /// Select pipeline via deterministic slot affinity.
     fn select_pipeline(&self, record: &WALRecord) -> usize {
         if self.pipeline_count <= 1 {
@@ -386,7 +386,55 @@ impl WalEngine {
         usize::try_from(hash % self.pipeline_count as u64).expect("pipeline_count exceeds usize")
     }
 
-    /// Seal all active segments (used during shutdown or forced rotation).
+    /// What the journal holds for the slots `first..=last`: the sealed
+    /// segments whose slot range meets it, and the written part of each
+    /// disk's active segment. Every record acknowledged before the call is
+    /// read; nothing read is kept.
+    ///
+    /// # Errors
+    /// Returns IO error if metadata or a segment cannot be read, and
+    /// `InvalidData` if a segment that must be read is damaged.
+    pub async fn read_slot_range(&self, first: SlotIndex, last: SlotIndex) -> io::Result<SlotRangeRead> {
+        // Taken before the segment metadata is read: a segment sealed in
+        // between is then found sealed, with its seal length.
+        let active: Vec<ActiveTail> = self
+            .pipelines
+            .iter()
+            .filter_map(|pipeline| pipeline.active_tail.load_full().map(|tail| *tail))
+            .collect();
+        let disks: Vec<std::path::PathBuf> = self
+            .pipelines
+            .iter()
+            .filter_map(|pipeline| pipeline.pipeline_path.parent().map(std::path::Path::to_path_buf))
+            .collect();
+        read_slot_range_with_active(&self.backend, &disks, self.group_id, first, last, &active).await
+    }
+
+    /// Bytes of journal held in segments that may carry slots at or above
+    /// `first`; see [`journal_bytes_from`]. Reads segment metadata, no
+    /// segment.
+    ///
+    /// # Errors
+    /// Returns IO error if segment metadata cannot be read.
+    pub async fn journal_bytes_from(&self, first: SlotIndex) -> io::Result<u64> {
+        // Taken before the segment metadata is read: a segment sealed in
+        // between is then found sealed, with its seal length.
+        let active: Vec<ActiveTail> = self
+            .pipelines
+            .iter()
+            .filter_map(|pipeline| pipeline.active_tail.load_full().map(|tail| *tail))
+            .collect();
+        let disks: Vec<std::path::PathBuf> = self
+            .pipelines
+            .iter()
+            .filter_map(|pipeline| pipeline.pipeline_path.parent().map(std::path::Path::to_path_buf))
+            .collect();
+        journal_bytes_from(&self.backend, &disks, self.group_id, first, &active).await
+    }
+
+    /// Seal all active segments and start new ones. An orderly shutdown ends
+    /// with this, so that every segment it leaves has a seal length; it also
+    /// serves a forced rotation.
     ///
     /// # Errors
     /// Returns IO error if sealing any segment fails.
@@ -407,10 +455,9 @@ impl WalEngine {
         Ok(())
     }
 
-    /// Durably flush all active segments (real `fsync`/`sync_all`). Used
-    /// during shutdown to persist WAL data to disk. Always durable —
-    /// even when `--no-fsync` is set, the final shutdown flush persists
-    /// data so a restart can recover. Does NOT seal or rotate segments.
+    /// Durably flush all active segments (real `fsync`/`sync_all`), even when
+    /// `node.wal_skip_fsync` is set. Does NOT seal or rotate segments; an
+    /// orderly shutdown seals instead.
     ///
     /// # Errors
     /// Returns IO error if flushing any segment fails.
@@ -429,6 +476,25 @@ impl WalEngine {
                 .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "WAL writer dropped ack"))??;
         }
         Ok(())
+    }
+
+    /// Record in a disk's segment metadata that GC is about to unlink these
+    /// sealed segments. Their files may be removed once this returns `Ok`.
+    pub(super) async fn record_removed(&self, disk_idx: usize, segment_ids: Vec<u64>) -> io::Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.pipelines[disk_idx]
+            .writer_tx
+            .send(WriterCommand::Remove { segment_ids, ack: tx })
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "WAL writer stopped"))?;
+        rx.await
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "WAL writer dropped ack"))?
+    }
+
+    /// Tell a disk's writer that the files of these removed segments are gone.
+    pub(super) fn notify_unlinked(&self, disk_idx: usize, segment_ids: Vec<u64>) {
+        let _ = self.pipelines[disk_idx]
+            .writer_tx
+            .send(WriterCommand::Unlinked { segment_ids });
     }
 
     /// Access the segment index (for GC, replay, lookup).
@@ -454,9 +520,10 @@ impl WalEngine {
         self.snapshot_slot.load(Ordering::Acquire)
     }
 
-    /// Set the highest slot covered by a persisted snapshot marker.
+    /// Raise the highest slot covered by a persisted snapshot marker. It
+    /// never moves back: two persistence rounds may report in either order.
     pub fn set_snapshot_slot(&self, slot: SlotIndex) {
-        self.snapshot_slot.store(slot, Ordering::Release);
+        self.snapshot_slot.fetch_max(slot, Ordering::AcqRel);
     }
 
     /// Backend reference (for replay, GC file ops).
@@ -488,6 +555,9 @@ impl WalEngine {
     }
 
     /// Set the next segment id (used after replay to resume from the highest seen).
+    pub(super) fn min_retention_ms(&self) -> u64 {
+        self.config.wal_min_retention_secs.saturating_mul(1000)
+    }
     pub fn set_next_segment_id(&self, id: u64) {
         self.next_segment_id.store(id, Ordering::Release);
     }
@@ -511,6 +581,8 @@ impl WalEngine {
     #[must_use]
     pub fn backend_label(&self) -> &'static str {
         match self.backend.as_ref() {
+            #[cfg(unix)]
+            IoBackend::LocalVolumes(_) | IoBackend::LocalHost(_) => "local-volume",
             IoBackend::File => "file",
             IoBackend::Uring(_) => "uring",
             IoBackend::MemBlock(_) => "mem",
@@ -553,6 +625,8 @@ impl WalEngine {
             IoBackend::MemBlock(dev) => Some(BlockDeviceSnapshot {
                 rmw_count: dev.rmw_count(),
             }),
+            #[cfg(unix)]
+            IoBackend::LocalVolumes(_) | IoBackend::LocalHost(_) => None,
             IoBackend::File | IoBackend::Uring(_) => None,
         }
     }
@@ -561,12 +635,5 @@ impl WalEngine {
     #[must_use]
     pub fn block_device_counter_handles(&self) -> Option<&BlockDeviceCounterHandles> {
         self.block_device_counters.get()
-    }
-}
-
-fn select_record_format(configured: WalRecordFormat) -> WalRecordFormat {
-    match configured {
-        WalRecordFormat::Auto => WalRecordFormat::Binary,
-        explicit => explicit,
     }
 }

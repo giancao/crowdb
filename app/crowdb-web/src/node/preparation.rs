@@ -10,7 +10,7 @@ use crowdb_console_shared::deployment::PreparedBootstrap;
 
 /// Recover the operation accepted by the local monitor, independent of the initiating UI.
 pub(super) fn recover(state: &AppState) -> Result<(), (StatusCode, Json<ErrorBody>)> {
-    if state.node_monitor_url.is_none() || state.runtime_root.join("prepared-bootstrap.json").exists() {
+    if state.runtime_root.join("prepared-bootstrap.json").exists() {
         return Ok(());
     }
     let Some(root) = state.runtime_root.parent() else {

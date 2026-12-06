@@ -160,8 +160,8 @@ struct FlushRuntime::ProgressState : std::enable_shared_from_this<ProgressState>
     }
 
     ~ProgressState();
-    void request(const std::shared_ptr<const void> &owner) noexcept;
-    void schedule(const std::shared_ptr<const void> &owner) noexcept;
+    void request(std::shared_ptr<const void> owner) noexcept;
+    void schedule(std::shared_ptr<const void> owner) noexcept;
     void complete(const std::shared_ptr<const void> &owner) noexcept;
     void finish_work() noexcept;
     void drain() noexcept;

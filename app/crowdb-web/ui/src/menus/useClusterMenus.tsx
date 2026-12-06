@@ -3,15 +3,16 @@
 import { serviceLifecycle } from './serviceLifecycle';
 import { storageLifecycleMenu } from './storage';
 import { useCallback } from 'react';
-import { Server, Database, Plus, Trash2, Activity, RotateCw, Square, HardDrive } from 'lucide-react';
-import { removeRack, removeNode, removeStore, removeGroup, removeReplica, stopServer, restartServer, pingNode, setDiskStatus, setDiskGroupStatus, restartDiskdb, stopDiskdb, removeServer, removeDiskdb, removeDiskGroup, removeDisk } from '../api';
+import { Server, Database, Plus, Trash2, Activity, RotateCw, Square, HardDrive, XCircle } from 'lucide-react';
+import { removeRack, removeNode, removeStore, removeGroup, removeReplica, cancelMembershipChange, retryMembershipChange, stopServer, restartServer, pingNode, setDiskStatus, setDiskGroupStatus, restartDiskdb, stopDiskdb, removeServer, kvServerDeletionWarning, removeDiskdb, removeDiskGroup, removeDisk } from '../api';
 import { Domain } from '../types';
 import type { MenuTarget } from '../topology/TopologyCanvas';
 import type { MenuItemOrSeparator } from '../components/ContextMenu';
 import { buildStatusSubmenu } from './status';
+import { MEMBERSHIP_CHANGE_HINT, damagedReplicaDeleteWarning, unreachableReplicaDeleteWarning } from '../utils/entityDisplay';
 import type { MenuContext } from './context';
 import { isAuxiliaryKind, serviceNames, serviceInstanceLabel, type AuxiliaryKind } from '../services/client';
-export function useClusterMenus({ readonly, managed, nodeManagement, onAddNodeCandidate, onManageNodeStorage, managementAuthorized, draftEditable, clusterInitialized = true, domain, physicalActive, modules, requestDelete, runMutation, serverNodeIds, diskdbNodeIds, allServers, setDialog }: MenuContext) {
+export function useClusterMenus({ onAddNodeCandidate, onManageNodeStorage, managementAuthorized, draftEditable, clusterInitialized = true, domain, physicalActive, modules, requestDelete, runMutation, diskdbNodeIds, allServers, setDialog, groups, damagedReplicas, unreachableReplicas, changingGroups, stoppedGroups, cancellableGroups }: MenuContext) {
   /** Build per-layer context menu items for a normalized target. */
   return useCallback(
     (t: MenuTarget): MenuItemOrSeparator[] => {
@@ -20,7 +21,7 @@ export function useClusterMenus({ readonly, managed, nodeManagement, onAddNodeCa
       // unavailable, but restart/stop/delete are exactly the recovery actions
       // needed to bring the authority back.
       const isServiceTarget = t.type === 'Server' && t.serviceType != null;
-      if (readonly || managed || (!managementAuthorized && !draftEditable && !isServiceTarget)) return [];
+      if (!managementAuthorized && !draftEditable && !isServiceTarget) return [];
       const items: MenuItemOrSeparator[] = [];
       const p = t.parentIds || {};
       if (physicalActive && t.type === 'Server' && isAuxiliaryKind(t.serviceType)) {
@@ -52,7 +53,7 @@ export function useClusterMenus({ readonly, managed, nodeManagement, onAddNodeCa
             id: 'add-node',
             label: 'Add Node',
             icon: <Server className="tw-h-4 tw-w-4" />,
-            onSelect: () => nodeManagement && onAddNodeCandidate ? onAddNodeCandidate(rackId) : setDialog((d) => ({ ...d, addNode: { rackId } })),
+            onSelect: () => onAddNodeCandidate(rackId),
           });
           items.push({ id: 's1', separator: true });
           items.push({
@@ -64,19 +65,10 @@ export function useClusterMenus({ readonly, managed, nodeManagement, onAddNodeCa
           });
         } else if (t.type === 'Node') {
           const nodeId = Number(t.rawId ?? t.id);
-          const hasServer = serverNodeIds.has(nodeId);
           const hasDiskdb = diskdbNodeIds.has(nodeId);
           items.push({ id: 'add-dg', label: 'Add Disk Group', icon: <HardDrive size={16} />,
             onSelect: () => setDialog(dialog => ({ ...dialog, addDiskGroup: { nodeId } })) });
-          // Add Services — deploy CrowDB Storage and/or DiskDB.
-          if (!hasServer) {
-            items.push({
-              id: 'deploy',
-              label: 'Deploy CrowDB Storage',
-              icon: <Server className="tw-h-4 tw-w-4" />,
-              onSelect: () => setDialog((d) => ({ ...d, deployServer: { nodeId } })),
-            });
-          }
+          // The node monitor starts Paxos KV when the node joins the cluster; DiskDB is deployed from here.
           if (!hasDiskdb) {
             items.push({
               id: 'deploy-diskdb',
@@ -90,7 +82,6 @@ export function useClusterMenus({ readonly, managed, nodeManagement, onAddNodeCa
               onSelect: () => setDialog(dialog => ({ ...dialog, deployAuxiliary: { nodeId, kind } })),
             });
           }
-          items.push({ id: 'default-services', label: 'Deploy default services', icon: <Server size={16} />, onSelect: () => setDialog(dialog => ({ ...dialog, defaultServices: { nodeId } })) });
           for (const server of allServers?.filter(server => server.node_id === nodeId) ?? []) {
             if (!server.id) continue;
             items.push({ id: `manage-${server.id}`, label: serviceInstanceLabel(server.service_type, server.id), hint: server.pid ? 'Running' : 'Stopped', submenu: serviceLifecycle(server, runMutation, requestDelete) });
@@ -134,10 +125,10 @@ export function useClusterMenus({ readonly, managed, nodeManagement, onAddNodeCa
           const dgId = Number(t.rawId);
           const nodeId = Number(p.node_id);
           const rackId = Number(p.rack_id);
-          items.push({ id: 'add-disk', label: nodeManagement ? 'Create File Disk' : 'Add Disk', icon: <HardDrive className="tw-h-4 tw-w-4" />, onSelect: () => setDialog((d) => ({ ...d, addDisk: { nodeId, dgId } })) });
+          items.push({ id: 'add-disk', label: 'Create File Disk', icon: <HardDrive className="tw-h-4 tw-w-4" />, onSelect: () => setDialog((d) => ({ ...d, addDisk: { nodeId, dgId } })) });
           items.push({ id: 'dg-status', label: 'Change Status', icon: <Activity className="tw-h-4 tw-w-4" />, submenu: buildStatusSubmenu((status) => runMutation(`Set DG ${status}`, t.label || t.id, () => setDiskGroupStatus(rackId, nodeId, dgId, status))) });
           items.push({ id: 'assign-dg', label: 'Assign to DiskDB', icon: <Server className="tw-h-4 tw-w-4" />, onSelect: () => setDialog((d) => ({ ...d, assignDiskGroup: { rackId, nodeId, dgId, dgName: t.label } })) });
-          items.push({ id: 'del-dg', label: 'Delete Disk Group', icon: <Trash2 className="tw-h-4 tw-w-4" />, destructive: true, onSelect: () => requestDelete('Disk Group', dgId, async () => { await runMutation('Delete Disk Group', t.label || t.id, () => removeDiskGroup(nodeId, dgId)); }, nodeManagement ? 'Only unassigned disk groups without retained media can be deleted. Removed disks still retain their group.' : 'All disks in this disk group will also be removed.') });
+          items.push({ id: 'del-dg', label: 'Delete Disk Group', icon: <Trash2 className="tw-h-4 tw-w-4" />, destructive: true, onSelect: () => requestDelete('Disk Group', dgId, async () => { await runMutation('Delete Disk Group', t.label || t.id, () => removeDiskGroup(nodeId, dgId)); }, 'Only unassigned disk groups without retained media can be deleted. Removed disks still retain their group.') });
         } else if (t.type === 'Disk') {
           const diskId = String(p.disk_id || t.rawId || t.id);
           const nodeId = Number(p.node_id);
@@ -192,7 +183,7 @@ export function useClusterMenus({ readonly, managed, nodeManagement, onAddNodeCa
               destructive: true,
               onSelect: () => requestDelete('CrowDB Storage', t.label || t.id, async () => {
                 await runMutation('Delete CrowDB Storage', t.label || t.id, () => removeServer(nodeId));
-              }),
+              }, kvServerDeletionWarning),
             });
           }
         }
@@ -244,7 +235,7 @@ export function useClusterMenus({ readonly, managed, nodeManagement, onAddNodeCa
               destructive: true,
               onSelect: () => requestDelete('CrowDB Storage', t.label || t.id, async () => {
                 await runMutation('Delete CrowDB Storage', t.label || t.id, () => removeServer(nodeId));
-              }),
+              }, kvServerDeletionWarning),
             });
           }
         } else if (t.type === 'Store' && modules?.groups !== false) {
@@ -269,14 +260,34 @@ export function useClusterMenus({ readonly, managed, nodeManagement, onAddNodeCa
           const storeId = p.store_id;
           const isSystemGroup = storeId === '0' && t.id === '0';
           if (modules?.replicas !== false) {
+            const changing = changingGroups?.has(`${storeId}:${t.id}`) ?? false;
             items.push({
               id: 'add-replica',
               label: 'Add Replica',
+              disabled: changing,
+              hint: changing ? MEMBERSHIP_CHANGE_HINT : undefined,
               icon: <Plus className="tw-h-4 tw-w-4" />,
               onSelect: () => {
                 if (storeId) setDialog((d) => ({ ...d, addReplica: { storeId: String(storeId), groupId: t.id } }));
               },
             });
+            // The operation Group 0 holds for the group: tried again once it stopped, cancelled while it is carried out.
+            if (storeId && stoppedGroups?.has(`${storeId}:${t.id}`)) {
+              items.push({
+                id: 'retry-change',
+                label: 'Retry Membership Change',
+                icon: <RotateCw className="tw-h-4 tw-w-4" />,
+                onSelect: () => runMutation('Retry Membership Change', `${storeId}/${t.id}`, () => retryMembershipChange(String(storeId), t.id), 'Membership change submitted again'),
+              });
+            }
+            if (storeId && cancellableGroups?.has(`${storeId}:${t.id}`)) {
+              items.push({
+                id: 'cancel-change',
+                label: 'Cancel Membership Change',
+                icon: <XCircle className="tw-h-4 tw-w-4" />,
+                onSelect: () => runMutation('Cancel Membership Change', `${storeId}/${t.id}`, () => cancelMembershipChange(String(storeId), t.id), 'Cancellation requested'),
+              });
+            }
           }
           // System group (store 0, group 0) cannot be deleted individually.
           if (!isSystemGroup) {
@@ -297,23 +308,52 @@ export function useClusterMenus({ readonly, managed, nodeManagement, onAddNodeCa
         } else if (t.type === 'Replica') {
           const storeId = p.store_id;
           const groupId = p.group_id;
+          const damaged = damagedReplicas?.has(`${storeId}:${groupId}:${t.id}`) ?? false;
+          // While the console changes the group's membership, no action starts another change of it.
+          const replacing = changingGroups?.has(`${storeId}:${groupId}`) ?? false;
+          const replacingHint = replacing ? MEMBERSHIP_CHANGE_HINT : undefined;
+          if (damaged && storeId != null && groupId != null) {
+            items.push({
+              id: 'replace-replica',
+              label: 'Replace Damaged Replica…',
+              disabled: replacing,
+              hint: replacingHint,
+              icon: <RotateCw className="tw-h-4 tw-w-4" />,
+              onSelect: () => setDialog((d) => ({ ...d, replaceReplica: { storeId: String(storeId), groupId: String(groupId), replicaId: t.id, nodeId: p.node_id == null ? undefined : String(p.node_id) } })),
+            });
+          }
+          // A member whose node does not answer is taken out without its node. That stays possible while the
+          // group changes: it is the way out of a change that waits for that node.
+          const unreachable = unreachableReplicas?.has(`${storeId}:${groupId}:${t.id}`) ?? false;
           items.push({
             id: 'del-replica',
             label: 'Delete Replica',
+            disabled: replacing && !unreachable,
+            hint: unreachable ? undefined : replacingHint,
             icon: <Trash2 className="tw-h-4 tw-w-4" />,
             destructive: true,
             onSelect: () => {
-              if (storeId && groupId)
-                requestDelete('Replica', t.id, async () => {
-                  await runMutation('Delete Replica', `${storeId}/${groupId}/${t.id}`, () => removeReplica(String(storeId), String(groupId), t.id));
-                });
+              if (!storeId || !groupId) return;
+              const remove = async () => {
+                await runMutation('Delete Replica', `${storeId}/${groupId}/${t.id}`, () => removeReplica(String(storeId), String(groupId), t.id, unreachable ? { unreachable: true } : undefined));
+              };
+              const voters = groups?.find(g => String(g.store_id) === String(storeId) && String(g.group_id) === String(groupId))?.voting_replica_ids;
+              const warnings: string[] = [];
+              if (unreachable) warnings.push(unreachableReplicaDeleteWarning(t.id));
+              else if (damaged) warnings.push(damagedReplicaDeleteWarning(t.id));
+              if (voters?.some(id => String(id) === String(t.id)) && (voters.length === 2 || voters.length === 3)) {
+                const remaining = voters.length - 1;
+                warnings.push(`After removal: ${remaining} ${remaining === 1 ? 'voter' : 'voters'} remaining. Tolerated voter failures: 0.`);
+              }
+              if (warnings.length) requestDelete('Replica', t.id, remove, warnings.join(' '));
+              else requestDelete('Replica', t.id, remove);
             },
           });
         }
       }
       return storageLifecycleMenu(items, t, onManageNodeStorage);
     },
-    [readonly, managed, nodeManagement, onAddNodeCandidate, onManageNodeStorage, managementAuthorized, draftEditable, clusterInitialized, domain, physicalActive, modules, requestDelete, runMutation, serverNodeIds, diskdbNodeIds, allServers, buildStatusSubmenu],
+    [onAddNodeCandidate, onManageNodeStorage, managementAuthorized, draftEditable, clusterInitialized, domain, physicalActive, modules, requestDelete, runMutation, diskdbNodeIds, allServers, buildStatusSubmenu, groups, damagedReplicas, unreachableReplicas, changingGroups, stoppedGroups, cancellableGroups, setDialog],
   );
 
 }

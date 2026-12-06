@@ -15,6 +15,21 @@ def ready_nodes(origins, stores_per_node, groups_per_node, request, wait):
              f"host-accessible KV store/group readiness at {origin}")
 
 
+def create_groups(origins, stores_per_node, groups, request):
+    """Create each node's replica of every group without its election driver.
+
+    A group created with its only replica elects itself. Two nodes that did so
+    before they were wired lead one term afterwards and step down from each
+    other, so a client that was told the leader loses it. Created this way a
+    replica waits; wiring starts its driver with the whole membership.
+    """
+    for index, (origin, stores) in enumerate(zip(origins, stores_per_node, strict=True)):
+        for store_id in stores:
+            for group in groups:
+                request(origin, f"/stores/{store_id}/groups",
+                        {"group_id": group, "replica_id": index + 1, "start_election": False})
+
+
 def wire_nodes(origins, addresses, stores_per_node, groups, request):
     combined = []
     for origin, address in zip(origins, addresses, strict=True):

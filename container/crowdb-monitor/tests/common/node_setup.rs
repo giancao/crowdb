@@ -55,6 +55,8 @@ impl TestAuthority {
             cluster_id: binding.bootstrap.cluster_id.clone(),
             nodes: vec![NodeRecord {
                 web_port: 9090,
+                kv_management_port: 10135,
+                kv_rpc_port: 11135,
                 discovery_id: request.discovery_id.clone(),
                 operation_id: request.operation_id.clone(),
                 node_id: 2,

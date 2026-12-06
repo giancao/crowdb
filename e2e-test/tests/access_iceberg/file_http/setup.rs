@@ -173,3 +173,11 @@ pub(super) fn fixture_config() -> crowdb_access_server::config::AccessConfig {
     )
     .unwrap()
 }
+
+pub(super) fn fixture_threshold() -> usize {
+    let config = fixture_config();
+    config
+        .iceberg_large_write()
+        .unwrap()
+        .object_write_threshold(config.iceberg_small_write().threshold_ratio)
+}

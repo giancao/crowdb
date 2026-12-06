@@ -3,13 +3,12 @@
 
 //! Exact byte sealing and retirement of unused strips.
 
+use super::cleanup::CleanupPass;
 use super::{
     extract_segments, reservation, seal_written_strips, unix_time_ms, CacheHint, Chunk, ChunkId, ChunkState,
-    LifecycleError, LifecycleHandler, LockPolicy, ProtoChunkState, Segment, StripCleanupIntent,
-    StripReservationState,
+    LifecycleError, LifecycleHandler, LockPolicy, ProtoChunkState, Segment, StripReservationState,
 };
-use crowdb_protocol::chunkdb::rpc::{ChunkStrip, ChunkType, StripReservationGroup};
-use std::collections::HashSet;
+use crowdb_protocol::chunkdb::rpc::{ChunkStrip, StripReservationGroup};
 use tracing::info;
 
 impl LifecycleHandler {
@@ -19,7 +18,7 @@ impl LifecycleHandler {
         chunk_id: &ChunkId,
         seal_bytes: u64,
     ) -> Result<Chunk, LifecycleError> {
-        self.seal_chunk_at_boundary(chunk_id, seal_bytes, None).await
+        self.seal_chunk_at_boundary(chunk_id, seal_bytes, None, &[]).await
     }
 
     /// Seal only the exact metadata snapshot whose physical bytes were observed.
@@ -29,11 +28,20 @@ impl LifecycleHandler {
         observed: &Chunk,
         seal_bytes: u64,
     ) -> Result<Chunk, LifecycleError> {
+        self.seal_observed_replicas(observed, seal_bytes, &[]).await
+    }
+
+    pub(crate) async fn seal_observed_replicas(
+        &self,
+        observed: &Chunk,
+        seal_bytes: u64,
+        corrupt: &[Segment],
+    ) -> Result<Chunk, LifecycleError> {
         let chunk_id = observed
             .id
             .as_ref()
             .ok_or_else(|| LifecycleError::InvalidRequest("observed chunk has no identity".into()))?;
-        self.seal_chunk_at_boundary(chunk_id, seal_bytes, Some(observed))
+        self.seal_chunk_at_boundary(chunk_id, seal_bytes, Some(observed), corrupt)
             .await
     }
 
@@ -42,6 +50,7 @@ impl LifecycleHandler {
         chunk_id: &ChunkId,
         seal_bytes: u64,
         observed: Option<&Chunk>,
+        corrupt: &[Segment],
     ) -> Result<Chunk, LifecycleError> {
         let seal_length = u32::try_from(seal_bytes.div_ceil(1024))
             .map_err(|_| LifecycleError::InvalidRequest("seal size exceeds capacity field".into()))?;
@@ -68,10 +77,11 @@ impl LifecycleHandler {
             return Err(LifecycleError::StateConflict);
         }
         let current_state = ChunkState::from_proto(chunk.state);
-        if current_state == ChunkState::Sealed && chunk.acknowledged_cursor == seal_bytes {
+        if is_replayed_seal(&chunk, seal_bytes, seal_length) {
             // Metadata publication can outlive a failed block cleanup or reply.
             // Resume the exact seal without changing its durable byte boundary.
-            self.finish_seal_cleanup(&mut chunk).await?;
+            self.reconcile_cleanup_intents(&mut chunk, CleanupPass::Seal)
+                .await?;
             if let Some(ref mut g) = guard {
                 g.refresh(chunk.clone());
             }
@@ -80,40 +90,71 @@ impl LifecycleHandler {
         current_state.check_can_seal()?;
         validate_seal_bounds(&chunk, seal_bytes, seal_length)?;
 
-        let reservations = self.cancel_seal_reservations(chunk_id).await?;
+        self.mark_damaged_members(&mut chunk, corrupt).await?;
+        let reservations = self.cancel_seal_reservations(chunk_id, &chunk).await?;
 
+        let previously_closed = chunk.closed_strip_sequence;
         let now_ms = unix_time_ms();
-        let (unused_segments, cleanup_operation) = trim_sealed_strips(&mut chunk, chunk_id, seal_length);
+        let (mut unused_segments, cleanup_operation, trimmed_capacity) =
+            trim_sealed_strips(&mut chunk, chunk_id, seal_length);
 
         chunk.state = ProtoChunkState::Sealed as i32;
         chunk.modify_ts = chunk.modify_ts.saturating_add(1);
         chunk.sealed_length = seal_length;
-        chunk.acknowledged_cursor = seal_bytes;
+        crowdb_protocol::chunk_bitmap::confirm_written(&mut chunk, seal_bytes);
         chunk.sealed_ts_ms = now_ms;
-        chunk.capacity = chunk.strips.iter().map(|strip| strip.capacity).sum();
-        if let Some(operation_id) = cleanup_operation {
-            chunk.cleanup_intents.push(StripCleanupIntent {
-                operation_id: Some(operation_id),
-                retired_segments: unused_segments.clone(),
-                not_before_ms: now_ms,
-            });
+        chunk.capacity = chunk.capacity.saturating_sub(trimmed_capacity);
+        for group in &reservations.attached {
+            unused_segments.extend_from_slice(&group.parity_segments);
+        }
+        if !unused_segments.is_empty() {
+            // The writer may have issued writes into the trimmed strips, so
+            // they wait for the reuse time like any other retired segment.
+            self.retire_segments(chunk_id, &mut chunk, cleanup_operation, unused_segments)
+                .await?;
         }
         self.rollback_reserved_resources(&reservations.strips, reservations.parity, &reservations.groups)
             .await?;
-        for group in self.store.list_reservation_groups(chunk_id).await? {
+        for group in &reservations.groups {
             if let Some(group_id) = group.group_id {
                 self.store.delete_reservation_group(chunk_id, &group_id).await?;
             }
         }
         seal_written_strips(&mut chunk, seal_length, now_ms);
         close_acknowledged_strips(&mut chunk, now_ms);
+        // Strips whose every unit was retired while the chunk was Active.
+        self.retire_empty_strips(chunk_id, &mut chunk, true, None).await?;
 
-        self.store.put_chunk(&chunk).await?;
+        if reservations.attached.is_empty() {
+            self.store.put_chunk(&chunk).await?;
+        } else {
+            let tasks = conversion_tasks(
+                &self.store,
+                &chunk,
+                &reservations.attached,
+                previously_closed,
+                now_ms,
+            )
+            .await?;
+            self.store
+                .put_chunk_and_remove_groups(&chunk, &reservations.attached, &tasks)
+                .await
+                .map_err(|error| {
+                    if let Some(guard) = &guard {
+                        guard.invalidate();
+                    }
+                    error
+                })?;
+            for group in &reservations.attached {
+                self.release_reservation_parity_usage(group);
+            }
+        }
 
         if let Some(ref mut g) = guard {
             g.refresh(chunk.clone());
         }
-        self.finish_seal_cleanup(&mut chunk).await?;
+        self.reconcile_cleanup_intents(&mut chunk, CleanupPass::Seal)
+            .await?;
         if let Some(ref mut g) = guard {
             g.refresh(chunk.clone());
         }
@@ -121,36 +162,33 @@ impl LifecycleHandler {
         Ok(chunk)
     }
 
-    async fn finish_seal_cleanup(&self, chunk: &mut Chunk) -> Result<(), LifecycleError> {
-        let now_ms = unix_time_ms();
-        let current_segments: HashSet<_> = chunk.strips.iter().flat_map(extract_segments).collect();
-        let mut pending = Vec::new();
-        for intent in &chunk.cleanup_intents {
-            if intent.not_before_ms > now_ms {
-                pending.push(intent.clone());
-                continue;
-            }
-            let retired = intent
-                .retired_segments
-                .iter()
-                .filter(|segment| !current_segments.contains(segment))
-                .copied()
-                .collect();
+    async fn mark_damaged_members(
+        &self,
+        chunk: &mut Chunk,
+        corrupt: &[Segment],
+    ) -> Result<(), LifecycleError> {
+        if !corrupt.is_empty() {
             self.allocator
                 .pool()
-                .free_blocks(retired)
+                .mark_blocks_corrupt(corrupt.to_vec())
                 .await
-                .map_err(LifecycleError::Cleanup)?;
-        }
-        if pending.len() != chunk.cleanup_intents.len() {
-            chunk.cleanup_intents = pending;
-            chunk.modify_ts = chunk.modify_ts.saturating_add(1);
-            self.store.put_chunk(chunk).await?;
+                .map_err(LifecycleError::Commit)?;
+            for strip in &mut chunk.strips {
+                for member in extract_segments(strip) {
+                    if corrupt.contains(&member) && !strip.unavailable_segments.contains(&member) {
+                        strip.unavailable_segments.push(member);
+                    }
+                }
+            }
         }
         Ok(())
     }
 
-    async fn cancel_seal_reservations(&self, chunk_id: &ChunkId) -> Result<SealReservations, LifecycleError> {
+    pub(super) async fn cancel_seal_reservations(
+        &self,
+        chunk_id: &ChunkId,
+        chunk: &Chunk,
+    ) -> Result<SealReservations, LifecycleError> {
         let reservation_groups = self.store.list_reservation_groups(chunk_id).await?;
         if reservation_groups
             .iter()
@@ -161,8 +199,13 @@ impl LifecycleHandler {
         let mut reserved_strips = Vec::new();
         let mut reserved_parity = Vec::new();
         let mut reserved_parity_groups = Vec::new();
+        let mut attached = Vec::new();
         for mut group in reservation_groups {
             reservation::validate_group_shape(&group)?;
+            if reservation::attached_conversion(chunk, &group) {
+                attached.push(group);
+                continue;
+            }
             reserved_parity.extend_from_slice(&group.parity_segments);
             for (index, state) in group.states.iter_mut().enumerate() {
                 if *state == StripReservationState::Reserved as i32 {
@@ -180,21 +223,76 @@ impl LifecycleHandler {
             strips: reserved_strips,
             parity: reserved_parity,
             groups: reserved_parity_groups,
+            attached,
         })
     }
 }
 
-struct SealReservations {
-    strips: Vec<ChunkStrip>,
-    parity: Vec<Segment>,
-    groups: Vec<StripReservationGroup>,
+pub(super) struct SealReservations {
+    pub(super) attached: Vec<StripReservationGroup>,
+    pub(super) strips: Vec<ChunkStrip>,
+    pub(super) parity: Vec<Segment>,
+    pub(super) groups: Vec<StripReservationGroup>,
+}
+
+async fn conversion_tasks(
+    store: &crate::storage::ChunkStore,
+    chunk: &Chunk,
+    groups: &[StripReservationGroup],
+    previously_closed: Option<u32>,
+    now_ms: u64,
+) -> Result<Vec<crowdb_protocol::chunk_task::ChunkTaskValue>, LifecycleError> {
+    let mut tasks = Vec::new();
+    for group in groups {
+        let Some(first) = group.strips.first() else {
+            continue;
+        };
+        let Some(start) = chunk
+            .strips
+            .iter()
+            .position(|strip| strip.strip_sequence == first.strip_sequence)
+        else {
+            continue;
+        };
+        let Some(strips) = chunk.strips.get(start..start + group.strips.len()) else {
+            continue;
+        };
+        let last = strips.last().expect("nonempty group");
+        if !strips.iter().zip(&group.strips).all(|(strip, reserved)| {
+            strip.strip_sequence == reserved.strip_sequence
+                && matches!(
+                    strip.strip,
+                    Some(crowdb_protocol::chunkdb::rpc::Strip::MirrorStrip(_))
+                )
+        }) || (u64::from(last.chunk_offset) + u64::from(last.capacity)) * 1024 > chunk.acknowledged_cursor
+        {
+            continue;
+        }
+        let task = crate::conversion::pending_conversion(
+            chunk,
+            start,
+            strips,
+            group.data_num,
+            group.code_num,
+            now_ms,
+        )
+        .map_err(|error| LifecycleError::InvalidRequest(error.to_string()))?;
+        if previously_closed.is_some_and(|closed| closed >= last.strip_sequence) {
+            // An older writer could already have exposed this group to the conversion scanner.
+            // Use its canonical task CAS so a live claim can never be replaced by Pending.
+            store.admit_previously_closed_conversion(&task).await?;
+        } else {
+            tasks.push(task);
+        }
+    }
+    Ok(tasks)
 }
 
 fn trim_sealed_strips(
     chunk: &mut Chunk,
     chunk_id: &ChunkId,
     seal_length: u32,
-) -> (Vec<Segment>, Option<ChunkId>) {
+) -> (Vec<Segment>, Option<ChunkId>, u32) {
     let first_unused = chunk
         .strips
         .iter()
@@ -206,15 +304,17 @@ fn trim_sealed_strips(
         high: chunk_id.high ^ chunk.modify_ts,
         low: chunk_id.low ^ u64::from(seal_length),
     });
-    (unused_segments, operation)
+    let trimmed_capacity = unused_strips.iter().map(|strip| strip.capacity).sum();
+    (unused_segments, operation, trimmed_capacity)
 }
 
 fn validate_seal_bounds(chunk: &Chunk, seal_bytes: u64, seal_length: u32) -> Result<(), LifecycleError> {
-    if (chunk.chunk_type == ChunkType::Wal as i32 || chunk.chunk_type == ChunkType::Stream as i32)
-        && seal_bytes < chunk.acknowledged_cursor
-    {
+    // The persisted cursor is the length readers were already told is valid,
+    // and a reader may be using it on a chunk nobody has sealed yet. A seal
+    // never goes below it, whatever the chunk type and whoever asks.
+    if seal_bytes < chunk.acknowledged_cursor {
         return Err(LifecycleError::InvalidRequest(format!(
-            "stream seal boundary {seal_bytes} precedes persisted cursor {}",
+            "seal boundary {seal_bytes} precedes persisted cursor {}",
             chunk.acknowledged_cursor
         )));
     }
@@ -243,10 +343,20 @@ fn close_acknowledged_strips(chunk: &mut Chunk, now_ms: u64) {
         let length = cursor.min(end).saturating_sub(start);
         strip.sealed_length = u32::try_from(length.div_ceil(1024)).unwrap_or(u32::MAX);
         strip.sealed_ts_ms = now_ms;
-        last_closed = Some(strip.strip_sequence);
+        last_closed = last_closed.max(Some(strip.strip_sequence));
         if cursor < end {
             break;
         }
     }
     chunk.closed_strip_sequence = last_closed;
+}
+
+fn is_replayed_seal(chunk: &Chunk, seal_bytes: u64, seal_length: u32) -> bool {
+    let current_state = ChunkState::from_proto(chunk.state);
+    (current_state == ChunkState::Sealed
+        || (current_state == ChunkState::Deleted
+            && chunk.bitmap_unit_bytes != 0
+            && chunk.sealed_ts_ms != 0
+            && chunk.sealed_length == seal_length))
+        && chunk.acknowledged_cursor == seal_bytes
 }

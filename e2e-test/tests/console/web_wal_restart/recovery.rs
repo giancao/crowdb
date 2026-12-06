@@ -2,9 +2,8 @@
 // Licensed under the Apache License, Version 2.0.
 
 use super::{http::*, setup_cluster, state::wait_for_kv_state};
-use serde_json::json;
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Description of a single group within a restart test.
 pub(super) const REPLAY_PUTS: u64 = 50;
@@ -19,7 +18,7 @@ pub(super) struct GroupSpec {
 }
 
 impl GroupSpec {
-    fn expected(&self) -> BTreeMap<String, Option<String>> {
+    pub(super) fn expected(&self) -> BTreeMap<String, Option<String>> {
         (1..=self.n_puts)
             .map(|i| {
                 let key = format!("k{i}");
@@ -44,27 +43,8 @@ impl GroupSpec {
 /// 8. Verify KV state after restart
 #[allow(clippy::too_many_lines)]
 pub(super) async fn restart_recovery(tag: &str, groups: &[GroupSpec]) {
-    let cluster = setup_cluster().await;
+    let cluster = setup_cluster();
     eprintln!("runtime logs: {}", cluster.dir.display());
-
-    // Step 0: Initialize the system group so non-zero stores can be created.
-    // Preserve the original bounded bootstrap readiness observation.
-    let init_deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let (status, body) = json_post(
-            &cluster.client,
-            &format!("{}/api/cluster/init", cluster.base),
-            json!({ "nodes": cluster.node_ids }),
-        )
-        .await;
-        if status.as_u16() == 201 {
-            break;
-        }
-        if Instant::now() >= init_deadline {
-            assert_eq!(status.as_u16(), 201, "cluster init: {body}");
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
 
     // Step 1a: Create all stores + groups first (concurrent startup)
     // Collect the union of nodes for each store_id so the store is created
@@ -101,7 +81,7 @@ pub(super) async fn restart_recovery(tag: &str, groups: &[GroupSpec]) {
             g.store_id,
             g.group_id,
             g.nodes.len(),
-            Duration::from_secs(3),
+            crate::console::web_voters::ELECTION,
         )
         .await;
     }
@@ -218,7 +198,7 @@ pub(super) async fn restart_recovery(tag: &str, groups: &[GroupSpec]) {
                 &cluster.base,
                 g.store_id,
                 store_group_count[&g.store_id],
-                Duration::from_secs(3),
+                crate::console::web_voters::RECOVERY,
             )
             .await;
         }
@@ -228,7 +208,7 @@ pub(super) async fn restart_recovery(tag: &str, groups: &[GroupSpec]) {
             g.store_id,
             g.group_id,
             g.nodes.len(),
-            Duration::from_secs(3),
+            crate::console::web_voters::RECOVERY,
         )
         .await;
     }
@@ -241,7 +221,7 @@ pub(super) async fn restart_recovery(tag: &str, groups: &[GroupSpec]) {
             g.store_id,
             g.group_id,
             g.nodes.len(),
-            Duration::from_secs(3),
+            crate::console::web_voters::ELECTION,
         )
         .await;
     }

@@ -4,18 +4,26 @@
 use arc_swap::ArcSwap;
 use crowdb_paxos_kv::cluster::px_kv_store::PxKvStore;
 use crowdb_paxos_kv::common::config::PaxosKvConfig;
-use crowdb_paxos_kv::kv::CrowdbTreeBackend;
+use crowdb_paxos_kv::kv::CrowdbTreeStoreKind;
 use crowdb_paxos_kv::metrics::MetricsRegistry;
 use crowdb_paxos_kv::wal::IoBackend;
+
+use crate::recovery::damaged::DamagedGroup;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-/// Parse the `--wal-backend` CLI value (`clap`'s `value_parser` already
+/// Parse the `node.wal_backend` value (the configuration's validation already
 /// restricts it to `["file", "uring", "mem-block", "block-device"]`) into the
 /// WAL's [`IoBackend`].
-fn parse_wal_backend(s: &str) -> std::io::Result<IoBackend> {
-    match s {
+fn parse_wal_backend(config: &PaxosKvConfig) -> std::io::Result<IoBackend> {
+    match config.wal_backend.as_str() {
+        "local-volume" => Ok(IoBackend::LocalHost(Arc::new(
+            crowdb_paxos_kv::wal::local_host::LocalHost::open(
+                &config.node.local_intervals,
+                &config.wal_root,
+            )?,
+        ))),
         "uring" => IoBackend::uring(),
         "mem-block" => Ok(IoBackend::mem_block()),
         "block-device" => Ok(IoBackend::block_device()),
@@ -25,17 +33,19 @@ fn parse_wal_backend(s: &str) -> std::io::Result<IoBackend> {
 
 pub struct PaxosKvStoreRegistry {
     stores: ArcSwap<HashMap<u64, Arc<PxKvStore>>>,
+    /// Groups found with a damaged journal at startup. They do not run.
+    damaged: ArcSwap<Vec<DamagedGroup>>,
     pub(crate) bootstrap_executing: std::sync::atomic::AtomicBool,
     pub(crate) bootstrap_idle: tokio::sync::Notify,
     /// Unified cluster configuration (all sub-configs + flags + paths).
     pub config: PaxosKvConfig,
     /// Parsed WAL I/O backend (derived from `config.wal_backend`).
     pub wal_backend: Arc<IoBackend>,
-    /// Parsed crowdb-tree storage backend (derived from `config.crowtree_backend`).
-    pub crowtree_backend: CrowdbTreeBackend,
+    /// Parsed crowdb-tree page store (derived from `config.crowtree_store_kind`).
+    pub crowtree_store_kind: CrowdbTreeStoreKind,
     /// Shared by normal startup, restore, management creation and recreation.
     pub tree_runtime: Arc<crowdb_tree_ffi::TreeRuntime>,
-    /// Port pool for KV server listeners, populated from `--ports` CLI arg.
+    /// Port pool for KV server listeners, populated from `node.rpc_ports`.
     /// Used by `add_store` as a fallback before `persisted_port_for_store`.
     port_pool: Mutex<Vec<u16>>,
     /// Metrics registry shared by all stores. `None` when metrics disabled.
@@ -84,7 +94,7 @@ impl PaxosKvStoreRegistry {
         Self::try_with_config(config).expect("server storage backends must initialize")
     }
 
-    /// Construct a registry with the selected Tree and WAL backends.
+    /// Construct a registry with the selected Tree page store and WAL backend.
     ///
     /// # Errors
     /// Returns an error for unsupported Tree settings or a backend initialization failure.
@@ -92,9 +102,9 @@ impl PaxosKvStoreRegistry {
         config
             .validate_tree_config()
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
-        let crowtree_backend = match config.crowtree_backend.as_str() {
-            "block" => CrowdbTreeBackend::Block,
-            "mem-block" => CrowdbTreeBackend::MemBlock,
+        let crowtree_store_kind = match config.crowtree_store_kind.as_str() {
+            "block" => CrowdbTreeStoreKind::Disk,
+            "mem-block" => CrowdbTreeStoreKind::Mem,
             backend => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
@@ -106,7 +116,7 @@ impl PaxosKvStoreRegistry {
             crowdb_tree_ffi::TreeRuntime::new(config.tree_runtime.runtime_options())
                 .map_err(|error| std::io::Error::other(format!("requested Tree runtime: {error}")))?,
         );
-        let wal_backend = Arc::new(parse_wal_backend(&config.wal_backend).map_err(|error| {
+        let wal_backend = Arc::new(parse_wal_backend(&config).map_err(|error| {
             std::io::Error::new(
                 error.kind(),
                 format!("requested WAL backend '{}': {error}", config.wal_backend),
@@ -115,10 +125,11 @@ impl PaxosKvStoreRegistry {
         let rpc_workers = config.server.rpc_workers;
         Ok(Self {
             stores: ArcSwap::from_pointee(HashMap::new()),
+            damaged: ArcSwap::from_pointee(Vec::new()),
             bootstrap_executing: std::sync::atomic::AtomicBool::new(false),
             bootstrap_idle: tokio::sync::Notify::new(),
             wal_backend,
-            crowtree_backend,
+            crowtree_store_kind,
             tree_runtime,
             config,
             port_pool: Mutex::new(Vec::new()),
@@ -141,7 +152,7 @@ impl PaxosKvStoreRegistry {
         self
     }
 
-    /// Set the port pool (from `--ports` CLI argument).
+    /// Set the port pool (from `node.rpc_ports`).
     ///
     /// # Panics
     ///
@@ -222,6 +233,52 @@ impl PaxosKvStoreRegistry {
                 return Some(store);
             }
         }
+    }
+
+    /// List a group as damaged, replacing an earlier entry of the same group.
+    pub fn add_damaged(&self, group: &DamagedGroup) {
+        self.damaged.rcu(|current| {
+            let mut replacement: Vec<DamagedGroup> = current
+                .iter()
+                .filter(|other| (other.store_id, other.group_id) != (group.store_id, group.group_id))
+                .cloned()
+                .collect();
+            replacement.push(group.clone());
+            replacement.sort_by_key(|group| (group.store_id, group.group_id));
+            replacement
+        });
+    }
+
+    /// The damaged entry of a group, if it has one.
+    #[must_use]
+    pub fn damaged_group(&self, store_id: u64, group_id: u64) -> Option<DamagedGroup> {
+        self.damaged
+            .load()
+            .iter()
+            .find(|group| (group.store_id, group.group_id) == (store_id, group_id))
+            .cloned()
+    }
+
+    /// The damaged groups of a store, by group id.
+    #[must_use]
+    pub fn damaged_in_store(&self, store_id: u64) -> Vec<DamagedGroup> {
+        self.damaged
+            .load()
+            .iter()
+            .filter(|group| group.store_id == store_id)
+            .cloned()
+            .collect()
+    }
+
+    /// Drop the damaged entry of a group: its journal was set aside.
+    pub(crate) fn clear_damaged(&self, store_id: u64, group_id: u64) {
+        self.damaged.rcu(|current| {
+            current
+                .iter()
+                .filter(|group| (group.store_id, group.group_id) != (store_id, group_id))
+                .cloned()
+                .collect::<Vec<_>>()
+        });
     }
 
     #[must_use]

@@ -1,14 +1,14 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
+#[path = "common/hash_slot_groups.rs"]
+#[allow(dead_code)]
+mod hash_slot_groups;
 #[path = "common/http_readiness.rs"]
 mod http_readiness;
-#[path = "common/slot_groups.rs"]
-#[allow(dead_code)]
-mod slot_groups;
 
 use crowdb_chunkdb::{range_guard::RangeGuard, readiness::RangeReadiness};
-use crowdb_paxos_kv_client::ChunkSlotMapClient;
+use crowdb_paxos_kv_client::ChunkHashSlotMapClient;
 use http_readiness::TestReadiness;
 use std::{
     sync::{atomic::Ordering, Arc},
@@ -17,11 +17,12 @@ use std::{
 
 #[tokio::test]
 async fn http_readers_share_real_validated_ownership_without_group_zero_work() {
-    let groups = slot_groups::TestGroups::start().await;
-    ChunkSlotMapClient::new(Arc::clone(&groups.kv))
-        .initialize_service(&http_readiness::layout().service_map().unwrap())
+    let groups = hash_slot_groups::TestGroups::start().await;
+    let maps = ChunkHashSlotMapClient::new(Arc::clone(&groups.kv));
+    maps.initialize_service(&http_readiness::layout().service_map().unwrap())
         .await
         .unwrap();
+    maps.initialize_service_epochs().await.unwrap();
     let guard = Arc::new(RangeGuard::new());
     let readiness = Arc::new(RangeReadiness::new(guard));
     assert_eq!(http_readiness::read(Arc::clone(&readiness)).await, 503);

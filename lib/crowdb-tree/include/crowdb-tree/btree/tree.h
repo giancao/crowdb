@@ -60,12 +60,13 @@ class Crowdbtree
     Crowdbtree(const Crowdbtree &)            = delete;
     Crowdbtree &operator=(const Crowdbtree &) = delete;
 
-    // Recover durable state or initialize an empty backend.
+    // Recover durable state or initialize an empty page store.
     static Status open(const Config &opt, std::unique_ptr<Crowdbtree> *out);
     // Finite source handoff, frame writes, durable root commit, and publication reconciliation.
     Status flush_with_persistent(uint64_t *out_last_applied = nullptr, uint64_t *out_persistent_sequence = nullptr);
 
     Status materialize_ownership(uint64_t *bytes_written, bool *complete);
+    Status prune_suffix(Slice upper, uint64_t cutover, bool *complete);
 
     // Completion runs on the shared host runtime; close is a host-thread operation.
     void flush_with_persistent_async(std::function<void(Status, uint64_t last_applied)> on_done);
@@ -173,7 +174,12 @@ class Crowdbtree
 
     [[nodiscard]] uint64_t durable_sequence() const;
     [[nodiscard]] uint64_t durable_coverage() const;
-    [[nodiscard]] uint64_t flushes_since_persistent() const noexcept;
+    // Lowest coverage among the persistent roots a Local page store retains.
+    // Manual recovery may select a retained root, so the host keeps replay
+    // input from this slot on. Empty without a persistent root and for a
+    // Chunk page store, whose root history the host catalog retains.
+    [[nodiscard]] std::optional<uint64_t> oldest_retained_coverage() const;
+    [[nodiscard]] uint64_t                flushes_since_persistent() const noexcept;
     bool                   bind_flush_threshold(uint64_t threshold, void (*wake)(void *), void (*drop_context)(void *),
                                                 void    *context) noexcept;
     [[nodiscard]] uint64_t root_page_id() const;
@@ -201,21 +207,21 @@ class Crowdbtree
     // Physical frames written by the latest successful durable checkpoint; excludes reused frames.
     [[nodiscard]] uint64_t last_snapshot_pages_written() const;
 
-    // Deprecated dirty-segment observation. Use actual written-frame counts; returns zero.
+    // Deprecated dirty mapping segment observation. Use actual written-frame counts; returns zero.
     [[nodiscard]] uint64_t last_snapshot_segments_written() const
     {
         return 0;
     }
 
-    [[nodiscard]] EngineStats          stats() const;
-    [[nodiscard]] TreeStatsSnapshot    tree_state_stats() const;
-    [[nodiscard]] BackingStatsSnapshot backing_stats() const noexcept;
-    [[nodiscard]] TreeSummary          tree_summary() const;
+    [[nodiscard]] EngineStats            stats() const;
+    [[nodiscard]] TreeStatsSnapshot      tree_state_stats() const;
+    [[nodiscard]] PageBlockStatsSnapshot page_block_stats() const noexcept;
+    [[nodiscard]] TreeSummary            tree_summary() const;
 
     // Deprecated empty compatibility profile; use the work metrics collector.
     [[nodiscard]] ScanProfile scan_profile() const;
 
-    void init_metrics(const std::string &prefix, const std::string &backend_label);
+    void init_metrics(const std::string &prefix, const std::string &page_store_label);
 
     std::string flush_metrics_str(double window_secs, const char *timestamp, size_t width = 0, size_t count_w = 0,
                                   size_t tps_w = 0);

@@ -1,0 +1,26 @@
+# Test timing for a Chunk-KV started by a node monitor, merged into the
+# configuration the console generates. Production lets a partition rest for
+# sixty seconds between two transitions, looks for transitions to carry out
+# every five seconds, has the owners and their monitor take a step every two
+# seconds and splits toward four partitions an owner, so the count balance of
+# three owners takes eight and a half minutes. Here a partition rests two
+# seconds, transitions are looked for and steps are taken every second, and
+# the balance ends at one partition an owner. The shorter pause makes a case
+# that reads the catalog while it still changes fail often instead of rarely:
+# a case waits for the end of the balance before it relies on the catalog,
+# and does not count on the pause. A case that needs more partitions names
+# the count in its own override, which is laid over this file.
+catalog_refresh_interval_ms = 1000
+# How long a restarted owner waits for the writes of its killed predecessor to
+# age out: the oldest write overrides/diskio.toml lets a DiskIO admit.
+max_write_request_age_ms = 5000
+
+[storage]
+stream_writer_lease_ms = 30_000
+
+[balance]
+cooldown_ms = 2000
+target_partitions_per_owner = 1
+
+[monitor]
+heartbeat_interval_ms = 1000

@@ -12,7 +12,7 @@ pub struct UploadReadDescriptor {
     pub(super) uploads: DatasetUploads,
     location: Vec<u8>,
     length: u64,
-    part_size: u32,
+    part_size: u64,
     parts: u32,
     md5: [u8; 16],
 }
@@ -53,7 +53,7 @@ impl UploadReadDescriptor {
         self.parts
     }
 
-    pub(crate) fn part_size(&self) -> u32 {
+    pub(crate) fn part_size(&self) -> u64 {
         self.part_size
     }
 
@@ -68,10 +68,10 @@ impl UploadReadDescriptor {
             .await?
             .ok_or(UploadError::NotFound)?;
         let entry = decode_part(&value.bytes)?;
-        let start = u64::from(index) * u64::from(self.part_size);
+        let start = u64::from(index) * self.part_size;
         if entry.state != PartState::Accepted
             || entry.part.index != index
-            || entry.part.length != (self.length - start).min(u64::from(self.part_size))
+            || entry.part.length != (self.length - start).min(self.part_size)
         {
             return Err(UploadError::Integrity);
         }

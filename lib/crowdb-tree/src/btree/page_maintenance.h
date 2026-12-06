@@ -26,8 +26,9 @@ struct PageMaintenanceLimits
 
 struct LeafLayoutStats
 {
-    uint64_t kv_count = 0;
-    uint64_t kv_bytes = 0;
+    uint64_t kv_count  = 0;
+    uint64_t kv_bytes  = 0;
+    uint64_t key_bytes = 0;
 };
 
 enum class MaintenanceReadiness : uint8_t { kReady, kNeedsBase, kDeferred };
@@ -116,6 +117,23 @@ struct LeafMergeInput
     uint64_t                         right_parent  = kInvalidPageId;
 };
 
+// Merge hysteresis over exact primary sizes, each including the frame
+// overhead. A leaf without records always joins: the result is its neighbor's
+// existing page, so the merge target does not apply.
+[[nodiscard]] constexpr bool leaf_merge_fits(size_t left_bytes, size_t right_bytes,
+                                             const PageMaintenanceLimits &limits) noexcept
+{
+    constexpr size_t overhead = kFrameHeaderSize + kFrameTrailerSize;
+    if (left_bytes < overhead || right_bytes < overhead) {
+        return false;
+    }
+    if (left_bytes == overhead || right_bytes == overhead) {
+        return true;
+    }
+    return std::min(left_bytes, right_bytes) < limits.merge_trigger_bytes && left_bytes <= limits.merge_target_bytes &&
+           right_bytes - overhead <= limits.merge_target_bytes - left_bytes;
+}
+
 // All operations prepare immutable replacements. Publication and the complete
 // parent/sibling/root transaction remain the caller's responsibility.
 // Coalesce/merge consume at most max_sources consecutive run identities from
@@ -123,6 +141,8 @@ struct LeafMergeInput
 PageMaintenanceResult coalesce_overlays(std::shared_ptr<const PageState> page, const PageMaintenanceLimits &limits,
                                         uint64_t representation_id, uint64_t first_run_id);
 LeafLayoutPlan        plan_leaf_layout(std::shared_ptr<const PageState> page, const PageMaintenanceLimits &limits);
+Status clip_leaf_prefix(const std::shared_ptr<const PageState> &source, Slice end, const PageMaintenanceLimits &limits,
+                        PageVersion version, std::shared_ptr<const PageState> *out);
 LeafSplitResult       split_leaf_ranges(const LeafLayoutPlan &layout, std::span<const SplitTarget> targets,
                                         const PageMaintenanceLimits &limits);
 PageMaintenanceResult plan_leaf_merge(const LeafMergeInput &input, const PageMaintenanceLimits &limits,

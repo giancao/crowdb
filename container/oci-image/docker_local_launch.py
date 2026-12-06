@@ -42,6 +42,9 @@ def ensure(docker, record, kind, name):
 def accepted(docker, args):
     previous = load(args.cluster)
     if previous:
+        if "overrides" in previous:
+            # This launcher mounts no override directory and would start other nodes.
+            raise ValueError("cluster was started with service overrides; resume it with crowdb-cli cluster start")
         check_daemon(docker, previous)
         for key, requested in (("nodes", args.nodes), ("port_base", args.port_base),
                                ("image", args.image), ("cpus", args.cpus), ("memory_mib", args.memory_mib)):

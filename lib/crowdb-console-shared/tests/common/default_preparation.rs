@@ -22,7 +22,13 @@ pub struct TestPreparationAuthority {
 
 impl TestPreparationAuthority {
     pub async fn start(members: &[u64]) -> Self {
-        let store = Arc::new(PxKvStore::new(0, "127.0.0.1:0".parse().unwrap()));
+        // As on a server: without a metrics registry a group's status
+        // reports no applied slot.
+        let mut store = PxKvStore::new(0, "127.0.0.1:0".parse().unwrap());
+        store.set_metrics_registry(Arc::new(std::sync::Mutex::new(
+            crowdb_paxos_kv::metrics::MetricsRegistry::new(),
+        )));
+        let store = Arc::new(store);
         store.add_group(PxGroup::new(
             0,
             PxLocalReplica::new(1, PxLocalReplicaRole::Leader),

@@ -26,6 +26,33 @@ async fn combined_http_listeners_keep_protocol_chunk_policies_separate() {
     assert_chunk_layouts(&ips[4]).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the combined Access release container"]
+async fn streaming_put_and_part_obey_http_boundaries_and_reclaim_failed_chunks() {
+    let ips = crate::common::management::addresses(13);
+    let origin = format!("http://{}:7500", ips[12]);
+    let client = Client::new();
+    assert_eq!(
+        client
+            .put(format!("{origin}/streaming"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    crate::common::upload_object::contract(
+        |method, name, query, body| {
+            client
+                .request(method, format!("{origin}/streaming/{name}?{query}"))
+                .body(body)
+        },
+        ChunkType::S3Dedicated,
+        1_887_437,
+    )
+    .await;
+}
+
 async fn write_s3(s3_addr: SocketAddr) {
     let s3_client = s3::S3HttpClient::new(format!("http://{s3_addr}")).unwrap();
     s3_client
@@ -89,7 +116,7 @@ async fn write_iceberg(iceberg_addr: SocketAddr, seeds: &[String]) {
         SmallWritePolicy {
             mirror_copies: 2,
             conversion_enabled: false,
-            ..SmallWritePolicy::new(crowdb_protocol::chunkdb::rpc::ChunkType::S3)
+            ..SmallWritePolicy::new(crowdb_protocol::chunkdb::rpc::ChunkType::S3Shared)
         },
         2,
         2,
@@ -158,8 +185,10 @@ async fn assert_chunk_layouts(chunkdb_ip: &str) {
             .await
             .unwrap();
         for chunk in listed.chunks {
-            let is_s3 = chunk.chunk_type == ChunkType::S3 as i32;
-            let is_iceberg = chunk.chunk_type == ChunkType::IcebergTable as i32;
+            let is_s3 = chunk.chunk_type == ChunkType::S3Dedicated as i32
+                || chunk.chunk_type == ChunkType::S3Shared as i32;
+            let is_iceberg = chunk.chunk_type == ChunkType::IcebergTableDedicated as i32
+                || chunk.chunk_type == ChunkType::IcebergTableShared as i32;
             if !is_s3 && !is_iceberg {
                 continue;
             }

@@ -16,7 +16,7 @@ use crate::cluster::local_replica::PxLocalReplica;
 use crate::cluster::replica::{PxReplicaError, Replica, ReplicaClient, ReplicaHandler};
 use crate::paxos::error::{PxPaxosError, PxPaxosPhase, PxRetryAction};
 use crate::paxos::roles::{ProposalPayload, PxBallot, PxLogEntry, PxPrepareReply};
-use crate::paxos::PxNodeId;
+use crate::paxos::{PxNodeId, PxTerm};
 
 /// Outcome of a prepare-phase attempt for one slot.
 pub(crate) enum PrepareAttempt {
@@ -54,6 +54,7 @@ impl PxGroup {
     pub(crate) async fn run_prepare_phase(
         &self,
         replica: &PxLocalReplica,
+        term: PxTerm,
         slot: u64,
         payload: ProposalPayload,
         quorum: usize,
@@ -61,7 +62,7 @@ impl PxGroup {
     ) -> PrepareAttempt {
         let phase_start = std::time::Instant::now();
         let result = self
-            .run_prepare_phase_impl(replica, slot, payload, quorum, min_round)
+            .run_prepare_phase_impl(replica, term, slot, payload, quorum, min_round)
             .await;
         if let Some(h) = self.write_handles.get() {
             h.prepare_phase
@@ -73,14 +74,15 @@ impl PxGroup {
     async fn run_prepare_phase_impl(
         &self,
         replica: &PxLocalReplica,
+        term: PxTerm,
         slot: u64,
         payload: ProposalPayload,
         quorum: usize,
         min_round: u64,
     ) -> PrepareAttempt {
         let mut max_round = min_round;
-        if let Some(b) = replica.promised_at(slot).await {
-            max_round = max_round.max(b.round);
+        if let Some(promised) = replica.promised_at(slot).await {
+            max_round = max_round.max(promised.ballot.round);
         }
 
         let ballot = PxBallot {
@@ -96,9 +98,8 @@ impl PxGroup {
             quorum,
             "run prepare phase"
         );
-        let mut entry = self.base_entry(slot, payload.clone());
+        let mut entry = self.base_entry(term, slot, payload.clone());
         entry.ballot = ballot;
-        let term = entry.term;
 
         let mut fold = ReplyFold::new();
 
@@ -106,7 +107,7 @@ impl PxGroup {
         // groups), fan out via FuturesUnordered with 'static futures
         // (capturing Arc<PxGroup>) so the proposer returns on quorum +
         // local-folded and detaches the remaining replies for side effects
-        // (late TermStale → step down, late EpochMismatch → adopt epoch).
+        // (late TermStale → step down).
         // Fallback to join_all for groups without self_weak (unit-test
         // single-voter groups — no remotes, trivial).
         if let Some(group) = self.self_weak.get().and_then(Weak::upgrade) {
@@ -292,6 +293,7 @@ impl PxGroup {
             highest_rejected_round,
             highest_seen_term,
             epoch_mismatch,
+            decided,
             adopted,
             local_folded: _,
         } = fold;
@@ -303,6 +305,13 @@ impl PxGroup {
                 error: PxPaxosError::TermStale {
                     current_term: new_term,
                 },
+            };
+        }
+
+        // A decided slot takes no proposal, whatever the others promised.
+        if decided {
+            return PrepareAttempt::Fail {
+                error: PxPaxosError::SlotDecided { slot },
             };
         }
 
@@ -354,34 +363,20 @@ impl PxGroup {
 }
 
 /// Apply a late prepare reply observed by the detached drain task (after the
-/// proposer already short-circuited on quorum). Only `TermStale` and
-/// `EpochMismatch` carry side effects the proposer must not lose; accepted /
-/// rejected / error replies are no-ops here (the slot is already proceeding).
+/// proposer already short-circuited on quorum). Only `TermStale` carries a
+/// side effect the proposer must not lose; every other reply is a no-op here
+/// (the slot is already proceeding).
 fn prepare_drain_side_effect(group: &Arc<PxGroup>, slot: u64, tagged: TaggedPrepareReply) {
     let group_id = group.group_id;
     let (remote_id, reply) = match tagged {
         TaggedPrepareReply::Local(_) => return,
         TaggedPrepareReply::Remote { remote_id, reply, .. } => (remote_id, reply),
     };
-    match reply {
-        Ok(PxPrepareReply::TermStale { new_term, .. }) => {
-            warn!(
-                group_id,
-                slot, remote_id, new_term, "late prepare TermStale in drain; stepping down"
-            );
-            group.local_replica.become_follower(new_term);
-        }
-        Ok(PxPrepareReply::EpochMismatch { responder_epoch }) => {
-            let adopted = group.adopt_membership_epoch(responder_epoch);
-            warn!(
-                group_id,
-                slot,
-                remote_id,
-                responder_epoch,
-                adopted_epoch = adopted,
-                "late prepare EpochMismatch in drain; adopted responder epoch"
-            );
-        }
-        _ => {}
+    if let Ok(PxPrepareReply::TermStale { new_term, .. }) = reply {
+        warn!(
+            group_id,
+            slot, remote_id, new_term, "late prepare TermStale in drain; stepping down"
+        );
+        group.local_replica.become_follower(new_term);
     }
 }

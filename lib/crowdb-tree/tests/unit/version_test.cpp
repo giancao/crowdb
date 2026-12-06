@@ -56,8 +56,10 @@ TEST(Version, SnapshotIsStableWhileWriterChurns)
 
     // Mutate the tree heavily after pinning the snapshot.
     for (uint64_t s = 2; s <= 50; ++s) {
-        ASSERT_TRUE(t.apply(s, put_one("a", "A" + std::to_string(s))).ok());
-        ASSERT_TRUE(t.flush().ok());
+        const Status applied = t.apply(s, put_one("a", "A" + std::to_string(s)));
+        ASSERT_TRUE(applied.ok()) << "slot " << s << ": " << applied.to_string();
+        const Status flushed = t.flush();
+        ASSERT_TRUE(flushed.ok()) << "slot " << s << ": " << flushed.to_string();
     }
     // The pinned snapshot still reflects slot 1.
     uint64_t    slot;

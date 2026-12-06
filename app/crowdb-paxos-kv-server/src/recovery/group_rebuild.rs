@@ -32,32 +32,36 @@ use crowdb_paxos_kv::cluster::remote_replica::PxRemoteReplica;
 /// Otherwise, each entry goes through the bump-aware
 /// `add_remote_replica`, so only genuine voting-set changes (new
 /// member, promotion, demotion) bump the epoch.
+///
+/// `supplied` says the management API gave these addresses in this run:
+/// they are used without waiting for the monitor to verify them. Remotes
+/// seeded from records at startup are not.
 pub(crate) fn rebuild_group_with_new_remotes(
     group: &PxGroup,
     new_remotes: &[(u64, String, bool)],
+    supplied: bool,
 ) -> PxGroup {
     let mut new_group = rebuild_group_with_same_config(group);
     let existing = group.remote_replica_info();
+    let added = |id: u64, endpoint: &str, voting: bool| {
+        let remote = PxRemoteReplica::new(id, endpoint.to_owned()).with_voting(voting);
+        if supplied {
+            remote.with_supplied_endpoint()
+        } else {
+            remote
+        }
+    };
     if existing.is_empty() {
         new_group.set_remote_replicas(
             new_remotes
                 .iter()
-                .map(|(id, endpoint, voting)| {
-                    PxRemoteReplica::new(*id, endpoint.clone()).with_voting(*voting)
-                })
+                .map(|(id, endpoint, voting)| added(*id, endpoint, *voting))
                 .collect(),
         );
     } else {
-        new_group.set_remote_replicas(
-            existing
-                .into_iter()
-                .map(|(id, endpoint, voting)| {
-                    PxRemoteReplica::new(id, endpoint.to_string()).with_voting(voting)
-                })
-                .collect(),
-        );
+        new_group.set_remote_replicas(carried_remotes(group));
         for (id, endpoint, voting) in new_remotes {
-            new_group.add_remote_replica(PxRemoteReplica::new(*id, endpoint.clone()).with_voting(*voting));
+            new_group.add_remote_replica(added(*id, endpoint, *voting));
         }
     }
     // A deferred bootstrap role has never won a vote. Once its remotes
@@ -66,6 +70,24 @@ pub(crate) fn rebuild_group_with_new_remotes(
         new_group.local_replica().become_follower(0);
     }
     new_group
+}
+
+/// The remotes of `group` for its rebuild. Each keeps whether its address
+/// was given by the management API in this run.
+pub(crate) fn carried_remotes(group: &PxGroup) -> Vec<PxRemoteReplica> {
+    let supplied = group.supplied_remote_ids();
+    group
+        .remote_replica_info()
+        .into_iter()
+        .map(|(id, endpoint, voting)| {
+            let remote = PxRemoteReplica::new(id, endpoint.to_string()).with_voting(voting);
+            if supplied.contains(&id) {
+                remote.with_supplied_endpoint()
+            } else {
+                remote
+            }
+        })
+        .collect()
 }
 
 /// Rebuild a `PxGroup` with the same config (`group_id`,
@@ -78,9 +100,7 @@ pub(crate) fn rebuild_group_with_same_config(group: &PxGroup) -> PxGroup {
     new_group.set_from_config(group.config());
     new_group.stamp_proposing_term(group.proposing_term());
     new_group.set_membership_epoch(group.membership_epoch());
-    if let Some(store) = group.config_store() {
-        new_group.set_config_store(store.clone());
-    }
+    new_group.set_membership_boundary_slot(group.membership_boundary_slot());
     if let Some(node_store) = group.node_config_store() {
         let sid = group.node_config_store_sid().unwrap_or(0);
         new_group.set_node_config_store(node_store.clone(), sid, new_group.group_id());

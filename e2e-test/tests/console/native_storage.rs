@@ -8,27 +8,33 @@ use crowdb_paxos_kv_client::ServiceRegistryClient;
 use crowdb_protocol::port::ports::DISKDB_HTTP_BASE;
 use reqwest::Method;
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, time::Duration};
+use std::time::Duration;
 
 mod media;
 
+/// The whole stack on three nodes with the Chunk-KV count balance finished:
+/// no split or move is left that could change the catalog under a client or
+/// keep an owner from being ready while a case restarts a service.
 pub(super) async fn start(context: &TestNativeContext) {
-    start_with_geometry(context, None).await;
+    start_unsettled(context).await;
+    super::native_balance::settle_existing(context).await;
 }
 
-pub(super) async fn start_with_geometry(context: &TestNativeContext, geometry: Option<u64>) {
-    start_through(context, geometry, "access-server").await;
+/// The whole stack while the count balance still splits and moves, for the
+/// case that watches it.
+pub(super) async fn start_unsettled(context: &TestNativeContext) {
+    start_through(context, "access-server").await;
 }
 
 pub(super) async fn start_prerequisites(context: &TestNativeContext) {
-    start_through(context, None, "chunkdb").await;
+    start_through(context, "chunkdb").await;
 }
 
 pub(super) async fn start_chunk_kv(context: &TestNativeContext) {
-    start_through(context, None, "chunk-kv").await;
+    start_through(context, "chunk-kv").await;
 }
 
-async fn start_through(context: &TestNativeContext, geometry: Option<u64>, last: &str) {
+async fn start_through(context: &TestNativeContext, last: &str) {
     start_diskdb(context, [128 * 1024; 3]).await;
     for (kind, http, rpc) in [
         ("diskio", None, Some(7200)),
@@ -53,7 +59,7 @@ async fn start_through(context: &TestNativeContext, geometry: Option<u64>, last:
             .expect("live DiskIO ownership before ChunkDB");
         }
         for node in 1..=3 {
-            deploy(context, node, kind, http, rpc, geometry).await;
+            deploy(context, node, kind, http, rpc).await;
             match kind {
                 "chunkdb" => ready(context, node, 7300, "/ready").await,
                 "chunk-kv" => ready(context, node, 7400, "/ready").await,
@@ -96,19 +102,41 @@ async fn groups(context: &TestNativeContext) {
             .await;
     }
     disk_group(context, 1).await;
+    // The placement monitor gives a group to the live DiskDB that has the
+    // fewest, lowest instance first, and afterwards moves groups until the
+    // counts are even. Each DiskDB is registered before the next one starts
+    // and before the groups of nodes 2 and 3 exist, so every DiskDB gets the
+    // group of its own node and no group is moved later.
     for node in 1..=3 {
         context
             .api(
                 Method::POST,
                 &format!("/api/nodes/{node}/diskdb/deploy"),
-                json!({"rpc_port":7100,"keepalive_interval_secs":1}),
+                json!({"rpc_port":7100}),
                 201,
             )
             .await;
+        wait_diskdb_registered(context, node).await;
     }
     for node in 2..=3 {
         disk_group(context, node).await;
     }
+}
+
+async fn wait_diskdb_registered(context: &TestNativeContext, node: usize) {
+    let registry = ServiceRegistryClient::from_shared(context.kv.clone());
+    let endpoint = format!("{}:7100", context.addresses[node - 1]);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let instances = registry.read_all_diskdb_instances().await.unwrap();
+            if instances.iter().any(|(_, value)| value.rpc_endpoint == endpoint) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|error| panic!("DiskDB at {endpoint} is registered: {error}"));
 }
 
 async fn verify_manual_metadata(context: &TestNativeContext) {
@@ -156,24 +184,21 @@ async fn wait_diskdb(context: &TestNativeContext) {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let instances = registry.read_all_diskdb_instances().await.unwrap();
-            let groups: BTreeSet<_> = instances
-                .iter()
-                .filter(|(_, value)| {
-                    context
-                        .addresses
-                        .iter()
-                        .any(|address| value.rpc_endpoint == format!("{address}:7100"))
+            // The cases stop and restart the DiskDB of a node to reach the
+            // group of that node, so each DiskDB owns exactly its own group.
+            // A group that has to move is unloaded at its new owner for a
+            // moment, and a consumer deployed then is told to wait.
+            let own_groups = context.addresses.iter().zip(1_u64..).all(|(address, group)| {
+                instances.iter().any(|(_, value)| {
+                    value.rpc_endpoint == format!("{address}:7100")
+                        && value
+                            .extra
+                            .as_ref()
+                            .and_then(|extra| extra.diskdb.as_ref())
+                            .is_some_and(|extra| extra.owned_dg_ids == [group])
                 })
-                .flat_map(|(_, value)| {
-                    value
-                        .extra
-                        .as_ref()
-                        .and_then(|extra| extra.diskdb.as_ref())
-                        .map(|extra| extra.owned_dg_ids.clone())
-                        .unwrap_or_default()
-                })
-                .collect();
-            if groups == BTreeSet::from([1, 2, 3])
+            });
+            if own_groups
                 && crowdb_console_shared::deployment::services::diskdb_storage_ready(context.kv.clone())
                     .await
                     .is_ok()
@@ -187,14 +212,7 @@ async fn wait_diskdb(context: &TestNativeContext) {
     .expect("actual loaded DiskDB groups are published before consumers");
 }
 
-async fn deploy(
-    context: &TestNativeContext,
-    node: usize,
-    kind: &str,
-    http: Option<u16>,
-    rpc: Option<u16>,
-    geometry: Option<u64>,
-) {
+async fn deploy(context: &TestNativeContext, node: usize, kind: &str, http: Option<u16>, rpc: Option<u16>) {
     let mut body = context
         .api(
             Method::GET,
@@ -218,9 +236,6 @@ async fn deploy(
         "chunk-kv" => {
             body["metadata_store_id"] = json!(0);
             body["bootstrap_group_id"] = json!(2);
-            if let Some(bytes) = geometry {
-                body["stream_chunk_capacity_bytes"] = json!(bytes);
-            }
         }
         "access-server" => {
             body["s3_port"] = json!(9001);

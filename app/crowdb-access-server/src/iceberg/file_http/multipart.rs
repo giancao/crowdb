@@ -164,12 +164,9 @@ impl FileHttp {
             signed_digest(request.headers().get("x-amz-content-sha256"))?
         };
         let (parts, body) = request.into_parts();
-        let mut body = UploadBody::new(body, &parts.headers, streaming, admission.request_byte_limit())
+        let mut body = UploadBody::for_request(body, &parts, streaming, admission.request_byte_limit())
             .map_err(encoding_error)?
             .with_metrics(super::super::metrics::record_request_bytes);
-        if digest.is_none() && !body.has_integrity() {
-            return Err(FileS3ErrorCode::InvalidRequest);
-        }
         let length = body.decoded_length();
         let owner = FileIdentity {
             table: session.owner.table,
@@ -449,10 +446,12 @@ pub(super) fn seal_error(error: FileSealError) -> FileS3ErrorCode {
 
 pub(super) fn encoding_error(error: UploadEncodingError) -> FileS3ErrorCode {
     match error {
-        UploadEncodingError::Length => FileS3ErrorCode::EntityTooLarge,
+        UploadEncodingError::TooLarge => FileS3ErrorCode::EntityTooLarge,
         UploadEncodingError::Checksum => FileS3ErrorCode::BadDigest,
         UploadEncodingError::Signature => FileS3ErrorCode::AccessDenied,
-        UploadEncodingError::Framing | UploadEncodingError::Transport => FileS3ErrorCode::InvalidRequest,
+        UploadEncodingError::Length | UploadEncodingError::Framing | UploadEncodingError::Transport => {
+            FileS3ErrorCode::InvalidRequest
+        }
     }
 }
 

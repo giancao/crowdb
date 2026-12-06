@@ -52,7 +52,7 @@ TEST(KeyRange, ChecksummedFramesMustFitTheConfiguredRange)
     buffer               outside = encode_cell_buf(2, OpKind::kPut, Slice("v"));
     ASSERT_TRUE(leaf.try_append_sorted(Slice("b"), inside.slice()));
     ASSERT_TRUE(leaf.try_append_sorted(Slice("z"), outside.slice()));
-    leaf.finish(1, kInvalidPageId);
+    leaf.finish(1);
     ASSERT_TRUE(frame_validate(frame.data(), frame.size()));
     EXPECT_FALSE(
         frame_validate_key_range(frame.data(), frame.size(), KeyRange::bounded(std::string("a"), std::string("m"))));

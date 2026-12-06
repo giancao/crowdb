@@ -24,6 +24,7 @@ source tools/benchmark/bench-regression-common.sh
 
 CHUNK_KV_PIDS=()
 CHUNK_KV_STARTS=()
+CHUNK_KV_NAMES=()
 
 process_start() {
     pixi run python - "$1" <<'PY'
@@ -34,17 +35,29 @@ print(process_start(int(sys.argv[1])) or "stopped")
 PY
 }
 
+# Signal the server at an index of the lists above through Docker. A server
+# runs under Docker's AppArmor profile, which refuses a signal from a shell
+# that carries a profile label of its own.
+signal_server() {
+    docker kill --signal "$1" "${CHUNK_KV_NAMES[$2]}" >/dev/null
+}
 
 cleanup() {
     local pid index status=0
     for index in "${!CHUNK_KV_PIDS[@]}"; do
         pid=${CHUNK_KV_PIDS[$index]}
         if [ "$(process_start "$pid")" = "${CHUNK_KV_STARTS[$index]}" ]; then
-            kill -TERM "$pid" || status=1
+            signal_server TERM "$index" || status=1
             wait "$pid" 2>/dev/null || true
         fi
     done
     regression_destroy || status=1
+    # A server whose PID was never recorded still owns its container.
+    local leftover
+    leftover=$(docker ps -aq --filter "label=crowdb.measurement=$LOG_ROOT" 2>/dev/null || true)
+    if [ -n "$leftover" ]; then
+        docker rm -f $leftover >/dev/null 2>&1 || status=1
+    fi
     return "$status"
 }
 trap cleanup EXIT
@@ -62,10 +75,7 @@ if ! [[ "$READ_PERCENT" =~ ^[0-9]+$ ]] || [ "$READ_PERCENT" -gt 100 ]; then
     exit 2
 fi
 if [ "$SKIP_BUILD" -eq 0 ]; then
-    pixi run build
-    pixi run -- cargo build --release -p crowdb-cli -p crowdb-paxos-kv-server \
-        -p crowdb-diskdb -p crowdb-chunkdb -p crowdb-chunk-kv-server \
-        -p crowdb-chunk-kv-client
+    pixi run -- cargo build --release -p crowdb-cli -p crowdb-chunk-kv-client
 fi
 
 mkdir -p "$LOG_ROOT"
@@ -119,15 +129,34 @@ start_server() {
     local instance="$1" start
     local config="$LOG_ROOT/chunk-kv-$instance.toml"
     write_config "$instance" "$((15200 + instance))" "$((15100 + instance))" "$config"
-    # The caller runs this script through Pixi. Keep the native child PID,
-    # rather than the PID of another Pixi command wrapper.
-    ./target/release/crowdb-chunk-kv-server --config "$config" \
-        --log-dir "$LOG_ROOT/chunk-kv-$instance-log" \
+    # The server runs in a container of the node image, as this user on the
+    # host network. Keep the host PID of the server itself, which is observed
+    # like a local child, rather than that of the Docker client.
+    local name="crowdb-measurement-chunk-kv-$instance-$$-$RANDOM" deadline=$((SECONDS + 30))
+    mkdir -p "$LOG_ROOT/chunk-kv-$instance-log"
+    docker run --rm --network host --security-opt seccomp=unconfined --name "$name" \
+        --user "$(id -u):$(id -g)" --label "crowdb.measurement=$LOG_ROOT" \
+        --volume "$LOG_ROOT:$LOG_ROOT" --workdir "$LOG_ROOT" \
+        --entrypoint /opt/crowdb/bin/crowdb-chunk-kv-server "$CROWDB_REGRESSION_IMAGE" \
+        --config "$config" --log-dir "$LOG_ROOT/chunk-kv-$instance-log" \
         >"$LOG_ROOT/chunk-kv-$instance.console.log" 2>&1 &
-    SERVER_PID=$!
+    SERVER_PID=0
+    while [ "$SERVER_PID" = 0 ]; do
+        SERVER_PID=$(docker inspect --format '{{.State.Pid}}' "$name" 2>/dev/null | tr -d '[:space:]' || true)
+        [[ "$SERVER_PID" =~ ^[1-9][0-9]*$ ]] || SERVER_PID=0
+        if [ "$SERVER_PID" = 0 ]; then
+            if [ "$SECONDS" -ge "$deadline" ]; then
+                echo "ERROR: Chunk-KV container $name did not start" >&2
+                cat "$LOG_ROOT/chunk-kv-$instance.console.log" >&2
+                exit 1
+            fi
+            sleep 0.1
+        fi
+    done
     start=$(process_start "$SERVER_PID")
     CHUNK_KV_PIDS+=("$SERVER_PID")
     CHUNK_KV_STARTS+=("$start")
+    CHUNK_KV_NAMES+=("$name")
     printf '%s\t%s\n' "$SERVER_PID" "$start" >>"$LOG_ROOT/owned-processes.tsv"
 }
 
@@ -306,7 +335,7 @@ fi
 
 regression_fixture inspect >"$LOG_ROOT/before-restart-records.json"
 OLD_PID=${CHUNK_KV_PIDS[0]}
-kill -TERM "$OLD_PID"
+signal_server TERM 0
 # Keep the intentional restart inside the registry dead-owner window. The
 # service stops admission promptly, but storage-client teardown can outlive
 # that window and must not turn this split/replay check into a failover test.
@@ -315,7 +344,7 @@ while kill -0 "$OLD_PID" 2>/dev/null && [ "$SECONDS" -lt "$restart_stop_deadline
     sleep 0.1
 done
 if kill -0 "$OLD_PID" 2>/dev/null; then
-    kill -KILL "$OLD_PID" 2>/dev/null || true
+    signal_server KILL 0 2>/dev/null || true
 fi
 wait "$OLD_PID" 2>/dev/null || true
 REPLAY_STARTED_MS=$(date +%s%3N)

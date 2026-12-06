@@ -50,3 +50,20 @@ mod file_backend_test;
 
 #[path = "wal_test/pipeline_writer_test.rs"]
 mod pipeline_writer_test;
+
+#[path = "wal_test/segment_meta_test.rs"]
+mod segment_meta_test;
+
+#[path = "wal_test/scan_test.rs"]
+mod scan_test;
+
+#[cfg(unix)]
+#[path = "wal_test/local_volume_test.rs"]
+mod local_volume_test;
+
+#[cfg(unix)]
+#[path = "wal_test/local_host_test.rs"]
+mod local_host_test;
+#[cfg(unix)]
+#[path = "wal_test/local_tree_recovery_test.rs"]
+mod local_tree_recovery_test;

@@ -2,6 +2,8 @@
 // Licensed under the Apache License, Version 2.0.
 
 mod engine;
+#[cfg(unix)]
+mod local_volume;
 mod runtime;
 pub use engine::TreeEngineConfig;
 pub use runtime::{TreeBindingConfig, TreeHostConfig, TreeResourceConfig, TreeRuntimeConfig};
@@ -12,8 +14,8 @@ use std::sync::Arc;
 use crate::error::{check, CtError};
 use crate::sys;
 
-/// Owning handle for a backend injected into [`Config`]. The C++ tree retains
-/// the underlying backend independently when opened, so this handle may be
+/// Owning handle for a page store injected into [`Config`]. The C++ tree retains
+/// the underlying page store independently when opened, so this handle may be
 /// dropped immediately after `Crowdbtree::open` returns.
 pub struct PageStore {
     pub(crate) ptr: NonNull<sys::ct_page_store>,
@@ -21,7 +23,7 @@ pub struct PageStore {
 }
 
 impl PageStore {
-    /// Create an in-memory injected backend. Chunk-backed construction is
+    /// Create an in-memory injected page store. Chunk-backed construction is
     /// provided by the chunk-KV integration crate so local binaries do not
     /// reference its archive member.
     pub fn open_mem(iu_size: u32) -> Result<Self, CtError> {
@@ -65,18 +67,16 @@ pub enum Compression {
     Lz4,
 }
 
-/// Durable backend selection, mirrors `ct_options::backend`.
+/// Durable page store selection, mirrors `ct_options::page_store_kind`.
 /// Ignored when `Config::path` is `None` (in-memory).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum PageStoreBackend {
-    /// File-based page store, no alignment.
-    #[default]
-    File,
+pub enum PageStoreKind {
     /// Block device: 4K aligned, `O_DIRECT` for a real SSD/SCM
     /// deployment target.
-    Block,
+    #[default]
+    Disk,
     /// Mem block device: in-memory, no alignment.
-    MemBlock,
+    Mem,
 }
 
 /// Durability barrier policy, mirrors `ct_sync_mode`.
@@ -114,7 +114,7 @@ pub enum KeyRange {
 }
 
 /// Engine configuration. `path = None` selects an in-memory store.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Config {
     /// Shared host CPU/backend pools and allocation budgets. Each Tree keeps
     /// its own publication state and page cache within this runtime. `None`
@@ -124,7 +124,7 @@ pub struct Config {
     pub runtime_binding: crate::TreeBindingOptions,
     /// Source, handoff, maintenance and cache work windows.
     pub tuning: crate::TreeTuningOptions,
-    /// Optional injected durable backend. When set, `path` and `backend` are
+    /// Optional injected durable page store. When set, `path` and `page_store_kind` are
     /// ignored by the C++ constructor.
     pub page_store: Option<Arc<PageStore>>,
     pub key_range: KeyRange,
@@ -134,7 +134,7 @@ pub struct Config {
     pub buffer_pool_bytes: u64,
     pub compression_lz4: bool,
     pub max_inline_value: u64,
-    pub backend: PageStoreBackend,
+    pub page_store_kind: PageStoreKind,
     /// Block size for array-of-blocks mode (0 = default 64 MiB).
     pub block_size: u64,
     /// Store ID for block file naming.
@@ -153,4 +153,32 @@ pub struct Config {
     pub log_max_file_mb: usize,
     /// Number of rotated C++ log files to keep.
     pub log_max_files: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            runtime: None,
+            runtime_binding: crate::TreeBindingOptions::default(),
+            tuning: crate::TreeTuningOptions::default(),
+            page_store: None,
+            key_range: KeyRange::default(),
+            path: None,
+            iu_size: 0,
+            frame_bytes: 0,
+            buffer_pool_bytes: 0,
+            compression_lz4: true,
+            max_inline_value: 0,
+            page_store_kind: PageStoreKind::default(),
+            block_size: 0,
+            store_id: 0,
+            group_id: 0,
+            sync_mode: SyncMode::default(),
+            log_dir: String::new(),
+            log_level: String::new(),
+            log_file_prefix: String::new(),
+            log_max_file_mb: 0,
+            log_max_files: 0,
+        }
+    }
 }

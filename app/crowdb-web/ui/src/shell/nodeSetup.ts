@@ -1,12 +1,11 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-import type { ServiceKind } from '../services/useNodeServicePlans';
+import type { ServiceKind } from '../services/kinds';
 import type { DiskInventory, DiskBackend } from '../storage/types';
 
 export interface SetupListeners {
   http_port?: number | null; rpc_port?: number | null; s3_port?: number | null; dataset_port?: number | null; health_port?: number | null;
-  keepalive_interval_secs?: number | null; dynamic_ownership?: boolean | null;
 }
 export interface SetupService { kind: ServiceKind; enabled: boolean; listeners: SetupListeners }
 export interface SetupMedium { path: string; backend: DiskBackend; backing_identity: string; resource_identity?: string | null; capacity_bytes: number; media_type: number | null; initialize: boolean }
@@ -38,13 +37,11 @@ export function discoveredStorage(inventory: DiskInventory): SetupStorage {
 export function validNodeSetup(choices: NodeSetupChoices): boolean {
   const ports = new Set<number>();
   for (const service of choices.services.filter(service => service.enabled)) {
-    for (const [field, value] of Object.entries(service.listeners)) {
-      if (field === 'dynamic_ownership' || value === undefined || value === null) continue;
-      if (!Number.isInteger(value) || Number(value) < 1 || Number(value) > (field === 'keepalive_interval_secs' ? 0xffffffff : 65535)) return false;
-      if (field !== 'keepalive_interval_secs') {
-        if (ports.has(Number(value))) return false;
-        ports.add(Number(value));
-      }
+    for (const value of Object.values(service.listeners)) {
+      if (value === undefined || value === null) continue;
+      if (!Number.isInteger(value) || Number(value) < 1 || Number(value) > 65535) return false;
+      if (ports.has(Number(value))) return false;
+      ports.add(Number(value));
     }
 
   }

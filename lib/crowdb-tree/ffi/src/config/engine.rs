@@ -23,7 +23,7 @@ impl Default for TreeEngineConfig {
             frame_bytes: 64 * 1024,
             buffer_pool_bytes: 64 * 1024 * 1024,
             max_inline_value: 0,
-            compression_lz4: false,
+            compression_lz4: true,
             block_size: 64 * 1024 * 1024,
             iu_size: 0,
             tuning: TreeTuningOptions::default(),
@@ -84,6 +84,9 @@ impl TreeEngineConfig {
         }
         if t.max_memtable_count < 2 || t.max_memtable_count > 64 {
             return Err("tree.tuning.max_memtable_count must be in 2..=64 (source window)".to_owned());
+        }
+        if t.min_retained_roots == 0 {
+            return Err("tree.tuning.min_retained_roots must be positive".to_owned());
         }
         if t.memtable_flush_count >= t.max_memtable_count {
             return Err("tree.tuning.memtable_flush_count must be below max_memtable_count".to_owned());

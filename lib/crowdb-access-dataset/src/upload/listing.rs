@@ -64,8 +64,8 @@ impl DatasetUploads {
                 }
                 after = Some(key.clone());
                 if entry.state == PartState::Accepted {
-                    let start = u64::from(entry.part.index) * u64::from(session.part_size);
-                    if entry.part.length != (session.length - start).min(u64::from(session.part_size)) {
+                    let start = u64::from(entry.part.index) * session.part_size;
+                    if entry.part.length != (session.length - start).min(session.part_size) {
                         return Err(UploadError::Integrity);
                     }
                     output.push(entry.part);

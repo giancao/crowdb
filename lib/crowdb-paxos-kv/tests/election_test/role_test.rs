@@ -31,7 +31,7 @@ fn become_follower_sets_role_and_clears_leader() {
 #[test]
 fn become_follower_adopts_higher_term_and_resets_voted_for() {
     let replica = PxLocalReplica::new(1, PxLocalReplicaRole::Follower);
-    replica.become_candidate(3);
+    assert!(replica.become_candidate(3));
     assert_eq!(replica.current_term_snapshot(), 3);
     assert_eq!(replica.voted_for(), Some(1));
 
@@ -57,7 +57,7 @@ fn become_follower_does_not_regress_term() {
 #[test]
 fn become_follower_preserves_voted_for_when_term_unchanged() {
     let replica = PxLocalReplica::new(1, PxLocalReplicaRole::Follower);
-    replica.become_candidate(3);
+    assert!(replica.become_candidate(3));
     assert_eq!(replica.voted_for(), Some(1));
 
     // become_follower with same term — voted_for should not be reset.
@@ -93,7 +93,7 @@ fn become_candidate_bumps_term_and_votes_for_self() {
     let replica = PxLocalReplica::new(1, PxLocalReplicaRole::Follower);
     assert_eq!(replica.current_term_snapshot(), 0);
 
-    replica.become_candidate(1);
+    assert!(replica.become_candidate(1));
     assert_eq!(replica.role(), PxLocalReplicaRole::Candidate);
     assert_eq!(replica.current_term_snapshot(), 1);
     assert_eq!(replica.voted_for(), Some(1), "candidate votes for itself");
@@ -105,17 +105,51 @@ fn become_candidate_extends_vote_lockout() {
     // Initially vote_lockout is expired (set to now in ElectionPersistentState::initial).
     replica.clear_vote_lockout();
     // become_candidate should extend lockout.
-    replica.become_candidate(1);
+    assert!(replica.become_candidate(1));
     // A subsequent vote request from another candidate should be rejected
     // due to lockout (tested in vote_test.rs).
 }
 
+/// The round that proposed term 5 began before this replica reached term 7.
+#[test]
+fn become_candidate_does_not_lower_the_term() {
+    let replica = PxLocalReplica::new(1, PxLocalReplicaRole::Follower);
+    replica.become_follower(7);
+
+    assert!(!replica.become_candidate(5));
+    assert_eq!(replica.current_term(), 7);
+    assert_eq!(replica.current_term_snapshot(), 7);
+    assert_eq!(replica.role(), PxLocalReplicaRole::Follower);
+    assert_eq!(replica.voted_for(), None);
+}
+
 // ── become_leader ────────────────────────────────────────────
+
+/// Votes for term 3 make a leader of term 3 only, and only of a replica
+/// that is still its candidate.
+#[test]
+fn become_leader_in_needs_the_candidacy_of_that_term() {
+    let replica = PxLocalReplica::new(1, PxLocalReplicaRole::Follower);
+    assert!(replica.become_candidate(3));
+    replica.become_follower(4);
+    assert!(!replica.become_leader_in(3), "term 4 ended the candidacy");
+    assert_eq!(replica.role(), PxLocalReplicaRole::Follower);
+
+    assert!(replica.become_candidate(5));
+    replica.become_follower(5);
+    assert!(!replica.become_leader_in(5), "the replica stepped down in term 5");
+    assert_eq!(replica.believed_leader_id(), None);
+
+    assert!(replica.become_candidate(6));
+    assert!(replica.become_leader_in(6));
+    assert_eq!(replica.role(), PxLocalReplicaRole::Leader);
+    assert_eq!(replica.believed_leader_id(), Some(1));
+}
 
 #[test]
 fn become_leader_sets_role_and_self_as_leader() {
     let replica = PxLocalReplica::new(1, PxLocalReplicaRole::Follower);
-    replica.become_candidate(1);
+    assert!(replica.become_candidate(1));
 
     replica.become_leader();
     assert_eq!(replica.role(), PxLocalReplicaRole::Leader);
@@ -156,7 +190,7 @@ fn become_follower_from_leader_expires_lease() {
 #[test]
 fn new_inheriting_election_state_preserves_term_and_voted_for() {
     let prior = PxLocalReplica::new(7, PxLocalReplicaRole::Follower);
-    prior.become_candidate(5);
+    assert!(prior.become_candidate(5));
 
     let inherited = PxLocalReplica::new_inheriting_election_state(&prior);
     assert_eq!(inherited.id, 7);

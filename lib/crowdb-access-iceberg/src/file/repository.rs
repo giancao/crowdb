@@ -54,7 +54,7 @@ impl FileRepository {
         candidate: &FileRecord,
     ) -> Result<FileRecord, CatalogError> {
         candidate.validate()?;
-        self.publish_inner(context, candidate).await
+        self.publish_inner(context, candidate, None).await
     }
 
     /// Marks one proven-unreferenced object for delayed physical cleanup.
@@ -139,15 +139,31 @@ impl FileRepository {
         }
     }
 
+    /// Publishes the private extents of a completed upload.
+    /// # Errors
+    /// Returns validation, conflict and storage errors from the file authority.
+    pub async fn publish_upload(
+        &self,
+        context: CatalogContext,
+        candidate: &FileRecord,
+        ownership: &mut crowdb_chunk_client::UnpublishedLocations,
+    ) -> Result<FileRecord, CatalogError> {
+        self.publish_inner(context, candidate, Some(ownership)).await
+    }
+
     async fn publish_inner(
         &self,
         context: CatalogContext,
         candidate: &FileRecord,
+        mut ownership: Option<&mut crowdb_chunk_client::UnpublishedLocations>,
     ) -> Result<FileRecord, CatalogError> {
         candidate.validate()?;
         self.check_context(context, &candidate.location).await?;
         let key = canonical_file_key(&candidate.location).encode()?;
         let bytes = StorageRecord::File(Box::new(candidate.clone())).encode()?;
+        if let Some(guard) = ownership.as_mut() {
+            guard.submitted();
+        }
         let result = self
             .store
             .compare_exchange(&key, None, &bytes, mutation_identity(&key, None, &bytes))
@@ -155,6 +171,9 @@ impl FileRepository {
         let published = match result {
             CasOutcome::Applied(_) => candidate.clone(),
             CasOutcome::Conflict(Some(value)) => {
+                if let Some(guard) = ownership.as_mut() {
+                    guard.rejected();
+                }
                 let record_key = canonical_file_key(&candidate.location);
                 if let StorageRecord::DeletedFile(deleted) =
                     StorageRecord::decode_storage(&record_key, &value.bytes)?
@@ -163,6 +182,9 @@ impl FileRepository {
                         return Err(CatalogError::Conflict);
                     }
                     self.retain_deleted(context, &deleted).await?;
+                    if let Some(guard) = ownership.as_mut() {
+                        guard.submitted();
+                    }
                     match self
                         .store
                         .compare_exchange(

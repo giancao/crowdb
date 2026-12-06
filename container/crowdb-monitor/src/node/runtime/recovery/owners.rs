@@ -10,7 +10,7 @@ use crowdb_protocol::mgmt::{
     node::recovery::{RecoveryGroup, RecoveryGroups, RecoveryReplica},
     GroupCreationStatus, SystemBootstrapIdentity,
 };
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 pub(super) async fn capture(
     root: &Path,
@@ -124,6 +124,29 @@ async fn membership_scope(ctx: &OpContext) -> Result<BTreeMap<(u64, u64), Vec<Re
                 })
                 .collect(),
         );
+    }
+    // A replica an operation adds catches up as a non-voting member before
+    // its change is recorded as `Installing`. It needs routes to do so.
+    let operations = crowdb_paxos_kv_client::GroupOperationClient::from_shared(Arc::clone(ctx.kv_arc()))
+        .list()
+        .await?;
+    for operation in operations {
+        let adds = !matches!(
+            operation.kind,
+            crowdb_protocol::kv_membership::GroupOperationKind::RemoveReplica { .. }
+        );
+        let (Some(replica_id), Some(node_id)) = (operation.replica_id, operation.node_id) else {
+            continue;
+        };
+        if !adds || !operation.state.in_progress() {
+            continue;
+        }
+        let members = groups
+            .entry((operation.store_id, operation.group_id))
+            .or_default();
+        if !members.iter().any(|member| member.replica_id == replica_id) {
+            members.push(RecoveryReplica { node_id, replica_id });
+        }
     }
     Ok(groups)
 }

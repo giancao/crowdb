@@ -10,17 +10,20 @@ namespace crowdb::tree::detail
 bool AllocationAccount::adopt_existing(const std::shared_ptr<ResourceBudget::Account> &source, BudgetClass category,
                                        size_t bytes) noexcept
 {
-    const auto entered = ingress_.fetch_add(1, std::memory_order_acq_rel);
+    // Woken after leave(): a transfer waits for this access to end.
+    ResourceBudget::Wakeup wakeup;
+    const auto             entered = ingress_.fetch_add(1, std::memory_order_acq_rel);
     if ((entered & kClosed) != 0) {
         leave();
         return false;
     }
     const bool accepted = account_ && category == category_ &&
-                          ResourceBudget::transfer_allocation(source, account_, category_, bytes, {});
+                          ResourceBudget::transfer_allocation(source, account_, category_, bytes, {}, &wakeup);
     if (accepted) {
         allocated_.fetch_add(bytes, std::memory_order_relaxed);
     }
     leave();
+    wakeup.deliver();
     return accepted;
 }
 
@@ -49,9 +52,11 @@ bool AllocationAccount::claim_from(AllocationReservation &source, size_t bytes) 
 
 void AllocationAccount::release_to(AllocationReservation &source, size_t bytes) noexcept
 {
-    const auto entered = ingress_.fetch_add(1, std::memory_order_acq_rel);
+    // Woken after leave(): a transfer waits for this access to end.
+    ResourceBudget::Wakeup wakeup;
+    const auto             entered = ingress_.fetch_add(1, std::memory_order_acq_rel);
     if ((entered & kClosed) != 0) {
-        // The operation normally seals before a backend rebind. If a final
+        // The operation normally seals before a page store rebind. If a final
         // owner races that handoff, return its capacity through the same
         // bounded pending-release path instead of reviving a source reserve.
         pending_release_.fetch_add(bytes, std::memory_order_relaxed);
@@ -61,12 +66,13 @@ void AllocationAccount::release_to(AllocationReservation &source, size_t bytes) 
     }
     [[maybe_unused]] const auto before = allocated_.fetch_sub(bytes, std::memory_order_relaxed);
     assert(before >= bytes);
-    if (ResourceBudget::transfer_allocation(account_, source.account(), category_, bytes, {})) {
-        source.release(bytes);
+    if (ResourceBudget::transfer_allocation(account_, source.account(), category_, bytes, {}, &wakeup)) {
+        source.release(bytes, &wakeup);
     }
     else {
-        ResourceBudget::release_allocation(account_, category_, bytes);
+        ResourceBudget::release_allocation(account_, category_, bytes, &wakeup);
     }
     leave();
+    wakeup.deliver();
 }
 } // namespace crowdb::tree::detail

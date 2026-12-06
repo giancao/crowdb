@@ -3,14 +3,15 @@
 
 //! Common OCI cluster lifecycle, observation and hardware metadata.
 
+mod disk;
 pub mod hardware;
 mod local;
 mod status;
 pub(crate) mod target;
 
+pub(crate) use disk::{run_disk_verb, DiskVerb};
 pub(crate) use hardware::{
-    run_disk_group_verb, run_disk_verb, run_node_verb, run_rack_verb, DiskGroupVerb, DiskVerb, NodeVerb,
-    RackVerb,
+    run_disk_group_verb, run_node_verb, run_rack_verb, DiskGroupVerb, NodeVerb, RackVerb,
 };
 
 use std::process::ExitCode;

@@ -85,7 +85,7 @@ fn discovery_proxy_requires_local_configured_monitor() {
 }
 
 #[tokio::test]
-async fn absent_monitor_does_not_invent_candidates() {
+async fn an_unreachable_monitor_does_not_invent_candidates() {
     let response = router(AppState::default())
         .oneshot(
             Request::builder()
@@ -95,5 +95,5 @@ async fn absent_monitor_does_not_invent_candidates() {
         )
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
 }

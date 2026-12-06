@@ -183,7 +183,7 @@ async fn verify_restored_dispatch(
         },
     };
     let prepared = parent
-        .resume_split_child_session(plan, child, artifact)
+        .resume_split_child_session(plan, child, artifact, 1)
         .await
         .unwrap();
     assert_eq!(prepared.artifact.retained_parent.tree_id, 50);

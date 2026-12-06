@@ -75,15 +75,24 @@ async fn chunkdb_restart_admits_verified_corruption_and_repairs_full_shard() {
         data[..16 * KIB]
     );
     assert!(fault.max_read.load(Ordering::Relaxed) <= 64 * KIB);
-    let marked = stack.query_chunk(&result.locations[0]).await;
-    let Some(Strip::EcStrip(marked_ec)) = &marked.strips[0].strip else {
-        panic!("large write did not remain EC");
-    };
-    assert!(
-        marked.strips[0].unavailable_segments.contains(&failed_segment)
-            || !marked_ec.segments.contains(&failed_segment),
-        "verified corruption must be marked or already repaired"
-    );
+    // The verified read reports corruption asynchronously. Restart only after
+    // the marker (or the completed repair) is visible through ChunkDB.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let marked = stack.query_chunk(&result.locations[0]).await;
+        let strip = &marked.strips[0];
+        let Some(Strip::EcStrip(ec)) = &strip.strip else {
+            panic!("large write did not remain EC");
+        };
+        if strip.unavailable_segments.contains(&failed_segment) || !ec.segments.contains(&failed_segment) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "corruption report missing: {strip:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
 
     options.repair_enabled = true;
     stack.crash_and_restart_chunkdb_with_options(options).await;

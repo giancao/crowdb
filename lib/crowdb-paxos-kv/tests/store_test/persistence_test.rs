@@ -23,15 +23,14 @@ use crowdb_paxos_kv::cluster::kv_store::KvStore;
 use crowdb_paxos_kv::cluster::{PxKvStore, PxLocalReplica, PxLocalReplicaRole};
 use crowdb_paxos_kv::common::config::WalConfig;
 use crowdb_paxos_kv::wal::replay::replay_group;
-use crowdb_paxos_kv::wal::{IoBackend, WalEngine, WalRecordFormat};
+use crowdb_paxos_kv::wal::{IoBackend, WalEngine};
 
 const GROUP: u64 = 1;
 const REPLICA_ID: u64 = 1;
 
 async fn create_file_wal(wal_dir: PathBuf) -> Arc<WalEngine> {
     let backend = Arc::new(IoBackend::File);
-    let mut config = WalConfig::with_root(wal_dir);
-    config.wal_record_format = WalRecordFormat::Binary;
+    let config = WalConfig::with_root(wal_dir);
     WalEngine::create(backend, config, GROUP)
         .await
         .expect("create file-backed wal")
@@ -45,8 +44,7 @@ async fn reopen_group(wal_dir: &Path) -> PxGroup {
     let replay = replay_group(&backend, &disks, GROUP).await.expect("replay");
 
     let next_seg = replay.max_segment_id.saturating_add(1).max(1);
-    let mut config = WalConfig::with_root(wal_dir.to_path_buf());
-    config.wal_record_format = WalRecordFormat::Binary;
+    let config = WalConfig::with_root(wal_dir.to_path_buf());
     let wal = WalEngine::create_with_next_segment_id(backend, config, GROUP, next_seg)
         .await
         .expect("create file-backed wal");
@@ -105,9 +103,17 @@ async fn store_reloads_kv_through_public_api_after_restart() {
     let store = PxKvStore::new(0, "127.0.0.1:0".parse().unwrap());
     store.add_group(reopen_group(&wal_dir).await);
 
-    // WAL replay now fully restores the learner: every accepted entry is
-    // replayed into the state machine. alpha = "3" (slot 3 overwrites slot 1),
-    // beta was deleted in slot 4.
+    // The journal holds accepted values. The leader recovers them before it
+    // serves a read: alpha = "3" (slot 3 overwrites slot 1), beta was
+    // deleted in slot 4.
+    let group = store.get_group(GROUP).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !group.leader_read_ready() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the restarted leader recovers its accepted slots");
     let alpha = store.kv_get(GROUP, b"alpha", 3, 0, 10, 10).await;
     assert!(
         alpha.ok && !alpha.not_found && alpha.value.as_ref() == b"3",

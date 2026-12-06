@@ -18,6 +18,9 @@ mod mem_kv;
 #[path = "common/test_util.rs"]
 mod test_util;
 
+#[path = "common/race.rs"]
+mod race;
+
 #[path = "replica_test/persistence_test.rs"]
 mod persistence;
 

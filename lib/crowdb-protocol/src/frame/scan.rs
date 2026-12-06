@@ -29,6 +29,9 @@ pub struct FrameScanConfig {
     pub required_end: u64,
     pub logical_start: u64,
     pub max_append_bytes: u64,
+    /// Bitmap unit of the chunk. In ordinary mode each object starts on a unit
+    /// boundary and zero padding fills the tail of its last unit; zero disables it.
+    pub align: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +39,11 @@ pub enum FrameScanStop {
     Running,
     Failed,
     Unwritten,
+    /// What follows the prefix is not a frame of this chunk: its checksum or
+    /// its chunk id does not match, or it is no frame at all. A block keeps
+    /// what its previous owner wrote until the new one writes over it, so
+    /// this is where the chunk's data ends on this replica.
+    NotOfChunk,
     IncompleteAtCapacity,
     ExactCapacity,
 }
@@ -135,6 +143,30 @@ impl FramePrefixScanner {
             stop: FrameScanStop::Running,
             config,
         })
+    }
+
+    /// Advance over confirmed, retired bitmap units between complete ordinary frames.
+    /// # Errors
+    /// Rejects crossing a live frame, skipping an unconfirmed unit or using grouped framing.
+    pub fn skip_retired(&mut self, end: u64) -> Result<(), FrameScanError> {
+        let unit = u64::from(self.config.align);
+        if self.stop != FrameScanStop::Running
+            || self.config.mode != FrameScanMode::Ordinary
+            || unit == 0
+            || self.input_end % unit != 0
+            || end % unit != 0
+            || self.input_end != self.physical_end
+            || !self.buffer.is_empty()
+            || end <= self.input_end
+            || end > self.config.physical_limit
+            || end.saturating_sub(unit) >= self.config.required_end
+        {
+            self.stop = FrameScanStop::Failed;
+            return Err(FrameScanError::InvalidBounds);
+        }
+        self.input_end = end;
+        self.physical_end = end;
+        Ok(())
     }
 
     #[must_use]

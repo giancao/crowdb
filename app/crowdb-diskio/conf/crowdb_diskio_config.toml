@@ -18,8 +18,8 @@ instance_id = 0
 rack_id = 0
 disk_group_id = 0
 sync_interval_ms = 5000
-auto_discover_disks = false
+registration_ttl_ms = 20000
+auto_discover_disks = true
 
 [metrics]
-log_dir = "log"
 interval_secs = 5

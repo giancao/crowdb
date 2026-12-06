@@ -19,7 +19,7 @@ def publish(client, snapshot, expected_head):
     return head
 
 
-def upload_source(client, source, upload_id, length, md5, part_size=1024*1024):
+def upload_source(client, source, upload_id, length, md5, part_size=8*1024*1024):
     """Caller-owned source adapter: use the same bytes/identity on retry.
 
     Rust and the server implement part idempotence and integrity. This adapter only
@@ -88,7 +88,7 @@ def main():
             client.abort_upload(local["id"])
         upload, data = new_id(), b"external source"
         for _ in range(2):
-            upload_source(client, io.BytesIO(data), upload, len(data), hashlib.md5(data).hexdigest(), 4)
+            upload_source(client, io.BytesIO(data), upload, len(data), hashlib.md5(data).hexdigest())
         snapshot, sample = new_id(), sample_id(b"\x00\xff\x80")
         split = {"name": "train/a b", "definition": {"kind": "selection", "predicate": {"kind": "all"}}, "origin": {"kind": "evaluated"}}
         snapshot_input = {"parent": None, "source": {"kind": "all"},

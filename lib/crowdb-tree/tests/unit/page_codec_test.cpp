@@ -35,7 +35,7 @@ template <class... Es> std::vector<leaf_entry> entries(Es &&...es)
 TEST(PageCodec, LeafRoundTrip)
 {
     auto                      ents = entries(entry("a", 1, "A"), entry("b", 2, "BB"), entry("c", 3, "", true));
-    std::unique_ptr<LeafBase> leaf(LeafBase::build(ents, 42));
+    std::unique_ptr<LeafBase> leaf(LeafBase::build(ents));
     leaf->page_id = 7;
 
     auto frame = PageCodec::encode(leaf.get(), 4096);
@@ -47,7 +47,6 @@ TEST(PageCodec, LeafRoundTrip)
     ASSERT_EQ(out->type, page_type::kLeafBase);
     auto *got = static_cast<LeafBase *>(out);
     EXPECT_EQ(got->page_id, 7U);
-    EXPECT_EQ(got->right_sibling(), 42U);
     ASSERT_EQ(got->count(), 3U);
     EXPECT_EQ(got->entry(0).key, "a");
     EXPECT_EQ(got->entry(2).key, "c");

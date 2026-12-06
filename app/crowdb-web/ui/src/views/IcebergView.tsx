@@ -27,7 +27,7 @@ interface IcebergQuery {
   metadata?: string; selection: Selection | null; offset?: string;
   detail?: ParquetQuery;
 }
-export function IcebergView({ active, readonly: domainReadonly }: { active: boolean; readonly: boolean }) {
+export function IcebergView({ active }: { active: boolean }) {
   const { log } = useActivity();
   const { checkpoint } = useDomain();
   const restoreQuery = useRef<(query: IcebergQuery) => void>(() => {});
@@ -42,7 +42,6 @@ export function IcebergView({ active, readonly: domainReadonly }: { active: bool
   const catalogLoadedRetry = useRef(-1);
   const [origin, setOrigin] = useState<string | null>(null);
   const token = '';
-  const readonly = domainReadonly;
   const [retry, setRetry] = useState(0);
   const [treeRevision, setTreeRevision] = useState(0);
   const [editorDetails, setEditorDetails] = useState<ReactNode>(null);
@@ -155,7 +154,7 @@ export function IcebergView({ active, readonly: domainReadonly }: { active: bool
   const selectedType = selected ? ({ snapshot: 'Snapshot', list: 'Manifest List', manifest: 'Manifest', file: selected.file?.format ?? 'File' }[selected.kind]) : table ? 'Table' : namespace ? 'Namespace' : 'Catalog';
   const selectedProperties = selected ? { Type: selectedType, ...(selected.kind === 'snapshot' ? { ...selected.snapshot, 'Manifest list size': inspector.cache[inspector.key(selected)]?.size } : selected.kind === 'file' ? selected.file : selected.kind === 'manifest' ? selected.manifest : { location: selected.snapshot['manifest-list'] }), 'Parent table': table, ...(selected.kind !== 'snapshot' ? { 'Snapshot ID': selected.snapshot['snapshot-id'] } : {}) } : table ? { Type: 'Table', ...overview } : namespace ? { Type: 'Namespace', Name: namespace.join('.'), ...properties } : { Type: 'Catalog', ...catalog };
   const focusTitle = selected ? selected.kind === 'snapshot' ? `Snapshot ${selected.snapshot['snapshot-id']}` : (selected.file?.location ?? selected.manifest?.location ?? selected.snapshot['manifest-list'] ?? '').split('/').pop() : table || namespace?.join('.') || 'Namespaces';
-  const resourceMenu = useIcebergMenu(readonly, (method, endpoint) => !!catalog && supported(method, endpoint), async (target, action) => {
+  const resourceMenu = useIcebergMenu((method, endpoint) => !!catalog && supported(method, endpoint), async (target, action) => {
     setTreeRevision(value => value + 1);
     if (action === 'drop-namespace') { selectCatalog(); await loadNamespaces(); return; }
     if (target.namespace) {

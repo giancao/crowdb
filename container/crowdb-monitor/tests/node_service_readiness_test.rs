@@ -138,7 +138,6 @@ async fn recovery_waits_for_live_dependencies_without_consuming_launches() {
     profile.paths.log_root = root.join("log");
     profile.paths.install_root = directory.path().to_path_buf();
     profile.paths.bin_root = directory.path().join("bin");
-    profile.paths.template_root = directory.path().join("templates");
     profile.paths.run_root = directory.path().join("run");
     std::fs::create_dir_all(&profile.paths.bin_root).unwrap();
     std::fs::create_dir_all(&profile.paths.log_root).unwrap();
@@ -181,6 +180,8 @@ async fn recovery_waits_for_live_dependencies_without_consuming_launches() {
     profile.validate().unwrap();
     let mut worker = NodeServiceForTests::new_for_tests(profile).await.unwrap();
     worker.reconcile_for_tests().await.unwrap();
+    // Starting what a setup pass published goes through the same gate.
+    worker.start_published_for_tests().await.unwrap();
     assert!(
         !root.join("services/chunkdb-2/execution.json").exists(),
         "waiting for a dependency must not launch a process or consume its budget"
@@ -198,7 +199,9 @@ async fn recovery_waits_for_live_dependencies_without_consuming_launches() {
             })
         })
         .collect();
-    worker.reconcile_for_tests().await.unwrap();
+    // With the dependency ready, the published intent is started without the
+    // periodic pass.
+    worker.start_published_for_tests().await.unwrap();
     let execution: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.join("services/chunkdb-2/execution.json")).unwrap())
             .unwrap();
@@ -221,6 +224,116 @@ async fn recovery_waits_for_live_dependencies_without_consuming_launches() {
     }
 }
 
+/// The node profile over `directory`, each service replaced by a process
+/// that only stays alive.
+fn idle_services(directory: &std::path::Path, root: &std::path::Path) -> DeploymentProfile {
+    let mut profile = DeploymentProfile::load(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../oci-image/node-profile.toml"),
+    )
+    .unwrap();
+    profile.paths.data_root = root.to_path_buf();
+    profile.paths.log_root = root.join("log");
+    profile.paths.install_root = directory.to_path_buf();
+    profile.paths.bin_root = directory.join("bin");
+    profile.paths.run_root = directory.join("run");
+    for path in [
+        &profile.paths.bin_root,
+        &profile.paths.log_root,
+        &profile.paths.run_root,
+    ] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let program = profile.paths.bin_root.join("starting-service");
+    std::fs::write(&program, "#!/bin/sh\nexec sleep 60\n").unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for service in &mut profile.services {
+        service.program.clone_from(&program);
+    }
+    profile.validate().unwrap();
+    profile
+}
+
+#[tokio::test]
+async fn a_command_waits_out_the_startup_window_of_a_process_the_background_pass_started() {
+    let directory = crowdb_test_harness::test_dirs::tempdir_in_test_data("service-startup-window");
+    let data = directory.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let root = data.as_path();
+    let request = NodeSetupRequest {
+        version: 1,
+        discovery_id: NodeIdentity::load_or_create(root).unwrap().uuid().to_string(),
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        choices: crowdb_protocol::mgmt::node::setup::NodeSetupChoices::default(),
+    };
+    let authority = node_setup::TestAuthority::start(root, &request).await;
+    let profile = idle_services(directory.path(), root);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut intent = NodeServiceIntent {
+        cluster_id: authority.binding.bootstrap.cluster_id.clone(),
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        node_id: authority.binding.node_id,
+        service_id: "diskdb-2".into(),
+        kind: "diskdb".into(),
+        action: NodeServiceAction::Start,
+        configuration: format!(
+            "[server]\nhttp_listen_addr = '{}'\n",
+            listener.local_addr().unwrap()
+        ),
+        environment: std::collections::BTreeMap::default(),
+    };
+    let key = b"/deployment/services/2/diskdb-2";
+    authority
+        .kv
+        .put(0, 0, key, &serde_json::to_vec(&intent).unwrap(), None)
+        .await
+        .unwrap();
+    // The service is not ready for its first two probes: the one of the
+    // background pass that launches it and the first one of the command.
+    let probes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = probes.clone();
+    let ready = axum::routing::get(move || {
+        let seen = seen.clone();
+        async move {
+            if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+                axum::http::StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                axum::http::StatusCode::OK
+            }
+        }
+    });
+    let server = tokio::spawn(async move {
+        axum::serve(listener, axum::Router::new().route("/ready", ready))
+            .await
+            .unwrap();
+    });
+    let mut worker = NodeServiceForTests::new_for_tests(profile).await.unwrap();
+    worker.reconcile_for_tests().await.unwrap();
+    let state = root.join("services/diskdb-2/execution.json");
+    let launched: serde_json::Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    assert_eq!(launched["complete"], false, "{launched}");
+    let pid = launched["pid"]
+        .as_u64()
+        .expect("the background pass launched the process");
+    // The command for the same operation arrives after the launch. It keeps
+    // its bounded wait for the first readiness instead of failing on one probe.
+    let completed = worker.execute_for_tests(intent.clone()).await.unwrap();
+    assert_eq!(
+        completed["pid"], pid,
+        "waiting for readiness must not restart the process"
+    );
+    assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert!(!worker.pending_for_tests(&intent).unwrap());
+    intent.action = NodeServiceAction::Stop;
+    intent.operation_id = uuid::Uuid::new_v4().to_string();
+    authority
+        .kv
+        .put(0, 0, key, &serde_json::to_vec(&intent).unwrap(), None)
+        .await
+        .unwrap();
+    worker.execute_for_tests(intent).await.unwrap();
+    server.abort();
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn completed_service_preserves_live_recovery_and_restarts_failed_health() {
@@ -241,11 +354,9 @@ async fn completed_service_preserves_live_recovery_and_restarts_failed_health() 
     profile.paths.data_root = root.clone();
     profile.paths.install_root = directory.path().to_path_buf();
     profile.paths.bin_root = directory.path().join("bin");
-    profile.paths.template_root = directory.path().join("templates");
     profile.paths.log_root = root.join("log");
     profile.paths.run_root = directory.path().join("run");
     std::fs::create_dir_all(&profile.paths.bin_root).unwrap();
-    std::fs::create_dir_all(&profile.paths.template_root).unwrap();
     std::fs::create_dir_all(&profile.paths.log_root).unwrap();
     std::fs::create_dir_all(&profile.paths.run_root).unwrap();
 
@@ -364,6 +475,16 @@ PY
         std::fs::read_to_string(&invocations).unwrap().trim(),
         "1",
         "one failed probe must not restart a live service"
+    );
+    // Starting published intents is no health pass: however often it runs,
+    // it counts no failed probe of a running service.
+    for _ in 0..3 {
+        worker.start_published_for_tests().await.unwrap();
+    }
+    assert_eq!(
+        std::fs::read_to_string(&invocations).unwrap().trim(),
+        "1",
+        "starting published intents must not restart a running service"
     );
     worker.reconcile_for_tests().await.unwrap();
     let state: serde_json::Value =

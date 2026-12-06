@@ -92,6 +92,7 @@ extern "C" {
         out: *mut *mut ct_root_catalog,
     ) -> i32;
     pub fn ct_root_catalog_stage_capabilities(catalog: *const ct_root_catalog) -> u64;
+    pub fn ct_chunk_stage_member_allocated_bytes(length: u64, purpose: u32) -> u64;
     pub fn ct_root_catalog_stage_load(
         catalog: *mut ct_root_catalog,
         tree_id: u64,

@@ -81,7 +81,7 @@ pub struct KeepAlive {
     container: Arc<DdbDiskGroupContainer>,
     config: KeepAliveConfig,
     status_machine: HwStateMachine,
-    missed_count: AtomicU32,
+    missed_count: Arc<AtomicU32>,
     /// Optional `DdbKvClient` for writing baseline `ZoneValue`
     /// records during disk-add init. When `None`, disk-add init
     /// skips the baseline write (test mode).
@@ -151,7 +151,7 @@ impl KeepAlive {
             container,
             config,
             status_machine,
-            missed_count: AtomicU32::new(0),
+            missed_count: Arc::new(AtomicU32::new(0)),
             kv: None,
             cas_retry_metric: None,
             config_handle: None,
@@ -347,8 +347,17 @@ impl BackgroundTask for KeepAlive {
         match &self.config_handle {
             Some(handle) => {
                 let handle = Arc::clone(handle);
+                let missed = Arc::clone(&self.missed_count);
+                // A heartbeat that was not written is tried again at the
+                // retry interval, before its registration expires.
                 let interval_fn = Box::new(move || {
-                    std::time::Duration::from_secs(u64::from(handle.load().heartbeat.interval_secs))
+                    let heartbeat = &handle.load().heartbeat;
+                    let seconds = if missed.load(Ordering::SeqCst) == 0 {
+                        heartbeat.interval_secs
+                    } else {
+                        heartbeat.retry_interval_secs
+                    };
+                    std::time::Duration::from_secs(u64::from(seconds))
                 });
                 if let Some(ref notify) = self.sync_trigger {
                     Trigger::TimerOrEvent {

@@ -12,10 +12,10 @@ use crowdb_chunk_kv::{
 };
 use crowdb_chunk_stream::memory::MemoryStreamStore;
 use crowdb_chunk_stream::{
-    ChunkId, ChunkStream, CursorAdvance, StreamChunkStore, StreamConfig, StreamMetadataStore, StreamName,
-    StreamRecord, StreamRecordState, StreamRegistry,
+    ChunkId, ChunkStream, StreamChunkStore, StreamConfig, StreamMetadataStore, StreamName, StreamRecord,
+    StreamRecordState, StreamRegistry,
 };
-use crowdb_tree_ffi::chunk::test_util::TestChunkBackend;
+use crowdb_tree_ffi::chunk::test_util::TestPageChunkStore;
 
 fn request(sequence: u64) -> RequestId {
     RequestId {
@@ -548,7 +548,7 @@ async fn chunk_root_checkpoint_supplies_the_wal_replay_offset() {
     )
     .await
     .unwrap();
-    let mut backend = TestChunkBackend::new(45, 4).unwrap();
+    let mut backend = TestPageChunkStore::new(45, 4).unwrap();
     let page_store = backend.page_store(0).unwrap();
     let config = PartitionConfig {
         retained_results: 1,
@@ -963,7 +963,7 @@ async fn definitely_absent_journal_append_rotates_and_applies_once() {
         )
         .await
         .unwrap();
-    store.queue_cursor_outcome(CursorAdvance::Ambiguous, false).await;
+    store.fail_next_write();
     partition
         .mutate(
             8,
@@ -1272,11 +1272,13 @@ async fn transfer_quiesce_drains_admitted_work_and_rejects_later_writes() {
         partition.trim_published_checkpoint(10, &unsafe_watermark).await,
         Err(ChunkKvError::InvalidRequest(_))
     ));
-    let reclaimed = partition
-        .reclaim_published_checkpoint(10, &checkpoint)
-        .await
-        .unwrap();
-    assert_eq!(reclaimed.tree_bytes, 0);
+    assert_eq!(
+        partition
+            .trim_published_checkpoint(10, &checkpoint)
+            .await
+            .unwrap(),
+        0
+    );
     let metrics = partition.metrics().snapshot();
     assert_eq!(metrics.checkpoints, 1);
     assert_eq!(metrics.reclaimed_tree_bytes, 0);
@@ -2153,8 +2155,8 @@ async fn native_online_split_rebuilds_one_child_from_the_exact_parent_manifest()
     )
     .await
     .unwrap();
-    let parent_backend = TestChunkBackend::new(190, 18).unwrap();
-    let child_backend = TestChunkBackend::new(192, 19).unwrap();
+    let parent_backend = TestPageChunkStore::new(190, 18).unwrap();
+    let child_backend = TestPageChunkStore::new(192, 19).unwrap();
     let parent = Partition::open_native(
         PartitionId { high: 120, low: 120 },
         PartitionRange {

@@ -9,13 +9,13 @@ import type { MenuItemOrSeparator } from '../components/ContextMenu';
 import { buildStatusSubmenu } from './status';
 import { storageLifecycleMenu } from './storage';
 import type { MenuContext } from './context';
-export function useCapacityMenus({ readonly, managed, nodeManagement, onManageNodeStorage, managementAuthorized, diskdbNodeIds, capacityUsage, requestDelete, runMutation, setDialog }: MenuContext) {
+export function useCapacityMenus({ onManageNodeStorage, managementAuthorized, diskdbNodeIds, capacityUsage, requestDelete, runMutation, setDialog }: MenuContext) {
   /** Capacity view has its own menu code path — rack/node management
    * belongs to the Physical view; here only disk-group/disk operations
    * and DiskDB deploy are exposed. */
   return useCallback(
     (t: MenuTarget): MenuItemOrSeparator[] => {
-      if (readonly || managed || !managementAuthorized) return [];
+      if (!managementAuthorized) return [];
       const items: MenuItemOrSeparator[] = [];
       const p = t.parentIds || {};
 
@@ -76,7 +76,7 @@ export function useCapacityMenus({ readonly, managed, nodeManagement, onManageNo
         const dgRackId = Number(p.rack_id);
         items.push({
           id: 'add-disk',
-          label: nodeManagement ? 'Create File Disk' : 'Add Disk',
+          label: 'Create File Disk',
           icon: <HardDrive className="tw-h-4 tw-w-4" />,
           onSelect: () => setDialog((d) => ({ ...d, addDisk: { nodeId: dgNodeId, dgId } })),
         });
@@ -102,7 +102,7 @@ export function useCapacityMenus({ readonly, managed, nodeManagement, onManageNo
           destructive: true,
           onSelect: () => requestDelete('Disk Group', dgId, async () => {
             await runMutation('Delete Disk Group', t.label || t.id, () => removeDiskGroup(dgNodeId, dgId));
-          }, nodeManagement ? 'Only unassigned disk groups without retained media can be deleted. Removed disks still retain their group.' : 'All disks in this disk group will also be removed.'),
+          }, 'Only unassigned disk groups without retained media can be deleted. Removed disks still retain their group.'),
         });
       } else if (t.type === 'Disk') {
         const diskId = String(p.disk_id || t.rawId || t.id);
@@ -158,7 +158,7 @@ export function useCapacityMenus({ readonly, managed, nodeManagement, onManageNo
       }
       return storageLifecycleMenu(items, t, onManageNodeStorage);
     },
-    [readonly, managed, nodeManagement, onManageNodeStorage, managementAuthorized, diskdbNodeIds, capacityUsage, requestDelete, runMutation, setDialog, buildStatusSubmenu],
+    [onManageNodeStorage, managementAuthorized, diskdbNodeIds, capacityUsage, requestDelete, runMutation, setDialog, buildStatusSubmenu],
   );
 
 }

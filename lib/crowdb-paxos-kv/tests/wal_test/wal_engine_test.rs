@@ -6,9 +6,8 @@
 use bytes::Bytes;
 use crowdb_paxos_kv::paxos::roles::{PxBallot, PxLogEntry};
 use crowdb_paxos_kv::wal::pipeline_backend::{WalBlockAlignment, WalPipelineBackend};
-use crowdb_paxos_kv::wal::record::{WALRecord, WalRecordFormat, WAL_MAGIC};
+use crowdb_paxos_kv::wal::record::WALRecord;
 use crowdb_paxos_kv::wal::replay::replay_group;
-use crowdb_paxos_kv::wal::segment::SEG_HEADER_LEN;
 use crowdb_paxos_kv::wal::wal_engine::WalEngine;
 use crowdb_paxos_kv::wal::{IoBackend, MemBlockDevice, OpenOptions, WalConfig};
 use std::path::PathBuf;
@@ -42,12 +41,10 @@ fn wal_config_defaults_use_flush_names_and_wake_drain_flush() {
     let config = WalConfig::default();
     assert_eq!(config.wal_flush_batch_bytes, 64 * 1024);
     assert_eq!(config.wal_flush_watchdog_ms, 100);
-    assert_eq!(config.wal_record_format, WalRecordFormat::Auto);
 }
 
 /// W3: wake-drain-flush issues exactly one durable flush for a single record
 /// with no batching delay (the default wake-drain-flush policy).
-#[cfg_attr(target_os = "macos", ignore = "per-write fsync is disabled on macOS")]
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn single_record_durable_flush_without_interval_wait() {
     let device = MemBlockDevice::new();
@@ -66,7 +63,6 @@ async fn single_record_durable_flush_without_interval_wait() {
 /// queued record is drained even if a normal wake were missed. With a short
 /// watchdog and real time, sleeping past several cycles fires the timer; the
 /// `watchdog_wakeups` counter increments and the writer stays functional.
-#[cfg_attr(target_os = "macos", ignore = "per-write fsync is disabled on macOS")]
 #[tokio::test(flavor = "current_thread")]
 async fn watchdog_wakes_idle_writer_and_stays_functional() {
     let device = MemBlockDevice::new();
@@ -158,7 +154,6 @@ async fn burst_appends_coalesce_into_fewer_flushes() {
 /// drained batch. Driving the appends with `tokio::join!` polls every append
 /// future in a single sweep so all requests are enqueued before the worker
 /// runs; wake-drain then collapses them into one `fdatasync`.
-#[cfg_attr(target_os = "macos", ignore = "per-write fsync is disabled on macOS")]
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn file_backend_durable_flush_once_per_drained_batch() {
     let device = MemBlockDevice::new();
@@ -197,7 +192,6 @@ async fn file_backend_durable_flush_once_per_drained_batch() {
 /// Vectored batch write: a drained batch larger than `MAX_IOV` (1024) slices
 /// is split into multiple vectored writes while still using a single flush and
 /// recovering all records.
-#[cfg_attr(target_os = "macos", ignore = "per-write fsync is disabled on macOS")]
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn large_binary_batch_splits_across_iov_max_and_replays() {
     let device = MemBlockDevice::new();
@@ -206,7 +200,6 @@ async fn large_binary_batch_splits_across_iov_max_and_replays() {
         wal_disks: vec![PathBuf::from("/wal-vec-chunk")],
         wal_segment_size: 64 * 1024 * 1024,
         wal_flush_batch_bytes: 64 * 1024 * 1024,
-        wal_record_format: WalRecordFormat::Binary,
         ..Default::default()
     };
     let wal = WalEngine::create(backend.clone(), config, 1).await.unwrap();
@@ -223,11 +216,11 @@ async fn large_binary_batch_splits_across_iov_max_and_replays() {
         t.await.unwrap();
     }
 
-    // Total write_count = 1 (segment header) + 2 (batch writev) = 3.
+    // A segment has no header write: the two batch writev calls are all.
     assert_eq!(
         device.write_count(),
-        3,
-        "batch must be split into two vectored writes (plus 1 header write)"
+        2,
+        "batch must be split into two vectored writes"
     );
     assert_eq!(
         device.fdatasync_count(),
@@ -245,7 +238,6 @@ async fn large_binary_batch_splits_across_iov_max_and_replays() {
 
 /// W3: a durable-flush failure in the worker fails the in-flight append and
 /// marks the WAL failed; subsequent appends fail fast.
-#[cfg_attr(target_os = "macos", ignore = "per-write fsync is disabled on macOS")]
 #[tokio::test(flavor = "current_thread")]
 async fn flush_error_fails_append_and_marks_wal_failed() {
     let device = MemBlockDevice::new();
@@ -321,8 +313,7 @@ async fn auto_format_unaligned_engine_replays_binary_records() {
     wal.append(&record).await.unwrap();
     wal.seal_all().await.unwrap();
 
-    // Auto now resolves to Binary on all backends. Verify the segment
-    // contains binary framing (magic bytes), not text-line encoding.
+    // The segment starts with the record's write frame: no segment header precedes it.
     let segment_path = disk.join(format!("group{group_id}")).join("seg-0000001.ck");
 
     let replay = replay_group(&backend, &[disk], group_id).await.unwrap();
@@ -331,12 +322,10 @@ async fn auto_format_unaligned_engine_replays_binary_records() {
         .open(&segment_path, OpenOptions::read_only())
         .await
         .unwrap();
-    // Binary record: [frame_len:4][magic:4]...
-    let mut magic_buf = [0u8; 4];
-    file.read_exact_at(&mut magic_buf, SEG_HEADER_LEN as u64 + 4)
-        .await
-        .unwrap();
-    assert_eq!(u32::from_le_bytes(magic_buf), WAL_MAGIC);
+    let mut start = [0u8; 3];
+    file.read_exact_at(&mut start, 0).await.unwrap();
+    assert_eq!(start[..2], crowdb_protocol::frame::FRAME_MAGIC);
+    assert_eq!(start[2], crowdb_protocol::frame::FrameType::Wal as u8);
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -435,10 +424,9 @@ async fn memblock_rotates_before_the_batch_and_replays_oversized_records() {
     let backend = sim_backend();
     let disks = vec![PathBuf::from("/wal-rollover")];
     let mut config = test_config(disks.clone());
-    config.wal_record_format = WalRecordFormat::Binary;
     let records = [write_entry(1, 1), write_entry(1, 2), write_entry(1, 3)];
     let record_len = records[0].encode_frame().total_len() as u64;
-    config.wal_segment_size = SEG_HEADER_LEN as u64 + 2 * record_len;
+    config.wal_segment_size = 2 * record_len;
     let wal = WalEngine::create(backend.clone(), config, 1).await.unwrap();
 
     let first = wal.append(&records[0]).await.unwrap();
@@ -447,7 +435,7 @@ async fn memblock_rotates_before_the_batch_and_replays_oversized_records() {
     let third = third.unwrap();
     assert!(second.segment_id > first.segment_id);
     assert_eq!(second.segment_id, third.segment_id);
-    assert_eq!(second.file_offset, SEG_HEADER_LEN as u64);
+    assert_eq!(second.file_offset, 0);
     assert_eq!(third.file_offset, second.file_offset + record_len);
 
     let mut oversized = write_entry(1, 4);
@@ -456,7 +444,7 @@ async fn memblock_rotates_before_the_batch_and_replays_oversized_records() {
     let last = wal.append(&write_entry(1, 5)).await.unwrap();
     assert!(large.segment_id > third.segment_id);
     assert!(last.segment_id > large.segment_id);
-    assert_eq!(large.file_offset, SEG_HEADER_LEN as u64);
+    assert_eq!(large.file_offset, 0);
     wal.seal_all().await.unwrap();
 
     let recovered = replay_group(&backend, &disks, 1).await.unwrap();
@@ -531,7 +519,6 @@ async fn concurrent_appends_all_acks_resolved_and_replay_complete() {
 
 /// Writer failure: when `fdatasync` fails, pending append acks must fail and
 /// the WAL must be marked `is_failed()`. Subsequent appends must be rejected.
-#[cfg_attr(target_os = "macos", ignore = "per-write fsync is disabled on macOS")]
 #[tokio::test(flavor = "current_thread")]
 async fn writer_failure_fails_acks_and_marks_wal_failed() {
     let device = MemBlockDevice::new();
@@ -608,7 +595,7 @@ async fn aligned_engine_append_rotate_seal_replays_all_records() {
     for slot in 1..=count {
         wal.append(&write_entry(group_id, slot)).await.unwrap();
     }
-    // Seal all active segments so the tail segment is footered + padded too.
+    // Seal all active segments so the tail segment is padded too.
     wal.seal_all().await.unwrap();
 
     // Aligned device must show write amplification: physical writes are widened
@@ -635,7 +622,6 @@ async fn aligned_engine_append_rotate_seal_replays_all_records() {
 /// half of the disk-loss recovery contract at the API level. The full
 /// fail-out procedure (step-out RPC + reconfiguration, design-crowdb-paxos-kv-wal.md
 /// §8.1) is not yet implemented and is tested separately once it lands.
-#[cfg_attr(target_os = "macos", ignore = "per-write fsync is disabled on macOS")]
 #[tokio::test(flavor = "current_thread")]
 async fn disk_loss_failed_slot_not_indexed_after_flush_error() {
     let device = MemBlockDevice::new();
@@ -688,4 +674,90 @@ async fn disk_loss_failed_slot_not_indexed_after_flush_error() {
         r2.is_err(),
         "append after failed WAL must return an error (no silent recovery)"
     );
+}
+
+/// The slots a replay of `disk` reads, in order.
+async fn replayed_slots(backend: &Arc<IoBackend>, disk: &PathBuf) -> Vec<u64> {
+    replay_group(backend, std::slice::from_ref(disk), 1)
+        .await
+        .unwrap()
+        .records
+        .iter()
+        .map(|record| record.slot)
+        .collect()
+}
+
+/// A flush that fails is not yet a failed write: the batch is written again
+/// in a new segment, and the segment it failed in ends before the batch.
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_flush_is_retried_in_a_new_segment() {
+    use crowdb_paxos_kv::wal::segment_meta::load_segment_meta;
+    let device = MemBlockDevice::new();
+    let backend = Arc::new(IoBackend::MemBlock(device.clone()));
+    let disk = PathBuf::from("/wal-retry");
+    let wal = WalEngine::create(backend.clone(), test_config(vec![disk.clone()]), 1)
+        .await
+        .unwrap();
+    let first = wal.append(&write_entry(1, 1)).await.unwrap();
+
+    // One failure: the record lands at the start of the next segment.
+    device.controller().fail_segment_syncs(1);
+    let second = wal.append(&write_entry(1, 2)).await.unwrap();
+    assert!(!wal.is_failed());
+    assert_eq!((second.segment_id, second.file_offset), (first.segment_id + 1, 0));
+
+    // Three failures in a row are still within the retries.
+    device.controller().fail_segment_syncs(3);
+    let third = wal.append(&write_entry(1, 3)).await.unwrap();
+    assert!(!wal.is_failed());
+    assert_eq!((third.segment_id, third.file_offset), (second.segment_id + 3, 0));
+
+    wal.seal_all().await.unwrap();
+    drop(wal);
+    // Every record once: what a failed flush left in a segment is past the
+    // seal length that segment got when the writer left it.
+    assert_eq!(replayed_slots(&backend, &disk).await, [1, 2, 3]);
+    let meta = load_segment_meta(&backend, &disk.join("group1"), 1)
+        .await
+        .unwrap();
+    let left = |segment_id| *meta.sealed(segment_id).expect("sealed when the writer left it");
+    assert_eq!(
+        (
+            left(first.segment_id).record_count,
+            left(first.segment_id).max_slot
+        ),
+        (1, 1)
+    );
+    assert_eq!(
+        (
+            left(second.segment_id).record_count,
+            left(second.segment_id).max_slot
+        ),
+        (1, 2)
+    );
+    for empty in [second.segment_id + 1, second.segment_id + 2] {
+        assert_eq!((left(empty).seal_length, left(empty).record_count), (0, 0));
+    }
+}
+
+/// When the three retries fail too, the write fails and the WAL with it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_flush_that_keeps_failing_fails_the_write_after_three_retries() {
+    let device = MemBlockDevice::new();
+    let backend = Arc::new(IoBackend::MemBlock(device.clone()));
+    let disk = PathBuf::from("/wal-retry-spent");
+    let wal = WalEngine::create(backend.clone(), test_config(vec![disk.clone()]), 1)
+        .await
+        .unwrap();
+    wal.append(&write_entry(1, 1)).await.unwrap();
+
+    device.controller().fail_segment_syncs(4);
+    assert!(wal.append(&write_entry(1, 2)).await.is_err());
+    assert!(wal.is_failed(), "the retries are spent");
+    assert!(wal.append(&write_entry(1, 3)).await.is_err());
+    drop(wal);
+    // The acknowledged record is there. The other one was written four times
+    // and never acknowledged; only the segment of the last try has no seal
+    // length, so a replay may still find it there, once.
+    assert_eq!(replayed_slots(&backend, &disk).await, [1, 2]);
 }

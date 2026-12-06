@@ -5,10 +5,11 @@
 #include "page_cache.h"
 #include "publication_lane.h"
 #include "snapshot/flush_persistence.h"
+#include "tree_core_geometry.h"
 
 namespace crowdb::tree::detail
 {
-Status ReclaimAdmission::acquire_window(const MappingView &mapping, MaintenancePublicationOptions *publication,
+Status ReclaimAdmission::acquire_window(const MappingTable &mapping, MaintenancePublicationOptions *publication,
                                         std::shared_ptr<AllocationReservation> *out) const
 {
     if (publication == nullptr || out == nullptr || *out) {
@@ -92,6 +93,13 @@ Status bind_flush_reservations(PublicationCoordinator &publisher, const FlushPre
     batch->publication = preparation.publication;
     batch->persistent  = preparation.persistent;
     batch->persistence = preparation.persistence;
+    // Sibling merges belong to the persistent round; a memory-only Tree has none.
+    batch->sibling_merge = preparation.persistent || !preparation.durable;
+    // An ordinary flush over a durable store leaves the layout of a leaf to
+    // the persistent round until the leaf may need its ordinary split.
+    batch->layout_candidate_bytes = !preparation.persistent && preparation.durable
+                                      ? ordinary_leaf_layout_bytes(preparation.maintenance.publication.pages)
+                                      : 0;
     if (preparation.persistent) {
         auto persistence = preparation.persistence;
         if (!persistence) {
@@ -106,7 +114,7 @@ Status bind_flush_reservations(PublicationCoordinator &publisher, const FlushPre
     auto loads = preparation.loads;
 
     batch->loader = reserved_shared<AsyncStorePageLoader>(reserved.routing, preparation.store, preparation.runtime,
-                                                          lane, loads, OverflowBackingResolver{},
+                                                          lane, loads, OverflowPageBlockResolver{},
                                                           PageLoadBudget{.bytes        = reserved.routing,
                                                                          .work_metrics = publisher.work_metrics(),
                                                                          .backend      = reserved.backend,
@@ -124,11 +132,11 @@ Status bind_flush_reservations(PublicationCoordinator &publisher, const FlushPre
     return Status::Ok();
 }
 
-Status prepare_flush_reservations(PublicationCoordinator &publisher, const PublishedTreeState &view,
-                                  const SourceCatalog &sources, const FlushPreparationOptions &preparation,
-                                  size_t control_bytes, std::shared_ptr<FlushRuntime::Lane> lane,
-                                  FlushBatchOptions *batch, FlushBatch::Maintenance *maintenance,
-                                  FlushReservations *out, std::optional<WriteFootprint> stable_active)
+Status prepare_flush_reservations(PublicationCoordinator &publisher, const TreeRoot &view, const SourceCatalog &sources,
+                                  const FlushPreparationOptions &preparation, size_t control_bytes,
+                                  std::shared_ptr<FlushRuntime::Lane> lane, FlushBatchOptions *batch,
+                                  FlushBatch::Maintenance *maintenance, FlushReservations *out,
+                                  std::optional<WriteFootprint> stable_active)
 {
     if (!lane || batch == nullptr || maintenance == nullptr || *maintenance || out == nullptr) {
         return Status::invalid_argument("flush preparation requires fresh owned progress consumers");

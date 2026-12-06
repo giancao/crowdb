@@ -15,6 +15,46 @@ mod node_setup_groups;
 #[path = "common/run_root.rs"]
 mod run_root;
 
+/// The monitor follows a pass that moved a step with the next one at once
+/// and tries a pass that waited or failed again after a pause.
+#[tokio::test]
+async fn a_pass_reports_progress_only_when_it_moved_a_step_without_failing() {
+    let directory = run_root::TestRunRoot::new("file-progress");
+    let root = directory.path();
+    let (_request, _authority, profile) = node_setup_file::prepare(root, false).await;
+    let socket = profile.paths.run_root.join("node-control.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let worker = tokio::spawn(fail_file_request(listener, root.to_path_buf()));
+    let phases = |root: &Path| {
+        let status = NodeSetupForTests::status_for_tests(root).unwrap().unwrap();
+        let steps: Vec<SetupStepPhase> = status
+            .disks
+            .iter()
+            .map(|step| step.phase)
+            .chain(status.services.iter().map(|step| step.phase))
+            .collect();
+        (status.phase, steps, status.error)
+    };
+    let mut reported = Vec::new();
+    for _ in 0..3 {
+        let before = phases(root);
+        let advanced = NodeSetupForTests::pass_for_tests(profile.clone()).await.unwrap();
+        let after = phases(root);
+        assert_eq!(
+            advanced,
+            after.2.is_none() && (after.0, &after.1) != (before.0, &before.1),
+            "before {before:?}, after {after:?}"
+        );
+        reported.push(advanced);
+    }
+    worker.await.unwrap();
+    assert!(reported[0], "the first pass takes the accepted setup up");
+    assert!(
+        !reported[2],
+        "a pass over the failed file changes nothing: {reported:?}"
+    );
+}
+
 #[tokio::test]
 async fn failed_file_is_terminal_and_explicit_retry_preserves_its_operation_and_geometry() {
     let directory = run_root::TestRunRoot::new("file-fail");

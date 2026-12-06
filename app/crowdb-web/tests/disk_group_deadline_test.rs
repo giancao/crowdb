@@ -1,16 +1,12 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-use axum::{
-    body::Body,
-    http::{Request, StatusCode},
-};
+use axum::http::StatusCode;
 use crowdb_console_shared::{
     config::{NodeEntry, RackEntry, ServerEntry},
     ConsoleConfig,
 };
-use crowdb_web::{router, AppState};
-use tower::ServiceExt;
+use crowdb_web::AppState;
 
 #[tokio::test]
 async fn unresponsive_authority_bounds_creation_and_fences_duplicate_unknown_outcomes() {
@@ -55,29 +51,31 @@ async fn unresponsive_authority_bounds_creation_and_fences_duplicate_unknown_out
     config.servers.push(second_server);
     let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("disk-group-deadline");
     let state = AppState::with_runtime_root(config, root.path().to_owned());
-    let app = router(state.clone());
+    // The handler is called past the node guard, which would refuse before
+    // an unresponsive authority is asked anything.
     let request = || {
-        Request::builder()
-            .method("POST")
-            .uri("/api/nodes/1/disk-groups")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                r#"{"id":1,"store_id":1,"group_id":1,"name":"storage"}"#,
-            ))
-            .unwrap()
+        crowdb_web::lifecycle::http_add_node_disk_group(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(1),
+            axum::Json(
+                serde_json::from_value(
+                    serde_json::json!({"id":1,"store_id":1,"group_id":1,"name":"storage"}),
+                )
+                .unwrap(),
+            ),
+        )
     };
     let started = std::time::Instant::now();
-    let response = app.clone().oneshot(request()).await.unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-    let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
-    let diagnostic = String::from_utf8(bytes.to_vec()).unwrap();
+    let (status, diagnostic) = request().await.unwrap_err();
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert!(
-        diagnostic.contains("outcome unknown after 8 seconds"),
-        "{diagnostic}"
+        diagnostic.0.error.contains("outcome unknown after 8 seconds"),
+        "{}",
+        diagnostic.0.error
     );
     assert!(started.elapsed() < std::time::Duration::from_secs(9));
-    let repeated = app.oneshot(request()).await.unwrap();
-    assert_eq!(repeated.status(), StatusCode::CONFLICT);
+    let (repeated, _) = request().await.unwrap_err();
+    assert_eq!(repeated, StatusCode::CONFLICT);
     assert!(state.config.read().unwrap().disk_groups.is_empty());
     task.abort();
     second_task.abort();

@@ -177,7 +177,7 @@ async fn concurrent_transition_pin_keeps_source_wal_and_chunk_records() {
     assert!(matches!(
         fixture
             .partition
-            .reclaim_published_checkpoint(EPOCH, &checkpoint)
+            .trim_published_checkpoint(EPOCH, &checkpoint)
             .await,
         Err(ChunkKvError::SplitRetry(_))
     ));
@@ -216,7 +216,7 @@ async fn physical_wal_trim_rejects_a_checkpoint_without_durable_retry_floors() {
     assert!(matches!(
         fixture
             .partition
-            .reclaim_published_checkpoint(EPOCH, &checkpoint)
+            .trim_published_checkpoint(EPOCH, &checkpoint)
             .await,
         Err(ChunkKvError::MaintenanceDegraded(_))
     ));

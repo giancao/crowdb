@@ -1,7 +1,10 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
+#include "btree/tree_core_checkpoint_internal.h"
+#include "common/test_tree_core_chunk.h"
 #include "local_checkpoint_test_support.h"
 #include "snapshot/checkpoint_operation.h"
+#include "snapshot/operation_wait.h"
 #include "snapshot/snapshot_baseline.h"
 
 namespace crowdb::tree
@@ -12,9 +15,9 @@ using namespace test_write;
 
 struct TestCheckpointPipeline
 {
-    TestCheckpoint                            local;
-    std::shared_ptr<LocalBackendState>        backend = std::make_shared<LocalBackendState>();
-    std::shared_ptr<const PublishedTreeState> initial = [] {
+    TestCheckpoint                       local;
+    std::shared_ptr<LocalPageStoreState> backend = std::make_shared<LocalPageStoreState>();
+    std::shared_ptr<const TreeRoot>      initial = [] {
         auto result = captured_leaf(page({
             {.key = "a", .value = "v"}
         }));
@@ -64,7 +67,7 @@ struct TestCheckpointPipeline
             {.key = "a", .value = "new"}
         }));
         leaf->content_id            = before->mapping.get(0)->leaf->content_id + 1;
-        auto replacement            = std::make_shared<PublishedPage>(*before->mapping.get(0));
+        auto replacement            = std::make_shared<PageEntry>(*before->mapping.get(0));
         replacement->leaf           = std::move(leaf);
         auto request                = std::make_shared<PublicationRequest>();
         request->transaction.record = std::make_shared<InstallRecord>(InstallToken{.sequence = 99});
@@ -130,6 +133,46 @@ TEST(CheckpointOperation, DurableCommitReconcilesOnlyItsCapturedView)
     test.local.expect_read("v");
 }
 
+TEST(CheckpointOperation, APageChangedDuringChunkCheckpointHoldsTheRetirementBound)
+{
+    test_chunk::TestCoreChunk store;
+    ASSERT_TRUE(store.open().ok());
+    TestCheckpointPipeline test;
+    auto                  &core        = *TreeCoreAccess::get(*store.tree);
+    auto                   state       = std::static_pointer_cast<PageChunkStoreState>(core.page_chunk_store());
+    auto                   preparation = std::make_shared<checkpoint_detail::Preparation>();
+    preparation->core                  = &core;
+    preparation->work_allocations      = core.accepted_allocations();
+    preparation->options               = checkpoint_detail::defaults(core);
+    preparation->cpu_progress          = core.cpu_progress();
+    ASSERT_TRUE(core.operation_lifetime().acquire(core.accepted_allocations(), &preparation->ticket).ok());
+    std::atomic<bool> replaced{false};
+    store.backend.transport->before_write = [&] {
+        if (!replaced.exchange(true)) {
+            test.replace_live();
+        }
+    };
+    ASSERT_TRUE(CheckpointOperation::create(
+                    preparation, test.publisher, {}, preparation->ticket->page_store(core.async_page_store()),
+                    core.binding()->cpu(), core.binding()->lane(), preparation->options,
+                    {.bytes = core.accepted_allocations()}, core.accepted_allocations(), {}, {},
+                    [preparation](const TreeRoot &view, const CapturedWritePlan *plan, CheckpointWork *out) {
+                        return preparation->work(view, plan, out);
+                    },
+                    &test.operation, {}, {}, {}, {}, state)
+                    .ok());
+    const auto status                     = detail::wait_snapshot_operation(test.operation);
+    store.backend.transport->before_write = {};
+    ASSERT_TRUE(status.ok()) << status.to_string() << " primary frames " << test.operation->result().primary_frames
+                             << " writes " << store.backend.transport->writes << " commits "
+                             << store.backend.catalog->commit_calls;
+    ASSERT_TRUE(replaced.load());
+    EXPECT_TRUE(test.operation->result().durable_committed);
+    EXPECT_EQ(test.operation->result().rebase_deferred, 1U);
+    EXPECT_EQ(state->root_generation.load(), 1U);
+    EXPECT_EQ(state->caught_up_generation.load(), 0U);
+}
+
 TEST(CheckpointOperation, FailedMetadataAbortsPublicationWithoutAdvancingDurability)
 {
     TestCheckpointPipeline test;
@@ -161,10 +204,10 @@ TEST(CheckpointOperation, FailedMetadataAbortsPublicationWithoutAdvancingDurabil
               1U);
 }
 
-TEST(CheckpointOperation, UnknownAnchorKeepsRegistryFencedAfterPublicationAbort)
+TEST(CheckpointOperation, UnknownCommitRecordKeepsRegistryFencedAfterPublicationAbort)
 {
     TestCheckpointPipeline test;
-    test.local.store->throw_at = 5;
+    test.local.store->throw_at = 6;
     ASSERT_TRUE(test.prepare().ok());
     Completion done;
     auto       connected = stdexec::connect(test.operation->sender(), Receiver{.done = &done});
@@ -180,7 +223,7 @@ TEST(CheckpointOperation, UnknownAnchorKeepsRegistryFencedAfterPublicationAbort)
     EXPECT_EQ(test.prepare().code(), Code::kUnavailable);
 }
 
-TEST(CheckpointOperation, CancellationBeforeAnchorWaitsForWriteAndAbortsCapture)
+TEST(CheckpointOperation, CancellationBeforeCommitRecordWaitsForWriteAndAbortsCapture)
 {
     TestCheckpointPipeline test;
     test.local.store->defer_at = 1;
@@ -199,10 +242,10 @@ TEST(CheckpointOperation, CancellationBeforeAnchorWaitsForWriteAndAbortsCapture)
     EXPECT_EQ(test.local.registry->durable_coverage(), 0U);
 }
 
-TEST(CheckpointOperation, CancellationAfterAnchorCompletesCommitEvenAfterPublisherClose)
+TEST(CheckpointOperation, CancellationAfterCommitRecordCompletesCommitEvenAfterPublisherClose)
 {
     TestCheckpointPipeline test;
-    test.local.store->defer_at = 6;
+    test.local.store->defer_at = 7;
     ASSERT_TRUE(test.prepare().ok());
     Completion done;
     auto       connected = stdexec::connect(test.operation->sender(), Receiver{.done = &done});
@@ -244,7 +287,7 @@ TEST(CheckpointOperation, ExhaustedMaterializationStillHasIndependentAbortCredit
 TEST(CheckpointOperation, ChangedPublicationAfterLayoutIsRejectedBeforeCapture)
 {
     TestCheckpointPipeline test;
-    ASSERT_TRUE(test.prepare([&test](const PublishedTreeState &, const CapturedWritePlan *plan, CheckpointWork *work) {
+    ASSERT_TRUE(test.prepare([&test](const TreeRoot &, const CapturedWritePlan *plan, CheckpointWork *work) {
                         work->budget = test.local.source.credits.credits;
                         work->loader = std::make_shared<test_read::TestLoader>();
                         if (plan != nullptr) {
@@ -268,7 +311,7 @@ TEST(CheckpointOperation, NewL0CatalogBetweenLayoutAndCapturePreservesTheFixedPr
 {
     TestCheckpointPipeline test;
     bool                   published = false;
-    ASSERT_TRUE(test.prepare([&](const PublishedTreeState &, const CapturedWritePlan *plan, CheckpointWork *work) {
+    ASSERT_TRUE(test.prepare([&](const TreeRoot &, const CapturedWritePlan *plan, CheckpointWork *work) {
                         work->budget = test.local.source.credits.credits;
                         work->loader = std::make_shared<test_read::TestLoader>();
                         if (plan != nullptr) {
@@ -302,7 +345,7 @@ TEST(CheckpointOperation, NewL0CatalogBetweenLayoutAndCapturePreservesTheFixedPr
 TEST(CheckpointOperation, PlannedWorkAdmissionFailureDoesNotCaptureOrWrite)
 {
     TestCheckpointPipeline test;
-    ASSERT_TRUE(test.prepare([&test](const PublishedTreeState &, const CapturedWritePlan *plan, CheckpointWork *work) {
+    ASSERT_TRUE(test.prepare([&test](const TreeRoot &, const CapturedWritePlan *plan, CheckpointWork *work) {
                         if (plan != nullptr) {
                             return Status::resource_exhausted();
                         }

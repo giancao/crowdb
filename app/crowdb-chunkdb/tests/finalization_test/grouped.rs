@@ -9,7 +9,7 @@ use crowdb_chunkdb::{
 };
 use crowdb_protocol::{
     chunkdb::rpc::{ChunkState, ChunkType},
-    frame::{frame_length, parse_header, FRAME_HEADER_PREFIX_BYTES},
+    frame::{frame_length_from_prefix, FRAME_HEADER_PREFIX_BYTES},
 };
 use std::sync::Arc;
 
@@ -19,9 +19,9 @@ async fn zero_checkpoint_recovers_complete_groups_and_excludes_partial_large_app
         let test = TestFinalization::start(purpose).await;
         let prefix = test.group(0, &vec![0x51; 100_000]);
         let next = test.group(prefix.len() as u64, &vec![0x62; 180_000]);
-        let header = parse_header(&next[..FRAME_HEADER_PREFIX_BYTES]).unwrap();
+        let first_frame = frame_length_from_prefix(&next[..FRAME_HEADER_PREFIX_BYTES]).unwrap();
         let mut bytes = prefix.clone();
-        bytes.extend_from_slice(&next[..frame_length(header).unwrap()]);
+        bytes.extend_from_slice(&next[..first_frame]);
         for replica in 0..3 {
             test.write(replica, bytes.clone()).await;
         }
@@ -47,8 +47,14 @@ async fn shortest_healthy_complete_prefix_wins_without_first_replica_authority()
     assert_eq!(test.current().await.acknowledged_cursor, prefix.len() as u64);
 }
 
+/// Every replica reads. On one the first append does not carry a matching
+/// checksum, so that replica holds none of this chunk's data, and the
+/// shortest of the replicas that read decides: nothing was recorded for the
+/// chunk, it ends at zero and is deleted as an empty one. Before the scan
+/// took such bytes for the end of the chunk's data, this replica was left
+/// out as damaged and the other two decided.
 #[tokio::test]
-async fn corrupt_first_replica_cannot_authorize_empty_deletion() {
+async fn a_replica_whose_first_append_does_not_match_ends_an_unrecorded_chunk_at_zero() {
     let test = TestFinalization::start(ChunkType::Stream).await;
     let bytes = test.group(0, &vec![0x71; 100_000]);
     let mut corrupt = bytes.clone();
@@ -58,7 +64,28 @@ async fn corrupt_first_replica_cannot_authorize_empty_deletion() {
     test.write(2, bytes.clone()).await;
     let outcome = test.run().await;
     assert!(matches!(outcome, TaskOutcome::Complete), "{outcome:?}");
-    assert_eq!(test.current().await.acknowledged_cursor, bytes.len() as u64);
+    let current = test.current().await;
+    assert_eq!(current.state, ChunkState::Deleted as i32);
+    assert_eq!(current.acknowledged_cursor, 0);
+}
+
+/// The same replica when the chunk's record covers the append: it lacks data
+/// the chunk recorded, so it is left out and the other two decide.
+#[tokio::test]
+async fn a_replica_that_lacks_recorded_data_is_left_out() {
+    let mut test = TestFinalization::start(ChunkType::Stream).await;
+    let bytes = test.group(0, &vec![0x71; 100_000]);
+    let mut corrupt = bytes.clone();
+    corrupt[40] ^= 1;
+    test.write(0, corrupt).await;
+    test.write(1, bytes.clone()).await;
+    test.write(2, bytes.clone()).await;
+    test.checkpoint(bytes.len() as u64).await;
+    let outcome = test.run().await;
+    assert!(matches!(outcome, TaskOutcome::Complete), "{outcome:?}");
+    let current = test.current().await;
+    assert_eq!(current.state, ChunkState::Sealed as i32);
+    assert_eq!(current.acknowledged_cursor, bytes.len() as u64);
 }
 
 #[tokio::test]
@@ -119,7 +146,10 @@ async fn a_different_owner_generation_cannot_finalize_the_chunk() {
 
 #[tokio::test]
 async fn missing_drain_proof_retains_empty_and_nonempty_layouts_before_any_scan() {
-    for (purpose, payload) in [(ChunkType::S3, b"".as_slice()), (ChunkType::Wal, b"durable")] {
+    for (purpose, payload) in [
+        (ChunkType::S3Dedicated, b"".as_slice()),
+        (ChunkType::Wal, b"durable"),
+    ] {
         let test = TestFinalization::start(purpose).await;
         let expected_end = if payload.is_empty() {
             0
@@ -185,7 +215,7 @@ async fn a_changed_metadata_snapshot_cannot_commit_an_observed_seal_boundary() {
 
 #[tokio::test]
 async fn finalization_resumes_empty_deletion_after_a_completed_seal() {
-    let test = TestFinalization::start(ChunkType::S3).await;
+    let test = TestFinalization::start(ChunkType::S3Dedicated).await;
     test.harness
         .handler
         .seal_observed_chunk(&test.chunk, 0)

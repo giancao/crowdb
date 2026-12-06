@@ -8,11 +8,15 @@ use crate::{
 };
 
 /// Progress for one bounded catalog and physical-chunk maintenance pass.
-/// Root and WAL retention watermarks are unchanged.
+/// The pass asks the root catalog to retire old roots before it sweeps; the
+/// host's retention policy and pins decide how many leave. The WAL retention
+/// watermark is unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChunkCollectionReport {
     pub status: Result<(), CtError>,
     pub more: bool,
+    /// Roots the host retired when the pass asked, before its sweeps.
+    pub roots_retired: u64,
     pub candidates_examined: u64,
     pub reference_windows: u64,
     pub stages_examined: u64,
@@ -28,7 +32,7 @@ impl AsyncCrowdbtree {
     /// Continue one finite sweep on this Tree's paid backend lane. Busy or
     /// rejected admission is outer `Err`; accepted progress includes its status.
     /// # Errors
-    /// Returns admission, unsupported-backend, or malformed native result errors.
+    /// Returns admission, unsupported-page store, or malformed native result errors.
     pub async fn collect_chunk_storage(&self) -> Result<ChunkCollectionReport, CtError> {
         let future = {
             let mut raw = std::ptr::null_mut();
@@ -56,6 +60,7 @@ fn poll_collection(guard: &mut FutureGuard) -> Option<Result<ChunkCollectionRepo
     Some(Ok(ChunkCollectionReport {
         status: check(raw.terminal_status),
         more: raw.more != 0,
+        roots_retired: raw.roots_retired,
         candidates_examined: raw.candidates_examined,
         reference_windows: raw.reference_windows,
         stages_examined: raw.stages_examined,

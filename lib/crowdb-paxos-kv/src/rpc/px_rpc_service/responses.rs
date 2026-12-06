@@ -2,14 +2,14 @@
 // Licensed under the Apache License, Version 2.0.
 
 use super::{
-    Arc, Buffer, FBAcceptedResponse, FBAcceptedResponseArgs, FBAcceptedValue, FBFetchGapResponse,
-    FBFetchGapResponseArgs, FBHeartbeatResponse, FBHeartbeatResponseArgs, FBKvRetCode, FBMsgType,
-    FBPreVoteResponse, FBPreVoteResponseArgs, FBPromiseResponse, FBPromiseResponseArgs,
-    FBRequestVoteResponse, FBRequestVoteResponseArgs, FBSnapshotAbortResponse, FBSnapshotAbortResponseArgs,
-    FBSnapshotBeginResponse, FBSnapshotBeginResponseArgs, FBSnapshotFinishResponse,
-    FBSnapshotFinishResponseArgs, FBSnapshotReadResponse, FBSnapshotReadResponseArgs, FBStepDownResponse,
-    FBStepDownResponseArgs, FlatBufferBuilder, PxReplicaError, RpcServer, SnapshotRegistration,
-    SnapshotSessionError, SnapshotSessionId,
+    Arc, Buffer, FBAcceptedResponse, FBAcceptedResponseArgs, FBAcceptedValue, FBHeartbeatResponse,
+    FBHeartbeatResponseArgs, FBKvRetCode, FBMsgType, FBPreVoteResponse, FBPreVoteResponseArgs,
+    FBPromiseResponse, FBPromiseResponseArgs, FBRequestVoteResponse, FBRequestVoteResponseArgs,
+    FBSnapshotAbortResponse, FBSnapshotAbortResponseArgs, FBSnapshotBeginResponse,
+    FBSnapshotBeginResponseArgs, FBSnapshotFinishResponse, FBSnapshotFinishResponseArgs,
+    FBSnapshotReadResponse, FBSnapshotReadResponseArgs, FBStepDownResponse, FBStepDownResponseArgs,
+    FlatBufferBuilder, PxReplicaError, RpcServer, SnapshotRegistration, SnapshotSessionError,
+    SnapshotSessionId,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -212,10 +212,11 @@ pub(super) fn snapshot_error(error: &SnapshotSessionError) -> (FBKvRetCode, Stri
 pub(super) fn px_error_to_ret_code(e: &PxReplicaError) -> (FBKvRetCode, String) {
     match e {
         PxReplicaError::GroupNotFound(_) => (FBKvRetCode::NotFound, e.to_string()),
-        PxReplicaError::ShuttingDown => (FBKvRetCode::Unavailable, e.to_string()),
-        PxReplicaError::Transport(_) | PxReplicaError::Timeout(_) | PxReplicaError::Backpressure(_) => {
-            (FBKvRetCode::Unavailable, e.to_string())
-        }
+        PxReplicaError::ShuttingDown
+        | PxReplicaError::Transport(_)
+        | PxReplicaError::Timeout(_)
+        | PxReplicaError::Backpressure(_)
+        | PxReplicaError::Journal(_) => (FBKvRetCode::Unavailable, e.to_string()),
         PxReplicaError::Internal(_) => (FBKvRetCode::Internal, e.to_string()),
     }
 }
@@ -258,6 +259,7 @@ pub(super) fn build_error_response(
         term_stale: false,
         membership_epoch: 0,
         epoch_mismatch: false,
+        decided: false,
     };
     let resp = FBPromiseResponse::create(&mut builder, &args);
     builder.finish(resp, None);
@@ -293,6 +295,19 @@ pub(super) fn submit_fb_response(
 
 // ── Response builders ────────────────────────────────────────────
 
+/// Why a Prepare or Accept got neither a promise nor an accept, beside a
+/// ballot conflict.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Refusal {
+    None,
+    /// The request's term is behind the responder's.
+    TermStale,
+    /// The request is of another membership epoch.
+    EpochMismatch,
+    /// The responder has applied the slot.
+    Decided,
+}
+
 /// Build a `FBPromiseResponse` with a pre-existing `FBAcceptedValue`
 /// offset (for the `Promised` reply with `previously_accepted`).
 /// The caller must have already created the offset in `builder`.
@@ -312,9 +327,8 @@ pub(super) fn finish_promise_response(
     rejected_round: u64,
     rejected_leader_id: u64,
     term: u64,
-    term_stale: bool,
     membership_epoch: u64,
-    epoch_mismatch: bool,
+    refusal: Refusal,
 ) -> (Vec<u8>, usize) {
     let error_msg = error_msg.map(|m| builder.create_string(m));
     let args = FBPromiseResponseArgs {
@@ -331,9 +345,10 @@ pub(super) fn finish_promise_response(
         rejected_round,
         rejected_leader_id,
         term,
-        term_stale,
+        term_stale: refusal == Refusal::TermStale,
         membership_epoch,
-        epoch_mismatch,
+        epoch_mismatch: refusal == Refusal::EpochMismatch,
+        decided: refusal == Refusal::Decided,
     };
     let resp = FBPromiseResponse::create(&mut builder, &args);
     builder.finish(resp, None);
@@ -355,9 +370,8 @@ pub(super) fn build_promise_response(
     rejected_round: u64,
     rejected_leader_id: u64,
     term: u64,
-    term_stale: bool,
     membership_epoch: u64,
-    epoch_mismatch: bool,
+    refusal: Refusal,
 ) -> (Vec<u8>, usize) {
     let builder = FlatBufferBuilder::new();
     finish_promise_response(
@@ -375,9 +389,8 @@ pub(super) fn build_promise_response(
         rejected_round,
         rejected_leader_id,
         term,
-        term_stale,
         membership_epoch,
-        epoch_mismatch,
+        refusal,
     )
 }
 
@@ -395,9 +408,8 @@ pub(super) fn build_accepted_response(
     rejected_round: u64,
     rejected_leader_id: u64,
     term: u64,
-    term_stale: bool,
     membership_epoch: u64,
-    epoch_mismatch: bool,
+    refusal: Refusal,
 ) -> (Vec<u8>, usize) {
     let mut builder = FlatBufferBuilder::new();
     let error_msg = error_msg.map(|m| builder.create_string(m));
@@ -414,9 +426,10 @@ pub(super) fn build_accepted_response(
         rejected_round,
         rejected_leader_id,
         term,
-        term_stale,
+        term_stale: refusal == Refusal::TermStale,
         membership_epoch,
-        epoch_mismatch,
+        epoch_mismatch: refusal == Refusal::EpochMismatch,
+        decided: refusal == Refusal::Decided,
     };
     let resp = FBAcceptedResponse::create(&mut builder, &args);
     builder.finish(resp, None);
@@ -506,6 +519,7 @@ pub(super) fn build_heartbeat_response(
     contiguous_applied: u64,
     highest_seen_slot: u64,
     durable_snapshot_slot: u64,
+    retained_coverage: u64,
 ) -> (Vec<u8>, usize) {
     let mut builder = FlatBufferBuilder::new();
     let error_msg = error_msg.map(|m| builder.create_string(m));
@@ -523,6 +537,7 @@ pub(super) fn build_heartbeat_response(
         contiguous_applied,
         highest_seen_slot,
         durable_snapshot_slot,
+        retained_coverage,
     };
     let resp = FBHeartbeatResponse::create(&mut builder, &args);
     builder.finish(resp, None);
@@ -555,41 +570,6 @@ pub(super) fn build_step_down_response(
         current_leader_id,
     };
     let resp = FBStepDownResponse::create(&mut builder, &args);
-    builder.finish(resp, None);
-    builder.collapse()
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build_fetch_gap_response(
-    req_id: u64,
-    create_nano: u64,
-    ret_code: FBKvRetCode,
-    error_msg: Option<&str>,
-    version: u32,
-    group_id: u64,
-    slot: u64,
-    term: u64,
-    ballot_round: u64,
-    leader_id: u64,
-    payload: &[u8],
-) -> (Vec<u8>, usize) {
-    let mut builder = FlatBufferBuilder::new();
-    let error_msg = error_msg.map(|m| builder.create_string(m));
-    let payload_vec = builder.create_vector(payload);
-    let args = FBFetchGapResponseArgs {
-        id: req_id,
-        rpc_create_nano: create_nano,
-        ret_code,
-        error_msg,
-        version,
-        group_id,
-        slot,
-        term,
-        ballot_round,
-        leader_id,
-        payload: Some(payload_vec),
-    };
-    let resp = FBFetchGapResponse::create(&mut builder, &args);
     builder.finish(resp, None);
     builder.collapse()
 }

@@ -8,8 +8,8 @@ use crowdb_paxos_kv::cluster::group::ProposeResult;
 use crowdb_paxos_kv::cluster::group_election::LeaderElection;
 use crowdb_paxos_kv::cluster::local_replica::PxLocalReplicaRole;
 use crowdb_paxos_kv::common::config::{PaxosKvConfig, WalConfig};
-use crowdb_paxos_kv::kv::CrowdbTreeBackend;
-use crowdb_paxos_kv::paxos::roles::{PxBallot, PxLogEntry};
+use crowdb_paxos_kv::kv::CrowdbTreeStoreKind;
+use crowdb_paxos_kv::paxos::roles::{PxBallot, PxLogEntry, PxProposalNumber};
 use crowdb_paxos_kv::wal::record::WALRecord;
 use crowdb_paxos_kv::wal::replay::replay_group;
 use crowdb_paxos_kv::wal::{IoBackend, WalEngine};
@@ -34,8 +34,11 @@ fn encode_put_payload(key: &[u8], value: &[u8]) -> Vec<u8> {
     buf
 }
 
+/// The Tree is opened before the WAL is touched. A creation that fails there
+/// has recorded which replica this node is, and leaves no WAL directory: a
+/// later restore scan does not find a group it could not start.
 #[tokio::test]
-async fn incomplete_group_creation_retains_replica_identity_before_wal_is_discoverable() {
+async fn group_creation_that_fails_to_open_the_tree_keeps_its_identity_and_leaves_no_wal() {
     let temp = crowdb_test_harness::test_dirs::tempdir_in_test_data("startup-identity");
     let blocked_tree = temp.path().join("blocked-tree");
     std::fs::write(&blocked_tree, b"not a directory").unwrap();
@@ -52,16 +55,14 @@ async fn incomplete_group_creation_retains_replica_identity_before_wal_is_discov
         PxLocalReplicaRole::Leader,
         &config,
         Arc::new(IoBackend::detect()),
-        CrowdbTreeBackend::MemBlock,
+        CrowdbTreeStoreKind::Mem,
     )
     .await;
     assert!(result.is_err());
     let groups = crowdb_paxos_kv_server::recovery::restore::scan_local_groups(&config.wal_root)
         .await
         .unwrap();
-    assert!(groups
-        .iter()
-        .any(|group| group.store_id == 0 && group.group_id == 1));
+    assert!(groups.is_empty(), "the WAL was created before the Tree opened");
     let persisted = crowdb_paxos_kv::cluster::node_config::NodeConfigStore::new(&config.config_root)
         .load()
         .await
@@ -91,7 +92,7 @@ async fn restore_rejects_corrupt_node_config_instead_of_using_cli_replica() {
         PxLocalReplicaRole::Follower,
         &config,
         backend,
-        CrowdbTreeBackend::MemBlock,
+        CrowdbTreeStoreKind::Mem,
     )
     .await
     .unwrap();
@@ -105,7 +106,6 @@ async fn restore_rejects_corrupt_node_config_instead_of_using_cli_replica() {
             store_id: 0,
             group_id: 1,
         }],
-        99,
         &registry,
     )
     .await
@@ -134,7 +134,7 @@ async fn startup_passes_wal_segment_tuning_to_the_group_writer() {
         PxLocalReplicaRole::Follower,
         &config,
         Arc::new(IoBackend::detect()),
-        CrowdbTreeBackend::MemBlock,
+        CrowdbTreeStoreKind::Mem,
     )
     .await
     .unwrap();
@@ -231,7 +231,7 @@ async fn create_group_with_wal_restores_and_resumes_at_next_slot() {
         PxLocalReplicaRole::Leader,
         &config,
         backend.clone(),
-        CrowdbTreeBackend::MemBlock,
+        CrowdbTreeStoreKind::Mem,
     )
     .await
     .unwrap();
@@ -240,15 +240,20 @@ async fn create_group_with_wal_restores_and_resumes_at_next_slot() {
     assert_eq!(replica.current_term(), 5);
     assert_eq!(replica.voted_for(), Some(99));
     assert_eq!(replica.accepted_at(2).await, Some(accepted_entry.clone()));
-    assert_eq!(replica.promised_at(1).await, Some(PxBallot::new(2, replica_id)));
+    assert_eq!(
+        replica.promised_at(1).await,
+        Some(PxProposalNumber::new(2, PxBallot::new(2, replica_id)))
+    );
+    // Accepted is not chosen: the restore applies nothing. Alone in its
+    // group, the replica is elected and its recovery decides both slots.
+    assert!(replica.learner.engine_get(b"restore-key").await.is_none());
+    assert!(!group.leader_read_ready());
+    group.elect_and_recover_for_tests().await;
     assert_eq!(
         replica.learner.engine_get(b"restore-key").await.map(|(_, v)| v),
         Some(b"restore-value".to_vec()),
-        "WAL replay applies accepted slot 2 to the learner"
+        "recovery applies accepted slot 2"
     );
-
-    replica.become_leader();
-    group.stamp_proposing_term(replica.current_term());
 
     let result = group
         .propose(encode_put_payload(b"new-key", b"new-value"), Some(55), Some(1))
@@ -296,7 +301,7 @@ async fn create_group_with_wal_crowdb_tree_block_backend_persists_across_restart
         PxLocalReplicaRole::Leader,
         &config,
         backend.clone(),
-        CrowdbTreeBackend::Block,
+        CrowdbTreeStoreKind::Disk,
     )
     .await
     .unwrap();
@@ -333,7 +338,7 @@ async fn create_group_with_wal_crowdb_tree_block_backend_persists_across_restart
         .unwrap()
         .handle();
     let close = tree.close_result().unwrap();
-    let release = tree.backend_release_service().unwrap();
+    let release = tree.page_store_release_service().unwrap();
     drop(tree);
     drop(group);
     close.wait().await.unwrap();
@@ -346,10 +351,13 @@ async fn create_group_with_wal_crowdb_tree_block_backend_persists_across_restart
         PxLocalReplicaRole::Leader,
         &config,
         backend.clone(),
-        CrowdbTreeBackend::Block,
+        CrowdbTreeStoreKind::Disk,
     )
     .await
     .unwrap();
+    // The value was not checkpointed: it is in the journal, and reaches the
+    // Tree again through the restarted leader's recovery.
+    restarted.elect_and_recover_for_tests().await;
 
     assert_eq!(
         restarted

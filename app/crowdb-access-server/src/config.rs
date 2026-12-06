@@ -5,6 +5,7 @@
 
 use std::path::Path;
 
+use crowdb_access_iceberg::file::{FILE_GRANT_TTL_MS, MIN_FILE_GRANT_TTL_MS};
 use crowdb_chunk_client::{ChunkReadPolicy, SmallWritePolicy};
 use crowdb_common::config::{load_from_file, BaseConfig};
 use serde::{Deserialize, Serialize};
@@ -126,9 +127,9 @@ pub struct SmallWriteConfig {
 
 impl Default for SmallWriteConfig {
     fn default() -> Self {
-        let policy = SmallWritePolicy::new(crowdb_protocol::chunkdb::rpc::ChunkType::S3);
+        let policy = SmallWritePolicy::new(crowdb_protocol::chunkdb::rpc::ChunkType::S3Shared);
         Self {
-            threshold_ratio: 0.9,
+            threshold_ratio: crowdb_chunk_client::config::DEFAULT_OBJECT_THRESHOLD_RATIO,
             disk_block_bytes: 1024 * 1024,
             conversion_enabled: policy.conversion_enabled,
             mirror_copies: None,
@@ -147,23 +148,12 @@ impl Default for SmallWriteConfig {
 
 impl SmallWriteConfig {
     #[must_use]
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_precision_loss
-    )]
-    pub fn threshold_exclusive(&self) -> usize {
-        let data_shards = if self.conversion_enabled { self.ec_data } else { 1 };
-        (self.threshold_ratio * data_shards.saturating_mul(self.disk_block_bytes) as f64).ceil() as usize
-    }
-
-    #[must_use]
     pub fn policy(&self) -> SmallWritePolicy {
         SmallWritePolicy {
             conversion_enabled: self.conversion_enabled,
-            mirror_copies: self
-                .mirror_copies
-                .unwrap_or(SmallWritePolicy::new(crowdb_protocol::chunkdb::rpc::ChunkType::S3).mirror_copies),
+            mirror_copies: self.mirror_copies.unwrap_or(
+                SmallWritePolicy::new(crowdb_protocol::chunkdb::rpc::ChunkType::S3Shared).mirror_copies,
+            ),
             conversion_data_num: self.ec_data,
             conversion_code_num: self.ec_code,
             memory_budget: self.memory_budget_bytes,
@@ -173,7 +163,7 @@ impl SmallWriteConfig {
             max_batch_bytes: self.max_batch_bytes,
             chunk_capacity: self.chunk_capacity_bytes,
             small_strip_prefetch_count: self.small_strip_prefetch_count,
-            ..SmallWritePolicy::new(crowdb_protocol::chunkdb::rpc::ChunkType::S3)
+            ..SmallWritePolicy::new(crowdb_protocol::chunkdb::rpc::ChunkType::S3Shared)
         }
     }
 }
@@ -187,7 +177,6 @@ pub struct S3Config {
     pub tenant: Option<String>,
     pub region: Option<String>,
     pub trusted_network: Option<bool>,
-    pub small_object_limit: Option<usize>,
     pub list_scan_items: Option<usize>,
     pub list_scan_bytes: Option<usize>,
     pub continuation_ttl_seconds: Option<u64>,
@@ -222,6 +211,8 @@ pub struct IcebergConfig {
     pub large_held_buffers: Option<usize>,
     pub large_chunk_preparation_depth: Option<usize>,
     pub large_mirror_copies: Option<u32>,
+    /// Lifetime of a delegated table file grant; thirty minutes when absent.
+    pub file_grant_ttl_ms: Option<u64>,
     pub gc: IcebergGcConfig,
 }
 
@@ -230,6 +221,8 @@ pub struct IcebergConfig {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct DatasetConfig {
+    pub large_mirror_copies: Option<u32>,
+    pub max_chunk_size: Option<u64>,
     /// Delay before reclaiming marked Datasets and Snapshots.
     pub reclaim_grace_seconds: u64,
     pub listen: Option<String>,
@@ -241,6 +234,8 @@ pub struct DatasetConfig {
 impl Default for DatasetConfig {
     fn default() -> Self {
         Self {
+            large_mirror_copies: None,
+            max_chunk_size: None,
             reclaim_grace_seconds: 20 * 60,
             listen: None,
             max_in_flight: 8,
@@ -252,9 +247,33 @@ impl Default for DatasetConfig {
 
 impl AccessConfig {
     #[must_use]
+    pub fn dataset_large_write(&self) -> crowdb_chunk_client::LargeWritePolicy {
+        let mut large = crowdb_access_dataset::ChunkPayloadStorage::large_policy(
+            self.small_write.ec_data,
+            self.small_write.ec_code,
+            self.small_write.disk_block_bytes,
+        );
+        let layout = std::sync::Arc::make_mut(&mut large.client);
+        layout.large_mirror_copies = self
+            .dataset
+            .large_mirror_copies
+            .or_else(|| matches!(self.deployment.mode, DeploymentMode::Local).then_some(2));
+        if let Some(limit) = self.dataset.max_chunk_size {
+            layout.max_chunk_size = limit;
+        }
+        large
+    }
+
+    #[must_use]
     pub fn dataset_small_write(&self) -> SmallWritePolicy {
         let accepted = self.small_write.policy();
-        let mut policy = SmallWritePolicy::new(crowdb_protocol::chunkdb::rpc::ChunkType::Dataset);
+        let mut policy = SmallWritePolicy::new(crowdb_protocol::chunkdb::rpc::ChunkType::DatasetShared);
+        policy.object_limit = self
+            .dataset_large_write()
+            .object_write_threshold(self.small_write.threshold_ratio)
+            .saturating_sub(1)
+            .max(1);
+        policy.max_batch_bytes = policy.max_batch_bytes.max(policy.object_limit);
         policy.mirror_copies = accepted.mirror_copies;
         policy.conversion_enabled = accepted.conversion_enabled;
         policy.conversion_data_num = accepted.conversion_data_num;
@@ -270,6 +289,32 @@ impl AccessConfig {
     #[must_use]
     pub fn iceberg_small_write(&self) -> &SmallWriteConfig {
         self.iceberg.small_write.as_ref().unwrap_or(&self.small_write)
+    }
+
+    /// Resolves the active `FileIO` allocation layout including protocol-specific overrides.
+    /// # Errors
+    /// Returns invalid allocation geometry or limits from the chunk writer.
+    pub fn iceberg_large_write(&self) -> Result<crowdb_chunk_client::LargeWritePolicy, String> {
+        let small = self.iceberg_small_write();
+        crowdb_access_iceberg::storage::IcebergLargeWriteSettings {
+            ec_data: self.iceberg.ec_data.unwrap_or(small.ec_data),
+            ec_code: self.iceberg.ec_code.unwrap_or(small.ec_code),
+            disk_block_bytes: small.disk_block_bytes,
+            mirror_copies: self.iceberg.large_mirror_copies,
+            max_chunk_size: self.iceberg.max_chunk_size,
+            memory_budget_bytes: self.iceberg.large_memory_budget_bytes,
+            prefetch_strips_per_chunk: self.iceberg.large_prefetch_strips_per_chunk,
+            prefetch_max_strips_per_batch: self.iceberg.large_prefetch_max_strips_per_batch,
+            parallel_strip_writes: self.iceberg.large_parallel_strip_writes,
+            held_buffers: self.iceberg.large_held_buffers,
+            chunk_preparation_depth: self.iceberg.large_chunk_preparation_depth,
+        }
+        .policy()
+    }
+
+    #[must_use]
+    pub fn iceberg_file_grant_ttl_ms(&self) -> u64 {
+        self.iceberg.file_grant_ttl_ms.unwrap_or(FILE_GRANT_TTL_MS)
     }
 }
 
@@ -328,7 +373,20 @@ impl BaseConfig for AccessConfig {
         if self.iceberg.native_budget_bytes == Some(0) {
             return Err("Iceberg native budget must be nonzero".into());
         }
+        if self
+            .iceberg
+            .file_grant_ttl_ms
+            .is_some_and(|ttl| !(MIN_FILE_GRANT_TTL_MS..=FILE_GRANT_TTL_MS).contains(&ttl))
+        {
+            return Err(format!(
+                "iceberg.file_grant_ttl_ms must be between {MIN_FILE_GRANT_TTL_MS} and {FILE_GRANT_TTL_MS}"
+            ));
+        }
         self.validate_dataset()?;
+        self.dataset_large_write()
+            .client
+            .validate()
+            .map_err(|error| error.to_string())?;
         if self.iceberg.ec_data == Some(0)
             || self.iceberg.ec_code == Some(0)
             || self.iceberg.max_chunk_size == Some(0)
@@ -356,6 +414,8 @@ impl BaseConfig for AccessConfig {
                 }
                 if self.s3_small_write().policy().mirror_copies < 2
                     || self.iceberg_small_write().policy().mirror_copies < 2
+                    || self.dataset_small_write().mirror_copies < 2
+                    || self.dataset.large_mirror_copies == Some(1)
                     || self.s3.large_mirror_copies == Some(1)
                     || self.iceberg.large_mirror_copies == Some(1)
                 {
@@ -376,15 +436,15 @@ impl BaseConfig for AccessConfig {
                         );
                     }
                 }
-                if !matches!(self.s3.large_mirror_copies, Some(1 | 2))
+                if !matches!(self.dataset.large_mirror_copies, None | Some(1 | 2))
+                    || !matches!(self.s3.large_mirror_copies, Some(1 | 2))
                     || !matches!(self.iceberg.large_mirror_copies, Some(1 | 2))
                 {
                     return Err("local requires one or two-copy large mirror strips".into());
                 }
             }
         }
-        if self.s3.small_object_limit == Some(0)
-            || self.s3.list_scan_items == Some(0)
+        if self.s3.list_scan_items == Some(0)
             || self.s3.list_scan_bytes == Some(0)
             || self.s3.continuation_ttl_seconds == Some(0)
         {
@@ -446,7 +506,6 @@ impl AccessConfig {
                 || !config.disk_block_bytes.is_power_of_two()
                 || config.ec_data == 0
                 || config.ec_data > 32
-                || config.threshold_exclusive() > config.policy().object_limit
             {
                 return Err("small_write strip capacity or threshold is invalid".into());
             }

@@ -35,9 +35,8 @@ pub(crate) async fn http_list_stores(
             config.group(0, 0).is_some(),
         )
     };
-    if !state.managed_mode
-        && !initialized
-        && (!has_servers || !cluster_initialized(&state).await)
+    if !initialized
+        && (!has_servers || !cluster_initialized(&state))
         && state
             .monitor_cache
             .snapshot()
@@ -145,7 +144,7 @@ pub(crate) async fn http_add_store(
     State(state): State<AppState>,
     Json(body): Json<CreateStoreBody>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<ErrorBody>)> {
-    if body.store_id != 0 && !cluster_initialized(&state).await {
+    if body.store_id != 0 && !cluster_initialized(&state) {
         return Err((
             StatusCode::CONFLICT,
             Json(ErrorBody {

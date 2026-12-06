@@ -62,6 +62,7 @@ async fn prevote_does_not_bump_term() {
             candidate_id: 2,
             accepted_log_tip_slot: 0,
             accepted_log_tip_term: 0,
+            membership_epoch: 0,
         },
         1,
     )
@@ -144,6 +145,7 @@ async fn request_vote_rejects_candidate_missing_higher_accepted_log_tip() {
             candidate_id: 9,
             accepted_log_tip_slot: 0,
             accepted_log_tip_term: 0,
+            membership_epoch: 0,
         },
         1,
     )
@@ -181,6 +183,7 @@ async fn request_vote_grants_candidate_with_matching_accepted_log_tip_even_if_le
             candidate_id: 10,
             accepted_log_tip_slot: 11,
             accepted_log_tip_term: 6,
+            membership_epoch: 0,
         },
         1,
     )

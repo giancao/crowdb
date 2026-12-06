@@ -21,7 +21,7 @@ use bytes::Bytes;
 use crowdb_paxos_kv::common::config::WalConfig;
 use crowdb_paxos_kv::paxos::roles::{PxBallot, PxLogEntry};
 use crowdb_paxos_kv::wal::record::WALRecord;
-use crowdb_paxos_kv::wal::{IoBackend, WalEngine, WalRecordFormat};
+use crowdb_paxos_kv::wal::{IoBackend, WalEngine};
 
 const GROUP: u64 = 1;
 
@@ -45,8 +45,7 @@ fn accepted_write(slot: u64, term: u64, key: &[u8], value: &[u8]) -> PxLogEntry 
 
 async fn create_file_wal(wal_dir: std::path::PathBuf) -> Arc<WalEngine> {
     let backend = Arc::new(IoBackend::File);
-    let mut config = WalConfig::with_root(wal_dir);
-    config.wal_record_format = WalRecordFormat::Binary;
+    let config = WalConfig::with_root(wal_dir);
     WalEngine::create(backend, config, GROUP)
         .await
         .expect("create file-backed wal")
@@ -116,7 +115,7 @@ async fn append_returns_valid_slot_location() {
         .expect("append");
 
     assert_eq!(loc.disk_idx, 0, "single-disk WAL → disk 0");
-    assert!(loc.file_offset > 0, "offset past segment header");
+    assert_eq!(loc.file_offset, 0, "the first record starts the segment");
 }
 
 #[tokio::test]
@@ -243,7 +242,7 @@ async fn append_promised_record_succeeds() {
 
     let record = WALRecord::from_promised(GROUP, 1, 1, PxBallot::new(1, 1));
     let loc = wal.append(&record).await.expect("append promised");
-    assert!(loc.file_offset > 0);
+    assert_eq!(loc.file_offset, 0);
 }
 
 #[tokio::test]

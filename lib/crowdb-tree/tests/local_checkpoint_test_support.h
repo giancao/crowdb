@@ -3,8 +3,8 @@
 #pragma once
 
 #include "captured_write_test_support.h"
-#include "crowdb-tree/backend/block_page_store.h"
 #include "crowdb-tree/crowdb-tree.h"
+#include "crowdb-tree/page_store/page_disk_store.h"
 #include "snapshot/local_checkpoint.h"
 
 #include <atomic>
@@ -13,6 +13,10 @@
 
 namespace crowdb::tree::test_write
 {
+// Keeps the newest root alone; the root a commit retires stays pinned until
+// the following commit, like the root of the commit record it overwrites.
+inline constexpr RootRetentionPolicy kLatestRootOnly{.min_retained_roots = 1, .root_retention_duration_ms = 0};
+
 class TestCheckpointStore final : public AsyncPageStore
 {
   public:
@@ -37,7 +41,7 @@ class TestCheckpointStore final : public AsyncPageStore
         if (defer_read && defer_read(at, out, size, callback)) {
             return 0;
         }
-        auto *block = dynamic_cast<BlockPageStore *>(device.get());
+        auto *block = dynamic_cast<PageDiskStore *>(device.get());
         callback.complete(block != nullptr ? block->read_at(at, static_cast<uint8_t *>(out), size, callback.allocations)
                                            : device->read_at(at, static_cast<uint8_t *>(out), size));
         return 0;
@@ -48,7 +52,7 @@ class TestCheckpointStore final : public AsyncPageStore
         EXPECT_EQ(reinterpret_cast<uintptr_t>(data) % 4096, 0U);
         EXPECT_EQ(at % 4096, 0U);
         EXPECT_EQ(size % 4096, 0U);
-        return submit(at < 8192 ? "anchor" : "metadata",
+        return submit(at < 8192 ? "commit" : "metadata",
                       {.address = at, .input = static_cast<const uint8_t *>(data), .bytes = size}, std::move(callback));
     }
 
@@ -127,7 +131,7 @@ class TestCheckpointStore final : public AsyncPageStore
     {
         auto status = Status::io_error();
         if (!work.fail) {
-            auto *block = dynamic_cast<BlockPageStore *>(device.get());
+            auto *block = dynamic_cast<PageDiskStore *>(device.get());
             if (block != nullptr) {
                 status = work.barrier ? block->sync(callback.allocations)
                                       : block->write_at(work.address, work.input, work.bytes, callback.allocations);
@@ -150,11 +154,12 @@ struct TestCheckpoint
     std::shared_ptr<LocalCheckpointRegistry>  registry;
     std::shared_ptr<LocalCheckpointOperation> operation;
 
-    TestCheckpoint()
+    explicit TestCheckpoint(RootRetentionPolicy retention = {})
     {
         store->device = source.store->device;
-        EXPECT_TRUE(
-            LocalCheckpointRegistry::create(source.ledger, source.credits.credits.reservation(), {}, &registry).ok());
+        EXPECT_TRUE(LocalCheckpointRegistry::create(source.ledger, source.credits.credits.reservation(), retention, {},
+                                                    {}, &registry)
+                        .ok());
     }
 
     std::shared_ptr<const CapturedDurablePages> materialize(std::string value = "v", uint64_t coverage = 10)

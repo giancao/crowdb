@@ -136,7 +136,7 @@ async fn admission_rejects_the_offending_frame_before_handoff() {
 }
 
 #[tokio::test]
-async fn failed_or_non_data_terminal_frames_do_not_flush_the_pending_tail() {
+async fn failed_body_or_data_after_trailers_does_not_flush_the_pending_tail() {
     for trailers in [false, true] {
         let mut frames = TestFrames::new(vec![Bytes::from_static(b"tail")]);
         frames.frames.push_back(if trailers {
@@ -144,6 +144,11 @@ async fn failed_or_non_data_terminal_frames_do_not_flush_the_pending_tail() {
         } else {
             Err(std::io::Error::other("injected terminal failure"))
         });
+        if trailers {
+            frames
+                .frames
+                .push_back(Ok(Frame::data(Bytes::from_static(b"late"))));
+        }
         let mut body = UploadBody::new(frames, &HeaderMap::new(), None, 100).unwrap();
         let mut writer = TestWriter::default();
         assert_eq!(
@@ -179,7 +184,7 @@ async fn a_late_body_error_preserves_the_full_feed_without_flushing_its_short_ta
 async fn length_digest_and_crc_failures_keep_the_existing_error_contracts() {
     for (declared, expected) in [
         (Some(2), FileS3ErrorCode::InvalidRequest),
-        (Some(4), FileS3ErrorCode::EntityTooLarge),
+        (Some(4), FileS3ErrorCode::InvalidRequest),
     ] {
         let mut body = body(vec![Bytes::from_static(b"abc")], declared);
         let mut writer = TestWriter::default();

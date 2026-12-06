@@ -130,6 +130,8 @@ impl DatasetHttpService {
             index: 0,
             part: 0,
             upload: None,
+            part_stream: None,
+            frame_data: Bytes::new(),
             pending: Some(prefix),
             metadata: Some(encoded),
             finished: false,
@@ -218,6 +220,8 @@ struct BatchState {
     index: usize,
     part: u32,
     upload: Option<UploadReadDescriptor>,
+    part_stream: Option<crowdb_access_dataset::VerifiedUploadPart>,
+    frame_data: Bytes,
     pending: Option<Bytes>,
     metadata: Option<Bytes>,
     finished: bool,
@@ -278,16 +282,31 @@ impl BatchState {
                     }
                     self.upload = Some(descriptor);
                 }
-                let descriptor = self.upload.as_ref().ok_or_else(ApiError::integrity)?;
-                if self.part >= descriptor.part_count() {
-                    return self.end_field();
-                }
-                let (bytes, digest) = descriptor.read_part_verified(self.part).await?;
-                self.part += 1;
-                self.data_frame(bytes, digest)
+                self.next_chunk_frame().await
             }
             FieldLocator::Tombstone => Err(ApiError::integrity()),
         }
+    }
+    async fn next_chunk_frame(&mut self) -> Result<Bytes, ApiError> {
+        use md5::{Digest, Md5};
+        while self.frame_data.is_empty() {
+            if self.part_stream.is_none() {
+                let descriptor = self.upload.as_ref().ok_or_else(ApiError::integrity)?;
+                if self.part == descriptor.part_count() {
+                    return self.end_field();
+                }
+                self.part_stream = Some(descriptor.read_part_stream(self.part).await?);
+                self.part += 1;
+            }
+            let stream = self.part_stream.as_mut().ok_or_else(ApiError::integrity)?;
+            match stream.next().await? {
+                Some(payload) => self.frame_data = payload.into_bytes(),
+                None => self.part_stream = None,
+            }
+        }
+        let bytes = self.frame_data.split_to(self.frame_data.len().min(4 << 20));
+        let digest = Md5::digest(&bytes).into();
+        self.data_frame(bytes, digest)
     }
     fn data_frame(&mut self, bytes: Bytes, digest: [u8; 16]) -> Result<Bytes, ApiError> {
         let length = u32::try_from(16 + bytes.len()).map_err(|_| ApiError::too_large())?;

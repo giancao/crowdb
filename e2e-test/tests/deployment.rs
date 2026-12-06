@@ -8,7 +8,6 @@ mod balance;
 mod bootstrap;
 mod clients;
 mod failures;
-mod hardware_bootstrap;
 mod kv_bootstrap;
 mod listeners;
 mod storage;

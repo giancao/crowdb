@@ -15,7 +15,7 @@ use crowdb_access_s3::metadata::TenantId;
 use crowdb_access_s3::storage::{S3LargeWriteSettings, S3WriteSettings};
 use crowdb_chunk_client::SmallWritePolicy;
 use crowdb_protocol::chunkdb::rpc::ChunkType;
-use crowdb_protocol::frame::{MAX_FRAME_BYTES, MAX_FRAME_V2_PAYLOAD_BYTES};
+use crowdb_protocol::frame::{MAX_FRAME_BYTES, MAX_FRAME_PAYLOAD_BYTES};
 use crowdb_sdk_native::s3::{
     GetOptions, ObjectMetadata, PutObjectInfo, PutOptions, S3Client, S3ClientConfig, S3WritePolicy,
 };
@@ -50,7 +50,8 @@ impl TestNativeS3 {
                 conversion_enabled: false,
                 memory_budget: 64 << 20,
                 max_pipelines: 4,
-                ..SmallWritePolicy::new(ChunkType::S3)
+                writer_lease: Duration::from_secs(20),
+                ..SmallWritePolicy::new(ChunkType::S3Shared)
             },
             threshold_ratio: 0.5,
             disk_block_bytes: 1 << 20,
@@ -77,7 +78,7 @@ impl TestNativeS3 {
         let runtime = ClientRuntime::connect(config).await.unwrap();
         let mut config = S3ClientConfig::from(TenantId::new(tenant.to_vec()).unwrap());
         config.write_policy = Some(S3WritePolicy {
-            small_object_limit: policies.small_threshold,
+            threshold_ratio: policies.threshold_ratio,
             large_write: policies.large,
         });
         let client = S3Client::new(runtime.clone(), config).unwrap();
@@ -119,13 +120,13 @@ impl TestNativeS3 {
             )
             .await
             .unwrap();
-        let full = 16 * MAX_FRAME_V2_PAYLOAD_BYTES;
+        let full = 16 * MAX_FRAME_PAYLOAD_BYTES;
         for start in (0..length).step_by(full) {
             let count = (length - start).min(full);
             let frozen = self
                 .runtime
                 .allocate_producer(
-                    u32::try_from(count.div_ceil(MAX_FRAME_V2_PAYLOAD_BYTES) * MAX_FRAME_BYTES).unwrap(),
+                    u32::try_from(count.div_ceil(MAX_FRAME_PAYLOAD_BYTES) * MAX_FRAME_BYTES).unwrap(),
                 )
                 .unwrap()
                 .initialize_framed(count, 0, |offset, bytes| {

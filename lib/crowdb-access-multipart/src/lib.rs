@@ -12,6 +12,9 @@ use std::fmt::Write as _;
 use crowdb_protocol::chunkdb::rpc::Location;
 use md5::{Digest, Md5};
 
+/// Maximum payload of an S3 `UploadPart` request.
+pub const MAX_PART_BYTES: u64 = 5 << 30;
+
 mod state;
 
 pub use state::{

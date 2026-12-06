@@ -132,13 +132,7 @@ pub async fn run_node_with_inputs(
     let web = web_service(&profile, config.bind.port())?;
     processes.start(&web, &BTreeMap::new()).await?;
     recovery::publish_local(&root, &config.discovery.addresses)?;
-    let web_port = profile
-        .public_endpoints
-        .iter()
-        .find(|endpoint| endpoint.id == "web")
-        .ok_or("web public endpoint is absent from node profile")?
-        .port;
-    let endpoint_recovery = recovery::start(root.clone(), config.bind.port(), web_port);
+    let endpoint_recovery = recovery::start(root.clone(), config.bind.port(), web_port(&profile)?);
     kv::resume(&profile, &mut processes).await?;
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let discovery_root = root.clone();
@@ -191,7 +185,8 @@ pub async fn run_node_with_inputs(
                     storage_health.tick(&root).await;
                     setup.tick(&profile).await?;
                     health.tick(&profile, &web, &mut processes).await?;
-                }
+                },
+                () = setup.pass_ended() => after_pass(&profile, &mut setup, &mut health, &mut processes).await?,
             }
         }
         Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
@@ -210,6 +205,30 @@ pub async fn run_node_with_inputs(
     stop_services(&profile, &mut processes).await?;
     std::fs::remove_file(socket)?;
     result
+}
+
+/// A setup pass that ended is acted on at once. What it published is started
+/// before the next pass looks for it, and that pass starts without waiting
+/// for the periodic tick.
+async fn after_pass(
+    profile: &DeploymentProfile,
+    setup: &mut setup::NodeSetup,
+    health: &mut health::NodeHealth,
+    processes: &mut ProcessManager,
+) -> Result<()> {
+    if setup.advanced() {
+        health.start_published(profile, processes).await?;
+    }
+    setup.tick(profile).await
+}
+
+fn web_port(profile: &DeploymentProfile) -> Result<u16> {
+    Ok(profile
+        .public_endpoints
+        .iter()
+        .find(|endpoint| endpoint.id == "web")
+        .ok_or("web public endpoint is absent from node profile")?
+        .port)
 }
 
 fn validate_retained_startup(profile: &DeploymentProfile) -> Result<()> {
@@ -314,23 +333,37 @@ fn web_service(profile: &DeploymentProfile, monitor_port: u16) -> Result<Service
         .find(|endpoint| endpoint.id == "web")
         .map(|endpoint| endpoint.port)
         .ok_or("web public endpoint is absent from node profile")?;
-    web.args = vec![
-        "--bind".into(),
-        "0.0.0.0".into(),
-        "--port".into(),
-        web_port.to_string(),
-        "--runtime-dir".into(),
-        root.join("console").to_string_lossy().into_owned(),
-        "--node-monitor".into(),
-        format!("http://127.0.0.1:{}", monitor_port),
-        "--skip-startup-restore".into(),
-        "--ui-root".into(),
+    let mut server = toml::Table::new();
+    server.insert("bind".into(), "0.0.0.0".into());
+    server.insert("port".into(), i64::from(web_port).into());
+    server.insert(
+        "runtime_dir".into(),
+        root.join("console").to_string_lossy().into_owned().into(),
+    );
+    server.insert(
+        "node_monitor".into(),
+        format!("http://127.0.0.1:{monitor_port}").into(),
+    );
+    server.insert(
+        "ui_root".into(),
         profile
             .paths
             .install_root
             .join("ui")
             .to_string_lossy()
-            .into_owned(),
+            .into_owned()
+            .into(),
+    );
+    let mut generated = toml::Table::new();
+    generated.insert("server".into(), toml::Value::Table(server));
+    let composed = services::compose_generated(profile, "web", &toml::to_string(&generated)?)?;
+    // Written again at every start, beside the generated KV file.
+    std::fs::create_dir_all(&profile.paths.run_root)?;
+    let config = profile.paths.run_root.join("web.toml");
+    durable::write_bytes(&config, composed.as_bytes())?;
+    web.args = vec![
+        "--config".into(),
+        config.to_string_lossy().into_owned(),
         "--log-dir".into(),
         profile.paths.log_root.join("web").to_string_lossy().into_owned(),
     ];

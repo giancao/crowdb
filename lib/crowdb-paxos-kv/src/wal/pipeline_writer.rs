@@ -4,9 +4,8 @@
 //! Per-pipeline dedicated writer task (W3).
 //!
 //! Each pipeline has one long-running async task that owns the active
-//! `WalSegment` exclusively. Append callers use one command queue. Strict
-//! appends carry an encoded record and an ack. Early-ack Accepted records
-//! are encoded by the writer and do not carry a waiter. The writer drains
+//! `WalSegment` exclusively. Append callers use one command queue: each
+//! append carries an encoded record and an ack. The writer drains
 //! queued records in a batch, writes them to the segment in one `pwrite`,
 //! issues a single `fdatasync`, then resolves every pending ack.
 //!
@@ -21,67 +20,69 @@
 //!
 //! ## Durability contract
 //!
-//! An ack resolves `Ok` only after the covering `fdatasync` succeeds. On
-//! failure the writer marks the WAL failed, fails all batched acks, drains
-//! and fails remaining queued records, then exits.
+//! An ack resolves `Ok` only after the covering `fdatasync` succeeds. A
+//! batch whose write or flush fails is written again in a new segment, up
+//! to [`WRITE_RETRIES`] times: the segment it failed in is sealed at what it
+//! held before the batch and takes no more, so a transient error of the
+//! system does not fail the write at once. When the retries are spent the
+//! writer marks the WAL failed, fails all batched acks, drains and fails
+//! remaining queued records, then exits.
+//!
+//! ## Segment metadata
+//!
+//! The writer also owns its disk's segment metadata file: it appends a
+//! sealed entry when it seals a segment, and applies GC's removals. Nothing
+//! else writes that file, so it needs no lock.
 
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use arc_swap::ArcSwapOption;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{timeout, Instant};
-use tracing::{debug, error, trace};
+use tracing::{debug, error, trace, warn};
 
 use crate::metrics::{Bandwidth, LatencySummary};
 use crate::paxos::roles::SlotIndex;
 use crate::paxos::PxGroupId;
 
 use super::index::{SegmentMeta, ShardedSegmentIndex, SlotLocation};
-use super::record::{RecordFrame, WALRecord, WalRecordFormat};
+use super::record::{write_time_debug_ms, RecordFrame, SegmentEpoch, WALRecord};
+use super::scan::ActiveTail;
 use super::segment::WalSegment;
+use super::segment_meta::{SealedEntry, SegmentMetaWriter};
 use super::IoBackend;
 
-/// Encoded record ready for the writer. Binary records use a zero-copy frame
-/// that retains the original payload owners; text-line records keep the formatted
-/// line as bytes.
-pub(crate) enum EncodedRecord {
-    Binary(RecordFrame),
-    TextLine(Vec<u8>),
-}
+/// Encoded record ready for the writer: a zero-copy frame that retains the
+/// original payload owners.
+pub(crate) struct EncodedRecord(RecordFrame);
 
 impl EncodedRecord {
-    pub fn encode(record: &WALRecord, format: WalRecordFormat) -> Self {
-        match format {
-            WalRecordFormat::Binary => Self::Binary(record.encode_frame()),
-            WalRecordFormat::TextLine => Self::TextLine(record.encode_text_line().into_bytes()),
-            WalRecordFormat::Auto => unreachable!("Auto must be resolved at pipeline creation"),
-        }
+    pub fn encode(record: &WALRecord) -> Self {
+        Self(record.encode_frame())
     }
 
     /// Total on-disk byte length.
     #[must_use]
     pub fn total_len(&self) -> usize {
-        match self {
-            Self::Binary(frame) => frame.total_len(),
-            Self::TextLine(bytes) => bytes.len(),
-        }
+        self.0.total_len()
     }
 
     fn io_slice_count(&self) -> usize {
-        match self {
-            Self::Binary(frame) => frame.io_slice_count(),
-            Self::TextLine(_) => 1,
-        }
+        self.0.io_slice_count()
+    }
+
+    /// Bind the record to the segment and offset it is about to be written
+    /// at, at the writer's time.
+    fn place(&mut self, epoch: SegmentEpoch, offset: u64, write_time_debug_ms: u64) {
+        self.0.place(epoch, offset, write_time_debug_ms);
     }
 
     /// Append this record's slices to `slices` for a vectored write.
     pub fn append_io_slices<'a>(&'a self, slices: &mut Vec<std::io::IoSlice<'a>>) {
-        match self {
-            Self::Binary(frame) => frame.append_io_slices(slices),
-            Self::TextLine(bytes) => slices.push(std::io::IoSlice::new(bytes)),
-        }
+        self.0.append_io_slices(slices);
     }
 }
 
@@ -92,47 +93,9 @@ pub(crate) struct PendingWrite {
     /// Slot index for index update (0 = metadata record, not indexed).
     pub slot: SlotIndex,
     pub term: u64,
-    pub is_vote: bool,
-    pub completion: WriteCompletion,
-}
-
-pub(crate) enum WriteCompletion {
-    Ack(oneshot::Sender<io::Result<SlotLocation>>),
-    Early(Option<(std::time::Instant, Arc<LatencySummary>)>),
-}
-
-impl WriteCompletion {
-    fn fail(self, slot: SlotIndex, error: io::Error) {
-        match self {
-            Self::Ack(ack) => {
-                let _ = ack.send(Err(error));
-            }
-            Self::Early(_) => error!(slot, %error, "WAL persist Accepted failed (early ack)"),
-        }
-    }
-}
-
-pub(crate) enum WriteRequest {
-    Encoded(PendingWrite),
-    EarlyAccepted {
-        record: WALRecord,
-        completion: WriteCompletion,
-    },
-}
-
-impl WriteRequest {
-    fn encode(self, format: WalRecordFormat) -> PendingWrite {
-        match self {
-            Self::Encoded(write) => write,
-            Self::EarlyAccepted { record, completion } => PendingWrite {
-                encoded: EncodedRecord::encode(&record, format),
-                slot: record.slot,
-                term: record.term,
-                is_vote: false,
-                completion,
-            },
-        }
-    }
+    /// The voted node when this is a vote record.
+    pub vote: Option<u64>,
+    pub ack: oneshot::Sender<io::Result<SlotLocation>>,
 }
 
 /// Acknowledgment sender for Seal/Flush commands.
@@ -141,15 +104,27 @@ type WriterAck = oneshot::Sender<io::Result<()>>;
 /// Commands sent to the writer task.
 pub(crate) enum WriterCommand {
     /// A pending write from an append caller.
-    Write(WriteRequest),
+    Write(PendingWrite),
     /// Seal the active segment and open a new one. The oneshot is resolved
     /// after the seal is durable.
     Seal { ack: oneshot::Sender<io::Result<()>> },
     /// Durably flush the active segment (real `fsync`/`sync_all`). Used
-    /// during shutdown to persist data even when `--no-fsync` is set.
+    /// during shutdown to persist data even when `node.wal_skip_fsync` is set.
     /// Does NOT seal or rotate the segment.
     Flush { ack: oneshot::Sender<io::Result<()>> },
+    /// GC is about to unlink these sealed segments of this disk. The oneshot
+    /// is resolved after their removal is durable in the segment metadata.
+    Remove {
+        segment_ids: Vec<u64>,
+        ack: oneshot::Sender<io::Result<()>>,
+    },
+    /// The files of these removed segments are gone.
+    Unlinked { segment_ids: Vec<u64> },
 }
+
+/// How often a batch whose write or flush failed is written again, each time
+/// in a new segment, before the writer fails.
+pub const WRITE_RETRIES: u32 = 3;
 
 /// Spawn the writer task for one pipeline. Returns the command sender.
 #[allow(clippy::too_many_arguments)]
@@ -157,7 +132,6 @@ pub(crate) fn spawn_pipeline_writer(
     pipeline_idx: usize,
     backend: Arc<IoBackend>,
     pipeline_path: std::path::PathBuf,
-    record_format: WalRecordFormat,
     group_id: PxGroupId,
     next_segment_id: Arc<AtomicU64>,
     segment_size: u64,
@@ -171,6 +145,8 @@ pub(crate) fn spawn_pipeline_writer(
     skip_fsync: bool,
     fsync_summary: Arc<OnceLock<Arc<LatencySummary>>>,
     write_bandwidth: Arc<OnceLock<Arc<Bandwidth>>>,
+    pending_entries: Vec<SealedEntry>,
+    active_tail: Arc<ArcSwapOption<ActiveTail>>,
 ) -> (mpsc::UnboundedSender<WriterCommand>, tokio::task::JoinHandle<()>) {
     let (tx, rx) = mpsc::unbounded_channel::<WriterCommand>();
     let jh = tokio::spawn(pipeline_writer_loop(
@@ -178,7 +154,6 @@ pub(crate) fn spawn_pipeline_writer(
         pipeline_idx,
         backend,
         pipeline_path,
-        record_format,
         group_id,
         next_segment_id,
         segment_size,
@@ -192,6 +167,8 @@ pub(crate) fn spawn_pipeline_writer(
         skip_fsync,
         fsync_summary,
         write_bandwidth,
+        pending_entries,
+        active_tail,
     ));
     (tx, jh)
 }
@@ -202,7 +179,6 @@ async fn pipeline_writer_loop(
     pipeline_idx: usize,
     backend: Arc<IoBackend>,
     pipeline_path: std::path::PathBuf,
-    record_format: WalRecordFormat,
     group_id: PxGroupId,
     next_segment_id: Arc<AtomicU64>,
     segment_size: u64,
@@ -216,23 +192,26 @@ async fn pipeline_writer_loop(
     skip_fsync: bool,
     fsync_summary: Arc<OnceLock<Arc<LatencySummary>>>,
     write_bandwidth: Arc<OnceLock<Arc<Bandwidth>>>,
+    pending_entries: Vec<SealedEntry>,
+    active_tail: Arc<ArcSwapOption<ActiveTail>>,
 ) {
     // Reusable per-batch buffers — declared outside the loop so their
     // allocations persist across wake cycles (no per-batch malloc/free).
     let mut batch: Vec<PendingWrite> = Vec::new();
     let mut offsets: Vec<u64> = Vec::new();
 
-    // Create the initial active segment.
-    let mut segment = match create_segment(
-        &backend,
-        &pipeline_path,
-        &next_segment_id,
-        group_id,
-        record_format,
-    )
-    .await
-    {
-        Ok(seg) => seg,
+    // Give the segments replay found without a metadata entry their seal
+    // length, then create the initial active segment. A sealed segment is
+    // never written again.
+    let opened = async {
+        let mut meta = SegmentMetaWriter::open(backend.clone(), &pipeline_path, group_id).await?;
+        meta.seal(&pending_entries).await?;
+        let segment = create_segment(&backend, &pipeline_path, &next_segment_id, group_id).await?;
+        Ok::<_, io::Error>((meta, segment))
+    }
+    .await;
+    let (mut meta, mut segment) = match opened {
+        Ok(opened) => opened,
         Err(e) => {
             failed.store(true, Ordering::Release);
             error!(pipeline_idx, error = %e, "failed to create initial WAL segment");
@@ -246,6 +225,7 @@ async fn pipeline_writer_loop(
             &mut rx,
             watchdog,
             &mut segment,
+            &mut meta,
             &index,
             pipeline_idx,
             &watchdog_wakeups,
@@ -259,13 +239,13 @@ async fn pipeline_writer_loop(
             WriterCommand::Seal { ack } => {
                 if !handle_seal_command(
                     &mut segment,
+                    &mut meta,
                     ack,
                     &mut rx,
                     &backend,
                     &pipeline_path,
                     &next_segment_id,
                     group_id,
-                    record_format,
                     &index,
                     pipeline_idx,
                     &failed,
@@ -277,14 +257,14 @@ async fn pipeline_writer_loop(
             }
             WriterCommand::Write(first) => {
                 if !handle_write_command(
-                    first.encode(record_format),
+                    first,
                     &mut batch,
                     &mut offsets,
                     &mut segment,
+                    &mut meta,
                     &mut rx,
                     &backend,
                     &pipeline_path,
-                    record_format,
                     group_id,
                     &next_segment_id,
                     segment_size,
@@ -297,6 +277,7 @@ async fn pipeline_writer_loop(
                     &flush_count,
                     &records_flushed,
                     &failed,
+                    &active_tail,
                 )
                 .await
                 {
@@ -306,14 +287,70 @@ async fn pipeline_writer_loop(
             WriterCommand::Flush { ack } => {
                 // Drain any pending writes first, then do a real fsync
                 // on the active segment. This is the shutdown path —
-                // always durable, regardless of --no-fsync.
+                // always durable, regardless of node.wal_skip_fsync.
                 let result = segment.flush().await;
                 if result.is_err() {
                     failed.store(true, Ordering::Release);
                 }
                 let _ = ack.send(result);
             }
+            command @ (WriterCommand::Remove { .. } | WriterCommand::Unlinked { .. }) => {
+                handle_meta_command(&mut meta, command, pipeline_idx).await;
+            }
         }
+    }
+}
+
+/// Durably flush the active segment once for each pending Flush command.
+async fn resolve_flush_acks(segment: &WalSegment, acks: Vec<WriterAck>, failed: &AtomicBool) {
+    for ack in acks {
+        let result = segment.flush().await;
+        if result.is_err() {
+            failed.store(true, Ordering::Release);
+        }
+        let _ = ack.send(result);
+    }
+}
+
+/// Apply a GC command to the segment metadata file.
+async fn handle_meta_command(meta: &mut SegmentMetaWriter, command: WriterCommand, pipeline_idx: usize) {
+    match command {
+        WriterCommand::Remove { segment_ids, ack } => {
+            let _ = ack.send(meta.remove(&segment_ids).await);
+        }
+        WriterCommand::Unlinked { segment_ids } => {
+            // The entries stay until a later rewrite if this one fails.
+            if let Err(error) = meta.unlinked(&segment_ids).await {
+                warn!(pipeline_idx, %error, "segment metadata rewrite failed");
+            }
+        }
+        WriterCommand::Write(_) | WriterCommand::Seal { .. } | WriterCommand::Flush { .. } => {}
+    }
+}
+
+/// Seal the segment and record its seal length. The segment is registered as
+/// sealed only after its metadata entry is durable.
+async fn seal_segment(
+    segment: &mut WalSegment,
+    meta: &mut SegmentMetaWriter,
+    index: &ShardedSegmentIndex,
+    pipeline_idx: usize,
+) -> io::Result<()> {
+    segment.seal().await?;
+    meta.seal(&[segment.sealed_entry()]).await?;
+    register_sealed(index, segment, pipeline_idx);
+    Ok(())
+}
+
+fn allocator_refused(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        crowdb_common::local_disk::allocation_refused(error)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
     }
 }
 
@@ -325,10 +362,10 @@ async fn handle_write_command(
     batch: &mut Vec<PendingWrite>,
     offsets: &mut Vec<u64>,
     segment: &mut WalSegment,
+    meta: &mut SegmentMetaWriter,
     rx: &mut mpsc::UnboundedReceiver<WriterCommand>,
     backend: &Arc<IoBackend>,
     pipeline_path: &std::path::Path,
-    record_format: WalRecordFormat,
     group_id: PxGroupId,
     next_segment_id: &Arc<AtomicU64>,
     segment_size: u64,
@@ -341,50 +378,41 @@ async fn handle_write_command(
     flush_count: &Arc<AtomicU64>,
     records_flushed: &Arc<AtomicU64>,
     failed: &Arc<AtomicBool>,
+    active_tail: &ArcSwapOption<ActiveTail>,
 ) -> bool {
     batch.clear();
     batch.push(first);
     let mut batch_bytes_acc = batch[0].encoded.total_len();
-    let (mut pending_seal_acks, pending_flush_acks) =
-        drain_pending_commands(rx, batch, &mut batch_bytes_acc, batch_bytes, record_format);
+    let (mut pending_seal_acks, pending_flush_acks, deferred) =
+        drain_pending_commands(rx, batch, &mut batch_bytes_acc, batch_bytes);
 
     // A MemBlock segment already owns its normal capacity. Rotate before a
     // batch would grow it. An oversized batch can fill a fresh segment.
-    if matches!(backend.as_ref(), IoBackend::MemBlock(_))
-        && segment.record_count != 0
-        && batch_bytes_acc as u64 > segment_size.saturating_sub(segment.len())
-    {
-        if let Err(error) = rotate_segment(
-            segment,
-            backend,
-            pipeline_path,
-            next_segment_id,
-            group_id,
-            record_format,
-            index,
-            pipeline_idx,
-        )
-        .await
-        {
-            failed.store(true, Ordering::Release);
-            fail_batch(batch, &error);
-            drain_and_fail_all(rx).await;
-            return false;
-        }
-    }
+    let rotate_first = segment.is_sealed()
+        || (backend.fixed_segment_capacity()
+            && segment.record_count != 0
+            && batch_bytes_acc as u64 > segment_size.saturating_sub(segment.len()));
 
-    // Capture segment_id before potential rotation.
-    let segment_id = segment.segment_id;
-
-    let write_result = write_batch(
+    let write_result = write_batch_with_retries(
         segment,
         batch,
         offsets,
+        rotate_first,
+        meta,
+        backend,
+        pipeline_path,
+        next_segment_id,
+        group_id,
+        index,
+        pipeline_idx,
         skip_fsync,
         fsync_summary,
         write_bandwidth,
     )
     .await;
+
+    // The segment the batch is in, before a full one rotates.
+    let segment_id = segment.segment_id;
 
     match write_result {
         Ok(()) => {
@@ -395,34 +423,41 @@ async fn handle_write_command(
             if segment.is_full(segment_size) {
                 if let Err(e) = rotate_segment(
                     segment,
+                    meta,
                     backend,
                     pipeline_path,
                     next_segment_id,
                     group_id,
-                    record_format,
                     index,
                     pipeline_idx,
                 )
                 .await
                 {
-                    failed.store(true, Ordering::Release);
-                    fail_batch(batch, &e);
-                    drain_and_fail_all(rx).await;
-                    return false;
+                    // A full seal stream leaves the durable batch on its current binding.
+                    // Retry the seal before the next write, after GC can run.
+                    if !allocator_refused(&e) {
+                        failed.store(true, Ordering::Release);
+                        fail_batch(batch, &e);
+                        drain_and_fail_all(rx).await;
+                        return false;
+                    }
                 }
             }
 
+            // Before the acks: a reader of history that learns of these
+            // records finds them below the written length it takes.
+            publish_active_tail(active_tail, segment, pipeline_idx);
             resolve_batch_acks(batch, offsets, pipeline_idx, segment_id);
 
             if !process_pending_seal_acks(
                 segment,
+                meta,
                 &mut pending_seal_acks,
                 rx,
                 backend,
                 pipeline_path,
                 next_segment_id,
                 group_id,
-                record_format,
                 index,
                 pipeline_idx,
                 failed,
@@ -434,22 +469,28 @@ async fn handle_write_command(
                 }
                 return false;
             }
-            for ack in pending_flush_acks {
-                let result = segment.flush().await;
-                if result.is_err() {
-                    failed.store(true, Ordering::Release);
-                }
-                let _ = ack.send(result);
+        }
+        Err(e) if allocator_refused(&e) => {
+            // Allocation precedes data writes. Reject this batch and keep the
+            // pipeline available to retire segments under its existing watermark.
+            fail_batch(batch, &e);
+            for ack in pending_seal_acks {
+                let _ = ack.send(Err(io::Error::new(e.kind(), e.to_string())));
             }
-            true
         }
         Err(e) => {
+            // Dropping a deferred GC command fails its ack.
             failed.store(true, Ordering::Release);
             fail_batch(batch, &e);
             drain_and_fail_all(rx).await;
-            false
+            return false;
         }
     }
+    resolve_flush_acks(segment, pending_flush_acks, failed).await;
+    if let Some(command) = deferred {
+        handle_meta_command(meta, command, pipeline_idx).await;
+    }
+    true
 }
 
 /// Park until a command arrives or the watchdog fires. Returns `None` when
@@ -459,6 +500,7 @@ async fn recv_command(
     rx: &mut mpsc::UnboundedReceiver<WriterCommand>,
     watchdog: Duration,
     segment: &mut WalSegment,
+    meta: &mut SegmentMetaWriter,
     index: &Arc<ShardedSegmentIndex>,
     pipeline_idx: usize,
     watchdog_wakeups: &Arc<AtomicU64>,
@@ -467,9 +509,8 @@ async fn recv_command(
         match timeout(watchdog, rx.recv()).await {
             Ok(Some(cmd)) => return Some(cmd),
             Ok(None) => {
-                let _ = segment.seal().await;
+                let _ = seal_segment(segment, meta, index, pipeline_idx).await;
                 let _ = segment.flush().await;
-                register_sealed(index, segment, pipeline_idx);
                 return None;
             }
             Err(_) => {
@@ -487,25 +528,23 @@ async fn recv_command(
 #[allow(clippy::too_many_arguments)]
 async fn handle_seal_command(
     segment: &mut WalSegment,
+    meta: &mut SegmentMetaWriter,
     ack: oneshot::Sender<io::Result<()>>,
     rx: &mut mpsc::UnboundedReceiver<WriterCommand>,
     backend: &Arc<IoBackend>,
     pipeline_path: &std::path::Path,
     next_segment_id: &Arc<AtomicU64>,
     group_id: PxGroupId,
-    record_format: WalRecordFormat,
     index: &Arc<ShardedSegmentIndex>,
     pipeline_idx: usize,
     failed: &Arc<AtomicBool>,
 ) -> bool {
-    let result = segment.seal().await;
-    if result.is_err() {
+    let result = seal_segment(segment, meta, index, pipeline_idx).await;
+    if result.as_ref().is_err_and(|e| !allocator_refused(e)) {
         failed.store(true, Ordering::Release);
-    } else {
-        register_sealed(index, segment, pipeline_idx);
     }
     if result.is_ok() {
-        match create_segment(backend, pipeline_path, next_segment_id, group_id, record_format).await {
+        match create_segment(backend, pipeline_path, next_segment_id, group_id).await {
             Ok(new_seg) => *segment = new_seg,
             Err(e) => {
                 failed.store(true, Ordering::Release);
@@ -522,21 +561,21 @@ async fn handle_seal_command(
 
 /// Drain all commands already queued in the channel, accumulating writes into
 /// `batch` and collecting any seal/flush acks. Returns the pending seal and
-/// flush acks that must be processed after the batch is flushed. At most one
-/// of the two vectors is non-empty (the first Seal/Flush causes a break).
+/// flush acks and a GC command that must be processed after the batch is
+/// flushed. At most one of the three is present (the first command that is
+/// not a write causes a break).
 fn drain_pending_commands(
     rx: &mut mpsc::UnboundedReceiver<WriterCommand>,
     batch: &mut Vec<PendingWrite>,
     batch_bytes_acc: &mut usize,
     batch_bytes: usize,
-    record_format: WalRecordFormat,
-) -> (Vec<WriterAck>, Vec<WriterAck>) {
+) -> (Vec<WriterAck>, Vec<WriterAck>, Option<WriterCommand>) {
     let mut pending_seal_acks: Vec<WriterAck> = Vec::new();
     let mut pending_flush_acks: Vec<WriterAck> = Vec::new();
+    let mut deferred = None;
     loop {
         match rx.try_recv() {
             Ok(WriterCommand::Write(req)) => {
-                let req = req.encode(record_format);
                 *batch_bytes_acc += req.encoded.total_len();
                 batch.push(req);
                 if *batch_bytes_acc >= batch_bytes {
@@ -551,10 +590,14 @@ fn drain_pending_commands(
                 pending_flush_acks.push(ack);
                 break;
             }
+            Ok(command @ (WriterCommand::Remove { .. } | WriterCommand::Unlinked { .. })) => {
+                deferred = Some(command);
+                break;
+            }
             Err(_) => break,
         }
     }
-    (pending_seal_acks, pending_flush_acks)
+    (pending_seal_acks, pending_flush_acks, deferred)
 }
 
 /// Insert index entries for every non-metadata record in the batch.
@@ -585,37 +628,142 @@ fn update_index_for_batch(
 #[allow(clippy::too_many_arguments)]
 async fn rotate_segment(
     segment: &mut WalSegment,
+    meta: &mut SegmentMetaWriter,
     backend: &Arc<IoBackend>,
     pipeline_path: &std::path::Path,
     next_segment_id: &Arc<AtomicU64>,
     group_id: PxGroupId,
-    record_format: WalRecordFormat,
     index: &Arc<ShardedSegmentIndex>,
     pipeline_idx: usize,
 ) -> io::Result<()> {
-    segment.seal().await?;
-    register_sealed(index, segment, pipeline_idx);
-    *segment = create_segment(backend, pipeline_path, next_segment_id, group_id, record_format).await?;
+    seal_segment(segment, meta, index, pipeline_idx).await?;
+    *segment = create_segment(backend, pipeline_path, next_segment_id, group_id).await?;
     Ok(())
+}
+
+/// Write a batch and make it durable, in the next segment when
+/// `rotate_first` says the current one has no room for it. A try that fails
+/// leaves its segment, and the batch is written again in a new one,
+/// [`WRITE_RETRIES`] times at most.
+#[allow(clippy::too_many_arguments)]
+async fn write_batch_with_retries(
+    segment: &mut WalSegment,
+    batch: &mut [PendingWrite],
+    offsets: &mut Vec<u64>,
+    rotate_first: bool,
+    meta: &mut SegmentMetaWriter,
+    backend: &Arc<IoBackend>,
+    pipeline_path: &std::path::Path,
+    next_segment_id: &Arc<AtomicU64>,
+    group_id: PxGroupId,
+    index: &Arc<ShardedSegmentIndex>,
+    pipeline_idx: usize,
+    skip_fsync: bool,
+    fsync_summary: &OnceLock<Arc<LatencySummary>>,
+    write_bandwidth: &OnceLock<Arc<Bandwidth>>,
+) -> io::Result<()> {
+    if rotate_first {
+        rotate_segment(
+            segment,
+            meta,
+            backend,
+            pipeline_path,
+            next_segment_id,
+            group_id,
+            index,
+            pipeline_idx,
+        )
+        .await?;
+    }
+    let mut retries = 0;
+    loop {
+        let acknowledged_len = segment.len();
+        let error = match write_batch(
+            segment,
+            batch,
+            offsets,
+            skip_fsync,
+            fsync_summary,
+            write_bandwidth,
+        )
+        .await
+        {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        if allocator_refused(&error) || retries == WRITE_RETRIES {
+            return Err(error);
+        }
+        retries += 1;
+        warn!(
+            pipeline_idx,
+            segment_id = segment.segment_id,
+            retries,
+            %error,
+            "WAL write failed; the batch is written again in a new segment"
+        );
+        abandon_segment(
+            segment,
+            acknowledged_len,
+            meta,
+            backend,
+            pipeline_path,
+            next_segment_id,
+            group_id,
+            index,
+            pipeline_idx,
+        )
+        .await?;
+    }
+}
+
+/// Leave a segment whose last write failed and continue in a new one. The
+/// segment is sealed at `acknowledged_len`, what it held before that write:
+/// nothing of the failed batch is read from it again.
+#[allow(clippy::too_many_arguments)]
+async fn abandon_segment(
+    segment: &mut WalSegment,
+    acknowledged_len: u64,
+    meta: &mut SegmentMetaWriter,
+    backend: &Arc<IoBackend>,
+    pipeline_path: &std::path::Path,
+    next_segment_id: &Arc<AtomicU64>,
+    group_id: PxGroupId,
+    index: &Arc<ShardedSegmentIndex>,
+    pipeline_idx: usize,
+) -> io::Result<()> {
+    segment.abandon(acknowledged_len);
+    meta.seal(&[segment.sealed_entry()]).await?;
+    register_sealed(index, segment, pipeline_idx);
+    *segment = create_segment(backend, pipeline_path, next_segment_id, group_id).await?;
+    Ok(())
+}
+
+/// Publish what the active segment holds. After a rotation the records
+/// just written are in the sealed segment, and this names the new one.
+fn publish_active_tail(active_tail: &ArcSwapOption<ActiveTail>, segment: &WalSegment, pipeline_idx: usize) {
+    active_tail.store(Some(Arc::new(ActiveTail {
+        disk_idx: pipeline_idx,
+        segment_id: segment.segment_id,
+        epoch: segment.epoch(),
+        written_len: segment.len(),
+        min_slot: if segment.max_slot == 0 {
+            0
+        } else {
+            segment.min_slot
+        },
+        max_slot: segment.max_slot,
+    })));
 }
 
 /// Send each pending write its resolved `SlotLocation`.
 fn resolve_batch_acks(batch: &mut Vec<PendingWrite>, offsets: &[u64], pipeline_idx: usize, segment_id: u64) {
     for (i, req) in batch.drain(..).enumerate() {
-        match req.completion {
-            WriteCompletion::Ack(ack) => {
-                let _ = ack.send(Ok(SlotLocation {
-                    disk_idx: pipeline_idx,
-                    segment_id,
-                    file_offset: offsets[i],
-                }));
-            }
-            WriteCompletion::Early(Some((started, summary))) => {
-                #[allow(clippy::cast_possible_truncation)]
-                summary.observe(started.elapsed().as_nanos() as u64);
-            }
-            WriteCompletion::Early(None) => {}
-        }
+        let _ = req.ack.send(Ok(SlotLocation {
+            disk_idx: pipeline_idx,
+            segment_id,
+            file_offset: offsets[i],
+        }));
     }
 }
 
@@ -625,36 +773,35 @@ fn resolve_batch_acks(batch: &mut Vec<PendingWrite>, offsets: &[u64], pipeline_i
 #[allow(clippy::too_many_arguments)]
 async fn process_pending_seal_acks(
     segment: &mut WalSegment,
+    meta: &mut SegmentMetaWriter,
     pending_seal_acks: &mut Vec<oneshot::Sender<io::Result<()>>>,
     rx: &mut mpsc::UnboundedReceiver<WriterCommand>,
     backend: &Arc<IoBackend>,
     pipeline_path: &std::path::Path,
     next_segment_id: &Arc<AtomicU64>,
     group_id: PxGroupId,
-    record_format: WalRecordFormat,
     index: &Arc<ShardedSegmentIndex>,
     pipeline_idx: usize,
     failed: &Arc<AtomicBool>,
 ) -> bool {
-    for seal_ack in pending_seal_acks.drain(..) {
-        let result = segment.seal().await;
-        if result.is_err() {
-            failed.store(true, Ordering::Release);
-        } else {
-            register_sealed(index, segment, pipeline_idx);
+    for ack in pending_seal_acks.drain(..) {
+        if !handle_seal_command(
+            segment,
+            meta,
+            ack,
+            rx,
+            backend,
+            pipeline_path,
+            next_segment_id,
+            group_id,
+            index,
+            pipeline_idx,
+            failed,
+        )
+        .await
+        {
+            return false;
         }
-        if result.is_ok() {
-            match create_segment(backend, pipeline_path, next_segment_id, group_id, record_format).await {
-                Ok(new_seg) => *segment = new_seg,
-                Err(e) => {
-                    failed.store(true, Ordering::Release);
-                    let _ = seal_ack.send(Err(e));
-                    drain_and_fail_all(rx).await;
-                    return false;
-                }
-            }
-        }
-        let _ = seal_ack.send(result);
     }
     true
 }
@@ -670,7 +817,7 @@ const MAX_IOV: usize = 1024;
 /// batches to avoid per-batch heap allocation.
 async fn write_batch(
     segment: &mut WalSegment,
-    batch: &[PendingWrite],
+    batch: &mut [PendingWrite],
     offsets: &mut Vec<u64>,
     skip_fsync: bool,
     fsync_summary: &OnceLock<Arc<LatencySummary>>,
@@ -686,12 +833,18 @@ async fn write_batch(
     let base_offset = segment.len();
     let mut cur = base_offset;
     let mut slice_count = 0;
-    for req in batch {
+    // One clock read for the batch: this replica's time of the write.
+    let write_time = write_time_debug_ms();
+    for req in batch.iter_mut() {
+        // The frame id names this segment; a continuation names its record's offset.
+        req.encoded.place(segment.epoch(), cur, write_time);
         offsets.push(cur);
         cur += req.encoded.total_len() as u64;
         slice_count += req.encoded.io_slice_count();
     }
+    let batch = &*batch;
     let total_len = cur - base_offset;
+    segment.reserve_batch(cur)?;
 
     // Retain whole records in each submission. This also bounds the
     // descriptor allocation when a batch needs multiple writes.
@@ -706,7 +859,19 @@ async fn write_batch(
     }
     segment.write_raw_vectored(&io_slices).await?;
 
-    // Update segment metadata (min/max slot, record_count).
+    // Single durable flush for the whole batch — skipped when skip_fsync is
+    // set (benchmark isolation mode: data written but not durably flushed).
+    if !skip_fsync {
+        let fsync_start = Instant::now();
+        segment.fdatasync().await?;
+        if let Some(s) = fsync_summary.get() {
+            #[allow(clippy::cast_possible_truncation)]
+            s.observe(fsync_start.elapsed().as_nanos() as u64);
+        }
+    }
+
+    // Update segment metadata (min/max slot, record_count) once the batch is
+    // durable: a segment left after a failed write counts none of it.
     for req in batch {
         if req.slot != 0 {
             if req.slot < segment.min_slot {
@@ -718,19 +883,8 @@ async fn write_batch(
         }
         segment.record_count += 1;
         segment.max_term = segment.max_term.max(req.term);
-        if req.is_vote {
-            segment.vote_term = Some(segment.vote_term.map_or(req.term, |term| term.max(req.term)));
-        }
-    }
-
-    // Single durable flush for the whole batch — skipped when skip_fsync is
-    // set (benchmark isolation mode: data written but not durably flushed).
-    if !skip_fsync {
-        let fsync_start = Instant::now();
-        segment.fdatasync().await?;
-        if let Some(s) = fsync_summary.get() {
-            #[allow(clippy::cast_possible_truncation)]
-            s.observe(fsync_start.elapsed().as_nanos() as u64);
+        if let Some(voted_for) = req.vote {
+            segment.note_vote(req.term, voted_for);
         }
     }
 
@@ -756,10 +910,9 @@ async fn create_segment(
     path: &std::path::Path,
     next_segment_id: &AtomicU64,
     group_id: PxGroupId,
-    record_format: WalRecordFormat,
 ) -> io::Result<WalSegment> {
     let seg_id = next_segment_id.fetch_add(1, Ordering::Relaxed);
-    WalSegment::create_with_format(backend, path, seg_id, group_id, record_format).await
+    WalSegment::create(backend, path, seg_id, group_id).await
 }
 
 /// Register a sealed segment in the index.
@@ -787,8 +940,9 @@ fn register_sealed(index: &ShardedSegmentIndex, segment: &WalSegment, pipeline_i
 fn fail_batch(batch: &mut Vec<PendingWrite>, e: &io::Error) {
     let kind = e.kind();
     for req in batch.drain(..) {
-        req.completion
-            .fail(req.slot, io::Error::new(kind, "WAL durable flush failed"));
+        let _ = req
+            .ack
+            .send(Err(io::Error::new(kind, "WAL durable flush failed")));
     }
 }
 
@@ -798,15 +952,14 @@ async fn drain_and_fail_all(rx: &mut mpsc::UnboundedReceiver<WriterCommand>) {
     while let Some(cmd) = rx.recv().await {
         match cmd {
             WriterCommand::Write(req) => {
-                let (slot, completion) = match req {
-                    WriteRequest::Encoded(req) => (req.slot, req.completion),
-                    WriteRequest::EarlyAccepted { record, completion } => (record.slot, completion),
-                };
-                completion.fail(slot, io::Error::other("WAL disk failed"));
+                let _ = req.ack.send(Err(io::Error::other("WAL disk failed")));
             }
-            WriterCommand::Seal { ack } | WriterCommand::Flush { ack } => {
+            WriterCommand::Seal { ack }
+            | WriterCommand::Flush { ack }
+            | WriterCommand::Remove { ack, .. } => {
                 let _ = ack.send(Err(io::Error::other("WAL disk failed")));
             }
+            WriterCommand::Unlinked { .. } => {}
         }
     }
 }

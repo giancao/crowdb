@@ -22,6 +22,10 @@ LocalRecoveryOperation::State::Window::Window(size_t blob_bytes, size_t frame_by
 
 LocalRecoveryOperation::State::State(PageLoadBudget credits)
     : budget(std::move(credits)),
+      summaries(detail::ReservationAllocator<IndexSummaries::Change>(budget.bytes)),
+      catalog_content(detail::ReservationAllocator<uint8_t>(budget.bytes)),
+      catalog_roots(detail::ReservationAllocator<snapshot::RootRecord>(budget.bytes)),
+      discarded(detail::ReservationAllocator<std::shared_ptr<const void>>(budget.bytes)),
       directory(detail::ReservationAllocator<DirEntry>(budget.bytes)),
       references(detail::ReservationAllocator<LeafReference>(budget.bytes)),
       report(detail::reserved_shared<LocalRecoveryResult>(budget.bytes))
@@ -38,7 +42,7 @@ Status LocalRecoveryOperation::create(std::shared_ptr<AsyncPageStore>           
     if (!store || !runtime || !lane || out == nullptr || domain.iu_size == 0 ||
         domain.region_begin < snapshot::region_base_for(domain.iu_size) || limits.max_segments == 0 ||
         limits.max_segments > kMaxMappingSegments || limits.max_frames == 0 ||
-        limits.max_blob_bytes < kDurableBlobHeader || limits.max_blob_bytes > UINT32_MAX ||
+        limits.max_blob_bytes < kDurablePageOverhead || limits.max_blob_bytes > UINT32_MAX ||
         limits.max_frame_bytes < kFrameHeaderSize + kFrameTrailerSize || limits.max_frame_bytes > UINT32_MAX ||
         limits.max_overflow_references == 0 || limits.max_dependency_steps == 0 ||
         (prepaid && (prepaid->category() != detail::BudgetClass::kRouting &&
@@ -60,8 +64,9 @@ Status LocalRecoveryOperation::create(std::shared_ptr<AsyncPageStore>           
         if (!status.ok()) {
             return status;
         }
-        state->metadata_window = round_up_to_iu(segment_image_encoded_size(kMappingSegmentSize), domain.iu_size);
-        state->window          = detail::reserved_shared<State::Window>(
+        state->metadata_window = round_up_to_iu(
+            snapshot::metadata_framed_bytes(segment_image_encoded_size(kMappingSegmentSize)), domain.iu_size);
+        state->window = detail::reserved_shared<State::Window>(
             budget.bytes, std::max(limits.max_blob_bytes, state->metadata_window), limits.max_frame_bytes,
             std::bit_ceil(std::max<size_t>(4096, domain.iu_size)), budget.bytes);
         *out = detail::reserved_construct<LocalRecoveryOperation>(budget.bytes, [&](auto *storage) {
@@ -122,26 +127,27 @@ void LocalRecoveryOperation::State::finish(Status status) noexcept
     const bool cancelled = stopped.load(std::memory_order_acquire);
     report->status       = cancelled ? Status::unavailable() : std::move(status);
     if (report->status.ok()) {
-        report->ledger  = ledger;
-        report->anchors = std::move(anchors);
-        uint64_t latest = 0;
-        for (const auto &anchor : report->anchors) {
-            if (anchor && anchor->anchor.snapshot_seq > latest) {
-                latest         = anchor->anchor.snapshot_seq;
-                report->latest = anchor->pages;
-            }
-        }
+        report->ledger = ledger;
+        report->roots  = current_set;
+        report->latest = opened ? opened->pages : nullptr;
     }
     else {
         report->registry.reset();
     }
-    anchors = {};
+    set.reset();
+    current_set.reset();
+    previous_set.reset();
+    opened.reset();
+    reference.reset();
+    retained.reset();
+    segment_pages.reset();
+    discarded.clear();
     image.reset();
     pages.reset();
     window.reset();
     recovered.owner.reset();
     protection.reset();
-    overflow_backing.reset();
+    overflow_page_block.reset();
     ledger.reset();
     store.reset();
     auto signal = report->status.ok() ? detail::CallbackSignal::kValue : detail::CallbackSignal::kError;

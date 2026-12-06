@@ -181,7 +181,7 @@ async fn writer_failure_stops_body_polling_at_the_first_full_target() {
 }
 
 #[tokio::test]
-async fn body_failure_and_non_data_frames_do_not_flush_an_incomplete_tail() {
+async fn body_failure_and_data_after_trailers_do_not_flush_an_incomplete_tail() {
     for trailer in [false, true] {
         let mut frames = TestFrames::new(vec![Bytes::from_static(b"tail")]);
         frames.frames.push_back(if trailer {
@@ -189,6 +189,11 @@ async fn body_failure_and_non_data_frames_do_not_flush_an_incomplete_tail() {
         } else {
             Err(std::io::Error::other("injected body failure"))
         });
+        if trailer {
+            frames
+                .frames
+                .push_back(Ok(Frame::data(Bytes::from_static(b"late"))));
+        }
         let mut body = UploadBody::new(frames, &HeaderMap::new(), None, 64 << 20).unwrap();
         let mut writer = TestWriter::default();
         assert!(matches!(

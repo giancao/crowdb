@@ -187,7 +187,7 @@ class DatasetClient:
     def upload_status(self, id): return self._call("upload_status", {"id": id})
     def complete_upload(self, id): return self._call("complete_upload", {"id": id})
     def abort_upload(self, id): return self._call("abort_upload", {"id": id})
-    def upload_file(self, path, id, *, part_size=1024 * 1024, concurrency=4):
+    def upload_file(self, path, id, *, part_size=None, concurrency=4):
         return self._call("upload_file", {"path": os.fspath(path), "id": id, "part_size": part_size, "concurrency": concurrency})
     def download_to_path(self, snapshot, sample, field, path):
         return self._call("download_to_path", {"snapshot": snapshot, "sample": sample, "field": field, "path": os.fspath(path)})

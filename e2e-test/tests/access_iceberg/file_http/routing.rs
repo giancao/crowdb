@@ -7,9 +7,7 @@ use reqwest::{Client, Method};
 #[ignore = "requires the owned release Iceberg FileIO stack"]
 async fn small_routing_is_strict_at_the_strip_threshold() {
     let (_stack, _process, client, table) = setup().await;
-    let threshold = super::setup::fixture_config()
-        .iceberg_small_write()
-        .threshold_exclusive();
+    let threshold = super::setup::fixture_threshold();
     let completed = async || {
         let metrics: serde_json::Value = Client::new()
             .get(format!("http://{}/_crowdb/metrics", client.address))

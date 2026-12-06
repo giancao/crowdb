@@ -7,131 +7,215 @@
 
 use clap::Parser;
 use crowdb_paxos_kv::common::config::PaxosKvConfig;
-use crowdb_paxos_kv_server::cli::{parse_id_list, parse_port_list, Cli};
+use crowdb_paxos_kv_server::cli::Cli;
 use crowdb_paxos_kv_server::store_registry::PaxosKvStoreRegistry;
 
-#[test]
-fn parse_single() {
-    assert_eq!(parse_id_list("42").unwrap(), vec![42]);
+fn load(name: &str, text: &str) -> Result<PaxosKvConfig, String> {
+    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data(name);
+    let path = root.path().join("server.toml");
+    std::fs::write(&path, text).unwrap();
+    PaxosKvConfig::load_from_file(&path)
 }
 
 #[test]
-fn parse_multiple() {
-    assert_eq!(parse_id_list("1,2,3").unwrap(), vec![1, 2, 3]);
-}
-
-#[test]
-fn parse_range() {
-    assert_eq!(parse_id_list("10..13").unwrap(), vec![10, 11, 12, 13]);
-}
-
-#[test]
-fn parse_mixed() {
-    assert_eq!(parse_id_list("5,10..13,20").unwrap(), vec![5, 10, 11, 12, 13, 20]);
-}
-
-#[test]
-fn parse_dedup() {
-    assert_eq!(parse_id_list("1,1,2,2..4").unwrap(), vec![1, 2, 3, 4]);
-}
-
-#[test]
-fn parse_empty_error() {
-    assert!(parse_id_list("").is_err());
-}
-
-#[test]
-fn parse_bad_range() {
-    assert!(parse_id_list("10..5").is_err());
-}
-
-#[test]
-fn parse_port_out_of_range() {
-    assert!(parse_port_list("70000").is_err());
-}
-
-#[test]
-fn parse_port_valid() {
-    assert_eq!(parse_port_list("8080,9090").unwrap(), vec![8080, 9090]);
-}
-
-#[test]
-fn parse_port_rejects_zero() {
-    assert!(parse_port_list("0").is_err());
-    assert!(parse_port_list("10000,0").is_err());
-    assert!(parse_port_list("0..5").is_err());
-}
-
-#[test]
-fn parse_root_cli_option() {
+fn the_command_line_takes_the_configuration_file_and_the_log_arguments_and_nothing_else() {
+    assert!(Cli::try_parse_from(["crowdb-paxos-kv-server"]).is_err());
     let cli = Cli::parse_from([
         "crowdb-paxos-kv-server",
-        "--root",
-        "/data/N-1",
-        "--management-port",
-        "10000",
+        "--config",
+        "/etc/crowdb/kv.toml",
+        "--log-dir",
+        "/var/log/crowdb",
+        "--log",
+        "--log-level",
+        "debug",
+        "--log-stderr",
+        "warn",
+        "--log-max-file-mb",
+        "8",
+        "--log-max-files",
+        "2",
     ]);
-    assert_eq!(cli.root, std::path::PathBuf::from("/data/N-1"));
-    // --config is now optional.
-    assert!(cli.config.is_none());
-    assert_eq!(cli.binding_monitor_interval, 1);
-    assert_eq!(cli.kv_backend, "block");
-    assert_eq!(cli.wal_backend, "block-device");
-    assert!(!cli.no_fsync);
-    let defaults = PaxosKvConfig::default();
-    assert_eq!(defaults.crowtree_backend, cli.kv_backend);
-    assert_eq!(defaults.wal_backend, cli.wal_backend);
-    assert!(!defaults.wal_skip_fsync);
+    assert_eq!(cli.config, std::path::PathBuf::from("/etc/crowdb/kv.toml"));
+    assert_eq!(cli.log_dir.as_deref(), Some("/var/log/crowdb"));
+    assert!(cli.log);
+    assert_eq!((cli.log_max_file_mb, cli.log_max_files), (8, 2));
+    for argument in [
+        ["--root", "/data/N-1"].as_slice(),
+        &["--node-recovery-root", "/data"],
+        &["--management-port", "10000"],
+        &["--management-addr", "0.0.0.0"],
+        &["--management-advertise-addr", "10.0.0.1"],
+        &["--ports", "7001"],
+        &["--stores", "0"],
+        &["--groups", "1"],
+        &["--replica", "1"],
+        &["--kv-backend", "block"],
+        &["--wal-backend", "block-device"],
+        &["--no-fsync"],
+        &["--instance-id", "1"],
+        &["--node-id", "1"],
+        &["--group0-management-seed", "http://10.0.0.1:10135"],
+    ] {
+        let mut arguments = vec!["crowdb-paxos-kv-server", "--config", "server.toml"];
+        arguments.extend(argument);
+        assert!(
+            Cli::try_parse_from(arguments).is_err(),
+            "{argument:?} is no longer an argument"
+        );
+    }
 }
 
 #[test]
-fn parse_root_is_required() {
-    // Omitting --root should fail (clap rejects the invocation).
-    let result = Cli::try_parse_from(["crowdb-paxos-kv-server", "--management-port", "10000"]);
-    assert!(result.is_err());
+fn identity_listeners_paths_and_backends_are_keys_of_the_node_table() {
+    let config = load(
+        "node-table-config",
+        r#"
+[node]
+node_id = 7
+instance_id = 9001
+root = "/data/N-7"
+recovery_root = "/data"
+management_addr = "10.0.0.7"
+management_port = 10000
+management_advertise_addr = "10.0.0.7"
+rpc_ports = [7001, 7002]
+group0_management_seeds = ["http://10.0.0.1:10000"]
+kv_backend = "mem-block"
+wal_backend = "uring"
+wal_skip_fsync = true
+stores = [0, 1]
+groups = [0, 3]
+replica = 2
+"#,
+    )
+    .unwrap();
+    let node = &config.node;
+    assert_eq!((node.node_id, node.instance_id), (Some(7), Some(9001)));
+    assert_eq!(node.recovery_root.as_deref(), Some(std::path::Path::new("/data")));
+    assert_eq!(
+        (node.management_addr.as_str(), node.management_port),
+        ("10.0.0.7", 10000)
+    );
+    assert_eq!(node.management_advertise_addr, Some("10.0.0.7".parse().unwrap()));
+    assert_eq!(node.rpc_ports, [7001, 7002]);
+    assert_eq!(node.group0_management_seeds, ["http://10.0.0.1:10000"]);
+    assert_eq!(
+        (&node.stores[..], &node.groups[..], node.replica),
+        (&[0, 1][..], &[0, 3][..], 2)
+    );
+    // The fixed layout under the root and the backends the server runs on.
+    assert_eq!(config.wal_root, std::path::Path::new("/data/N-7/waldata"));
+    assert_eq!(config.config_root, std::path::Path::new("/data/N-7/conf"));
+    assert_eq!(config.data_root, std::path::Path::new("/data/N-7/ctdata"));
+    assert_eq!(config.log_dir, "/data/N-7/log");
+    assert_eq!(
+        config.node_root.as_deref(),
+        Some(std::path::Path::new("/data/N-7"))
+    );
+    assert_eq!(config.crowtree_store_kind, "mem-block");
+    assert_eq!(config.wal_backend, "uring");
+    assert!(config.wal_skip_fsync);
 }
 
 #[test]
-fn loaded_configuration_uses_durable_block_defaults() {
-    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("block-default-config");
-    let path = root.path().join("server.toml");
-    std::fs::write(&path, "").unwrap();
-    let loaded = PaxosKvConfig::load_from_file(&path).unwrap();
-    assert_eq!(loaded.crowtree_backend, "block");
+fn a_file_without_a_node_table_uses_durable_block_defaults() {
+    let loaded = load("block-default-config", "").unwrap();
+    assert_eq!(
+        loaded.node,
+        crowdb_paxos_kv::common::config::NodeConfig::default()
+    );
+    assert_eq!(loaded.node.management_addr, "0.0.0.0");
+    assert_eq!(
+        loaded.node.management_port,
+        crowdb_protocol::PAXOS_KV_SERVER_MGMT_BASE
+    );
+    assert_eq!(loaded.node.replica, 1);
+    assert_eq!(loaded.crowtree_store_kind, "block");
     assert_eq!(loaded.wal_backend, "block-device");
     assert!(!loaded.wal_skip_fsync);
+    let defaults = PaxosKvConfig::default();
+    assert_eq!(defaults.crowtree_store_kind, loaded.crowtree_store_kind);
+    assert_eq!(defaults.wal_backend, loaded.wal_backend);
 }
 
 #[test]
-fn management_port_rejects_zero() {
-    let result = Cli::try_parse_from([
-        "crowdb-paxos-kv-server",
-        "--root",
-        ".crowdb-runtime/ephemeral/cli-parse/n1",
-        "--management-port",
-        "0",
-    ]);
-    assert!(result.is_err());
+fn node_values_outside_their_range_are_refused() {
+    for (text, message) in [
+        ("[node]\nmanagement_port = 0\n", "node.management_port"),
+        ("[node]\nwal_backend = \"automatic\"\n", "node.wal_backend"),
+        ("[node]\nkv_backend = \"file\"\n", "node.kv_backend"),
+        ("[node]\nrpc_ports = [7001, 0]\n", "node.rpc_ports"),
+        ("[node]\nreplica = 0\n", "node.replica"),
+        ("[node]\nreplica = 129\n", "node.replica"),
+        ("[node]\nstores = [0, 1]\nrpc_ports = [7001]\n", "node.rpc_ports"),
+    ] {
+        let error = load("node-range-config", text).unwrap_err();
+        assert!(error.contains(message), "{text:?}: {error}");
+    }
+    for backend in ["block-device", "file", "uring", "mem-block"] {
+        let config = load(
+            "node-wal-backend-config",
+            &format!("[node]\nwal_backend = \"{backend}\"\n"),
+        )
+        .unwrap();
+        assert_eq!(config.wal_backend, backend);
+    }
 }
 
 #[test]
-fn wal_backend_accepts_explicit_uring() {
-    let cli = Cli::parse_from([
-        "crowdb-paxos-kv-server",
-        "--root",
-        ".crowdb-runtime/ephemeral/cli-parse/n1",
-        "--wal-backend",
-        "uring",
-    ]);
-    assert_eq!(cli.wal_backend, "uring");
-    let invalid = Cli::try_parse_from([
-        "crowdb-paxos-kv-server",
-        "--root",
-        ".crowdb-runtime/ephemeral/cli-parse/n1",
-        "--wal-backend",
-        "automatic",
-    ]);
-    assert!(invalid.is_err());
+fn registration_and_monitor_timing_is_set_in_the_configuration_file_and_by_no_argument() {
+    let timing = |config: &PaxosKvConfig| {
+        (
+            config.server.keepalive_interval_secs,
+            config.server.keepalive_retry_interval_secs,
+            config.server.keepalive_ttl_secs,
+            config.server.binding_monitor_interval_secs,
+        )
+    };
+    assert_eq!(timing(&PaxosKvConfig::default()), (10, 1, 20, 1));
+    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("registration-timing-config");
+    let path = root.path().join("server.toml");
+    std::fs::write(
+        &path,
+        "[server]\nkeepalive_interval_secs = 2\nkeepalive_ttl_secs = 10\n",
+    )
+    .unwrap();
+    assert_eq!(
+        timing(&PaxosKvConfig::load_from_file(&path).unwrap()),
+        (2, 1, 10, 1)
+    );
+    for argument in [
+        "--keepalive-interval",
+        "--keepalive-retry-interval",
+        "--keepalive-ttl",
+        "--binding-monitor-interval",
+    ] {
+        assert!(
+            Cli::try_parse_from(["crowdb-paxos-kv-server", "--config", "server.toml", argument, "1"])
+                .is_err(),
+            "{argument} is no longer an argument"
+        );
+    }
+}
+
+#[test]
+fn a_misspelled_configuration_key_is_reported_and_the_server_runs_on_its_other_settings() {
+    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("misspelled-config-key");
+    let path = root.path().join("server.toml");
+    std::fs::write(
+        &path,
+        "[server]\nkeepalive_interval_sec = 2\nkeepalive_ttl_secs = 12\n",
+    )
+    .unwrap();
+    let (config, unknown) = crowdb_common::config::load_with_unknown_keys::<PaxosKvConfig>(&path).unwrap();
+    assert_eq!(unknown, ["server.keepalive_interval_sec"]);
+    assert_eq!(config.server.keepalive_interval_secs, 10);
+    assert_eq!(config.server.keepalive_ttl_secs, 12);
+    assert_eq!(
+        PaxosKvConfig::load_from_file(&path).unwrap().server,
+        config.server
+    );
 }
 
 #[test]
@@ -148,70 +232,58 @@ fn explicit_uring_initialization_never_silently_falls_back() {
 }
 
 #[test]
-fn rpc_workers_is_only_an_explicit_override() {
-    let defaults = Cli::parse_from([
-        "crowdb-paxos-kv-server",
-        "--root",
-        ".crowdb-runtime/ephemeral/cli-parse/n1",
-    ]);
-    assert_eq!(defaults.rpc_workers, None);
-    assert_eq!(defaults.election_profile, None);
-    assert_eq!(defaults.max_inflight, None);
-    assert_eq!(defaults.peer_pool_size, None);
-    assert_eq!(defaults.send_queue_capacity, None);
+fn transport_and_proposal_tunables_are_set_in_the_configuration_file_and_by_no_argument() {
+    for argument in [
+        ["--rpc-workers", "7"].as_slice(),
+        &["--max-inflight", "23"],
+        &["--coalesce-max-keys", "16"],
+        &["--peer-pool-size", "3"],
+        &["--send-queue-capacity", "2048"],
+        &["--election-profile", "e2e"],
+        &["--enable-nagle"],
+        &["--quickack"],
+        &["--event-write"],
+        &["--metrics-interval", "1"],
+    ] {
+        let mut arguments = vec!["crowdb-paxos-kv-server", "--config", "server.toml"];
+        arguments.extend(argument);
+        assert!(
+            Cli::try_parse_from(arguments).is_err(),
+            "{argument:?} is no longer an argument"
+        );
+    }
+    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("tunables-config");
+    let path = root.path().join("server.toml");
+    std::fs::write(
+        &path,
+        "election_profile = \"e2e\"\n[paxos]\nmax_inflight_proposals = 23\ncoalesce_max_keys = 16\n[server]\nrpc_workers = 4\npeer_pool_size = 3\nsend_queue_capacity = 2048\nenable_nagle = true\nquickack = true\nevent_write = true\n[metrics]\ninterval_secs = 1\n",
+    )
+    .unwrap();
+    let (config, unknown) = crowdb_common::config::load_with_unknown_keys::<PaxosKvConfig>(&path).unwrap();
+    assert!(unknown.is_empty(), "{unknown:?}");
+    assert_eq!(config.paxos.max_inflight_proposals, 23);
+    assert_eq!(config.paxos.coalesce_max_keys, 16);
+    assert_eq!(config.server.rpc_workers, 4);
+    assert_eq!(config.server.peer_pool_size, 3);
+    assert_eq!(config.server.send_queue_capacity, 2048);
+    assert!(config.server.enable_nagle && config.server.quickack && config.server.event_write);
+    assert_eq!(config.metrics.interval_secs, 1);
+    assert_eq!(PaxosKvConfig::default().metrics.interval_secs, 5);
+    assert_eq!(
+        config.election,
+        crowdb_paxos_kv::common::config::PxElectionConfig::for_e2e()
+    );
 
-    let overridden = Cli::parse_from([
-        "crowdb-paxos-kv-server",
-        "--root",
-        ".crowdb-runtime/ephemeral/cli-parse/n1",
-        "--rpc-workers",
-        "7",
-    ]);
-    assert_eq!(overridden.rpc_workers, Some(7));
-
-    let invalid = Cli::try_parse_from([
-        "crowdb-paxos-kv-server",
-        "--root",
-        ".crowdb-runtime/ephemeral/cli-parse/n1",
-        "--rpc-workers",
-        "0",
-    ]);
-    assert!(invalid.is_err());
-}
-
-#[test]
-fn service_tree_backend_accepts_block_and_mem_block() {
-    let defaults = Cli::parse_from([
-        "crowdb-paxos-kv-server",
-        "--root",
-        ".crowdb-runtime/ephemeral/cli-parse/n1",
-    ]);
-    assert_eq!(defaults.kv_backend, "block");
-    assert_eq!(PaxosKvConfig::default().crowtree_backend, "block");
-
-    let memory = Cli::parse_from([
-        "crowdb-paxos-kv-server",
-        "--root",
-        ".crowdb-runtime/ephemeral/cli-parse/n1",
-        "--kv-backend",
-        "mem-block",
-    ]);
-    assert_eq!(memory.kv_backend, "mem-block");
-    let error = Cli::try_parse_from([
-        "crowdb-paxos-kv-server",
-        "--root",
-        ".crowdb-runtime/ephemeral/cli-parse/n1",
-        "--kv-backend",
-        "file",
-    ])
-    .unwrap_err();
-    assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
+    std::fs::write(&path, "election_profile = \"fastest\"\n").unwrap();
+    assert!(PaxosKvConfig::load_from_file(&path).is_err());
+    std::fs::write(&path, "[server]\nrpc_workers = 0\n").unwrap();
+    assert!(PaxosKvConfig::load_from_file(&path).is_err());
 }
 
 #[test]
 fn service_registry_rejects_file_tree_backend() {
     let config = PaxosKvConfig {
-        crowtree_backend: "file".to_owned(),
+        crowtree_store_kind: "file".to_owned(),
         ..PaxosKvConfig::default()
     };
     let Err(error) = PaxosKvStoreRegistry::try_with_config(config) else {
@@ -219,48 +291,4 @@ fn service_registry_rejects_file_tree_backend() {
     };
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     assert!(error.to_string().contains("expected block or mem-block"));
-}
-
-#[test]
-fn config_values_survive_absent_cli_and_explicit_values_override() {
-    let defaults = Cli::parse_from([
-        "crowdb-paxos-kv-server",
-        "--root",
-        ".crowdb-runtime/ephemeral/cli-parse/n1",
-    ]);
-    let mut config = PaxosKvConfig::default();
-    config.paxos.max_inflight_proposals = 19;
-    config.server.peer_pool_size = 7;
-    config.server.send_queue_capacity = 1234;
-    config.server.rpc_workers = 5;
-    config.server.enable_nagle = true;
-    config.server.quickack = true;
-    config.server.event_write = true;
-    defaults.apply_config_overrides(&mut config).unwrap();
-    assert_eq!(config.paxos.max_inflight_proposals, 19);
-    assert_eq!(config.server.peer_pool_size, 7);
-    assert_eq!(config.server.send_queue_capacity, 1234);
-    assert_eq!(config.server.rpc_workers, 5);
-    assert!(config.server.enable_nagle);
-    assert!(config.server.quickack);
-    assert!(config.server.event_write);
-
-    let overrides = Cli::parse_from([
-        "crowdb-paxos-kv-server",
-        "--root",
-        ".crowdb-runtime/ephemeral/cli-parse/n1",
-        "--max-inflight",
-        "23",
-        "--peer-pool-size",
-        "3",
-        "--send-queue-capacity",
-        "2048",
-        "--rpc-workers",
-        "4",
-    ]);
-    overrides.apply_config_overrides(&mut config).unwrap();
-    assert_eq!(config.paxos.max_inflight_proposals, 23);
-    assert_eq!(config.server.peer_pool_size, 3);
-    assert_eq!(config.server.send_queue_capacity, 2048);
-    assert_eq!(config.server.rpc_workers, 4);
 }

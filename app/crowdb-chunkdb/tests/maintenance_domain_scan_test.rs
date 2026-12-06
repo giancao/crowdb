@@ -5,24 +5,35 @@ use crowdb_chunkdb::range_guard::RangeGuard;
 use crowdb_chunkdb::routing::{BindingCache, BindingTable};
 use crowdb_chunkdb::storage::ChunkStore;
 use crowdb_protocol::chunk_domain::ChunkDomain;
-use crowdb_protocol::chunk_slot::{ChunkSlotBootstrap, ChunkStorageGroup};
-use crowdb_protocol::chunkdb::rpc::{Chunk, ChunkState, StripReservationGroup};
+use crowdb_protocol::chunk_hash_slot::{ChunkHashSlotBootstrap, ChunkStorageGroup};
+use crowdb_protocol::chunkdb::rpc::{Chunk, ChunkState, ChunkStrip, ChunkType, StripReservationGroup};
 use crowdb_protocol::common::ChunkId;
 use std::sync::Arc;
 
-#[path = "common/slot_groups.rs"]
+#[path = "common/hash_slot_groups.rs"]
 #[allow(dead_code)]
-mod slot_groups;
-use slot_groups::TestGroups;
+mod hash_slot_groups;
+use hash_slot_groups::TestGroups;
 
 async fn seed(writer: &ChunkStore, purpose: u8, low: u64) -> ChunkId {
     let id = ChunkId {
         high: u64::from(purpose) << 56,
         low,
     };
+    let unit = ChunkType::try_from(i32::from(purpose))
+        .unwrap()
+        .bitmap_unit_bytes();
     writer
         .put_chunk(&Chunk {
             id: Some(id),
+            bitmap_unit_bytes: unit,
+            capacity: 32,
+            acknowledged_cursor: 24 * 1024,
+            strips: vec![ChunkStrip {
+                capacity: 32,
+                usage_bitmap: if unit == 0 { vec![] } else { vec![0b0010_0101] },
+                ..Default::default()
+            }],
             modify_ts: 1,
             state: ChunkState::Active as i32,
             chunk_type: i32::from(purpose),
@@ -43,7 +54,7 @@ async fn seed(writer: &ChunkStore, purpose: u8, low: u64) -> ChunkId {
 
 async fn assert_domain_scan(domain: ChunkDomain, foreign: u8, purposes: &[u8]) {
     let test = TestGroups::start().await;
-    let layout = ChunkSlotBootstrap {
+    let layout = ChunkHashSlotBootstrap {
         service_instances: vec![1],
         storage_groups: vec![ChunkStorageGroup {
             store_id: 0,
@@ -76,6 +87,18 @@ async fn assert_domain_scan(domain: ChunkDomain, foreign: u8, purposes: &[u8]) {
         1,
         "a scoped scan must not transfer pages belonging only to another maintenance domain"
     );
+    for chunk in chunks {
+        assert_eq!(
+            chunk.bitmap_unit_bytes,
+            ChunkType::try_from(chunk.chunk_type).unwrap().bitmap_unit_bytes()
+        );
+        let expected: &[u8] = if chunk.bitmap_unit_bytes == 0 {
+            &[]
+        } else {
+            &[0b0010_0101]
+        };
+        assert_eq!(chunk.strips[0].usage_bitmap, expected);
+    }
     let reservations = reader.scan_reservation_groups(100).await.unwrap();
     assert_eq!(
         reservations
@@ -105,7 +128,7 @@ async fn assert_domain_scan(domain: ChunkDomain, foreign: u8, purposes: &[u8]) {
         );
     }
     let after_domain = ChunkId {
-        high: 8 << 56,
+        high: 11 << 56,
         low: 0,
     };
     let _ = test.kv.drain_window();
@@ -119,7 +142,12 @@ async fn assert_domain_scan(domain: ChunkDomain, foreign: u8, purposes: &[u8]) {
 
 #[tokio::test]
 async fn user_data_scans_exclude_system_pages_before_transfer() {
-    Box::pin(assert_domain_scan(ChunkDomain::UserData, 1, &[4, 5, 6, 7])).await;
+    Box::pin(assert_domain_scan(
+        ChunkDomain::UserData,
+        1,
+        &[4, 5, 6, 7, 8, 9, 10],
+    ))
+    .await;
 }
 
 #[tokio::test]

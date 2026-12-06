@@ -307,7 +307,8 @@ pub(super) async fn reclaim_excluded(
                     "unattached candidate contains committed data".into(),
                 ));
             }
-            chunks.seal(record.chunk_id, epoch, 0).await?;
+            // Not this writer's chunk to seal. It is empty, so it is deleted
+            // as it is.
             chunks.release_trimmed(record.chunk_id, 0, 0).await?;
             metadata
                 .remove_candidate(name, record.sequence, record.chunk_id)

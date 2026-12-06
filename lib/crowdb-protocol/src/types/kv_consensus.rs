@@ -68,9 +68,11 @@ pub struct PromiseResponse {
     pub membership_epoch: u64,
     /// P5 M2: set when the proposer's membership_epoch did not exactly
     /// match `membership_epoch` above. Distinct from `rejected`/`term_stale`
-    /// -- the proposer must not bump its ballot in response, only refresh
-    /// its membership view.
+    /// -- the proposer stops and keeps its own epoch.
     pub epoch_mismatch: bool,
+    /// The responder has applied the slot: it is decided, and the proposer
+    /// finds its value by resolve instead of raising its ballot.
+    pub decided: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -142,6 +144,9 @@ pub struct PreVoteRequest {
     pub candidate_id: u64,
     pub accepted_log_tip_slot: u64,
     pub accepted_log_tip_term: u64,
+    /// The candidate's membership epoch: a vote counts only in the
+    /// configuration it was asked in.
+    pub membership_epoch: u64,
     pub request_id: u64,
     pub request_create_ms: u64,
 }
@@ -171,6 +176,9 @@ pub struct RequestVoteRequest {
     pub candidate_id: u64,
     pub accepted_log_tip_slot: u64,
     pub accepted_log_tip_term: u64,
+    /// The candidate's membership epoch: a vote counts only in the
+    /// configuration it was asked in.
+    pub membership_epoch: u64,
     pub request_id: u64,
     pub request_create_ms: u64,
 }
@@ -294,33 +302,6 @@ pub struct BatchChosenNotification {
     pub ballot_round: u64,
 }
 
-/// R65: follower-driven catch-up request. The follower sends this for a
-/// slot it is missing or has a stale value at a lower ballot. The leader
-/// replies with the chosen value + ballot, or runs classic Paxos to resolve
-/// the slot if the leader itself doesn't have it.
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
-pub struct FetchGapRequest {
-    pub version: u32,
-    pub group_id: u64,
-    pub slot: u64,
-    pub term: u64,
-    pub leader_id: u64,
-}
-
-/// R65: leader's reply to a FetchGap request. Carries the chosen value at
-/// the chosen ballot so the follower can overwrite any stale lower-ballot
-/// value and apply.
-#[derive(Clone, Debug, PartialEq, Default)]
-pub struct FetchGapResponse {
-    pub version: u32,
-    pub group_id: u64,
-    pub slot: u64,
-    pub term: u64,
-    pub ballot_round: u64,
-    pub leader_id: u64,
-    pub payload: Vec<u8>,
-}
-
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct LearnerStreamRequest {
     pub frame: Option<learner_stream_request::Frame>,
@@ -334,7 +315,6 @@ pub mod learner_stream_request {
         Heartbeat(super::HeartbeatRequest),
         Chosen(super::ChosenNotification),
         BatchChosen(super::BatchChosenNotification),
-        FetchGap(super::FetchGapRequest),
     }
 }
 
@@ -349,7 +329,6 @@ pub mod learner_stream_response {
     pub enum Frame {
         Accepted(super::AcceptedResponse),
         Heartbeat(super::HeartbeatResponse),
-        FetchGapReply(super::FetchGapResponse),
     }
 }
 

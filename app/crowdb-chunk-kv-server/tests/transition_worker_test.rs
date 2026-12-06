@@ -25,9 +25,10 @@ use crowdb_chunk_stream::{
     StreamRecordState, StreamRegistry,
 };
 use crowdb_protocol::chunk_kv::{
-    AuthorityReleaseProof, ChunkKvRangeCatalogEntry, Id128, KeyRange, OwnerDescriptor, PartitionArtifact,
-    SplitChildAssignment, SplitPhase, SplitTransition, TargetReadinessProof, TransferPhase,
-    TransferReadinessLimits, TransferTransition,
+    AuthorityReleaseProof, ChunkKvRangeCatalogEntry, ChunkKvRangeCatalogHead, ChunkKvRangeCatalogPage,
+    ChunkKvRangeCatalogPageRef, ChunkKvRangeCatalogPartitionState, Id128, KeyRange, OwnerDescriptor,
+    PartitionArtifact, SplitChildAssignment, SplitPhase, SplitTransition, TargetReadinessProof,
+    TransferPhase, TransferReadinessLimits, TransferTransition,
 };
 use tokio::sync::Mutex;
 
@@ -100,6 +101,19 @@ async fn partition(
     artifact: &PartitionArtifact,
     prepared: bool,
 ) -> Partition {
+    partition_with_tree(partition_id, range, epoch, artifact, prepared)
+        .await
+        .0
+}
+
+/// The partition together with its tree, which records the pins released on it.
+async fn partition_with_tree(
+    partition_id: Id128,
+    range: KeyRange,
+    epoch: u64,
+    artifact: &PartitionArtifact,
+    prepared: bool,
+) -> (Partition, Arc<MemoryPartitionTree>) {
     let store = Arc::new(MemoryStreamStore::new(4_096));
     let stream = ChunkStream::create(
         StreamRecord {
@@ -120,14 +134,15 @@ async fn partition(
     )
     .await
     .unwrap();
-    let tree: Arc<dyn PartitionTree> = Arc::new(MemoryPartitionTree::with_tree_id(artifact.tree_id));
+    let memory = Arc::new(MemoryPartitionTree::with_tree_id(artifact.tree_id));
+    let tree: Arc<dyn PartitionTree> = memory.clone();
     let journal: Arc<dyn PartitionJournal> =
         Arc::new(StreamPartitionJournal::new(stream, artifact.stream_name).unwrap());
     let partition_range = PartitionRange {
         start: Some(range.start),
         end: range.end,
     };
-    if prepared {
+    let partition = if prepared {
         Partition::recover_prepared_assignment(
             PartitionId {
                 high: partition_id.high,
@@ -163,7 +178,8 @@ async fn partition(
             journal,
         )
         .unwrap()
-    }
+    };
+    (partition, memory)
 }
 
 struct FakeStorage {
@@ -180,6 +196,20 @@ struct LiveCatchupStorage {
 
 #[async_trait]
 impl TransitionStorage for LiveCatchupStorage {
+    async fn recover_split_parent(
+        &self,
+        _: &ChunkKvRangeCatalogEntry,
+        _: Id128,
+    ) -> Result<Partition, MonitorError> {
+        panic!("unexpected reassignment")
+    }
+    async fn recover_handoff_child(&self, _: &SplitTransition) -> Result<Partition, MonitorError> {
+        panic!("unexpected reassignment")
+    }
+    async fn release_aborted_child_pin(&self, _: &SplitTransition) -> Result<(), MonitorError> {
+        panic!("unexpected split abort")
+    }
+
     async fn recover_partition(&self, _entry: &ChunkKvRangeCatalogEntry) -> Result<Partition, MonitorError> {
         self.recover_calls.fetch_add(1, Ordering::Relaxed);
         Ok(self.recovered.clone())
@@ -218,6 +248,20 @@ impl TransitionStorage for LiveCatchupStorage {
 
 #[async_trait]
 impl TransitionStorage for FakeStorage {
+    async fn recover_split_parent(
+        &self,
+        _: &ChunkKvRangeCatalogEntry,
+        _: Id128,
+    ) -> Result<Partition, MonitorError> {
+        panic!("unexpected reassignment")
+    }
+    async fn recover_handoff_child(&self, _: &SplitTransition) -> Result<Partition, MonitorError> {
+        panic!("unexpected reassignment")
+    }
+    async fn release_aborted_child_pin(&self, _: &SplitTransition) -> Result<(), MonitorError> {
+        panic!("unexpected split abort")
+    }
+
     async fn recover_partition(&self, _entry: &ChunkKvRangeCatalogEntry) -> Result<Partition, MonitorError> {
         Ok(self.recovered.clone())
     }
@@ -380,6 +424,7 @@ fn split_transition() -> SplitTransition {
         planned_at_ms: 0,
         phase: SplitPhase::ParentPreparing,
         handoff_proof: None,
+        recovery_assignment: None,
         readiness_proof: None,
         failure: None,
     }
@@ -780,6 +825,7 @@ async fn repeated_local_split_uses_current_retained_writer() {
         planned_at_ms: 0,
         phase: SplitPhase::ParentPreparing,
         handoff_proof: None,
+        recovery_assignment: None,
         readiness_proof: None,
         failure: None,
     };
@@ -972,4 +1018,230 @@ async fn failed_transfer_does_not_starve_independent_split_processing() {
         .unwrap();
     assert_eq!(stored.phase, SplitPhase::ChildPrepared);
     assert_eq!(stored.readiness_proof.unwrap().cutover_seq, 8);
+}
+
+fn transition_pin(id: Id128) -> crowdb_chunk_kv::TransitionId {
+    crowdb_chunk_kv::TransitionId {
+        high: id.high,
+        low: id.low,
+    }
+}
+
+/// The target of a committed transfer stops before it releases the pin on the
+/// source's base root, and the partition moves on to another instance. The
+/// pin is keyed by the transfer, so the instance that hosts the partition now
+/// releases it. The source's fenced handle of the old epoch leaves it to them.
+#[tokio::test]
+async fn the_current_host_releases_the_pin_of_a_committed_transfer_it_took_no_part_in() {
+    for (instance, epoch, releases) in [(3_u64, 5_u64, 1_u64), (1, 3, 0)] {
+        let store = Arc::new(Group0ControlStore::new(Arc::new(MemoryKv::default())));
+        let mut transition = transfer(TransferPhase::CatalogCommitted);
+        let proof = TargetReadinessProof {
+            target_instance_id: 2,
+            target_epoch: 4,
+            artifact: transition.target_artifact.clone(),
+            durable_tail: 0,
+        };
+        transition.release_proof = Some(AuthorityReleaseProof::LeaseExpired {
+            activation_not_before_ms: 105,
+        });
+        transition.readiness_proof = Some(proof.clone());
+        transition.catchup_proof = Some(proof);
+        store.persist_transfer_transition(&transition, 0).await.unwrap();
+        let (hosted, tree) = partition_with_tree(
+            transition.partition_id,
+            KeyRange::default(),
+            epoch,
+            &transition.target_artifact,
+            false,
+        )
+        .await;
+        let service =
+            Arc::new(ChunkKvService::new(test_process::TestProcess::authority(instance), 4).unwrap());
+        service.install_partition(&hosted).unwrap();
+        let executor = Arc::new(
+            TransitionExecutor::with_storage(
+                instance,
+                service,
+                Arc::new(FakeStorage {
+                    recovered: hosted.clone(),
+                    split: split_artifact(&split_transition()),
+                    expected_split_parent_range: None,
+                }),
+                8,
+            )
+            .unwrap(),
+        );
+        TransitionProcessor::new(instance, store, executor)
+            .tick()
+            .await
+            .unwrap();
+        let (calls, last) = tree.unpinned_for_tests();
+        assert_eq!(calls, releases, "instance {instance}");
+        if releases != 0 {
+            assert_eq!(last, transition_pin(transition.transition_id));
+        }
+    }
+}
+
+/// A split its named owner prepared and the monitor then committed.
+async fn committed_split(store: &Arc<Group0ControlStore>) -> SplitTransition {
+    let mut transition = split_transition();
+    transition.phase = SplitPhase::Planned;
+    store.persist_split_transition(&transition, 0).await.unwrap();
+    let parent = partition(
+        transition.parent_id,
+        transition.parent_range.clone(),
+        transition.parent_epoch,
+        &transition.parent_artifact,
+        false,
+    )
+    .await;
+    let service = Arc::new(ChunkKvService::new(test_process::TestProcess::authority(1), 4).unwrap());
+    service.install_partition(&parent).unwrap();
+    let executor = Arc::new(
+        TransitionExecutor::with_storage(
+            1,
+            service,
+            Arc::new(FakeStorage {
+                recovered: partition(id(9), KeyRange::default(), 1, &artifact(99), true).await,
+                split: split_artifact(&transition),
+                expected_split_parent_range: None,
+            }),
+            8,
+        )
+        .unwrap(),
+    );
+    TransitionProcessor::new(1, Arc::clone(store), executor)
+        .tick()
+        .await
+        .unwrap();
+    let (mut committed, revision) = store
+        .load_split_transition(transition.transition_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(committed.phase, SplitPhase::ChildPrepared);
+    committed.phase = SplitPhase::CatalogCommitted;
+    store
+        .persist_split_transition(&committed, revision)
+        .await
+        .unwrap();
+    committed
+}
+
+/// The catalog after both sides of `split` moved to `successor` and the child
+/// was materialized: one epoch on, no overlay and no split marker.
+fn materialized_split_catalog(
+    split: &SplitTransition,
+    successor: &OwnerDescriptor,
+) -> (ChunkKvRangeCatalogHead, ChunkKvRangeCatalogPage) {
+    let entry =
+        |partition_id, range: KeyRange, owner_epoch, artifact: &PartitionArtifact| ChunkKvRangeCatalogEntry {
+            partition_id,
+            range,
+            owner: successor.clone(),
+            owner_epoch,
+            state: ChunkKvRangeCatalogPartitionState::Serving,
+            artifact: PartitionArtifact {
+                tail_overlay: None,
+                ..artifact.clone()
+            },
+            transition_id: None,
+        };
+    let mut page = ChunkKvRangeCatalogPage {
+        generation: 1,
+        page_index: 0,
+        entries: vec![
+            entry(
+                split.parent_id,
+                KeyRange {
+                    start: Vec::new(),
+                    end: Some(split.split_key.clone()),
+                },
+                split.parent_next_epoch + 1,
+                &split.retained_parent_artifact,
+            ),
+            entry(
+                split.child.partition_id,
+                split.child.range.clone(),
+                split.child.owner_epoch + 1,
+                &split.child.artifact,
+            ),
+        ],
+        checksum: [0; 32],
+    };
+    page.seal().unwrap();
+    let mut head = ChunkKvRangeCatalogHead {
+        generation: 1,
+        previous_generation: None,
+        pages: vec![ChunkKvRangeCatalogPageRef {
+            page_generation: 1,
+            page_index: 0,
+            first_key: Vec::new(),
+            page_checksum: page.checksum,
+        }],
+        checksum: [0; 32],
+    };
+    head.seal().unwrap();
+    (head, page)
+}
+
+/// The owner of a split stops after the catalog cleared the split's markers
+/// and before it released the two pins, and both sides move to another
+/// instance. That instance hosts the partitions, so it releases the pins
+/// although the split names another owner, and only once its catalog shows
+/// the child independent.
+#[tokio::test]
+async fn the_current_host_releases_the_pins_of_a_split_whose_owner_is_gone() {
+    let store = Arc::new(Group0ControlStore::new(Arc::new(MemoryKv::default())));
+    let committed = committed_split(&store).await;
+    let (parent, parent_tree) = partition_with_tree(
+        committed.parent_id,
+        KeyRange {
+            start: Vec::new(),
+            end: Some(committed.split_key.clone()),
+        },
+        committed.parent_next_epoch + 1,
+        &committed.retained_parent_artifact,
+        false,
+    )
+    .await;
+    let (child, child_tree) = partition_with_tree(
+        committed.child.partition_id,
+        committed.child.range.clone(),
+        committed.child.owner_epoch + 1,
+        &committed.child.artifact,
+        false,
+    )
+    .await;
+    let service = Arc::new(ChunkKvService::new(test_process::TestProcess::authority(2), 4).unwrap());
+    service.install_partition(&parent).unwrap();
+    service.install_partition(&child).unwrap();
+    let executor = Arc::new(
+        TransitionExecutor::with_storage(
+            2,
+            service.clone(),
+            Arc::new(FakeStorage {
+                recovered: partition(id(9), KeyRange::default(), 1, &artifact(99), true).await,
+                split: split_artifact(&committed),
+                expected_split_parent_range: None,
+            }),
+            8,
+        )
+        .unwrap(),
+    );
+    let processor = TransitionProcessor::new(2, Arc::clone(&store), executor);
+
+    // This instance has no catalog yet that shows the child independent.
+    processor.tick().await.unwrap();
+    assert_eq!(parent_tree.unpinned_for_tests().0, 0);
+    assert_eq!(child_tree.unpinned_for_tests().0, 0);
+
+    let (head, page) = materialized_split_catalog(&committed, &owner(2));
+    service.install_catalog(&head, &[page]).unwrap();
+    processor.tick().await.unwrap();
+    let pin = transition_pin(committed.transition_id);
+    assert_eq!(parent_tree.unpinned_for_tests(), (1, pin));
+    assert_eq!(child_tree.unpinned_for_tests(), (1, pin));
 }

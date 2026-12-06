@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-use super::web_legacy::{bootstrap, get};
+use super::web_node::{bootstrap, get};
 use reqwest::Client;
 use serde_json::{json, Value};
 

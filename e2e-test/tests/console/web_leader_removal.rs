@@ -33,8 +33,8 @@ impl Cluster {
     }
 }
 
-async fn spawn_five_node_cluster(_name: &str) -> Cluster {
-    let (_, web, ips) = super::web_voters::setup(5).await;
+fn five_node_cluster() -> Cluster {
+    let (_, web, ips) = super::web_voters::setup(5);
     let nodes = ips
         .iter()
         .enumerate()
@@ -78,16 +78,40 @@ async fn create_five_node_group(cluster: &Cluster) {
     for node_id in 2u64..=5 {
         let resp = http
             .post(format!("{base}/api/stores/{sid}/groups/{gid}/replicas"))
-            .json(&json!({"node_id": node_id, "replica_id": node_id}))
+            .json(&json!({"node_id": node_id}))
             .send()
             .await
             .unwrap();
-        assert_eq!(
-            resp.status(),
-            201,
-            "add replica {node_id}: {:?}",
-            resp.text().await.ok()
-        );
+        let status = resp.status();
+        let submitted: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(status, 202, "add replica {node_id}: {submitted}");
+        // The leader of Group 0 carries the addition out: wait until the
+        // group reports that operation as succeeded.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let group: serde_json::Value = http
+                .get(format!("{base}/api/stores/{sid}/groups/{gid}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let change = &group["change"];
+            assert_eq!(
+                change["id"], submitted["operation_id"],
+                "add replica {node_id}: {group}"
+            );
+            assert_ne!(change["state"], "failed", "add replica {node_id}: {group}");
+            if change["state"] == "succeeded" {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "add replica {node_id}: {group}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
     }
 }
 
@@ -179,9 +203,9 @@ async fn role_on_node(cluster: &Cluster, node_id: u64, rid: u64) -> Option<Strin
 }
 
 #[tokio::test]
-#[ignore = "requires five owned release KV nodes and writable Web"]
+#[ignore = "requires five owned release KV nodes"]
 async fn remove_leader_from_five_node_group_elects_new_leader() {
-    let cluster = spawn_five_node_cluster("remove_leader_from_five_node_group_elects_new_leader").await;
+    let cluster = five_node_cluster();
     create_five_node_group(&cluster).await;
 
     let (leader_rid, _leader_node) = wait_for_leader(&cluster, Duration::from_secs(10), None)
@@ -235,9 +259,9 @@ async fn remove_leader_from_five_node_group_elects_new_leader() {
 }
 
 #[tokio::test]
-#[ignore = "requires five owned release KV nodes and writable Web"]
+#[ignore = "requires five owned release KV nodes"]
 async fn remove_unreachable_leader_retains_group0_membership() {
-    let cluster = spawn_five_node_cluster("remove_unreachable_leader_retains_group0_membership").await;
+    let cluster = five_node_cluster();
     create_five_node_group(&cluster).await;
 
     let (leader_rid, leader_node) = wait_for_leader(&cluster, Duration::from_secs(10), None)
@@ -245,7 +269,8 @@ async fn remove_unreachable_leader_retains_group0_membership() {
         .expect("leader should be elected in 5-node group");
 
     // Kill the leader process before asking the console to remove it.
-    // Physical removal must fail closed and preserve Group-0 membership.
+    // The removal is submitted, fails before its change is recorded and
+    // preserves Group-0 membership: the request reports how it ended.
     let index = usize::try_from(leader_node - 1).unwrap();
     crate::common::control::node("kill", index).await;
     let dead = Instant::now() + Duration::from_secs(5);
@@ -263,6 +288,26 @@ async fn remove_unreachable_leader_retains_group0_membership() {
     let sid = Cluster::sid();
     let gid = Cluster::gid();
 
+    // The node that stopped may have led Group 0 as well. The console answers
+    // 502 until Group 0 has a leader again; the removal is asked for then.
+    let recovered = Instant::now() + super::web_voters::RECOVERY;
+    loop {
+        let view = http
+            .get(format!("{base}/api/stores/{sid}/groups/{gid}"))
+            .send()
+            .await
+            .unwrap();
+        if view.status() == 200 {
+            break;
+        }
+        assert!(
+            Instant::now() < recovered,
+            "Group 0 did not answer again: {}",
+            view.text().await.unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
     let resp = http
         .delete(format!(
             "{base}/api/stores/{sid}/groups/{gid}/replicas/{leader_rid}"
@@ -273,11 +318,11 @@ async fn remove_unreachable_leader_retains_group0_membership() {
     let status = resp.status();
     let error = resp.text().await.unwrap();
     assert_eq!(
-        status, 500,
+        status, 409,
         "delete must fail closed when the target is unreachable: {error}"
     );
     assert!(
-        error.contains("error sending request"),
+        error.contains("failed") && error.contains("error sending request"),
         "unexpected error: {error}"
     );
 

@@ -4,8 +4,8 @@
 // CT14: concurrent readers while a single writer applies/flushes/splits/merges.
 // Run under TSan/ASan to catch races and use-after-free in epoch reclamation.
 #include "btree/tree_core_access.h"
-#include "crowdb-tree/backend/page_store.h"
 #include "crowdb-tree/crowdb-tree.h"
+#include "crowdb-tree/page_store/page_store.h"
 
 #include <gtest/gtest.h>
 
@@ -38,7 +38,7 @@ std::string make_key(int i)
 // transition must not be touched by a concurrent reader.
 TEST(Stress, ConcurrentDemandLoadAfterRecovery)
 {
-    MemPageStore store(1);
+    PageMemStore store(1);
     Config       opt;
     opt.page_store       = &store;
     opt.max_delta_len    = 1;
@@ -175,14 +175,14 @@ TEST(Stress, ConcurrentReadersSingleWriter)
 }
 
 // plan-tree #5 B3: scan() no longer holds write_mutex_ (epoch guard only),
-// walking L1 leaf-by-leaf via right_sibling instead of materializing the whole
+// walking L1 leaf-by-leaf along the index path instead of materializing the whole
 // tree under a lock. Unlike ConcurrentReadersSingleWriter above (which mostly
 // exercises get() and only checks scan() once at the end), this test hammers
 // scan() itself on every iteration concurrently with heavy split/merge churn
 // and validates the invariants that must hold for *any* torn/mid-mutation
 // snapshot a lock-free scan can observe: sorted order, no duplicate keys, every
 // key actually matches the prefix, and no corrupted (malformed) value -- i.e.
-// no missed right_sibling catch-up, no double-visited leaf, no crash/UAF
+// no missed leaf after a split, no double-visited leaf, no crash/UAF
 // (run under TSan/ASan).
 TEST(Stress, ConcurrentScanDuringChurnNoCorruption)
 {

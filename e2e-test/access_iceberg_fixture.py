@@ -11,8 +11,19 @@ from chunk_kv_fixture import ChunkKvCluster
 from fixture import HTTP, wait
 
 
+def access_config(file_grant_ttl_ms=None):
+    """The configuration both frontends start with.
+
+    A case that waits out a catalog's whole Clear grace names a short file grant
+    lifetime; the others keep the server's own.
+    """
+    lifetime = "" if file_grant_ttl_ms is None else f"file_grant_ttl_ms = {file_grant_ttl_ms}\n"
+    return (f"[iceberg]\nlarge_mirror_copies = 2\n{lifetime}\n"
+            "[iceberg.small_write]\nconversion_enabled = false\nmirror_copies = 2\n")
+
+
 class AccessIcebergCluster(ChunkKvCluster):
-    def __init__(self, image, artifacts, bundle, native_files=False, catalog_lifecycle=False, gc_worker=False, gc_page_items=None, gc_interval_ms=100, gc_catalogs=(), deferred_access=False, **kwargs):
+    def __init__(self, image, artifacts, bundle, native_files=False, catalog_lifecycle=False, gc_worker=False, gc_page_items=None, gc_interval_ms=100, gc_catalogs=(), deferred_access=False, file_grant_ttl_ms=None, gc_retry_base_ms=None, **kwargs):
         self.native_files = native_files
         self.catalog_lifecycle = catalog_lifecycle or gc_worker
         self.deferred_access = deferred_access
@@ -20,6 +31,8 @@ class AccessIcebergCluster(ChunkKvCluster):
         self.gc_page_items = gc_page_items
         self.gc_interval_ms = gc_interval_ms
         self.gc_catalogs = tuple(gc_catalogs)
+        self.file_grant_ttl_ms = file_grant_ttl_ms
+        self.gc_retry_base_ms = gc_retry_base_ms
         super().__init__(image, artifacts, bundle, **kwargs)
 
     def start(self):
@@ -27,7 +40,7 @@ class AccessIcebergCluster(ChunkKvCluster):
         if not (self.native_files or self.catalog_lifecycle or self.deferred_access):
             self.client(self.bundle, "iceberg-initialize", "access_iceberg::initialize")
         config = self.artifacts / "iceberg.toml"
-        config.write_text("[iceberg]\nlarge_mirror_copies = 2\n\n[iceberg.small_write]\nconversion_enabled = false\nmirror_copies = 2\n")
+        config.write_text(access_config(self.file_grant_ttl_ms))
         for index in (12, 13):
             address = str(ipaddress.ip_address(self.addresses[0]) + index)
             environment = (
@@ -48,6 +61,8 @@ class AccessIcebergCluster(ChunkKvCluster):
                     environment += (f"CROWDB_ICEBERG_GC_INTERVAL_MS={self.gc_interval_ms}",)
                 if self.gc_page_items is not None:
                     environment += (f"CROWDB_ICEBERG_GC_PAGE_ITEMS={self.gc_page_items}",)
+                if self.gc_retry_base_ms is not None:
+                    environment += (f"CROWDB_ICEBERG_GC_RETRY_BASE_MS={self.gc_retry_base_ms}",)
             observed = start_node(self, index, node_data(self, index),
                 ("server", "access", "iceberg", "--config", "/opt/crowdb/etc/e2e-iceberg.toml", "serve"),
                 address, environment=environment,

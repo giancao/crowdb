@@ -21,7 +21,7 @@ fn counter_total(registry: Option<&MetricsRegistry>, name: &str) -> Option<u64> 
         })
 }
 
-use crate::cluster::group::{PxGroup, RemoteReplicaKind};
+use crate::cluster::group::{DecideThrough, ProposeResult, PxGroup, RemoteReplicaKind};
 use crate::cluster::group_config::{PxGroupConfig, PxGroupMember};
 use crate::cluster::local_replica::PxLocalReplica;
 use crate::cluster::remote_replica::PxRemoteReplica;
@@ -31,7 +31,33 @@ use crate::common::report::OperationReport;
 use crate::paxos::roles::SlotIndex;
 use crate::paxos::{PxGroupId, PxNodeId};
 
+/// What a member holds of the history after a slot: the answer to
+/// [`PxGroup::history_after_is_held`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeldHistory {
+    /// The member's membership epoch.
+    pub membership_epoch: u64,
+    /// Bytes of journal in the member's segments that may carry slots after
+    /// the one asked about. The segment that holds that slot counts whole.
+    pub journal_bytes: u64,
+}
+
 impl PxGroup {
+    /// The live key and value bytes of the root the local Tree has open,
+    /// when the Tree's summary of that root is exact. `None` for another
+    /// engine or a summary that is not exact.
+    #[must_use]
+    pub fn local_tree_live_bytes(&self) -> Option<u64> {
+        let stats = self
+            .local_replica
+            .learner
+            .engine()
+            .as_any()
+            .downcast_ref::<crate::kv::CrowdbTreeEngine>()?
+            .stats();
+        stats.summary_exact.then_some(stats.summary_live_logical_bytes)
+    }
+
     /// Seed the membership epoch from a persisted/prior value, without
     /// going through the bump logic in [`Self::add_remote_replica`] /
     /// [`Self::remove_remote_replica`]. Used by restart-from-disk restore
@@ -41,35 +67,36 @@ impl PxGroup {
         self.membership_epoch.store(epoch, Ordering::Release);
     }
 
-    /// Adopt `epoch` if it is higher than the current membership epoch,
-    /// using a compare-and-swap loop so concurrent callers don't clobber
-    /// each other. Returns the epoch now in effect.
+    /// Have every slot up to `boundary` decided, for the configuration that
+    /// follows this one: its members must hold them before it exists.
     ///
-    /// This is the "refresh its membership view" action the proto comment
-    /// on `epoch_mismatch` prescribes: when a peer reports a higher epoch
-    /// (because it observed a voting-set change we haven't seen yet), we
-    /// converge upward so the next Prepare/Accept matches. We never lower
-    /// the epoch — a stale proposer must not drag an acceptor backwards.
-    pub fn adopt_membership_epoch(&self, epoch: u64) -> u64 {
-        let mut current = self.membership_epoch.load(Ordering::Acquire);
-        while epoch > current {
-            match self
-                .membership_epoch
-                .compare_exchange(current, epoch, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => {
-                    info!(
-                        g = self.group_id,
-                        old_epoch = current,
-                        new_epoch = epoch,
-                        "membership epoch adopted from peer (converging upward)"
-                    );
-                    return epoch;
-                }
-                Err(actual) => current = actual,
+    /// A `NoOp` is proposed at or above the boundary, and the leader's
+    /// repair then fills what is open below it. A slot between the leader's
+    /// ceiling and the boundary was chosen by nobody: a majority that chose
+    /// it would share a voter with this leader's election, and the ceiling
+    /// would cover it.
+    pub async fn decide_through(&self, boundary: SlotIndex) -> DecideThrough {
+        let replica = &self.local_replica;
+        let term = replica.current_term_snapshot();
+        if !self.leads_term(term) || !self.leader_read_ready() {
+            return DecideThrough::NotLeader;
+        }
+        if replica.contiguous_chosen() >= boundary {
+            return DecideThrough::Done;
+        }
+        if replica.last_chosen_slot() < boundary {
+            self.next_slot.fetch_max(boundary, Ordering::AcqRel);
+            match self.propose_in_tenure(vec![0, 0], None, None, term).await {
+                ProposeResult::Chosen { .. } => {}
+                ProposeResult::NotLeader { .. } => return DecideThrough::NotLeader,
+                _ => return DecideThrough::Pending,
             }
         }
-        current
+        if replica.contiguous_chosen() >= boundary {
+            DecideThrough::Done
+        } else {
+            DecideThrough::Pending
+        }
     }
 
     /// Bump the membership epoch by exactly 1. Called from
@@ -156,6 +183,12 @@ impl PxGroup {
         self.group_snapshot_slot.fetch_max(snapshot, Ordering::AcqRel);
     }
 
+    /// Record the coverage of the oldest persistent root a member retains.
+    /// Called from the leader heartbeat round, alongside `note_peer_applied`.
+    pub(crate) fn note_peer_retained(&self, peer_id: PxNodeId, retained: SlotIndex) {
+        self.peer_retained.lock().insert(peer_id, retained);
+    }
+
     /// Clear all peer-applied/-durable tracking and reset the published
     /// group safe-slot and snapshot-slot to `0`. Called at the start of
     /// every leader tenure: both watermarks only ever advance (via
@@ -171,6 +204,7 @@ impl PxGroup {
         self.peer_applied.lock().clear();
         self.group_safe_slot.store(0, Ordering::Release);
         self.peer_durable.lock().clear();
+        self.peer_retained.lock().clear();
         self.group_snapshot_slot.store(0, Ordering::Release);
     }
 
@@ -222,7 +256,19 @@ impl PxGroup {
         self.owner_admission = Arc::clone(&prior.owner_admission);
         self.cas_transient_map = Arc::clone(&prior.cas_transient_map);
         self.cas_request_nonce = Arc::clone(&prior.cas_request_nonce);
-        self.local_replica = PxLocalReplica::new_inheriting_election_state(prior.local_replica());
+        // A later membership epoch ends the tenure. Raising the replaced
+        // replica first fences what is still in flight on it: its proposals
+        // reach the shared acceptor through its own term check.
+        let epoch = self.membership_epoch();
+        let entered_epoch = epoch > prior.membership_epoch();
+        if entered_epoch {
+            prior.local_replica().enter_membership_epoch(epoch);
+        }
+        // Whether the replica votes belongs to the configuration being
+        // installed, not to the state it inherits.
+        let voting = self.local_replica.voting;
+        self.local_replica =
+            PxLocalReplica::new_inheriting_election_state(prior.local_replica()).with_voting(voting);
         // The inherited learner and its Tree already use this maintenance wake.
         self.flush_notify = Arc::clone(&prior.flush_notify);
         // Preserve the caller's bootstrap demotion after the last state handoff.
@@ -239,7 +285,7 @@ impl PxGroup {
         self.proposing_term
             .store(prior.proposing_term.load(Ordering::Acquire), Ordering::Release);
         self.leader_read_ready
-            .store(prior.leader_read_ready(), Ordering::Release);
+            .store(prior.leader_read_ready() && !entered_epoch, Ordering::Release);
         self.group_safe_slot
             .store(prior.group_safe_slot(), Ordering::Release);
         // Re-wire the watch registry into the inherited learner. The
@@ -271,6 +317,14 @@ impl PxGroup {
                 self.valid_replica_count += 1;
             }
         }
+        self.recompute_quorum();
+    }
+
+    /// Set whether the local replica is a voting member of this group's
+    /// configuration. A joining replica is created non-voting and becomes
+    /// voting with the install that promotes it.
+    pub fn set_local_voting(&mut self, voting: bool) {
+        self.local_replica.voting = voting;
         self.recompute_quorum();
     }
 
@@ -315,13 +369,19 @@ impl PxGroup {
     }
 
     /// Apply a persisted group configuration, wiring remote replicas from the
-    /// durable config snapshot. The local replica is skipped.
+    /// durable config snapshot. Of the local replica's entry only the voting
+    /// flag is read: a replica that was still joining comes back non-voting.
     ///
     /// This is the restore-window seed (W9): a restarted node that loads a
     /// persisted config file starts with the same intended membership it had
     /// before the crash, instead of starting as a `quorum=1` singleton.
     pub fn apply_config(&mut self, config: &PxGroupConfig) {
         let local_id = self.local_replica().id;
+        self.local_replica.voting = config
+            .members
+            .iter()
+            .find(|m| m.replica_id == local_id)
+            .map_or(true, |m| m.voting);
         let remotes: Vec<PxRemoteReplica> = config
             .members
             .iter()
@@ -330,6 +390,9 @@ impl PxGroup {
             .collect();
         self.set_remote_replicas(remotes);
         self.set_membership_epoch(config.membership_epoch);
+        self.set_membership_boundary_slot(config.membership_boundary_slot);
+        self.local_replica
+            .restore_membership_epoch(config.membership_epoch);
         debug!(
             g = self.group_id,
             local_id,
@@ -367,6 +430,7 @@ impl PxGroup {
             term,
             members,
             membership_epoch: self.membership_epoch(),
+            membership_boundary_slot: self.membership_boundary_slot(),
         };
         if let Some((store, sid, _gid)) = &self.node_config_store {
             if let Err(e) = store.save_group(*sid, &config, local_id).await {
@@ -384,26 +448,37 @@ impl PxGroup {
                     "persisted group config to node-config.json"
                 );
             }
-        } else if let Some(store) = &self.config_store {
-            if let Err(e) = store.save(&config).await {
-                error!(
-                    g = self.group_id,
-                    term,
-                    error = %e,
-                    "persist group config failed"
-                );
-            } else {
-                info!(
-                    g = self.group_id,
-                    term,
-                    replica_count = config.members.len(),
-                    "persisted group config to file"
-                );
-            }
         }
     }
 
     // ── Status ────────────────────────────────────────────────────
+
+    /// Set when this replica lacks slots that an earlier configuration
+    /// decided: it does not decide them again, it needs a snapshot.
+    fn missing_boundary_slots(&self) -> Option<String> {
+        let boundary = self.membership_boundary_slot();
+        let held = self.local_replica.contiguous_chosen();
+        (held < boundary).then(|| {
+            format!(
+                "local#{}: holds slots up to {held} of an earlier configuration that ends at {boundary}; it needs a snapshot",
+                self.local_replica.id
+            )
+        })
+    }
+
+    /// What an orchestrator reads to fix a membership boundary and to see
+    /// whether the next change may begin.
+    fn membership_status(&self) -> GroupStatus {
+        GroupStatus {
+            membership_epoch: self.membership_epoch(),
+            membership_boundary_slot: self.membership_boundary_slot(),
+            membership_boundary_report: self.membership_boundary_report(),
+            durable_slot: self.local_replica.wal().map_or(0, |wal| wal.snapshot_slot()),
+            membership_change_wait_ms: self.config.election.lease_duration_ms
+                + self.config.election.max_clock_skew_ms,
+            ..GroupStatus::default()
+        }
+    }
 
     /// Point-in-time status of this group: local replica + each remote.
     /// Used by `/topology`.
@@ -453,6 +528,10 @@ impl PxGroup {
                 self.local_replica.shutdown_apply_target(),
                 self.local_replica.learner.applying_tasks()
             ));
+        }
+        if let Some(message) = self.missing_boundary_slots() {
+            status = StatusLevel::worst(status, StatusLevel::Degraded);
+            messages.push(message);
         }
         let mut ok_voting = u32::from(self.local_replica.voting() && local_status != StatusLevel::Unhealthy);
 
@@ -514,6 +593,7 @@ impl PxGroup {
                 total_wait_us: self.inflight.total_wait_us.load(Ordering::Relaxed),
             }),
             read_state,
+            ..self.membership_status()
         }
     }
 
@@ -613,11 +693,10 @@ impl PxGroup {
             )
             .await;
         }
-        // R65: stop the FetchGap driver.
-        if let Some(handle) = self.fetchgap_handle.lock().await.take() {
+        if let Some(handle) = self.resolve_handle.lock().await.take() {
             Self::join_owned_task(
                 self.group_id,
-                "FetchGap driver",
+                "resolve driver",
                 handle,
                 per_layer_timeout,
                 &mut report,
@@ -686,6 +765,51 @@ impl PxGroup {
             .await
     }
 
+    /// Ask the member at `peer_endpoint` whether it still holds the journal
+    /// history that follows `slot`. A replica whose engine already covers
+    /// `slot` can then start from there instead of importing a snapshot:
+    /// once its members hold it as a non-voting remote it resolves what
+    /// follows `slot` in their membership epoch. Returns the member's
+    /// membership epoch and how much journal it holds after `slot`; `None`
+    /// when it reclaimed that history.
+    ///
+    /// # Errors
+    /// Returns an error when the member does not answer.
+    pub async fn history_after_is_held(
+        &self,
+        peer_endpoint: &str,
+        slot: SlotIndex,
+    ) -> Result<Option<HeldHistory>, String> {
+        use crate::paxos::resolve::PxResolveAnswer;
+        use crate::rpc::px_rpc_transport::ReplicaDestination;
+        use crate::rpc::PxRpcTransport;
+
+        let transport = PxRpcTransport::for_recovery();
+        let next = slot.saturating_add(1);
+        let mut epoch = self.membership_epoch();
+        // The member answers for its own epoch only; it names it once.
+        for _ in 0..2 {
+            let destination = ReplicaDestination {
+                endpoint: peer_endpoint,
+                replica_id: 0,
+            };
+            match transport
+                .send_resolve_query(destination, self.group_id, epoch, (next, next), true)
+                .await
+                .map_err(|error| format!("history query: {error}"))?
+            {
+                PxResolveAnswer::Reply(reply) => {
+                    return Ok((reply.trim_slot <= next).then_some(HeldHistory {
+                        membership_epoch: epoch,
+                        journal_bytes: reply.journal_bytes,
+                    }));
+                }
+                PxResolveAnswer::EpochMismatch { responder_epoch } => epoch = responder_epoch,
+            }
+        }
+        Err("history query: the member's membership epoch kept changing".to_string())
+    }
+
     /// Configured form of [`Self::join_via_snapshot`].
     ///
     /// # Errors
@@ -711,7 +835,7 @@ impl PxGroup {
             return Err("snapshot join: invalid transfer configuration".to_string());
         }
         let import_started = std::time::Instant::now();
-        let transport = PxRpcTransport::new();
+        let transport = PxRpcTransport::for_recovery();
         'restart: for attempt in 0..restart_attempts {
             let begin = transport
                 .snapshot_begin(peer_endpoint, self.group_id, chunk_bytes as u32)
@@ -904,6 +1028,8 @@ impl PxGroup {
                 .learner
                 .seed_resume_frontier(at_slot, begin.term_at_slot);
             self.set_membership_epoch(begin.membership_epoch);
+            self.local_replica
+                .restore_membership_epoch(begin.membership_epoch);
             if let Some(metrics) = self.snapshot_join_handles() {
                 metrics
                     .latency

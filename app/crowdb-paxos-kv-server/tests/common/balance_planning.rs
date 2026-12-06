@@ -94,6 +94,7 @@ async fn seed_instances(control: &Group0ControlPlane, partition_ids: &[Id128]) {
             1,
             ChunkKvExtra {
                 process_epoch: 1,
+                max_hosted_partitions: 8,
                 capacity_bytes: 1_000,
                 durable_bytes: 200,
                 request_rate: 0,
@@ -113,6 +114,7 @@ async fn seed_instances(control: &Group0ControlPlane, partition_ids: &[Id128]) {
             2,
             ChunkKvExtra {
                 process_epoch: 1,
+                max_hosted_partitions: 8,
                 capacity_bytes: 1_000,
                 ..ChunkKvExtra::default()
             },
@@ -134,6 +136,7 @@ async fn put_chunk_kv_instance(control: &Group0ControlPlane, instance_id: u64, c
             instance_id,
             rpc_endpoint: format!("127.0.0.1:{}", 17_000 + instance_id),
             last_heartbeat_ms: u64::MAX,
+            ttl_ms: 15_000,
             extra: Some(ServiceExtra {
                 chunk_kv: Some(chunk_kv),
                 ..ServiceExtra::default()
@@ -197,6 +200,7 @@ pub async fn recent_split(control: &Group0ControlPlane) {
             .unwrap(),
         phase: SplitPhase::Aborted,
         handoff_proof: None,
+        recovery_assignment: None,
         readiness_proof: None,
         failure: Some("split preparation aborted while the original source remains serving".into()),
     };

@@ -5,7 +5,7 @@
 mod frame_prefix;
 
 use crowdb_protocol::frame::{
-    FramePrefixScanner, FrameScanError, FrameScanMode, FrameScanStop, MAX_FRAME_GROUP_PAYLOAD_BYTES,
+    FramePrefixScanner, FrameScanError, FrameScanMode, FrameScanStop, MAX_FRAME_EXTENDED_PAYLOAD_BYTES,
 };
 use frame_prefix::TestFramePrefix as Test;
 use sha2::{Digest, Sha256};
@@ -16,7 +16,7 @@ mod faults;
 #[test]
 fn fragmented_input_preserves_complete_groups_offsets_and_exact_prefix_digest() {
     let first = Test::group(0, 1);
-    let large_len = 2 * MAX_FRAME_GROUP_PAYLOAD_BYTES + 17;
+    let large_len = 2 * MAX_FRAME_EXTENDED_PAYLOAD_BYTES + 17;
     let large = Test::group(first.len(), large_len);
     let last = Test::group(first.len() + large.len(), 1);
     let prefix = [first.as_slice(), large.as_slice(), last.as_slice()].concat();
@@ -45,7 +45,7 @@ fn fragmented_input_preserves_complete_groups_offsets_and_exact_prefix_digest() 
 #[test]
 fn a_missing_follower_stops_at_the_previous_append_and_cannot_skip_to_later_groups() {
     let first = Test::group(0, 1);
-    let group = Test::group(first.len(), 2 * MAX_FRAME_GROUP_PAYLOAD_BYTES + 1);
+    let group = Test::group(first.len(), 2 * MAX_FRAME_EXTENDED_PAYLOAD_BYTES + 1);
     let later = Test::group(first.len() + group.len(), 1);
     let mut bytes = [first.as_slice(), group.as_slice(), later.as_slice()].concat();
     bytes[first.len() + 65536..first.len() + group.len()].fill(0);
@@ -82,7 +82,7 @@ fn exact_capacity_and_small_extent_batches_need_no_extra_header_input() {
 fn an_incomplete_capacity_suffix_is_excluded_but_a_short_observation_is_an_error() {
     let first = Test::group(0, 1);
     let mut bytes = first.clone();
-    bytes.extend(&Test::group(first.len(), 1)[..7]);
+    bytes.extend(&Test::group(first.len(), 1)[..6]);
     let mut config = Test::config(bytes.len());
     config.required_end = first.len() as u64;
     let mut scanner = FramePrefixScanner::new(config).unwrap();
@@ -100,9 +100,14 @@ fn an_incomplete_capacity_suffix_is_excluded_but_a_short_observation_is_an_error
 
 #[test]
 fn canonical_ordinary_frames_keep_their_independent_completion_boundary() {
-    use crowdb_protocol::frame::{encode_frame, FrameMagic};
-    let bytes = encode_frame(FrameMagic::RepoLargeV2, Test::CHUNK, b"data", 1).unwrap();
+    use crowdb_protocol::frame::{encode_frame, FrameType};
+    let chunk = crowdb_protocol::common::ChunkId {
+        high: (FrameType::S3Dedicated as u64) << 56,
+        low: 17,
+    };
+    let bytes = encode_frame(FrameType::S3Dedicated, chunk, b"data", 1).unwrap();
     let mut config = Test::config(bytes.len());
+    config.chunk_id = chunk;
     config.mode = FrameScanMode::Ordinary;
     config.required_end = 3;
     let mut scanner = FramePrefixScanner::new(config).unwrap();

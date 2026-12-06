@@ -81,7 +81,7 @@ impl DatasetUploads {
             {
                 return Err(UploadError::Integrity);
             }
-            if part.part.locations.len() > *ranges {
+            if *ranges == 0 && !part.part.locations.is_empty() {
                 return Ok(false);
             }
             work.clear &= self

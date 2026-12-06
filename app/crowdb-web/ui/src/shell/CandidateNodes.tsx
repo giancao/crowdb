@@ -11,7 +11,7 @@ import { useSelection } from '../contexts/SelectionContext';
 import { Domain, type Rack } from '../types';
 import { useNodeCandidates } from './NodeCandidatesContext';
 
-export function CandidateNodes({ racks, readonly, onChange, addNodeRequest, deployment }: { deployment?: NodeDeploymentStatus; addNodeRequest?: { rackId: number; nonce: number }; racks: Rack[]; readonly?: boolean; onChange?: () => void }) {
+export function CandidateNodes({ racks, onChange, addNodeRequest, deployment }: { deployment?: NodeDeploymentStatus; addNodeRequest?: { rackId: number; nonce: number }; racks: Rack[]; onChange?: () => void }) {
   const section = useRef<HTMLElement>(null);
   const { snapshot, candidates, admissions, policy, saving, unavailable, policyUnavailable, actionError, setActionError, changeAutoJoin } = useNodeCandidates();
   const { selectedEntity, inspectEntity } = useSelection();
@@ -31,7 +31,7 @@ export function CandidateNodes({ racks, readonly, onChange, addNodeRequest, depl
     const enabled = policy ? policy.candidates?.[id] ?? policy.enabled : undefined;
     const record = admissions.find(entry => entry.discovery_id === id);
     const candidate = candidates.find(entry => entry.advertisement.discovery_id === id);
-    const disabled = readonly || unavailable || saving !== undefined || !candidate;
+    const disabled = unavailable || saving !== undefined || !candidate;
     const items: MenuItem[] = [{ id: 'auto', label: enabled ? 'Disable Auto join' : 'Enable Auto join', disabled: disabled || policyUnavailable || enabled === undefined || candidate?.state !== 'unbound', onSelect: () => changeAutoJoin(id, !enabled) }];
     if (!record || record.cancelled) items.push({ id: 'join', label: 'Join node…', disabled: disabled || !racks.length || !deployment || !['unbound_draft', 'active'].includes(deployment.phase), onSelect: () => setAdmitting(id) });
     if (record && !record.confirmed && !record.cancelled) items.push({ id: 'cancel', label: 'Cancel admission', disabled, onSelect: () => run(async () => { const result = await cancelNodeAdmission(id, record.operation_id); if (result.pending.length) setActionError(`Cancellation pending: ${result.pending.join('; ')}`); }) });

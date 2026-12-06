@@ -78,7 +78,10 @@ impl ChunkAllocator for TestAllocator {
             ..Chunk::default()
         };
         self.update(|chunks| chunks.insert((id.high, id.low), chunk.clone()));
-        Ok(AllocateChunkResponse { chunk: Some(chunk) })
+        Ok(AllocateChunkResponse {
+            writer_lease_remaining_ms: req.writer_lease_ms,
+            chunk: Some(chunk),
+        })
     }
 
     async fn append_chunk(&self, req: AppendChunkRequest) -> Result<AppendChunkResponse> {

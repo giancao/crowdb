@@ -125,11 +125,12 @@ def sdk_distribution():
 
 def clients():
     build_identity = identity(ROOT, 'clients')
-    # Integration targets also build the normal CLI binary used by CARGO_BIN_EXE.
-    # Select both packages together so their shared feature graph compiles once.
-    targets = cargo(['cargo', 'test', '--release', '--locked', '-p', 'e2e-test',
-                     '-p', 'crowdb-cli', '--test', 'domain_test', '--test',
-                     'cluster_workloads_test', '--no-run'], 'root')
+    # Build the fixture's executable main alongside the integration test binaries.
+    targets = cargo(['cargo', 'build', '--release', '--locked', '-p', 'e2e-test',
+                     '-p', 'crowdb-cli', '-p', 'crowdb-console-shared',
+                     '--features', 'crowdb-console-shared/test-util', '--bin', 'crowdb-cli',
+                     '--test', 'domain_test', '--test', 'cluster_workloads_test',
+                     '--example', 'regression-fixture'], 'root')
     targets += cargo(['cargo', 'build', '--release', '--locked', '-p', 'crowdb-sdk-dataset',
                       '--example', 'payload', '--example', 'split_control'],
                      'sdk', ROOT / 'sdk/Cargo.toml')
@@ -140,6 +141,7 @@ def clients():
     required = [('e2e-test', 'domain_test', True, 'root'),
                 ('crowdb-cli', 'cluster_workloads_test', True, 'root'),
                 ('crowdb-cli', 'crowdb-cli', False, 'root'),
+                ('crowdb-console-shared', 'regression-fixture', False, 'root'),
                 ('crowdb-sdk-dataset', 'payload', False, 'sdk'),
                 ('crowdb-sdk-dataset', 'split_control', False, 'sdk'),
                 ('crowdb-iceberg-rust-client-fixture', 'crowdb-iceberg-rust-client-fixture',

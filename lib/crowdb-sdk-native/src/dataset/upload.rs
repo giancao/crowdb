@@ -21,7 +21,22 @@ impl DatasetClient {
         md5: [u8; 16],
         expires_at: u64,
     ) -> Result<UploadRecord> {
-        DatasetUploads::validate_creation(length, part_size)?;
+        self.create_multipart_upload(context, id, length, u64::from(part_size), Some(md5), expires_at)
+            .await
+    }
+
+    /// # Errors
+    /// Rejects invalid MPU geometry, conflicting identities and storage failures.
+    pub async fn create_multipart_upload(
+        &self,
+        context: OperationContext,
+        id: OperationId,
+        length: u64,
+        part_size: u64,
+        md5: Option<[u8; 16]>,
+        expires_at: u64,
+    ) -> Result<UploadRecord> {
+        DatasetUploads::validate_multipart(length, part_size)?;
         let location = DatasetUploads::location(&self.identity, id)?;
         self.control(context, |scope| async move {
             scope
@@ -30,12 +45,70 @@ impl DatasetClient {
                 .await?;
             Ok(scope
                 .uploads
-                .create(&location, length, part_size, md5, expires_at)
+                .create_multipart(&location, length, part_size, md5, expires_at)
                 .await?)
         })
         .await
     }
 
+    /// Uploads an entire stream with one object write and publishes it after verified EOF.
+    /// # Errors
+    /// Rejects truncated streams, invalid checksums and failed publication.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upload_direct(
+        &self,
+        context: OperationContext,
+        id: OperationId,
+        length: Option<u64>,
+        size_hint: Option<u64>,
+        expected_md5: Option<[u8; 16]>,
+        body: impl futures::Stream<Item = std::result::Result<bytes::Bytes, crowdb_access_dataset::UploadError>>
+            + Send,
+        expires_at: u64,
+    ) -> Result<UploadRecord> {
+        let location = DatasetUploads::location(&self.identity, id)?;
+        self.control(context, |scope| async move {
+            scope
+                .authority
+                .reserve_upload_creation(&scope.identity, id)
+                .await?;
+            Ok(scope
+                .uploads
+                .put_direct_stream(
+                    &location,
+                    length,
+                    size_hint,
+                    expected_md5,
+                    body,
+                    now(),
+                    expires_at,
+                )
+                .await?)
+        })
+        .await
+    }
+
+    /// # Errors
+    /// Returns invalid part geometry, divergent retries and durability failures.
+    pub async fn upload_part_stream(
+        &self,
+        context: OperationContext,
+        id: OperationId,
+        index: u32,
+        length: Option<u64>,
+        expected_md5: Option<[u8; 16]>,
+        body: impl futures::Stream<Item = std::result::Result<bytes::Bytes, crowdb_access_dataset::UploadError>>
+            + Send,
+    ) -> Result<UploadPart> {
+        let location = DatasetUploads::location(&self.identity, id)?;
+        self.control(context, |scope| async move {
+            Ok(scope
+                .uploads
+                .put_part_stream(&location, index, length, expected_md5, body, now())
+                .await?)
+        })
+        .await
+    }
     /// Keeps the admitted caller owner until the durable part write completes.
     /// # Errors
     /// Rejects foreign owners, invalid parts or ambiguous storage outcomes.

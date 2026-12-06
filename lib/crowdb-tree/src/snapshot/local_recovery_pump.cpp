@@ -73,9 +73,12 @@ void LocalRecoveryOperation::State::pump()
             return;
         }
         waiting = false;
-        if (!dispatch_failure.ok() ||
-            (!event_status.ok() && (stage != Stage::AnchorRead || event_status.code() != Code::kNotFound))) {
-            finish(dispatch_failure.ok() ? event_status.without_message() : dispatch_failure.without_message());
+        if (!dispatch_failure.ok()) {
+            finish(dispatch_failure.without_message());
+            return;
+        }
+        if (!event_status.ok() && (stage != Stage::RecordRead || event_status.code() != Code::kNotFound)) {
+            reject(event_status.without_message());
             return;
         }
     }
@@ -84,14 +87,38 @@ void LocalRecoveryOperation::State::pump()
         return;
     }
     switch (stage) {
-    case Stage::NextAnchor:
-        next_anchor();
+    case Stage::NextRecord:
+        next_record();
         break;
-    case Stage::AnchorRead:
-        anchor_read();
+    case Stage::RecordRead:
+        record_read();
+        break;
+    case Stage::CatalogProtected:
+        set->catalog = recovered;
+        read_catalog();
+        break;
+    case Stage::CatalogRead:
+        catalog_read();
+        break;
+    case Stage::SummariesProtected:
+        image->summaries = recovered;
+        if (opening) {
+            read_summaries();
+        }
+        else {
+            protect_directory();
+        }
+        break;
+    case Stage::SummariesRead:
+        summaries_read();
         break;
     case Stage::DirectoryProtected:
-        image->metadata->extents.push_back(recovered);
+        if (opening) {
+            image->metadata->extents.push_back(recovered);
+        }
+        else {
+            retained->directory = recovered.owner;
+        }
         read_directory();
         break;
     case Stage::DirectoryRead:
@@ -101,7 +128,13 @@ void LocalRecoveryOperation::State::pump()
         segment();
         break;
     case Stage::SegmentProtected:
-        image->metadata->segments.emplace_back(directory[segment_index], recovered);
+        if (opening) {
+            image->metadata->segments.emplace_back(directory[segment_index], recovered);
+        }
+        else {
+            segment_pages = detail::reserved_shared<RetainedRootExtents::SegmentPages>(budget.bytes, budget.bytes);
+            segment_pages->image = recovered.owner;
+        }
         read(recovered.address, recovered.length, Stage::SegmentRead);
         break;
     case Stage::SegmentRead:
@@ -123,7 +156,9 @@ void LocalRecoveryOperation::State::pump()
         dependencies();
         break;
     case Stage::Activated:
-        finish(LocalCheckpointRegistry::create(ledger, budget.bytes, anchors, &report->registry));
+        discarded.clear();
+        finish(LocalCheckpointRegistry::create(ledger, budget.bytes, limits.retention, current_set, previous_set,
+                                               &report->registry));
         break;
     }
 }

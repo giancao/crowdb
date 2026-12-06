@@ -12,7 +12,7 @@ import "./index.css";
  * Parse embedding props from the URL query string for the standalone mount.
  * This mirrors `CrowdbConsoleProps` so a reverse-proxied or embedded
  * deployment can be configured without a rebuild:
- *   ?apiPrefix=/proxy/api&readonly=1&disableModules=kv&domain=Cluster
+ *   ?apiPrefix=/proxy/api&disableModules=kv&domain=Cluster
  */
 function propsFromQuery(search: string): CrowdbConsoleProps {
   const q = new URLSearchParams(search);
@@ -20,8 +20,6 @@ function propsFromQuery(search: string): CrowdbConsoleProps {
 
   const apiPrefix = q.get("apiPrefix");
   if (apiPrefix) props.apiPrefix = apiPrefix;
-
-  if (q.get("readonly") === "1" || q.get("readonly") === "true") props.readonly = true;
 
   const disabled = (q.get("disableModules") || "")
     .split(",")

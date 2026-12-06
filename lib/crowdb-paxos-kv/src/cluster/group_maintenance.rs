@@ -19,7 +19,7 @@
 //! 3. Conditionally forces a durable WAL flush via
 //!    [`WalEngine::flush_all`] — only when
 //!    `time-since-last-wal-flush >= wal_flush_interval_ms`, so WAL data
-//!    is persisted even with `--no-fsync`. `0` disables (WAL is still
+//!    is persisted even with `node.wal_skip_fsync`. `0` disables (WAL is still
 //!    flushed on shutdown).
 //! 4. Advances the engine's GC retention watermark
 //!    ([`KVEngine::set_gc_watermark`](crate::kv::KVEngine::set_gc_watermark)),
@@ -124,14 +124,25 @@ async fn maintenance_loop(group: Weak<PxGroup>, tick: Duration, cancel: Cancella
     }
 }
 
+/// What one persistence round committed and how it ended.
+struct Persisted {
+    /// Coverage of the durable root the round committed; `0` if it
+    /// committed none.
+    at: u64,
+    status: Result<(), String>,
+}
+
 /// Await engine durability, preserving a committed watermark even if later
 /// maintenance fails. The engine selects native async or legacy blocking I/O.
+/// Shared by the maintenance loop and [`PxGroup::persist_on_request`], which
+/// may run at once: the Tree orders their rounds, and what each records
+/// here only moves forward.
 async fn persist_snapshot(
     group: &PxGroup,
     contiguous: u64,
     slot_advance: u64,
     time_elapsed: Duration,
-) -> u64 {
+) -> Persisted {
     debug!(
         contiguous_slot = contiguous,
         slot_advance,
@@ -140,7 +151,8 @@ async fn persist_snapshot(
     );
     let snap_start = std::time::Instant::now();
     let engine_arc = group.local_replica().learner.engine_arc();
-    let (at, complete) = match checkpoint_engine(engine_arc).await {
+    let host_counts_flushes = engine_arc.flushes_since_persistent().is_none();
+    let (at, status) = match checkpoint_engine(engine_arc).await {
         Ok(report) => {
             if let Err(error) = &report.status {
                 error!(
@@ -156,14 +168,15 @@ async fn persist_snapshot(
                 } else {
                     0
                 },
-                report.status.is_ok(),
+                report.status,
             )
         }
         Err(error) => {
             error!(error, "maintenance: checkpoint admission or transport failed");
-            (0, false)
+            (0, Err(error))
         }
     };
+    let complete = status.is_ok();
     let elapsed_ms = u64::try_from(snap_start.elapsed().as_millis()).unwrap_or(u64::MAX);
     if let Some(handles) = group.snapshot_handles.get() {
         let elapsed = snap_start.elapsed();
@@ -195,8 +208,19 @@ async fn persist_snapshot(
     if at > 0 {
         group
             .last_snapshot_slot
-            .store(at, std::sync::atomic::Ordering::Release);
+            .fetch_max(at, std::sync::atomic::Ordering::AcqRel);
         *group.last_snapshot_time.lock() = std::time::Instant::now();
+        // Gap 5 step 4: a committed durable root starts the next count of
+        // ordinary flushes. The native engine keeps that count itself.
+        if host_counts_flushes {
+            group
+                .flushes_since_snapshot
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        // The journal's part in recovery begins after the durable root.
+        if let Some(wal) = group.local_replica().wal() {
+            wal.set_snapshot_slot(at);
+        }
         debug!(snapshot_slot = at, "maintenance: snapshot persisted");
     } else {
         warn!(
@@ -204,7 +228,36 @@ async fn persist_snapshot(
              watermarks not advanced"
         );
     }
-    at
+    Persisted { at, status }
+}
+
+impl PxGroup {
+    /// Run one flush with persistent now, for a caller that waits for this
+    /// replica's durable coverage instead of for the maintenance triggers.
+    /// Returns the durable coverage after the round, which is what the
+    /// group status reports as `durable_slot`.
+    ///
+    /// # Errors
+    /// Returns the round's error. Coverage it committed before failing is
+    /// kept and reported by the group status.
+    pub async fn persist_on_request(&self) -> Result<u64, String> {
+        let contiguous = self.local_replica().contiguous_applied();
+        let slot_advance = contiguous.saturating_sub(self.last_snapshot_slot.load(Ordering::Acquire));
+        let time_elapsed = {
+            let prev = *self.last_snapshot_time.lock();
+            std::time::Instant::now().duration_since(prev)
+        };
+        info!(
+            contiguous_slot = contiguous,
+            slot_advance, "persistence round requested"
+        );
+        let persisted = persist_snapshot(self, contiguous, slot_advance, time_elapsed).await;
+        persisted.status?;
+        Ok(self
+            .local_replica()
+            .wal()
+            .map_or(persisted.at, |wal| wal.snapshot_slot()))
+    }
 }
 
 /// Run one maintenance pass. Exposed `pub(crate)` so tests can drive a
@@ -272,17 +325,18 @@ pub(crate) async fn run_pass(group: &PxGroup, do_flush: bool) {
         }
     });
     let flush_threshold = group.config.election.snapshot_flush_count_threshold;
-    let should_snapshot = slot_advance >= group.config.election.snapshot_slot_threshold
-        || time_elapsed >= Duration::from_millis(group.config.election.snapshot_time_threshold_ms)
-        || (flush_threshold > 0 && flush_count >= flush_threshold);
-    if should_snapshot {
-        let trigger = if slot_advance >= group.config.election.snapshot_slot_threshold {
-            "slot"
-        } else if time_elapsed >= Duration::from_millis(group.config.election.snapshot_time_threshold_ms) {
-            "time"
-        } else {
-            "flush_count"
-        };
+    let trigger = if slot_advance >= group.config.election.snapshot_slot_threshold {
+        Some("slot")
+    } else if time_elapsed >= Duration::from_millis(group.config.election.snapshot_time_threshold_ms) {
+        Some("time")
+    } else if flush_threshold > 0 && flush_count >= flush_threshold {
+        Some("flush_count")
+    } else if engine.page_relocation_due() {
+        Some("page_relocation")
+    } else {
+        None
+    };
+    if let Some(trigger) = trigger {
         info!(
             trigger,
             slot_advance,
@@ -290,24 +344,12 @@ pub(crate) async fn run_pass(group: &PxGroup, do_flush: bool) {
             flush_count,
             "maintenance: snapshot triggered"
         );
+        persist_snapshot(group, contiguous, slot_advance, time_elapsed).await;
     }
-
-    let engine_snapshot_at = if should_snapshot {
-        let at = persist_snapshot(group, contiguous, slot_advance, time_elapsed).await;
-        // Gap 5 step 4: reset the flush counter on a successful snapshot.
-        if at > 0 && native_flush_count.is_none() {
-            group
-                .flushes_since_snapshot
-                .store(0, std::sync::atomic::Ordering::Relaxed);
-        }
-        at
-    } else {
-        0
-    };
 
     // An idle/pressure pass can make pages reloadable without advancing WAL
     // durability. The following GC step only consumes durable checkpoints.
-    if !should_snapshot && engine.writeback_pending() {
+    if trigger.is_none() && engine.writeback_pending() {
         if let Some(work) = engine.writeback_async() {
             match work.await {
                 Ok(report) => {
@@ -321,7 +363,7 @@ pub(crate) async fn run_pass(group: &PxGroup, do_flush: bool) {
     }
 
     // 3. Conditionally force a durable WAL flush (real fsync, even with
-    //    --no-fsync). Gated on wal_flush_interval_ms so we don't fsync
+    //    node.wal_skip_fsync). Gated on wal_flush_interval_ms so we don't fsync
     //    every tick. The WAL writer's own pipeline mutex serializes
     //    flush commands against appends — no extra lock needed here.
     let wal_interval = group.config.election.wal_flush_interval_ms;
@@ -393,19 +435,25 @@ pub(crate) async fn run_pass(group: &PxGroup, do_flush: bool) {
         }
     }
 
-    // 5. Acceptor and WAL GC: advance local durability only after persistence.
+    // 5. Acceptor and WAL GC: a persistence round advanced local durability
+    //    when it committed its root.
     let Some(wal) = group.local_replica().wal() else {
         return;
     };
-    if engine_snapshot_at > 0 && engine_snapshot_at > wal.snapshot_slot() {
-        wal.set_snapshot_slot(engine_snapshot_at);
+    // The acceptor's history lives in memory; the WAL may be kept further
+    // back for the engine's older retained roots.
+    let trim_slot = group.acceptor_trim_slot();
+    if trim_slot == 0 {
+        return;
     }
+    group.local_replica().clear_applied_history();
+    group.local_replica().acceptor.trim(trim_slot);
+    group.local_replica().acceptor.reclaim();
+    group.local_replica().learner.forget_fetched_below(trim_slot);
     let gc_slot = group.local_reclamation_slot();
     if gc_slot == 0 {
         return;
     }
-    group.local_replica().acceptor.trim(gc_slot);
-    group.local_replica().acceptor.reclaim();
     if let Err(e) = run_gc_with_watermark(wal, gc_slot).await {
         warn!(
             error = %e,

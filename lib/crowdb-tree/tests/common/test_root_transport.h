@@ -18,12 +18,32 @@ class TestRootTransport : public detail::ChunkTransport
     detail::MemoryChunkTransport                                       memory;
     std::map<std::array<uint64_t, 2>, detail::ChunkAllocationIdentity> receipts;
     std::function<void()>                                              before_allocate;
-    std::function<bool(detail::ChunkTransportCompletion)>              after_allocate_async;
-    std::function<bool(uint32_t, detail::ChunkTransportCompletion)>    after_write_async;
-    std::function<bool(detail::ChunkTransportCompletion)>              after_read_async;
-    size_t                                                             writes        = 0;
-    size_t                                                             written_bytes = 0;
-    std::map<std::array<uint64_t /*unused*/, 2>, detail::ChunkId>      ids;
+    std::function<void()>                                              before_write;
+    // The next mirror writes and seals that fail, by count.
+    size_t fail_writes          = 0;
+    size_t fail_seals           = 0;
+    size_t fail_range_deletions = 0;
+    // The writer's lease on every chunk it holds ran out.
+    bool lease_lost = false;
+
+    [[nodiscard]] bool abandoned(detail::ChunkId /*unused*/) const noexcept override
+    {
+        return lease_lost;
+    }
+
+    std::function<bool(detail::ChunkTransportCompletion)>           after_allocate_async;
+    std::function<bool(uint32_t, detail::ChunkTransportCompletion)> after_write_async;
+    std::function<bool(detail::ChunkTransportCompletion)>           after_read_async;
+    size_t                                                          writes        = 0;
+    size_t                                                          written_bytes = 0;
+    // Chunks created, strip appends, seals and range
+    // deletions asked for.
+    size_t                                                                 allocations     = 0;
+    size_t                                                                 appends         = 0;
+    size_t                                                                 seals           = 0;
+    size_t                                                                 range_deletions = 0;
+    std::map<std::array<uint64_t, 2>, std::vector<detail::ChunkByteRange>> cleared_ranges;
+    std::map<std::array<uint64_t /*unused*/, 2>, detail::ChunkId>          ids;
 
     bool fixed_staging_supported() const noexcept override
     {
@@ -44,6 +64,7 @@ class TestRootTransport : public detail::ChunkTransport
         if (!protected_allocation) {
             return Status::corruption();
         }
+        ++allocations;
         detail::ChunkId physical;
         auto            status = memory.allocate_mirror_chunk(bytes, epoch, &physical, purpose);
         if (status.ok()) {
@@ -89,6 +110,13 @@ class TestRootTransport : public detail::ChunkTransport
     Status write_fixed_mirror(detail::ChunkId id, uint32_t mirror, uint64_t offset, const uint8_t *data, size_t size,
                               detail::ChunkIoContext /*unused*/) override
     {
+        if (before_write) {
+            before_write();
+        }
+        if (fail_writes != 0) {
+            --fail_writes;
+            return Status::unavailable();
+        }
         return write_mirror(id, mirror, offset, data, size);
     }
 
@@ -132,14 +160,58 @@ class TestRootTransport : public detail::ChunkTransport
         return memory.read_mirror(ids.at({id.high, id.low}), mirror, offset, data, size);
     }
 
-    Status advance_write(detail::ChunkId id, uint64_t expected, uint64_t bytes) override
-    {
-        return memory.advance_write(ids.at({id.high, id.low}), expected, bytes);
-    }
-
     Status seal_chunk(detail::ChunkId id, uint64_t epoch, uint64_t bytes) override
     {
+        ++seals;
+        if (fail_seals != 0) {
+            --fail_seals;
+            return Status::unavailable();
+        }
         return memory.seal_chunk(ids.at({id.high, id.low}), epoch, bytes);
+    }
+
+    Status append_strips(detail::ChunkId id, uint64_t bytes) override
+    {
+        ++appends;
+        auto status = memory.append_strips(ids.at({id.high, id.low}), bytes);
+        if (status.ok()) {
+            receipts.at({id.high, id.low}).physical_bytes += bytes * 2;
+        }
+        return status;
+    }
+
+    Status record_written(detail::ChunkId id, uint64_t boundary) override
+    {
+        return memory.record_written(ids.at({id.high, id.low}), boundary);
+    }
+
+    Status delete_chunk_ranges(detail::ChunkId id, std::span<const detail::ChunkByteRange> ranges,
+                               bool *chunk_deleted) override
+    {
+        ++range_deletions;
+        if (fail_range_deletions != 0) {
+            --fail_range_deletions;
+            return Status::unavailable("injected range deletion failure");
+        }
+        const auto found = ids.find({id.high, id.low});
+        if (found == ids.end()) {
+            if (chunk_deleted != nullptr) {
+                *chunk_deleted = true;
+            }
+            return Status::Ok();
+        }
+        auto status = memory.delete_chunk_ranges(found->second, ranges, chunk_deleted);
+        if (status.ok()) {
+            auto &cleared = cleared_ranges[{id.high, id.low}];
+            cleared.insert(cleared.end(), ranges.begin(), ranges.end());
+        }
+        return status;
+    }
+
+    // A chunk nothing was written into is given up.
+    Status delete_chunk(detail::ChunkId /*unused*/) override
+    {
+        return Status::Ok();
     }
 
     Status query_chunk(detail::ChunkId id, detail::ChunkLayout *out) const override

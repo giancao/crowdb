@@ -20,8 +20,8 @@ use crowdb_protocol::chunk_task::{
     TASK_KIND_FINALIZE_CHUNK,
 };
 use crowdb_protocol::chunkdb::rpc::{
-    Chunk, ChunkState as ProtoChunkState, ChunkStrip, ChunkType, Strip, StripCleanupIntent,
-    StripReservationState, StripType as ProtoStripType,
+    Chunk, ChunkState as ProtoChunkState, ChunkStrip, ChunkType, Strip, StripReservationState,
+    StripType as ProtoStripType,
 };
 use crowdb_protocol::common::ChunkId;
 use crowdb_protocol::common::DiskId;
@@ -39,6 +39,7 @@ use crate::task::TaskStore;
 use crate::topology::TopologyCache;
 
 mod allocation;
+mod cleanup;
 mod deletion;
 
 use super::replacement::validate_replacement_geometry;
@@ -47,10 +48,16 @@ use super::state::{ChunkState, StateTransitionError};
 /// Default lock wait time for `LockPolicy::default()`.
 const DEFAULT_LOCK_WAIT: Duration = Duration::from_secs(10);
 const DEFAULT_LAYOUT_VALIDITY_MS: u64 = 30_000;
-const FINALIZE_CHUNK_LIVENESS_MS: u64 = 15 * 60 * 1_000;
-const FINALIZE_CHUNK_RENEWAL_MS: u64 = 12 * 60 * 1_000;
-const FINALIZE_CHUNK_SELF_FENCE_MS: u64 =
-    FINALIZE_CHUNK_LIVENESS_MS - MAX_WRITE_CLOCK_SKEW_MS - DEFAULT_SELF_FENCE_MARGIN_MS;
+/// How long an Active chunk stays with a writer that has stopped confirming,
+/// unless the configuration says otherwise.
+pub use crowdb_protocol::timing::DEFAULT_WRITER_LIVENESS_MS;
+/// The shortest writer liveness that leaves the owner a renewal window: the
+/// renewal point, four fifths of the liveness, lies two fence allowances
+/// before the point at which the writer is refused.
+pub const MIN_WRITER_LIVENESS_MS: u64 = 10 * (MAX_WRITE_CLOCK_SKEW_MS + DEFAULT_SELF_FENCE_MARGIN_MS);
+/// The oldest write this `ChunkDB` takes a `DiskIO` to still admit, unless the
+/// configuration names another age: five minutes.
+pub const DEFAULT_WRITE_REQUEST_AGE_MS: u64 = 5 * 60 * 1_000;
 
 /// Lifecycle error — maps to crowdb-rpc status codes in the service layer.
 #[derive(Debug, thiserror::Error)]
@@ -161,9 +168,11 @@ pub struct LifecycleHandler {
     failure_domain_priority: crate::selector::FailureDomainPriority,
     metrics: Option<Arc<ChunkdbMetrics>>,
     layout_validity_ms: u64,
+    stale_write_window_ms: u64,
+    writer_liveness_ms: u64,
     reservation_admission: Arc<admission::ReservationAdmission>,
     placement_tasks: Option<Arc<TaskStore>>,
-    liveness_renewed_at: Cache<ChunkId, u64>,
+    liveness_windows: Cache<ChunkId, (u64, u64)>,
 }
 
 struct AllocationMetricGuard {
@@ -206,6 +215,23 @@ impl LifecycleHandler {
     pub fn layout_validity_ms(&self) -> u64 {
         self.layout_validity_ms
     }
+    /// How long after its issuer lost the authority to write a write can
+    /// still be admitted by a `DiskIO`: the write age plus the clock skew.
+    #[must_use]
+    pub fn stale_write_window_ms(&self) -> u64 {
+        self.stale_write_window_ms
+    }
+    /// When blocks retired at `retired_at_ms` may be handed to another owner.
+    /// A client stops issuing I/O against the retired layout one layout
+    /// validity later, and a `DiskIO` can admit what it issued until then for
+    /// one more stale write window. Nothing in a write names its allocation,
+    /// so only this time keeps a late write off reused blocks.
+    #[must_use]
+    pub fn reuse_not_before_ms(&self, retired_at_ms: u64) -> u64 {
+        retired_at_ms
+            .saturating_add(self.layout_validity_ms)
+            .saturating_add(self.stale_write_window_ms)
+    }
     #[must_use]
     pub fn new(store: Arc<ChunkStore>, allocator: Arc<ChunkAllocator>, topology: TopologyCache) -> Self {
         Self {
@@ -220,9 +246,11 @@ impl LifecycleHandler {
             failure_domain_priority: crate::selector::FailureDomainPriority::default(),
             metrics: None,
             layout_validity_ms: DEFAULT_LAYOUT_VALIDITY_MS,
+            stale_write_window_ms: DEFAULT_WRITE_REQUEST_AGE_MS + MAX_WRITE_CLOCK_SKEW_MS,
+            writer_liveness_ms: DEFAULT_WRITER_LIVENESS_MS,
             reservation_admission: Arc::new(admission::ReservationAdmission::new(u64::MAX, u64::MAX, None)),
             placement_tasks: None,
-            liveness_renewed_at: Cache::new(4_096),
+            liveness_windows: Cache::new(4_096),
         }
     }
 
@@ -235,6 +263,26 @@ impl LifecycleHandler {
     #[must_use]
     pub fn with_layout_validity(mut self, duration: Duration) -> Self {
         self.layout_validity_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        self
+    }
+
+    /// Sets the stale write window: the write age the `DiskIO` of the
+    /// cluster admit plus the clock skew. The finalizer waits it out after a
+    /// writer's deadline and block reuse after a layout's validity. It must
+    /// not be shorter than what any `DiskIO` the chunks reach still admits.
+    #[must_use]
+    pub fn with_stale_write_window(mut self, duration: Duration) -> Self {
+        self.stale_write_window_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        self
+    }
+
+    /// Sets how long an Active chunk stays with a writer that has stopped
+    /// confirming. The finalize deadline is this far past the last renewal;
+    /// the renewal point and the point at which the writer is refused follow
+    /// from it.
+    #[must_use]
+    pub fn with_writer_liveness(mut self, duration: Duration) -> Self {
+        self.writer_liveness_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
         self
     }
 
@@ -404,7 +452,7 @@ impl LifecycleHandler {
         self.locks.as_ref()
     }
 
-    /// Enforce service slot and maintenance-domain authority before access.
+    /// Enforce service hash slot and maintenance-domain authority before access.
     fn check_range(&self, chunk_id: &ChunkId) -> Result<(), LifecycleError> {
         if let Some(guard) = &self.range_guard {
             guard
@@ -433,7 +481,7 @@ impl LifecycleHandler {
             source_revision: chunk.writer_epoch,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
-            eligible_at_ms: now_ms.saturating_add(FINALIZE_CHUNK_LIVENESS_MS),
+            eligible_at_ms: now_ms.saturating_add(self.writer_liveness_ms),
             attempt: 0,
             max_attempts: u32::MAX,
             estimated_queue_bytes: 0,
@@ -445,10 +493,74 @@ impl LifecycleHandler {
             payload: Vec::new(),
         };
         if let Err(error) = self.store.create_chunk_with_finalize_task(chunk, &task).await {
-            self.allocator.rollback_strips(&chunk.strips).await?;
+            if matches!(error, StoreError::OutcomeUnknown(_)) {
+                // The chunk may be published and reference these blocks, so
+                // they stay tentative until DiskDB's owner scan settles them.
+                warn!(chunk_id = ?id, %error, "chunk publication outcome unknown; retaining allocated strips");
+            } else {
+                self.allocator.rollback_strips(&chunk.strips).await?;
+            }
             return Err(error.into());
         }
         Ok(())
+    }
+
+    /// Record the valid length someone found on an unsealed chunk.
+    ///
+    /// The record's cursor only moves forward, and only on an active chunk
+    /// whose record is still the one the caller looked at. Every other case
+    /// leaves the chunk as it is and returns its record: the caller compares
+    /// the cursor with what it found and decides whether to ask again. No
+    /// writer is named, so no lease is renewed and no strip is closed; the
+    /// chunk is not sealed, and a later seal cannot go below this length.
+    pub async fn record_chunk_valid_length(
+        &self,
+        chunk_id: &ChunkId,
+        expected_modify_ts: u64,
+        valid_length: u64,
+    ) -> Result<Chunk, LifecycleError> {
+        self.check_range(chunk_id)?;
+        let mut guard = if let Some(locks) = &self.locks {
+            Some(
+                locks
+                    .acquire(chunk_id, &self.store, &LockPolicy::default(), CacheHint::Cache)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let mut chunk = match &guard {
+            Some(guard) => guard
+                .chunk()
+                .unwrap_or_else(|| unreachable!("acquire guarantees chunk on Ok"))
+                .clone(),
+            None => self.store.get_chunk(chunk_id).await?,
+        };
+        let capacity_bytes = u64::from(chunk.capacity).saturating_mul(1024);
+        if valid_length > capacity_bytes {
+            return Err(LifecycleError::InvalidRequest(format!(
+                "valid length {valid_length} exceeds capacity {capacity_bytes}"
+            )));
+        }
+        if chunk.state != crowdb_protocol::chunkdb::rpc::ChunkState::Active as i32
+            || valid_length <= chunk.acknowledged_cursor
+            || chunk.modify_ts != expected_modify_ts
+        {
+            return Ok(chunk);
+        }
+        // Only the newly confirmed range is marked; earlier bits keep any clear.
+        crowdb_protocol::chunk_bitmap::confirm_written(&mut chunk, valid_length);
+        chunk.modify_ts = chunk.modify_ts.saturating_add(1);
+        self.store.put_chunk(&chunk).await.map_err(|error| {
+            if let Some(guard) = &guard {
+                guard.invalidate();
+            }
+            error
+        })?;
+        if let Some(ref mut guard) = guard {
+            guard.refresh(chunk.clone());
+        }
+        Ok(chunk)
     }
 
     /// Advance the durable cursor of an exclusively owned shared chunk.
@@ -461,6 +573,27 @@ impl LifecycleHandler {
         closed_strip_sequence: Option<u32>,
         writer_lease_ms: u64,
     ) -> Result<Chunk, LifecycleError> {
+        self.advance_chunk_write_with_grant(
+            chunk_id,
+            writer_epoch,
+            expected_modify_ts,
+            acknowledged_cursor,
+            closed_strip_sequence,
+            writer_lease_ms,
+        )
+        .await
+        .map(|(chunk, _)| chunk)
+    }
+
+    pub(crate) async fn advance_chunk_write_with_grant(
+        &self,
+        chunk_id: &ChunkId,
+        writer_epoch: u64,
+        expected_modify_ts: u64,
+        acknowledged_cursor: u64,
+        closed_strip_sequence: Option<u32>,
+        writer_lease_ms: u64,
+    ) -> Result<(Chunk, u64), LifecycleError> {
         self.check_range(chunk_id)?;
         if writer_epoch == 0 || writer_lease_ms == 0 {
             return Err(LifecycleError::InvalidRequest(
@@ -488,12 +621,14 @@ impl LifecycleHandler {
             return Err(LifecycleError::StateConflict);
         }
         let capacity_bytes = u64::from(chunk.capacity).saturating_mul(1024);
-        if acknowledged_cursor < chunk.acknowledged_cursor || acknowledged_cursor > capacity_bytes {
+        if acknowledged_cursor > capacity_bytes {
             return Err(LifecycleError::InvalidRequest(format!(
-                "acknowledged cursor {acknowledged_cursor} must not move behind {} within capacity {capacity_bytes}",
-                chunk.acknowledged_cursor
+                "acknowledged cursor {acknowledged_cursor} exceeds capacity {capacity_bytes}"
             )));
         }
+        // A reader may have recorded a longer valid length than this writer
+        // has confirmed so far. The record never moves back.
+        let acknowledged_cursor = acknowledged_cursor.max(chunk.acknowledged_cursor);
         if let Some(sequence) = closed_strip_sequence {
             if chunk
                 .closed_strip_sequence
@@ -503,22 +638,34 @@ impl LifecycleHandler {
                     "closed strip sequence cannot move backward".into(),
                 ));
             }
-            let strip = chunk
-                .strips
-                .iter()
-                .find(|strip| strip.strip_sequence == sequence)
-                .ok_or(LifecycleError::StripIndexOutOfRange {
-                    index: sequence,
-                    len: chunk.strips.len(),
-                })?;
-            let strip_end = u64::from(strip.chunk_offset.saturating_add(strip.capacity)) * 1024;
-            if strip_end > acknowledged_cursor {
-                return Err(LifecycleError::InvalidRequest(
-                    "closed strip extends beyond acknowledged cursor".into(),
-                ));
+            if chunk.closed_strip_sequence != Some(sequence) {
+                let strip = chunk
+                    .strips
+                    .iter()
+                    .find(|strip| strip.strip_sequence == sequence)
+                    .ok_or(LifecycleError::StripIndexOutOfRange {
+                        index: sequence,
+                        len: chunk.strips.len(),
+                    })?;
+                let strip_end = u64::from(strip.chunk_offset.saturating_add(strip.capacity)) * 1024;
+                if strip_end > acknowledged_cursor {
+                    return Err(LifecycleError::InvalidRequest(
+                        "closed strip extends beyond acknowledged cursor".into(),
+                    ));
+                }
             }
         }
-        let now_ms = self.renew_liveness_if_due(chunk_id, writer_epoch).await?;
+        let (now_ms, eligible_at) = self.renew_liveness_if_due(chunk_id, writer_epoch).await?;
+        let fence_at = super::writer_fence_at_ms(eligible_at);
+        let requested_deadline = now_ms.saturating_add(writer_lease_ms);
+        if closed_strip_sequence.is_none()
+            && acknowledged_cursor == chunk.acknowledged_cursor
+            && chunk.writer_lease_deadline_ms >= fence_at
+            && requested_deadline >= fence_at
+        {
+            // The stored lease already covers the entire writable window.
+            return Ok((chunk, fence_at));
+        }
         if let Some(sequence) = closed_strip_sequence {
             for strip in &mut chunk.strips {
                 if strip.strip_sequence <= sequence && strip.sealed_ts_ms == 0 {
@@ -528,8 +675,13 @@ impl LifecycleHandler {
             }
             chunk.closed_strip_sequence = Some(sequence);
         }
-        chunk.acknowledged_cursor = acknowledged_cursor;
-        chunk.writer_lease_deadline_ms = now_ms.saturating_add(writer_lease_ms);
+        // Only the newly confirmed range is marked; earlier bits keep any clear.
+        crowdb_protocol::chunk_bitmap::confirm_written(&mut chunk, acknowledged_cursor);
+        if closed_strip_sequence.is_some() {
+            self.retire_empty_strips(chunk_id, &mut chunk, false, None)
+                .await?;
+        }
+        chunk.writer_lease_deadline_ms = requested_deadline;
         chunk.modify_ts = chunk.modify_ts.saturating_add(1);
         self.store.put_chunk(&chunk).await.map_err(|error| {
             if let Some(guard) = &guard {
@@ -540,48 +692,81 @@ impl LifecycleHandler {
         if let Some(ref mut guard) = guard {
             guard.refresh(chunk.clone());
         }
-        Ok(chunk)
+        let deadline = chunk.writer_lease_deadline_ms.min(fence_at);
+        Ok((chunk, deadline))
+    }
+
+    pub(crate) fn allocation_grant_deadline(&self, chunk: &Chunk) -> u64 {
+        let eligible_at = chunk.create_ts_ms.saturating_add(self.writer_liveness_ms);
+        chunk
+            .writer_lease_deadline_ms
+            .min(super::writer_fence_at_ms(eligible_at))
+    }
+
+    /// Layout changes use the existing writer grant. Only a renewal can extend it.
+    async fn active_layout_deadline(&self, chunk: &Chunk) -> Result<u64, LifecycleError> {
+        let id = chunk.id.ok_or(LifecycleError::StateConflict)?;
+        let eligible_at = if let Some((_, eligible_at)) = self.liveness_windows.get(&id) {
+            eligible_at
+        } else {
+            let tasks = self
+                .placement_tasks
+                .as_ref()
+                .ok_or(LifecycleError::StateConflict)?;
+            let task = tasks
+                .get(&id, TASK_KIND_FINALIZE_CHUNK, &id)
+                .await
+                .map_err(|error| LifecycleError::Commit(error.to_string()))?
+                .filter(|task| {
+                    task.source_revision == chunk.writer_epoch && task.state == ChunkTaskState::Pending
+                })
+                .ok_or(LifecycleError::StateConflict)?;
+            task.eligible_at_ms
+        };
+        let deadline = chunk
+            .writer_lease_deadline_ms
+            .min(super::writer_fence_at_ms(eligible_at));
+        if unix_time_ms() >= deadline {
+            return Err(LifecycleError::StateConflict);
+        }
+        Ok(deadline)
     }
 
     async fn renew_liveness_if_due(
         &self,
         chunk_id: &ChunkId,
         writer_epoch: u64,
-    ) -> Result<u64, LifecycleError> {
+    ) -> Result<(u64, u64), LifecycleError> {
         let now_ms = unix_time_ms();
-        // The durable task, not this bounded process-local cache, is the
-        // source of liveness. A restarted chunkdb must be able to renew an
-        // owner that is still within its task deadline.
-        let renewed_at = self
-            .liveness_renewed_at
-            .get(chunk_id)
-            .unwrap_or_else(|| now_ms.saturating_sub(FINALIZE_CHUNK_RENEWAL_MS));
-        let liveness_age = now_ms.saturating_sub(renewed_at);
-        if liveness_age >= FINALIZE_CHUNK_SELF_FENCE_MS {
-            return Err(LifecycleError::StateConflict);
-        }
-        if liveness_age < FINALIZE_CHUNK_RENEWAL_MS {
-            return Ok(now_ms);
+        // A cache miss rechecks the durable grant, including after restart.
+        if let Some((renew_at, eligible_at)) = self.liveness_windows.get(chunk_id) {
+            if now_ms < renew_at {
+                return Ok((now_ms, eligible_at));
+            }
         }
         let Some(tasks) = &self.placement_tasks else {
             return Err(LifecycleError::InvalidRequest(
                 "chunk liveness task store is unavailable".into(),
             ));
         };
-        tasks
-            .renew_finalize_chunk(chunk_id, writer_epoch, now_ms, FINALIZE_CHUNK_LIVENESS_MS)
+        let grant = tasks
+            .renew_finalize_chunk(chunk_id, writer_epoch, now_ms, self.writer_liveness_ms)
             .await
-            .map_err(|error| {
-                if matches!(error, crate::task::TaskStoreError::Authority) {
-                    LifecycleError::NotMyRange {
-                        bucket: crate::range_guard::chunk_bucket(chunk_id),
-                    }
-                } else {
-                    LifecycleError::InvalidRequest(format!("chunk liveness renewal failed: {error}"))
-                }
+            .map_err(|error| match error {
+                crate::task::TaskStoreError::Authority => LifecycleError::NotMyRange {
+                    bucket: crate::range_guard::chunk_bucket(chunk_id),
+                },
+                crate::task::TaskStoreError::Conflict => LifecycleError::StateConflict,
+                _ => LifecycleError::InvalidRequest(format!("chunk liveness renewal failed: {error}")),
             })?;
-        self.liveness_renewed_at.insert(*chunk_id, now_ms);
-        Ok(now_ms)
+        self.liveness_windows.insert(
+            *chunk_id,
+            (
+                super::writer_renew_at_ms(grant.updated_at_ms, grant.eligible_at_ms),
+                grant.eligible_at_ms,
+            ),
+        );
+        Ok((now_ms, grant.eligible_at_ms))
     }
 
     fn commit_strip_segments_background(&self, strips: Vec<ChunkStrip>) {
@@ -732,7 +917,9 @@ impl LifecycleHandler {
             && chunk
                 .strips
                 .get(start..start.saturating_add(replacement_strips.len()))
-                == Some(replacement_strips)
+                .is_some_and(|installed| {
+                    crowdb_protocol::chunk_bitmap::same_layout(installed, replacement_strips)
+                })
         {
             return Ok(chunk);
         }
@@ -774,19 +961,14 @@ impl LifecycleHandler {
             self.confirm_tentative_segments(new_only.clone()).await?;
         }
 
-        chunk
-            .strips
-            .splice(start..end, replacement_strips.iter().cloned());
-        chunk.capacity = chunk.strips.iter().map(|strip| strip.capacity).sum();
+        let replacement = carry_replacement_bitmap(&chunk, start..end, replacement_strips)?;
+        chunk.strips.splice(start..end, replacement);
         chunk.next_strip_sequence = next_strip_sequence;
         chunk.modify_ts = chunk.modify_ts.saturating_add(1);
         chunk.last_strip_replacement = Some(operation_id);
         if retire_old_segments && !old_only.is_empty() {
-            chunk.cleanup_intents.push(StripCleanupIntent {
-                operation_id: Some(operation_id),
-                retired_segments: old_only,
-                not_before_ms: unix_time_ms().saturating_add(self.layout_validity_ms),
-            });
+            self.retire_segments(chunk_id, &mut chunk, Some(operation_id), old_only)
+                .await?;
         }
         // A failed response is ambiguous: the chunk update may already be
         // durable. Never free committed replacement blocks here because a
@@ -833,11 +1015,8 @@ impl LifecycleHandler {
                 .copied()
                 .collect::<Vec<_>>();
             if retire_old_segments && !retired.is_empty() {
-                chunk.cleanup_intents.push(StripCleanupIntent {
-                    operation_id: Some(operation_id),
-                    retired_segments: retired,
-                    not_before_ms: unix_time_ms().saturating_add(self.layout_validity_ms),
-                });
+                self.retire_segments(chunk_id, chunk, Some(operation_id), retired)
+                    .await?;
             }
             chunk.modify_ts = chunk.modify_ts.saturating_add(1);
             chunk.last_strip_replacement = Some(operation_id);
@@ -1006,9 +1185,14 @@ impl LifecycleHandler {
         {
             strip
         } else {
-            self.store
-                .list_reservation_groups(chunk_id)
-                .await?
+            let groups = self.store.list_reservation_groups(chunk_id).await?;
+            if let Some(group) = groups
+                .iter()
+                .find(|group| group.parity_segments.contains(old_segment))
+            {
+                return Ok((group.code_num as usize).max(1));
+            }
+            groups
                 .into_iter()
                 .flat_map(|group| group.strips)
                 .find(|strip| extract_segments(strip).contains(old_segment))
@@ -1361,6 +1545,43 @@ fn assign_strip_offsets(strips: &mut [ChunkStrip], mut chunk_offset: u32) {
         strip.chunk_offset = chunk_offset;
         chunk_offset = chunk_offset.saturating_add(strip.capacity);
     }
+}
+
+/// A replacement keeps the logical range, so it inherits the current validity
+/// bits, including clears committed after the caller planned it.
+fn carry_replacement_bitmap(
+    chunk: &Chunk,
+    range: std::ops::Range<usize>,
+    replacement_strips: &[ChunkStrip],
+) -> Result<Vec<ChunkStrip>, LifecycleError> {
+    let mut replacement = replacement_strips.to_vec();
+    if chunk.bitmap_unit_bytes != 0
+        && !crowdb_protocol::chunk_bitmap::carry_over(
+            &chunk.strips[range],
+            &mut replacement,
+            chunk.bitmap_unit_bytes,
+        )
+    {
+        return Err(LifecycleError::InvalidRequest(
+            "replacement cannot carry the bitmap of the replaced range".into(),
+        ));
+    }
+    Ok(replacement)
+}
+
+/// Gives every new strip of a bitmap chunk an all-zero bitmap of the exact
+/// length its geometry requires. Chunks without a bitmap are left untouched.
+fn init_strip_bitmaps(strips: &mut [ChunkStrip], bitmap_unit_bytes: u32) -> Result<(), LifecycleError> {
+    if bitmap_unit_bytes == 0 {
+        return Ok(());
+    }
+    for strip in strips {
+        strip.usage_bitmap = crowdb_protocol::chunk_bitmap::zeroed(strip.capacity, bitmap_unit_bytes)
+            .ok_or_else(|| {
+                LifecycleError::InvalidRequest("strip capacity is not a whole number of bitmap units".into())
+            })?;
+    }
+    Ok(())
 }
 
 fn unix_time_ms() -> u64 {

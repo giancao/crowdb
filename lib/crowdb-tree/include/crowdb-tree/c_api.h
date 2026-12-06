@@ -152,11 +152,10 @@ using ct_tree_summary = struct
     int32_t  exact;
 };
 
-// Backend selection for durable storage.
-enum ct_backend : uint8_t {
-    CT_BACKEND_FILE      = 0, // FilePageStore (file-based, no alignment)
-    CT_BACKEND_BLOCK     = 1, // BlockPageStore (block device, 4K aligned, O_DIRECT)
-    CT_BACKEND_MEM_BLOCK = 2, // MemPageStore (in-memory block device, no alignment)
+// Page store selection for durable storage.
+enum ct_page_store_kind : uint8_t {
+    CT_PAGE_STORE_DISK = 0, // PageDiskStore (block device, 4K aligned, O_DIRECT)
+    CT_PAGE_STORE_MEM  = 1, // PageMemStore (in-memory block device, no alignment)
 };
 
 // Durability barrier policy.
@@ -166,40 +165,59 @@ enum ct_sync_mode : uint8_t {
     CT_SYNC_BATCH = 2, // fsync once per snapshot commit
 };
 
-// Backend / engine configuration. `path` null or empty selects an in-memory
+// Page store / engine configuration. `path` null or empty selects an in-memory
 // store. Zero numeric fields take engine defaults.
 struct ct_options
 {
-    // Optional injected backend. The tree retains shared ownership; callers
+    // Optional injected page store. The tree retains shared ownership; callers
     // may release their handle after ct_open returns. When non-null, path and
-    // backend are ignored.
-    ct_page_store        *page_store;
-    uint8_t               range_bounded; // 0 = unbounded; 1 = use endpoints below
-    const uint8_t        *range_start;   // null = minimum-unbounded; non-null empty is an empty key
-    size_t                range_start_len;
-    const uint8_t        *range_end; // null = maximum-unbounded; exclusive when present
-    size_t                range_end_len;
-    const char           *path;              // durable file path; null/empty => in-memory
-    uint32_t              iu_size;           // 0 => default (1 for mem, 4096 for file)
-    uint32_t              frame_bytes;       // 0 => default
-    uint64_t              buffer_pool_bytes; // 0 => default
-    uint8_t               compression;       // 0 = none, 1 = lz4
-    uint64_t              max_inline_value;  // 0 => default (frame_bytes/4)
-    enum ct_backend       backend;           // default CT_BACKEND_BLOCK; ignored for in-memory
-    uint64_t              block_size;        // 0 => default 64 MiB; ignored for file/mem-block
-    uint32_t              store_id;          // default 0; block file naming
-    uint32_t              group_id;          // default 0; maps to PxGroupId in CrowdbKV
-    enum ct_sync_mode     sync_mode;         // default CT_SYNC_FULL
-    const char           *log_dir;           // null/empty => no C++ file logging
-    const char           *log_level;         // null/empty => "info"
-    const char           *log_file_prefix;   // null/empty => "crowdb-tree"; filename prefix
-    size_t                log_max_file_mb;   // 0 => default 30
-    size_t                log_max_files;     // 0 => default 5
-    const ct_tree_tuning *tuning;            // null => native tuning defaults
+    // page store are ignored.
+    ct_page_store          *page_store;
+    uint8_t                 range_bounded; // 0 = unbounded; 1 = use endpoints below
+    const uint8_t          *range_start;   // null = minimum-unbounded; non-null empty is an empty key
+    size_t                  range_start_len;
+    const uint8_t          *range_end; // null = maximum-unbounded; exclusive when present
+    size_t                  range_end_len;
+    const char             *path;              // durable block directory; null/empty => in-memory
+    uint32_t                iu_size;           // 0 => default (1 for mem, 4096 for disk)
+    uint32_t                frame_bytes;       // 0 => default
+    uint64_t                buffer_pool_bytes; // 0 => default
+    uint8_t                 compression;       // 0 = none, 1 = lz4
+    uint64_t                max_inline_value;  // 0 => default (frame_bytes/4)
+    enum ct_page_store_kind page_store_kind;   // default CT_PAGE_STORE_DISK; ignored for in-memory
+    uint64_t                block_size;        // 0 => default 64 MiB; ignored for mem
+    uint32_t                store_id;          // default 0; block file naming
+    uint32_t                group_id;          // default 0; maps to PxGroupId in CrowdbKV
+    enum ct_sync_mode       sync_mode;         // default CT_SYNC_FULL
+    const char             *log_dir;           // null/empty => no C++ file logging
+    const char             *log_level;         // null/empty => "info"
+    const char             *log_file_prefix;   // null/empty => "crowdb-tree"; filename prefix
+    size_t                  log_max_file_mb;   // 0 => default 30
+    size_t                  log_max_files;     // 0 => default 5
+    const ct_tree_tuning   *tuning;            // null => native tuning defaults
 };
 
 // ── Lifecycle + durability ────────────────────────────────────────
 ct_status ct_page_store_open_mem(uint32_t iu_size, ct_page_store **out);
+
+// Storage owner supplies aligned logical I/O over its local block address table.
+// On success the store retains context until the last Tree or page-store handle exits.
+typedef struct ct_local_medium
+{
+    void *context;
+    void (*release)(void *);
+    ct_status (*write)(void *, uint64_t, const uint8_t *, size_t);
+    ct_status (*read)(void *, uint64_t, uint8_t *, size_t, size_t *);
+    ct_status (*sync)(void *);
+    uint64_t (*size)(void *);
+    uint64_t (*next_block)(void *, uint64_t);
+    ct_status (*delete_block)(void *, uint32_t);
+} ct_local_medium;
+
+ct_status ct_page_store_open_local(const ct_local_medium *medium, uint32_t iu, uint64_t block_bytes,
+                                   ct_page_store **out);
+ct_status ct_local_empty_commits(uint32_t iu, uint8_t *output, size_t bytes);
+ct_status ct_retain_mem_page_store(ct_tree *tree, ct_page_store **out);
 void      ct_page_store_free(ct_page_store *store);
 
 struct ct_chunk_rpc_route
@@ -269,18 +287,40 @@ ct_status ct_chunk_page_store_set_wal_replay_offset(ct_page_store *store, uint64
 ct_status ct_chunk_page_store_get_wal_replay_offset(const ct_page_store *store, uint64_t *offset);
 ct_status ct_chunk_page_store_get_manifest_generation(const ct_page_store *store, uint64_t *generation);
 uint64_t  ct_root_catalog_reclaim_before(ct_root_catalog *catalog, uint64_t tree_id, uint64_t generation);
+// Commit time (committer's wall clock, milliseconds) of an encoded Chunk root
+// manifest. Returns 1 and stores it when the bytes are a manifest of the
+// current format with a valid checksum; 0 otherwise.
+int ct_chunk_root_manifest_commit_time_ms(const uint8_t *manifest, size_t length, uint64_t *out_commit_time_ms);
+// The epoch of the writer that committed such a manifest, and its durable
+// coverage: the last applied slot its root contains. Same return convention.
+int       ct_chunk_root_manifest_frontier(const uint8_t *manifest, size_t length, uint64_t *out_owner_epoch,
+                                          uint64_t *out_coverage);
 ct_status ct_root_catalog_pin_generation(ct_root_catalog *catalog, uint64_t tree_id, uint64_t transition_high,
                                          uint64_t transition_low, uint64_t generation);
 ct_status ct_root_catalog_unpin_generation(ct_root_catalog *catalog, uint64_t tree_id, uint64_t transition_high,
                                            uint64_t transition_low);
 ct_status ct_open(const ct_options *opt, ct_tree **out);
+
+// Offline Local maintenance. Stop every user of the group before opening the
+// same media by path. The visitor runs on the caller thread, oldest root first.
+typedef void (*ct_local_root_visitor)(void *context, uint64_t snapshot_seq, uint64_t last_applied_slot,
+                                      uint64_t commit_time_ms);
+ct_status ct_list_local_roots(const ct_options *opt, ct_runtime *runtime, const ct_tree_runtime_options *binding,
+                              ct_local_root_visitor visit, void *context);
+// Inspect a pinned catalog on an open Tree. Checkpoints can proceed during the read.
+ct_status ct_list_open_roots(ct_tree *tree, ct_local_root_visitor visit, void *context);
+ct_status ct_check_open_root(ct_tree *tree, uint64_t snapshot_seq);
+ct_status ct_check_local_root(const ct_options *opt, ct_runtime *runtime, const ct_tree_runtime_options *binding,
+                              uint64_t snapshot_seq);
+ct_status ct_set_latest_local_root(const ct_options *opt, ct_runtime *runtime, const ct_tree_runtime_options *binding,
+                                   uint64_t snapshot_seq);
 // Uses the budgeted publication core and validates binding for either host.
-// A null runtime selects the process-shared host and ct_open backend defaults.
+// A null runtime selects the process-shared host and ct_open page store defaults.
 // With an explicit runtime, an empty path without an injected store creates a
-// volatile Tree; checkpoint requires a reloadable backend pair.
+// volatile Tree; checkpoint requires a reloadable page store pair.
 ct_status ct_open_with_runtime(const ct_options *opt, ct_runtime *runtime, const ct_tree_runtime_options *binding,
                                ct_tree **out);
-// Asynchronously opens a typed Chunk backend or a reloadable memory backend.
+// Asynchronously opens a typed page chunk store or a reloadable page mem store.
 // A null runtime selects the process-shared host. CT_OPEN_RETRY means that
 // host is initializing and no recovery or callback was accepted.
 // Inputs are copied or retained before return. On successful submission the
@@ -299,7 +339,7 @@ void      ct_close(ct_tree *t);
 // On success, consumes the handle and calls complete once after the Tree
 // facade and its own accepted operations retire. On failure the caller
 // retains the handle and callback context. Stop all new handle users first.
-// Keep the runtime and any bound backend release driver alive through close.
+// Keep the runtime and any bound page store release driver alive through close.
 ct_status ct_close_async(ct_tree *tree, void (*complete)(void *, ct_status), void *context);
 
 // Process-global logging control (not bound to any ct_tree instance).
@@ -317,13 +357,14 @@ ct_status ct_flush_with_persistent(ct_tree *t, uint64_t *out_last_applied);
 ct_status ct_flush_with_persistent_info(ct_tree *t, uint64_t *out_persistent_sequence, uint64_t *out_last_applied);
 ct_status ct_durable_state(const ct_tree *t, uint64_t *out_persistent_sequence, uint64_t *out_last_applied);
 ct_status ct_materialize_ownership(ct_tree *t, uint64_t *bytes_written, int32_t *complete);
+ct_status ct_prune_suffix(ct_tree *t, const uint8_t *end, size_t length, uint64_t cutover, int32_t *complete);
 uint64_t  ct_last_applied_slot(const ct_tree *t);
 size_t    ct_frozen_table_count(const ct_tree *t);
 // gc_slot = min(snapshot_slot, safe_slot); see crowdb::tree::set_gc_watermark.
 void ct_set_gc_watermark(ct_tree *t, uint64_t snapshot_slot, uint64_t safe_slot);
 // Cadence-driven block compaction (R129). Selects sparse source blocks,
 // relocates their live extents through a snapshot, and deletes blocks
-// unreachable from any retained anchor. Non-block stores and disabled
+// unreachable from any retained root. Non-block stores and disabled
 // configurations return an empty stats result with no snapshot write.
 // out_stats may be null.
 ct_status ct_compact_sparse_blocks(ct_tree *t, ct_merge_gc_stats *out_stats);
@@ -464,7 +505,7 @@ using ct_kv_ref = struct
 // instead of a packed buffer — eliminates the Rust-side packing copy.
 ct_status ct_apply_batch_slices(ct_tree *t, uint64_t slot, const ct_kv_ref *ops, uint64_t count);
 
-// Legacy external value input. Its backing allocation identity/capacity is
+// Legacy external value input. Its page block allocation identity/capacity is
 // unknown: `value_len` describes only the slice. Values are copied into owned
 // cells during the call; `drop_fn(bytes_ref)` releases the original owner
 // exactly once, including failures. kind: 0 = put, 1 = delete; owner fields
@@ -481,7 +522,7 @@ using ct_ext_op = struct
 };
 
 // Same semantics as ct_apply_batch_slices, consuming every put's owner.
-// Unknown backing capacity requires a controlled copy; a short slice must
+// Unknown page block capacity requires a controlled copy; a short slice must
 // never keep an unaccounted large allocation alive inside the tree.
 ct_status ct_apply_batch_external(ct_tree *t, uint64_t slot, const ct_ext_op *ops, uint64_t count);
 
@@ -590,7 +631,7 @@ ct_status ct_future_poll(ct_future *f, int32_t *done, int32_t *out_found, uint64
 // this after a resolved poll, never before).
 void ct_future_free(ct_future *f);
 
-// Completion descriptors for all async backends. The backend-independent
+// Completion descriptors for all async page stores. The page store-independent
 // future eventfd comes first; local DiskIOUring pipeline eventfds follow it.
 // Fills `out_fds` up to `max_fds` and returns the total count. Tree-owned;
 // callers must not close the descriptors.

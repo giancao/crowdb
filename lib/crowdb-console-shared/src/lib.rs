@@ -15,14 +15,11 @@
 pub mod bootstrap_intent;
 pub mod clients;
 pub mod cluster;
-pub mod cluster_deployer;
 pub mod config;
 pub mod corr_id;
 pub mod deployment;
-pub mod diskdb;
 pub mod error;
 pub mod expand;
-pub mod launch;
 pub mod lifecycle;
 pub mod mgmt;
 pub mod monitor;

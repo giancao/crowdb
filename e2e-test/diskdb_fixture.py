@@ -30,7 +30,7 @@ rpc_workers = 2
 http_listen_addr = "0.0.0.0:7101"
 rpc_listen_addr = "{address}:7102"
 instance_id = "999"
-kv_server_mgmt_seeds = ["{self.origins[0]}"]
+kv_server_mgmt_seeds = {json.dumps(self.origins)}
 [storage]
 zone_size_bytes = 134217728
 block_size_bytes = 1048576
@@ -43,6 +43,9 @@ group0_group_id = 0
 sync_interval_secs = 2
 [heartbeat]
 interval_secs = 2
+ttl_secs = 10
+ownership_suspect_after_secs = 10
+ownership_dead_after_secs = 15
 miss_threshold = 3
 temp_failure_timeout_secs = 900
 [reporting]

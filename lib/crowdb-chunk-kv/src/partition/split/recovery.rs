@@ -9,7 +9,9 @@ use bytes::{Buf, BytesMut};
 use std::sync::Arc;
 
 impl Partition {
-    /// Restores child dispatch after replaying a durable handoff.
+    /// Restores child dispatch after replaying a durable handoff. The retained
+    /// parent may have published newer roots under memory pressure. Its pin
+    /// still names the original generation recorded in the root catalog.
     ///
     /// # Errors
     /// Rejects a conflicting plan, child artifact or parent replay frontier.
@@ -19,6 +21,7 @@ impl Partition {
         plan: crate::SplitPlan,
         child: Partition,
         child_artifact: PreparedSplitWriterArtifact,
+        parent_pinned_generation: u64,
     ) -> Result<super::PreparedSplit> {
         plan.validate()?;
         self.validate_epoch(plan.parent_epoch)?;
@@ -36,7 +39,7 @@ impl Partition {
             ));
         }
         let (manifest, applied) = self.tree.checkpoint_state()?;
-        self.retain_generation_pin(plan.transition_id, self.tree.root_manifest_generation()?)
+        self.retain_generation_pin(plan.transition_id, parent_pinned_generation)
             .await?;
         let frontier = super::SplitSourceFrontier {
             parent_id: plan.parent_id,
@@ -289,6 +292,9 @@ async fn inherited_frontier(
     let mut sequence = artifact.base_applied_seq;
     let mut offset = artifact.parent_replay_offset;
     let mut frame_offset = offset;
+    if target == Some(sequence) && frame_offset >= artifact.parent_cutover_offset {
+        return Ok((sequence, frame_offset));
+    }
     let mut buffered = BytesMut::new();
     while offset < journal.tail() {
         let bytes = journal.read_window(offset, 1024 * 1024).await?;
@@ -317,7 +323,11 @@ async fn inherited_frontier(
             return Err(ChunkKvError::IncompleteFrame);
         }
     }
-    if !buffered.is_empty() || sequence < artifact.applied_seq || target.is_some_and(|end| end != sequence) {
+    if !buffered.is_empty()
+        || frame_offset < artifact.parent_cutover_offset
+        || sequence < artifact.applied_seq
+        || target.is_some_and(|end| end != sequence)
+    {
         return Err(ChunkKvError::JournalCorruption(
             "parent WAL does not cover child inheritance".into(),
         ));

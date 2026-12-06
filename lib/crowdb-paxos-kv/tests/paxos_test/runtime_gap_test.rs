@@ -105,6 +105,7 @@ async fn background_gap_repair_wakes_the_original_runtime_apply_loop() {
         replica.on_accept(&entry(2)).await,
         PxAcceptReply::Accepted { .. }
     ));
+    assert!(replica.on_chosen_notice(2, entry(2).number()));
     heartbeat(&replica, 2).await;
     tokio::time::timeout(Duration::from_secs(2), async {
         while skipped.snapshot().total == 0 {
@@ -116,12 +117,14 @@ async fn background_gap_repair_wakes_the_original_runtime_apply_loop() {
     assert_eq!(replica.contiguous_applied(), 0);
     assert!(replica.learner.engine_get(b"k").await.is_none());
 
-    // No second heartbeat: acceptance of the missing chosen value must wake
-    // the loop already waiting for slot one, rather than leave it awaiting two.
+    // No second heartbeat: the missing chosen value, once accepted and
+    // named chosen, must wake the loop already waiting for slot one, rather
+    // than leave it awaiting two.
     assert!(matches!(
         replica.on_accept(&entry(1)).await,
         PxAcceptReply::Accepted { .. }
     ));
+    assert!(replica.on_chosen_notice(1, entry(1).number()));
     tokio::time::timeout(Duration::from_secs(2), replica.await_apply_fence(2))
         .await
         .expect("the repaired gap must allow both real entries to apply");
@@ -133,7 +136,7 @@ async fn background_gap_repair_wakes_the_original_runtime_apply_loop() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn sparse_durable_replay_stops_at_gap_and_preserves_the_accepted_suffix() {
+async fn sparse_durable_replay_applies_nothing_and_preserves_the_accepted_slots() {
     let entries = [entry(1), entry(3)];
     let recovered = replay(&entries).await;
     let replica = tokio::time::timeout(
@@ -148,25 +151,27 @@ async fn sparse_durable_replay_stops_at_gap_and_preserves_the_accepted_suffix() 
     .await
     .expect("startup must not await a missing slot that only live repair can supply")
     .unwrap();
-    assert_eq!(replica.contiguous_applied(), 1);
-    assert_eq!(replica.contiguous_chosen(), 1);
-    assert_eq!(replica.last_chosen_slot(), 1);
+    // Accepted is not chosen: the restore applies nothing.
+    assert_eq!(replica.contiguous_applied(), 0);
+    assert_eq!(replica.contiguous_chosen(), 0);
+    assert_eq!(replica.last_chosen_slot(), 0);
     assert_eq!(replica.learner.engine().resume_from_slot(), 0);
+    assert_eq!(replica.accepted_at(1).await.unwrap().payload, entries[0].payload);
     assert!(replica.accepted_at(2).await.is_none());
     assert_eq!(replica.accepted_at(3).await.unwrap().payload, entries[1].payload);
-    assert_eq!(
-        replica.learner.engine_get(b"k").await,
-        Some((1, 1u64.to_le_bytes().to_vec()))
-    );
+    assert!(replica.learner.engine_get(b"k").await.is_none());
 
     heartbeat(&replica, 3).await;
     assert!(matches!(
         replica.on_accept(&entry(2)).await,
         PxAcceptReply::Accepted { .. }
     ));
+    for slot in 1..=3 {
+        assert!(replica.on_chosen_notice(slot, entry(slot).number()));
+    }
     tokio::time::timeout(Duration::from_secs(2), replica.await_apply_fence(3))
         .await
-        .expect("repair must resume the retained accepted suffix");
+        .expect("the proven slots must apply");
     assert_eq!(
         replica.learner.engine_get(b"k").await,
         Some((3, 3u64.to_le_bytes().to_vec()))
@@ -174,19 +179,29 @@ async fn sparse_durable_replay_stops_at_gap_and_preserves_the_accepted_suffix() 
     assert!(replica.shutdown(Duration::from_secs(2)).await.is_clean());
 }
 
+/// A malformed accepted entry is restored into the acceptor like any other.
+/// Once it is named chosen its apply fails, and the applied frontier stays
+/// below it.
 #[tokio::test(flavor = "current_thread")]
-async fn malformed_durable_runtime_replay_returns_the_real_apply_failure() {
+async fn malformed_durable_entry_does_not_advance_the_applied_frontier() {
     let mut invalid = entry(1);
     invalid.payload = Bytes::from_static(&[1, 0]).into();
-    let recovered = replay(&[invalid]).await;
-    let error = PxLocalReplica::restore_from_replay_with_engine(
+    let recovered = replay(std::slice::from_ref(&invalid)).await;
+    let replica = PxLocalReplica::restore_from_replay_with_engine(
         1,
         PxLocalReplicaRole::Follower,
         &recovered,
         Box::new(engine()),
     )
     .await
-    .unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-    assert!(error.to_string().contains("restore slot 1"));
+    .unwrap();
+    assert_eq!(replica.accepted_at(1).await.unwrap().payload, invalid.payload);
+
+    assert!(replica.on_chosen_notice(1, invalid.number()));
+    assert_eq!(replica.contiguous_chosen(), 1);
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(replica.contiguous_applied(), 0);
+    replica.shutdown(Duration::from_millis(50)).await;
 }

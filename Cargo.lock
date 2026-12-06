@@ -617,6 +617,7 @@ dependencies = [
  "crowdb-access-dataset",
  "crowdb-chunk-client",
  "crowdb-chunk-kv-client",
+ "crowdb-common",
  "crowdb-protocol",
  "crowdb-rpc-ffi",
  "futures",
@@ -729,6 +730,7 @@ dependencies = [
  "crc",
  "crowdb-access-dataset",
  "crowdb-access-iceberg",
+ "crowdb-access-multipart",
  "crowdb-access-s3",
  "crowdb-access-server",
  "crowdb-chunk-client",
@@ -869,7 +871,6 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "bytes",
- "crc32fast",
  "crossbeam-skiplist",
  "crowdb-chunk-client",
  "crowdb-chunk-stream",
@@ -910,6 +911,7 @@ dependencies = [
  "crowdb-diskio-client",
  "crowdb-paxos-kv",
  "crowdb-paxos-kv-client",
+ "crowdb-paxos-kv-server",
  "crowdb-protocol",
  "crowdb-rpc-ffi",
  "crowdb-test-harness",
@@ -923,6 +925,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "toml",
@@ -973,6 +976,7 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.69",
  "tokio",
+ "toml",
  "tracing",
  "uuid",
 ]
@@ -987,7 +991,9 @@ dependencies = [
  "libc",
  "notify",
  "notify-debouncer-mini",
+ "rustix",
  "serde",
+ "serde_ignored",
  "thiserror 2.0.18",
  "tokio",
  "toml",
@@ -1131,7 +1137,6 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
- "sha2",
  "ssh-key",
  "thiserror 2.0.18",
  "tokio",
@@ -1147,6 +1152,7 @@ dependencies = [
  "arc-swap",
  "bytes",
  "criterion",
+ "crossbeam-epoch",
  "crossbeam-skiplist",
  "crowdb-common",
  "crowdb-paxos-kv",
@@ -1159,6 +1165,7 @@ dependencies = [
  "flatbuffers",
  "flate2",
  "futures",
+ "getrandom 0.2.17",
  "parking_lot",
  "pin-project-lite",
  "serde",
@@ -1188,6 +1195,8 @@ dependencies = [
  "crowdb-rpc-ffi",
  "dashmap",
  "flatbuffers",
+ "form_urlencoded",
+ "futures",
  "parking_lot",
  "reqwest",
  "serde",
@@ -1336,6 +1345,7 @@ version = "0.3.0"
 dependencies = [
  "bytes",
  "cc",
+ "crowdb-common",
  "crowdb-rpc-ffi",
  "crowdb-test-harness",
  "crowdb-tree-ffi",
@@ -1577,7 +1587,6 @@ dependencies = [
  "crowdb-console-shared",
  "crowdb-diskdb-client",
  "crowdb-diskio-client",
- "crowdb-monitor",
  "crowdb-paxos-kv",
  "crowdb-paxos-kv-client",
  "crowdb-protocol",
@@ -1585,7 +1594,9 @@ dependencies = [
  "crowdb-sdk-native",
  "flatbuffers",
  "futures",
+ "h2",
  "hmac",
+ "http",
  "md-5",
  "percent-encoding",
  "reqwest",
@@ -3792,6 +3803,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "serde_ignored"
+version = "0.1.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "115dffd5f3853e06e746965a20dcbae6ee747ae30b543d91b0e089668bb07798"
+dependencies = [
+ "serde",
+ "serde_core",
 ]
 
 [[package]]

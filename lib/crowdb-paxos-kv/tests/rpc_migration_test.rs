@@ -6,6 +6,9 @@
 
 mod common;
 
+#[path = "rpc_migration_test/peer_dial.rs"]
+mod peer_dial;
+
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
@@ -26,7 +29,7 @@ use crowdb_protocol::kv_client_fb::{
 use crowdb_rpc_ffi::{Buffer, RpcClient, RpcError, RpcServer};
 
 use common::logging::init_test_subscriber;
-use common::net_lock::lock;
+use common::net_lock::{lock, unique_port};
 
 /// Cluster handle — holds the net lock until dropped.
 struct CrowdbRpcCluster {
@@ -47,9 +50,15 @@ async fn start_crowdb_rpc_cluster_at(address: IpAddr) -> CrowdbRpcCluster {
     let leader_id: u64 = 1;
     let follower_id: u64 = 2;
 
-    let bind = SocketAddr::new(address, 0);
-    let leader_store = Arc::new(PxKvStore::new(leader_id, bind));
-    let follower_store = Arc::new(PxKvStore::new(follower_id, bind));
+    // The reconnect check restarts the follower on the port it had. A port
+    // the kernel picked could be taken in between, by another process or as
+    // the local port of one of this process's own connections; a reserved one
+    // cannot.
+    let leader_store = Arc::new(PxKvStore::new(leader_id, SocketAddr::new(address, unique_port())));
+    let follower_store = Arc::new(PxKvStore::new(
+        follower_id,
+        SocketAddr::new(address, unique_port()),
+    ));
 
     leader_store.start().await.expect("leader start");
     follower_store.start().await.expect("follower start");
@@ -243,6 +252,45 @@ async fn crowdb_rpc_rdma_accept_batches_follow_encoded_bytes() {
     cluster.shutdown().await;
 }
 
+/// Resend a chosen entry to the follower that has applied its slot, then
+/// send it for a slot that is still open.
+async fn resend_to_follower(
+    group: &crowdb_paxos_kv::cluster::group::PxGroup,
+    follower: &crowdb_paxos_kv::cluster::group::PxGroup,
+    second: &crowdb_paxos_kv::paxos::roles::PxLogEntry,
+) {
+    let follower_remote = group.get_remote_replica(2).unwrap();
+    // The follower has applied the slot: it answers that the slot is
+    // decided, to an Accept and to a Prepare alike.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        follower.local_replica().await_apply_fence(second.slot),
+    )
+    .await
+    .expect("the follower applies the chosen slot");
+    let epoch = group.membership_epoch();
+    assert_eq!(
+        follower_remote.send_accept(second, 1, epoch).await.unwrap(),
+        crowdb_paxos_kv::paxos::roles::PxAcceptReply::Decided { slot: second.slot }
+    );
+    assert_eq!(
+        follower_remote
+            .send_prepare(second.slot, second.ballot, second.term, 1, epoch)
+            .await
+            .unwrap(),
+        PxPrepareReply::Decided { slot: second.slot }
+    );
+    // The segmented payload goes over the wire for a slot that is open.
+    let open = crowdb_paxos_kv::paxos::roles::PxLogEntry {
+        slot: second.slot + 1,
+        ..second.clone()
+    };
+    assert!(matches!(
+        follower_remote.send_accept(&open, 1, epoch).await.unwrap(),
+        crowdb_paxos_kv::paxos::roles::PxAcceptReply::Accepted { slot, .. } if slot == open.slot
+    ));
+}
+
 async fn verify_coalesced_put(cluster: CrowdbRpcCluster, coalesced_value_len: usize) {
     let group = cluster.leader.get_group(1).unwrap();
     group.set_coalesce_max_keys_for_tests(16);
@@ -324,17 +372,21 @@ async fn verify_coalesced_put(cluster: CrowdbRpcCluster, coalesced_value_len: us
     assert_eq!(follower_second.payload, second.payload);
     let record = crowdb_paxos_kv::wal::record::WALRecord::from_accepted(1, &second);
     let canonical_record = crowdb_paxos_kv::wal::record::WALRecord::from_accepted(1, &follower_second);
-    assert_eq!(record.encode(), canonical_record.encode());
-    assert_eq!(record.encode_text_line(), canonical_record.encode_text_line());
+    // The segmented and the contiguous payload encode to the same record.
+    let decode = |record: &crowdb_paxos_kv::wal::record::WALRecord| {
+        let epoch = crowdb_paxos_kv::wal::record::SegmentEpoch::from_bits(3).unwrap();
+        crowdb_paxos_kv::wal::record::WALRecord::decode(&record.encode_at(epoch, 0), 1, epoch, 0).unwrap()
+    };
+    assert_eq!(decode(&record).1, decode(&canonical_record).1);
+    assert_eq!(
+        decode(&record).0.payload.to_bytes(),
+        decode(&canonical_record).0.payload.to_bytes()
+    );
     let frame = record.encode_frame();
     let mut slices = Vec::new();
     frame.append_io_slices(&mut slices);
     assert_eq!(slices.len(), 5, "WAL retains both original record slices");
-    let follower_remote = group.get_remote_replica(2).unwrap();
-    assert!(matches!(
-        follower_remote.send_accept(&second, 1, group.membership_epoch()).await.unwrap(),
-        crowdb_paxos_kv::paxos::roles::PxAcceptReply::Accepted { slot, .. } if slot == second.slot
-    ));
+    resend_to_follower(&group, &follower, &second).await;
     cluster.shutdown().await;
 }
 
@@ -545,13 +597,19 @@ async fn verify_peer_connection_reuse(cluster: CrowdbRpcCluster) {
         reverse.unwrap(),
         PxPrepareReply::Promised { slot: 12, .. }
     ));
-    unrelated.close();
-    client.stop();
-
     let (leader_connection, follower_connection) = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let (Some(a), Some(b)) = (connection_ids(&cluster.leader), connection_ids(&cluster.follower)) {
-                break (a, b);
+                let status: serde_json::Value =
+                    serde_json::from_slice(&cluster.leader.client_rpc_transport_status().unwrap()).unwrap();
+                let clients = status["connections"].as_array().unwrap();
+                if clients.len() == 1 {
+                    assert_eq!(
+                        clients[0]["path"],
+                        if unrelated.is_rdma() { "rdma" } else { "tcp" }
+                    );
+                    break (a, b);
+                }
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -566,6 +624,8 @@ async fn verify_peer_connection_reuse(cluster: CrowdbRpcCluster) {
     assert_eq!(connection_ids(&cluster.follower), Some(follower_connection));
 
     verify_peer_reconnect(&cluster, to_follower, &leader_connection).await;
+    unrelated.close();
+    client.stop();
     cluster.shutdown().await;
 }
 
@@ -618,8 +678,17 @@ async fn verify_peer_reconnect(
         .send_prepare(15, PxBallot::new(1, 2), 0, 1, 0)
         .await
         .is_ok());
-    assert!(connection_ids(&restarted).is_some());
-    assert_ne!(connection_ids(&cluster.leader).unwrap(), old_connections);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let (Some(leader), Some(_)) = (connection_ids(&cluster.leader), connection_ids(&restarted)) {
+                assert_ne!(leader, old_connections);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("old peer connections should retire after the replacement pool connects");
     restarted.stop();
     restarted.join().await;
 }
@@ -726,7 +795,7 @@ async fn crowdb_rpc_chosen_notification_fire_and_forget() {
     assert_eq!(follower_replica.learner.contiguous_applied(), 0);
 
     // Send a fire-and-forget ChosenNotification.
-    let result = follower_remote.send_chosen_notice(1, 0, 1, 1, ballot.round);
+    let result = follower_remote.send_chosen_notice(1, entry.number(), 1);
     assert!(
         result.is_ok(),
         "chosen notification should succeed: {:?}",
@@ -776,66 +845,4 @@ fn crowdb_rpc_errors_preserve_pressure_and_connection_health() {
         PxRpcTransport::classify_error_for_tests(RpcError::Timeout),
         PxReplicaError::Timeout(_)
     ));
-}
-
-#[tokio::test]
-async fn crowdb_rpc_fetch_gap() {
-    let cluster = start_crowdb_rpc_cluster().await;
-
-    // Prepare + Accept slot 1 on both leader (locally) and follower (via RPC).
-    let ballot = PxBallot::new(1, 1);
-    let entry = crowdb_paxos_kv::paxos::roles::PxLogEntry {
-        slot: 1,
-        ballot,
-        term: 0,
-        payload: bytes::Bytes::from_static(b"gap-test").into(),
-    };
-
-    // Leader accepts locally.
-    let leader_group = cluster.leader.get_group(1).expect("leader group");
-    let leader_replica = leader_group.local_replica();
-    let prepare_reply = leader_replica.on_prepare(1, ballot, 0).await;
-    assert!(
-        matches!(prepare_reply, PxPrepareReply::Promised { .. }),
-        "leader prepare should succeed: {prepare_reply:?}"
-    );
-    let accept_reply = leader_replica.on_accept(&entry).await;
-    assert!(
-        matches!(
-            accept_reply,
-            crowdb_paxos_kv::paxos::roles::PxAcceptReply::Accepted { .. }
-        ),
-        "leader accept should succeed: {accept_reply:?}"
-    );
-
-    // Follower accepts via crowdb-rpc.
-    let follower_remote = leader_group.get_remote_replica(2).expect("follower remote");
-    follower_remote
-        .send_prepare(1, ballot, 0, 1, 0)
-        .await
-        .expect("follower prepare");
-    let accepted = follower_remote
-        .send_accept(&entry, 1, 0)
-        .await
-        .expect("follower accept");
-    assert!(matches!(
-        accepted,
-        crowdb_paxos_kv::paxos::roles::PxAcceptReply::Accepted { .. }
-    ));
-    // Both voters have accepted. Publish that quorum decision before serving
-    // the chosen value; an Accepted response alone is not a learner proof.
-    leader_replica.learn_chosen(&entry, &[]).await;
-
-    // Use the follower's remote (points at leader) to fetch gap.
-    let follower_group = cluster.follower.get_group(1).expect("follower group");
-    let leader_remote = follower_group.get_remote_replica(1).expect("leader remote");
-
-    // FetchGap from the leader for slot 1.
-    let result = leader_remote.send_fetch_gap(1, 0, 1, 1).await;
-    assert!(result.is_ok(), "fetch_gap should succeed: {:?}", result.err());
-    let reply = result.unwrap();
-    assert_eq!(reply.slot, 1, "fetch_gap reply slot");
-    assert_eq!(reply.payload.as_ref(), b"gap-test", "fetch_gap reply payload");
-
-    cluster.shutdown().await;
 }

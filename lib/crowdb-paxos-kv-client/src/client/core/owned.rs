@@ -43,7 +43,7 @@ impl PaxosKvClient {
             || record_condition.is_some_and(|(key, _)| !items.iter().any(|item| item.key.as_ref() == key))
         {
             return Err(Error::Server(
-                "owner fence must be read-only and identify a DiskGroup or ChunkDB slot".into(),
+                "owner fence must be read-only and identify a DiskGroup or ChunkDB hash slot".into(),
             ));
         }
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);

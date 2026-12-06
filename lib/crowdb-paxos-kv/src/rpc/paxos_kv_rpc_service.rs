@@ -366,7 +366,9 @@ impl PaxosKvRpcService {
             ),
         );
         // WatchNotify: fire-and-forget client→server frames (no response).
-        server.register_handler(
+        // The subscription retains its connection for later pushes, which
+        // only an owned handler's request can do.
+        server.register_owned_handler(
             FBMsgType::EWatchSubscribe.0 as u16,
             Self::make_handler(Arc::clone(self), Arc::clone(server), Self::handle_watch_subscribe),
         );

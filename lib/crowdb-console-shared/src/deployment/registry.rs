@@ -18,6 +18,11 @@ pub struct NodeRecord {
     pub host: String,
     #[serde(default = "default_web_port", skip_serializing_if = "IS_DEFAULT_WEB_PORT")]
     pub web_port: u16,
+    /// Management and RPC ports of the node's Paxos-KV service, as the setup
+    /// the node accepted names them. A console that did not admit the node
+    /// reaches its Paxos-KV service at these ports.
+    pub kv_management_port: u16,
+    pub kv_rpc_port: u16,
     pub ssh_port: u16,
     pub ssh_user: String,
     pub operation_id: String,

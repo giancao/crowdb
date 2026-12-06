@@ -17,8 +17,36 @@ use std::time::{Duration, Instant};
 #[tokio::test]
 #[ignore = "requires the owned protected conversion container fixture"]
 async fn manual_partial_mirror_to_ec_preserves_exact_shards() {
-    let (_, io, converted, expected) = converted_partial().await;
+    let (client, io, converted, expected) = converted_partial().await;
     assert_shards(&io, &converted, expected).await;
+    retired_mirrors_are_freed(&client, &converted).await;
+}
+
+/// The conversion retires the mirrors through a cleanup intent. The running
+/// `ChunkDB` comes for it once the reuse time has passed, here the layout
+/// validity and the write age of the fixture, seven seconds, without a
+/// restart, another seal or another request for the chunk.
+async fn retired_mirrors_are_freed(client: &ChunkdbClient, converted: &Chunk) {
+    assert_eq!(converted.cleanup_intents.len(), 1);
+    let id = converted.id.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let chunk = client
+            .query_chunk(QueryChunkRequest { chunk_id: Some(id) })
+            .await
+            .unwrap()
+            .chunk
+            .unwrap();
+        if chunk.cleanup_intents.is_empty() {
+            assert_eq!(chunk.strips, converted.strips);
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the retired mirrors were not freed: {chunk:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 pub(super) async fn converted_partial() -> (ChunkdbClient, ConversionDiskIo, Chunk, Vec<Vec<u8>>) {
@@ -65,7 +93,7 @@ pub(super) async fn prepare_partial(
             strip_count: 8,
             strip_type: StripType::Mirror as i32,
             copy_count: 3,
-            chunk_type: ChunkType::S3 as i32,
+            chunk_type: ChunkType::S3Dedicated as i32,
             ..Default::default()
         })
         .await

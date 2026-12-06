@@ -226,7 +226,7 @@ class ImageIdentityTest(unittest.TestCase):
         source=directory / "src/App.tsx"
         build_inputs=[directory / "tsconfig.json", directory / "vite.config.ts"]
         registry=directory / "e2e/flows/10-cluster-rack-node.spec.ts"
-        warning=directory / "e2e/flows/13-todo-ui-behavior.spec.ts"
+        warning=directory / "e2e/flows/11-cluster-server-lifecycle.spec.ts"
         native=directory / "e2e/flows/71-s3-native.spec.ts"
         selectors=[directory / "e2e" / name for name in
                    ("nativeS3.config.ts", "nativeDiagnostics.config.ts", "managedNative.config.ts", "realBackend.config.ts")]
@@ -286,10 +286,9 @@ class ImageIdentityTest(unittest.TestCase):
             verify_server_sources(self.root, revision)
 
     def test_unpackaged_operator_documentation_reuses_image_but_entrypoint_changes_do_not(self):
-        directory = self.root / "container/single-node-container"
-        directory.mkdir(parents=True)
         oci = self.root / "container/oci-image"
         oci.mkdir(parents=True)
+        directory = oci
         (oci / "README.md").write_text("operator instructions\n")
         (oci / "runtime.py").write_text("host runtime commands\n")
         (oci / "run-node.py").write_text("host launcher\n")
@@ -297,8 +296,7 @@ class ImageIdentityTest(unittest.TestCase):
         for name in host_modules:
             (oci / name).write_text("host CLI/cleanup only\n")
         (oci / "Dockerfile").write_text("release image recipe\n")
-        (directory / "README.md").write_text("operator instructions\n")
-        (directory / "dev-container.sh").write_text("host development container helper\n")
+        (directory / "local-node.md").write_text("operator instructions\n")
         (directory / "entrypoint.sh").write_text("release runtime\n")
         cleanup = self.root / "tools/pixi-tasks/clean-build.sh"
         cleanup.parent.mkdir(parents=True, exist_ok=True)
@@ -310,8 +308,7 @@ class ImageIdentityTest(unittest.TestCase):
         for name in host_modules:
             (oci / name).write_text("changed host CLI/cleanup\n")
         (oci / "README.md").write_text("root containerd acceptance instructions\n")
-        (directory / "README.md").write_text("new service-selection instructions\n")
-        (directory / "dev-container.sh").write_text("changed host cleanup command\n")
+        (directory / "local-node.md").write_text("new service-selection instructions\n")
         cleanup.write_text("privileged host build cleanup\n")
         self.assertTrue(verify_server_sources(self.root, revision)["server_sources_match"])
         (oci / "Dockerfile").write_text("changed image recipe\n")

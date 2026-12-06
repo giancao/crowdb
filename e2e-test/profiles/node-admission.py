@@ -45,7 +45,7 @@ def verify(docker, request, wait, IMAGE, PREFIX, names, origins, identities, rec
     bundle = Path(os.environ["CROWDB_E2E_CLI_BUNDLE"])
     env = dict(os.environ, LD_LIBRARY_PATH=str(bundle / "lib") + ":" + os.environ.get("LD_LIBRARY_PATH", ""))
     subprocess.run(["pixi", "run", str(bundle / "crowdb-cli"), "--management-endpoint", origins[1],
-                    "kv", "data", "put", "--store", "0", "--group", "0", "--key", "/deployment/nodes",
+                    "paxos-kv", "data", "put", "--store", "0", "--group", "0", "--key", "/deployment/nodes",
                     "--value", json.dumps(registry)], env=env, check=True, timeout=30)
     # Interrupt after KV preparation but before hardware confirmation/binding.
     public_key = docker("exec", names[1], "cat", "/opt/crowdb/data/ssh/id_ed25519.pub")

@@ -10,6 +10,27 @@ use crowdb_protocol::{
 };
 
 impl HardwareClient {
+    /// Where the id of a disk is reserved: the node and the disk group it
+    /// was admitted to. The reservation outlives the removal of the disk.
+    ///
+    /// # Errors
+    /// Returns a read error, or a reservation that does not validate.
+    pub async fn disk_location(&self, disk_id: &crowdb_protocol::common::DiskId) -> Result<Option<DiskKey>> {
+        let path = DiskIdReservation::key_for(disk_id);
+        let GetOutcome::Found { value, .. } = self
+            .kv
+            .get(0, 0, path.as_bytes(), ReadMode::Linearizable, None)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let reservation: DiskIdReservation = mutation::decode(&path, &value)?;
+        reservation
+            .validate()
+            .map(Some)
+            .map_err(|error| Error::Server(error.into()))
+    }
+
     /// Reserve an ID at one immutable location, including compatibility records.
     /// Reservations never authorize membership or release on Remove. A rejected
     /// or interrupted admission may leave only its identity reservation.

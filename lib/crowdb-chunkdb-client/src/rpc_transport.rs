@@ -175,6 +175,7 @@ impl ChunkdbRpcTransport {
             writer_epoch: req.writer_epoch,
             writer_lease_ms: req.writer_lease_ms,
             owner_key,
+            bitmap_unit_bytes: req.bitmap_unit_bytes,
         };
         let fb_req = FBAllocateChunkRequest::create(&mut builder, &args);
         builder.finish(fb_req, None);
@@ -189,6 +190,7 @@ impl ChunkdbRpcTransport {
         }
         check_ret_code(r.ret_code(), r.error_msg())?;
         Ok(AllocateChunkResponse {
+            writer_lease_remaining_ms: r.writer_lease_remaining_ms(),
             chunk: r.chunk().map(|fb_chunk| parse_fb_chunk(&fb_chunk)).transpose()?,
         })
     }
@@ -234,6 +236,54 @@ impl ChunkdbRpcTransport {
         }
         check_ret_code(response.ret_code(), response.error_msg())?;
         Ok(AdvanceChunkWriteResponse {
+            writer_lease_remaining_ms: response.writer_lease_remaining_ms(),
+            chunk: response.chunk().map(|chunk| parse_fb_chunk(&chunk)).transpose()?,
+        })
+    }
+
+    /// Raise the valid length an unsealed chunk's record gives to what the
+    /// caller found. The reply carries the record as it is afterwards.
+    pub async fn send_record_chunk_valid_length(
+        &self,
+        rpc_endpoint: &str,
+        req: &crowdb_protocol::chunkdb::rpc::RecordChunkValidLengthRequest,
+    ) -> Result<crowdb_protocol::chunkdb::rpc::RecordChunkValidLengthResponse> {
+        use crowdb_protocol::chunkdb_fb::{
+            FBRecordChunkValidLengthRequest, FBRecordChunkValidLengthRequestArgs,
+        };
+        use crowdb_protocol::fb_wrappers::chunkdb::FBRecordChunkValidLengthResponseRef;
+        let req_id = self.next_id();
+        let conn = self.conn_for(rpc_endpoint)?;
+        let mut builder = FlatBufferBuilder::new();
+        let chunk_id = req.chunk_id.as_ref().map(|id| FBInt128::new(id.high, id.low));
+        let fb_req = FBRecordChunkValidLengthRequest::create(
+            &mut builder,
+            &FBRecordChunkValidLengthRequestArgs {
+                id: req_id,
+                rpc_create_nano: 0,
+                chunk_id: chunk_id.as_ref(),
+                expected_modify_ts: req.expected_modify_ts,
+                valid_length: req.valid_length,
+            },
+        );
+        builder.finish(fb_req, None);
+        let response = call_rpc(
+            self,
+            &conn,
+            req_id,
+            Buffer::from_bytes(builder.finished_data()),
+            FBMsgType::ERecordChunkValidLengthRequest.0 as u16,
+            rpc_endpoint,
+        )
+        .await?;
+        let response = FBRecordChunkValidLengthResponseRef::new(response.bytes());
+        if !response.valid() {
+            return Err(ChunkdbClientError::Rpc(
+                "record_chunk_valid_length response malformed".into(),
+            ));
+        }
+        check_ret_code(response.ret_code(), response.error_msg())?;
+        Ok(crowdb_protocol::chunkdb::rpc::RecordChunkValidLengthResponse {
             chunk: response.chunk().map(|chunk| parse_fb_chunk(&chunk)).transpose()?,
         })
     }
@@ -346,6 +396,7 @@ impl ChunkdbRpcTransport {
             Ok(StripReservationAction::Confirm) => FBStripReservationAction::Confirm,
             Ok(StripReservationAction::Cancel) => FBStripReservationAction::Cancel,
             Ok(StripReservationAction::Renew) => FBStripReservationAction::Renew,
+            Ok(StripReservationAction::ReplaceParity) => FBStripReservationAction::ReplaceParity,
             Ok(StripReservationAction::Publish) => FBStripReservationAction::Publish,
             Ok(StripReservationAction::Consume) => FBStripReservationAction::Consume,
             Err(()) => {
@@ -354,9 +405,11 @@ impl ChunkdbRpcTransport {
                 ));
             }
         };
+        let failed_parity = req.failed_parity.as_ref().map(build_fb_segment);
         let request = FBMutateStripReservationRequest::create(
             &mut builder,
             &FBMutateStripReservationRequestArgs {
+                failed_parity: failed_parity.as_ref(),
                 id: req_id,
                 rpc_create_nano: 0,
                 chunk_id: chunk_id.as_ref(),
@@ -581,13 +634,19 @@ impl ChunkdbRpcTransport {
         let conn = self.conn_for(rpc_endpoint)?;
         let mut builder = FlatBufferBuilder::new();
         let chunk_id_off = req.chunk_id.as_ref().map(|id| FBInt128::new(id.high, id.low));
+        let ranges: Vec<_> = req
+            .ranges
+            .iter()
+            .map(|range| crowdb_protocol::chunkdb_fb::FBChunkRange::new(range.offset, range.size))
+            .collect();
+        let ranges = builder.create_vector(&ranges);
         let args = FBDeleteChunkRangeRequestArgs {
             id: req_id,
             rpc_create_nano: 0,
             chunk_id: chunk_id_off.as_ref(),
-            chunk_offset: req.chunk_offset,
-            chunk_size: req.chunk_size,
+            ranges: Some(ranges),
             expected_modify_ts: req.expected_modify_ts,
+            valid_length: req.valid_length,
         };
         let fb_req = FBDeleteChunkRangeRequest::create(&mut builder, &args);
         builder.finish(fb_req, None);
@@ -603,6 +662,7 @@ impl ChunkdbRpcTransport {
         check_ret_code(r.ret_code(), r.error_msg())?;
         Ok(DeleteChunkRangeResponse {
             reclaimed: r.reclaimed(),
+            chunk: r.chunk().map(|fb_chunk| parse_fb_chunk(&fb_chunk)).transpose()?,
         })
     }
 
@@ -1083,6 +1143,7 @@ fn parse_fb_chunk(fb: &crowdb_protocol::chunkdb_fb::FBChunk<'_>) -> Result<Chunk
             .owner_key()
             .map(|value| value.iter().collect())
             .unwrap_or_default(),
+        bitmap_unit_bytes: fb.bitmap_unit_bytes(),
     })
 }
 
@@ -1415,9 +1476,12 @@ fn chunk_type_to_fb(t: ProtoChunkType) -> FBChunkType {
         ProtoChunkType::BtreePage => FBChunkType::BtreePage,
         ProtoChunkType::PageIndex => FBChunkType::PageIndex,
         ProtoChunkType::Stream => FBChunkType::Stream,
-        ProtoChunkType::S3 => FBChunkType::S3,
-        ProtoChunkType::IcebergTable => FBChunkType::IcebergTable,
-        ProtoChunkType::Dataset => FBChunkType::Dataset,
+        ProtoChunkType::S3Dedicated => FBChunkType::S3Dedicated,
+        ProtoChunkType::S3Shared => FBChunkType::S3Shared,
+        ProtoChunkType::IcebergTableDedicated => FBChunkType::IcebergTableDedicated,
+        ProtoChunkType::IcebergTableShared => FBChunkType::IcebergTableShared,
+        ProtoChunkType::DatasetDedicated => FBChunkType::DatasetDedicated,
+        ProtoChunkType::DatasetShared => FBChunkType::DatasetShared,
     }
 }
 

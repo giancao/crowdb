@@ -74,15 +74,7 @@ fn deployment(
         .ok_or_else(|| err_409("Accepted node deployment policy is absent"))
 }
 
-fn supported(state: &AppState) -> Result<(), Failure> {
-    if state.node_monitor_url.is_none() || state.managed_mode {
-        return Err(err_409("Auto join requires a standard node workspace"));
-    }
-    Ok(())
-}
-
 pub(crate) async fn status(State(state): State<AppState>) -> Result<Json<Value>, Failure> {
-    supported(&state)?;
     let policy = read(&state)?;
     let deployment = deployment(&state)?;
     let path = state.runtime_root.join("auto-join-status.json");
@@ -125,10 +117,6 @@ pub(crate) async fn update(
     State(state): State<AppState>,
     Json(body): Json<Update>,
 ) -> Result<Json<Value>, Failure> {
-    supported(&state)?;
-    if state.readonly {
-        return Err(err_400("Workspace is readonly"));
-    }
     let mut resources = vec!["node/auto-join".into()];
     if body.target.is_some() || body.discovery_id.is_some() {
         resources.extend(["cluster/init".into(), "node/admission".into()]);
@@ -196,13 +184,20 @@ pub(crate) async fn update(
     status(State(state.clone())).await
 }
 
+/// Whether the step that reported `observation` is followed by the next one
+/// without the pause between steps.
+#[cfg(feature = "test-util")]
+pub fn step_goes_on_at_once_for_tests(
+    observation: &serde_json::Value,
+    admitted: &mut std::collections::BTreeSet<u64>,
+) -> bool {
+    runner::admitted_for_formation(observation, admitted)
+}
+
 /// Keep policy execution independent of browser connections. The monitor owns
 /// any initialization already accepted when this worker stops.
 pub(crate) fn start(state: AppState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        if supported(&state).is_err() || state.readonly {
-            return;
-        }
         runner::run(state).await;
     })
 }

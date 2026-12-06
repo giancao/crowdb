@@ -226,6 +226,27 @@ impl DiskWriter for MetricsDiskWriter {
         result
     }
 
+    async fn write_priority_until(
+        &self,
+        seg: &Segment,
+        unit_bytes: u64,
+        byte_offset: u64,
+        data: Bytes,
+        deadline: std::time::Instant,
+    ) -> Result<()> {
+        let bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        let mut operation = self.metrics.diskio_write.start();
+        let result = self
+            .inner
+            .write_priority_until(seg, unit_bytes, byte_offset, data, deadline)
+            .await;
+        if result.is_ok() {
+            self.metrics.diskio_write_bytes.observe(bytes);
+            operation.mark_success();
+        }
+        result
+    }
+
     async fn fsync_priority(&self, seg: &Segment) -> Result<()> {
         self.inner.fsync_priority(seg).await
     }

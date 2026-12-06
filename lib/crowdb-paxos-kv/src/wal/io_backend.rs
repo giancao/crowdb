@@ -24,6 +24,11 @@ use super::uring_backend;
 pub enum IoBackend {
     /// `tokio::fs` + `spawn_blocking` for fdatasync. Works everywhere.
     File,
+    /// Segments and seal metadata allocated from fixed local intervals.
+    #[cfg(unix)]
+    LocalVolumes(super::local_volume::LocalWalSet),
+    #[cfg(unix)]
+    LocalHost(std::sync::Arc<super::local_host::LocalHost>),
     /// Buffered regular files with data I/O and sync submitted through `io_uring`.
     Uring(std::sync::Arc<crowdb_tree_ffi::Uring>),
     /// In-memory block device (test harness, error/corruption injection).
@@ -35,6 +40,10 @@ pub enum IoBackend {
 impl fmt::Debug for IoBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(unix)]
+            Self::LocalVolumes(set) => fmt::Debug::fmt(set, f),
+            #[cfg(unix)]
+            Self::LocalHost(_) => f.write_str("LocalHost"),
             Self::File => write!(f, "File"),
             Self::Uring(_) => write!(f, "Uring"),
             Self::MemBlock(_) => write!(f, "MemBlock"),
@@ -152,12 +161,45 @@ impl IoBackend {
         Self::BlockDevice(block_backend::BlockDevice::new())
     }
 
+    pub(super) fn fixed_segment_capacity(&self) -> bool {
+        #[cfg(unix)]
+        if matches!(self, Self::LocalVolumes(_)) {
+            return true;
+        }
+        matches!(self, Self::MemBlock(_))
+    }
+
+    pub(super) async fn new_segment(
+        &self,
+        path: &Path,
+        epoch: super::record::SegmentEpoch,
+    ) -> io::Result<super::WalFile> {
+        #[cfg(unix)]
+        if let Self::LocalVolumes(set) = self {
+            return Ok(super::WalFile {
+                inner: super::WalFileInner::Local(set.file(path, Some(epoch))?),
+            });
+        }
+        self.open(path, OpenOptions::create_rw()).await
+    }
+
     /// Open (or create) a file via the selected backend.
     ///
     /// # Errors
     /// Returns IO error if the file cannot be opened or created.
     pub async fn open(&self, path: impl AsRef<Path>, opts: OpenOptions) -> io::Result<super::WalFile> {
         match self {
+            #[cfg(unix)]
+            Self::LocalHost(_) => Err(io::ErrorKind::Unsupported.into()),
+            #[cfg(unix)]
+            Self::LocalVolumes(set) => {
+                if opts.write || opts.create || opts.truncate || opts.append || opts.create_new {
+                    return Err(io::ErrorKind::Unsupported.into());
+                }
+                Ok(super::WalFile {
+                    inner: super::WalFileInner::Local(set.file(path.as_ref(), None)?),
+                })
+            }
             Self::File => {
                 let f = file_backend::FileBackendFile::open(path.as_ref(), &opts).await?;
                 Ok(super::WalFile {
@@ -191,9 +233,55 @@ impl IoBackend {
     /// Returns IO error if the rename fails.
     pub async fn rename(&self, from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
         match self {
+            #[cfg(unix)]
+            Self::LocalHost(_) => Err(io::ErrorKind::Unsupported.into()),
+            #[cfg(unix)]
+            Self::LocalVolumes(_) => Err(io::ErrorKind::Unsupported.into()),
             Self::File | Self::Uring(_) => tokio::fs::rename(from, to).await,
             Self::MemBlock(disk) => disk.rename_segment(from.as_ref(), to.as_ref()),
             Self::BlockDevice(disk) => disk.rename_segment(from.as_ref(), to.as_ref()),
+        }
+    }
+
+    /// Rename a directory with everything in it.
+    ///
+    /// # Errors
+    /// Returns IO error if the rename fails or the directory does not exist.
+    pub async fn rename_dir(&self, from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::LocalHost(_) => Err(io::ErrorKind::Unsupported.into()),
+            #[cfg(unix)]
+            Self::LocalVolumes(_) => Err(io::ErrorKind::Unsupported.into()),
+            Self::File | Self::Uring(_) | Self::BlockDevice(_) => tokio::fs::rename(from, to).await,
+            Self::MemBlock(disk) => disk.rename_prefix(from.as_ref(), to.as_ref()),
+        }
+    }
+
+    /// Make a directory's entries durable: a created file, a rename or an
+    /// unlink is not durable until its directory is synced.
+    ///
+    /// # Errors
+    /// Returns IO error if the directory cannot be opened or synced.
+    pub async fn sync_dir(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::LocalHost(_) => Err(io::ErrorKind::Unsupported.into()),
+            #[cfg(unix)]
+            Self::LocalVolumes(set) => {
+                if set.has_dir(path.as_ref()) {
+                    Ok(())
+                } else {
+                    Err(io::ErrorKind::NotFound.into())
+                }
+            }
+            Self::MemBlock(_) => Ok(()),
+            Self::File | Self::Uring(_) | Self::BlockDevice(_) => {
+                let path = path.as_ref().to_path_buf();
+                tokio::task::spawn_blocking(move || std::fs::File::open(path)?.sync_all())
+                    .await
+                    .map_err(io::Error::other)?
+            }
         }
     }
 
@@ -203,6 +291,10 @@ impl IoBackend {
     /// Returns IO error if the file cannot be removed.
     pub async fn unlink(&self, path: impl AsRef<Path>) -> io::Result<()> {
         match self {
+            #[cfg(unix)]
+            Self::LocalHost(_) => Err(io::ErrorKind::Unsupported.into()),
+            #[cfg(unix)]
+            Self::LocalVolumes(set) => block_backend::blocking_io(|| set.remove_file(path.as_ref())),
             Self::File | Self::Uring(_) => tokio::fs::remove_file(path).await,
             Self::MemBlock(disk) => disk.unlink_segment(path.as_ref()),
             Self::BlockDevice(disk) => disk.unlink_segment(path.as_ref()),
@@ -215,6 +307,10 @@ impl IoBackend {
     /// Returns IO error if the directory cannot be read.
     pub async fn read_dir(&self, path: impl AsRef<Path>) -> io::Result<Vec<PathBuf>> {
         match self {
+            #[cfg(unix)]
+            Self::LocalHost(_) => Err(io::ErrorKind::Unsupported.into()),
+            #[cfg(unix)]
+            Self::LocalVolumes(set) => set.directory(path.as_ref()),
             Self::File | Self::Uring(_) => {
                 let mut entries = Vec::new();
                 let mut rd = tokio::fs::read_dir(path).await?;
@@ -234,6 +330,16 @@ impl IoBackend {
     /// Returns IO error if the directory cannot be created.
     pub async fn create_dir_all(&self, path: impl AsRef<Path>) -> io::Result<()> {
         match self {
+            #[cfg(unix)]
+            Self::LocalHost(_) => Err(io::ErrorKind::Unsupported.into()),
+            #[cfg(unix)]
+            Self::LocalVolumes(set) => {
+                if set.has_dir(path.as_ref()) {
+                    Ok(())
+                } else {
+                    Err(io::ErrorKind::NotFound.into())
+                }
+            }
             Self::File | Self::Uring(_) => tokio::fs::create_dir_all(path).await,
             Self::MemBlock(disk) => disk.create_layout(path.as_ref()),
             Self::BlockDevice(disk) => disk.create_layout(path.as_ref()),
@@ -243,6 +349,10 @@ impl IoBackend {
     /// Check if a path exists.
     pub async fn exists(&self, path: impl AsRef<Path>) -> bool {
         match self {
+            #[cfg(unix)]
+            Self::LocalHost(_) => false,
+            #[cfg(unix)]
+            Self::LocalVolumes(set) => set.has_dir(path.as_ref()) || set.file(path.as_ref(), None).is_ok(),
             Self::File | Self::Uring(_) => tokio::fs::try_exists(path).await.unwrap_or(false),
             Self::MemBlock(disk) => disk.contains_path(path.as_ref()),
             Self::BlockDevice(disk) => disk.contains_path(path.as_ref()),
@@ -261,6 +371,10 @@ impl IoBackend {
     /// `BlockDevice`) or from the in-memory prefix clear (`MemBlock`).
     pub async fn remove_dir_all(&self, path: impl AsRef<Path>) -> io::Result<()> {
         match self {
+            #[cfg(unix)]
+            Self::LocalHost(_) => Err(io::ErrorKind::Unsupported.into()),
+            #[cfg(unix)]
+            Self::LocalVolumes(_) => Err(io::ErrorKind::Unsupported.into()),
             Self::MemBlock(disk) => disk.remove_prefix(path.as_ref()),
             Self::File | Self::Uring(_) | Self::BlockDevice(_) => tokio::fs::remove_dir_all(path).await,
         }

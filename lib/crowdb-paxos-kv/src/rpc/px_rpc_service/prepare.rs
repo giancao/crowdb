@@ -5,7 +5,7 @@ use super::{
     build_promise_response, finish_promise_response, px_error_to_ret_code, record_group_context,
     spawn_request, submit_error, submit_fb_response, warn, Arc, FBAcceptedValue, FBAcceptedValueArgs,
     FBKvRetCode, FBMsgType, FBPrepareRequest, FlatBufferBuilder, PxBallot, PxLocalReplica, PxPrepareReply,
-    PxRpcService, ReplicaHandler, RpcServer, ServerRequest,
+    PxRpcService, Refusal, ReplicaHandler, RpcServer, ServerRequest,
 };
 
 impl PxRpcService {
@@ -56,7 +56,6 @@ impl PxRpcService {
 
             // Membership-epoch fence (same as px_service.rs L131-147).
             if membership_epoch != responder_epoch {
-                let converged_epoch = group.adopt_membership_epoch(membership_epoch);
                 warn!(
                     group_id,
                     slot,
@@ -64,8 +63,7 @@ impl PxRpcService {
                     leader_id,
                     proposer_epoch = membership_epoch,
                     responder_epoch,
-                    converged_epoch,
-                    "prepare rejected by membership-epoch fence; adopting higher epoch from proposer"
+                    "prepare rejected by membership-epoch fence"
                 );
                 let term = group.local_replica().current_term_snapshot();
                 let ctrl = build_promise_response(
@@ -82,9 +80,8 @@ impl PxRpcService {
                     0,
                     0,
                     term,
-                    false,
                     responder_epoch,
-                    true,
+                    Refusal::EpochMismatch,
                 );
                 submit_fb_response(
                     &server,
@@ -132,9 +129,8 @@ impl PxRpcService {
                         0,
                         0,
                         term,
-                        false,
                         responder_epoch,
-                        false,
+                        Refusal::None,
                     )
                 }
                 Ok(PxPrepareReply::TermStale { slot, new_term }) => build_promise_response(
@@ -151,9 +147,8 @@ impl PxRpcService {
                     0,
                     0,
                     new_term,
-                    true,
                     responder_epoch,
-                    false,
+                    Refusal::TermStale,
                 ),
                 Ok(PxPrepareReply::Rejected {
                     slot,
@@ -181,11 +176,27 @@ impl PxRpcService {
                         current_promised.round,
                         current_promised.leader_id,
                         term,
-                        false,
                         responder_epoch,
-                        false,
+                        Refusal::None,
                     )
                 }
+                Ok(PxPrepareReply::Decided { slot }) => build_promise_response(
+                    req_id,
+                    create_nano,
+                    FBKvRetCode::Success,
+                    None,
+                    1,
+                    slot,
+                    round,
+                    leader_id,
+                    None,
+                    false,
+                    0,
+                    0,
+                    replica.current_term_snapshot(),
+                    responder_epoch,
+                    Refusal::Decided,
+                ),
                 Ok(PxPrepareReply::EpochMismatch { .. }) => {
                     unreachable!("on_prepare does not produce EpochMismatch")
                 }
@@ -205,9 +216,8 @@ impl PxRpcService {
                         0,
                         0,
                         replica.current_term_snapshot(),
-                        false,
                         responder_epoch,
-                        false,
+                        Refusal::None,
                     )
                 }
             };

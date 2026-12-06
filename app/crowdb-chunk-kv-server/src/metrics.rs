@@ -32,6 +32,8 @@ pub struct ServerMetrics {
     retired_split_overlay_apply_records: AtomicU64,
     retired_split_overlay_apply_bytes: AtomicU64,
     retired_materialization_duration_us: AtomicU64,
+    retired_retired_tree_roots: AtomicU64,
+    retired_removed_tree_stages: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -57,6 +59,11 @@ pub struct ServerMetricsSnapshot {
     pub split_overlay_apply_records: u64,
     pub split_overlay_apply_bytes: u64,
     pub materialization_duration_us: u64,
+    /// Tree roots the root catalog retired when storage collection asked.
+    pub retired_tree_roots: u64,
+    /// Tree stages storage collection removed after their physical deletion
+    /// was acknowledged.
+    pub removed_tree_stages: u64,
 }
 
 impl ServerMetrics {
@@ -113,6 +120,8 @@ impl ServerMetrics {
             split_overlay_apply_records: self.retired_split_overlay_apply_records.load(Ordering::Relaxed),
             split_overlay_apply_bytes: self.retired_split_overlay_apply_bytes.load(Ordering::Relaxed),
             materialization_duration_us: self.retired_materialization_duration_us.load(Ordering::Relaxed),
+            retired_tree_roots: self.retired_retired_tree_roots.load(Ordering::Relaxed),
+            removed_tree_stages: self.retired_removed_tree_stages.load(Ordering::Relaxed),
         }
     }
 
@@ -147,6 +156,10 @@ impl ServerMetrics {
             .fetch_add(metrics.split_overlay_apply_bytes, Ordering::Relaxed);
         self.retired_materialization_duration_us
             .fetch_add(metrics.materialization_duration_us, Ordering::Relaxed);
+        self.retired_retired_tree_roots
+            .fetch_add(metrics.retired_tree_roots, Ordering::Relaxed);
+        self.retired_removed_tree_stages
+            .fetch_add(metrics.removed_tree_stages, Ordering::Relaxed);
     }
 }
 

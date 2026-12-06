@@ -22,12 +22,15 @@ pub enum PxPaxosError {
     },
     /// At least one voting peer rejected the request because its
     /// `membership_epoch` didn't exactly match the proposer's -- e.g. an
-    /// in-flight membership mutation hasn't fully propagated yet.
-    /// Distinct from `QuorumUnavailable` purely for diagnostics (same
-    /// retry action: same slot, no ballot bump); this is an expected,
-    /// bounded, self-healing stall, not a ballot conflict.
+    /// in-flight membership mutation hasn't fully propagated yet. The
+    /// proposer stops: its voting set belongs to its own epoch.
     MembershipEpochMismatch {
         responder_epoch: u64,
+    },
+    /// A member has applied the slot: it is decided, and its value is found
+    /// by resolve.
+    SlotDecided {
+        slot: u64,
     },
     TransportFailure {
         phase: PxPaxosPhase,
@@ -88,14 +91,14 @@ impl PxPaxosError {
                 min_round: Some(promised.round + 1),
                 force_prepare: true,
             },
-            Self::ForeignValueChosen { .. } => PxRetryAction::RetryNextSlot,
-            Self::QuorumUnavailable { .. }
-            | Self::TransportFailure { .. }
-            | Self::MembershipEpochMismatch { .. } => PxRetryAction::RetrySameSlot {
+            Self::ForeignValueChosen { .. } | Self::SlotDecided { .. } => PxRetryAction::RetryNextSlot,
+            Self::QuorumUnavailable { .. } | Self::TransportFailure { .. } => PxRetryAction::RetrySameSlot {
                 min_round: None,
                 force_prepare: false,
             },
-            Self::Busy => PxRetryAction::FailRetryable,
+            // The proposer keeps its membership epoch: it stops, and the
+            // client retries once the configuration is installed here.
+            Self::Busy | Self::MembershipEpochMismatch { .. } => PxRetryAction::FailRetryable,
             Self::TermStale { .. } | Self::LeaseUnrenewable | Self::InternalInvariantViolation { .. } => {
                 PxRetryAction::FailFatal
             }
@@ -111,6 +114,7 @@ impl PxPaxosError {
             Self::ForeignValueChosen { .. } => "foreign_value_chosen",
             Self::QuorumUnavailable { .. } => "quorum_unavailable",
             Self::MembershipEpochMismatch { .. } => "membership_epoch_mismatch",
+            Self::SlotDecided { .. } => "slot_decided",
             Self::TransportFailure { .. } => "transport_failure",
             Self::Busy => "busy",
             Self::TermStale { .. } => "term_stale",

@@ -38,6 +38,47 @@ pub(crate) async fn authority_context(cli: &Cli) -> Result<OpContext, ExitCode> 
     ))
 }
 
+/// An explicit unreachable-member removal may run while an advertised native
+/// endpoint is down. Every responding authority must still name the bound UUID.
+pub(crate) async fn unreachable_member_context(cli: &Cli) -> Result<OpContext, ExitCode> {
+    use crowdb_console_shared::deployment::target::TargetError;
+    use crowdb_paxos_kv_client::{ClientConfig, PaxosKvClient};
+    use std::sync::Arc;
+
+    let target = cli.target.as_ref().ok_or_else(|| {
+        eprintln!("error: select a cluster target before removing a member");
+        ExitCode::from(2)
+    })?;
+    let seeds = &target.identity.group0_management_endpoints;
+    let probes = target.identity.group0_rpc_endpoints.iter().map(|endpoint| async {
+        let client = Arc::new(PaxosKvClient::new(ClientConfig::new(Vec::new())));
+        client.seed_leader(0, 0, endpoint.clone());
+        target.verify_native_authority(&client).await.map(|()| client)
+    });
+    let mut verified = None;
+    for result in futures::future::join_all(probes).await {
+        match result {
+            Ok(client) => {
+                verified.get_or_insert(client);
+            }
+            Err(TargetError::Unavailable) => {}
+            Err(error) => {
+                eprintln!("error: cluster native identity: {error}");
+                return Err(ExitCode::from(2));
+            }
+        }
+    }
+    let client = verified.ok_or_else(|| {
+        eprintln!("error: no native Group 0 endpoint confirmed the cluster identity");
+        ExitCode::from(2)
+    })?;
+    Ok(OpContext::with_shared_client_preserving_hint(
+        client,
+        seeds,
+        crowdb_console_shared::ConsoleConfig::default(),
+    ))
+}
+
 pub(crate) async fn group0_connection(cli: &Cli) -> Result<(Vec<String>, String), ExitCode> {
     let target = cli.target.as_ref().ok_or_else(|| {
         eprintln!("error: select --cluster or --management-endpoint before a cluster operation or workload");

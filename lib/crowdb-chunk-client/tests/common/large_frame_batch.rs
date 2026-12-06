@@ -13,7 +13,7 @@ use crowdb_common::ec::EcScheme;
 use crowdb_diskio_client::DiskId;
 use crowdb_protocol::chunkdb::rpc::Strip;
 use crowdb_protocol::diskdb::rpc::Segment;
-use crowdb_protocol::frame::{encode_frame, parse_frame, FrameMagic};
+use crowdb_protocol::frame::{encode_frame, parse_frame, FrameType};
 use crowdb_test_harness::test_dirs::{self, TestDir};
 use tokio::sync::{Notify, Semaphore};
 
@@ -43,7 +43,7 @@ impl TestFrameBatch {
     }
 
     pub(crate) fn writer(&self, chunk_bytes: u64) -> LargeAsyncObjectWriter {
-        let mut config = ChunkClientConfig::new(crowdb_protocol::chunkdb::rpc::ChunkType::S3);
+        let mut config = ChunkClientConfig::new(crowdb_protocol::chunkdb::rpc::ChunkType::S3Dedicated);
         config.max_chunk_size = chunk_bytes;
         config.large_mirror_copies = None;
         config.read_buffer_size = 1 << 20;
@@ -100,12 +100,12 @@ impl TestFrameBatch {
             let logical_start = logical_offset;
             while cursor < physical.len() {
                 let frame = parse_frame(&physical[cursor..], chunk).unwrap();
-                assert_eq!(frame.header.magic, FrameMagic::RepoLargeV2);
+                assert_eq!(frame.header.frame_type, FrameType::S3Dedicated);
                 let canonical = encode_frame(
-                    frame.header.magic,
+                    frame.header.frame_type,
                     chunk,
                     frame.payload,
-                    frame.header.write_time_ms,
+                    frame.write_time_debug_ms,
                 )
                 .unwrap();
                 assert_eq!(&physical[cursor..cursor + frame.physical_length], canonical);

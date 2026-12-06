@@ -3,7 +3,6 @@
 
 //! Single-owner shared chunk worker and whole-object batch commit barrier.
 
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -11,13 +10,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bytes::{Bytes, BytesMut};
 use crowdb_common::ec::{EcScheme, IncrementalParity};
 use crowdb_protocol::chunkdb::rpc::{
-    AdvanceChunkWriteRequest, AllocateChunkRequest, AppendChunkRequest, Chunk, ChunkState, ChunkStrip,
-    DeleteChunkRequest, Location, MutateStripReservationRequest, PrepareMirrorToEcConversionRequest,
-    QueryChunkRequest, ReserveStripGroupRequest, SealChunkRequest, Strip, StripReservationAction, StripType,
+    AdvanceChunkWriteRequest, AllocateChunkRequest, AppendChunkRequest, Chunk, ChunkState,
+    DeleteChunkRequest, Location, MutateStripReservationRequest, QueryChunkRequest, ReserveStripGroupRequest,
+    SealChunkRequest, Strip, StripReservationAction, StripType,
 };
 use crowdb_protocol::common::ChunkId;
 use crowdb_protocol::diskdb::rpc::Segment;
-use crowdb_protocol::frame::FrameMagic;
 use crowdb_protocol::generate_chunk_id;
 use tokio::sync::{mpsc, Notify, OwnedSemaphorePermit};
 
@@ -45,7 +43,7 @@ pub(crate) async fn spawn(runtime: Arc<SmallPoolRuntime>, _id: u64) -> Result<Ma
         Arc::clone(&runtime.conversion_active),
         runtime.policy.route_buffer_capacity(),
     ));
-    let owned = OwnedChunk::allocate(&runtime, Arc::clone(&route.conversion_active)).await?;
+    let owned = OwnedChunk::allocate(&runtime, Arc::clone(&route.conversion_active), true).await?;
     let retire = Arc::new(AtomicBool::new(false));
     let wake = Arc::new(Notify::new());
     let worker = PipelineWorker {
@@ -77,7 +75,6 @@ impl ManagedPipeline {
 
 mod batch;
 mod liveness;
-mod prefetch;
 mod worker;
 
 struct PipelineWorker {
@@ -99,18 +96,14 @@ fn fail_one(object: PendingObject, message: &str, metrics: &SmallWriteMetrics) {
         .send(Err(IoError::WriteFailed(message.to_string())));
 }
 
-/// Background advance RPC: sends `AdvanceChunkWriteRequest` and retries on
-/// `MetadataConflict`. Returns the refreshed `Chunk` so the caller can apply
-/// it when the future is awaited.
-async fn advance_chunk(
+async fn advance_chunk_with_grant(
     allocator: Arc<dyn ChunkAllocator>,
     chunk_id: ChunkId,
     writer_epoch: u64,
     mut modify_ts: u64,
     cursor: u64,
-    closed_strip_sequence: Option<u32>,
     writer_lease_ms: u64,
-) -> Result<Chunk> {
+) -> Result<(Chunk, u64)> {
     for attempt in 0..8 {
         let response = allocator
             .advance_chunk_write(AdvanceChunkWriteRequest {
@@ -118,7 +111,7 @@ async fn advance_chunk(
                 writer_epoch,
                 expected_modify_ts: modify_ts,
                 acknowledged_cursor: cursor,
-                closed_strip_sequence,
+                closed_strip_sequence: None,
                 writer_lease_ms,
             })
             .await;
@@ -126,9 +119,10 @@ async fn advance_chunk(
             Ok(response) => {
                 return response
                     .chunk
+                    .map(|chunk| (chunk, response.writer_lease_remaining_ms))
                     .ok_or_else(|| IoError::AllocationFailed("cursor advance returned no chunk".into()));
             }
-            Err(IoError::MetadataConflict(_)) if attempt < 7 => {
+            Err(conflict @ IoError::MetadataConflict(_)) if attempt < 7 => {
                 let response = allocator
                     .query_chunk(QueryChunkRequest {
                         chunk_id: Some(chunk_id),
@@ -142,13 +136,8 @@ async fn advance_chunk(
                         "shared chunk ownership changed during advance".into(),
                     ));
                 }
-                let strip_already_closed = closed_strip_sequence.map_or(true, |requested| {
-                    refreshed
-                        .closed_strip_sequence
-                        .is_some_and(|actual| actual >= requested)
-                });
-                if refreshed.acknowledged_cursor >= cursor && strip_already_closed {
-                    return Ok(refreshed);
+                if refreshed.modify_ts == modify_ts {
+                    return Err(conflict);
                 }
                 modify_ts = refreshed.modify_ts;
             }
@@ -160,90 +149,20 @@ async fn advance_chunk(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn confirm_reserved_strip(
-    allocator: Arc<dyn ChunkAllocator>,
-    chunk_id: ChunkId,
-    group_id: ChunkId,
-    writer_epoch: u64,
-    lease_generation: u64,
-    mut modify_ts: u64,
-    strip_sequence: u32,
-    cursor: u64,
-    closed_strip_sequence: Option<u32>,
-    writer_lease_ms: u64,
-) -> Result<Chunk> {
-    for attempt in 0..8 {
-        let response = allocator
-            .mutate_strip_reservation(MutateStripReservationRequest {
-                chunk_id: Some(chunk_id),
-                expected_modify_ts: modify_ts,
-                group_id: Some(group_id),
-                writer_epoch,
-                lease_generation,
-                strip_sequence,
-                action: StripReservationAction::Confirm as i32,
-                acknowledged_cursor: cursor,
-                closed_strip_sequence,
-                lease_ms: writer_lease_ms,
-            })
-            .await;
-        match response {
-            Ok(response) => {
-                return response.chunk.ok_or_else(|| {
-                    IoError::MetadataConflict("reservation confirmation returned no chunk".into())
-                });
-            }
-            Err(IoError::MetadataConflict(_)) if attempt < 7 => {
-                let response = allocator
-                    .query_chunk(QueryChunkRequest {
-                        chunk_id: Some(chunk_id),
-                    })
-                    .await?;
-                let refreshed = response.chunk.ok_or_else(|| {
-                    IoError::MetadataConflict("reserved chunk disappeared during confirmation".into())
-                })?;
-                if refreshed
-                    .strips
-                    .iter()
-                    .any(|strip| strip.strip_sequence == strip_sequence)
-                    && refreshed.acknowledged_cursor >= cursor
-                {
-                    return Ok(refreshed);
-                }
-                if refreshed.state != ChunkState::Active as i32 || refreshed.writer_epoch != writer_epoch {
-                    return Err(IoError::MetadataConflict(
-                        "reserved chunk ownership changed during confirmation".into(),
-                    ));
-                }
-                modify_ts = refreshed.modify_ts;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Err(IoError::MetadataConflict(
-        "reserved chunk metadata kept changing during confirmation".into(),
-    ))
-}
-
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn publish_reserved_conversion(
     allocator: Arc<dyn ChunkAllocator>,
     disk_writer: Arc<dyn DiskWriter>,
-    pending_confirm: Option<tokio::task::JoinHandle<Result<Chunk>>>,
+    chunk: Chunk,
     group: PendingEcGroup,
     writer_epoch: u64,
     lease_generation: u64,
     writer_lease_ms: u64,
     cursor: u64,
     metrics: Arc<SmallWriteMetrics>,
+    repair_attempts: usize,
+    deadline: tokio::time::Instant,
 ) -> Result<Chunk> {
-    let chunk = pending_confirm
-        .ok_or_else(|| IoError::MetadataConflict("conversion has no final confirmation".into()))?
-        .await
-        .map_err(|join_error| {
-            IoError::WriteFailed(format!("background confirmation task panicked: {join_error}"))
-        })??;
     let group_id = group
         .reservation_group_id
         .ok_or_else(|| IoError::MetadataConflict("conversion reservation id is missing".into()))?;
@@ -265,167 +184,123 @@ async fn publish_reserved_conversion(
         )));
     }
     let unit_bytes = u64::from(group.old_strips[0].unit_kb) * 1024;
-    let mut parity_io_error = None;
-    let mut parity_writes = tokio::task::JoinSet::new();
-    for (segment, shard) in group.parity_segments.iter().zip(parity) {
-        let disk_writer = Arc::clone(&disk_writer);
-        let segment = *segment;
-        let shard = Bytes::from(shard);
-        parity_writes.spawn(async move {
-            for (index, part) in shard.chunks(64 * 1024).enumerate() {
-                let offset = u64::try_from(index).unwrap_or(u64::MAX).saturating_mul(64 * 1024);
-                disk_writer
-                    .write_priority_at_byte_offset(&segment, unit_bytes, offset, Bytes::copy_from_slice(part))
-                    .await?;
-            }
-            Ok::<_, IoError>(())
-        });
-    }
-    while let Some(result) = parity_writes.join_next().await {
-        match result {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                tracing::warn!(%error, "reserved parity write failed");
-                parity_io_error.get_or_insert_with(|| error.to_string());
-            }
-            Err(join_error) => {
-                parity_io_error.get_or_insert_with(|| format!("parity writer failed: {join_error}"));
-            }
-        }
-    }
     let chunk_id = chunk
         .id
         .ok_or_else(|| IoError::MetadataConflict("conversion chunk id is missing".into()))?;
-    let current_old_strips = group
-        .old_strips
-        .iter()
-        .map(|old| {
-            chunk
-                .strips
-                .iter()
-                .find(|current| current.strip_sequence == old.strip_sequence)
-                .cloned()
-                .ok_or_else(|| IoError::MetadataConflict("conversion source disappeared".into()))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    if parity_io_error.is_none() {
-        let mut parity_fsyncs = tokio::task::JoinSet::new();
-        for segment in &group.parity_segments {
-            let disk_writer = Arc::clone(&disk_writer);
-            let segment = *segment;
-            parity_fsyncs.spawn(async move { disk_writer.fsync_priority(&segment).await });
-        }
-        while let Some(result) = parity_fsyncs.join_next().await {
-            match result {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => parity_io_error = Some(error.to_string()),
-                Err(join_error) => {
-                    parity_io_error = Some(format!("parity fsync failed: {join_error}"));
-                }
+    let mut request = MutateStripReservationRequest {
+        chunk_id: Some(chunk_id),
+        expected_modify_ts: chunk.modify_ts,
+        group_id: Some(group_id),
+        writer_epoch,
+        lease_generation,
+        strip_sequence: first_sequence,
+        action: StripReservationAction::Publish as i32,
+        acknowledged_cursor: cursor,
+        closed_strip_sequence: closed_sequence,
+        lease_ms: writer_lease_ms,
+        failed_parity: None,
+    };
+    let parity_bytes = parity.iter().map(|shard| shard.len() as u64).sum();
+    let mut submissions = tokio::task::JoinSet::new();
+    for (index, (segment, shard)) in group.parity_segments.iter().copied().zip(parity).enumerate() {
+        let writer = Arc::clone(&disk_writer);
+        submissions.spawn(async move {
+            let shard = Bytes::from(shard);
+            let outcome = write_parity_shard(&*writer, &segment, unit_bytes, &shard, deadline).await;
+            (index, segment, shard, outcome)
+        });
+    }
+    while let Some(result) = submissions.join_next().await {
+        let (index, mut segment, shard, mut outcome) =
+            result.map_err(|error| IoError::WriteFailed(error.to_string()))?;
+        for _ in 0..repair_attempts {
+            let Err(error) = &outcome else { break };
+            if tokio::time::Instant::now() >= deadline {
+                return Err(IoError::WriterLeaseExpired);
             }
+            tracing::warn!(?chunk_id, ?segment, %error, "replacing failed parity block");
+            let replace = MutateStripReservationRequest {
+                action: StripReservationAction::ReplaceParity as i32,
+                failed_parity: Some(segment),
+                ..request.clone()
+            };
+            let reply = tokio::time::timeout_at(deadline, allocator.mutate_strip_reservation(replace))
+                .await
+                .map_err(|_| IoError::WriterLeaseExpired)??;
+            let replacement = reply
+                .group
+                .filter(|current| current.group_id == Some(group_id))
+                .and_then(|current| current.parity_segments.get(index).copied())
+                .filter(|new| *new != segment && new.owner_chunk == Some(chunk_id))
+                .ok_or_else(|| IoError::MetadataConflict("missing replacement parity block".into()))?;
+            request.expected_modify_ts = reply
+                .chunk
+                .filter(|current| current.id == Some(chunk_id) && current.writer_epoch == writer_epoch)
+                .ok_or_else(|| IoError::MetadataConflict("changed conversion owner".into()))?
+                .modify_ts;
+            segment = replacement;
+            outcome = write_parity_shard(&*disk_writer, &segment, unit_bytes, &shard, deadline).await;
         }
+        outcome?;
     }
-    if parity_io_error.is_some() {
-        tracing::warn!(
-            ?chunk_id,
-            "admitting conversion fallback after parity I/O failure"
-        );
-        admit_conversion_fallback(
-            &allocator,
-            &chunk,
-            &current_old_strips,
-            writer_epoch,
-            writer_lease_ms,
-        )
-        .await?;
-        return Ok(chunk);
+    if tokio::time::Instant::now() >= deadline {
+        return Err(IoError::WriterLeaseExpired);
     }
-    metrics.foreground_parity_bytes.fetch_add(
-        unit_bytes.saturating_mul(u64::try_from(group.parity_segments.len()).unwrap_or(u64::MAX)),
-        Ordering::Relaxed,
-    );
-    let response = allocator
-        .mutate_strip_reservation(MutateStripReservationRequest {
-            chunk_id: Some(chunk_id),
-            expected_modify_ts: chunk.modify_ts,
-            group_id: Some(group_id),
-            writer_epoch,
-            lease_generation,
-            strip_sequence: first_sequence,
-            action: StripReservationAction::Publish as i32,
-            acknowledged_cursor: cursor,
-            closed_strip_sequence: closed_sequence,
-            lease_ms: writer_lease_ms,
-        })
-        .await;
+    metrics
+        .foreground_parity_bytes
+        .fetch_add(parity_bytes, Ordering::Relaxed);
+    let response = allocator.mutate_strip_reservation(request).await;
     match response {
         Ok(response) => response
             .chunk
             .ok_or_else(|| IoError::MetadataConflict("conversion publication returned no chunk".into())),
         Err(publish_error) => {
-            let start_index = chunk
-                .strips
-                .iter()
-                .position(|strip| strip.strip_sequence == first_sequence)
-                .and_then(|index| u32::try_from(index).ok())
-                .ok_or_else(|| IoError::MetadataConflict("conversion source disappeared".into()))?;
-            let data_num = u32::try_from(current_old_strips.len()).unwrap_or(u32::MAX);
-            let code_num = u32::try_from(group.parity_segments.len()).unwrap_or(u32::MAX);
-            allocator
-                .prepare_mirror_to_ec_conversion(PrepareMirrorToEcConversionRequest {
+            // A lost publication reply can leave the EC layout installed. The
+            // visible mirrors remain authoritative if the replacement failed.
+            tracing::warn!(?chunk_id, %publish_error, "checking foreground conversion outcome");
+            let current = allocator
+                .query_chunk(QueryChunkRequest {
                     chunk_id: Some(chunk_id),
-                    expected_modify_ts: chunk.modify_ts,
-                    start_index,
-                    old_strips: current_old_strips,
-                    data_num,
-                    code_num,
-                    client_owner: writer_epoch,
-                    claim_lease_ms: writer_lease_ms,
                 })
-                .await
-                .map_err(|task_error| {
-                    IoError::MetadataConflict(format!(
-                        "optimal conversion publication failed ({publish_error}); durable fallback failed ({task_error})"
-                    ))
-                })?;
-            Ok(chunk)
+                .await?
+                .chunk
+                .ok_or_else(|| IoError::MetadataConflict("conversion chunk disappeared".into()))?;
+            if current.writer_epoch != writer_epoch || current.state != ChunkState::Active as i32 {
+                return Err(IoError::WriterLeaseExpired);
+            }
+            if current.last_strip_replacement == Some(group_id) {
+                Ok(current)
+            } else {
+                Err(publish_error)
+            }
         }
     }
 }
 
-async fn admit_conversion_fallback(
-    allocator: &Arc<dyn ChunkAllocator>,
-    chunk: &Chunk,
-    old_strips: &[ChunkStrip],
-    writer_epoch: u64,
-    writer_lease_ms: u64,
+async fn write_parity_shard(
+    writer: &dyn DiskWriter,
+    segment: &Segment,
+    unit_bytes: u64,
+    shard: &Bytes,
+    deadline: tokio::time::Instant,
 ) -> Result<()> {
-    let chunk_id = chunk
-        .id
-        .ok_or_else(|| IoError::MetadataConflict("conversion chunk id is missing".into()))?;
-    let first_sequence = old_strips
-        .first()
-        .map(|strip| strip.strip_sequence)
-        .ok_or_else(|| IoError::MetadataConflict("conversion source is empty".into()))?;
-    let start_index = chunk
-        .strips
-        .iter()
-        .position(|strip| strip.strip_sequence == first_sequence)
-        .and_then(|index| u32::try_from(index).ok())
-        .ok_or_else(|| IoError::MetadataConflict("conversion source disappeared".into()))?;
-    allocator
-        .prepare_mirror_to_ec_conversion(PrepareMirrorToEcConversionRequest {
-            chunk_id: Some(chunk_id),
-            expected_modify_ts: chunk.modify_ts,
-            start_index,
-            old_strips: old_strips.to_vec(),
-            data_num: u32::try_from(old_strips.len()).unwrap_or(u32::MAX),
-            code_num: 4,
-            client_owner: writer_epoch,
-            claim_lease_ms: writer_lease_ms,
-        })
-        .await?;
-    Ok(())
+    tokio::time::timeout_at(deadline, async {
+        for start in (0..shard.len()).step_by(64 * 1024) {
+            let end = (start + 64 * 1024).min(shard.len());
+            writer
+                .write_priority_until(
+                    segment,
+                    unit_bytes,
+                    start as u64,
+                    shard.slice(start..end),
+                    deadline.into_std(),
+                )
+                .await?;
+        }
+        writer.fsync_priority(segment).await
+    })
+    .await
+    .map_err(|_| IoError::WriterLeaseExpired)?
 }
 
 async fn append_mirror_strips(
@@ -437,8 +312,17 @@ async fn append_mirror_strips(
     let chunk_id = chunk
         .id
         .ok_or_else(|| IoError::AllocationFailed("shared chunk missing id".into()))?;
+    let original_capacity = chunk.capacity;
     let unit_count = chunk.strips.last().map_or(1, |last| {
-        last.capacity.checked_div(last.unit_kb).unwrap_or(0).max(1)
+        let width = match &last.strip {
+            Some(Strip::EcStrip(ec)) => ec.data_num,
+            _ => 1,
+        };
+        last.capacity
+            .checked_div(width)
+            .and_then(|bytes| bytes.checked_div(last.unit_kb))
+            .unwrap_or(0)
+            .max(1)
     });
     for _ in 0..8 {
         let response = allocator
@@ -454,10 +338,16 @@ async fn append_mirror_strips(
             })
             .await?;
         if let Some(refreshed) = response.chunk {
-            if refreshed.id != Some(chunk_id) {
+            if refreshed.id != Some(chunk_id)
+                || refreshed.writer_epoch != chunk.writer_epoch
+                || refreshed.state != ChunkState::Active as i32
+            {
                 return Err(IoError::AllocationFailed(
                     "append_chunk refresh returned a different shared chunk".into(),
                 ));
+            }
+            if refreshed.capacity > original_capacity {
+                return Ok(refreshed);
             }
             chunk = refreshed;
             continue;
@@ -468,9 +358,23 @@ async fn append_mirror_strips(
             ));
         }
         chunk.modify_ts = response.modify_ts;
-        chunk.capacity = chunk
-            .capacity
-            .saturating_add(response.strips.iter().map(|strip| strip.capacity).sum::<u32>());
+        for strip in &response.strips {
+            if strip.chunk_offset != chunk.capacity
+                || strip.capacity == 0
+                || !matches!(&strip.strip, Some(Strip::MirrorStrip(_)))
+            {
+                return Err(IoError::MetadataConflict(
+                    "appended mirror layout is not contiguous".into(),
+                ));
+            }
+            chunk.capacity = chunk
+                .capacity
+                .checked_add(strip.capacity)
+                .ok_or_else(|| IoError::MetadataConflict("chunk capacity overflow".into()))?;
+            chunk.next_strip_sequence = chunk
+                .next_strip_sequence
+                .max(strip.strip_sequence.saturating_add(1));
+        }
         chunk.strips.extend(response.strips);
         return Ok(chunk);
     }
@@ -479,64 +383,6 @@ async fn append_mirror_strips(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn close_and_prefetch(
-    allocator: Arc<dyn ChunkAllocator>,
-    pending: Option<tokio::task::JoinHandle<Result<Chunk>>>,
-    mut chunk: Chunk,
-    writer_epoch: u64,
-    cursor: u64,
-    closed_strip_sequence: u32,
-    writer_lease_ms: u64,
-    prefetch_count: u32,
-    copy_count: u32,
-    chunk_capacity: u64,
-) -> Result<Chunk> {
-    if let Some(pending) = pending {
-        chunk = pending.await.map_err(|join_error| {
-            IoError::WriteFailed(format!("background advance task panicked: {join_error}"))
-        })??;
-    }
-    let chunk_id = chunk
-        .id
-        .ok_or_else(|| IoError::AllocationFailed("shared chunk missing id".into()))?;
-    let already_closed = chunk.acknowledged_cursor >= cursor
-        && chunk
-            .closed_strip_sequence
-            .is_some_and(|sequence| sequence >= closed_strip_sequence);
-    if !already_closed {
-        chunk = advance_chunk(
-            Arc::clone(&allocator),
-            chunk_id,
-            writer_epoch,
-            chunk.modify_ts,
-            cursor,
-            Some(closed_strip_sequence),
-            writer_lease_ms,
-        )
-        .await?;
-    }
-    let strip_bytes = chunk
-        .strips
-        .last()
-        .map_or(0, |strip| u64::from(strip.capacity) * 1024);
-    if strip_bytes == 0 {
-        return Err(IoError::AllocationFailed(
-            "prefetched strip has zero capacity".into(),
-        ));
-    }
-    let attached_bytes = u64::from(chunk.capacity) * 1024;
-    let strips_ahead = attached_bytes.saturating_sub(cursor) / strip_bytes;
-    let available_slots = chunk_capacity.saturating_sub(attached_bytes) / strip_bytes;
-    if strips_ahead > u64::from(prefetch_count / 2) || available_slots == 0 {
-        return Ok(chunk);
-    }
-    let strip_count = prefetch_count.min(u32::try_from(available_slots).unwrap_or(u32::MAX));
-    append_mirror_strips(&*allocator, chunk, strip_count, copy_count).await
-}
-
-mod publication;
-
 struct OwnedChunk {
     allocator: Arc<dyn ChunkAllocator>,
     disk_writer: Arc<dyn DiskWriter>,
@@ -544,6 +390,8 @@ struct OwnedChunk {
     chunk: Chunk,
     cursor: u64,
     writer_epoch: u64,
+    lease_lost: bool,
+    lease: liveness::WriterLease,
     mirror_flow: MirrorStripFlow,
     shadow: Option<BytesMut>,
     retained_views: Vec<Bytes>,
@@ -552,15 +400,10 @@ struct OwnedChunk {
     conversion_active: Arc<AtomicBool>,
     conversion_group: Option<PendingEcGroup>,
     pending_conversion_update: Option<tokio::task::JoinHandle<Result<PendingEcGroup>>>,
-    pending_advance: Option<tokio::task::JoinHandle<Result<Chunk>>>,
-    reservation_mode: bool,
-    prefetched_group:
-        Option<tokio::task::JoinHandle<Result<crowdb_protocol::chunkdb::rpc::ReserveStripGroupResponse>>>,
+    seal_after_batch: bool,
+    pending_conversion: Option<tokio::task::JoinHandle<Result<Chunk>>>,
     reservation_group_id: Option<ChunkId>,
     reservation_generation: u64,
-    reserved_strips: VecDeque<ChunkStrip>,
-    active_reservation: Option<(ChunkId, u64, u32)>,
-    staged_reservation: Option<(ChunkId, u64, u32)>,
     reservation_first_sequence: Option<u32>,
     reservation_parity_segments: Vec<Segment>,
     owns_conversion_gate: bool,
@@ -574,11 +417,24 @@ struct PendingEcGroup {
     _budget: OwnedSemaphorePermit,
 }
 
+impl Drop for OwnedChunk {
+    fn drop(&mut self) {
+        if self.owns_conversion_gate {
+            self.conversion_active.store(false, Ordering::Release);
+        }
+    }
+}
+
 impl OwnedChunk {
-    async fn allocate(runtime: &SmallPoolRuntime, conversion_active: Arc<AtomicBool>) -> Result<Self> {
+    async fn allocate(
+        runtime: &SmallPoolRuntime,
+        conversion_active: Arc<AtomicBool>,
+        prepare_layout: bool,
+    ) -> Result<Self> {
         let writer_epoch = next_writer_epoch();
         let lease_ms = u64::try_from(runtime.policy.writer_lease.as_millis()).unwrap_or(u64::MAX);
         let initial_strip_count = u32::from(!runtime.policy.conversion_enabled);
+        let sent = tokio::time::Instant::now();
         let response = runtime
             .allocator
             .allocate_chunk(AllocateChunkRequest {
@@ -593,17 +449,20 @@ impl OwnedChunk {
                 writer_epoch,
                 writer_lease_ms: lease_ms,
                 owner_key: Vec::new(),
+                bitmap_unit_bytes: runtime.policy.chunk_type.bitmap_unit_bytes(),
             })
             .await?;
         let chunk = response
             .chunk
             .ok_or_else(|| IoError::AllocationFailed("shared chunk allocation returned no chunk".into()))?;
+        let lease =
+            liveness::WriterLease::from_reply(sent, response.writer_lease_remaining_ms.min(lease_ms))?;
         let mirror_flow = MirrorStripFlow::new(
             Arc::clone(&runtime.allocator),
             Arc::clone(&runtime.disk_writer),
             writer_epoch,
             runtime.policy.repair_attempts_per_replica,
-            false,
+            true,
         )?
         .with_small_write_metrics(Arc::clone(&runtime.failed_disks), Arc::clone(&runtime.metrics));
         let mut owned = Self {
@@ -613,6 +472,8 @@ impl OwnedChunk {
             chunk,
             cursor: 0,
             writer_epoch,
+            lease_lost: false,
+            lease,
             mirror_flow,
             shadow: None,
             retained_views: Vec::new(),
@@ -621,39 +482,23 @@ impl OwnedChunk {
             conversion_active,
             conversion_group: None,
             pending_conversion_update: None,
-            pending_advance: None,
-            reservation_mode: true,
-            prefetched_group: None,
+            pending_conversion: None,
+            seal_after_batch: false,
             reservation_group_id: None,
             reservation_generation: 1,
-            reserved_strips: VecDeque::new(),
-            active_reservation: None,
-            staged_reservation: None,
             reservation_first_sequence: None,
             reservation_parity_segments: Vec::new(),
             owns_conversion_gate: false,
         };
-        if let Err(error) = owned.reserve_more().await {
-            tracing::warn!(%error, "reserved-strip prefetch unavailable; using attached strips");
-            owned.reservation_mode = false;
-            let desired = runtime
-                .policy
-                .small_strip_prefetch_count
-                .saturating_sub(initial_strip_count);
-            if desired > 0 {
-                owned.chunk = append_mirror_strips(
-                    &*owned.allocator,
-                    owned.chunk,
-                    desired,
-                    runtime.policy.mirror_copies,
-                )
-                .await?;
-            }
-        }
-        if owned.current_strip().is_err() {
-            owned.stage_reserved_strip()?;
+        if prepare_layout {
+            owned.ensure_strip().await?;
         }
         Ok(owned)
+    }
+
+    /// Bitmap unit of the owned chunk; zero when the chunk has no bitmap.
+    fn unit_bytes(&self) -> u32 {
+        self.chunk.bitmap_unit_bytes
     }
 
     fn remaining_in_chunk(&self) -> u64 {
@@ -687,72 +532,26 @@ impl OwnedChunk {
     }
 
     async fn ensure_strip(&mut self) -> Result<()> {
-        self.refresh_pending_advance().await?;
         if self.current_strip().is_ok() {
             return Ok(());
         }
-        self.flush_pending_advance().await?;
+        self.flush_pending_conversion().await?;
         if self.current_strip().is_ok() {
             return Ok(());
         }
-        if self.reservation_mode {
-            if self.reserved_strips.is_empty() {
-                self.reserve_more().await?;
-            }
-            self.stage_reserved_strip()?;
-            return Ok(());
-        }
-        Err(IoError::AllocationFailed(
-            "strip prefetch did not stay ahead of the write cursor".into(),
-        ))
-    }
-
-    fn stage_reserved_strip(&mut self) -> Result<()> {
-        let strip = self
-            .reserved_strips
-            .pop_front()
-            .ok_or_else(|| IoError::AllocationFailed("reservation prefetch returned no strips".into()))?;
-        let group_id = self
-            .reservation_group_id
-            .ok_or_else(|| IoError::Internal("reservation group id is missing".into()))?;
-        self.staged_reservation = Some((group_id, self.reservation_generation, strip.strip_sequence));
-        self.chunk.strips.push(strip);
-        Ok(())
-    }
-
-    async fn consume_staged_reservation(&mut self, planned_cursor: u64) -> Result<()> {
-        let Some((group_id, generation, sequence)) = self.staged_reservation.take() else {
-            return Ok(());
-        };
-        self.mutate_reservation(
-            group_id,
-            generation,
-            sequence,
-            StripReservationAction::Consume,
-            planned_cursor,
-            None,
-        )
-        .await?;
-        self.active_reservation = Some((group_id, generation, sequence));
-        Ok(())
-    }
-
-    async fn reserve_more(&mut self) -> Result<()> {
-        if self.reserved_strips.is_empty() && self.prefetched_group.is_some() {
-            self.install_prefetched_group().await?;
-            return Ok(());
-        }
-        if !self.reserved_strips.is_empty()
-            || self.active_reservation.is_some()
-            || self.staged_reservation.is_some()
-        {
-            return Ok(());
+        if self.lease.expired() {
+            return Err(IoError::WriterLeaseExpired);
         }
         let last = self.chunk.strips.last();
         let strip_kb = u64::from(last.map_or(1024, |strip| match strip.strip.as_ref() {
             Some(Strip::EcStrip(ec)) => strip.capacity.checked_div(ec.data_num).unwrap_or(0),
             Some(Strip::MirrorStrip(_)) | None => strip.capacity,
         }));
+        if strip_kb == 0 {
+            return Err(IoError::AllocationFailed(
+                "shared strip has zero shard capacity".into(),
+            ));
+        }
         let remaining_kb = self
             .policy
             .chunk_capacity
@@ -763,7 +562,8 @@ impl OwnedChunk {
             .small_strip_prefetch_count
             .min(u32::try_from(remaining_kb / strip_kb).unwrap_or(u32::MAX));
         let conversion_width = u32::try_from(self.policy.conversion_data_num).unwrap_or(u32::MAX);
-        let conversion_fits = u64::from(conversion_width).saturating_mul(strip_kb) <= remaining_kb;
+        let conversion_fits =
+            !self.seal_after_batch && u64::from(conversion_width).saturating_mul(strip_kb) <= remaining_kb;
         let acquired_conversion_gate = self.policy.conversion_enabled
             && conversion_fits
             && !self.owns_conversion_gate
@@ -779,13 +579,20 @@ impl OwnedChunk {
             ordinary_count
         };
         if strip_count == 0 {
+            return Err(IoError::AllocationFailed(
+                "chunk cannot fit another mirror strip".into(),
+            ));
+        }
+        if !conversion_group {
+            self.chunk = append_mirror_strips(
+                &*self.allocator,
+                self.chunk.clone(),
+                strip_count,
+                self.policy.mirror_copies,
+            )
+            .await?;
             return Ok(());
         }
-        let chunk_id = self
-            .chunk
-            .id
-            .ok_or_else(|| IoError::AllocationFailed("shared chunk missing id".into()))?;
-        let group_id = generate_chunk_id(self.policy.chunk_type as u8).to_proto();
         let unit_count = last.map_or(1, |strip| {
             u32::try_from(strip_kb)
                 .unwrap_or(u32::MAX)
@@ -793,6 +600,21 @@ impl OwnedChunk {
                 .unwrap_or(0)
                 .max(1)
         });
+        self.attach_conversion_group(unit_count, strip_count, ordinary_count)
+            .await
+    }
+
+    async fn attach_conversion_group(
+        &mut self,
+        unit_count: u32,
+        strip_count: u32,
+        ordinary_count: u32,
+    ) -> Result<()> {
+        let chunk_id = self
+            .chunk
+            .id
+            .ok_or_else(|| IoError::AllocationFailed("shared chunk missing id".into()))?;
+        let group_id = generate_chunk_id(self.policy.chunk_type as u8).to_proto();
         let reservation_started = Instant::now();
         let response = self
             .allocator
@@ -807,12 +629,8 @@ impl OwnedChunk {
                 strip_size: unit_count,
                 strip_count,
                 copy_count: self.policy.mirror_copies,
-                conversion_data_num: if conversion_group { conversion_width } else { 0 },
-                conversion_code_num: if conversion_group {
-                    u32::try_from(self.policy.conversion_code_num).unwrap_or(u32::MAX)
-                } else {
-                    0
-                },
+                conversion_data_num: strip_count,
+                conversion_code_num: u32::try_from(self.policy.conversion_code_num).unwrap_or(u32::MAX),
             })
             .await;
         self.metrics
@@ -820,45 +638,52 @@ impl OwnedChunk {
         let response = match response {
             Ok(response) => response,
             Err(error) => {
-                if acquired_conversion_gate {
-                    self.owns_conversion_gate = false;
-                    self.conversion_active.store(false, Ordering::Release);
+                self.owns_conversion_gate = false;
+                self.conversion_active.store(false, Ordering::Release);
+                tracing::warn!(%error, "joint placement unavailable, checking attached mirrors");
+                let current = self
+                    .allocator
+                    .query_chunk(QueryChunkRequest {
+                        chunk_id: Some(chunk_id),
+                    })
+                    .await?
+                    .chunk
+                    .ok_or_else(|| IoError::MetadataConflict("reservation chunk disappeared".into()))?;
+                if current.writer_epoch != self.writer_epoch || current.state != ChunkState::Active as i32 {
+                    return Err(IoError::WriterLeaseExpired);
                 }
-                return Err(error);
+                self.chunk = current;
+                if self.current_strip().is_err() {
+                    self.chunk = append_mirror_strips(
+                        &*self.allocator,
+                        self.chunk.clone(),
+                        ordinary_count,
+                        self.policy.mirror_copies,
+                    )
+                    .await?;
+                }
+                return Ok(());
             }
         };
-        self.apply_reservation_response(response)
-    }
-
-    async fn mutate_reservation(
-        &self,
-        group_id: ChunkId,
-        generation: u64,
-        strip_sequence: u32,
-        action: StripReservationAction,
-        cursor: u64,
-        closed_strip_sequence: Option<u32>,
-    ) -> Result<Option<Chunk>> {
-        let chunk_id = self
+        let group = response
+            .group
+            .ok_or_else(|| IoError::AllocationFailed("missing conversion group".into()))?;
+        self.chunk = response
             .chunk
-            .id
-            .ok_or_else(|| IoError::AllocationFailed("shared chunk missing id".into()))?;
-        let response = self
-            .allocator
-            .mutate_strip_reservation(MutateStripReservationRequest {
-                chunk_id: Some(chunk_id),
-                expected_modify_ts: self.chunk.modify_ts,
-                group_id: Some(group_id),
-                writer_epoch: self.writer_epoch,
-                lease_generation: generation,
-                strip_sequence,
-                action: action as i32,
-                acknowledged_cursor: cursor,
-                closed_strip_sequence,
-                lease_ms: u64::try_from(self.policy.writer_lease.as_millis()).unwrap_or(u64::MAX),
-            })
-            .await?;
-        Ok(response.chunk)
+            .ok_or_else(|| IoError::AllocationFailed("missing conversion layout".into()))?;
+        if group.group_id != Some(group_id)
+            || self.chunk.id != Some(chunk_id)
+            || self.chunk.writer_epoch != self.writer_epoch
+            || group.strips.first() != Some(self.current_strip()?)
+        {
+            return Err(IoError::MetadataConflict(
+                "conversion group was not attached at the write position".into(),
+            ));
+        }
+        self.reservation_first_sequence = group.strips.first().map(|strip| strip.strip_sequence);
+        self.reservation_group_id = group.group_id;
+        self.reservation_parity_segments = group.parity_segments;
+        Ok(())
     }
 
     async fn write_batch(
@@ -869,10 +694,14 @@ impl OwnedChunk {
     ) -> Result<()> {
         let first = self.try_write_batch(&mut batch, metrics).await;
         let can_relocate = batch.iter().all(|object| object.intent.is_none());
-        let result = if can_relocate && matches!(first, Err(IoError::ReplicaRepairExhausted(_))) {
+        let result = if can_relocate
+            && matches!(
+                first,
+                Err(IoError::ReplicaRepairExhausted(_) | IoError::WriterLeaseExpired)
+            ) {
             let prior = first.unwrap_err();
             match self.finish().await {
-                Ok(()) => match Self::allocate(runtime, Arc::clone(&self.conversion_active)).await {
+                Ok(()) => match Self::allocate(runtime, Arc::clone(&self.conversion_active), true).await {
                     Ok(next) => {
                         *self = next;
                         self.try_write_batch(&mut batch, metrics).await.map_err(|error| {
@@ -906,7 +735,12 @@ impl OwnedChunk {
             Ok(locations) => {
                 for (object, location) in batch.into_iter().zip(locations) {
                     metrics.completed.fetch_add(1, Ordering::Relaxed);
-                    let _ = object.completion.send(Ok(vec![location]));
+                    let has_intent = object.intent.is_some();
+                    if let Err(Ok(unclaimed)) = object.completion.send(Ok(vec![location])) {
+                        if !has_intent {
+                            crate::reclamation::discard_locations(self.allocator.as_ref(), &unclaimed).await;
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -951,7 +785,7 @@ impl OwnedChunk {
 
     #[allow(clippy::too_many_lines)]
     async fn retain_closed_strip(&mut self, strip: crowdb_protocol::chunkdb::rpc::ChunkStrip) -> Result<()> {
-        if !self.policy.conversion_enabled && self.shadow.is_none() {
+        if self.reservation_group_id.is_none() && self.shadow.is_none() {
             self.retained_views.clear();
             return Ok(());
         }
@@ -1036,7 +870,8 @@ impl OwnedChunk {
             Ok(group)
         });
         if completes_group {
-            let pending_confirm = self.pending_advance.take();
+            let deadline = self.lease.deadline;
+            let source_chunk = self.chunk.clone();
             let allocator = Arc::clone(&self.allocator);
             let disk_writer = Arc::clone(&self.disk_writer);
             let conversion_active = Arc::clone(&self.conversion_active);
@@ -1045,7 +880,8 @@ impl OwnedChunk {
             let writer_lease_ms = u64::try_from(self.policy.writer_lease.as_millis()).unwrap_or(u64::MAX);
             let cursor = self.cursor;
             let metrics = Arc::clone(&self.metrics);
-            self.pending_advance = Some(tokio::spawn(async move {
+            let repair_attempts = self.policy.repair_attempts_per_replica;
+            self.pending_conversion = Some(tokio::spawn(async move {
                 let result = async {
                     let group = update.await.map_err(|join_error| {
                         IoError::EcEncodeFailed(format!("parity worker failed: {join_error}"))
@@ -1053,13 +889,15 @@ impl OwnedChunk {
                     publish_reserved_conversion(
                         allocator,
                         disk_writer,
-                        pending_confirm,
+                        source_chunk,
                         group,
                         writer_epoch,
                         lease_generation,
                         writer_lease_ms,
                         cursor,
                         metrics,
+                        repair_attempts,
+                        deadline,
                     )
                     .await
                 }
@@ -1101,222 +939,34 @@ impl OwnedChunk {
         }
     }
 
-    async fn advance(&mut self, cursor: u64, closed_strip_sequence: Option<u32>) -> Result<()> {
-        let chunk_id = self
-            .chunk
-            .id
-            .ok_or_else(|| IoError::AllocationFailed("shared chunk missing id".into()))?;
-        for attempt in 0..8 {
-            let response = self
-                .allocator
-                .advance_chunk_write(AdvanceChunkWriteRequest {
-                    chunk_id: Some(chunk_id),
-                    writer_epoch: self.writer_epoch,
-                    expected_modify_ts: self.chunk.modify_ts,
-                    acknowledged_cursor: cursor,
-                    closed_strip_sequence,
-                    writer_lease_ms: u64::try_from(self.policy.writer_lease.as_millis()).unwrap_or(u64::MAX),
-                })
-                .await;
-            match response {
-                Ok(response) => {
-                    self.chunk = response.chunk.ok_or_else(|| {
-                        IoError::AllocationFailed("cursor advance returned no chunk".into())
-                    })?;
-                    self.cursor = cursor;
-                    return Ok(());
+    /// A failed conversion leaves the mirrors authoritative until the current batch can seal.
+    async fn flush_pending_conversion(&mut self) -> Result<()> {
+        if let Some(pending) = self.pending_conversion.take() {
+            match pending.await {
+                Ok(Ok(chunk)) => self.chunk = chunk,
+                Ok(Err(IoError::WriterLeaseExpired)) => {
+                    self.lease_lost = true;
+                    return Err(IoError::WriterLeaseExpired);
                 }
-                Err(IoError::MetadataConflict(_)) if attempt < 7 => {
-                    let response = self
-                        .allocator
-                        .query_chunk(QueryChunkRequest {
-                            chunk_id: Some(chunk_id),
-                        })
-                        .await?;
-                    let refreshed = response.chunk.ok_or_else(|| {
-                        IoError::MetadataConflict("shared chunk disappeared during advance".into())
-                    })?;
-                    if refreshed.state != ChunkState::Active as i32
-                        || refreshed.writer_epoch != self.writer_epoch
-                    {
-                        return Err(IoError::MetadataConflict(
-                            "shared chunk ownership changed during advance".into(),
-                        ));
-                    }
-                    let strip_already_closed = closed_strip_sequence.map_or(true, |requested| {
-                        refreshed
-                            .closed_strip_sequence
-                            .is_some_and(|actual| actual >= requested)
-                    });
-                    if refreshed.acknowledged_cursor >= cursor && strip_already_closed {
-                        self.chunk = refreshed;
-                        self.cursor = cursor;
-                        return Ok(());
-                    }
-                    self.chunk = refreshed;
+                failure => {
+                    tracing::warn!(?failure, "sealing mirrors for background conversion");
+                    self.seal_after_batch = true;
                 }
-                Err(error) => return Err(error),
             }
         }
-        Err(IoError::MetadataConflict(
-            "shared chunk metadata kept changing during advance".into(),
-        ))
-    }
-
-    /// Resolve any pending background advance and apply the result.
-    async fn flush_pending_advance(&mut self) -> Result<()> {
-        if let Some(pending) = self.pending_advance.take() {
-            self.chunk = pending.await.map_err(|join_error| {
-                IoError::WriteFailed(format!("background advance task panicked: {join_error}"))
-            })??;
-        }
         Ok(())
-    }
-
-    async fn refresh_pending_advance(&mut self) -> Result<()> {
-        if self
-            .pending_advance
-            .as_ref()
-            .is_some_and(tokio::task::JoinHandle::is_finished)
-        {
-            self.flush_pending_advance().await?;
-        }
-        Ok(())
-    }
-
-    fn start_pending_advance(&mut self, cursor: u64) -> Result<()> {
-        if self.pending_advance.is_some() {
-            return Ok(());
-        }
-        let chunk_id = self
-            .chunk
-            .id
-            .ok_or_else(|| IoError::AllocationFailed("shared chunk missing id".into()))?;
-        let writer_lease_ms = u64::try_from(self.policy.writer_lease.as_millis()).unwrap_or(u64::MAX);
-        self.pending_advance = Some(
-            if let Some((group_id, generation, sequence)) = self.active_reservation.take() {
-                tokio::spawn(confirm_reserved_strip(
-                    Arc::clone(&self.allocator),
-                    chunk_id,
-                    group_id,
-                    self.writer_epoch,
-                    generation,
-                    self.chunk.modify_ts,
-                    sequence,
-                    cursor,
-                    None,
-                    writer_lease_ms,
-                ))
-            } else {
-                tokio::spawn(advance_chunk(
-                    Arc::clone(&self.allocator),
-                    chunk_id,
-                    self.writer_epoch,
-                    self.chunk.modify_ts,
-                    cursor,
-                    None,
-                    writer_lease_ms,
-                ))
-            },
-        );
-        Ok(())
-    }
-
-    fn schedule_closed_advance(&mut self, cursor: u64, closed_strip_sequence: u32) {
-        let writer_lease_ms = u64::try_from(self.policy.writer_lease.as_millis()).unwrap_or(u64::MAX);
-        if let Some((group_id, generation, sequence)) = self.active_reservation.take() {
-            let allocator = Arc::clone(&self.allocator);
-            let chunk_id = self.chunk.id.unwrap_or_default();
-            let modify_ts = self.chunk.modify_ts;
-            let writer_epoch = self.writer_epoch;
-            let pending = self.pending_advance.take();
-            self.pending_advance = Some(tokio::spawn(async move {
-                let chunk = if let Some(pending) = pending {
-                    pending.await.map_err(|join_error| {
-                        IoError::WriteFailed(format!("background metadata task panicked: {join_error}"))
-                    })??
-                } else {
-                    return confirm_reserved_strip(
-                        allocator,
-                        chunk_id,
-                        group_id,
-                        writer_epoch,
-                        generation,
-                        modify_ts,
-                        sequence,
-                        cursor,
-                        Some(closed_strip_sequence),
-                        writer_lease_ms,
-                    )
-                    .await;
-                };
-                confirm_reserved_strip(
-                    allocator,
-                    chunk_id,
-                    group_id,
-                    writer_epoch,
-                    generation,
-                    chunk.modify_ts,
-                    sequence,
-                    cursor,
-                    Some(closed_strip_sequence),
-                    writer_lease_ms,
-                )
-                .await
-            }));
-        } else {
-            let pending = self.pending_advance.take();
-            if self.reservation_mode {
-                let allocator = Arc::clone(&self.allocator);
-                let chunk_id = self.chunk.id.unwrap_or_default();
-                let writer_epoch = self.writer_epoch;
-                let modify_ts = self.chunk.modify_ts;
-                self.pending_advance = Some(tokio::spawn(async move {
-                    let modify_ts = if let Some(pending) = pending {
-                        pending
-                            .await
-                            .map_err(|join_error| {
-                                IoError::WriteFailed(format!(
-                                    "background metadata task panicked: {join_error}"
-                                ))
-                            })??
-                            .modify_ts
-                    } else {
-                        modify_ts
-                    };
-                    advance_chunk(
-                        allocator,
-                        chunk_id,
-                        writer_epoch,
-                        modify_ts,
-                        cursor,
-                        Some(closed_strip_sequence),
-                        writer_lease_ms,
-                    )
-                    .await
-                }));
-            } else {
-                self.pending_advance = Some(tokio::spawn(close_and_prefetch(
-                    Arc::clone(&self.allocator),
-                    pending,
-                    self.chunk.clone(),
-                    self.writer_epoch,
-                    cursor,
-                    closed_strip_sequence,
-                    writer_lease_ms,
-                    self.policy.small_strip_prefetch_count,
-                    self.policy.mirror_copies,
-                    self.policy.chunk_capacity,
-                )));
-            }
-        }
     }
 
     async fn finish(&mut self) -> Result<()> {
+        if self.lease_lost || self.lease.expired() {
+            // Finalization owns the chunk once this writer loses its lease.
+            self.release_local_state();
+            return Ok(());
+        }
         if let Err(error) = self.resolve_conversion_update().await {
             tracing::warn!(%error, "incomplete foreground conversion left mirrored");
         }
-        if let Err(error) = self.flush_pending_advance().await {
+        if let Err(error) = self.flush_pending_conversion().await {
             if self.accept_external_seal().await? {
                 self.release_local_state();
                 return Ok(());
@@ -1325,61 +975,18 @@ impl OwnedChunk {
                 "flush reserved metadata failed: {error}"
             )));
         }
-        if self.chunk.acknowledged_cursor < self.cursor {
-            self.advance(self.cursor, None).await.map_err(|error| {
-                IoError::MetadataConflict(format!("final reserved cursor advance failed: {error}"))
-            })?;
-        }
-        if let Some(group_id) = self.reservation_group_id {
-            if let Some((_, _, sequence)) = self.staged_reservation.take() {
-                if let Some(index) = self
-                    .chunk
-                    .strips
-                    .iter()
-                    .position(|strip| strip.strip_sequence == sequence)
-                {
-                    self.reserved_strips.push_front(self.chunk.strips.remove(index));
-                }
-            }
-            while let Some(strip) = self.reserved_strips.pop_front() {
-                self.mutate_reservation(
-                    group_id,
-                    self.reservation_generation,
-                    strip.strip_sequence,
-                    StripReservationAction::Cancel,
-                    self.chunk.acknowledged_cursor,
-                    None,
-                )
-                .await
-                .map_err(|error| {
-                    IoError::MetadataConflict(format!(
-                        "cancel surplus reservation {} failed: {error}",
-                        strip.strip_sequence
-                    ))
-                })?;
-            }
-        }
-        if self.prefetched_group.is_some() {
-            self.install_prefetched_group().await?;
-            let group_id = self
-                .reservation_group_id
-                .ok_or_else(|| IoError::Internal("prefetched group missing ID".into()))?;
-            while let Some(strip) = self.reserved_strips.pop_front() {
-                self.mutate_reservation(
-                    group_id,
-                    self.reservation_generation,
-                    strip.strip_sequence,
-                    StripReservationAction::Cancel,
-                    self.chunk.acknowledged_cursor,
-                    None,
-                )
-                .await?;
-            }
+        if self.lease_lost || self.lease.expired() {
+            // Finalization owns the chunk once this writer loses its lease.
+            self.release_local_state();
+            return Ok(());
         }
         let Some(chunk_id) = self.chunk.id else {
             return Ok(());
         };
         self.release_local_state();
+        if self.lease.expired() {
+            return Ok(());
+        }
         if self.cursor == 0 {
             self.allocator
                 .delete_chunk(DeleteChunkRequest {
@@ -1419,7 +1026,12 @@ impl OwnedChunk {
         let Some(chunk) = response.chunk else {
             return Ok(false);
         };
-        let sealed = chunk.state == ChunkState::Sealed as i32 && chunk.acknowledged_cursor >= self.cursor;
+        let sealed = (chunk.state == ChunkState::Sealed as i32 && chunk.acknowledged_cursor >= self.cursor)
+            || (chunk.state == ChunkState::Deleted as i32
+                && chunk.sealed_ts_ms != 0
+                && chunk.writer_epoch == self.writer_epoch
+                && chunk.acknowledged_cursor == self.cursor
+                && u64::from(chunk.sealed_length) == self.cursor.div_ceil(1024));
         if sealed {
             self.chunk = chunk;
         }
@@ -1446,13 +1058,13 @@ impl OwnedChunk {
     }
 }
 
-fn batch_shape(batch: &[PendingObject]) -> Result<(usize, usize, usize)> {
+fn batch_shape(batch: &[PendingObject], unit_bytes: u32) -> Result<(usize, usize, usize)> {
     let mut physical_bytes = 0usize;
     let mut logical_bytes = 0usize;
     let mut buffer_count = 0usize;
     for object in batch {
         physical_bytes = physical_bytes
-            .checked_add(frame_bytes(object.len)?)
+            .checked_add(allocated_bytes(object.len, unit_bytes)?)
             .ok_or_else(|| IoError::WriteFailed("small frame batch is too large".into()))?;
         logical_bytes = logical_bytes.saturating_add(object.len);
         buffer_count =
@@ -1462,10 +1074,18 @@ fn batch_shape(batch: &[PendingObject]) -> Result<(usize, usize, usize)> {
 }
 
 fn frame_bytes(payload_bytes: usize) -> Result<usize> {
-    crowdb_protocol::frame::FrameLayout::OrdinaryV2
+    crowdb_protocol::frame::FrameLayout::Ordinary
         .physical_length(payload_bytes as u64)
         .map_err(|error| IoError::WriteFailed(error.to_string()))
         .and_then(|bytes| usize::try_from(bytes).map_err(|error| IoError::WriteFailed(error.to_string())))
+}
+
+/// Bytes one object occupies in a chunk: its encoded frames rounded up to the
+/// chunk's bitmap unit, so the next object starts on a unit boundary.
+fn allocated_bytes(payload_bytes: usize, unit_bytes: u32) -> Result<usize> {
+    let encoded = frame_bytes(payload_bytes)? as u64;
+    usize::try_from(crowdb_protocol::chunk_bitmap::align_up(encoded, unit_bytes))
+        .map_err(|error| IoError::WriteFailed(error.to_string()))
 }
 
 fn next_writer_epoch() -> u64 {

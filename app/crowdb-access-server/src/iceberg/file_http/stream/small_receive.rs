@@ -9,7 +9,7 @@ use std::time::Instant;
 use crowdb_access_iceberg::storage::IcebergFileWriter;
 use crowdb_access_s3::native_buffer::NativeBodyReceiver;
 use crowdb_chunk_client::FramedWriteBuffer;
-use crowdb_protocol::frame::FrameMagic;
+use crowdb_protocol::frame::FrameType;
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 
@@ -89,7 +89,7 @@ pub(super) async fn receive(
     };
     let started = Instant::now();
     owner
-        .prepare_frames(FrameMagic::RepoSmallV2, super::super::now_ms()?)
+        .prepare_frames(FrameType::IcebergTableShared, super::super::now_ms()?)
         .map_err(|_| FileS3ErrorCode::InternalError)?;
     observation.frame_prepare(owner.frame_count(), started.elapsed());
     let started = Instant::now();

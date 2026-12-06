@@ -13,10 +13,14 @@ use std::time::Duration;
 use tracing::{debug, info, info_span, Instrument};
 use utoipa::ToSchema;
 
+use crowdb_paxos_kv::cluster::group::DecideThrough;
 use crowdb_paxos_kv::cluster::group_election::LeaderElection;
 use crowdb_paxos_kv::cluster::local_replica::PxLocalReplicaRole;
+use crowdb_paxos_kv::cluster::paxos_kv_server::PaxosKvServer;
+use crowdb_paxos_kv::paxos::membership_epoch_floor;
 use crowdb_protocol::mgmt::{
-    AddGroupInitialRole, AddGroupRequest, GroupSummary, JoinGroupRequest, StepDownRequest, StepDownResult,
+    AddGroupInitialRole, AddGroupRequest, DecideThroughRequest, DecideThroughResult, FlushRequest,
+    FlushResult, GroupSummary, JoinGroupRequest, JoinGroupResult, JoinStart, StepDownRequest, StepDownResult,
 };
 
 use super::{err_json, ErrorResponse, RegistryArc};
@@ -83,13 +87,6 @@ impl From<Operation> for OperationResponse {
 pub(super) struct AsyncOperationResponse {
     pub operation_id: u64,
     pub status: String,
-}
-
-#[derive(Debug, Clone, Serialize, ToSchema)]
-pub(super) struct FlushResult {
-    store_id: u64,
-    group_id: u64,
-    accepted: bool,
 }
 
 /// Spawn a background task that polls group readiness until a new leader
@@ -252,7 +249,7 @@ async fn add_group_owned(
         initial_role,
         &state.config,
         state.wal_backend.clone(),
-        state.crowtree_backend,
+        state.crowtree_store_kind,
         state.tree_runtime.clone(),
     )
     .await
@@ -274,9 +271,16 @@ async fn add_group_owned(
     let start_election = req.start_election.unwrap_or(true);
     if start_election && group.quorum() == 1 {
         let current_term = group.local_replica().current_term_snapshot();
-        if current_term == 0 {
-            group.local_replica().become_candidate(1);
-            group.local_replica().persist_current_vote().await;
+        // A replica that has not voted in its membership epoch yet.
+        if current_term == membership_epoch_floor(group.membership_epoch())
+            && group.local_replica().become_candidate(current_term + 1)
+        {
+            group.local_replica().persist_current_vote().await.map_err(|e| {
+                err_json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to persist the leader's vote: {e}"),
+                )
+            })?;
             group.local_replica().become_leader();
         }
         group.stamp_proposing_term(group.local_replica().current_term_snapshot());
@@ -301,7 +305,7 @@ async fn add_group_owned(
     // Persist the group config to node-config.json so the replica_id
     // and membership survive a restart. Without this, single-replica
     // groups (no remote-replica trigger) would have no node-config.json
-    // entry, and restore would fall back to the CLI --replica default.
+    // entry, and restore would fall back to the node.replica default.
     if let Some(g) = store.get_group(req.group_id) {
         g.persist_config().await;
     }
@@ -321,18 +325,21 @@ async fn add_group_owned(
 /// store's local replica for `gid` and bootstrap its state by pulling a
 /// snapshot from `peer_endpoint` instead of replaying full Paxos history.
 ///
-/// The group is added **without** wiring any remotes and **without**
-/// starting its election driver (mirrors `add_group`'s `quorum == 1`
-/// self-election guard) — this replica is not yet part of the group's
-/// topology on either side. The caller's follow-up steps:
-/// 1. `POST.../remotes` on **this** store to wire the group's existing
-///    members as this replica's remotes (`voting: true`, since they're
-///    already established).
-/// 2. `POST.../remotes` on **each existing member** to add this replica
-///    as their remote with `voting: false`, so it starts receiving
-///    heartbeat/repair catch-up for the WAL tail without affecting quorum.
-/// 3. Once caught up, re-add this replica everywhere with `voting: true`
-///    to promote it to a full voting member.
+/// The local replica is created non-voting, in the membership epoch of the
+/// member it joined from and under the request's
+/// `membership_boundary_slot`; all three are persisted before the group is
+/// published. The group is added **without** wiring any remotes and
+/// **without** starting its drivers — this replica is not yet part of the
+/// group's topology on either side. The caller's follow-up steps:
+/// 1. `POST.../remotes` on **each existing member** to add this replica
+///    as their remote with `voting: false`, and on **this** store to wire
+///    the existing members (`voting: true`). Neither request carries a
+///    membership epoch: the epoch does not change, and this replica
+///    catches up in it without counting in any quorum.
+/// 2. Once caught up, install the next membership epoch: on each existing
+///    member with this replica as `voting: true`, and on this store with
+///    this replica's own entry as `voting: true`, which is what makes the
+///    local replica a voter.
 #[utoipa::path(
         post,
         path = "/stores/{sid}/groups/{gid}/join",
@@ -343,7 +350,7 @@ async fn add_group_owned(
         ),
         request_body = JoinGroupRequest,
         responses(
-            (status = 201, description = "Group created and snapshot import succeeded"),
+            (status = 201, description = "Group created and snapshot import succeeded", body = JoinGroupResult),
             (status = 404, description = "Store not found", body = ErrorResponse),
             (status = 409, description = "Group already exists", body = ErrorResponse),
             (status = 502, description = "Snapshot pull from peer_endpoint failed", body = ErrorResponse)
@@ -353,7 +360,7 @@ pub(super) async fn join_group_via_snapshot(
     State(state): State<RegistryArc>,
     Path((sid, gid)): Path<(u64, u64)>,
     Json(req): Json<JoinGroupRequest>,
-) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
+) -> Result<(StatusCode, Json<JoinGroupResult>), (StatusCode, Json<ErrorResponse>)> {
     super::system_bootstrap::begin(&state)?
         .run(async move {
             if sid == 0 && gid == 0 && super::system_bootstrap::has_owner(&state).await? {
@@ -371,14 +378,21 @@ pub(super) async fn join_snapshot(
     State(state): State<RegistryArc>,
     Path((sid, gid)): Path<(u64, u64)>,
     Json(req): Json<JoinGroupRequest>,
-) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
+) -> Result<(StatusCode, Json<JoinGroupResult>), (StatusCode, Json<ErrorResponse>)> {
     let store = state
         .get_store(sid)
         .ok_or_else(|| err_json(StatusCode::NOT_FOUND, format!("store {sid} not found")))?;
 
+    let _membership = store.membership_guard(gid).lock_owned().await;
     if let Some(group) = store.get_group(gid) {
         return if group.local_replica().id == req.replica_id {
-            Ok(StatusCode::OK)
+            Ok((
+                StatusCode::OK,
+                Json(JoinGroupResult {
+                    start: JoinStart::AlreadyJoined,
+                    start_slot: group.local_replica().contiguous_applied(),
+                }),
+            ))
         } else {
             Err(err_json(
                 StatusCode::CONFLICT,
@@ -386,6 +400,20 @@ pub(super) async fn join_snapshot(
             ))
         };
     }
+    // A replica whose journal is damaged is replaced under another id: what
+    // it promised is lost, so its identity must not come back.
+    let replacing = if let Some(given_up) = replica_to_give_up(&state, sid, gid).await? {
+        if given_up == req.replica_id {
+            return Err(err_json(
+                StatusCode::CONFLICT,
+                format!("replica {given_up} of group {gid} lost its journal and cannot join again"),
+            ));
+        }
+        give_up_damaged_replica(&state, sid, gid, given_up, Some(req.replica_id)).await?;
+        true
+    } else {
+        false
+    };
 
     info!(
         s = sid,
@@ -394,58 +422,33 @@ pub(super) async fn join_snapshot(
         peer_endpoint = %req.peer_endpoint,
         "joining PxGroup via snapshot pull"
     );
-    let group = crate::recovery::startup::create_group_with_wal_on_runtime(
-        sid,
-        gid,
-        req.replica_id,
-        PxLocalReplicaRole::Follower,
-        &state.config,
-        state.wal_backend.clone(),
-        state.crowtree_backend,
-        state.tree_runtime.clone(),
-    )
-    .await
-    .map_err(|e| {
-        err_json(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to create WAL-backed group {gid} in store {sid}: {e}"),
-        )
-    })?;
-
-    let at_slot = match group
-        .join_via_snapshot_with_config(
-            &req.peer_endpoint,
-            state.config.server.snapshot_chunk_bytes,
-            state.config.server.snapshot_restart_attempts,
-        )
-        .await
-    {
+    let (group, reused) = group_to_join(&state, sid, gid, &req, replacing).await?;
+    let imported = match reused {
+        Some(coverage) => Ok(coverage),
+        None => {
+            group
+                .join_via_snapshot_with_config(
+                    &req.peer_endpoint,
+                    state.config.server.snapshot_chunk_bytes,
+                    state.config.server.snapshot_restart_attempts,
+                )
+                .await
+        }
+    };
+    let at_slot = match imported {
         Ok(at_slot) => at_slot,
         Err(error) => {
-            let _ = group
-                .shutdown(std::time::Duration::from_millis(
-                    state.config.server.shutdown_timeout_ms,
-                ))
-                .await;
+            abandon_join(&state, &group).await;
             return Err(err_json(
                 StatusCode::BAD_GATEWAY,
                 format!("snapshot join against {} failed: {error}", req.peer_endpoint),
             ));
         }
     };
-    // The frontier moved from 0 to `at_slot` (or further, if a concurrent
-    // catch-up already advanced it) after `create_group_with_wal_on_runtime` computed
-    // `next_slot` from a still-empty replica; recompute so a future
-    // proposal (once this replica becomes leader-eligible) doesn't clash
-    // with an already-applied slot.
-    let next_slot = group
-        .local_replica()
-        .highest_seen_slot()
-        .max(group.local_replica().last_chosen_slot())
-        .max(group.local_replica().contiguous_applied())
-        .saturating_add(1)
-        .max(1);
-    group.set_next_slot(next_slot);
+    if let Err(error) = settle_joined(&store, &group, &req, sid, gid, at_slot).await {
+        abandon_join(&state, &group).await;
+        return Err(error);
+    }
 
     // No remotes wired yet on either side -- same self-election hazard
     // `add_group` guards against, so defer the driver (see that handler's
@@ -459,7 +462,18 @@ pub(super) async fn join_snapshot(
         at_slot,
         "PxGroup joined via snapshot; remotes must be wired separately"
     );
-    Ok(StatusCode::CREATED)
+    let start = if reused.is_some() {
+        JoinStart::LocalTree
+    } else {
+        JoinStart::Snapshot
+    };
+    Ok((
+        StatusCode::CREATED,
+        Json(JoinGroupResult {
+            start,
+            start_slot: at_slot,
+        }),
+    ))
 }
 
 #[utoipa::path(
@@ -472,7 +486,7 @@ pub(super) async fn join_snapshot(
         ),
         responses(
             (status = 200, description = "Group removed"),
-            (status = 404, description = "Store or group not found", body = ErrorResponse),
+            (status = 404, description = "Store or group not found, or the replica the request names is not the one here", body = ErrorResponse),
             (status = 503, description = "Removal is waiting for accepted work or resource release", body = ErrorResponse)
         )
     )]
@@ -487,15 +501,51 @@ pub(super) async fn remove_group(
         .ok_or_else(|| err_json(StatusCode::NOT_FOUND, format!("store {sid} not found")))?;
 
     let membership = store.membership_guard(gid).lock_owned().await;
+    if let Some(header) = headers.get("x-crowdb-deletion-revision") {
+        let revision = header
+            .to_str()
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .ok_or_else(|| err_json(StatusCode::BAD_REQUEST, "invalid deletion revision"))?;
+        let replica = headers
+            .get("x-crowdb-replica-id")
+            .and_then(|h| h.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .ok_or_else(|| {
+                err_json(
+                    StatusCode::BAD_REQUEST,
+                    "a deletion revision requires a replica id",
+                )
+            })?;
+        verify_deletion(&state, sid, gid, replica, revision).await?;
+    }
     // Load the group only after serializing membership changes. Otherwise a
     // request that waited behind a prior mutation could retain an old Arc and
     // then remove or overwrite the newly published topology.
-    let group = store.get_group(gid).ok_or_else(|| {
-        err_json(
+    let Some(group) = store.get_group(gid) else {
+        // A group that does not run because its journal is damaged holds no
+        // membership epoch to check: its replica is removed as it is.
+        if let Some(given_up) = replica_to_give_up(&state, sid, gid).await? {
+            super::replica_ops::check_named_replica(&headers, given_up)?;
+            info!(s = sid, g = gid, "removing a damaged PxGroup via management API");
+            let timeout = Duration::from_millis(state.config.server.shutdown_timeout_ms);
+            return super::runtime_shutdown::finish_removal(
+                timeout,
+                format!("remove damaged store {sid} group {gid}"),
+                async move {
+                    let (_execution, _membership) = (execution, membership);
+                    give_up_damaged_replica(&state, sid, gid, given_up, None).await?;
+                    Ok(StatusCode::OK)
+                },
+            )
+            .await;
+        }
+        return Err(err_json(
             StatusCode::NOT_FOUND,
             format!("group {gid} not found in store {sid}"),
-        )
-    })?;
+        ));
+    };
+    super::replica_ops::check_named_replica(&headers, group.local_replica().id)?;
     let expected_epoch = super::replica_ops::check_expected_epoch(&headers, group.membership_epoch())?;
     if expected_epoch == Some(group.membership_epoch()) {
         return Err(err_json(
@@ -507,6 +557,11 @@ pub(super) async fn remove_group(
         ));
     }
     info!(s = sid, g = gid, "removing PxGroup via management API");
+    // The request names the epoch that follows this replica's: the
+    // membership change that installs it took the replica out of the group.
+    if expected_epoch.is_some() {
+        group.local_replica().leave_group();
+    }
     super::runtime_shutdown::before_group_removal(&state, &group).await?;
     let closing = super::runtime_shutdown::tree_close(&group);
     let timeout = Duration::from_millis(state.config.server.shutdown_timeout_ms);
@@ -521,16 +576,12 @@ pub(super) async fn remove_group(
         }
         drop(group);
         super::runtime_shutdown::wait_tree_close(closing).await?;
+        // Removing the entry is the point from which the group is gone: a
+        // crash after it leaves directories without an entry, which the
+        // next restore deletes. The other order would leave an entry
+        // without a journal, which reads as a journal that went missing.
+        forget_group(&state, sid, gid).await?;
         remove_wal_and_engine_dirs(&state, sid, gid).await?;
-
-        let node_config_store =
-            crowdb_paxos_kv::cluster::node_config::NodeConfigStore::new(&state.config.config_root);
-        node_config_store.remove_group(sid, gid).await.map_err(|error| {
-            err_json(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to update node config: {error}"),
-            )
-        })?;
 
         super::group_creation::finish_removal(&state, sid, gid).await?;
 
@@ -728,14 +779,18 @@ pub(super) async fn get_operation(
             ("sid" = u64, Path, description = "Store id"),
             ("gid" = u64, Path, description = "Group id")
         ),
+        request_body(content = Option<FlushRequest>, description = "Absent for an ordinary flush"),
         responses(
-            (status = 200, description = "Local replica's L0 memtable drained into L1", body = FlushResult),
-            (status = 404, description = "Store or group not found on this node", body = ErrorResponse)
+            (status = 200, description = "Local replica's L0 memtable drained into L1; with `persistent`, its durable coverage advanced to what it had applied", body = FlushResult),
+            (status = 400, description = "The body is not a flush request", body = ErrorResponse),
+            (status = 404, description = "Store or group not found on this node", body = ErrorResponse),
+            (status = 503, description = "The flush or the persistence round failed", body = ErrorResponse)
         )
     )]
 pub(super) async fn flush_group(
     State(state): State<RegistryArc>,
     Path((sid, gid)): Path<(u64, u64)>,
+    body: axum::body::Bytes,
 ) -> Result<Json<FlushResult>, (StatusCode, Json<ErrorResponse>)> {
     let store = state
         .get_store(sid)
@@ -746,17 +801,78 @@ pub(super) async fn flush_group(
             format!("group {gid} not found in store {sid}"),
         )
     })?;
+    let request = if body.is_empty() {
+        FlushRequest::default()
+    } else {
+        serde_json::from_slice::<Option<FlushRequest>>(&body)
+            .map_err(|error| err_json(StatusCode::BAD_REQUEST, format!("invalid flush request: {error}")))?
+            .unwrap_or_default()
+    };
 
-    let outcome = crowdb_paxos_kv::kv::flush_engine(group.local_replica().learner.engine_arc())
-        .await
-        .map_err(|error| err_json(StatusCode::SERVICE_UNAVAILABLE, error))?;
-    outcome
-        .status()
-        .map_err(|error| err_json(StatusCode::SERVICE_UNAVAILABLE, error.to_owned()))?;
+    let durable_slot = if request.persistent {
+        // The round runs to its end on this replica: a caller that goes
+        // away does not cancel it.
+        let round = tokio::spawn(
+            async move { group.persist_on_request().await }.instrument(info_span!(
+                "persist_on_request",
+                s = sid,
+                g = gid
+            )),
+        );
+        round
+            .await
+            .map_err(|error| err_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+            .map_err(|error| err_json(StatusCode::SERVICE_UNAVAILABLE, error))?
+    } else {
+        let outcome = crowdb_paxos_kv::kv::flush_engine(group.local_replica().learner.engine_arc())
+            .await
+            .map_err(|error| err_json(StatusCode::SERVICE_UNAVAILABLE, error))?;
+        outcome
+            .status()
+            .map_err(|error| err_json(StatusCode::SERVICE_UNAVAILABLE, error.to_owned()))?;
+        group.local_replica().wal().map_or(0, |wal| wal.snapshot_slot())
+    };
     Ok(Json(FlushResult {
         store_id: sid,
         group_id: gid,
         accepted: true,
+        durable_slot,
+    }))
+}
+
+#[utoipa::path(
+        post,
+        path = "/stores/{sid}/groups/{gid}/decide-through",
+        tag = "management",
+        params(
+            ("sid" = u64, Path, description = "Store id"),
+            ("gid" = u64, Path, description = "Group id")
+        ),
+        request_body = DecideThroughRequest,
+        responses(
+            (status = 200, description = "Where the leader stands on deciding every slot up to the boundary", body = DecideThroughResult),
+            (status = 404, description = "Store or group not found on this node", body = ErrorResponse)
+        )
+    )]
+pub(super) async fn decide_through(
+    State(state): State<RegistryArc>,
+    Path((sid, gid)): Path<(u64, u64)>,
+    Json(body): Json<DecideThroughRequest>,
+) -> Result<Json<DecideThroughResult>, (StatusCode, Json<ErrorResponse>)> {
+    let store = state
+        .get_store(sid)
+        .ok_or_else(|| err_json(StatusCode::NOT_FOUND, format!("store {sid} not found")))?;
+    let group = store.get_group(gid).ok_or_else(|| {
+        err_json(
+            StatusCode::NOT_FOUND,
+            format!("group {gid} not found in store {sid}"),
+        )
+    })?;
+    let outcome = group.decide_through(body.boundary_slot).await;
+    Ok(Json(DecideThroughResult {
+        leader: outcome != DecideThrough::NotLeader,
+        done: outcome == DecideThrough::Done,
+        contiguous_chosen: group.local_replica().contiguous_chosen(),
     }))
 }
 
@@ -877,7 +993,7 @@ async fn recreate_wiped_group(
         PxLocalReplicaRole::Follower,
         &state.config,
         state.wal_backend.clone(),
-        state.crowtree_backend,
+        state.crowtree_store_kind,
         state.tree_runtime.clone(),
     )
     .await
@@ -894,9 +1010,20 @@ async fn recreate_wiped_group(
     // do it synchronously here.
     if new_group.quorum() == 1 {
         let current_term = new_group.local_replica().current_term_snapshot();
-        if current_term == 0 {
-            new_group.local_replica().become_candidate(1);
-            new_group.local_replica().persist_current_vote().await;
+        // A replica that has not voted in its membership epoch yet.
+        if current_term == membership_epoch_floor(new_group.membership_epoch())
+            && new_group.local_replica().become_candidate(current_term + 1)
+        {
+            new_group
+                .local_replica()
+                .persist_current_vote()
+                .await
+                .map_err(|e| {
+                    err_json(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("failed to persist the leader's vote: {e}"),
+                    )
+                })?;
             new_group.local_replica().become_leader();
         }
         new_group.stamp_proposing_term(new_group.local_replica().current_term_snapshot());
@@ -919,32 +1046,357 @@ async fn recreate_wiped_group(
     }))
 }
 
-/// Delete the WAL segment dir (via `IoBackend` so the mem-block backend
-/// is covered) and the crowdb-tree engine dir for `(sid, gid)`. `NotFound`
-/// is tolerated (fresh group never wrote).
+/// The group a replica joins as and, when it starts from the Tree a lost
+/// replica left on this node, the slot that Tree covers.
+///
+/// The Tree of a replica that lost its journal holds chosen values only.
+/// The replica that replaces it starts from that Tree when the source still
+/// holds the history after it, and imports a snapshot otherwise.
+async fn group_to_join(
+    state: &RegistryArc,
+    sid: u64,
+    gid: u64,
+    req: &JoinGroupRequest,
+    replacing: bool,
+) -> Result<(crowdb_paxos_kv::cluster::group::PxGroup, Option<u64>), (StatusCode, Json<ErrorResponse>)> {
+    let open = || joining_group(state, sid, gid, req.replica_id);
+    let failed = |e: std::io::Error| {
+        err_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to create WAL-backed group {gid} in store {sid}: {e}"),
+        )
+    };
+    let shared = matches!(
+        state.wal_backend.as_ref(),
+        crowdb_paxos_kv::wal::IoBackend::LocalHost(_)
+    );
+    let reset = || async {
+        if shared {
+            forget_group(state, sid, gid).await?;
+        }
+        remove_wal_and_engine_dirs(state, sid, gid).await
+    };
+    let group = match open().await {
+        Ok(group) => group,
+        // Mixed or missing shared-disk manifests and busy writers cannot authorize
+        // an empty replacement. Only the failed Tree may be discarded here.
+        Err(error)
+            if replacing
+                && (!shared
+                    || (error.kind() == std::io::ErrorKind::InvalidData
+                        && error.get_ref().is_some_and(
+                            <dyn std::error::Error + Send + Sync>::is::<
+                                crate::recovery::startup::TreeOpenError,
+                            >,
+                        ))) =>
+        {
+            reset().await?;
+            open().await.map_err(failed)?
+        }
+        Err(error) => return Err(failed(error)),
+    };
+    let local = group.local_replica().contiguous_applied();
+    if !replacing || local == 0 {
+        return Ok((group, None));
+    }
+    if let Some(epoch) = reusable_tree(&group, req, local).await {
+        group.set_membership_epoch(epoch);
+        group.local_replica().restore_membership_epoch(epoch);
+        info!(
+            s = sid,
+            g = gid,
+            replica = req.replica_id,
+            coverage = local,
+            "joining from the local Tree; no snapshot is imported"
+        );
+        return Ok((group, Some(local)));
+    }
+    let closing = super::runtime_shutdown::tree_close(&group);
+    let _ = group
+        .shutdown(Duration::from_millis(state.config.server.shutdown_timeout_ms))
+        .await;
+    drop(group);
+    super::runtime_shutdown::wait_tree_close(closing).await?;
+    reset().await?;
+    Ok((open().await.map_err(failed)?, None))
+}
+
+/// How many times the local Tree's live bytes the journal after its
+/// coverage may be before catching up from the Tree costs more than
+/// importing a snapshot. A first value, not measured.
+const REUSE_JOURNAL_TO_TREE_LIMIT: u64 = 2;
+
+/// Whether the replica starts from the Tree it holds, which covers the
+/// slots up to `coverage`. Returns the membership epoch it then joins in.
+/// It does when the source member still holds the history after
+/// `coverage`, `coverage` is not below the boundary of the member's
+/// epoch (no configuration judges a slot at or below its boundary), and
+/// that history is not larger than twice the Tree. The Tree's size is
+/// compared only when its summary is exact.
+async fn reusable_tree(
+    group: &crowdb_paxos_kv::cluster::group::PxGroup,
+    req: &JoinGroupRequest,
+    coverage: u64,
+) -> Option<u64> {
+    if coverage < req.membership_boundary_slot {
+        info!(
+            coverage,
+            boundary = req.membership_boundary_slot,
+            "the local Tree ends below the membership boundary; a snapshot is imported"
+        );
+        return None;
+    }
+    let held = group
+        .history_after_is_held(&req.peer_endpoint, coverage)
+        .await
+        .ok()??;
+    if let Some(tree_bytes) = group.local_tree_live_bytes() {
+        if held.journal_bytes > tree_bytes.saturating_mul(REUSE_JOURNAL_TO_TREE_LIMIT) {
+            info!(
+                coverage,
+                journal_bytes = held.journal_bytes,
+                tree_bytes,
+                "the journal after the local Tree is more than twice its size; a snapshot is imported"
+            );
+            return None;
+        }
+    }
+    Some(held.membership_epoch)
+}
+
+/// The group a joining replica starts as: its Tree, an empty journal, and
+/// a local replica that does not vote.
+async fn joining_group(
+    state: &RegistryArc,
+    sid: u64,
+    gid: u64,
+    replica_id: u64,
+) -> std::io::Result<crowdb_paxos_kv::cluster::group::PxGroup> {
+    crate::recovery::startup::create_joining_group_on_runtime(
+        sid,
+        gid,
+        replica_id,
+        &state.config,
+        state.wal_backend.clone(),
+        state.crowtree_store_kind,
+        state.tree_runtime.clone(),
+    )
+    .await
+}
+
+/// Make a replica that has its starting point ready to be published: it
+/// starts under the request's membership boundary, and what it imported,
+/// its membership epoch, the boundary and its non-voting local replica are
+/// durable.
+async fn settle_joined(
+    store: &std::sync::Arc<crowdb_paxos_kv::cluster::PxKvStore>,
+    group: &crowdb_paxos_kv::cluster::group::PxGroup,
+    req: &JoinGroupRequest,
+    sid: u64,
+    gid: u64,
+    at_slot: u64,
+) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+    // The replica catches up in the members' membership epoch, under the
+    // boundary that epoch was installed with. Like its members it judges no
+    // slot at or below the boundary, so its starting point has to cover it.
+    if at_slot < req.membership_boundary_slot {
+        return Err(err_json(
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "snapshot join against {} starts at slot {at_slot}, below the membership boundary {}",
+                req.peer_endpoint, req.membership_boundary_slot
+            ),
+        ));
+    }
+    group.set_membership_boundary_slot(req.membership_boundary_slot);
+    // A member counts as holding the slots a membership change fixed only
+    // when its Tree holds them durably. Persist the import before the
+    // replica is wired, so the change that adds it does not wait for the
+    // first maintenance pass.
+    persist_import(group, at_slot).await.map_err(|error| {
+        err_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("snapshot join of group {gid} in store {sid} could not be made durable: {error}"),
+        )
+    })?;
+    // The frontier moved from 0 to `at_slot` (or further, if a concurrent
+    // catch-up already advanced it) after `create_group_with_wal_on_runtime` computed
+    // `next_slot` from a still-empty replica; recompute so a future
+    // proposal (once this replica becomes leader-eligible) doesn't clash
+    // with an already-applied slot.
+    let next_slot = group
+        .local_replica()
+        .highest_seen_slot()
+        .max(group.local_replica().last_chosen_slot())
+        .max(group.local_replica().contiguous_applied())
+        .saturating_add(1)
+        .max(1);
+    group.set_next_slot(next_slot);
+
+    // The epoch, the boundary and the non-voting local replica are durable
+    // before the group is published: a restart brings back the same replica.
+    group.local_replica().set_endpoint(
+        store
+            .listen_addr()
+            .unwrap_or_else(|| store.configured_listen_addr())
+            .to_string(),
+    );
+    group.persist_config_strict().await.map_err(|error| {
+        err_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to persist the joining replica's configuration: {error}"),
+        )
+    })
+}
+
+/// Stop the group of a join that did not complete. It was never published.
+async fn abandon_join(state: &RegistryArc, group: &crowdb_paxos_kv::cluster::group::PxGroup) {
+    let _ = group
+        .shutdown(Duration::from_millis(state.config.server.shutdown_timeout_ms))
+        .await;
+}
+
+/// Checkpoint the Tree a snapshot was imported into and report its coverage
+/// as this replica's durable slot.
+async fn persist_import(
+    group: &crowdb_paxos_kv::cluster::group::PxGroup,
+    at_slot: u64,
+) -> Result<(), String> {
+    let report = crowdb_paxos_kv::kv::checkpoint_engine(group.local_replica().learner.engine_arc()).await?;
+    report.status?;
+    if !report.durable_committed || report.durable_coverage < at_slot {
+        return Err(format!(
+            "the checkpoint covers slot {}, the import reached slot {at_slot}",
+            report.durable_coverage
+        ));
+    }
+    if let Some(wal) = group.local_replica().wal() {
+        wal.set_snapshot_slot(report.durable_coverage);
+    }
+    Ok(())
+}
+
+async fn replica_to_give_up(
+    state: &RegistryArc,
+    sid: u64,
+    gid: u64,
+) -> Result<Option<u64>, (StatusCode, Json<ErrorResponse>)> {
+    crate::recovery::damaged::replica_to_give_up(state, sid, gid)
+        .await
+        .map_err(|error| {
+            err_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("cannot inspect group {gid} of store {sid}: {error}"),
+            )
+        })
+}
+
+/// Give up the replica of a group whose journal is damaged. The journal is
+/// renamed first and kept: from then on no restore reads it and the identity
+/// cannot return. The Tree and the node's records of the group follow; with
+/// `successor` the node keeps its ownership of the group for that replica id.
+async fn give_up_damaged_replica(
+    state: &RegistryArc,
+    sid: u64,
+    gid: u64,
+    given_up: u64,
+    successor: Option<u64>,
+) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+    crate::recovery::damaged::set_journal_aside(
+        &state.wal_backend,
+        &state.config.wal_root,
+        sid,
+        gid,
+        given_up,
+    )
+    .await
+    .map_err(|error| {
+        err_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to set the journal of group {gid} in store {sid} aside: {error}"),
+        )
+    })?;
+    match successor {
+        Some(replica) => super::group_creation::reassign(state, sid, gid, replica).await?,
+        None => super::group_creation::retire(state, sid, gid).await?,
+    }
+    // The entry goes before the directories, as in `remove_group`.
+    forget_group(state, sid, gid).await?;
+    // The replica that takes the group over may start from the Tree.
+    if successor.is_none() {
+        remove_wal_and_engine_dirs(state, sid, gid).await?;
+        super::group_creation::finish_removal(state, sid, gid).await?;
+    }
+    state.clear_damaged(sid, gid);
+    Ok(())
+}
+
+/// Remove the group's entry from `node-config.json`: the node no longer
+/// hosts a replica of it.
+async fn forget_group(
+    state: &RegistryArc,
+    sid: u64,
+    gid: u64,
+) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+    crowdb_paxos_kv::cluster::node_config::NodeConfigStore::new(&state.config.config_root)
+        .remove_group(sid, gid)
+        .await
+        .map_err(|error| {
+            err_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to update node config: {error}"),
+            )
+        })
+}
+
+/// Delete the crowdb-tree engine dir and then the WAL segment dir (via
+/// `IoBackend` so the mem-block backend is covered) for `(sid, gid)`.
+/// `NotFound` is tolerated (fresh group never wrote).
 async fn remove_wal_and_engine_dirs(
     state: &RegistryArc,
     sid: u64,
     gid: u64,
 ) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
-    let wal_group_dir =
-        crate::recovery::startup::store_wal_root(&state.config.wal_root, sid).join(format!("group{gid}"));
-    if let Err(e) = state.wal_backend.remove_dir_all(&wal_group_dir).await {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            return Err(err_json(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to delete WAL dir {}: {e}", wal_group_dir.display()),
-            ));
+    crate::recovery::startup::remove_group_dirs(&state.wal_backend, &state.config, sid, gid)
+        .await
+        .map_err(|error| err_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
+}
+
+async fn verify_deletion(
+    state: &RegistryArc,
+    sid: u64,
+    gid: u64,
+    replica: u64,
+    revision: u64,
+) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+    use crowdb_paxos_kv_client::{Error, GroupOperationClient};
+    if let Some(seeds) = crate::background::discovery::load(&state.config.config_root)
+        .await
+        .map_err(|e| err_json(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?
+    {
+        state.authority.set_mgmt_seeds(seeds);
+    }
+    if let Some(store) = state.get_store(0) {
+        if let Some(group) = store.get_group(0) {
+            // Bootstrap members can have no management seeds. A follower knows
+            // the leader's native address; a local request can also be redirected.
+            if let Some(endpoint) = group
+                .leader_endpoint()
+                .or_else(|| store.listen_addr().map(|addr| addr.to_string()))
+            {
+                state.authority.seed_leader(0, 0, endpoint);
+            }
         }
     }
-    let engine_dir = crate::recovery::startup::store_crowdb_tree_path(&state.config.data_root, sid, gid);
-    if let Err(e) = tokio::fs::remove_dir_all(&engine_dir).await {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            return Err(err_json(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to delete engine dir {}: {e}", engine_dir.display()),
-            ));
-        }
-    }
-    Ok(())
+    GroupOperationClient::from_shared(state.authority.clone())
+        .verify_deletion(sid, gid, replica, revision)
+        .await
+        .map_err(|e| {
+            let status = if matches!(e, Error::OperationConflict { .. }) {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            err_json(status, e.to_string())
+        })
 }

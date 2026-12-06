@@ -248,3 +248,70 @@ async fn retired_owner_cannot_reclaim_shared_upload_after_restart() {
         Err(UploadError::Conflict)
     ));
 }
+
+#[tokio::test]
+async fn optional_md5_wide_geometry_and_retries_survive_reopening() {
+    let store = Arc::new(TestStore::default());
+    let payloads = Arc::new(TestPayload::default());
+    let uploads = DatasetUploads::new(store.clone(), payloads.clone());
+    let last = 5_u64 << 30;
+    assert!(DatasetUploads::validate_multipart(last + 1, last + 1).is_err());
+    assert!(DatasetUploads::validate_multipart(5 << 20, (5 << 20) - 1).is_err());
+    let key = location("wide");
+    uploads
+        .create_multipart(&key, last + 1, last, None, 100)
+        .await
+        .unwrap();
+    let resumed = DatasetUploads::new(store, payloads);
+    let open = resumed.metadata(&key).await.unwrap();
+    assert_eq!(open.part_size, last);
+    assert_eq!(open.digest(), None);
+    let put = || futures::stream::iter([Ok(Bytes::from_static(b"z"))]);
+    let last_part = resumed
+        .put_part_stream(&key, 1, Some(1), None, put(), 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        last_part,
+        resumed
+            .put_part_stream(&key, 1, None, None, put(), 2)
+            .await
+            .unwrap()
+    );
+    assert_eq!(resumed.get(&key).await.unwrap().parts, vec![last_part]);
+}
+
+#[tokio::test]
+async fn interrupted_direct_body_leaves_no_receipt_and_same_id_can_be_retried() {
+    let payloads = Arc::new(TestPayload::default());
+    let uploads = DatasetUploads::new(Arc::new(TestStore::default()), payloads.clone());
+    let key = location("direct");
+    let bytes = Bytes::from_static(b"data");
+    for frames in [
+        vec![Ok(bytes.clone()), Err(UploadError::Invalid)],
+        vec![Ok(bytes.slice(..3))],
+        vec![Ok(Bytes::from_static(b"extra"))],
+    ] {
+        assert!(uploads
+            .put_direct_stream(&key, Some(4), None, None, futures::stream::iter(frames), 1, 100)
+            .await
+            .is_err());
+        assert!(matches!(uploads.get(&key).await, Err(UploadError::NotFound)));
+    }
+    let frames = || futures::stream::iter([Ok(bytes.clone())]);
+    assert!(uploads
+        .put_direct_stream(&key, Some(4), None, Some([0; 16]), frames(), 1, 100)
+        .await
+        .is_err());
+    let complete = uploads
+        .put_direct_stream(&key, Some(4), None, None, frames(), 2, 100)
+        .await
+        .unwrap();
+    let replay = uploads
+        .put_direct_stream(&key, Some(4), None, None, frames(), 3, 100)
+        .await
+        .unwrap();
+    assert_eq!(complete.parts, replay.parts);
+    assert_eq!(complete.state, UploadState::Complete);
+    assert_eq!(payloads.writes.load(Ordering::Relaxed), 1);
+}

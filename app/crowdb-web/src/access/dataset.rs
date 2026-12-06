@@ -4,7 +4,7 @@
 //! Fixed-origin Dataset control proxy with bounded metadata and private credentials.
 
 use crate::{
-    error::{err_400, err_403, err_502},
+    error::{err_400, err_502},
     state::AppState,
 };
 use axum::{body::Body, extract::Request, http::Method, response::Response};
@@ -13,6 +13,33 @@ use std::time::Duration;
 const PREFIX: &str = "/api/access/dataset";
 const API: &str = "/api/dataset/v2";
 const METADATA_LIMIT: usize = 1024 * 1024;
+
+fn is_operation_id(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn request_body_limit(method: &Method, path: &str) -> usize {
+    if *method == Method::PUT {
+        let segments = path
+            .strip_prefix(API)
+            .map(|rest| rest.split('/').collect::<Vec<_>>());
+        if let Some(["", "namespaces", "dataset-ns", "datasets", dataset, tail @ ..]) = segments.as_deref() {
+            let large_body = match tail {
+                ["snapshots", id] => is_operation_id(id),
+                ["uploads", id, "parts", index] => {
+                    is_operation_id(id)
+                        && index.bytes().all(|b| b.is_ascii_digit())
+                        && index.parse::<u32>().is_ok()
+                }
+                _ => false,
+            };
+            if !dataset.is_empty() && large_body {
+                return 8 * METADATA_LIMIT;
+            }
+        }
+    }
+    4 * METADATA_LIMIT
+}
 
 /// Exact matrix and Split preview POSTs observe immutable Snapshot content.
 pub(crate) fn observes(method: &Method, path: &str) -> bool {
@@ -26,7 +53,7 @@ pub(crate) fn observes(method: &Method, path: &str) -> bool {
     *method == Method::POST
         && matches!(parts.as_slice(),
         ["", "namespaces", "dataset-ns", "datasets", dataset, "snapshots", snapshot, "matrix" | "split-preview"]
-        if !dataset.is_empty() && snapshot.len() == 32 && snapshot.bytes().all(|b| b.is_ascii_hexdigit()))
+        if !dataset.is_empty() && is_operation_id(snapshot))
 }
 
 pub(super) async fn proxy(state: AppState, request: Request) -> Result<Response, super::ApiError> {
@@ -52,9 +79,6 @@ async fn forward(state: AppState, request: Request) -> Result<Response, super::A
         return Err(err_400("Unsupported Dataset control version or namespace"));
     }
     let observe = observes(request.method(), request.uri().path());
-    if state.readonly && !observe {
-        return Err(err_403("Workspace is readonly"));
-    }
     if !matches!(
         *request.method(),
         Method::GET | Method::HEAD | Method::POST | Method::PUT | Method::DELETE
@@ -72,15 +96,7 @@ async fn forward(state: AppState, request: Request) -> Result<Response, super::A
     }
     let method = request.method().clone();
     let headers = super::request_headers(request.headers());
-    let limit = if method == Method::PUT
-        && matches!(path.strip_prefix(API).map(|path| path.split('/').collect::<Vec<_>>()).as_deref(),
-            Some(["", "namespaces", "dataset-ns", "datasets", dataset, "snapshots", snapshot])
-                if !dataset.is_empty() && snapshot.len() == 32 && snapshot.bytes().all(|b| b.is_ascii_hexdigit()))
-    {
-        8 * METADATA_LIMIT
-    } else {
-        4 * METADATA_LIMIT
-    };
+    let limit = request_body_limit(&method, path);
     let body = axum::body::to_bytes(request.into_body(), limit)
         .await
         .map_err(|_| err_400("Dataset request exceeds its body limit"))?;

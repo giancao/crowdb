@@ -94,3 +94,60 @@ async fn flush_and_wipe_preserve_group_and_resume_writes() {
         GetOutcome::Found { value, .. } if value.as_ref() == b"wipe-post-value")
     );
 }
+
+/// Each retained Local root holds the acceptor trim boundary at or below its
+/// durable coverage. After the last PUT, only the replica's periodic
+/// maintenance can retire those roots and release the boundary.
+#[tokio::test]
+#[ignore = "requires the release Local KV container with short root retention"]
+async fn idle_local_tree_retires_old_roots_without_advancing_coverage() {
+    use std::time::Duration;
+    let base = origin(&addresses(1)[0]);
+    let http = client();
+    wait_for_leader(&http, &base).await;
+    let kv = PaxosKvClient::new(ClientConfig::new(vec![base.clone()]));
+    let mut slots = Vec::new();
+    for version in [1, 2, 3] {
+        kv.put(0, 1, b"retained", &[version], None).await.unwrap();
+        let flushed = request(
+            &http,
+            &base,
+            Method::POST,
+            "/stores/0/groups/1/flush",
+            json!({"persistent":true}),
+            200,
+        )
+        .await;
+        slots.push(flushed["durable_slot"].as_u64().unwrap());
+    }
+    assert!(
+        slots[0] > 0 && slots.windows(2).all(|pair| pair[0] < pair[1]),
+        "{slots:?}"
+    );
+    let topology = request(&http, &base, Method::GET, "/topology", Value::Null, 200).await;
+    let group = &topology["stores"][0]["groups"][0];
+    assert!(
+        group["local_replica"]["acceptor"]["trim_before_slot"]
+            .as_u64()
+            .unwrap()
+            <= slots[0]
+    );
+    tokio::time::timeout(Duration::from_secs(25), async {
+        loop {
+            let topology = request(&http, &base, Method::GET, "/topology", Value::Null, 200).await;
+            let group = &topology["stores"][0]["groups"][0];
+            assert_eq!(group["read_state"]["contiguous_applied"], slots[2]);
+            assert_eq!(group["durable_slot"], slots[2]);
+            if group["local_replica"]["acceptor"]["trim_before_slot"] == slots[2] {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("idle maintenance releases history through the last root");
+    assert!(
+        matches!(kv.get(0, 1, b"retained", ReadMode::Linearizable, None).await.unwrap(),
+                     GetOutcome::Found {value, ..} if value.as_ref() == [3])
+    );
+}

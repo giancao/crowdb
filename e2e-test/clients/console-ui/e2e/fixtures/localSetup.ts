@@ -1,8 +1,12 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 import { expect } from '@playwright/test';
-import { apiContext, createRack, createNode } from './registrySetup';
-export { apiContext, createRack, createNode };
+import { apiContext, createRack } from './registrySetup';
+export { apiContext, createRack };
+
+/** The fixture admits its first node as node 1 of rack 1, named "rack", and forms Group 0 on it. */
+export const fixtureNode = 1;
+export const fixtureRack = 'R-1 (rack)';
 
 async function post(baseURL: string, path: string, data: Record<string, unknown>, status = 201) {
   const api = await apiContext(baseURL);
@@ -14,31 +18,7 @@ async function post(baseURL: string, path: string, data: Record<string, unknown>
   }
 }
 
-export async function seedRackAndNode(baseURL: string, rackId: number, nodeId: number) {
-  await createRack(baseURL, { id: rackId, name: `rack-${rackId}` });
-  await createNode(baseURL, { id: nodeId, rack_id: rackId });
-}
-
-export async function deployNodeServer(baseURL: string, nodeId: number) {
-  await post(baseURL, `/api/nodes/${nodeId}/server/deploy`, { rest_port: 7000, rpc_port: 7001 });
-}
-
-export async function stopNodeServer(baseURL: string, nodeId: number) {
-  await post(baseURL, `/api/nodes/${nodeId}/server/stop`, {}, 200);
-}
-
-export async function clusterInit(baseURL: string, nodeIds: number[]) {
-  const api = await apiContext(baseURL);
-  try {
-    const response = await api.post('/api/cluster/init', { data: { nodes: nodeIds } });
-    expect([201, 409], await response.text()).toContain(response.status());
-  } finally {
-    await api.dispose();
-  }
-}
-
 export async function createStore(baseURL: string, storeId: number, nodeIds: number[]) {
-  if (storeId !== 0) await clusterInit(baseURL, nodeIds);
   await post(baseURL, '/api/stores', { store_id: storeId, nodes: nodeIds });
   const api = await apiContext(baseURL);
   try {
@@ -56,11 +36,23 @@ export async function addGroup(baseURL: string, storeId: number, groupId: number
   await post(baseURL, `/api/stores/${storeId}/groups`, { group_id: groupId, replica_id: replicaId, nodes: nodeIds });
 }
 
-export async function addReplica(baseURL: string, storeId: number, groupId: number, nodeId: number, replicaId: number) {
-  await post(baseURL, `/api/stores/${storeId}/groups/${groupId}/replicas`, { node_id: nodeId, replica_id: replicaId });
+/** Group 0 gives the replica its id: the next one above the group's. */
+export async function addReplica(baseURL: string, storeId: number, groupId: number, nodeId: number) {
+  // The request returns once the addition is recorded in Group 0; the group view says when its leader has done it.
+  await post(baseURL, `/api/stores/${storeId}/groups/${groupId}/replicas`, { node_id: nodeId }, 202);
+  const api = await apiContext(baseURL);
+  try {
+    await expect.poll(async () => {
+      const response = await api.get(`/api/stores/${storeId}/groups/${groupId}`);
+      return response.ok() ? (await response.json()).change?.step : undefined;
+    }, { timeout: 10_000, intervals: [100] }).toBe('done');
+  } finally {
+    await api.dispose();
+  }
 }
 
-export async function waitForLeader(baseURL: string, storeId: number, groupId: number, timeout = 3000) {
+/** The nodes use the default election settings: a round takes one to two seconds. */
+export async function waitForLeader(baseURL: string, storeId: number, groupId: number, timeout = 10_000) {
   const api = await apiContext(baseURL);
   try {
     await expect.poll(async () => {

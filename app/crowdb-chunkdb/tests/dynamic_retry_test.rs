@@ -3,18 +3,18 @@
 
 #[path = "common/dynamic_runtime.rs"]
 mod dynamic_runtime;
+#[path = "common/hash_slot_groups.rs"]
+mod hash_slot_groups;
 #[allow(dead_code)]
 #[path = "common/runtime_context.rs"]
 mod runtime_context;
-#[path = "common/slot_groups.rs"]
-mod slot_groups;
 use crowdb_chunkdb::{
     routing::{BindingCache, BindingTable},
     storage::ChunkStore,
 };
 use crowdb_chunkdb_client::{ChunkdbClient, ChunkdbRpcTransport};
-use crowdb_paxos_kv_client::{ChunkSlotMapClient, ServiceRegistryClient};
-use crowdb_protocol::chunk_slot::{ChunkSlot, ChunkSlotBootstrap, ChunkStorageGroup};
+use crowdb_paxos_kv_client::{ChunkHashSlotMapClient, ServiceRegistryClient};
+use crowdb_protocol::chunk_hash_slot::{ChunkHashSlot, ChunkHashSlotBootstrap, ChunkStorageGroup};
 use crowdb_protocol::chunkdb::rpc::{Chunk, ChunkState, DeleteChunkRequest};
 use crowdb_protocol::common::ChunkId;
 use dynamic_runtime::TestDynamicRuntime;
@@ -22,9 +22,9 @@ use std::{sync::Arc, time::Duration};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stale_cached_owner_reroutes_a_mutation_to_the_current_prepared_owner() {
-    let test = slot_groups::TestGroups::start().await;
-    let maps = ChunkSlotMapClient::new(Arc::clone(&test.kv));
-    let layout = ChunkSlotBootstrap {
+    let test = hash_slot_groups::TestGroups::start().await;
+    let maps = ChunkHashSlotMapClient::new(Arc::clone(&test.kv));
+    let layout = ChunkHashSlotBootstrap {
         service_instances: vec![1],
         storage_groups: vec![ChunkStorageGroup {
             store_id: 0,
@@ -52,7 +52,7 @@ async fn stale_cached_owner_reroutes_a_mutation_to_the_current_prepared_owner() 
                 modify_ts: 1,
                 ..Default::default()
             },
-            &slot_groups::finalize(id),
+            &hash_slot_groups::finalize(id),
         )
         .await
         .unwrap();
@@ -69,7 +69,7 @@ async fn stale_cached_owner_reroutes_a_mutation_to_the_current_prepared_owner() 
     client.refresh_routes().await.unwrap();
     let moved = initial
         .authority()
-        .reassign(&[(ChunkSlot::for_chunk(&id), 2)])
+        .reassign(&[(ChunkHashSlot::for_chunk(&id), 2)])
         .unwrap();
     maps.publish_service_epochs(&moved).await.unwrap();
     old.guard.install_dynamic(&moved, 1).unwrap();
@@ -93,9 +93,9 @@ async fn stale_cached_owner_reroutes_a_mutation_to_the_current_prepared_owner() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn interrupted_same_process_execution_retries_with_a_fresh_epoch_without_backoff() {
     use crowdb_chunkdb::lifecycle::{CacheHint, LockPolicy};
-    let test = slot_groups::TestGroups::start().await;
-    let maps = ChunkSlotMapClient::new(Arc::clone(&test.kv));
-    let layout = ChunkSlotBootstrap {
+    let test = hash_slot_groups::TestGroups::start().await;
+    let maps = ChunkHashSlotMapClient::new(Arc::clone(&test.kv));
+    let layout = ChunkHashSlotBootstrap {
         service_instances: vec![1],
         storage_groups: vec![ChunkStorageGroup {
             store_id: 0,
@@ -123,7 +123,7 @@ async fn interrupted_same_process_execution_retries_with_a_fresh_epoch_without_b
                 modify_ts: 1,
                 ..Default::default()
             },
-            &slot_groups::finalize(id),
+            &hash_slot_groups::finalize(id),
         )
         .await
         .unwrap();
@@ -178,9 +178,9 @@ async fn interrupted_same_process_execution_retries_with_a_fresh_epoch_without_b
 async fn a_submitted_mutation_with_no_reply_is_not_blindly_replayed() {
     use crowdb_protocol::fb::FBMsgType;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let test = slot_groups::TestGroups::start().await;
-    let maps = ChunkSlotMapClient::new(Arc::clone(&test.kv));
-    maps.initialize_layout(&ChunkSlotBootstrap {
+    let test = hash_slot_groups::TestGroups::start().await;
+    let maps = ChunkHashSlotMapClient::new(Arc::clone(&test.kv));
+    maps.initialize_layout(&ChunkHashSlotBootstrap {
         service_instances: vec![1],
         storage_groups: vec![ChunkStorageGroup {
             store_id: 0,

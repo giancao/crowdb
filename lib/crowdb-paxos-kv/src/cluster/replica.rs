@@ -38,6 +38,8 @@ pub enum PxReplicaError {
     Timeout(String),
     #[error("replica rpc backpressure: {0}")]
     Backpressure(String),
+    #[error("journal write failed: {0}")]
+    Journal(String),
     #[error("internal invariant violation: {0}")]
     Internal(String),
 }
@@ -53,6 +55,18 @@ pub struct VoteReply {
     pub contiguous_chosen: SlotIndex,
     pub last_chosen_term: PxTerm,
     pub highest_seen_slot: SlotIndex,
+}
+
+impl VoteReply {
+    /// The answer to a candidate of another membership epoch: no vote, and
+    /// no term for it to adopt.
+    pub const OTHER_MEMBERSHIP_EPOCH: Self = Self {
+        term: 0,
+        granted: false,
+        contiguous_chosen: 0,
+        last_chosen_term: 0,
+        highest_seen_slot: 0,
+    };
 }
 
 /// `Heartbeat` request payload from the leader.
@@ -84,6 +98,10 @@ pub struct HeartbeatReply {
     /// The leader aggregates this across voting peers to track the group's
     /// real "durable on leader + >=1 peer" watermark.
     pub durable_snapshot_slot: SlotIndex,
+    /// Coverage of the oldest persistent root this follower retains. It may
+    /// reopen on that root and then needs every later slot from the other
+    /// members, so none of them reclaims above it.
+    pub retained_coverage: SlotIndex,
 }
 
 /// Inputs for the `RequestVote` / `PreVote` decision.
@@ -93,6 +111,9 @@ pub struct VoteRequestPayload {
     pub candidate_id: PxNodeId,
     pub accepted_log_tip_slot: SlotIndex,
     pub accepted_log_tip_term: PxTerm,
+    /// The candidate's membership epoch. A voter in another epoch does not
+    /// answer: its vote would count in a configuration it is not in.
+    pub membership_epoch: u64,
 }
 
 /// Admin step-down request payload (strict-fence policy: target replica must
@@ -110,18 +131,6 @@ pub struct StepDownReply {
     pub accepted: bool,
     pub current_term: PxTerm,
     pub current_leader_id: PxNodeId,
-}
-
-/// `FetchGap` reply (R65). Carries the chosen value at the chosen ballot
-/// so the follower can overwrite any stale lower-ballot value and apply.
-#[derive(Clone, Debug)]
-pub struct FetchGapReply {
-    pub group_id: u64,
-    pub slot: u64,
-    pub term: u64,
-    pub ballot_round: u64,
-    pub leader_id: u64,
-    pub payload: bytes::Bytes,
 }
 
 /// Common trait for replica metadata.

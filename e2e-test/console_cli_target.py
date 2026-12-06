@@ -8,6 +8,7 @@ from pathlib import Path
 
 from allocation import create_network, node_data, start_node
 from console_cli_client import CliClient
+from console_node_web_fixture import NodeWebCluster
 import console_cli_operations
 from fixture import Cluster, LABEL, request
 
@@ -135,6 +136,7 @@ class CliAttachedCluster(CliClient, Cluster):
             operation = {"observation": console_cli_operations.observation,
                          "hardware": console_cli_operations.hardware,
                          "logical": console_cli_operations.logical,
+                         "disk": console_cli_operations.disks,
                          "data": console_cli_operations.data}[checkpoint]
             operation(self)
             self.check_ready()
@@ -175,3 +177,27 @@ class CliAttachedCluster(CliClient, Cluster):
             "cluster_id": self.cluster_id, "inventory": before,
             "kv_reads": 3, "s3_reads": 3, "runtime_receipt": False}, indent=2))
         print("PASS named and endpoint-only attachment to plain Docker nodes", flush=True)
+
+
+class CliMembershipCluster(NodeWebCluster, CliClient):
+    """Three confirmed Group 0 voters plus a business voter on a fourth node."""
+
+    def __init__(self, image, artifacts, bundle, **kwargs):
+        super().__init__(image, artifacts, voters=3, console=True, **kwargs)
+        self.bundle = Path(bundle).resolve()
+        self.root = self.data_root / "client-runtime"
+        self.phase_number = 0
+
+    def arguments(self, *arguments):
+        return [str(self.bundle / "crowdb-cli"), "--management-endpoint",
+                f"http://{self.addresses[0]}:6135", *arguments]
+
+    def replay(self, checkpoint):
+        operations = {"unreachable": console_cli_operations.unreachable_member,
+                      "group-zero-survivor": console_cli_operations.group_zero_survivor,
+                      "healthy-migration": console_cli_operations.healthy_migration,
+                      "frozen-leader": lambda fixture: console_cli_operations.system_member_fault(fixture, leader=True),
+                      "stopped-follower": lambda fixture: console_cli_operations.system_member_fault(fixture, leader=False),
+                      "group-deletion": console_cli_operations.group_deletion,
+                      "recorded-install": console_cli_operations.recorded_install}
+        operations[checkpoint](self)

@@ -37,6 +37,9 @@ impl TestOwnedRootCatalog {
         super::ChunkKvStorage::complete_tree_recovery(partition, store, &self.catalog).await
     }
 }
+/// Keeps the two newest generations and applies no retention duration, like
+/// `open_root_catalog_for_tests`.
+///
 /// # Errors
 /// Returns identity, process registration or KV availability errors.
 pub async fn open_root_catalog_with_process_for_tests(
@@ -48,6 +51,10 @@ pub async fn open_root_catalog_with_process_for_tests(
 ) -> Result<TestOwnedRootCatalog, StorageRuntimeError> {
     let catalog = KvRootCatalogStore::for_assignment(kv, store_id, group_id, entry)
         .await?
+        .with_retention(super::root_catalog::RootRetention {
+            min_retained_roots: 2,
+            duration_ms: 0,
+        })
         .with_process(Some(process))
         .map_err(|error| StorageRuntimeError::Tree(error.to_string()))?;
     catalog

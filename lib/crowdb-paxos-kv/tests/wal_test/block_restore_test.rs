@@ -3,11 +3,81 @@
 
 use std::sync::Arc;
 
-use crowdb_paxos_kv::paxos::roles::PxBallot;
+use bytes::Bytes;
+use crowdb_paxos_kv::paxos::roles::{PxBallot, PxLogEntry};
+use crowdb_paxos_kv::wal::pipeline_backend::WalBlockAlignment;
 use crowdb_paxos_kv::wal::record::WALRecord;
 use crowdb_paxos_kv::wal::replay::replay_group;
 use crowdb_paxos_kv::wal::segment::WalSegment;
-use crowdb_paxos_kv::wal::{IoBackend, OpenOptions};
+use crowdb_paxos_kv::wal::{BlockDevice, IoBackend, OpenOptions, WalConfig, WalEngine};
+
+#[tokio::test]
+async fn short_physical_io_retries_in_a_new_segment_and_recovers_all_acked_bytes() {
+    const ROOT: &str = "CROWDB_TEST_SHORT_IO_ROOT";
+    const MODE: &str = "CROWDB_TEST_SHORT_IO_MODE";
+    let records = [1_u8, 2].map(|value| {
+        WALRecord::from_accepted(
+            1,
+            &PxLogEntry {
+                slot: u64::from(value),
+                term: 7,
+                ballot: PxBallot::new(3, 1),
+                payload: Bytes::from(vec![value; 200]).into(),
+            },
+        )
+    });
+    if let Some(root) = std::env::var_os(ROOT) {
+        let root = std::path::PathBuf::from(root);
+        let mode = std::env::var(MODE).unwrap();
+        let aligned = match mode.as_str() {
+            "unaligned-write" => WalBlockAlignment::Unaligned,
+            "aligned-read" | "aligned-write" => WalBlockAlignment::default_aligned(),
+            other => panic!("unknown fault {other}"),
+        };
+        let device = BlockDevice::with_alignment(aligned, false);
+        let backend = Arc::new(IoBackend::BlockDevice(device.clone()));
+        let wal = WalEngine::create(backend, WalConfig::with_root(root.clone()), 1)
+            .await
+            .unwrap();
+        let first = wal.append(&records[0]).await.unwrap();
+        device.shorten_next_io_for_tests(mode != "aligned-read", 1);
+        let second = wal.append(&records[1]).await.unwrap();
+        assert_ne!(first.segment_id, second.segment_id);
+        std::fs::write(root.join("ack"), []).unwrap();
+        std::future::pending::<()>().await;
+        unreachable!();
+    }
+    for mode in ["unaligned-write", "aligned-write", "aligned-read"] {
+        let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("block-wal-short");
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "block_restore_test::short_physical_io_retries_in_a_new_segment_and_recovers_all_acked_bytes",
+            ])
+            .env(ROOT, root.path())
+            .env(MODE, mode)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(40), async {
+            while !root.path().join("ack").exists() {
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "writer exited before ACK ({mode})"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        child.kill().await.unwrap();
+        let disks = [root.path().to_path_buf()];
+        let recovered = replay_group(&Arc::new(IoBackend::block_device()), &disks, 1)
+            .await
+            .unwrap();
+        assert_eq!(recovered.records, records, "{mode}");
+    }
+}
 
 #[tokio::test]
 async fn direct_block_replay_recovers_sealed_and_unsealed_records() {
@@ -55,20 +125,47 @@ async fn direct_block_reads_unaligned_ranges_and_eof() {
     assert_eq!(file.read_at(&mut [], 1).await.unwrap(), 0);
 }
 
+/// Replay only reads. A segment without a seal entry ends at the first
+/// position that is not a record, wherever it sits among the segments, and
+/// its file is left as it was.
 #[tokio::test]
-async fn unreadable_segment_prevents_recovery() {
-    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("block-wal-unreadable");
-    let group = root.path().join("group1");
-    std::fs::create_dir_all(&group).unwrap();
-    std::fs::write(group.join("seg-0000001.ck"), b"invalid segment").unwrap();
-    let backend = Arc::new(IoBackend::block_device());
-    assert!(replay_group(&backend, &[root.path().to_path_buf()], 1)
-        .await
-        .is_err());
+async fn invalid_bytes_end_an_unsealed_segment_and_are_left_in_place() {
+    for backend in [IoBackend::File, IoBackend::block_device()] {
+        let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("block-wal-unreadable");
+        let group = root.path().join("group1");
+        std::fs::create_dir_all(&group).unwrap();
+        let invalid = group.join("seg-0000001.ck");
+        std::fs::write(&invalid, b"invalid segment").unwrap();
+        let backend = Arc::new(backend);
+        let disks = [root.path().to_path_buf()];
+        let replay = replay_group(&backend, &disks, 1).await.unwrap();
+        assert!(replay.records.is_empty());
+        assert_eq!(replay.pending_entries.len(), 1);
+        assert_eq!(replay.pending_entries[0].entry.seal_length, 0);
+        assert_eq!(std::fs::read(&invalid).unwrap(), b"invalid segment");
+
+        let mut segment = WalSegment::create(&backend, &group, 2, 1).await.unwrap();
+        segment
+            .append(&WALRecord::from_promised(1, 1, 1, PxBallot::new(0, 1)))
+            .await
+            .unwrap();
+        segment.seal().await.unwrap();
+        let end = segment.len();
+        drop(segment);
+        let replay = replay_group(&backend, &disks, 1).await.unwrap();
+        assert_eq!(replay.records.len(), 1);
+        let lengths: Vec<_> = replay
+            .pending_entries
+            .iter()
+            .map(|segment| (segment.entry.segment_id, segment.entry.seal_length))
+            .collect();
+        assert_eq!(lengths, [(1, 0), (2, end)]);
+        assert_eq!(std::fs::read(&invalid).unwrap(), b"invalid segment");
+    }
 }
 
 #[tokio::test]
-async fn empty_tail_is_removed_but_empty_middle_prevents_recovery() {
+async fn an_empty_segment_is_a_segment_without_records() {
     for backend in [IoBackend::File, IoBackend::block_device()] {
         let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("wal-empty-tail");
         let group = root.path().join("group1");
@@ -79,6 +176,8 @@ async fn empty_tail_is_removed_but_empty_middle_prevents_recovery() {
             .unwrap();
         segment.seal().await.unwrap();
         drop(segment);
+        // A segment has no header, so a new tail is empty until its first
+        // record. Recovery keeps it: a live writer may own the file.
         let tail = group.join("seg-0000002.ck");
         std::fs::write(&tail, []).unwrap();
         let backend = Arc::new(backend);
@@ -86,9 +185,11 @@ async fn empty_tail_is_removed_but_empty_middle_prevents_recovery() {
         let replay = replay_group(&backend, &disks, 1).await.unwrap();
         assert_eq!(replay.records.len(), 1);
         assert_eq!(replay.max_segment_id, 2);
-        assert!(!tail.exists());
-        assert_eq!(replay_group(&backend, &disks, 1).await.unwrap().records.len(), 1);
+        assert!(tail.exists());
+        // An empty sealed segment holds no records either.
         std::fs::write(group.join("seg-0000000.ck"), []).unwrap();
-        assert!(replay_group(&backend, &disks, 1).await.is_err());
+        let replay = replay_group(&backend, &disks, 1).await.unwrap();
+        assert_eq!(replay.records.len(), 1);
+        assert_eq!(replay.max_segment_id, 2);
     }
 }

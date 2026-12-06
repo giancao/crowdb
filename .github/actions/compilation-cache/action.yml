@@ -26,8 +26,8 @@ runs:
   steps:
     - uses: Swatinem/rust-cache@v2
       with:
-        shared-key: ${{ inputs.family }}-${{ hashFiles('pixi.lock') }}
-        key: ${{ inputs.key }}
+        # rust-cache ignores its separate key input when shared-key is set.
+        shared-key: ${{ inputs.family }}-${{ inputs.key }}-${{ hashFiles('pixi.lock') }}
         cache-targets: false
         cache-directories: ${{ inputs.directories }}
         cmd-format: "pixi run {0}"

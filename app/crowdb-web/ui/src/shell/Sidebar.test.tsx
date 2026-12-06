@@ -90,7 +90,7 @@ function renderSidebar(domain: Domain, props: Record<string, unknown> = {}) {
 describe('Sidebar · Cluster tree projection', () => {
   it('places candidate nodes beside racks under Datacenter and toggles without selecting a resource', () => {
     const onNodeClick = vi.fn();
-    const { getByTestId, getByText, queryByText } = renderSidebar(Domain.Cluster, { nodeManagement: true, onNodeClick });
+    const { getByTestId, getByText, queryByText } = renderSidebar(Domain.Cluster, { onNodeClick });
     const candidates = getByTestId('tree-node-NODE-CANDIDATES');
     expect(candidates.parentElement).toBe(getByTestId('tree-node-R-1').parentElement);
     expect(getByTestId('tree-node-DC-datacenter')).toContainElement(candidates);
@@ -102,7 +102,7 @@ describe('Sidebar · Cluster tree projection', () => {
     expect(getByText('Candidate children')).toBeVisible();
   });
   it('keeps an empty candidate branch compact without a placeholder or expand arrow', () => {
-    const { getByTestId, queryByText } = renderSidebar(Domain.Cluster, { nodeManagement: true, candidateHasNodes: false });
+    const { getByTestId, queryByText } = renderSidebar(Domain.Cluster, { candidateHasNodes: false });
     const candidates = getByTestId('tree-node-NODE-CANDIDATES');
     expect(within(candidates).queryByRole('button', { name: 'Expand' })).toBeNull();
     expect(queryByText('No candidate nodes')).toBeNull();
@@ -191,6 +191,101 @@ describe('Sidebar · KV logical projection', () => {
     // No physical PKV-server or node items in the KV tree.
     expect(queryByText('PKV-10')).toBeNull();
     expect(queryByText('N-10')).toBeNull();
+  });
+
+  it('shows a replica with a damaged journal as Damaged in the place of its role', () => {
+    const damaged: EnrichedStoreView[] = [{
+      ...stores[0],
+      groups: [{
+        ...stores[0].groups[0],
+        state: 'degraded' as any,
+        replicas: [
+          stores[0].groups[0].replicas[0],
+          { replica_id: '701', node_id: 11, store_id: '7', group_id: '70', role: 'unknown' as any, state: 'damaged' as any, engine_healthy: false,
+            damage: { reason: 'segment 7 has invalid regions [40..133]', detected_unix_ms: 1700000000000 } },
+        ],
+      }],
+    }];
+    const { getByTestId } = renderSidebar(Domain.KV, { stores: damaged });
+    const lost = within(getByTestId('tree-node-LR-7-70-701'));
+    expect(lost.getByTestId('replica-damaged')).toHaveTextContent('Damaged');
+    // The reason is shown in Properties, not on the tree.
+    expect(lost.getByTestId('replica-damaged')).not.toHaveAttribute('title');
+    // No role is claimed for a replica that does not run.
+    expect(lost.queryByTitle('Follower')).toBeNull();
+    expect(lost.queryByTitle('Unknown')).toBeNull();
+    expect(lost.getByTitle('Failed')).toBeTruthy();
+    const running = within(getByTestId('tree-node-LR-7-70-700'));
+    expect(running.queryByTestId('replica-damaged')).toBeNull();
+    expect(running.getByTitle('Leader')).toBeTruthy();
+  });
+
+  it('shows a replica that is joining as Catching up in the place of its role', () => {
+    const joining: EnrichedStoreView[] = [{
+      ...stores[0],
+      groups: [{
+        ...stores[0].groups[0],
+        replicas: [
+          stores[0].groups[0].replicas[0],
+          { replica_id: '702', node_id: 11, store_id: '7', group_id: '70', role: 'unknown' as any, state: 'catching_up' as any, engine_healthy: true,
+            applied: 120, catch_up_target: 150 },
+        ],
+      }],
+    }];
+    const { getByTestId } = renderSidebar(Domain.KV, { stores: joining });
+    const replica = within(getByTestId('tree-node-LR-7-70-702'));
+    expect(replica.getByTestId('replica-catching-up')).toHaveTextContent('Catching up');
+    expect(replica.getByTestId('replica-catching-up')).not.toHaveAttribute('title');
+    // It does not vote: no role is claimed for it.
+    expect(replica.queryByTitle('Follower')).toBeNull();
+    expect(replica.queryByTitle('Leader')).toBeNull();
+    expect(within(getByTestId('tree-node-LR-7-70-700')).queryByTestId('replica-catching-up')).toBeNull();
+  });
+
+  it('marks a group whose membership changes, and one whose last change failed', () => {
+    const change = { id: 3, kind: 'add_replica' as const, replica_id: '702', node_id: 11, started_unix_ms: 1700000000000 };
+    const withChange = (state: 'running' | 'stopped' | 'failed' | 'succeeded' | 'cancelled'): EnrichedStoreView[] => [{
+      ...stores[0],
+      groups: [{
+        ...stores[0].groups[0],
+        membership_state: state === 'stopped' ? 'installing' as const : 'ready' as const,
+        change: { ...change, state, step: state === 'succeeded' ? 'done' as const : state === 'running' ? 'catching_up' as const : state === 'stopped' ? 'promoting' as const : 'failed' as const },
+      }],
+    }];
+    const running = renderSidebar(Domain.KV, { stores: withChange('running') });
+    const group = within(running.getByTestId('tree-node-G-7-70'));
+    expect(group.getByTestId('group-change-running')).toHaveAccessibleName('Membership change in progress');
+    expect(group.queryByTestId('group-change-failed')).toBeNull();
+    running.unmount();
+
+    const failed = renderSidebar(Domain.KV, { stores: withChange('failed') });
+    expect(within(failed.getByTestId('tree-node-G-7-70')).getByTestId('group-change-failed')).toHaveAccessibleName('Last membership change failed');
+    expect(within(failed.getByTestId('tree-node-G-7-70')).queryByTestId('group-change-running')).toBeNull();
+    failed.unmount();
+
+    // A change that stopped is not shown as running, although its record is still installing.
+    const stopped = renderSidebar(Domain.KV, { stores: withChange('stopped') });
+    const waiting = within(stopped.getByTestId('tree-node-G-7-70'));
+    expect(waiting.getByTestId('group-change-stopped')).toHaveAccessibleName('Membership change stopped');
+    expect(waiting.queryByTestId('group-change-running')).toBeNull();
+    expect(waiting.queryByTestId('group-change-failed')).toBeNull();
+    stopped.unmount();
+
+    // A change that succeeded or was cancelled leaves no mark.
+    for (const state of ['succeeded', 'cancelled'] as const) {
+      const ended = renderSidebar(Domain.KV, { stores: withChange(state) });
+      const settled = within(ended.getByTestId('tree-node-G-7-70'));
+      expect(settled.queryByTestId('group-change-running')).toBeNull();
+      expect(settled.queryByTestId('group-change-failed')).toBeNull();
+      expect(settled.queryByTestId('group-change-stopped')).toBeNull();
+      ended.unmount();
+    }
+
+    // A change Group 0 holds no operation for is marked from the group's record.
+    const recorded: EnrichedStoreView[] = [{ ...stores[0], groups: [{ ...stores[0].groups[0], membership_state: 'installing' }] }];
+    const elsewhere = renderSidebar(Domain.KV, { stores: recorded });
+    expect(within(elsewhere.getByTestId('tree-node-G-7-70')).getByTestId('group-change-running'))
+      .toHaveAccessibleName('Membership change in progress');
   });
 
   it('offers documentation beside the title without a duplicate Add Store action', () => {

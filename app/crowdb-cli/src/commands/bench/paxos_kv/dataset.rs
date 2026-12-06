@@ -4,6 +4,7 @@
 use super::args::{Operation, PaxosKvArgs, ReadMode as Mode};
 use crowdb_paxos_kv_client::{GetOutcome, PaxosKvClient, ReadMode};
 use futures::{stream, StreamExt, TryStreamExt};
+use rand::{rngs::SmallRng, RngCore, SeedableRng};
 use std::sync::Arc;
 
 pub(super) fn key(id: u64) -> String {
@@ -21,17 +22,17 @@ pub(super) fn size(args: &PaxosKvArgs, id: u64) -> usize {
     }
 }
 fn value(args: &PaxosKvArgs, id: u64) -> Vec<u8> {
+    if args.incompressible_values {
+        let mut bytes = vec![0; size(args, id)];
+        SmallRng::seed_from_u64(id ^ args.seed).fill_bytes(&mut bytes);
+        return bytes;
+    }
     (0..size(args, id))
         .map(|offset| id.wrapping_add(offset as u64).to_le_bytes()[0])
         .collect()
 }
 fn verify_value(args: &PaxosKvArgs, id: u64, actual: &[u8]) -> Result<(), String> {
-    if actual.len() != size(args, id)
-        || actual
-            .iter()
-            .enumerate()
-            .any(|(offset, b)| *b != id.wrapping_add(offset as u64).to_le_bytes()[0])
-    {
+    if actual != value(args, id) {
         return Err(format!("incorrect bytes for key {}", key(id)));
     }
     Ok(())

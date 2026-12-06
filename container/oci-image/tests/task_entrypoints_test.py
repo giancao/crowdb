@@ -27,7 +27,7 @@ class TaskEntrypointsTest(unittest.TestCase):
                 'printf "%s\\n" runtime-clean >> "$TEST_COMMANDS"\n'
                 '[[ "$TEST_FAIL_STEP" != runtime-clean ]]\n')
             log = root / 'commands'
-            for name in ('cmake', 'cargo', 'npm', 'sudo', 'ps'):
+            for name in ('cmake', 'cargo', 'npm', 'sudo', 'ps', 'python'):
                 stub = binaries / name
                 content = '#!/bin/sh\n'
                 if name != 'ps':
@@ -66,6 +66,18 @@ class TaskEntrypointsTest(unittest.TestCase):
         self.assertEqual(commands[0], 'runtime-clean')
         self.assertTrue(any(command.startswith('sudo ') and command.endswith('cargo clean')
                             for command in commands))
+        self.assertIn('sudo rm -rf -- sdk/target', commands)
+        self.assertEqual(commands[-1], 'python container/oci-image/clean-test-disks.py --tmp-only')
+
+    def test_temporary_path_preview_skips_the_full_clean(self):
+        result, commands = self.execute('clean-build.sh', ['--tmp-only', '--dry-run'])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(commands, ['python container/oci-image/clean-test-disks.py --tmp-only --dry-run'])
+
+    def test_default_test_disk_preview_skips_the_full_clean(self):
+        result, commands = self.execute('clean-build.sh', ['--e2e-artifacts', '--dry-run'])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(commands, ['python container/oci-image/clean-test-disks.py --dry-run'])
 
     def test_failed_runtime_cleanup_prevents_artifact_deletion(self):
         result, commands = self.execute('clean-build.sh', fail_step='runtime-clean')

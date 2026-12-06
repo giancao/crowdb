@@ -10,6 +10,10 @@ use thiserror::Error;
 pub enum IoError {
     #[error("chunk allocation failed: {0}")]
     AllocationFailed(String),
+    #[error("shared writer lease expired")]
+    WriterLeaseExpired,
+    #[error("transient chunk metadata operation: {0}")]
+    TransientMetadata(String),
     #[error("disk write failed: {0}")]
     WriteFailed(String),
     #[error("mirror replica repair exhausted: {0}")]

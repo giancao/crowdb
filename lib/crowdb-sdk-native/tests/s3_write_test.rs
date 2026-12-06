@@ -9,7 +9,7 @@ mod write_storage;
 #[path = "common/write_fixture.rs"]
 mod fixture;
 
-use crowdb_protocol::frame::{FRAME_V2_HEADER_BYTES, MAX_FRAME_BYTES, MAX_FRAME_V2_PAYLOAD_BYTES};
+use crowdb_protocol::frame::{FRAME_HEADER_BYTES, MAX_FRAME_BYTES, MAX_FRAME_PAYLOAD_BYTES};
 use crowdb_sdk_native::Error;
 use fixture::{context, fixture, options, read};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,8 +22,8 @@ async fn ordinary_put_streams_mixed_sizes_and_returns_the_published_revision() {
     for (index, length) in [
         0,
         7,
-        MAX_FRAME_V2_PAYLOAD_BYTES,
-        MAX_FRAME_V2_PAYLOAD_BYTES + 1,
+        MAX_FRAME_PAYLOAD_BYTES,
+        MAX_FRAME_PAYLOAD_BYTES + 1,
         (1 << 20) + 13,
         (2 << 20) + 31,
     ]
@@ -58,7 +58,7 @@ async fn ordinary_put_streams_mixed_sizes_and_returns_the_published_revision() {
 #[tokio::test]
 async fn framed_put_keeps_original_payload_addresses_through_disk_completion() {
     let (runtime, client, backend) = fixture(None).await;
-    let length = 16 * MAX_FRAME_V2_PAYLOAD_BYTES + 19;
+    let length = 16 * MAX_FRAME_PAYLOAD_BYTES + 19;
     let mut put = client
         .begin_put(context(10), b"bucket", b"native", options(length))
         .await
@@ -66,8 +66,8 @@ async fn framed_put_keeps_original_payload_addresses_through_disk_completion() {
     let first = runtime
         .allocate_producer(1 << 20)
         .unwrap()
-        .initialize_framed(16 * MAX_FRAME_V2_PAYLOAD_BYTES, 0x53, |offset, bytes| {
-            bytes[0] = u8::try_from(offset / MAX_FRAME_V2_PAYLOAD_BYTES).unwrap();
+        .initialize_framed(16 * MAX_FRAME_PAYLOAD_BYTES, 0x53, |offset, bytes| {
+            bytes[0] = u8::try_from(offset / MAX_FRAME_PAYLOAD_BYTES).unwrap();
         })
         .unwrap();
     let first_payload = first.payload_views()[0].as_ptr() as usize;
@@ -84,21 +84,21 @@ async fn framed_put_keeps_original_payload_addresses_through_disk_completion() {
     assert!(backend
         .data
         .iter()
-        .any(|entry| entry.value().as_ptr() as usize + FRAME_V2_HEADER_BYTES == first_payload));
+        .any(|entry| entry.value().as_ptr() as usize + FRAME_HEADER_BYTES == first_payload));
     let data = read(&client, b"native").await;
     assert_eq!(data.len(), length);
     for index in 0..16 {
         assert_eq!(
-            data[index * MAX_FRAME_V2_PAYLOAD_BYTES],
+            data[index * MAX_FRAME_PAYLOAD_BYTES],
             u8::try_from(index).unwrap()
         );
         assert!(
-            data[index * MAX_FRAME_V2_PAYLOAD_BYTES + 1..(index + 1) * MAX_FRAME_V2_PAYLOAD_BYTES]
+            data[index * MAX_FRAME_PAYLOAD_BYTES + 1..(index + 1) * MAX_FRAME_PAYLOAD_BYTES]
                 .iter()
                 .all(|byte| *byte == 0x53)
         );
     }
-    assert_eq!(&data[16 * MAX_FRAME_V2_PAYLOAD_BYTES..], &[0x61; 19]);
+    assert_eq!(&data[16 * MAX_FRAME_PAYLOAD_BYTES..], &[0x61; 19]);
     runtime.shutdown().await.unwrap();
     assert!(runtime.resources().status().producer_bytes > 0);
 }
@@ -149,24 +149,28 @@ async fn invalid_length_checksum_and_cancel_never_publish_an_object() {
 }
 
 #[tokio::test]
-async fn lost_publication_reply_preserves_uncertainty_and_durable_data() {
+async fn lost_publication_reply_returns_the_exact_durable_revision_after_readback() {
     let loss = Arc::new(AtomicBool::new(false));
     let (runtime, client, backend) = fixture(Some(loss.clone())).await;
     loss.store(true, Ordering::Release);
+    let confirmed = client
+        .put_vec(
+            context(41),
+            b"bucket",
+            b"uncertain",
+            b"applied".to_vec(),
+            options(7),
+        )
+        .await
+        .unwrap();
+    assert!(confirmed.revision > 0);
     assert_eq!(
         client
-            .put_vec(
-                context(41),
-                b"bucket",
-                b"uncertain",
-                b"applied".to_vec(),
-                options(7)
-            )
-            .await,
-        Err(Error::UncertainMutation {
-            request_id: 41,
-            reason: crowdb_sdk_native::error::MutationInterruption::Transport
-        })
+            .resolve_object(context(42), b"bucket", b"uncertain")
+            .await
+            .unwrap()
+            .metadata(),
+        &confirmed
     );
     assert_eq!(backend.deletes.load(Ordering::Acquire), 0);
     loss.store(false, Ordering::Release);
@@ -176,10 +180,42 @@ async fn lost_publication_reply_preserves_uncertainty_and_durable_data() {
 }
 
 #[tokio::test]
+async fn unconfirmed_put_preserves_its_chunks_until_metadata_is_reachable() {
+    let fault = Arc::new(metadata::TestMutationBlackout::default());
+    let (runtime, client, backend) =
+        fixture::fixture_with_metadata(metadata::client_with_blackout(fault.clone()).await).await;
+    let bucket = client.head_bucket(context(45), b"bucket").await.unwrap();
+    let tenant = crowdb_access_s3::metadata::TenantId::new(b"tenant".to_vec()).unwrap();
+    let key = crowdb_access_s3::metadata::MetadataKey::object(&tenant, bucket, b"blackout").unwrap();
+    fault.key.store(Some(Arc::new(key)));
+    let data = vec![0x4a; 3 << 20];
+    assert_eq!(
+        client
+            .put_vec(
+                context(46),
+                b"bucket",
+                b"blackout",
+                data.clone(),
+                options(data.len())
+            )
+            .await,
+        Err(Error::UncertainMutation {
+            request_id: 46,
+            reason: crowdb_sdk_native::error::MutationInterruption::Transport,
+        })
+    );
+    assert!(backend.live_dedicated(crowdb_protocol::chunkdb::rpc::ChunkType::S3Dedicated) > 0);
+    fault.key.store(None);
+    fault.blocked.store(false, Ordering::Release);
+    assert_eq!(read(&client, b"blackout").await, data);
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn dropping_a_pending_input_terminates_the_writer_and_releases_request_admission() {
     let (runtime, client, backend) = fixture(None).await;
     backend.block_write.store(true, Ordering::Release);
-    let length = 32 * MAX_FRAME_V2_PAYLOAD_BYTES;
+    let length = 32 * MAX_FRAME_PAYLOAD_BYTES;
     let mut put = client
         .begin_put(context(81), b"bucket", b"dropped", options(length))
         .await
@@ -187,14 +223,14 @@ async fn dropping_a_pending_input_terminates_the_writer_and_releases_request_adm
     let first = runtime
         .allocate_producer(1 << 20)
         .unwrap()
-        .initialize_framed(16 * MAX_FRAME_V2_PAYLOAD_BYTES, 0x61, |_, _| {})
+        .initialize_framed(16 * MAX_FRAME_PAYLOAD_BYTES, 0x61, |_, _| {})
         .unwrap();
     put.write_framed(first).await.unwrap();
     backend.write_started.notified().await;
     let second = runtime
         .allocate_producer(1 << 20)
         .unwrap()
-        .initialize_framed(16 * MAX_FRAME_V2_PAYLOAD_BYTES, 0x62, |_, _| {})
+        .initialize_framed(16 * MAX_FRAME_PAYLOAD_BYTES, 0x62, |_, _| {})
         .unwrap();
     let mut pending = Box::pin(put.write_framed(second));
     assert!(tokio::time::timeout(Duration::from_millis(20), &mut pending)

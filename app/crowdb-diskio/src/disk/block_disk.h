@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-// BlockDisk: opens a Linux block device with O_DIRECT | O_DSYNC | O_RDWR.
+// BlockDisk owns a raw block device or its regular-file backing.
 // block_size() = logical block size (from BLKSSZGET ioctl, or default 512).
 // Linux-only.
 #pragma once
@@ -25,7 +25,7 @@ class BlockDisk : public Disk
 
     [[nodiscard]] DiskType type() const override
     {
-        return DiskType::Block;
+        return type_;
     }
 
     [[nodiscard]] int fd() const override
@@ -58,7 +58,8 @@ class BlockDisk : public Disk
   private:
     DiskId                    id_;
     int                       fd_;
-    bool                      o_direct_;
+    DiskType                  type_     = DiskType::File;
+    bool                      o_direct_ = false;
     size_t                    block_size_;
     std::shared_ptr<IoEngine> engine_;
 };

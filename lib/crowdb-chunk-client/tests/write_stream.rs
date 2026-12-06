@@ -18,6 +18,7 @@ mod common;
 
 use allocator::{TestChunkAllocator as MockChunkAllocator, TestChunkState as MockChunkState};
 
+use std::collections::HashSet;
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -42,8 +43,8 @@ use crowdb_protocol::chunkdb::rpc::{
 };
 use crowdb_protocol::common::ChunkId;
 use crowdb_protocol::frame::{
-    encode_frame_regions, parse_frame, FrameError, FrameMagic, FRAME_FOOTER_BYTES, FRAME_V2_HEADER_BYTES,
-    MAX_FRAME_BYTES, MAX_FRAME_V2_PAYLOAD_BYTES,
+    encode_frame_regions, parse_frame, FrameError, FrameType, FRAME_FOOTER_BYTES, FRAME_HEADER_BYTES,
+    MAX_FRAME_BYTES, MAX_FRAME_PAYLOAD_BYTES,
 };
 
 use common::LocalFileDiskWriter;
@@ -58,8 +59,8 @@ fn framed_bytes(logical_bytes: usize) -> u64 {
     if logical_bytes == 0 {
         return 0;
     }
-    let frames = logical_bytes.div_ceil(MAX_FRAME_V2_PAYLOAD_BYTES);
-    u64::try_from(logical_bytes + frames * (FRAME_V2_HEADER_BYTES + FRAME_FOOTER_BYTES)).unwrap()
+    let frames = logical_bytes.div_ceil(MAX_FRAME_PAYLOAD_BYTES);
+    u64::try_from(logical_bytes + frames * (FRAME_HEADER_BYTES + FRAME_FOOTER_BYTES)).unwrap()
 }
 
 fn framed_io_bytes(logical_bytes: usize) -> u64 {
@@ -74,7 +75,7 @@ fn decode_repo_large_frames(bytes: &[u8], chunk_id: crowdb_protocol::common::Chu
     let mut offset = 0;
     while offset < bytes.len() {
         let frame = parse_frame(&bytes[offset..], chunk_id).expect("durable RepoLarge frame");
-        assert_eq!(frame.header.magic, FrameMagic::RepoLargeV2);
+        assert_eq!(frame.header.frame_type, FrameType::S3Dedicated);
         payload.extend_from_slice(frame.payload);
         offset += frame.physical_length;
     }
@@ -96,12 +97,12 @@ impl TestFramedOwner {
     fn full_frames(count: usize) -> Self {
         let mut bytes = vec![0; count * MAX_FRAME_BYTES];
         for index in 0..count {
-            let start = index * MAX_FRAME_BYTES + FRAME_V2_HEADER_BYTES;
-            bytes[start..start + MAX_FRAME_V2_PAYLOAD_BYTES].fill(index as u8 + 1);
+            let start = index * MAX_FRAME_BYTES + FRAME_HEADER_BYTES;
+            bytes[start..start + MAX_FRAME_PAYLOAD_BYTES].fill(index as u8 + 1);
         }
         Self {
             bytes,
-            payload_lengths: vec![MAX_FRAME_V2_PAYLOAD_BYTES; count],
+            payload_lengths: vec![MAX_FRAME_PAYLOAD_BYTES; count],
             finalized_chunks: Arc::new(Mutex::new(Vec::new())),
             views: Arc::new(Mutex::new(Vec::new())),
         }
@@ -124,17 +125,17 @@ impl FramedWriteBuffer for TestFramedOwner {
     fn finalize_frame(
         &mut self,
         index: usize,
-        magic: FrameMagic,
+        magic: FrameType,
         chunk_id: ChunkId,
-        write_time_ms: u64,
+        write_time_debug_ms: u64,
     ) -> std::result::Result<Range<usize>, FrameError> {
         let frame_start = index * MAX_FRAME_BYTES;
         let payload_len = self.payload_lengths[index];
-        let frame_end = frame_start + FRAME_V2_HEADER_BYTES + payload_len + FRAME_FOOTER_BYTES;
+        let frame_end = frame_start + FRAME_HEADER_BYTES + payload_len + FRAME_FOOTER_BYTES;
         let frame = &mut self.bytes[frame_start..frame_end];
-        let (header, remainder) = frame.split_at_mut(FRAME_V2_HEADER_BYTES);
+        let (header, remainder) = frame.split_at_mut(FRAME_HEADER_BYTES);
         let (payload, footer) = remainder.split_at_mut(payload_len);
-        encode_frame_regions(magic, chunk_id, payload, write_time_ms, header, footer)?;
+        encode_frame_regions(magic, chunk_id, payload, write_time_debug_ms, header, footer)?;
         self.finalized_chunks.lock().unwrap().push(chunk_id);
         Ok(frame_start..frame_end)
     }
@@ -163,12 +164,15 @@ impl tokio::io::AsyncRead for ErrorReader {
 
 // ── Mock ChunkAllocator ──────────────────────────────────────────
 
-#[derive(Debug)]
-struct FailingChunkAllocator;
+#[derive(Debug, Default)]
+struct FailingChunkAllocator {
+    unconfirmed: Mutex<HashSet<ChunkId>>,
+}
 
 #[async_trait]
 impl ChunkAllocator for FailingChunkAllocator {
-    async fn allocate_chunk(&self, _req: AllocateChunkRequest) -> Result<AllocateChunkResponse> {
+    async fn allocate_chunk(&self, req: AllocateChunkRequest) -> Result<AllocateChunkResponse> {
+        self.unconfirmed.lock().unwrap().insert(req.chunk_id.unwrap());
         Err(IoError::AllocationFailed("injected allocation failure".into()))
     }
 
@@ -184,8 +188,9 @@ impl ChunkAllocator for FailingChunkAllocator {
         unreachable!()
     }
 
-    async fn delete_chunk(&self, _req: DeleteChunkRequest) -> Result<DeleteChunkResponse> {
-        unreachable!()
+    async fn delete_chunk(&self, req: DeleteChunkRequest) -> Result<DeleteChunkResponse> {
+        assert!(self.unconfirmed.lock().unwrap().remove(&req.chunk_id.unwrap()));
+        Ok(DeleteChunkResponse { chunk: None })
     }
 }
 
@@ -193,7 +198,7 @@ impl ChunkAllocator for FailingChunkAllocator {
 
 fn test_config(max_chunk_size: u64) -> Arc<ChunkClientConfig> {
     Arc::new(ChunkClientConfig {
-        chunk_type: crowdb_protocol::chunkdb::rpc::ChunkType::S3,
+        chunk_type: crowdb_protocol::chunkdb::rpc::ChunkType::S3Dedicated,
         large_mirror_copies: None,
         max_chunk_size,
         prefetch_strips_per_chunk: 2,
@@ -408,6 +413,23 @@ async fn write_stream_propagates_source_error_and_aborts() {
 }
 
 #[tokio::test]
+async fn write_stream_discards_unsealed_chunks_before_returning_a_final_seal_error() {
+    let chunkdb = MockChunkAllocator::new();
+    chunkdb.snapshot().fail_seal = true;
+    let tmp = test_dirs::tempdir_in_test_data("chunk-client");
+    let diskio = LocalFileDiskWriter::new(tmp.path());
+    let mut writer = make_writer(chunkdb.clone(), diskio, ec_4_1(), test_config(1024 * 1024));
+
+    let result = writer.write_stream(b"payload".as_slice(), Some(7)).await;
+
+    assert!(matches!(result, Err(IoError::WriteFailed(message)) if message == "injected seal failure"));
+    let state = chunkdb.snapshot();
+    assert_eq!(state.seal_calls, 1);
+    assert!(!state.chunks.is_empty());
+    assert!(state.chunks.values().all(|(_, _, deleted)| *deleted));
+}
+
+#[tokio::test]
 async fn write_stream_returns_allocation_error_when_fetch_is_backpressured() {
     let tmp = test_dirs::tempdir_in_test_data("chunk-client");
     let diskio = LocalFileDiskWriter::new(tmp.path());
@@ -415,12 +437,8 @@ async fn write_stream_returns_allocation_error_when_fetch_is_backpressured() {
         max_cached_buffer: 4096,
         ..(*test_config(4096)).clone()
     });
-    let mut writer = LargeAsyncObjectWriter::new(
-        Arc::new(FailingChunkAllocator),
-        Arc::new(diskio),
-        ec_4_1(),
-        config,
-    );
+    let allocator = Arc::new(FailingChunkAllocator::default());
+    let mut writer = LargeAsyncObjectWriter::new(allocator.clone(), Arc::new(diskio), ec_4_1(), config);
 
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(1),
@@ -430,6 +448,7 @@ async fn write_stream_returns_allocation_error_when_fetch_is_backpressured() {
     .expect("allocation failure must cancel the backpressured fetch stage");
 
     assert!(matches!(result, Err(IoError::AllocationFailed(_))));
+    assert!(allocator.unconfirmed.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -442,7 +461,7 @@ async fn chunk_client_metrics_cover_object_chunk_and_diskio_layers() {
     let client = ChunkIoClient::from_parts(
         Arc::new(chunkdb),
         Arc::new(diskio),
-        crowdb_protocol::chunkdb::rpc::ChunkType::S3,
+        crowdb_protocol::chunkdb::rpc::ChunkType::S3Shared,
     )
     .with_metrics(&metrics);
     let policy = LargeWritePolicy {
@@ -602,8 +621,8 @@ async fn framed_owner_splits_into_views_only_at_chunk_boundaries() {
     assert_eq!(locations.len(), 2);
     assert_eq!(locations[0].length, MAX_FRAME_BYTES as u64);
     assert_eq!(locations[1].length, MAX_FRAME_BYTES as u64);
-    assert_eq!(locations[0].logical_length, MAX_FRAME_V2_PAYLOAD_BYTES as u64);
-    assert_eq!(locations[1].logical_length, MAX_FRAME_V2_PAYLOAD_BYTES as u64);
+    assert_eq!(locations[0].logical_length, MAX_FRAME_PAYLOAD_BYTES as u64);
+    assert_eq!(locations[1].logical_length, MAX_FRAME_PAYLOAD_BYTES as u64);
     assert_ne!(locations[0].chunk_id, locations[1].chunk_id);
     assert_eq!(
         *views.lock().unwrap(),
@@ -615,10 +634,7 @@ async fn framed_owner_splits_into_views_only_at_chunk_boundaries() {
     );
     assert_eq!(metrics.framed_owners, 1);
     assert_eq!(metrics.framed_views, 2);
-    assert_eq!(
-        metrics.framed_payload_bytes,
-        (2 * MAX_FRAME_V2_PAYLOAD_BYTES) as u64
-    );
+    assert_eq!(metrics.framed_payload_bytes, (2 * MAX_FRAME_PAYLOAD_BYTES) as u64);
     assert_eq!(metrics.payload_copy_operations, 0);
     assert_eq!(metrics.payload_copy_bytes, 0);
 }
@@ -753,7 +769,7 @@ async fn push_mode_backpressure() {
     let diskio = LocalFileDiskWriter::new(tmp.path());
     let ec = ec_4_1();
     let config = Arc::new(ChunkClientConfig {
-        chunk_type: crowdb_protocol::chunkdb::rpc::ChunkType::S3,
+        chunk_type: crowdb_protocol::chunkdb::rpc::ChunkType::S3Dedicated,
         large_mirror_copies: None,
         max_chunk_size: 1024 * 1024,
         prefetch_strips_per_chunk: 2,
@@ -848,7 +864,7 @@ async fn write_stream_bounded_prealloc() {
     let diskio = LocalFileDiskWriter::new(tmp.path());
     let ec = ec_4_1();
     let config = Arc::new(ChunkClientConfig {
-        chunk_type: crowdb_protocol::chunkdb::rpc::ChunkType::S3,
+        chunk_type: crowdb_protocol::chunkdb::rpc::ChunkType::S3Dedicated,
         large_mirror_copies: None,
         max_chunk_size: 1024 * 1024 * 1024,
         prefetch_strips_per_chunk: 2,
@@ -910,7 +926,7 @@ async fn writer_pool_budget_rejects_over_budget() {
     let diskio = LocalFileDiskWriter::new(tmp.path());
     let ec = ec_4_1();
     let config = Arc::new(ChunkClientConfig {
-        chunk_type: crowdb_protocol::chunkdb::rpc::ChunkType::S3,
+        chunk_type: crowdb_protocol::chunkdb::rpc::ChunkType::S3Dedicated,
         large_mirror_copies: None,
         max_chunk_size: 1024 * 1024 * 1024,
         prefetch_strips_per_chunk: 2,
@@ -945,7 +961,7 @@ async fn writer_pool_per_writer_memory() {
     let diskio = LocalFileDiskWriter::new(tmp.path());
     let ec = ec_4_1();
     let config = Arc::new(ChunkClientConfig {
-        chunk_type: crowdb_protocol::chunkdb::rpc::ChunkType::S3,
+        chunk_type: crowdb_protocol::chunkdb::rpc::ChunkType::S3Dedicated,
         large_mirror_copies: None,
         max_chunk_size: 1024 * 1024 * 1024,
         prefetch_strips_per_chunk: 2,
@@ -972,7 +988,7 @@ async fn benchmark_runner_aggregates_concurrent_large_writes() {
     let client = ChunkIoClient::from_parts(
         Arc::new(chunkdb.clone()),
         Arc::new(diskio),
-        crowdb_protocol::chunkdb::rpc::ChunkType::S3,
+        crowdb_protocol::chunkdb::rpc::ChunkType::S3Shared,
     );
     let result = run_large_write_benchmark(
         client,
@@ -1023,7 +1039,7 @@ async fn benchmark_direct_buffers_bypass_fetch_copy() {
     let client = ChunkIoClient::from_parts(
         Arc::new(chunkdb),
         Arc::new(diskio),
-        crowdb_protocol::chunkdb::rpc::ChunkType::S3,
+        crowdb_protocol::chunkdb::rpc::ChunkType::S3Shared,
     );
     let result = run_large_write_benchmark(
         client,

@@ -539,7 +539,9 @@ impl TransferTransition {
 }
 
 mod split;
-pub use split::{SplitChildAssignment, SplitPhase, SplitReadinessProof, SplitTransition};
+pub use split::{
+    SplitChildAssignment, SplitPhase, SplitReadinessProof, SplitRecoveryAssignment, SplitTransition,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ServingAssignment {

@@ -1,12 +1,17 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-// Mapping-table page-compression implementation.
+// Durable page write frame implementation.
 
 #include "crowdb-tree/maptable/compressor.h"
 
 #include "crowdb-common/crc32c.h"
+#include "crowdb-protocol/frame.h"
+#include "crowdb-tree/maptable/frame_page.h"
+#include "maptable/durable_page_internal.h"
 
+#include <algorithm>
+#include <bit>
 #include <cstring>
 #include <utility>
 
@@ -19,25 +24,16 @@
 
 namespace crowdb::tree
 {
+using namespace crowdb::protocol;
 
-namespace
-{
-void put_u32(std::vector<uint8_t> *o, uint32_t v)
-{
-    for (int i = 0; i < 4; ++i) {
-        o->push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xff));
-    }
-}
+static_assert(kDurablePageHeader == kFrameHeaderBytes && kDurablePageFooter == kFrameFooterBytes &&
+              kDurablePagePayload == kMaxFramePayloadBytes);
 
-uint32_t get_u32(const uint8_t *p)
+DurablePageId local_page_id(uint64_t page_id) noexcept
 {
-    uint32_t v = 0;
-    for (int i = 0; i < 4; ++i) {
-        v |= static_cast<uint32_t>(p[i]) << (8 * i);
-    }
-    return v;
+    const auto id = local_frame_id(static_cast<uint64_t>(FrameType::BtreePage) << 48U, page_id);
+    return {.high = id.high, .low = id.low};
 }
-} // namespace
 
 bool lz4_available()
 {
@@ -48,77 +44,171 @@ bool lz4_available()
 #endif
 }
 
-void encode_durable_page(const uint8_t *frame, uint32_t page_bytes, compress_algo prefer, std::vector<uint8_t> *out)
+size_t durable_page_bytes(size_t page_bytes) noexcept
 {
-    compress_algo        algo = compress_algo::kNone;
-    std::vector<uint8_t> stored;
+    const size_t frames = (page_bytes + kDurablePagePayload - 1) / kDurablePagePayload;
+    return page_bytes + (frames * kDurablePageOverhead);
+}
 
-#if CROWDB_TREE_HAVE_LZ4
-    if (prefer == compress_algo::kLz4) {
-        int                  bound = LZ4_compressBound(static_cast<int>(page_bytes));
-        std::vector<uint8_t> tmp(static_cast<size_t>(bound));
-        int n = LZ4_compress_default(reinterpret_cast<const char *>(frame), reinterpret_cast<char *>(tmp.data()),
-                                     static_cast<int>(page_bytes), bound);
-        if (n > 0 && std::cmp_less(n, page_bytes)) {
-            tmp.resize(static_cast<size_t>(n));
-            stored = std::move(tmp);
-            algo   = compress_algo::kLz4;
+size_t durable_exceptional_page_bytes(size_t required) noexcept
+{
+    if (required <= kDurablePagePayload) {
+        return std::bit_ceil(required + kDurablePageOverhead) - kDurablePageOverhead;
+    }
+    return std::bit_ceil((required + kDurablePagePayload - 1) / kDurablePagePayload) * kDurablePagePayload;
+}
+
+namespace detail
+{
+void write_raw_page_frames(const uint8_t *frame, uint32_t page_bytes, uint64_t write_time_debug_ms, uint8_t *output)
+{
+    const auto owner  = local_page_id(frame_u64(frame, fh::kSelfpage_id));
+    size_t     offset = 0;
+    while (offset < page_bytes) {
+        const size_t length = std::min<size_t>(kDurablePagePayload, page_bytes - offset);
+        auto         header = plain_frame_header(FrameType::BtreePage, {}, length);
+        if (offset == 0) {
+            header.clear_bytes = static_cast<uint16_t>(std::min(length, kFrameHeaderSize));
+            header.raw_bytes   = static_cast<uint16_t>(length - header.clear_bytes);
+        }
+        write_frame_header({output, kDurablePageHeader}, header);
+        if (output + kDurablePageHeader != frame + offset) {
+            std::memcpy(output + kDurablePageHeader, frame + offset, length);
+        }
+        const size_t footer = kDurablePageHeader + length;
+        write_frame_footer({output + footer, kDurablePageFooter}, crowdb::common::crc32c(output, footer),
+                           {.high = owner.high, .low = owner.low}, write_time_debug_ms);
+        output += footer + kDurablePageFooter;
+        offset += length;
+    }
+}
+
+Status durable_page_shape(std::span<const uint8_t> blob, DurablePageShape *out)
+{
+    DurablePageShape shape;
+    size_t           offset = 0;
+    while (offset < blob.size()) {
+        const auto remaining = blob.subspan(offset);
+        size_t     physical  = 0;
+        if (frame_length_from_prefix(remaining, &physical) != FrameError::Ok) {
+            // Alignment padding follows the last frame of the page.
+            if (shape.frames != 0) {
+                break;
+            }
+            return remaining.size() < kFrameHeaderPrefixBytes ? Status::invalid_argument("durable page is too short")
+                                                              : Status::corruption("durable page frame header");
+        }
+        FrameHeader header;
+        if (physical > remaining.size() || parse_frame_header(remaining, &header) != FrameError::Ok) {
+            return Status::corruption("durable page frame header");
+        }
+        // The footer: CRC, the owner id, then the writer's time.
+        const size_t        owner = physical - kDurablePageFooter + 4;
+        const DurablePageId id{.high = read_u64_be(remaining.data() + owner),
+                               .low  = read_u64_be(remaining.data() + owner + 8)};
+        const bool page = header.type == FrameType::BtreePage && header.extension.kind == FrameExtensionKind::None;
+        if (shape.frames == 0) {
+            if (!page) {
+                return Status::corruption("durable page frame header");
+            }
+            shape.codec = header.codec;
+            shape.owner = id;
+        }
+        else if (!page || header.codec != FrameCodec::None || header.clear_bytes != 0 || id != shape.owner) {
+            // The next frame belongs to another page.
+            break;
+        }
+        shape.page_bytes += static_cast<uint64_t>(header.clear_bytes) + header.raw_bytes;
+        shape.logical_bytes += physical;
+        ++shape.frames;
+        offset += physical;
+        // Only a full untransformed frame is followed by another frame of the same page.
+        if (header.stored_bytes != kDurablePagePayload || header.codec != FrameCodec::None) {
+            break;
         }
     }
-#else
-    (void)prefer;
-#endif
-
-    if (algo == compress_algo::kNone) {
-        stored.assign(frame, frame + page_bytes);
+    if (shape.frames == 0 || shape.page_bytes > UINT32_MAX || shape.logical_bytes > UINT32_MAX) {
+        return Status::invalid_argument("durable page is too short");
     }
+    *out = shape;
+    return Status::Ok();
+}
+} // namespace detail
 
-    uint32_t crc = crowdb::common::crc32c(stored.data(), stored.size());
-    out->clear();
-    out->reserve(kDurableBlobHeader + stored.size());
-    out->push_back(static_cast<uint8_t>(algo));
-    put_u32(out, page_bytes);
-    put_u32(out, static_cast<uint32_t>(stored.size()));
-    put_u32(out, crc);
-    out->insert(out->end(), stored.begin(), stored.end());
+void encode_durable_page(const uint8_t *frame, uint32_t page_bytes, compress_algo prefer, std::vector<uint8_t> *out)
+{
+    std::vector<uint8_t> scratch(durable_encode_scratch_bytes(prefer));
+    out->assign(durable_page_bytes(page_bytes), 0);
+    uint32_t logical = 0;
+    auto     status  = encode_durable_page_into({frame, page_bytes}, prefer, *out, scratch, &logical);
+    out->resize(status.ok() ? logical : 0);
+}
+
+bool set_durable_page_id(std::span<uint8_t> blob, uint32_t logical_bytes, DurablePageId id) noexcept
+{
+    if (logical_bytes > blob.size()) {
+        return false;
+    }
+    size_t offset = 0;
+    while (offset < logical_bytes) {
+        size_t physical = 0;
+        if (frame_length_from_prefix(blob.subspan(offset, logical_bytes - offset), &physical) != FrameError::Ok ||
+            physical > logical_bytes - offset) {
+            return false;
+        }
+        const size_t owner = offset + physical - kDurablePageFooter + 4;
+        for (size_t index = 0; index != 8; ++index) {
+            blob[owner + index]     = static_cast<uint8_t>(id.high >> ((7 - index) * 8U));
+            blob[owner + 8 + index] = static_cast<uint8_t>(id.low >> ((7 - index) * 8U));
+        }
+        offset += physical;
+    }
+    return true;
 }
 
 uint32_t durable_blob_raw_len(const uint8_t *blob, size_t blob_len)
 {
-    if (blob_len < kDurableBlobHeader) {
-        return 0;
-    }
-    return get_u32(blob + 1);
+    detail::DurablePageShape shape;
+    return detail::durable_page_shape({blob, blob_len}, &shape).ok() ? static_cast<uint32_t>(shape.page_bytes) : 0;
 }
 
 uint32_t durable_blob_logical_len(const uint8_t *blob, size_t blob_len)
 {
-    if (blob_len < kDurableBlobHeader) {
-        return 0;
-    }
-    uint32_t stored_len = get_u32(blob + 5);
-    return static_cast<uint32_t>(kDurableBlobHeader) + stored_len;
+    detail::DurablePageShape shape;
+    return detail::durable_page_shape({blob, blob_len}, &shape).ok() ? static_cast<uint32_t>(shape.logical_bytes) : 0;
+}
+
+bool durable_page_is_raw(std::span<const uint8_t> blob) noexcept
+{
+    return blob.size() > kDurablePageOverhead && blob[4] == static_cast<uint8_t>(FrameCodec::None) &&
+           frame_u16(blob.data(), 5) < kDurablePagePayload;
 }
 
 namespace
 {
-Status durable_payload(std::span<const uint8_t> blob, uint32_t page_bytes, std::span<const uint8_t> *stored)
+// Header ranges, CRC, then the owner id: a local id names the page in the
+// clear part, a chunk id carries the frame's type.
+Status verified_frame(std::span<const uint8_t> bytes, DurablePageId expected, bool first, ParsedFrame *frame)
 {
-    if (blob.size() < kDurableBlobHeader) {
-        return Status::invalid_argument("blob too short");
+    const size_t       footer = bytes.size() - kDurablePageFooter;
+    const FrameChunkId id{.high = read_u64_be(bytes.data() + footer + 4),
+                          .low  = read_u64_be(bytes.data() + footer + 12)};
+    const auto         error = parse_frame(bytes, id, frame);
+    if (error == FrameError::ChecksumMismatch) {
+        return Status::corruption("durable page CRC mismatch");
     }
-    uint32_t raw_len    = get_u32(blob.data() + 1);
-    uint32_t stored_len = get_u32(blob.data() + 5);
-    uint32_t crc        = get_u32(blob.data() + 9);
-    if (raw_len != page_bytes) {
-        return Status::corruption("blob raw_len mismatch");
+    if (error != FrameError::Ok) {
+        return Status::corruption("durable page frame");
     }
-    if (stored_len > blob.size() - kDurableBlobHeader) {
-        return Status::corruption("blob stored_len");
+    if (!first) {
+        return expected == DurablePageId{.high = id.high, .low = id.low}
+                 ? Status::Ok()
+                 : Status::corruption("durable page frames have different owners");
     }
-    *stored = blob.subspan(kDurableBlobHeader, stored_len);
-    if (crowdb::common::crc32c(stored->data(), stored->size()) != crc) {
-        return Status::corruption("blob CRC mismatch");
+    if ((id.high >> 56U) == kLocalFrameIdType && (frame->header.clear_bytes < fh::kSelfpage_id + sizeof(uint64_t) ||
+                                                  local_page_id(frame_u64(frame->payload.data(), fh::kSelfpage_id)) !=
+                                                      DurablePageId{.high = id.high, .low = id.low})) {
+        return Status::corruption("durable page owner id");
     }
     return Status::Ok();
 }
@@ -126,46 +216,73 @@ Status durable_payload(std::span<const uint8_t> blob, uint32_t page_bytes, std::
 
 Status view_raw_durable_page(std::span<const uint8_t> blob, uint32_t page_bytes, std::span<const uint8_t> *frame)
 {
-    std::span<const uint8_t> stored;
-    auto                     status = durable_payload(blob, page_bytes, &stored);
+    detail::DurablePageShape shape;
+    auto                     status = detail::durable_page_shape(blob, &shape);
     if (!status.ok()) {
         return status;
     }
-    if (blob.front() != static_cast<uint8_t>(compress_algo::kNone) || stored.size() != page_bytes) {
+    if (shape.page_bytes != page_bytes) {
+        return Status::corruption("blob raw_len mismatch");
+    }
+    if (shape.frames != 1 || shape.codec != FrameCodec::None) {
         return Status::corruption("raw stored size or codec");
     }
-    *frame = stored;
-    return Status::Ok();
+    ParsedFrame parsed;
+    status = verified_frame(blob.first(shape.logical_bytes), shape.owner, true, &parsed);
+    if (status.ok()) {
+        *frame = parsed.payload;
+    }
+    return status;
 }
 
-Status decode_durable_page(const uint8_t *blob, size_t blob_len, uint8_t *frame_out, uint32_t page_bytes)
+Status decode_durable_page(const uint8_t *blob, size_t blob_len, uint8_t *frame_out, uint32_t page_bytes,
+                           DurablePageId *owner)
 {
-    std::span<const uint8_t> stored;
-    auto                     status = durable_payload({blob, blob_len}, page_bytes, &stored);
+    detail::DurablePageShape shape;
+    auto                     status = detail::durable_page_shape({blob, blob_len}, &shape);
     if (!status.ok()) {
         return status;
     }
-    const auto algo = static_cast<compress_algo>(blob[0]);
-    if (algo == compress_algo::kNone) {
-        if (stored.size() != page_bytes) {
-            return Status::corruption("raw stored size");
-        }
-        std::memcpy(frame_out, stored.data(), page_bytes);
-        return Status::Ok();
+    if (shape.page_bytes != page_bytes) {
+        return Status::corruption("blob raw_len mismatch");
     }
-    if (algo == compress_algo::kLz4) {
+    const std::span<const uint8_t> bytes(blob, shape.logical_bytes);
+    size_t                         offset  = 0;
+    size_t                         written = 0;
+    for (size_t index = 0; index != shape.frames; ++index) {
+        size_t physical = 0;
+        (void)frame_length_from_prefix(bytes.subspan(offset), &physical);
+        ParsedFrame frame;
+        status = verified_frame(bytes.subspan(offset, physical), shape.owner, index == 0, &frame);
+        if (!status.ok()) {
+            return status;
+        }
+        const auto clear = frame.clear_part();
+        const auto body  = frame.stored_body();
+        std::memcpy(frame_out + written, clear.data(), clear.size());
+        written += clear.size();
+        if (frame.header.codec == FrameCodec::None) {
+            std::memcpy(frame_out + written, body.data(), body.size());
+        }
+        else {
 #if CROWDB_TREE_HAVE_LZ4
-        int n = LZ4_decompress_safe(reinterpret_cast<const char *>(stored.data()), reinterpret_cast<char *>(frame_out),
-                                    static_cast<int>(stored.size()), static_cast<int>(page_bytes));
-        if (std::cmp_not_equal(n, page_bytes)) {
-            return Status::corruption("LZ4 decompress");
-        }
-        return Status::Ok();
+            const int n = LZ4_decompress_safe(reinterpret_cast<const char *>(body.data()),
+                                              reinterpret_cast<char *>(frame_out + written),
+                                              static_cast<int>(body.size()), static_cast<int>(frame.header.raw_bytes));
+            if (std::cmp_not_equal(n, frame.header.raw_bytes)) {
+                return Status::corruption("LZ4 decompress");
+            }
 #else
-        return Status::not_supported("page compressed with LZ4 but LZ4 not built");
+            return Status::not_supported("page compressed with LZ4 but LZ4 not built");
 #endif
+        }
+        written += frame.header.raw_bytes;
+        offset += physical;
     }
-    return Status::corruption("unknown compression algo");
+    if (owner != nullptr) {
+        *owner = shape.owner;
+    }
+    return written == page_bytes ? Status::Ok() : Status::corruption("durable page length");
 }
 
 } // namespace crowdb::tree

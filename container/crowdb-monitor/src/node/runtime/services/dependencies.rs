@@ -56,9 +56,11 @@ pub(in crate::node::runtime) async fn ready(
         ) {
             return Err("service dependency is explicitly stopped".into());
         }
+        // The caller reports this as the reason the service waits: name the dependency.
         executor
             .probe_service(&probes::for_intent(profile, dependency)?, &BTreeMap::new())
-            .await?;
+            .await
+            .map_err(|error| format!("{} is not ready: {error}", dependency.service_id))?;
     }
     if template
         .dependencies

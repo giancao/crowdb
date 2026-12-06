@@ -4,6 +4,7 @@
 import os
 import time
 from base64 import b64encode
+from hashlib import sha256
 from http.client import HTTPConnection
 from io import BytesIO
 from urllib.parse import urlsplit
@@ -12,6 +13,32 @@ from zlib import crc32
 import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
+
+
+def signed_chunks(auth, request, payload, corrupt):
+    previous = request.headers["Authorization"].rsplit("Signature=", 1)[1]
+    timestamp = request.headers["X-Amz-Date"]
+    scope = auth.credential_scope(request)
+    empty_hash = sha256(b"").hexdigest()
+    trailer = request.headers.get("x-amz-trailer")
+
+    def sign(algorithm, suffix, stage):
+        nonlocal previous
+        previous = auth.signature("\n".join([algorithm, timestamp, scope, previous, suffix]), request)
+        return previous if stage != corrupt else "0" * 64
+
+    wire = bytearray()
+    for stage, data in [("first", payload[:32768]), ("second", payload[32768:]), ("terminal", b"")]:
+        signature = sign("AWS4-HMAC-SHA256-PAYLOAD", f"{empty_hash}\n{sha256(data).hexdigest()}", stage)
+        wire.extend(f"{len(data):x};chunk-signature={signature}\r\n".encode())
+        if data:
+            wire.extend(data + b"\r\n")
+    if trailer:
+        checksum = b64encode(crc32(payload).to_bytes(4, "big")).decode()
+        field = f"{trailer}:{checksum}"
+        signature = sign("AWS4-HMAC-SHA256-TRAILER", sha256((field + "\n").encode()).hexdigest(), "trailer")
+        wire.extend(f"{field}\r\nx-amz-trailer-signature:{signature}\r\n".encode())
+    return bytes(wire) + b"\r\n"
 
 
 class DefaultClientCases:
@@ -92,6 +119,34 @@ class DefaultClientCases:
         status, _, response = self.signed_http("PUT", f"/{bucket}/selected", wire, headers,
                                               slow_chunk_size=8192)
         self.assertEqual(status, 200, response)
+        status, _, response = self.signed_http("PUT", f"/{bucket}/selected", wire, headers,
+                                              outer_chunked=True)
+        self.assertEqual(status, 200, response)
+        for length in (len(payload) - 1, len(payload) + 1, None):
+            claimed = headers.copy()
+            if length is None:
+                del claimed["x-amz-decoded-content-length"]
+            else:
+                claimed["x-amz-decoded-content-length"] = str(length)
+            status, _, _ = self.signed_http("PUT", f"/{bucket}/selected", wire, claimed,
+                                           outer_chunked=True)
+            self.assertEqual(status, 403 if length is None else 400)
+            self.assertEqual(self.client.get_object(Bucket=bucket, Key="selected")["Body"].read(), payload)
+        for trailer in (False, True):
+            signed = headers.copy()
+            signed["x-amz-content-sha256"] = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" + ("-TRAILER" if trailer else "")
+            if not trailer:
+                del signed["x-amz-trailer"]
+            for corrupt in ([None, "second", "terminal", "trailer"] if trailer else [None, "first", "terminal"]):
+                candidate = payload if corrupt is None else bytes(reversed(payload))
+                status, _, response = self.signed_http(
+                    "PUT", f"/{bucket}/selected", candidate, signed, outer_chunked=True,
+                    encode_signed_body=lambda auth, request, data: signed_chunks(auth, request, data, corrupt))
+                if corrupt is None:
+                    self.assertEqual(status, 200, response)
+                else:
+                    self.assertIn(status, (400, 403), response)
+                self.assertEqual(self.client.get_object(Bucket=bucket, Key="selected")["Body"].read(), payload)
         status, _, _ = self.signed_http("GET", f"/{bucket}/selected", wire, headers)
         self.assertEqual(status, 403)
         status, _, _ = self.signed_http("PUT", f"/{bucket}-forbidden", wire, headers)

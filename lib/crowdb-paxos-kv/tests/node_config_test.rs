@@ -24,6 +24,7 @@ fn node_config_upsert_group_creates_store_if_missing() {
             voting: true,
         }],
         membership_epoch: 2,
+        membership_boundary_slot: 0,
     };
     config.upsert_group(10, &group_config, 1);
     let store = config.store(10).expect("store created");
@@ -47,6 +48,7 @@ fn node_config_upsert_group_updates_existing() {
             voting: true,
         }],
         membership_epoch: 0,
+        membership_boundary_slot: 0,
     };
     config.upsert_group(10, &g1, 1);
     let g2 = PxGroupConfig {
@@ -65,6 +67,7 @@ fn node_config_upsert_group_updates_existing() {
             },
         ],
         membership_epoch: 1,
+        membership_boundary_slot: 0,
     };
     config.upsert_group(10, &g2, 1);
     let store = config.store(10).expect("store exists");
@@ -86,6 +89,7 @@ fn node_config_upsert_group_multiple_stores() {
             voting: true,
         }],
         membership_epoch: 0,
+        membership_boundary_slot: 0,
     };
     config.upsert_group(1, &g, 1);
     config.upsert_group(2, &g, 1);
@@ -101,6 +105,7 @@ fn node_config_remove_group() {
         term: 0,
         members: vec![],
         membership_epoch: 0,
+        membership_boundary_slot: 0,
     };
     config.upsert_group(1, &g, 1);
     assert!(config.group(1, 7).is_some());
@@ -117,6 +122,7 @@ fn node_config_remove_store() {
         term: 0,
         members: vec![],
         membership_epoch: 0,
+        membership_boundary_slot: 0,
     };
     config.upsert_group(5, &g, 1);
     assert!(config.store(5).is_some());
@@ -146,6 +152,7 @@ async fn node_config_store_save_then_load_roundtrip() {
             },
         ],
         membership_epoch: 5,
+        membership_boundary_slot: 41,
     };
     store.save_group(1, &config, 1).await.expect("save");
 
@@ -155,6 +162,7 @@ async fn node_config_store_save_then_load_roundtrip() {
     assert_eq!(loaded.term, 3);
     assert_eq!(loaded.members.len(), 2);
     assert_eq!(loaded.membership_epoch, 5);
+    assert_eq!(loaded.membership_boundary_slot, 41);
 }
 
 #[tokio::test]
@@ -174,6 +182,7 @@ async fn node_config_store_load_returns_none_for_missing_group() {
         term: 0,
         members: vec![],
         membership_epoch: 0,
+        membership_boundary_slot: 0,
     };
     store.save_group(1, &config, 1).await.expect("save");
     let loaded = store.load_group(1, 99).await.expect("load");
@@ -194,6 +203,7 @@ async fn node_config_store_save_overwrites_previous() {
             voting: true,
         }],
         membership_epoch: 0,
+        membership_boundary_slot: 0,
     };
     store.save_group(1, &cfg1, 1).await.expect("save 1");
 
@@ -206,6 +216,7 @@ async fn node_config_store_save_overwrites_previous() {
             voting: true,
         }],
         membership_epoch: 3,
+        membership_boundary_slot: 0,
     };
     store.save_group(1, &cfg2, 1).await.expect("save 2");
 
@@ -229,6 +240,7 @@ async fn node_config_store_isolates_groups_by_store_and_group() {
             voting: true,
         }],
         membership_epoch: 0,
+        membership_boundary_slot: 0,
     };
     let cfg_b = PxGroupConfig {
         group_id: 2,
@@ -239,6 +251,7 @@ async fn node_config_store_isolates_groups_by_store_and_group() {
             voting: true,
         }],
         membership_epoch: 0,
+        membership_boundary_slot: 0,
     };
     store.save_group(1, &cfg_a, 1).await.expect("save a");
     store.save_group(1, &cfg_b, 1).await.expect("save b");
@@ -259,6 +272,7 @@ async fn node_config_store_remove_group_persists() {
         term: 0,
         members: vec![],
         membership_epoch: 0,
+        membership_boundary_slot: 0,
     };
     store.save_group(1, &cfg, 1).await.expect("save");
     assert!(store.load_group(1, 3).await.expect("load").is_some());
@@ -277,6 +291,7 @@ async fn node_config_store_multiple_stores_in_one_file() {
         term: 0,
         members: vec![],
         membership_epoch: 0,
+        membership_boundary_slot: 0,
     };
     store.save_group(1, &g, 1).await.expect("save store 1");
     store.save_group(2, &g, 1).await.expect("save store 2");

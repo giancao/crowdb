@@ -152,6 +152,7 @@ async fn observation_keeps_exact_fences_and_does_not_confuse_serving_with_live_a
     assert_eq!(body["tree"]["checkpoint_manifest"], "0");
     assert!(body["tree"]["runtime"].is_null());
     assert_eq!(body["tree"]["maintenance"]["checkpoints"], "0");
+    assert_eq!(body["tree"]["maintenance"]["retired_tree_roots"], "0");
     assert_eq!(body["journal"]["writer_epoch"], u64::MAX.to_string());
     assert_eq!(body["journal"]["trim_offset"], "0");
     assert_eq!(get(app.clone(), &id, 8, u64::MAX).await.0, StatusCode::CONFLICT);

@@ -16,6 +16,24 @@ pub struct TreeObservation {
 }
 
 impl Partition {
+    /// Borrow the active Tree for integration tests that hold an independent catalog pin.
+    #[cfg(feature = "test-util")]
+    #[must_use]
+    pub fn tree_for_tests(&self) -> &dyn super::PartitionTree {
+        self.tree.as_ref()
+    }
+
+    /// Returns the manifest and generation that recovery opened, without flushing.
+    ///
+    /// # Errors
+    /// Returns the tree error if either part of the root identity is unavailable.
+    pub fn recovered_root_identity(&self) -> Result<(u64, u64)> {
+        Ok((
+            self.tree.checkpoint_state()?.0,
+            self.tree.root_manifest_generation()?,
+        ))
+    }
+
     /// Reads a bounded structural page from this partition's actual tree.
     ///
     /// # Errors

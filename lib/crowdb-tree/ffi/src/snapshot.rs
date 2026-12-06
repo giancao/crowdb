@@ -301,13 +301,24 @@ impl Crowdbtree {
         Ok((generation, last_applied))
     }
 
-    /// Run one bounded pass that replaces shared immutable backend objects
+    /// Run one bounded pass that replaces shared immutable page store objects
     /// with objects owned by this tree's lineage.
     pub fn materialize_ownership(&self) -> Result<(u64, bool), CtError> {
         let mut bytes_written = 0;
         let mut complete = 0;
         check(unsafe { sys::ct_materialize_ownership(self.as_ptr(), &mut bytes_written, &mut complete) })?;
         Ok((bytes_written, complete != 0))
+    }
+
+    /// Runs one bounded suffix-pruning pass on the retained split parent.
+    /// # Errors
+    /// Returns a storage error or a retryable publication conflict.
+    pub fn prune_suffix(&self, end: &[u8], cutover: u64) -> Result<bool, CtError> {
+        let mut complete = 0;
+        check(unsafe {
+            sys::ct_prune_suffix(self.as_ptr(), end.as_ptr(), end.len(), cutover, &mut complete)
+        })?;
+        Ok(complete != 0)
     }
 
     /// Materialize the durable snapshot view (key-sorted, includes tombstones).

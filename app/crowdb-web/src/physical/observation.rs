@@ -7,9 +7,6 @@ use crate::state::AppState;
 use crowdb_console_shared::config::ServiceType;
 
 pub(crate) async fn refresh(state: &AppState) {
-    if state.node_monitor_url.is_none() {
-        return;
-    }
     let nodes: Vec<_> = {
         let config = state.config.read().unwrap();
         config

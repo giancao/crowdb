@@ -9,7 +9,7 @@ use crowdb_chunkdb::{
 use crowdb_paxos_kv_client::PaxosKvClient;
 use crowdb_protocol::{
     chunk_domain::ChunkDomain,
-    chunk_slot::{ChunkSlotAuthority, ChunkSlotBootstrap, ChunkSlotMap, ChunkStorageGroup},
+    chunk_hash_slot::{ChunkHashSlotAuthority, ChunkHashSlotBootstrap, ChunkHashSlotMap, ChunkStorageGroup},
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,11 +22,15 @@ pub struct TestDynamicRuntime {
     workers: Vec<tokio::task::JoinHandle<()>>,
 }
 impl TestDynamicRuntime {
-    pub async fn start(kv: Arc<PaxosKvClient>, map: &ChunkSlotMap<ChunkSlotAuthority>, owner: u64) -> Self {
+    pub async fn start(
+        kv: Arc<PaxosKvClient>,
+        map: &ChunkHashSlotMap<ChunkHashSlotAuthority>,
+        owner: u64,
+    ) -> Self {
         let routes = BindingCache::new();
         routes
             .replace(BindingTable::new(
-                ChunkSlotBootstrap {
+                ChunkHashSlotBootstrap {
                     service_instances: vec![1],
                     storage_groups: vec![ChunkStorageGroup {
                         store_id: 0,

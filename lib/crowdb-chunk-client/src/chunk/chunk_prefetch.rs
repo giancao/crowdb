@@ -16,7 +16,7 @@ use crate::config::ChunkClientConfig;
 use crate::traits::ChunkAllocator;
 use crate::{IoError, Result};
 use crowdb_common::ec::EcScheme;
-use crowdb_protocol::chunkdb::rpc::{AllocateChunkRequest, Chunk, ChunkType, StripType};
+use crowdb_protocol::chunkdb::rpc::{AllocateChunkRequest, Chunk, ChunkType, DeleteChunkRequest, StripType};
 
 /// Chunk preallocation + strip prefetch.
 pub struct ChunkPrefetch {
@@ -60,10 +60,9 @@ impl ChunkPrefetch {
     /// Run the chunk-prefetch loop. Pre-allocates chunks (each with 1
     /// strip) ahead of the write cursor, bounded by the channel
     /// capacity. Each `Chunk` sent has 1 strip — `ChunkWriter`'s
-    /// internal strip prefetch appends more as needed. For known-size
-    /// objects, pre-allocates enough chunks to hold the entire object;
-    /// for unknown-size objects, continues allocating as the bounded receiver
-    /// consumes prepared chunks.
+    /// internal strip prefetch appends more as needed. Receiver capacity bounds
+    /// outstanding allocations. A size hint also limits the number of speculative
+    /// chunks; larger inputs continue with on-demand allocation.
     async fn run(self, object_size: Option<u64>, tx: &mpsc::Sender<Result<Chunk>>) -> Result<()> {
         let write_granularity_kb = (self.config.read_buffer_size / 1024) as u32;
         let unit_bytes = u64::from(write_granularity_kb) * 1024;
@@ -133,6 +132,8 @@ pub(crate) async fn allocate_new_chunk(
     mirror_copies: Option<u32>,
 ) -> Result<Chunk> {
     let chunk_id = crowdb_protocol::generate_chunk_id(chunk_type_byte).to_proto();
+    let chunk_type = ChunkType::try_from(i32::from(chunk_type_byte))
+        .map_err(|()| IoError::Internal("invalid chunk type".into()))?;
     let req = AllocateChunkRequest {
         chunk_id: Some(chunk_id),
         write_granularity: write_granularity_kb,
@@ -153,13 +154,23 @@ pub(crate) async fn allocate_new_chunk(
             ec_scheme.code_num as u32
         },
         copy_count: mirror_copies.unwrap_or(0),
-        chunk_type: ChunkType::try_from(i32::from(chunk_type_byte))
-            .map_err(|()| IoError::Internal("invalid chunk type".into()))? as i32,
+        chunk_type: chunk_type as i32,
         writer_epoch: 0,
         writer_lease_ms: 0,
         owner_key: Vec::new(),
+        bitmap_unit_bytes: chunk_type.bitmap_unit_bytes(),
     };
-    let resp = chunkdb.allocate_chunk(req).await?;
-    resp.chunk
-        .ok_or_else(|| IoError::AllocationFailed("allocate_chunk response missing chunk".into()))
+    let result = chunkdb.allocate_chunk(req).await.and_then(|resp| {
+        resp.chunk
+            .ok_or_else(|| IoError::AllocationFailed("allocate_chunk response missing chunk".into()))
+    });
+    if result.is_err() {
+        // The allocator may have applied the request before losing its reply.
+        let _ = chunkdb
+            .delete_chunk(DeleteChunkRequest {
+                chunk_id: Some(chunk_id),
+            })
+            .await;
+    }
+    result
 }

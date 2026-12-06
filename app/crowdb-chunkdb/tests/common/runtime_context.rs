@@ -57,12 +57,12 @@ pub async fn seed_runtime_chunks(
     Vec<crowdb_protocol::common::ChunkId>,
     Vec<crowdb_protocol::common::ChunkId>,
 ) {
-    use super::slot_groups::finalize;
+    use super::hash_slot_groups::finalize;
     use crowdb_protocol::chunkdb::rpc::{Chunk, ChunkState};
     use crowdb_protocol::common::ChunkId;
     let mut expected = Vec::new();
     let mut foreign = Vec::new();
-    for purpose in 1_u64..=7 {
+    for purpose in 1_u64..=10 {
         for owned in [true, false] {
             let id = (1..10_000)
                 .map(|low| ChunkId {

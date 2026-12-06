@@ -147,6 +147,7 @@ async fn follower_store_timeout_keeps_gap_repair_alive_and_retry_drains() {
     let group = store.get_group(1).unwrap();
     let replica = group.local_replica();
     accept(replica, 2).await;
+    assert!(replica.on_chosen_notice(2, entry(2).number()));
     let reply = ReplicaHandler::on_heartbeat(
         replica,
         HeartbeatRequestPayload {
@@ -179,7 +180,8 @@ async fn follower_store_timeout_keeps_gap_repair_alive_and_retry_drains() {
         .iter()
         .any(|message| message.contains("shutdown waiting")));
     accept(replica, 1).await;
-    // No new heartbeat or new apply loop: accepted gap repair must wake the
+    assert!(replica.on_chosen_notice(1, entry(1).number()));
+    // No new heartbeat or new apply loop: the proven gap must wake the
     // same retained loop after the first bounded shutdown attempt returned.
     tokio::time::timeout(DEADLINE, replica.await_apply_fence(2))
         .await

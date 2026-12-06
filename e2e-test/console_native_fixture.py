@@ -10,7 +10,7 @@ import urllib.error
 from urllib.parse import urlparse
 from allocation import LABEL, create_network, node_data, start_node
 from fixture import Cluster, HTTP, wait
-from console_shell_fixture import ShellBrowserCluster
+from console_browser_client import BrowserClient
 from console_native_observation import services, process, retained_marker, disk_backing, BrowserObservations
 from control import Control
 from console_native_browser import INSPECTION_CASES
@@ -21,7 +21,7 @@ from profiles.node_resources import capture as capture_resources
 from console_native_policy import accept as accept_policy
 
 
-class NativeConsoleCluster(ShellBrowserCluster):
+class NativeConsoleCluster(BrowserClient, Cluster):
     def __init__(self, image, artifacts, bundle, *, disk_gib=(80, 8, 8),
                  zone_gib=(1, 1, 1), spare_disk_gib=0, bootstrap=True, rack_ids=None,
                  admission_count=None, diskless_nodes=(), auto_bootstrap=False, supplied_candidates=False, **kwargs):
@@ -50,7 +50,6 @@ class NativeConsoleCluster(ShellBrowserCluster):
                          advertise=True, **kwargs)
         self.bundle = bundle
         self.node_ids = []
-        self.rejected = False
         self.disk_gib = tuple(disk_gib)
         self.zone_gib = tuple(zone_gib)
         self.spare_disk_gib = spare_disk_gib
@@ -236,9 +235,9 @@ class NativeConsoleCluster(ShellBrowserCluster):
                     assert node.get("pids.events") == "max 0", f"{name} exhausted its PID budget: {node}"
                     assert not node.get("OOMKilled", False), f"{name} was OOM killed: {node}"
                 return {"passed": True}
-            if self.case_name == "console::native_browser::production_split_and_transfer_journals":
-                self.browser_timeout = 12 * 60
-                self.browser("native diagnostics: production split displays actual inherited and current journals",
+            if self.case_name == "console::native_browser::split_and_transfer_journals":
+                self.browser_timeout = 180
+                self.browser("native diagnostics: a split displays actual inherited and current journals",
                     config="native.config.ts", extra_env={"CROWDB_NATIVE_TRANSITION_ACCEPTANCE": "1"})
                 return {"passed": True}
             if self.case_name == "console::native_browser::large_journal_records_and_restart":
@@ -253,11 +252,6 @@ class NativeConsoleCluster(ShellBrowserCluster):
                     self.browser("native diagnostics: auxiliary menus stop and restart the actual typed process",
                         config="native.config.ts", extra_env={
                             "CROWDB_NATIVE_OBSERVATION_CONTROL": str(control.directory)})
-                return {"passed": True}
-            if self.case_name == "console::native_browser::waiting_plan_prerequisites":
-                self.browser_timeout = 180
-                self.browser("native diagnostics: waiting plan resumes when DiskIO prerequisites arrive",
-                    config="native.config.ts", extra_env={"CROWDB_NATIVE_PLAN_PREREQUISITES": "1"})
                 return {"passed": True}
             if self.case_name == "console::native_browser::storage_windows_and_access_recovery":
                 chunks = body.get("chunks")
@@ -300,8 +294,6 @@ class NativeConsoleCluster(ShellBrowserCluster):
                     "native diagnostics: hardware capacity aggregates disks and dashed status updates",
                 "console::native_browser::auxiliary_dialog_defaults":
                     "native diagnostics: auxiliary dialogs reopen with unused IDs ports and valid dependencies",
-                "console::native_browser::interrupted_plan_reconciliation":
-                    "native diagnostics: interrupted six-service plan reconciles without duplicate deployment",
                 "console::native_browser::scanner_and_scoped_recalc":
                     ("native diagnostics: Capacity retains hardware and marks interrupted DDB usage unknown",
                      "native diagnostics: scanner and scoped recalc show actual completed observations"),
@@ -329,4 +321,7 @@ class NativeConsoleCluster(ShellBrowserCluster):
             return services(self, body.get("node"))
         if body.get("action") == "observe-native-process":
             return process(self, body.get("node"), body.get("pid"))
-        return super().control(body)
+        result = super().control(body)
+        if body.get("action") == "start":
+            self.ready()
+        return result

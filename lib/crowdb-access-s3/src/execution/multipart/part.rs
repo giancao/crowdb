@@ -14,7 +14,7 @@ pub struct PreparedPart {
     executor: S3Executor,
     session: Box<MultipartSessionRecord>,
     number: u16,
-    length: u64,
+    length: Option<u64>,
 }
 
 impl S3Executor {
@@ -53,14 +53,14 @@ impl S3Executor {
         &self,
         session: &MultipartSessionRecord,
         number: u16,
-        length: u64,
+        length: Option<u64>,
         policy: &S3WritePolicy,
     ) -> Result<PreparedPart, MultipartFailure> {
         let session = self.refresh_multipart(session, false).await?;
-        validate_part(&session, number, length)?;
+        validate_part(&session, number, length.unwrap_or(0))?;
         let key = self.part_writer_key(&session, number);
         let writer = self
-            .prepare_writer(Some(length), &key, policy)
+            .prepare_writer(length, &key, policy)
             .await
             .map_err(MultipartFailure::S3)?;
         Ok(PreparedPart {
@@ -91,10 +91,16 @@ impl S3Executor {
         checksum: &[u8],
         locations: Vec<ProtoLocation>,
     ) -> Result<MultipartPartRecord, MultipartFailure> {
+        let mut candidate = PartCandidate {
+            locations: self.chunks().unpublished_locations(locations),
+            retained_revision: None,
+        };
         let raw_md5 = checksum
             .try_into()
             .map_err(|_| MultipartFailure::S3(S3ErrorCode::InvalidDigest))?;
-        let actual = locations
+        let actual = candidate
+            .locations
+            .locations()
             .iter()
             .try_fold(0u64, |total, location| total.checked_add(location.logical_length));
         if actual != Some(length) {
@@ -109,13 +115,46 @@ impl S3Executor {
             modified_ms: now,
             length,
             raw_md5,
-            locations,
+            locations: candidate.locations.locations().to_vec(),
         };
-        self.multipart_repository()
-            .put_stream_part(session, &part, now)
-            .await
+        let repository = self.multipart_repository();
+        let result = repository
+            .put_stream_part_tracked(session, &part, now, &mut candidate.retained_revision)
+            .await;
+        if result
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .is_some_and(|winner| winner.locations == part.locations)
+        {
+            candidate.locations.submitted();
+        } else if let Some(revision) = candidate.retained_revision {
+            // A frozen completion or a retry may still select this immutable generation.
+            if let Ok(Some(stored)) = repository.part_generation(session, number, revision).await {
+                if stored.locations != part.locations {
+                    candidate.retained_revision = None;
+                }
+            }
+        }
+        if candidate.retained_revision.is_none() {
+            candidate.locations.discard().await;
+        }
+        result
             .map_err(mutation_error)?
             .ok_or(MultipartFailure::S3(S3ErrorCode::SlowDown))
+    }
+}
+
+struct PartCandidate {
+    locations: crowdb_chunk_client::UnpublishedLocations,
+    retained_revision: Option<u64>,
+}
+
+impl Drop for PartCandidate {
+    fn drop(&mut self) {
+        if self.retained_revision.is_some() {
+            self.locations.submitted();
+        }
     }
 }
 
@@ -140,7 +179,9 @@ impl PreparedPart {
     }
 
     pub async fn abort(&mut self) {
-        let _ = self.writer.on_error().await;
+        if let Ok(locations) = self.writer.on_error().await {
+            self.executor.chunks().discard_locations(&locations).await;
+        }
     }
 
     /// # Errors
@@ -150,8 +191,17 @@ impl PreparedPart {
             self.abort().await;
             return Err(MultipartFailure::S3(S3ErrorCode::ServiceUnavailable));
         };
+        let length = locations
+            .iter()
+            .try_fold(0_u64, |sum, location| sum.checked_add(location.logical_length));
+        let Some(length) = length
+            .filter(|n| *n <= self.session.max_part_bytes && self.length.map_or(true, |exact| exact == *n))
+        else {
+            self.executor.chunks().discard_locations(&locations).await;
+            return Err(MultipartFailure::S3(S3ErrorCode::InvalidRequest));
+        };
         self.executor
-            .save_completed_part(&self.session, self.number, self.length, &checksum, locations)
+            .save_completed_part(&self.session, self.number, length, &checksum, locations)
             .await
     }
 }

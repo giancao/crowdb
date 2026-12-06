@@ -30,7 +30,7 @@ class ReleasePolicyTest(unittest.TestCase):
         self.assertIn("apt-get purge", str(jobs["containerd"]))
         self.assertNotIn("build-push-action", str(jobs["publish"]))
         self.assertIn("publisher release", str(jobs["publish"]))
-        self.assertIn("test-single-node-container", str(jobs["verify"]))
+        self.assertIn("test-oci-image-acceptance", str(jobs["verify"]))
         self.assertIn("--profile bridge-admission", str(jobs["verify"]))
         self.assertIn("--profile host --concurrency 1", str(jobs["verify"]))
         self.assertIn("--profile containerd-cluster --concurrency 1", str(jobs["verify"]))

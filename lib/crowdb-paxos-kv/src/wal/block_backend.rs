@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -37,6 +37,7 @@ struct BlockDeviceControllerInner {
     full: AtomicBool,
     io_error: AtomicBool,
     sync_error: AtomicBool,
+    segment_sync_failures: AtomicU32,
     corrupt_requests: Mutex<Vec<(PathBuf, u64)>>,
 }
 
@@ -54,6 +55,30 @@ impl BlockDeviceController {
     /// but cannot persist them, exercising the flush worker's error path (W3).
     pub fn inject_sync_error(&self, on: bool) {
         self.inner.sync_error.store(on, Ordering::Release);
+    }
+
+    /// Fail the next `count` durable flushes of segment files, and no other
+    /// file's: a transient failure, where [`Self::inject_sync_error`] lasts.
+    pub fn fail_segment_syncs(&self, count: u32) {
+        self.inner.segment_sync_failures.store(count, Ordering::Release);
+    }
+
+    fn check_segment_sync(&self, path: &Path) -> io::Result<()> {
+        let segment = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("seg-"));
+        let failures = &self.inner.segment_sync_failures;
+        if segment
+            && failures
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| left.checked_sub(1))
+                .is_ok()
+        {
+            return Err(io::Error::other(
+                "BlockDevice: injected transient durable-flush failure",
+            ));
+        }
+        Ok(())
     }
 
     fn check_sync(&self) -> io::Result<()> {
@@ -122,6 +147,15 @@ pub struct BlockDevice {
     rmw_count: Arc<AtomicU64>,
     #[cfg(feature = "test-util")]
     io_gate: Arc<std::sync::OnceLock<TestIoGate>>,
+    #[cfg(feature = "test-util")]
+    short_io: Arc<std::sync::OnceLock<TestShortIo>>,
+}
+
+#[cfg(feature = "test-util")]
+struct TestShortIo {
+    write: bool,
+    bytes: usize,
+    armed: AtomicBool,
 }
 
 #[cfg(feature = "test-util")]
@@ -163,6 +197,34 @@ impl BlockDevice {
             rmw_count: Arc::new(AtomicU64::new(0)),
             #[cfg(feature = "test-util")]
             io_gate: Arc::new(std::sync::OnceLock::new()),
+            #[cfg(feature = "test-util")]
+            short_io: Arc::new(std::sync::OnceLock::new()),
+        }
+    }
+
+    /// Limit one physical write or RMW read to a prefix of the real buffer.
+    ///
+    /// # Panics
+    /// Panics if a fault was already installed on this device.
+    #[cfg(feature = "test-util")]
+    pub fn shorten_next_io_for_tests(&self, write: bool, bytes: usize) {
+        assert!(self
+            .short_io
+            .set(TestShortIo {
+                write,
+                bytes,
+                armed: AtomicBool::new(true),
+            })
+            .is_ok());
+    }
+
+    #[cfg(feature = "test-util")]
+    fn submitted_len(&self, write: bool, len: usize) -> usize {
+        match self.short_io.get() {
+            Some(fault) if fault.write == write && fault.armed.swap(false, Ordering::AcqRel) => {
+                len.min(fault.bytes)
+            }
+            _ => len,
         }
     }
 
@@ -263,8 +325,8 @@ impl BlockDevice {
         blocking_io(|| {
             let mut entries = Vec::new();
             let rd = std::fs::read_dir(layout_path)?;
-            for entry in rd.flatten() {
-                entries.push(entry.path());
+            for entry in rd {
+                entries.push(entry?.path());
             }
             Ok(entries)
         })
@@ -296,7 +358,7 @@ impl BlockSegment {
     pub(super) fn write_at(&self, data: &[u8], offset: u64) -> io::Result<usize> {
         #[cfg(feature = "test-util")]
         self.device.pause_io_for_tests(false);
-        self.write_bytes_to_file(&self.file, data, offset)?;
+        self.write_bytes_to_file(data, offset)?;
         self.device.write_count.fetch_add(1, Ordering::AcqRel);
         Ok(data.len())
     }
@@ -307,18 +369,36 @@ impl BlockSegment {
         let total_len: usize = bufs.iter().map(|b| b.len()).sum();
         let mut cur_offset = offset;
         for buf in bufs {
-            self.write_bytes_to_file(&self.file, buf, cur_offset)?;
+            self.write_bytes_to_file(buf, cur_offset)?;
             cur_offset += buf.len() as u64;
         }
         self.device.write_count.fetch_add(1, Ordering::AcqRel);
         Ok(total_len)
     }
 
-    fn write_bytes_to_file(&self, file: &std::fs::File, data: &[u8], offset: u64) -> io::Result<()> {
+    fn write_full_at(&self, data: &[u8], offset: u64) -> io::Result<()> {
+        let submitted = data;
+        #[cfg(feature = "test-util")]
+        let submitted = &submitted[..self.device.submitted_len(true, submitted.len())];
+        let written = self.file.write_at(submitted, offset)?;
+        if written != data.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                format!(
+                    "short block write at {offset}: wrote {written} of {} bytes",
+                    data.len()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn write_bytes_to_file(&self, data: &[u8], offset: u64) -> io::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
         match self.device.alignment {
-            WalBlockAlignment::Unaligned => {
-                file.write_at(data, offset)?;
-            }
+            WalBlockAlignment::Unaligned => self.write_full_at(data, offset),
             WalBlockAlignment::Aligned { io_unit_bytes } => {
                 let plan = self.device.alignment.plan_write(offset, data.len());
                 let aligned_off = plan.aligned_offset;
@@ -330,19 +410,33 @@ impl BlockSegment {
                 }
                 let buf = &mut raw[start..start + aligned_len];
                 if plan.requires_read_modify_write {
-                    match file.read_at(buf, aligned_off) {
-                        Ok(_) => {}
-                        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {}
-                        Err(e) => return Err(e),
+                    let read_len = buf.len();
+                    #[cfg(feature = "test-util")]
+                    let read_len = self.device.submitted_len(false, read_len);
+                    let read = self.file.read_at(&mut buf[..read_len], aligned_off)?;
+                    if read < aligned_len {
+                        // A growing segment file has implicit zeroes beyond EOF. All
+                        // existing bytes, including the suffix after the write, must survive.
+                        let metadata = self.file.metadata()?;
+                        if !metadata.is_file()
+                            || (read as u64)
+                                < metadata.len().saturating_sub(aligned_off).min(aligned_len as u64)
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                format!(
+                                    "short block read at {aligned_off}: read {read} of {aligned_len} bytes"
+                                ),
+                            ));
+                        }
                     }
                     self.device.rmw_count.fetch_add(1, Ordering::AcqRel);
                 }
                 let payload_off = plan.payload_offset_within_aligned;
                 buf[payload_off..payload_off + data.len()].copy_from_slice(data);
-                file.write_at(buf, aligned_off)?;
+                self.write_full_at(buf, aligned_off)
             }
         }
-        Ok(())
     }
 
     pub(super) fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
@@ -458,15 +552,14 @@ impl MemBlockDevice {
         let end = usize::try_from(segment_size)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         Ok(Self {
-            segment_capacity: self.capacity_with_footer(end)?,
+            segment_capacity: self.aligned_capacity(end)?,
             ..self.clone()
         })
     }
 
-    fn capacity_with_footer(&self, end: usize) -> io::Result<usize> {
+    fn aligned_capacity(&self, end: usize) -> io::Result<usize> {
         let unit = self.alignment.io_unit_bytes().unwrap_or(1);
-        end.checked_add(super::segment::MAX_FOOTER_LEN)
-            .and_then(|sealed_end| sealed_end.checked_next_multiple_of(unit))
+        end.checked_next_multiple_of(unit)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "MemBlock segment capacity overflow"))
     }
 
@@ -604,6 +697,42 @@ impl MemBlockDevice {
         Ok(())
     }
 
+    /// Move every segment and layout under `from` to the same place under `to`.
+    pub(super) fn rename_prefix(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.controller.check_io()?;
+        let mut segments = self.segments.lock();
+        let mut layouts = self.layouts.lock();
+        let moved = |path: &PathBuf| path.strip_prefix(from).ok().map(|rest| to.join(rest));
+        let segment_keys: Vec<PathBuf> = segments
+            .keys()
+            .filter(|path| path.starts_with(from))
+            .cloned()
+            .collect();
+        let layout_keys: Vec<PathBuf> = layouts
+            .iter()
+            .filter(|path| path.starts_with(from))
+            .cloned()
+            .collect();
+        if segment_keys.is_empty() && layout_keys.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("MemBlockDevice rename_prefix: not found: {}", from.display()),
+            ));
+        }
+        for key in segment_keys {
+            if let (Some(data), Some(target)) = (segments.remove(&key), moved(&key)) {
+                segments.insert(target, data);
+            }
+        }
+        for key in layout_keys {
+            layouts.remove(&key);
+            if let Some(target) = moved(&key) {
+                layouts.insert(target);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn list_layout(&self, layout_path: &Path) -> io::Result<Vec<PathBuf>> {
         self.controller.check_io()?;
         let segments = self.segments.lock();
@@ -660,19 +789,14 @@ pub(crate) struct MemBlockSegment {
 
 impl MemBlockSegment {
     pub(super) fn write_at(&self, data: &[u8], offset: u64) -> io::Result<usize> {
-        self.write_slices(&[std::io::IoSlice::new(data)], offset, false)
+        self.write_slices(&[std::io::IoSlice::new(data)], offset)
     }
 
     pub(super) fn write_vectored_at(&self, bufs: &[std::io::IoSlice<'_>], offset: u64) -> io::Result<usize> {
-        self.write_slices(bufs, offset, self.device.segment_capacity != 0)
+        self.write_slices(bufs, offset)
     }
 
-    fn write_slices(
-        &self,
-        bufs: &[std::io::IoSlice<'_>],
-        offset: u64,
-        reserve_footer: bool,
-    ) -> io::Result<usize> {
+    fn write_slices(&self, bufs: &[std::io::IoSlice<'_>], offset: u64) -> io::Result<usize> {
         self.device.controller.check_write()?;
         let total_len = bufs.iter().map(|buf| buf.len()).sum();
         if !bufs.is_empty() {
@@ -685,12 +809,7 @@ impl MemBlockSegment {
                 .get_mut(&self.segment_path)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "MemBlockSegment: segment removed"))?;
             let capacity = segment_data.capacity();
-            let required = if reserve_footer && end > capacity.saturating_sub(super::segment::MAX_FOOTER_LEN)
-            {
-                self.device.capacity_with_footer(start + total_len)?
-            } else {
-                end
-            };
+            let required = end;
             if required > capacity {
                 let reserved = if self.device.segment_capacity == 0 {
                     segment_data.try_reserve(required - segment_data.len())
@@ -752,6 +871,7 @@ impl MemBlockSegment {
     }
 
     pub(super) fn fdatasync(&self) -> io::Result<()> {
+        self.device.controller.check_segment_sync(&self.segment_path)?;
         self.device.controller.check_sync()?;
         self.device.controller.check_write()?;
         self.device.fdatasync_count.fetch_add(1, Ordering::AcqRel);

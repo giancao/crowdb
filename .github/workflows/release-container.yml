@@ -26,7 +26,7 @@ jobs:
         submodules: true
     - uses: prefix-dev/setup-pixi@v0.8.1
       with:
-        pixi-version: v0.77.0
+        pixi-version: v0.84.2
     - name: Free disk space
       run: |
         pixi run sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache
@@ -66,7 +66,7 @@ jobs:
         submodules: true
     - uses: prefix-dev/setup-pixi@v0.8.1
       with:
-        pixi-version: v0.77.0
+        pixi-version: v0.84.2
     - name: Validate release source
       id: source
       run: |
@@ -132,7 +132,7 @@ jobs:
         submodules: true
     - uses: prefix-dev/setup-pixi@v0.8.1
       with:
-        pixi-version: v0.77.0
+        pixi-version: v0.84.2
     - uses: ./.github/actions/restore-compiled
       with:
         artifact: ${{ needs.BuildClients.outputs.artifact }}
@@ -150,7 +150,7 @@ jobs:
         pixi run install-deps
         pixi run bash -c 'cd e2e-test/clients/console-ui && npm ci --ignore-scripts'
         pixi run clean --runtime-only
-        pixi run --skip-deps test-single-node-container
+        pixi run --skip-deps test-oci-image-acceptance
         pixi run test-container-e2e --profile bridge-admission --concurrency 1 --node-cpus 1 --cpus 4 --memory-mib 6144
         pixi run sudo --preserve-env=CROWDB_E2E_PRINT_SERVICE_ERRORS,CROWDB_COMPILED_TESTS "$(command -v pixi)" run --as-is test-container-e2e --profile host --concurrency 1 --cpus 4 --memory-mib 4096
         pixi install --locked --manifest-path container/oci-image/pixi.toml -e runtime
@@ -188,7 +188,7 @@ jobs:
         submodules: true
     - uses: prefix-dev/setup-pixi@v0.8.1
       with:
-        pixi-version: v0.77.0
+        pixi-version: v0.84.2
     - uses: ./.github/actions/restore-compiled
       with:
         artifact: ${{ needs.BuildClients.outputs.artifact }}
@@ -236,7 +236,7 @@ jobs:
         submodules: true
     - uses: prefix-dev/setup-pixi@v0.8.1
       with:
-        pixi-version: v0.77.0
+        pixi-version: v0.84.2
     - uses: ./.github/actions/restore-compiled
       with:
         artifact: ${{ needs.BuildClients.outputs.artifact }}
@@ -279,7 +279,7 @@ jobs:
         fetch-depth: 0
     - uses: prefix-dev/setup-pixi@v0.8.1
       with:
-        pixi-version: v0.77.0
+        pixi-version: v0.84.2
     - uses: actions/download-artifact@v4
       with:
         name: ${{ needs.construct.outputs.artifact }}

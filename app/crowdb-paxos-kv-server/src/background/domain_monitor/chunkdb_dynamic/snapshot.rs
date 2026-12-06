@@ -4,18 +4,27 @@
 use super::decode;
 use crate::group0_control_plane::Group0ControlPlane;
 use bytes::Bytes;
-use crowdb_protocol::chunk_slot::{
-    ChunkSlot, ChunkSlotAuthority, ChunkSlotBinding, ChunkSlotMap, ChunkSlotMapHead, ChunkStorageGroup,
+use crowdb_protocol::chunk_hash_slot::{
+    ChunkHashSlot, ChunkHashSlotAuthority, ChunkHashSlotBinding, ChunkHashSlotMap, ChunkHashSlotMapHead,
+    ChunkStorageGroup,
 };
 use crowdb_protocol::key::{
-    ChunkServiceAuthorityKey, ChunkServiceSlotsKey, ChunkSlotMapHeadKey, ChunkStorageSlotsKey, TextKey,
+    ChunkHashSlotMapHeadKey, ChunkServiceAuthorityKey, ChunkServiceHashSlotsKey, ChunkStorageHashSlotsKey,
+    TextKey,
 };
 use std::collections::HashMap;
 
 pub(super) async fn load_maps(
     control: &Group0ControlPlane,
-) -> Result<(u64, ChunkSlotMap<u64>, ChunkSlotMap<ChunkSlotAuthority>), String> {
-    let path = ChunkSlotMapHeadKey::Service.to_path();
+) -> Result<
+    (
+        u64,
+        ChunkHashSlotMap<u64>,
+        ChunkHashSlotMap<ChunkHashSlotAuthority>,
+    ),
+    String,
+> {
+    let path = ChunkHashSlotMapHeadKey::Service.to_path();
     let before = control
         .get(path.as_bytes())
         .await
@@ -33,11 +42,11 @@ pub(super) async fn load_maps(
         if key.starts_with("/chunkdb/range_") {
             return Err("legacy range layout is unsupported".into());
         }
-        if key.starts_with("/chunkdb/slot_head/") {
-            heads.insert(key.to_owned(), decode::<ChunkSlotMapHead>(&record.value)?);
-        } else if key.starts_with(&ChunkServiceSlotsKey::prefix_all()) {
-            let binding: ChunkSlotBinding<u64> = decode(&record.value)?;
-            if (ChunkServiceSlotsKey {
+        if key.starts_with("/chunkdb/hash_slot_head/") {
+            heads.insert(key.to_owned(), decode::<ChunkHashSlotMapHead>(&record.value)?);
+        } else if key.starts_with(&ChunkServiceHashSlotsKey::prefix_all()) {
+            let binding: ChunkHashSlotBinding<u64> = decode(&record.value)?;
+            if (ChunkServiceHashSlotsKey {
                 instance_id: binding.owner,
             })
             .to_path()
@@ -47,7 +56,7 @@ pub(super) async fn load_maps(
             }
             service.push(binding);
         } else if key.starts_with(&ChunkServiceAuthorityKey::prefix_all()) {
-            let binding: ChunkSlotBinding<ChunkSlotAuthority> = decode(&record.value)?;
+            let binding: ChunkHashSlotBinding<ChunkHashSlotAuthority> = decode(&record.value)?;
             if (ChunkServiceAuthorityKey {
                 authority: binding.owner,
             })
@@ -57,9 +66,9 @@ pub(super) async fn load_maps(
                 return Err("authority key mismatch".into());
             }
             authority.push(binding);
-        } else if key.starts_with(&ChunkStorageSlotsKey::prefix_all()) {
-            let binding: ChunkSlotBinding<ChunkStorageGroup> = decode(&record.value)?;
-            if (ChunkStorageSlotsKey {
+        } else if key.starts_with(&ChunkStorageHashSlotsKey::prefix_all()) {
+            let binding: ChunkHashSlotBinding<ChunkStorageGroup> = decode(&record.value)?;
+            if (ChunkStorageHashSlotsKey {
                 store_id: binding.owner.store_id,
                 group_id: binding.owner.group_id,
             })
@@ -71,19 +80,21 @@ pub(super) async fn load_maps(
             storage.push(binding);
         }
     }
-    let head = |kind: ChunkSlotMapHeadKey| {
+    let head = |kind: ChunkHashSlotMapHeadKey| {
         heads
             .get(&kind.to_path())
             .cloned()
-            .ok_or_else(|| "slot head missing".to_owned())
+            .ok_or_else(|| "hash slot head missing".to_owned())
     };
-    let service =
-        ChunkSlotMap::new(head(ChunkSlotMapHeadKey::Service)?, service).map_err(|error| error.to_string())?;
-    let authority = ChunkSlotMap::new(head(ChunkSlotMapHeadKey::Authority)?, authority)
+    let service = ChunkHashSlotMap::new(head(ChunkHashSlotMapHeadKey::Service)?, service)
         .map_err(|error| error.to_string())?;
-    ChunkSlotMap::new(head(ChunkSlotMapHeadKey::Storage)?, storage).map_err(|error| error.to_string())?;
+    let authority = ChunkHashSlotMap::new(head(ChunkHashSlotMapHeadKey::Authority)?, authority)
+        .map_err(|error| error.to_string())?;
+    ChunkHashSlotMap::new(head(ChunkHashSlotMapHeadKey::Storage)?, storage)
+        .map_err(|error| error.to_string())?;
     if service.head().generation != authority.head().generation
-        || ChunkSlot::all().any(|slot| service.owner(slot) != authority.owner(slot).instance_id())
+        || ChunkHashSlot::all()
+            .any(|hash_slot| service.owner(hash_slot) != authority.owner(hash_slot).instance_id())
     {
         return Err("service and authority maps disagree".into());
     }

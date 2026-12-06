@@ -43,10 +43,10 @@ pub(crate) async fn native_browser_with_chunks(chunks: Value) -> Value {
 }
 
 pub(crate) async fn native_transition() -> Value {
-    // Original production-policy browser budget plus host dependency preparation.
+    // The browser budget of the one case plus host dependency preparation.
     request_with_timeout(
         json!({"action":"run-native-browser"}),
-        Duration::from_secs(12 * 60 + 125),
+        Duration::from_secs(180 + 125),
     )
     .await
 }

@@ -279,6 +279,11 @@ pub trait KVEngine: Send + Sync {
         None
     }
 
+    /// Whether this Tree has old sparse Chunk strips ready for a persistent flush.
+    fn page_relocation_due(&self) -> bool {
+        false
+    }
+
     /// Whether local pages currently need reloadable backing.
     fn writeback_pending(&self) -> bool {
         false
@@ -318,6 +323,15 @@ pub trait KVEngine: Send + Sync {
         0
     }
 
+    /// Lowest slot from which a reopened engine may need the WAL replayed:
+    /// the lowest coverage among the persistent roots it retains. Manual recovery
+    /// may select a retained root, so WAL reclamation stays at or
+    /// below this slot. `None` when the engine retains no root other than its
+    /// durable snapshot.
+    fn oldest_retained_coverage(&self) -> Option<u64> {
+        None
+    }
+
     /// Persist a durable snapshot now. Callers MUST call [`Self::flush`]
     /// first so the in-memory write buffer (L0) is drained into the
     /// durable tree (L1) — this method does NOT flush internally (O7:
@@ -351,7 +365,7 @@ pub trait KVEngine: Send + Sync {
 
     /// Cadence-driven block compaction (R129). Selects sparse source blocks,
     /// relocates their live extents through a snapshot, and deletes blocks
-    /// unreachable from any retained anchor. Non-block stores and disabled
+    /// unreachable from any retained root. Non-block stores and disabled
     /// configurations return a no-op result. Default is a no-op.
     ///
     /// # Errors

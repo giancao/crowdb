@@ -197,11 +197,11 @@ def digest(path):
 
 def initialize(args):
     root = Path.cwd()
-    binaries = [args.binary, os.environ["CROWDB_REGRESSION_FIXTURE_BIN"],
-                *(root / "target/release" / name for name in
-                  ("crowdb-cli", "crowdb-paxos-kv-server", "crowdb-diskdb", "crowdb-chunkdb")),
-                root / "app/crowdb-diskio/build/crowdb-diskio"]
+    binaries = [args.binary, os.environ["CROWDB_REGRESSION_FIXTURE_BIN"], root / "target/release/crowdb-cli"]
+    image = os.environ["CROWDB_REGRESSION_IMAGE"]
     value = dict(commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+                 service_image=dict(name=image, id=subprocess.check_output(
+                     ["docker", "image", "inspect", "--format", "{{.Id}}", image], text=True).strip()),
                  dirty_paths=subprocess.check_output(["git", "status", "--short"], text=True).splitlines(),
                  binaries={str(Path(p).resolve()): digest(p) for p in binaries},
                  cpus=args.cpus or "default", inherited_cpus=sorted(os.sched_getaffinity(0)),
@@ -435,8 +435,7 @@ trap cleanup EXIT
 # Finish every build before starting fixtures or measurements. Invoke the
 # identified executable directly, so a case cannot trigger a Cargo rebuild.
 if [ "$SKIP_BUILD" -eq 0 ]; then
-    pixi run build
-    pixi run cargo build --release -p crowdb-cli -p crowdb-paxos-kv-server -p crowdb-diskdb -p crowdb-chunkdb
+    pixi run cargo build --release -p crowdb-cli
     if [ -z "$BENCH_BIN" ]; then
         pixi run cargo bench -p crowdb-chunk-stream --bench production_bounds --no-run \
             --message-format=json >"$LOG_ROOT/build.jsonl"

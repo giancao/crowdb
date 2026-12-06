@@ -22,12 +22,15 @@ void await(std::atomic<bool> &flag) noexcept
     flag.wait(false, std::memory_order_acquire);
 }
 
-TEST(AllocationAccountInterleaving, ActiveAccountAccessRejectsTransferWithoutSealing)
+TEST(AllocationAccountInterleaving, TransferWaitsForAnAccessThatEnteredBeforeIt)
 {
     TestAccounts test;
     ASSERT_TRUE(test.budget->claim(59));
     std::atomic<bool> entered{false};
     std::atomic<bool> resume{false};
+    std::atomic<bool> waiting{false};
+    std::atomic<bool> completed{false};
+    Status            result;
     std::thread       writer([&] {
         AllocationAccountTestAccess::release_for_tests(*test.budget, 59, [&](Step, size_t) noexcept {
             publish(entered);
@@ -35,18 +38,52 @@ TEST(AllocationAccountInterleaving, ActiveAccountAccessRejectsTransferWithoutSea
         });
     });
     await(entered);
-    const auto status = test.budget->rebind(test.next);
-    EXPECT_EQ(status.code(), Code::kUnavailable);
+    std::thread transfer([&] {
+        result =
+            AllocationAccountTestAccess::rebind_for_tests(*test.budget, test.next, [&](Step step, size_t) noexcept {
+                if (step == Step::kWaitForEntered) {
+                    publish(waiting);
+                }
+            });
+        publish(completed);
+    });
+    await(waiting);
+    EXPECT_FALSE(completed.load(std::memory_order_acquire));
+    // Nothing moves while the release is inside, and the closed account admits no growth.
     EXPECT_EQ(test.next->snapshot().allocated[kRouting], 0U);
     EXPECT_EQ(test.old->snapshot().allocated[kRouting], test.base + 59);
-    const bool accepted = test.budget->claim(1);
-    EXPECT_TRUE(accepted);
-    if (accepted) {
-        test.budget->release(1);
-    }
+    EXPECT_FALSE(test.budget->claim(1));
     publish(resume);
     writer.join();
-    ASSERT_TRUE(test.budget->rebind(test.next).ok());
+    transfer.join();
+    ASSERT_TRUE(result.ok()) << result.to_string();
+    // The release finished on the old account before the transfer took the rest.
+    EXPECT_EQ(test.old->snapshot().allocated[kRouting], 0U);
+    EXPECT_TRUE(test.budget->claim(1));
+    test.budget->release(1);
+    test.expect_only_control(test.next);
+    test.finish();
+}
+
+TEST(AllocationAccountInterleaving, ASecondTransferIsRefusedWhileOneIsInProgress)
+{
+    TestAccounts test;
+    ASSERT_TRUE(test.budget->claim(67));
+    Status     second;
+    bool       tried = false;
+    const auto first =
+        AllocationAccountTestAccess::rebind_for_tests(*test.budget, test.next, [&](Step step, size_t) noexcept {
+            if (!tried && step == Step::kClosed) {
+                tried  = true;
+                second = test.budget->rebind(test.old);
+            }
+        });
+    ASSERT_TRUE(first.ok()) << first.to_string();
+    EXPECT_TRUE(tried);
+    EXPECT_EQ(second.code(), Code::kUnavailable);
+    EXPECT_EQ(test.next->snapshot().allocated[kRouting], test.base + 67);
+    EXPECT_EQ(test.old->snapshot().allocated[kRouting], 0U);
+    test.budget->release(67);
     test.expect_only_control(test.next);
     test.finish();
 }

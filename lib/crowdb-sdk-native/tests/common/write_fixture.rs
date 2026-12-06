@@ -33,7 +33,10 @@ pub async fn fixture_with_metadata(
     let backend = TestWriteStorage::new();
     let runtime = backend.runtime(metadata);
     let mut config = S3ClientConfig::from(TenantId::new(b"tenant".to_vec()).unwrap());
-    let mut policy = S3WritePolicy::basic(0);
+    let mut policy = S3WritePolicy {
+        threshold_ratio: f64::EPSILON,
+        ..S3WritePolicy::default()
+    };
     let large = Arc::make_mut(&mut policy.large_write.client);
     large.large_mirror_copies = Some(1);
     large.max_chunk_size = 2 << 20;

@@ -15,7 +15,7 @@ use crowdb_common::ec::{EcScheme, IncrementalParity};
 use crowdb_protocol::chunk_task::{
     ChunkTaskState, ChunkTaskValue, CHUNK_TASK_SCHEMA_VERSION, TASK_KIND_MIRROR_TO_EC,
 };
-use crowdb_protocol::chunkdb::rpc::{Chunk, ChunkState, ChunkStrip, EcState, Strip};
+use crowdb_protocol::chunkdb::rpc::{Chunk, ChunkState, ChunkStrip, ChunkType, EcState, Strip};
 use crowdb_protocol::common::ChunkId;
 use serde::{Deserialize, Serialize};
 
@@ -177,7 +177,8 @@ impl MirrorToEcTaskHandler {
         )
         .is_err()
         {
-            if let Some(start_index) = locate_source(&chunk, &payload.old_strips) {
+            if let Some((start_index, source)) = locate_source(&chunk, &payload.old_strips) {
+                payload.old_strips.clone_from_slice(source);
                 payload.expected_modify_ts = chunk.modify_ts;
                 payload.start_index = start_index;
                 current = self.checkpoint(&current, &payload).await?;
@@ -452,7 +453,10 @@ fn installed(chunk: &Chunk, payload: &MirrorToEcTaskV1) -> bool {
         chunk.strips.iter().any(|strip| {
             strip.chunk_offset == replacement.chunk_offset
                 && strip.strip_sequence == replacement.strip_sequence
-                && strip == replacement
+                && crowdb_protocol::chunk_bitmap::same_layout(
+                    std::slice::from_ref(strip),
+                    std::slice::from_ref(replacement),
+                )
         })
     })
 }
@@ -864,23 +868,7 @@ impl ConversionCoordinator {
                 .await?
                 .is_none()
             {
-                let operation_id = conversion_operation_id(chunk_id, task_id);
-                let payload = MirrorToEcTaskV1 {
-                    chunk_id,
-                    expected_modify_ts: chunk.modify_ts,
-                    start_index: u32::try_from(start).unwrap_or(u32::MAX),
-                    old_strips: old.to_vec(),
-                    data_num,
-                    code_num,
-                    replacement_strip: None,
-                    phase: MirrorToEcPhase::Discovered,
-                };
-                let mut task = make_client_task(task_id, operation_id, &payload, 0, 1, now_ms)?;
-                task.state = ChunkTaskState::Pending;
-                task.attempt = 0;
-                task.claim_generation = 0;
-                task.claim_deadline_ms = 0;
-                task.priority = 128;
+                let task = pending_conversion(chunk, start, old, data_num, code_num, now_ms)?;
                 self.tasks.write_transition(None, &task).await?;
                 accepted = accepted.saturating_add(1);
             }
@@ -893,6 +881,36 @@ impl ConversionCoordinator {
         }
         Ok(accepted)
     }
+}
+
+pub(crate) fn pending_conversion(
+    chunk: &Chunk,
+    start: usize,
+    old: &[ChunkStrip],
+    data_num: u32,
+    code_num: u32,
+    now_ms: u64,
+) -> Result<ChunkTaskValue, ConversionError> {
+    let chunk_id = chunk.id.ok_or(ConversionError::Conflict)?;
+    let task_id = conversion_task_id(old, data_num, code_num)?;
+    let operation_id = conversion_operation_id(chunk_id, task_id);
+    let payload = MirrorToEcTaskV1 {
+        chunk_id,
+        expected_modify_ts: chunk.modify_ts,
+        start_index: u32::try_from(start).unwrap_or(u32::MAX),
+        old_strips: old.to_vec(),
+        data_num,
+        code_num,
+        replacement_strip: None,
+        phase: MirrorToEcPhase::Discovered,
+    };
+    let mut task = make_client_task(task_id, operation_id, &payload, 0, 1, now_ms)?;
+    task.state = ChunkTaskState::Pending;
+    task.attempt = 0;
+    task.claim_generation = 0;
+    task.claim_deadline_ms = 0;
+    task.priority = 128;
+    Ok(task)
 }
 
 fn make_client_task(
@@ -941,7 +959,7 @@ fn validate_source(
 ) -> Result<(), ConversionError> {
     let start = usize::try_from(start_index).unwrap_or(usize::MAX);
     let end = start.saturating_add(old_strips.len());
-    if !convertible_chunk_state(chunk.state)
+    if !convertible_chunk(chunk)
         || old_strips.is_empty()
         || chunk.modify_ts != expected_modify_ts
         || chunk.strips.get(start..end) != Some(old_strips)
@@ -968,7 +986,7 @@ fn candidate_group(
     min_age_ms: u64,
     now_ms: u64,
 ) -> bool {
-    if !convertible_chunk_state(chunk.state) {
+    if !convertible_chunk(chunk) {
         return false;
     }
     let Some(first) = strips.first() else {
@@ -988,6 +1006,15 @@ fn candidate_group(
         || chunk
             .closed_strip_sequence
             .is_some_and(|sequence| strips.iter().all(|strip| strip.strip_sequence <= sequence));
+    // Shared writers leave the incomplete group mirrored. Dedicated chunks can
+    // encode a sealed partial last shard using the exact length.
+    if chunk.state == ChunkState::Sealed as i32
+        && ChunkType::try_from(chunk.chunk_type).is_ok_and(ChunkType::is_shared_object)
+        && chunk.acknowledged_cursor != 0
+        && u64::from(expected_offset) * 1024 > chunk.acknowledged_cursor
+    {
+        return false;
+    }
     let old_enough = !enforce_age
         || strips
             .iter()
@@ -995,22 +1022,38 @@ fn candidate_group(
     geometry_matches && closed && old_enough
 }
 
-fn convertible_chunk_state(state: i32) -> bool {
-    state == ChunkState::Active as i32 || state == ChunkState::Sealed as i32
+/// Tree chunks are read through a Mirror-only transport, so every conversion
+/// entry skips them until Tree reads support EC.
+fn convertible_chunk(chunk: &Chunk) -> bool {
+    (chunk.state == ChunkState::Active as i32 || chunk.state == ChunkState::Sealed as i32)
+        && !matches!(
+            ChunkType::try_from(chunk.chunk_type),
+            Ok(ChunkType::BtreePage | ChunkType::PageIndex)
+        )
 }
 
-fn locate_source(chunk: &Chunk, old_strips: &[ChunkStrip]) -> Option<u32> {
-    if old_strips.is_empty() {
-        return None;
-    }
+fn locate_source<'a>(chunk: &'a Chunk, old_strips: &[ChunkStrip]) -> Option<(u32, &'a [ChunkStrip])> {
+    let first = old_strips.first()?;
     let start = chunk
         .strips
-        .windows(old_strips.len())
-        .position(|candidate| candidate == old_strips)?;
-    let start_index = u32::try_from(start).ok()?;
-    validate_source(chunk, chunk.modify_ts, start_index, old_strips)
-        .is_ok()
-        .then_some(start_index)
+        .iter()
+        .position(|strip| strip.strip_sequence == first.strip_sequence)?;
+    let source = chunk.strips.get(start..start.checked_add(old_strips.len())?)?;
+    // A delayed claim can observe cleared bits or a repaired mirror. Re-read
+    // the current members of each immutable logical strip and fence publication
+    // against this exact snapshot. A removed range or a new layout is terminal.
+    if !source.iter().zip(old_strips).all(|(current, old)| {
+        current.strip_sequence == old.strip_sequence
+            && current.chunk_offset == old.chunk_offset
+            && current.capacity == old.capacity
+            && current.unit_kb == old.unit_kb
+            && current.create_ts_ms == old.create_ts_ms
+    }) {
+        return None;
+    }
+    let index = u32::try_from(start).ok()?;
+    validate_source(chunk, chunk.modify_ts, index, source).ok()?;
+    Some((index, source))
 }
 
 fn conversion_task_id(

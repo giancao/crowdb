@@ -13,7 +13,7 @@ use crowdb_access_iceberg::file::{
 };
 use crowdb_access_s3::native_buffer::NativeBodyReceiver;
 use crowdb_chunk_client::{FramedWriteBuffer, LargeWritePolicy};
-use crowdb_protocol::frame::{FrameMagic, MAX_FRAME_V2_PAYLOAD_BYTES};
+use crowdb_protocol::frame::{FrameType, MAX_FRAME_PAYLOAD_BYTES};
 use http_body_util::BodyExt;
 use hyper::body::{Body, Bytes, Incoming};
 use tokio::sync::mpsc;
@@ -28,12 +28,12 @@ use crate::upload_flow::{drive_transfer, write_buffers, OfferStatus, UploadBuffe
 // Sixteen complete frames occupy one 1-MiB physical mirror strip. A full
 // logical MiB would spill frame overhead into the next strip and serialize
 // otherwise independent writes in the non-native receive path.
-const TARGET_BUFFER_BYTES: usize = 16 * MAX_FRAME_V2_PAYLOAD_BYTES;
+const TARGET_BUFFER_BYTES: usize = 16 * MAX_FRAME_PAYLOAD_BYTES;
 
 struct WriteObject<'a> {
     body: UploadBody<Incoming>,
     object: object::ObjectWriter,
-    frame_magic: FrameMagic,
+    frame_magic: FrameType,
     held_buffers: usize,
     admission: &'a FileTransferAdmission,
     receiver: Option<&'a NativeBodyReceiver>,
@@ -81,35 +81,33 @@ pub(super) async fn upload(
     publication: Publication<'_>,
 ) -> Result<UploadedObject, FileS3ErrorCode> {
     let _permit = budget.acquire().map_err(|_| FileS3ErrorCode::SlowDown)?;
-    let small = declared_length
-        .and_then(|length| usize::try_from(length).ok())
-        .filter(|length| *length < small_threshold_exclusive);
+    let small = crowdb_chunk_client::config::shared_object_length(declared_length, small_threshold_exclusive);
     let native_small = small.is_some_and(|length| length > 0);
     let receiver =
         native_receiver.filter(|_| (small.is_none() || native_small) && body.native_handoff_eligible());
+    if let Some(receiver) = receiver {
+        receiver
+            .enable_owner_handoff_with_magic(if small.is_some() {
+                FrameType::IcebergTableShared
+            } else {
+                FrameType::IcebergTableDedicated
+            })
+            .map_err(|_| FileS3ErrorCode::InternalError)?;
+    }
     let writer = blocks
         .prepare_upload_writer(&location.to_string(), small, declared_length, large_write)
         .await
         .map_err(|_| FileS3ErrorCode::SlowDown)?
         .ok_or(FileS3ErrorCode::SlowDown)?;
-    if let Some(receiver) = receiver {
-        receiver
-            .enable_owner_handoff_with_magic(if small.is_some() {
-                FrameMagic::RepoSmallV2
-            } else {
-                FrameMagic::RepoLargeV2
-            })
-            .map_err(|_| FileS3ErrorCode::InternalError)?;
-    }
     body.defer_md5();
     let object = WriteObject {
         body,
         object: object::ObjectWriter::new(writer, small.is_some(), expected_sha256.is_some())
             .map_err(|()| FileS3ErrorCode::InternalError)?,
         frame_magic: if small.is_some() {
-            FrameMagic::RepoSmallV2
+            FrameType::IcebergTableShared
         } else {
-            FrameMagic::RepoLargeV2
+            FrameType::IcebergTableDedicated
         },
         held_buffers: large_write.client.large_held_buffers,
         admission,
@@ -183,10 +181,11 @@ impl WriteObject<'_> {
                 return Err(error);
             }
         };
+        let mut candidate = self.object.writer_mut().unpublished_locations(locations);
         let record = FileRecord::from_uploaded_locations(
             self.owner.file,
             self.location.clone(),
-            &locations,
+            candidate.locations(),
             length,
             etag,
         )
@@ -198,13 +197,14 @@ impl WriteObject<'_> {
                 return Err(error);
             }
         };
-        let published = self.publish(record).await;
+        let published = self.publish(record, &mut candidate).await;
+        candidate.discard().await;
         self.observation.complete(published.is_ok());
         published
     }
 
     async fn transfer(&mut self) -> Result<(u64, crate::upload_flow::WriteStats), FileS3ErrorCode> {
-        if self.frame_magic == FrameMagic::RepoSmallV2 {
+        if self.frame_magic == FrameType::IcebergTableShared {
             if let Some(receiver) = self.receiver {
                 let (writer, digest) = self.object.parts_mut();
                 return small_receive::receive(
@@ -264,14 +264,36 @@ impl WriteObject<'_> {
         Ok(etag)
     }
 
-    async fn publish(&mut self, record: FileRecord) -> Result<UploadedObject, FileS3ErrorCode> {
+    async fn publish(
+        &mut self,
+        record: FileRecord,
+        candidate: &mut crowdb_chunk_client::UnpublishedLocations,
+    ) -> Result<UploadedObject, FileS3ErrorCode> {
         let started = Instant::now();
         let published = match &self.publication {
-            Publication::Direct { repository, context } => repository
-                .publish(*context, &record)
-                .await
-                .map(UploadedObject::Direct)
-                .map_err(catalog_error),
+            Publication::Direct { repository, context } => {
+                match repository.publish_upload(*context, &record, candidate).await {
+                    Ok(winner) => {
+                        if winner.file != record.file {
+                            candidate.rejected();
+                        }
+                        Ok(UploadedObject::Direct(winner))
+                    }
+                    Err(error @ crowdb_access_iceberg::catalog::CatalogError::Store(_)) => {
+                        match repository.load(*context, &record.location).await {
+                            Ok(Some(winner)) if winner.file == record.file => {
+                                Ok(UploadedObject::Direct(winner))
+                            }
+                            // A missing record can race with an in-flight publication.
+                            _ => Err(catalog_error(error)),
+                        }
+                    }
+                    Err(error) => {
+                        candidate.rejected();
+                        Err(catalog_error(error))
+                    }
+                }
+            }
             Publication::Part {
                 repository,
                 session,
@@ -290,11 +312,26 @@ impl WriteObject<'_> {
                         content: record.content,
                     }),
                 };
-                repository
-                    .put_stream_part(session, &part, *now_ms)
+                match repository
+                    .put_stream_part_with_ownership(session, &part, *now_ms, Some(candidate))
                     .await
-                    .map_err(catalog_error)
-                    .and_then(|part| part.map(UploadedObject::Part).ok_or(FileS3ErrorCode::SlowDown))
+                {
+                    Ok(Some(saved)) => Ok(UploadedObject::Part(saved)),
+                    Ok(None) => {
+                        candidate.rejected();
+                        Err(FileS3ErrorCode::SlowDown)
+                    }
+                    Err(error @ crowdb_access_iceberg::catalog::CatalogError::Store(_)) => {
+                        match repository.part(session, *number).await {
+                            Ok(Some(saved)) if saved.owner == part.owner => Ok(UploadedObject::Part(saved)),
+                            _ => Err(catalog_error(error)),
+                        }
+                    }
+                    Err(error) => {
+                        candidate.rejected();
+                        Err(catalog_error(error))
+                    }
+                }
             }
         };
         self.metrics.publication(started.elapsed());
@@ -310,7 +347,7 @@ async fn receive_body<B: Body<Data = Bytes> + Unpin>(
     native_receiver: Option<&NativeBodyReceiver>,
     declared_length: Option<u64>,
     target_buffer: usize,
-    frame_magic: FrameMagic,
+    frame_magic: FrameType,
     flow: WriteFlow<'_>,
     observation: &mut UploadObservation,
 ) -> Result<u64, FileS3ErrorCode> {

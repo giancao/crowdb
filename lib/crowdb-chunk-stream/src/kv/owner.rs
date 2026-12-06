@@ -14,7 +14,7 @@ use crowdb_paxos_kv_client::{
 use crowdb_protocol::{
     chunk_stream::{StreamProcessLease, StreamPurpose, StreamWriterOwner},
     key::{StreamWriterOwnerKey, TextKey},
-    timing::{MAX_WRITE_CLOCK_SKEW_MS, MAX_WRITE_REQUEST_AGE_MS},
+    timing::{write_request_age_ms, MAX_WRITE_CLOCK_SKEW_MS},
 };
 use std::{
     sync::{
@@ -244,7 +244,7 @@ async fn exclude_previous(
         };
         let safe = expiry
             .saturating_add(MAX_WRITE_CLOCK_SKEW_MS)
-            .saturating_add(MAX_WRITE_REQUEST_AGE_MS);
+            .saturating_add(write_request_age_ms());
         if wall_ms() >= safe
             && client
                 .confirm_exclusion(owner.process, wall_ms())

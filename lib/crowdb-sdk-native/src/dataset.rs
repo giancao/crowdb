@@ -37,8 +37,9 @@ impl DatasetClient {
     /// Returns invalid identity/policy, closed runtime or writer group capacity.
     pub fn new(runtime: &ClientRuntime, identity: DatasetIdentity) -> Result<Self> {
         identity.key()?;
-        let mut policy = SmallWritePolicy::new(ChunkType::Dataset);
-        policy.object_limit = crowdb_access_dataset::MAX_UPLOAD_PART_BYTES;
+        let mut policy = SmallWritePolicy::new(ChunkType::DatasetShared);
+        policy.conversion_data_num = runtime.storage.policy.conversion_data_num;
+        policy.conversion_code_num = runtime.storage.policy.conversion_code_num;
         policy.max_batch_bytes = policy.object_limit;
         policy.max_pipelines = 8;
         policy.memory_budget = 128 * 1024 * 1024;
@@ -53,9 +54,38 @@ impl DatasetClient {
         identity: DatasetIdentity,
         policy: &SmallWritePolicy,
     ) -> Result<Self> {
+        let large = ChunkPayloadStorage::large_policy(
+            policy.conversion_data_num,
+            policy.conversion_code_num,
+            1024 * 1024,
+        );
+        Self::with_write_policies(
+            runtime,
+            identity,
+            policy,
+            large,
+            crowdb_chunk_client::config::DEFAULT_OBJECT_THRESHOLD_RATIO,
+        )
+    }
+
+    /// # Errors
+    /// Rejects inconsistent Shared and Dedicated pool settings or an unavailable runtime.
+    pub fn with_write_policies(
+        runtime: &ClientRuntime,
+        identity: DatasetIdentity,
+        policy: &SmallWritePolicy,
+        large: crowdb_chunk_client::LargeWritePolicy,
+        ratio: f64,
+    ) -> Result<Self> {
         identity.key()?;
-        if policy.chunk_type != ChunkType::Dataset
-            || policy.object_limit < crowdb_access_dataset::MAX_UPLOAD_PART_BYTES
+        large
+            .client
+            .validate()
+            .map_err(|e| crate::Error::Configuration(e.to_string()))?;
+        if large.client.chunk_type != ChunkType::DatasetDedicated
+            || !(ratio > 0.0 && ratio <= 1.0)
+            || policy.chunk_type != ChunkType::DatasetShared
+            || policy.object_limit < large.object_write_threshold(ratio).saturating_sub(1)
         {
             return Err(crate::Error::Configuration(
                 "Dataset writer must admit complete upload parts".into(),
@@ -65,7 +95,11 @@ impl DatasetClient {
         let store = Arc::new(ChunkKvDatasetStore::new(Arc::clone(&runtime.storage.metadata)));
         let uploads = Arc::new(DatasetUploads::new(
             store.clone(),
-            Arc::new(ChunkPayloadStorage::new((*runtime.storage.chunks).clone())),
+            Arc::new(ChunkPayloadStorage::with_policy(
+                (*runtime.storage.chunks).clone(),
+                large,
+                ratio,
+            )),
         ));
         let authority = Arc::new(DatasetAuthority::with_chunk_reader(
             store,

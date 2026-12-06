@@ -27,6 +27,7 @@ struct Calls {
     flush: AtomicU64,
     checkpoint: AtomicU64,
     compaction: AtomicU64,
+    relocation_due: std::sync::atomic::AtomicBool,
 }
 struct ScriptedMaintenance {
     calls: Arc<Calls>,
@@ -94,7 +95,12 @@ impl KVEngine for ScriptedMaintenance {
             deferred_pages: u64::from(call == 1),
         })))
     }
+    fn page_relocation_due(&self) -> bool {
+        self.calls.relocation_due.load(Ordering::Relaxed)
+    }
+
     fn persist_snapshot_async(&self) -> Option<KVFuture<Result<EngineCheckpointReport, String>>> {
+        self.calls.relocation_due.store(false, Ordering::Relaxed);
         self.calls.checkpoint.fetch_add(1, Ordering::Relaxed);
         Some(KVFuture::ready(Ok(EngineCheckpointReport {
             status: Err("post-commit rebase failed".to_owned()),
@@ -172,6 +178,11 @@ async fn host_counts_only_new_handoffs_and_retains_post_commit_durability() {
     assert_eq!(wal.snapshot_slot(), 2);
     group.run_maintenance_pass_for_tests().await;
     assert_eq!(calls.checkpoint.load(Ordering::Relaxed), 1);
+    calls.relocation_due.store(true, Ordering::Relaxed);
+    group.run_maintenance_pass_for_tests().await;
+    group.run_maintenance_pass_for_tests().await;
+    assert_eq!(calls.checkpoint.load(Ordering::Relaxed), 2);
+    assert_eq!(wal.snapshot_slot(), 2);
 }
 
 fn native_engine() -> CrowdbTreeEngine {

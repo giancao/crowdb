@@ -8,7 +8,8 @@ use crate::cluster::replica::{
     HeartbeatReply, HeartbeatRequestPayload, StepDownReply, StepDownRequestPayload, VoteReply,
     VoteRequestPayload,
 };
-use crate::paxos::PxTerm;
+use crate::paxos::roles::SlotIndex;
+use crate::paxos::{membership_epoch_floor, PxTerm};
 use crate::wal::record::WALRecord;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -32,8 +33,6 @@ impl PxLocalReplica {
             // next heartbeat / vote round establishes one.
             s.leader_id = None;
         });
-        self.role_atomic
-            .store(PxLocalReplicaRole::Follower.as_u8(), Ordering::Release);
         // Lease is no longer meaningful as a non-leader. Expire it so any
         // stale read fast-path attempt rejects.
         // Use Tokio's clock so paused-time election tests and production
@@ -42,14 +41,30 @@ impl PxLocalReplica {
         info!(current_term = new_term, role = "follower", "role transition");
     }
 
+    /// Enter membership epoch `epoch`: the term rises to the epoch's lowest
+    /// term and any tenure or candidacy ends. A leader elected in the epoch
+    /// then outranks every term used before it. The vote lockout stays: it
+    /// protects a lease granted before the install.
+    pub fn enter_membership_epoch(&self, epoch: u64) {
+        self.become_follower(membership_epoch_floor(epoch));
+    }
+
+    /// The term of a replica that starts in membership epoch `epoch` is at
+    /// least the epoch's lowest term. The floor is not journaled: it follows
+    /// from the persisted epoch.
+    pub fn restore_membership_epoch(&self, epoch: u64) {
+        let floor = membership_epoch_floor(epoch);
+        if floor > self.current_term() {
+            self.become_follower(floor);
+        }
+    }
+
     /// Transition to `PreCandidate`. Does not bump term (per Raft `PreVote`).
     #[tracing::instrument(level = "info", skip_all, fields(s = self.log_store_id.load(Ordering::Acquire), g = self.log_group_id.load(Ordering::Acquire), replica = self.id))]
     pub fn become_precandidate(&self) {
         self.with_election_state(|s| {
             s.role = PxLocalReplicaRole::PreCandidate;
         });
-        self.role_atomic
-            .store(PxLocalReplicaRole::PreCandidate.as_u8(), Ordering::Release);
         info!(
             current_term = self.current_term_snapshot(),
             role = "pre_candidate",
@@ -59,12 +74,25 @@ impl PxLocalReplica {
 
     /// Transition to `Candidate`. Bumps term to `new_term`, votes for self.
     ///
+    /// Refused, with nothing changed, unless `new_term` is above the current
+    /// term. The round that proposes `new_term` started earlier: since then
+    /// this replica may have voted in `new_term` or adopted a later term.
+    /// Refused as well for a replica that is not a voting member: it has no
+    /// vote to give itself and does not lead.
+    ///
     /// Caller is responsible for fanning out `RequestVote` to peers.
+    #[must_use]
     #[tracing::instrument(level = "info", skip_all, fields(s = self.log_store_id.load(Ordering::Acquire), g = self.log_group_id.load(Ordering::Acquire), replica = self.id, new_term))]
-    pub fn become_candidate(&self, new_term: PxTerm) {
+    pub fn become_candidate(&self, new_term: PxTerm) -> bool {
+        if !self.voting {
+            return false;
+        }
         let lease = Duration::from_millis(self.lease_duration_ms());
         let now = Instant::now();
-        self.with_election_state(|s| {
+        let entered = self.with_election_state(|s| {
+            if new_term <= s.current_term {
+                return false;
+            }
             s.current_term = new_term;
             s.voted_for = Some(self.id);
             s.role = PxLocalReplicaRole::Candidate;
@@ -74,14 +102,17 @@ impl PxLocalReplica {
             // grant PreVote/RequestVote to a challenger before it has
             // sent its first heartbeat round.
             s.vote_lockout_until = now + lease;
+            true
         });
-        self.role_atomic
-            .store(PxLocalReplicaRole::Candidate.as_u8(), Ordering::Release);
+        if !entered {
+            return false;
+        }
         // One election attempt initiated.
         if let Some(h) = self.election_handles.get() {
             h.elections.inc();
         }
         info!(current_term = new_term, role = "candidate", "role transition");
+        true
     }
 
     /// Transition to `Leader`. Initializes lease state as already-expired so
@@ -93,8 +124,28 @@ impl PxLocalReplica {
             s.role = PxLocalReplicaRole::Leader;
             s.leader_id = Some(self.id);
         });
-        self.role_atomic
-            .store(PxLocalReplicaRole::Leader.as_u8(), Ordering::Release);
+        self.publish_leader();
+    }
+
+    /// Transition the `Candidate` of `term` to `Leader`. Refused if this
+    /// replica is no longer that candidate: its votes were for `term` only.
+    #[must_use]
+    pub fn become_leader_in(&self, term: PxTerm) -> bool {
+        let won = self.with_election_state(|s| {
+            if s.role != PxLocalReplicaRole::Candidate || s.current_term != term {
+                return false;
+            }
+            s.role = PxLocalReplicaRole::Leader;
+            s.leader_id = Some(self.id);
+            true
+        });
+        if won {
+            self.publish_leader();
+        }
+        won
+    }
+
+    fn publish_leader(&self) {
         self.reset_lease_to(Instant::now());
         info!(
             current_term = self.current_term_snapshot(),
@@ -104,26 +155,34 @@ impl PxLocalReplica {
         );
     }
 
-    pub async fn persist_current_vote(&self) {
-        if let Some(wal) = &self.wal {
-            let term = self.current_term_snapshot();
-            let voted_for = self.voted_for().unwrap_or(self.id);
-            let record = WALRecord::from_vote_granted(wal.group_id(), term, voted_for);
-            if let Err(e) = wal.append(&record).await {
-                tracing::error!(term, voted_for, error = %e, "WAL persist VoteGranted failed");
-            }
+    /// Write the current vote to the journal. A vote that is not written
+    /// must not be told to its candidate.
+    ///
+    /// # Errors
+    /// Returns the journal's write error.
+    pub async fn persist_current_vote(&self) -> std::io::Result<()> {
+        let Some(wal) = &self.wal else {
+            return Ok(());
+        };
+        let term = self.current_term_snapshot();
+        let voted_for = self.voted_for().unwrap_or(self.id);
+        let record = WALRecord::from_vote_granted(wal.group_id(), term, voted_for);
+        if let Err(e) = wal.append(&record).await {
+            tracing::error!(term, voted_for, error = %e, "WAL persist VoteGranted failed");
+            return Err(e);
         }
+        Ok(())
     }
 
     /// Candidate's durable acceptor log is at least as up-to-date as ours iff
     /// `(accepted_log_tip_term, accepted_log_tip_slot)` is lexicographically
     /// `>=` ours.
     fn candidate_log_up_to_date(&self, req: &VoteRequestPayload) -> bool {
-        let (my_slot, my_term) = self.accepted_log_tip();
-        (req.accepted_log_tip_term, req.accepted_log_tip_slot) >= (my_term, my_slot)
+        (req.accepted_log_tip_term, req.accepted_log_tip_slot) >= self.accepted_log_tip()
     }
 
     /// `PreVote` decision (no state mutation). Reply iff:
+    /// - this replica is a voting member, AND
     /// - `req.term > current_term` (we'd vote in that term), AND
     /// - candidate's log is up-to-date, AND
     /// - `now >= vote_lockout_until`.
@@ -133,7 +192,8 @@ impl PxLocalReplica {
     pub(super) fn handle_pre_vote(&self, req: VoteRequestPayload) -> VoteReply {
         let now = Instant::now();
         let state = self.election_state.lock();
-        let granted = req.term > state.current_term
+        let granted = self.voting
+            && req.term > state.current_term
             && self.candidate_log_up_to_date(&req)
             && now >= state.vote_lockout_until
             && (state.role != PxLocalReplicaRole::Leader || self.lease_read_until() <= now);
@@ -160,7 +220,8 @@ impl PxLocalReplica {
     /// `RequestVote` decision (state-mutating). Same checks as `handle_pre_vote`
     /// plus a `voted_for ∈ {None, candidate_id}` check in `req.term`. On grant
     /// the responder adopts `req.term`, sets `voted_for = candidate_id`, and
-    /// extends `vote_lockout_until`.
+    /// extends `vote_lockout_until`. A replica that is not a voting member
+    /// grants nothing and changes nothing.
     pub(super) async fn handle_request_vote(&self, req: VoteRequestPayload) -> VoteReply {
         // Vote lockout extension reuses the configured lease duration so
         // followers honor the per-group profile (e.g. WAN) rather than the
@@ -169,7 +230,7 @@ impl PxLocalReplica {
         let now = Instant::now();
         let log_up_to_date = self.candidate_log_up_to_date(&req);
 
-        let (granted, term) = {
+        let (mut granted, term) = {
             let mut state = self.election_state.lock();
             let lockout_ok = now >= state.vote_lockout_until
                 && (state.role != PxLocalReplicaRole::Leader || self.lease_read_until() <= now);
@@ -177,7 +238,7 @@ impl PxLocalReplica {
                 || (req.term == state.current_term
                     && state.voted_for.map_or(true, |v| v == req.candidate_id));
             let mut granted = false;
-            if term_ok && log_up_to_date && lockout_ok {
+            if self.voting && term_ok && log_up_to_date && lockout_ok {
                 if req.term > state.current_term {
                     state.current_term = req.term;
                     state.voted_for = None;
@@ -186,16 +247,16 @@ impl PxLocalReplica {
                 }
                 state.voted_for = Some(req.candidate_id);
                 state.vote_lockout_until = now + lease;
+                state.role = PxLocalReplicaRole::Follower;
+                self.role_atomic.store(state.role.as_u8(), Ordering::Release);
                 granted = true;
             }
             (granted, state.current_term)
         };
         // Mirror the atomic snapshots if we mutated.
         if granted {
-            self.current_term_atomic.store(term, Ordering::Release);
-            self.role_atomic
-                .store(PxLocalReplicaRole::Follower.as_u8(), Ordering::Release);
-            self.persist_current_vote().await;
+            self.publish_term(term);
+            granted = self.persist_current_vote().await.is_ok();
             // After granting a vote, reset our own election deadline so we
             // give the candidate a chance to win quorum and start sending
             // heartbeats before we time out and challenge it ourselves.
@@ -239,6 +300,7 @@ impl PxLocalReplica {
                     state.voted_for = None;
                 }
                 state.role = PxLocalReplicaRole::Follower;
+                self.role_atomic.store(state.role.as_u8(), Ordering::Release);
                 state.leader_id = Some(req.leader_id);
                 state.vote_lockout_until = now + lease;
                 term = state.current_term;
@@ -246,9 +308,7 @@ impl PxLocalReplica {
             }
         }
         if success {
-            self.current_term_atomic.store(term, Ordering::Release);
-            self.role_atomic
-                .store(PxLocalReplicaRole::Follower.as_u8(), Ordering::Release);
+            self.publish_term(term);
             // R63: reset the election deadline first (liveness). The follower
             // has confirmed the leader is alive (term check passed) and must
             // not time out regardless of how long the background apply takes.
@@ -274,6 +334,7 @@ impl PxLocalReplica {
         // leader aggregates this across every voting peer's heartbeat reply into
         // `PxGroup::group_snapshot_slot`.
         let durable_snapshot_slot = self.wal().map_or(0, |w| w.snapshot_slot());
+        let retained_coverage = self.retained_coverage();
         trace!(
             replica = self.id,
             leader_id = req.leader_id,
@@ -290,7 +351,17 @@ impl PxLocalReplica {
             contiguous_applied,
             highest_seen_slot,
             durable_snapshot_slot,
+            retained_coverage,
         }
+    }
+
+    /// Coverage guaranteed across the roots available for manual recovery.
+    pub(crate) fn retained_coverage(&self) -> SlotIndex {
+        let durable = self.wal().map_or(0, |wal| wal.snapshot_slot());
+        self.learner
+            .engine()
+            .oldest_retained_coverage()
+            .map_or(durable, |oldest| oldest.min(durable))
     }
 
     /// `StepDown` handler. Strict-fence policy:

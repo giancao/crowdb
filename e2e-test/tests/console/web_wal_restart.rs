@@ -7,79 +7,34 @@ mod state;
 mod wal;
 
 use crowdb_protocol::port::ports::WEB_BASE;
-use http::*;
 use recovery::{restart_recovery, GroupSpec, REPLAY_PUTS};
-use serde_json::json;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use wal::*;
 
+/// The fixture admitted every node and formed Group 0 on all but the last, whose Web console answers.
 struct Cluster {
     base: String,
     client: reqwest::Client,
     dir: PathBuf,
-    node_ids: Vec<u64>,
     wal_dirs: Vec<PathBuf>,
 }
 
-async fn setup_cluster() -> Cluster {
-    let client = reqwest::Client::new();
+fn setup_cluster() -> Cluster {
     let ips: Vec<String> = serde_json::from_str(&std::env::var("CROWDB_E2E_RPC").unwrap()).unwrap();
-    if ips.len() > 1 {
-        return setup_remote_cluster(client, &ips).await;
-    }
-    let base = format!("http://{}:{WEB_BASE}", ips[0]);
-    create_rack(&client, &base, 1).await;
-    create_node(&client, &base, 1, 1, "127.0.0.1").await;
-    let (status, body) = json_post(
-        &client,
-        &format!("{base}/api/nodes/1/server/deploy"),
-        json!({"rest_port":7000,"rpc_port":7001,"election_profile":"test"}),
-    )
-    .await;
-    assert_eq!(status.as_u16(), 201, "{body}");
-    let artifacts = PathBuf::from(std::env::var("CROWDB_E2E_ARTIFACTS").unwrap());
-    let mounts: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(artifacts.join("mounts.json")).unwrap()).unwrap();
-    let dir = PathBuf::from(mounts["host_data"][0].as_str().unwrap()).join("persistent/console/default");
-    Cluster {
-        base,
-        client,
-        dir: dir.clone(),
-        node_ids: vec![1],
-        wal_dirs: vec![dir.join("N-1/waldata")],
-    }
-}
-
-async fn setup_remote_cluster(client: reqwest::Client, ips: &[String]) -> Cluster {
     let dir = PathBuf::from(std::env::var("CROWDB_E2E_ARTIFACTS").unwrap());
     let mounts: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.join("mounts.json")).unwrap()).unwrap();
     let count = ips.len() - 1;
     let wal_dirs = mounts["host_data"].as_array().unwrap()[..count]
         .iter()
-        .map(|data| PathBuf::from(data.as_str().unwrap()).join("kv/waldata"))
+        .enumerate()
+        .map(|(index, data)| super::web_voters::kv_root(data.as_str().unwrap(), index + 1).join("waldata"))
         .collect();
-    let base = format!("http://{}:{WEB_BASE}", ips[count]);
-    create_rack(&client, &base, 1).await;
-    if count > 3 {
-        create_rack(&client, &base, 2).await;
-    }
-    for (index, ip) in ips[..count].iter().enumerate() {
-        create_node(
-            &client,
-            &base,
-            u64::try_from(index + 1).unwrap(),
-            if index < 3 { 1 } else { 2 },
-            ip,
-        )
-        .await;
-    }
     Cluster {
-        base,
-        client,
+        base: format!("http://{}:{WEB_BASE}", ips[count]),
+        client: reqwest::Client::new(),
         dir,
-        node_ids: (1..=u64::try_from(count).unwrap()).collect(),
         wal_dirs,
     }
 }
@@ -89,30 +44,14 @@ impl Cluster {
         self.wal_dirs[usize::try_from(node_id - 1).unwrap()].clone()
     }
 
+    // Each node runs its KV server under a monitor, which acts on it only while Group 0 answers: the
+    // fixture stops and starts the nodes themselves.
     async fn stop_all(&self) {
-        if self.node_ids.len() > 1 {
-            crate::common::control::node("stop-voters", 0).await;
-            return;
-        }
-        let futs: Vec<_> = self
-            .node_ids
-            .iter()
-            .map(|&nid| stop_server(&self.client, &self.base, nid))
-            .collect();
-        futures::future::join_all(futs).await;
+        crate::common::control::node("stop-voters", 0).await;
     }
 
     async fn restart_all(&self) {
-        if self.node_ids.len() > 1 {
-            crate::common::control::node("start-voters", 0).await;
-            return;
-        }
-        let ids = self.node_ids.clone();
-        let futs: Vec<_> = ids
-            .iter()
-            .map(|&nid| restart_server(&self.client, &self.base, nid))
-            .collect();
-        futures::future::join_all(futs).await;
+        crate::common::control::node("start-voters", 0).await;
     }
 
     async fn verify_wal_for_nodes(
@@ -163,7 +102,7 @@ impl Cluster {
 }
 
 #[tokio::test]
-#[ignore = "requires normal standalone Web and packaged KV with mounted WAL"]
+#[ignore = "requires separately owned release KV containers"]
 async fn restart_1node_1group() {
     restart_recovery(
         "restart-1n-1g",
@@ -180,24 +119,50 @@ async fn restart_1node_1group() {
 }
 
 #[tokio::test]
-#[ignore = "requires separately owned release KV containers and writable Web"]
+#[ignore = "requires separately owned release KV containers"]
 async fn restart_3node_1group() {
-    restart_recovery(
-        "restart-3n-1g",
-        &[GroupSpec {
-            store_id: 10,
-            group_id: 1,
-            replica_id: 1000,
-            nodes: vec![1, 2, 3],
-            n_puts: REPLAY_PUTS,
-            deleted_keys: vec![1, 10, 20, 30, 40, 50],
-        }],
+    let group = GroupSpec {
+        store_id: 10,
+        group_id: 1,
+        replica_id: 1000,
+        nodes: vec![1, 2, 3],
+        n_puts: REPLAY_PUTS,
+        deleted_keys: vec![1, 10, 20, 30, 40, 50],
+    };
+    restart_recovery("restart-3n-1g", std::slice::from_ref(&group)).await;
+    let cluster = setup_cluster();
+    let (sid, gid) = (group.store_id, group.group_id);
+    // Kill every node immediately after a put and a delete have been
+    // acknowledged. There is no flush or convergence wait before the signal.
+    http::kv_put(&cluster.client, &cluster.base, sid, gid, "k1", "new").await;
+    http::kv_delete(&cluster.client, &cluster.base, sid, gid, "k2").await;
+    assert_eq!(crate::common::control::node("kill-voters", 0).await["nodes"], 3);
+    cluster.restart_all().await;
+    let mut expected = group.expected();
+    expected.insert("k1".into(), Some("new".into()));
+    expected.insert("k2".into(), None);
+    http::wait_for_group_leader(
+        &cluster.client,
+        &cluster.base,
+        sid,
+        gid,
+        3,
+        super::web_voters::RECOVERY,
+    )
+    .await;
+    state::wait_for_kv_state(
+        &cluster.client,
+        &cluster.base,
+        sid,
+        gid,
+        &expected,
+        super::web_voters::RECOVERY,
     )
     .await;
 }
 
 #[tokio::test]
-#[ignore = "requires separately owned release KV containers and writable Web"]
+#[ignore = "requires separately owned release KV containers"]
 async fn restart_5node_1group() {
     restart_recovery(
         "restart-5n-1g",
@@ -214,7 +179,7 @@ async fn restart_5node_1group() {
 }
 
 #[tokio::test]
-#[ignore = "requires separately owned release KV containers and writable Web"]
+#[ignore = "requires separately owned release KV containers"]
 async fn restart_5node_2group() {
     restart_recovery(
         "restart-5n-2g",
@@ -241,7 +206,7 @@ async fn restart_5node_2group() {
 }
 
 #[tokio::test]
-#[ignore = "requires separately owned release KV containers and writable Web"]
+#[ignore = "requires separately owned release KV containers"]
 async fn restart_6node_2group_overlap() {
     restart_recovery(
         "restart-6n-2g-overlap",

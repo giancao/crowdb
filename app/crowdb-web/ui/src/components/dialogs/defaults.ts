@@ -1,26 +1,10 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-import { PAXOS_KV_SERVER_MGMT_BASE, PAXOS_KV_SERVER_RPC_BASE, DISKDB_RPC_BASE } from '../../ports';
-export const KV_SERVER_REST_PORT_BASE = PAXOS_KV_SERVER_MGMT_BASE;
-export const KV_SERVER_RPC_PORT_BASE = PAXOS_KV_SERVER_RPC_BASE;
+import { DISKDB_RPC_BASE } from '../../ports';
 export const DISKDB_RPC_PORT_BASE = DISKDB_RPC_BASE;
 
 const DIGIT_SUFFIX = /(\d+)$/;
-
-interface ServerPortSource {
-  id?: string | number;
-  rest_port?: number | null;
-  rpc_port?: number | null;
-  process?: {
-    mgmt_url: string;
-    rpc_url: string;
-  };
-  server?: {
-    mgmt_url: string;
-    rpc_url: string;
-  };
-}
 
 export function nextIdFromSuffix(existingIds: (string | number)[], min = 1): string {
   let max = min - 1;
@@ -125,39 +109,6 @@ function preferredPortStart(base: number, nodeId: number): number {
   return base + Math.max(0, suffix - 1);
 }
 
-export function deployPortDefaultsForNode(
-  servers: ServerPortSource[],
-  nodeId: number,
-  restStart = KV_SERVER_REST_PORT_BASE,
-  rpcStart = KV_SERVER_RPC_PORT_BASE,
-  extraUsedRestPorts: number[] = [],
-  extraUsedRpcPorts: number[] = [],
-): { defaultRestPort: string; defaultRpcPort: string } {
-  const usedRestPorts: number[] = [...extraUsedRestPorts];
-  const usedRpcPorts: number[] = [...extraUsedRpcPorts];
-
-  for (const server of servers) {
-    const mgmt =
-      server.rest_port ??
-      (server.process?.mgmt_url ? extractPort(server.process.mgmt_url) : null) ??
-      (server.server?.mgmt_url ? extractPort(server.server.mgmt_url) : null);
-    const rpc =
-      server.rpc_port ??
-      (server.process?.rpc_url ? extractPort(server.process.rpc_url) : null) ??
-      (server.server?.rpc_url ? extractPort(server.server.rpc_url) : null);
-    if (mgmt) usedRestPorts.push(mgmt);
-    if (rpc) usedRpcPorts.push(rpc);
-  }
-
-  const defaultRestPort = nextAvailablePort(usedRestPorts, preferredPortStart(restStart, nodeId));
-  const defaultRpcPort = nextAvailablePort(
-    [...usedRpcPorts, Number(defaultRestPort)],
-    preferredPortStart(rpcStart, nodeId),
-  );
-
-  return { defaultRestPort, defaultRpcPort };
-}
-
 interface DiskdbPortSource {
   rpc_endpoint?: string | null;
 }
@@ -166,8 +117,7 @@ interface DiskdbPortSource {
  * Pick a dynamic diskdb crowdb-rpc port for a node: offset the base by the
  * node-id suffix, then increment past ports already assigned to other
  * diskdb instances (extracted from their `rpc_endpoint`) and any
- * extra remembered ports. Mirrors `deployPortDefaultsForNode` so diskdb
- * deploy gets the same collision-avoidance as kv-server deploy.
+ * extra remembered ports.
  */
 export function diskdbPortDefaultsForNode(
   instances: DiskdbPortSource[],

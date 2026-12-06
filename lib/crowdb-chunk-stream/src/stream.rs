@@ -23,7 +23,6 @@ mod capacity;
 mod capacity_plan;
 #[cfg(feature = "test-util")]
 pub use capacity_plan::capacity_target_for_tests;
-mod checkpoint;
 mod collection;
 mod liveness;
 mod observation;
@@ -153,7 +152,7 @@ impl AppendRequest {
     }
 
     fn physical_len(&self) -> Result<usize> {
-        let length = FrameLayout::StreamGroupV2
+        let length = FrameLayout::Extended
             .physical_length(self.data.len() as u64)
             .map_err(|error| StreamError::InvalidRequest(error.to_string()))?;
         usize::try_from(length)
@@ -222,7 +221,6 @@ struct WorkerState {
     owner_session: [u8; 16],
     extents: Vec<Extent>,
     mirror_shadow: MirrorShadow,
-    checkpoint: Option<checkpoint::PendingCheckpoint>,
     capacity_preparation: Option<preparation::CapacityPreparation>,
     capacity_failure: Option<(ChunkId, StreamError)>,
     capacity_exhausted: Option<ChunkId>,
@@ -349,7 +347,6 @@ impl ChunkStream {
             collection_after: None,
             extents: Vec::new(),
             mirror_shadow: MirrorShadow::default(),
-            checkpoint: None,
             capacity_preparation: None,
             capacity_failure: None,
             capacity_exhausted: None,

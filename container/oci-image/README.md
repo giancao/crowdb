@@ -75,12 +75,14 @@ pixi run oci-clean
 ```
 
 - Remove stopped containers first, then unused networks and both named and anonymous volumes, followed by unused Docker build cache. Running containers and referenced resources remain intact. Docker removals never force active containers or in-use resources; a concurrent new reference makes removal fail.
+- Remove unused dangling CROWDB images and intermediate local images tagged `crowdb-*:*`, such as `crowdb-pr66:ci-fixes`. Images with a `crowdb-node` tag (including `crowdb-node:dev`), registry references, retained cluster receipts or any container reference are preserved.
+- Use `pixi run oci-clean --images-only --dry-run` to list image candidates. Omit `--dry-run` to perform image cleanup independently of cluster, volume and build-cache cleanup.
 - Preserve resources belonging to skipped running clusters and their restart receipts, including detached volumes and stopped members of those clusters.
 - Use `--keep-data` to preserve all Docker volumes, node data and restart receipts; `--delete-data` explicitly selects the default deletion mode.
 - `--cluster NAME` explicitly stops and removes one recorded cluster, without daemon-wide garbage collection. `--all` explicitly stops and removes every recorded cluster and also cleans unused Docker resources.
 - With no cluster receipts, unused Docker resource cleanup still runs if Docker is installed. An explicitly named cluster without a receipt remains an error. Containerd-only host cleanup needs no Docker daemon.
 
-Host receipts live in `.crowdb-runtime/persistent/oci-clusters/`. The shortcuts verify the Docker daemon/context and exact ownership labels before effects. Clean removes selected stopped containers, unused owned bridges and owned data volumes. It also removes the launch receipt and matching optional CLI target binding. `--keep-data` retains volumes and restart inputs. Image cleanup only considers dangling CROWDB images, preserving retained cluster references and images used by any running or stopped container. Attached or relabelled networks and volumes referenced elsewhere are rejected. Daemon-wide garbage collection runs only when no `--cluster` is selected. These host scripts invoke Docker directly and require no CLI binary or application target binding. A binding with different ownership is rejected before data deletion.
+Host receipts live in `.crowdb-runtime/persistent/oci-clusters/`. The shortcuts verify the Docker daemon/context and exact ownership labels before effects. Clean removes selected stopped containers, unused owned bridges and owned data volumes. It also removes the launch receipt and matching optional CLI target binding. `--keep-data` retains volumes and restart inputs. With `--cluster`, image cleanup is limited to dangling CROWDB images. Attached or relabelled networks and volumes referenced elsewhere are rejected. Daemon-wide garbage collection runs only when no `--cluster` is selected. These host scripts invoke Docker directly and require no CLI binary or application target binding. A binding with different ownership is rejected before data deletion.
 
 One node and three nodes use the same editable monitor lifecycle. Local mode prepares test storage and all access services. An incomplete three-node start waits for peers; it never falls back to singleton bootstrap. Each node retains its identity, SSH keys, cluster binding and accepted setup in its own volume. Discovery uses mDNS/DNS-SD; no DNS server installation or peer list is required. Advertisements supply hints; pinned SSH identity verifies new member addresses.
 
@@ -206,7 +208,7 @@ pixi run docker logs crowdb-one
 pixi run docker exec crowdb-one crowdb-monitor credentials show --format env
 ```
 
-The credential command prints S3, Iceberg and Dataset client values and their public origins. Keep that output private. Setup completion is historical; protocol availability requires current services and storage to be ready. See [local storage and client details](../single-node-container/README.md).
+The credential command prints S3, Iceberg and Dataset client values and their public origins. Keep that output private. Setup completion is historical; protocol availability requires current services and storage to be ready. See [local storage and client details](local-node.md).
 
 ## Linux host deployment
 
@@ -265,7 +267,7 @@ The manual release workflow constructs one OCI artifact without Docker installed
 
 ```bash
 pixi run test-oci-image
-pixi run --skip-deps test-single-node-container
+pixi run --skip-deps test-oci-image-acceptance
 pixi run test-container-e2e --profile bridge-admission --concurrency 1 --node-cpus 1 --cpus 4 --memory-mib 6144
 pixi run sudo "$(command -v pixi)" run --as-is test-container-e2e --profile host --concurrency 1 --cpus 4 --memory-mib 4096
 pixi run test-container-e2e --profile containerd-cluster --concurrency 1 --node-cpus 1 --cpus 4 --memory-mib 8192

@@ -26,11 +26,7 @@ async fn complete_single_buffer_moves_the_same_allocation_and_keeps_its_owner() 
 
 #[tokio::test]
 async fn fragmented_payload_releases_each_credit_before_fetching_the_next_buffer() {
-    for lengths in [
-        vec![1, 4096, 513],
-        vec![65_502; 16],
-        vec![1, MAX_UPLOAD_PART_BYTES - 1],
-    ] {
+    for lengths in [vec![1, 4096, 513], vec![65_502; 16], vec![1, 4 * 1024 * 1024 - 1]] {
         let chunks: Vec<_> = lengths
             .iter()
             .enumerate()

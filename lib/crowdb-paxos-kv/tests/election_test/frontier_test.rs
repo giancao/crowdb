@@ -16,12 +16,13 @@ use crowdb_paxos_kv::cluster::local_replica::{PxLocalReplica, PxLocalReplicaRole
 use crowdb_paxos_kv::cluster::replica::{ReplicaHandler, VoteRequestPayload};
 use crowdb_paxos_kv::paxos::roles::{PxBallot, PxLogEntry};
 
-fn make_vote_req(term: u64, candidate_id: u64, tip_slot: u64, tip_term: u64) -> VoteRequestPayload {
+fn make_vote_req(term: u64, candidate_id: u64, tip_term: u64, tip_slot: u64) -> VoteRequestPayload {
     VoteRequestPayload {
         term,
         candidate_id,
         accepted_log_tip_slot: tip_slot,
         accepted_log_tip_term: tip_term,
+        membership_epoch: 0,
     }
 }
 
@@ -62,7 +63,7 @@ async fn frontier_triple_reflects_accepted_slot() {
 
     let reply = <PxLocalReplica as ReplicaHandler>::on_request_vote(
         &replica,
-        make_vote_req(current_term + 1, 2, 5, 3),
+        make_vote_req(current_term + 1, 2, 3, 5),
         1,
     )
     .await
@@ -93,7 +94,7 @@ async fn frontier_triple_reflects_learned_slot() {
 
     let reply = <PxLocalReplica as ReplicaHandler>::on_request_vote(
         &replica,
-        make_vote_req(current_term + 1, 2, 3, 2),
+        make_vote_req(current_term + 1, 2, 2, 3),
         1,
     )
     .await
@@ -122,12 +123,12 @@ async fn frontier_triple_consistent_after_become_candidate() {
     let term_before = replica.current_term_snapshot();
 
     // Transition to candidate — bumps term.
-    replica.become_candidate(term_before + 1);
+    assert!(replica.become_candidate(term_before + 1));
     let term_after = replica.current_term_snapshot();
 
     let reply = <PxLocalReplica as ReplicaHandler>::on_request_vote(
         &replica,
-        make_vote_req(term_after + 1, 2, 7, 4),
+        make_vote_req(term_after + 1, 2, 4, 7),
         1,
     )
     .await
@@ -155,7 +156,7 @@ async fn frontier_triple_consistent_after_become_leader() {
     let term = replica.current_term_snapshot();
 
     // Become candidate then leader.
-    replica.become_candidate(term + 1);
+    assert!(replica.become_candidate(term + 1));
     let new_term = replica.current_term_snapshot();
     replica.become_leader();
 
@@ -164,7 +165,7 @@ async fn frontier_triple_consistent_after_become_leader() {
     // the triple should be consistent).
     let reply = <PxLocalReplica as ReplicaHandler>::on_request_vote(
         &replica,
-        make_vote_req(new_term + 1, 2, 10, 5),
+        make_vote_req(new_term + 1, 2, 5, 10),
         1,
     )
     .await
@@ -191,14 +192,14 @@ async fn frontier_triple_consistent_after_become_follower() {
     let term = replica.current_term_snapshot();
 
     // Become candidate, then leader, then step down to follower.
-    replica.become_candidate(term + 1);
+    assert!(replica.become_candidate(term + 1));
     let new_term = replica.current_term_snapshot();
     replica.become_leader();
     replica.become_follower(new_term);
 
     let reply = <PxLocalReplica as ReplicaHandler>::on_request_vote(
         &replica,
-        make_vote_req(new_term + 1, 2, 4, 2),
+        make_vote_req(new_term + 1, 2, 2, 4),
         1,
     )
     .await
@@ -229,7 +230,7 @@ async fn frontier_triple_with_gap_in_accepted_log() {
     let term = replica.current_term_snapshot();
 
     let reply =
-        <PxLocalReplica as ReplicaHandler>::on_request_vote(&replica, make_vote_req(term + 1, 2, 5, 2), 1)
+        <PxLocalReplica as ReplicaHandler>::on_request_vote(&replica, make_vote_req(term + 1, 2, 2, 5), 1)
             .await
             .expect("reply");
 
@@ -252,7 +253,7 @@ async fn frontier_triple_advances_with_progressive_learn() {
 
     let term = replica.current_term_snapshot();
     let reply =
-        <PxLocalReplica as ReplicaHandler>::on_request_vote(&replica, make_vote_req(term + 1, 2, 3, 2), 1)
+        <PxLocalReplica as ReplicaHandler>::on_request_vote(&replica, make_vote_req(term + 1, 2, 2, 3), 1)
             .await
             .expect("reply");
 
@@ -276,7 +277,7 @@ async fn prevote_reply_carries_frontier_triple() {
     let term = replica.current_term_snapshot();
 
     let reply =
-        <PxLocalReplica as ReplicaHandler>::on_pre_vote(&replica, make_vote_req(term + 1, 2, 8, 3), 1)
+        <PxLocalReplica as ReplicaHandler>::on_pre_vote(&replica, make_vote_req(term + 1, 2, 3, 8), 1)
             .await
             .expect("reply");
 

@@ -11,12 +11,13 @@ TEST(LocalCheckpoint, PersistsExistingFormatAndAdvancesOnlyAfterSecondBarrier)
     TestCheckpoint test;
     auto           pages = test.materialize(std::string(3000, 'v'));
     ASSERT_TRUE(test.prepare(pages).ok());
-    test.store->defer_at = 5;
+    test.store->defer_at = 6;
     Completion done;
     auto       connected = stdexec::connect(test.operation->sender(), Receiver{.done = &done});
     stdexec::start(connected);
     test.source.runtime->drain();
-    EXPECT_EQ(test.store->events, (std::vector<std::string>{"metadata", "metadata", "barrier", "anchor", "barrier"}));
+    EXPECT_EQ(test.store->events,
+              (std::vector<std::string>{"metadata", "metadata", "metadata", "barrier", "commit", "barrier"}));
     EXPECT_EQ(done.values.load(), 0U);
     EXPECT_EQ(test.registry->durable_coverage(), 0U);
     test.store->finish();
@@ -55,14 +56,15 @@ TEST(LocalCheckpoint, UnchangedCheckpointDoesNotWriteOrAdvanceSequence)
     ASSERT_EQ(coverage.values.load(), 1U) << coverage.status.to_string();
     EXPECT_EQ(test.registry->snapshot_sequence(), 2U);
     EXPECT_EQ(test.registry->durable_coverage(), advanced->coverage);
-    EXPECT_EQ(test.store->events.size(), events + 3);
+    EXPECT_EQ(test.store->events.size(), events + 4);
     EXPECT_EQ(test.operation->result().checkpoint->metadata, original->metadata);
-    EXPECT_EQ(test.source.ledger->stats().address_high_water, high_water);
+    // Only the new root catalog is allocated.
+    EXPECT_EQ(test.source.ledger->stats().address_high_water, high_water + 4096);
 }
 
-TEST(LocalCheckpoint, GcRetiresTheObsoleteAnchorWithoutRewritingUnchangedSegments)
+TEST(LocalCheckpoint, GcReleasesTheRetiredRootWithACatalogOnlyCommit)
 {
-    TestCheckpoint test;
+    TestCheckpoint test(kLatestRootOnly);
     ASSERT_TRUE(test.prepare().ok());
     Completion first;
     test.run(&first);
@@ -74,7 +76,7 @@ TEST(LocalCheckpoint, GcRetiresTheObsoleteAnchorWithoutRewritingUnchangedSegment
     Completion second;
     test.run(&second);
     ASSERT_EQ(second.values.load(), 1U);
-    ASSERT_TRUE(test.registry->needs_anchor_retirement());
+    ASSERT_TRUE(test.registry->needs_root_retirement());
     auto       latest = test.operation->result().checkpoint;
     const auto before = test.store->events.size();
     ASSERT_TRUE(test.prepare(next).ok());
@@ -82,15 +84,18 @@ TEST(LocalCheckpoint, GcRetiresTheObsoleteAnchorWithoutRewritingUnchangedSegment
     test.run(&unchanged);
     ASSERT_EQ(unchanged.values.load(), 1U);
     EXPECT_EQ(test.store->events.size(), before);
-    EXPECT_TRUE(test.registry->needs_anchor_retirement());
-    ASSERT_TRUE(test.prepare(next, {.retire_previous_anchor = true}).ok());
+    EXPECT_TRUE(test.registry->needs_root_retirement());
+    ASSERT_TRUE(test.prepare(next, {.retire_previous_roots = true}).ok());
     Completion retired;
     test.run(&retired);
     ASSERT_EQ(retired.values.load(), 1U) << retired.status.to_string();
-    EXPECT_EQ(test.store->events.size(), before + 3);
-    EXPECT_EQ(test.operation->result().checkpoint->metadata, latest->metadata);
-    EXPECT_EQ(test.registry->snapshot_sequence(), 3U);
-    EXPECT_FALSE(test.registry->needs_anchor_retirement());
+    // A new catalog, its barrier, the commit record and its barrier; the
+    // unchanged root gets no new record and keeps its sequence.
+    EXPECT_EQ(test.store->events.size(), before + 4);
+    EXPECT_EQ(test.operation->result().checkpoint, latest);
+    EXPECT_EQ(test.registry->snapshot_sequence(), 2U);
+    EXPECT_EQ(test.registry->retained_roots(), 1U);
+    EXPECT_FALSE(test.registry->needs_root_retirement());
     EXPECT_FALSE(old_segment.expired());
     reader.reset();
     EXPECT_TRUE(old_segment.expired());
@@ -112,13 +117,13 @@ TEST(LocalCheckpoint, ExcludedMetadataSegmentIsRelocatedDespiteUnchangedPageSlot
                                                        test.source.credits.credits.reservation(), std::move(done));
     });
     ASSERT_TRUE(fence.status.ok());
-    const BackingExclusion exclusion{.address = segment.address, .length = segment.length};
-    const auto             before = test.store->events.size();
+    const PageBlockExclusion exclusion{.address = segment.address, .length = segment.length};
+    const auto               before = test.store->events.size();
     ASSERT_TRUE(test.prepare(pages, {.exclusion = exclusion}).ok());
     Completion relocated;
     test.run(&relocated);
     ASSERT_EQ(relocated.values.load(), 1U) << relocated.status.to_string();
-    EXPECT_EQ(test.store->events.size(), before + 5);
+    EXPECT_EQ(test.store->events.size(), before + 6);
     const auto &current = test.operation->result().checkpoint->metadata->segments.front();
     EXPECT_NE(current.first.image_addr, segment.address);
     EXPECT_FALSE(exclusion.overlaps(current.second.address, current.second.length));
@@ -127,9 +132,9 @@ TEST(LocalCheckpoint, ExcludedMetadataSegmentIsRelocatedDespiteUnchangedPageSlot
     test.expect_read("v");
 }
 
-TEST(LocalCheckpoint, RotationRetainsBothAnchorsAndReaderOwners)
+TEST(LocalCheckpoint, RotationPinsTheRetiredRootForOneCommitAndReaderOwners)
 {
-    TestCheckpoint test;
+    TestCheckpoint test(kLatestRootOnly);
     ASSERT_TRUE(test.prepare().ok());
     Completion first;
     test.run(&first);
@@ -149,15 +154,16 @@ TEST(LocalCheckpoint, RotationRetainsBothAnchorsAndReaderOwners)
     reader.reset();
     EXPECT_TRUE(first_extent.expired());
     EXPECT_EQ(test.registry->snapshot_sequence(), 3U);
-    std::vector<snapshot::CommitAnchor> anchors;
-    ASSERT_TRUE(snapshot::read_valid_anchors(*test.store->device, 4096, &anchors).ok());
-    ASSERT_EQ(anchors.size(), 2U);
-    EXPECT_EQ(anchors[0].snapshot_seq, 2U);
-    EXPECT_EQ(anchors[1].snapshot_seq, 3U);
+    std::vector<snapshot::RootRecord> roots;
+    snapshot::CommitRecord            record;
+    ASSERT_TRUE(snapshot::read_root_catalog(*test.store->device, 4096, &roots, &record).ok());
+    ASSERT_EQ(roots.size(), 1U);
+    EXPECT_EQ(roots[0].snapshot_seq, 3U);
+    EXPECT_EQ(record.commit_seq, 3U);
     test.expect_read("third");
 }
 
-TEST(LocalCheckpoint, PreAnchorFailureKeepsPreviousSnapshotAndPermitsRetry)
+TEST(LocalCheckpoint, PreCommitRecordFailureKeepsPreviousSnapshotAndPermitsRetry)
 {
     TestCheckpoint test;
     ASSERT_TRUE(test.prepare().ok());
@@ -184,7 +190,7 @@ TEST(LocalCheckpoint, FinalBarrierFailureProtectsCandidateAndRequiresRecovery)
 {
     TestCheckpoint test;
     ASSERT_TRUE(test.prepare().ok());
-    test.store->fail_at = 5;
+    test.store->fail_at = 6;
     Completion done;
     test.run(&done);
     EXPECT_EQ(done.errors.load(), 1U);
@@ -193,12 +199,12 @@ TEST(LocalCheckpoint, FinalBarrierFailureProtectsCandidateAndRequiresRecovery)
     EXPECT_EQ(test.registry->snapshot_sequence(), 0U);
     test.operation.reset();
     test.source.operation.reset();
-    EXPECT_EQ(test.source.ledger->stats().protected_ranges, 3U);
+    EXPECT_EQ(test.source.ledger->stats().protected_ranges, 4U);
     ASSERT_TRUE(test.prepare().ok());
     Completion rejected;
     test.run(&rejected);
     EXPECT_EQ(rejected.errors.load(), 1U);
-    EXPECT_EQ(test.store->events.size(), 5U);
+    EXPECT_EQ(test.store->events.size(), 6U);
 }
 
 TEST(LocalCheckpoint, CoverageMayResetOnlyWhenTheLogicalGenerationAdvances)
@@ -243,7 +249,9 @@ TEST(LocalCheckpoint, EmptyCapturedViewCommitsAnEmptyDirectory)
     test.run(&done);
     ASSERT_EQ(done.values.load(), 1U) << done.status.to_string();
     EXPECT_EQ(test.registry->durable_coverage(), 12U);
-    EXPECT_EQ(test.operation->result().checkpoint->anchor.segdir_len, 20U);
-    EXPECT_EQ(test.source.ledger->stats().protected_ranges, 1U);
+    EXPECT_EQ(test.operation->result().checkpoint->root.segdir_len, 12U);
+    // The empty directory and the root catalog.
+    EXPECT_EQ(test.source.ledger->stats().protected_ranges, 2U);
 }
+
 } // namespace crowdb::tree

@@ -5,27 +5,28 @@
 import json
 from allocation import LABEL, create_network, node_data, start_node
 from console_native_observation import owned
-from console_shell_fixture import ShellBrowserCluster
+from console_browser_client import BrowserClient
 from control import Control
 from fixture import Cluster, HTTP, wait
 
 
-class DiscoveryBrowserCluster(ShellBrowserCluster):
+class DiscoveryBrowserCluster(BrowserClient, Cluster):
     def __init__(self, image, artifacts, bundle, **kwargs):
         Cluster.__init__(self, image, artifacts, node_count=2,
                          wire_replicas=False, advertise=True, **kwargs)
         self.bundle = bundle
-        self.rejected = False
 
     def start(self):
         subnet = create_network(self)
         provider = str(subnet.network_address + 2)
         monitor = "http://127.0.0.1:9095"
         host = json.loads(self.command("info", "--format", "{{json .}}"))["ID"]
-        self.addresses.append(start_node(self, 0, node_data(self, 0),
-            ("server", "web", "--bind", "0.0.0.0", "--port", "7135",
-             "--ui-root", "/opt/crowdb/ui", "--log-dir", "/opt/crowdb/data/log/web",
-             "--node-monitor", monitor), address=provider,
+        console = node_data(self, 0)
+        (console / "web.toml").write_text(
+            f'[server]\nbind = "0.0.0.0"\nport = 7135\nui_root = "/opt/crowdb/ui"\nnode_monitor = "{monitor}"\n')
+        self.addresses.append(start_node(self, 0, console,
+            ("server", "web", "--config", "/opt/crowdb/data/web.toml",
+             "--log-dir", "/opt/crowdb/data/log/web"), address=provider,
             environment=("CROWDB_RUNTIME_ROOT=/opt/crowdb/data",)))
         data = node_data(self, 1, prepare_logs=False)
         preparation = self.run_id + "-provider-owner"

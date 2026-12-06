@@ -4,7 +4,7 @@
 // Baseline: binary byte runs 1.6s (2026-10-06).
 
 import { test, expect, consoleBaseURL } from '../fixtures/realBackend';
-import { addGroup, createStore, deployNodeServer, seedRackAndNode, stopNodeServer, waitForLeader } from '../fixtures/localSetup';
+import { addGroup, createStore, fixtureNode, waitForLeader } from '../fixtures/localSetup';
 import { step } from '../fixtures/stepTimer';
 import type { APIRequestContext } from '@playwright/test';
 import { javascriptErrors } from '../fixtures/javascriptErrors';
@@ -27,8 +27,7 @@ async function removeRows(request: APIRequestContext, rows: Array<{ key_hex: str
   });
 }
 
-// One rack/node/server/store/group shared by every test in this file
-// (IDs reused from the former 09-kv-put-get spec so they stay unique).
+// One store and group on the fixture's node, shared by every test in this file.
 const apiBase = consoleBaseURL();
 
 async function openKvPanel(page: any) {
@@ -40,20 +39,9 @@ async function openKvPanel(page: any) {
 
 test.describe('kv ops · put/get/scan/delete', () => {
   test.beforeAll(async () => {
-    await step('kv: seed rack/node', () => seedRackAndNode(apiBase, 9, 9));
-    try {
-      await step('kv: deploy server', () => deployNodeServer(apiBase, 9));
-      await step('kv: create store', () => createStore(apiBase, 99, [9]));
-      await step('kv: add group', () => addGroup(apiBase, 99, 990, 9900, [9]));
-      await step('kv: wait for leader', () => waitForLeader(apiBase, 99, 990));
-    } catch (err) {
-      await stopNodeServer(apiBase, 9);
-      throw err;
-    }
-  });
-
-  test.afterAll(async () => {
-    await step('kv: stop server', () => stopNodeServer(apiBase, 9));
+    await step('kv: create store', () => createStore(apiBase, 99, [fixtureNode]));
+    await step('kv: add group', () => addGroup(apiBase, 99, 990, 9900, [fixtureNode]));
+    await step('kv: wait for leader', () => waitForLeader(apiBase, 99, 990));
   });
 
   test('Group selection opens data directly; pages replace rows and expose complete values', async ({ page, request }) => {

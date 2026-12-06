@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
-#include "backend/local/block_account.h"
 #include "btree/local_compaction_internal.h"
+#include "page_store/local/block_account.h"
 
 namespace crowdb::tree
 {
@@ -30,16 +30,16 @@ void LocalCompactionOperation::State::child_done(Status status) noexcept
 
 void LocalCompactionOperation::State::checkpoint()
 {
-    auto options                            = checkpoint_detail::defaults(*core);
-    options.cause                           = TreeWorkCause::GarbageCollection;
-    options.metadata.retire_previous_anchor = true;
+    auto options                           = checkpoint_detail::defaults(*core);
+    options.cause                          = TreeWorkCause::GarbageCollection;
+    options.metadata.retire_previous_roots = true;
     options.write.frames.exclusion = {.address = candidate.exclusion.address, .length = candidate.exclusion.length};
     const auto status              = core->prepare_checkpoint(options, &child, ticket);
     if (!status.ok()) {
         finish(status.without_message());
         return;
     }
-    phase = candidate.exclusion.owner ? Phase::kCheckpoint : Phase::kRetireAnchor;
+    phase = candidate.exclusion.owner ? Phase::kCheckpoint : Phase::kRetireRoots;
     child_ready.store(false, std::memory_order_release);
     attempt.emplace(child->sender(), weak_from_this().lock());
     stdexec::start(attempt->connected);
@@ -59,7 +59,7 @@ void LocalCompactionOperation::State::pump()
             finish(Status::Ok());
             return;
         }
-        if (local->checkpoints->needs_anchor_retirement()) {
+        if (local->checkpoints->needs_root_retirement()) {
             checkpoint();
             return;
         }
@@ -67,7 +67,7 @@ void LocalCompactionOperation::State::pump()
         backend_progress->request(backend_node, weak_from_this().lock());
         return;
     }
-    if ((phase == Phase::kCheckpoint || phase == Phase::kRetireAnchor) && stopped.load(std::memory_order_acquire)) {
+    if ((phase == Phase::kCheckpoint || phase == Phase::kRetireRoots) && stopped.load(std::memory_order_acquire)) {
         child->request_stop();
     }
     if (!child_ready.load(std::memory_order_acquire)) {
@@ -80,7 +80,7 @@ void LocalCompactionOperation::State::pump()
         child.reset();
         ++rotations;
     }
-    else if (phase == Phase::kRetireAnchor) {
+    else if (phase == Phase::kRetireRoots) {
         attempt.reset();
         child.reset();
     }
@@ -92,7 +92,7 @@ void LocalCompactionOperation::State::pump()
         finish(Status::unavailable());
         return;
     }
-    if (phase == Phase::kRetireAnchor) {
+    if (phase == Phase::kRetireRoots) {
         phase = Phase::kSelected;
         child_ready.store(false, std::memory_order_release);
         backend_progress->request(backend_node, weak_from_this().lock());

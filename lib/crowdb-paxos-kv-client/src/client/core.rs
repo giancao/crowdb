@@ -12,7 +12,7 @@ mod operations;
 mod owned;
 mod scans;
 
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -248,6 +248,14 @@ impl PaxosKvClient {
         self.client_id
     }
 
+    /// How many KV requests this client has sent, repeated attempts
+    /// included. A caller reads it twice to tell that the work in between
+    /// sent none.
+    #[must_use]
+    pub fn requests_sent(&self) -> u64 {
+        self.request_ids.issued()
+    }
+
     /// Snapshot the client's internal metrics counters (per-op counts,
     /// leader-related retry events, topology refreshes). Values are
     /// cumulative since client creation.
@@ -466,10 +474,25 @@ fn process_time_nonce() -> u64 {
     u64::try_from(nanos).unwrap_or(u64::MAX)
 }
 
-/// A `client_id` unique enough for one client session ("opaque, assigned
-/// once per client session"). Derived from the
-/// process start time in nanoseconds; not a cryptographic identifier.
+/// The last id [`new_client_id`] handed out in this process.
+static LAST_CLIENT_ID: AtomicU64 = AtomicU64::new(0);
+
+/// A `client_id` for one client session ("opaque, assigned once per client
+/// session"): the time in nanoseconds, moved past the last id of this
+/// process. Two sessions of one process never share an id, however close
+/// together they are opened: a server tells requests apart by
+/// `(client_id, seq)` and answers a pair it has seen without writing, so
+/// two clients with one id would lose each other's writes. Not a
+/// cryptographic identifier.
 #[must_use]
 pub fn new_client_id() -> u64 {
-    process_time_nonce()
+    let now = process_time_nonce();
+    let mut last = LAST_CLIENT_ID.load(Ordering::Relaxed);
+    loop {
+        let next = now.max(last.saturating_add(1));
+        match LAST_CLIENT_ID.compare_exchange_weak(last, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(seen) => last = seen,
+        }
+    }
 }

@@ -1,9 +1,9 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 import { Input } from '../components/ui/Input';
-import { serviceLabels, type ServiceKind, type ServiceOverrides } from './useNodeServicePlans';
+import { serviceLabels, type ServiceKind, type ServiceOverrides } from './kinds';
 
-type Ports = Omit<NonNullable<ServiceOverrides[ServiceKind]>, 'dynamic_ownership'>;
+type Ports = NonNullable<ServiceOverrides[ServiceKind]>;
 export function listenerFields(kind: ServiceKind): [keyof Ports, string][] {
   return kind === 'access-server'
     ? [['http_port', 'Iceberg'], ['s3_port', 'S3'], ['dataset_port', 'Dataset'], ['health_port', 'Health']]

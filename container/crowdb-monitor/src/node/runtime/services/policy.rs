@@ -7,7 +7,8 @@ use crowdb_protocol::mgmt::node::{deployment::DeploymentMode, NodeServiceAction,
 
 use super::Result;
 
-pub(super) fn validate(root: &Path, intent: &NodeServiceIntent) -> Result<()> {
+/// `configuration` is what the service would start with, overrides included.
+pub(super) fn validate(root: &Path, intent: &NodeServiceIntent, configuration: &str) -> Result<()> {
     if !matches!(
         intent.action,
         NodeServiceAction::Start | NodeServiceAction::Restart
@@ -21,7 +22,7 @@ pub(super) fn validate(root: &Path, intent: &NodeServiceIntent) -> Result<()> {
         return Ok(());
     }
     let config: toml::Value =
-        toml::from_str(&intent.configuration).map_err(|_| "invalid managed service configuration")?;
+        toml::from_str(configuration).map_err(|_| "invalid managed service configuration")?;
     if matches!(intent.kind.as_str(), "chunkdb" | "access") {
         let mode = config
             .get("deployment")

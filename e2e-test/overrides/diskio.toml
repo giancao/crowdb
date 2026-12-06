@@ -1,0 +1,16 @@
+# Test timing for a DiskIO started by a node monitor, merged into the
+# configuration the console generates. A heartbeat that was not written is
+# tried again after one sync interval: the TTL exceeds two intervals plus the
+# time Group 0 takes to elect a leader, about a second with the election
+# preset of overrides/kv.toml.
+[group0]
+sync_interval_ms = 1000
+registration_ttl_ms = 10000
+
+# The oldest write this DiskIO admits: five seconds where production has
+# thirty. overrides/chunk-kv.toml names the same value for the Chunk-KV that
+# waits for the writes of a killed owner to age out, and overrides/chunkdb.toml
+# for the finalizer and the block reuse of ChunkDB; neither may name less than
+# this.
+[server]
+max_write_request_age_ms = 5000

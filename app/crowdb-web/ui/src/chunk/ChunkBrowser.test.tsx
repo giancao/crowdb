@@ -7,8 +7,9 @@ import { ChunkBrowser } from './ChunkBrowser';
 import { DomainProvider } from '../contexts/DomainContext';
 import { SelectionProvider } from '../contexts/SelectionContext';
 import { Domain, GroupHealth, ReplicaRole, ReplicaState, type EnrichedStoreView, type Node } from '../types';
+import type { ServerSummary } from '../api';
 
-vi.mock('./ownership/OwnershipPanel', () => ({ OwnershipPanel: () => null }));
+vi.mock('./ownership/OwnershipPanel', () => ({ OwnershipPanel: () => <section aria-label="Chunk ownership" /> }));
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 const nodes: Node[] = [{ id: 1, rack_id: 1, host: 'localhost', ssh: { type: 'KeyDefault', user: 'test' } }];
@@ -19,11 +20,22 @@ const stores: EnrichedStoreView[] = [{ store_id: '0', nodes: [1], groups: ['1', 
 })) }];
 const item = (id: string) => ({ chunk_id: id, key_hex: id, chunk_type: 1, state: 1, strip_count: 0 });
 const json = (value: unknown) => new Response(JSON.stringify(value), { headers: { 'Content-Type': 'application/json' } });
-function browser(topology = stores) {
+function browser(topology = stores, servers: ServerSummary[] = []) {
   return <DomainProvider initialDomain={Domain.Chunk}><SelectionProvider>
-    <ChunkBrowser active onPlacement={() => {}} racks={[{ id: 1, nodes }]} nodes={nodes} servers={[]} stores={topology} />
+    <ChunkBrowser active onPlacement={() => {}} racks={[{ id: 1, nodes }]} nodes={nodes} servers={servers} stores={topology} />
   </SelectionProvider></DomainProvider>;
 }
+
+it('shows ownership only when a ChunkDB or an ordinary group can own hash slots', () => {
+  vi.stubGlobal('fetch', vi.fn(async () => json({ chunks: [], scanned: 0, next: null, owners: 0, failures: [], observed_at_ms: 0 })));
+  const group0: EnrichedStoreView[] = [{ ...stores[0], groups: [{ ...stores[0].groups[0], group_id: '0' }] }];
+  const { rerender } = render(browser(group0));
+  expect(screen.queryByRole('region', { name: 'Chunk ownership' })).toBeNull();
+  rerender(browser(group0, [{ id: 'chunkdb-1', node_id: 1, pid: 7, start_pending: false, health: 'up', service_type: 'chunkdb' }]));
+  expect(screen.getByRole('region', { name: 'Chunk ownership' })).toBeVisible();
+  rerender(browser(stores));
+  expect(screen.getByRole('region', { name: 'Chunk ownership' })).toBeVisible();
+});
 
 it('finishes Node pagination through an unchanged topology refresh and skips exhausted groups', async () => {
   let finishPage!: (response: Response) => void;

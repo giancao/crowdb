@@ -17,7 +17,7 @@ use crate::cluster::group::PxGroup;
 use crate::cluster::group_election::{LeaderElection, PreVoteOutcome};
 use crate::cluster::replica::{PxReplicaError, ReplicaClient, VoteReply, VoteRequestPayload};
 use crate::common::config::PxElectionConfig;
-use crate::paxos::PxNodeId;
+use crate::paxos::{next_election_term, PxNodeId};
 
 impl PxGroup {
     /// Drive one full election attempt: optional `PreVote` →
@@ -31,13 +31,32 @@ impl PxGroup {
     ) {
         let replica = self.local_replica();
 
+        // A replica that is still joining is not a member of the
+        // configuration it catches up in: it does not stand in it.
+        if !replica.voting {
+            debug!("no election: this replica is not a voting member");
+            return;
+        }
+
+        // A leader recovers nothing at or below the boundary; one that
+        // does not hold those slots could not finish its recovery.
+        if replica.contiguous_chosen() < self.membership_boundary_slot() {
+            debug!(
+                contiguous_chosen = replica.contiguous_chosen(),
+                boundary = self.membership_boundary_slot(),
+                "no election: slots of an earlier configuration are missing locally"
+            );
+            return;
+        }
+
         if cfg.prevote_enabled {
             replica.become_precandidate();
             match self.run_prevote_round(cancel).await {
                 PreVoteOutcome::Won { proposed_term } => {
-                    replica.become_candidate(proposed_term);
-                    replica.persist_current_vote().await;
-                    self.run_candidate_election(cancel).await;
+                    #[cfg(feature = "test-util")]
+                    self.pass_election_gate(crate::cluster::ElectionGatePoint::BeforeCandidacy)
+                        .await;
+                    self.run_candidacy(proposed_term, cancel).await;
                 }
                 PreVoteOutcome::HigherTerm(t) => {
                     replica.become_follower(t);
@@ -48,12 +67,31 @@ impl PxGroup {
                     replica.become_follower(replica.current_term_snapshot());
                 }
             }
+        } else if let Some(new_term) = next_election_term(replica.current_term_snapshot()) {
+            self.run_candidacy(new_term, cancel).await;
         } else {
-            let new_term = replica.current_term_snapshot() + 1;
-            replica.become_candidate(new_term);
-            replica.persist_current_vote().await;
-            self.run_candidate_election(cancel).await;
+            error!("no election: the membership epoch has used all its terms");
         }
+    }
+
+    /// Stand for `term`: enter `Candidate`, write the self-vote, ask for
+    /// votes. `term` was chosen before this call and may be out of date.
+    async fn run_candidacy(self: &Arc<Self>, term: u64, cancel: &CancellationToken) {
+        let replica = self.local_replica();
+        if !replica.become_candidate(term) {
+            debug!(
+                term,
+                current_term = replica.current_term_snapshot(),
+                "election attempt abandoned: the term moved on"
+            );
+            return;
+        }
+        // The self-vote counts only once it is in the journal.
+        if replica.persist_current_vote().await.is_err() {
+            replica.become_follower(term);
+            return;
+        }
+        self.run_candidate_election(term, cancel).await;
     }
 
     /// Run a single `PreVote` round.
@@ -64,15 +102,19 @@ impl PxGroup {
         let group_id = self.group_id;
         let replica = self.local_replica();
         let term = replica.current_term_snapshot();
-        let proposed_term = term + 1;
+        let Some(proposed_term) = next_election_term(term) else {
+            error!(term, "no election: the membership epoch has used all its terms");
+            return PreVoteOutcome::Lost;
+        };
         let candidate_id: PxNodeId = replica.id;
-        let (accepted_log_tip_slot, accepted_log_tip_term) = replica.accepted_log_tip();
+        let (accepted_log_tip_term, accepted_log_tip_slot) = replica.accepted_log_tip();
 
         let payload = VoteRequestPayload {
             term: proposed_term,
             candidate_id,
             accepted_log_tip_slot,
             accepted_log_tip_term,
+            membership_epoch: self.membership_epoch(),
         };
 
         let voting_peers = self.voting_remote_ids();
@@ -165,18 +207,18 @@ impl PxGroup {
     ///    deadline restart the election in `current_term + 1`.
     #[allow(clippy::too_many_lines)]
     #[tracing::instrument(level = "debug", name = "request_vote", skip_all, fields(s = self.log_store_id().unwrap_or(0), g = self.group_id, replica = self.local_replica().id))]
-    pub(crate) async fn run_candidate_election(self: &Arc<Self>, cancel: &CancellationToken) {
+    pub(crate) async fn run_candidate_election(self: &Arc<Self>, term: u64, cancel: &CancellationToken) {
         let group_id = self.group_id;
         let replica = self.local_replica();
-        let term = replica.current_term_snapshot();
         let candidate_id: PxNodeId = replica.id;
-        let (accepted_log_tip_slot, accepted_log_tip_term) = replica.accepted_log_tip();
+        let (accepted_log_tip_term, accepted_log_tip_slot) = replica.accepted_log_tip();
 
         let payload = VoteRequestPayload {
             term,
             candidate_id,
             accepted_log_tip_slot,
             accepted_log_tip_term,
+            membership_epoch: self.membership_epoch(),
         };
 
         let voting_peers = self.voting_remote_ids();
@@ -270,6 +312,9 @@ impl PxGroup {
                         );
                         if grants >= quorum {
                             joinset.abort_all();
+                            #[cfg(feature = "test-util")]
+                            self.pass_election_gate(crate::cluster::ElectionGatePoint::BeforeLeader)
+                                .await;
                             self.finalize_leader(term, peer_floor, peer_ceiling);
                             return;
                         }

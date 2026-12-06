@@ -71,6 +71,13 @@ int32_t ct_future_poll_compaction(ct_future *future, int32_t *done, ct_compactio
 // Returns zero for a null handle or a Tree with no durable checkpoint.
 uint64_t ct_durable_coverage(ct_tree *tree);
 
+// Lowest coverage among the persistent roots a Local page store retains.
+// Manual recovery may select a retained root, so the host keeps replay
+// input from this slot on. Returns 1 and stores the coverage when such a root
+// exists; returns 0 for a null handle or output, a Tree with no persistent
+// root and a Chunk page store, whose root history the host catalog retains.
+int ct_oldest_retained_coverage(ct_tree *tree, uint64_t *out_coverage);
+
 // Successful ordinary flush publications since the last durable root commit.
 uint64_t ct_flushes_since_persistent(ct_tree *tree);
 // Bind a wake owner or reuse it with an updated threshold. Success consumes
@@ -84,6 +91,10 @@ int32_t ct_bind_flush_threshold(ct_tree *tree, uint64_t threshold, void (*wake)(
 int32_t ct_flush_report_async(ct_tree *tree, ct_future **out);
 int32_t ct_writeback_async(ct_tree *tree, ct_future **out);
 int32_t ct_flush_with_persistent_report_async(ct_tree *tree, ct_future **out);
+// A nonpersistent checkpoint is writeback. Relocation requires persistence.
+int32_t ct_checkpoint_report_with_options_async(ct_tree *tree, int persistent, int with_page_relocation,
+                                                ct_future **out);
+int     ct_page_relocation_due(ct_tree *tree);
 
 // Initialize struct_size=sizeof(*out), version=1. A poll error leaves the
 // future and output unchanged. done=0 retains the future. done=1 copies the

@@ -44,7 +44,7 @@ TEST_F(TreeCoreNativeImport, OwnedNativeFramesReplaceGenerationAndResumeAutomati
     EXPECT_EQ(old.value().to_string(), "retained");
     EXPECT_FALSE(tree->get_view("old").found());
     EXPECT_EQ(tree->get_view("key").value().to_string(), value);
-    const auto primary = core->capture()->mapping.get(0)->leaf->bases.front().backing;
+    const auto primary = core->capture()->mapping.get(0)->leaf->bases.front().page_block;
     ASSERT_NE(primary, nullptr);
     EXPECT_TRUE(primary->readable());
     EXPECT_FALSE(primary->reloadable());
@@ -86,7 +86,7 @@ TEST_F(TreeCoreNativeImport, InvalidFrameAndGraphLeaveTheOldRootAndWriterUsable)
             frames[0] = test_import::inline_leaf(0, "future", "value", 8);
         }
         else {
-            ASSERT_TRUE(inner_frame_build(frames[0].frame.data(), 4096, 0, {0}, {}));
+            ASSERT_TRUE(inner_frame_build(frames[0].frame.data(), frames[0].frame.size(), 0, {0}, {}));
         }
         const auto status = install(std::move(frames));
         EXPECT_EQ(status.code(), Code::kCorruption) << variant << ": " << status.to_string();

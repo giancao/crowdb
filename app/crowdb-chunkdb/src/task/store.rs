@@ -37,7 +37,7 @@ pub enum TaskStoreError {
     KeyMismatch,
     #[error("task transition lost its compare-and-write race")]
     Conflict,
-    #[error("task is outside this runtime domain or service slot authority")]
+    #[error("task is outside this runtime domain or service hash slot authority")]
     Authority,
 }
 
@@ -106,22 +106,7 @@ impl TaskStore {
         if previous.is_some_and(|old| !same_identity(old, next)) {
             return Err(TaskStoreError::IdentityChanged);
         }
-        let mut ops = Vec::with_capacity(3);
-        if let Some(old_index) = previous.and_then(index_key) {
-            ops.push(BatchOp::Delete {
-                key: Bytes::from(old_index),
-            });
-        }
-        ops.push(BatchOp::Put {
-            key: Bytes::from(canonical_key(next)),
-            value: Bytes::from(encode_chunk_task_value(next)),
-        });
-        if let Some(new_index) = index_key(next) {
-            ops.push(BatchOp::Put {
-                key: Bytes::from(new_index),
-                value: Bytes::new(),
-            });
-        }
+        let ops = transition_ops(previous, next);
         self.write_routed(&next.partition_id, &canonical_key(next), previous, &ops)
             .await
     }
@@ -172,7 +157,7 @@ impl TaskStore {
         Ok(tasks.into_values().collect())
     }
 
-    /// Move an Active chunk's one liveness task to a new deadline. The
+    /// Reuse the stored grant until renewal is due, then move the deadline. The
     /// canonical task is CAS-guarded; the old deadline index deletion and new
     /// index insertion are in the same batch. A claimed or replaced task is a
     /// conflict, which fences the owner from further writes.
@@ -183,12 +168,20 @@ impl TaskStore {
         now_ms: u64,
         liveness_ms: u64,
     ) -> Result<ChunkTaskValue, TaskStoreError> {
+        let authority = self.execution_authority();
         let current = self
             .get(chunk_id, TASK_KIND_FINALIZE_CHUNK, chunk_id)
             .await?
             .ok_or(TaskStoreError::Conflict)?;
-        if current.state != ChunkTaskState::Pending || current.source_revision != owner_generation {
+        self.check_submission(chunk_id, authority.as_ref())?;
+        if current.state != ChunkTaskState::Pending
+            || current.source_revision != owner_generation
+            || now_ms >= crate::lifecycle::writer_fence_at_ms(current.eligible_at_ms)
+        {
             return Err(TaskStoreError::Conflict);
+        }
+        if now_ms < crate::lifecycle::writer_renew_at_ms(current.updated_at_ms, current.eligible_at_ms) {
+            return Ok(current);
         }
         let mut renewed = current.clone();
         renewed.revision = renewed.revision.saturating_add(1);
@@ -283,6 +276,26 @@ impl TaskStore {
             .map_err(|error| TaskStoreError::Kv(error.to_string()))?;
         Ok(result.items)
     }
+}
+
+pub(crate) fn transition_ops(previous: Option<&ChunkTaskValue>, next: &ChunkTaskValue) -> Vec<BatchOp> {
+    let mut ops = Vec::with_capacity(3);
+    if let Some(old_index) = previous.and_then(index_key) {
+        ops.push(BatchOp::Delete {
+            key: Bytes::from(old_index),
+        });
+    }
+    ops.push(BatchOp::Put {
+        key: Bytes::from(canonical_key(next)),
+        value: Bytes::from(encode_chunk_task_value(next)),
+    });
+    if let Some(new_index) = index_key(next) {
+        ops.push(BatchOp::Put {
+            key: Bytes::from(new_index),
+            value: Bytes::new(),
+        });
+    }
+    ops
 }
 
 fn canonical_key(task: &ChunkTaskValue) -> Vec<u8> {

@@ -7,7 +7,7 @@ test('native diagnostics: Chunk ownership matches both durable maps and node sco
   const metricsRequests: string[] = [];
   page.on('request', request => { if (/\/metrics(?:\?|$)/.test(request.url())) metricsRequests.push(request.url()); });
   const observations = await Promise.all(['service', 'storage'].map(async layer => {
-    const response = await request.get(`/api/chunk-slots?layer=${layer}&view=bitmap`);
+    const response = await request.get(`/api/chunk-hash-slots?layer=${layer}&view=bitmap`);
     expect(response.status()).toBe(200);
     return response.json();
   }));
@@ -20,12 +20,12 @@ test('native diagnostics: Chunk ownership matches both durable maps and node sco
   for (let index = 0; index < observations.length; index++) {
     const title = index === 0 ? 'Chunk Serving Ownership' : 'Chunk Storage Ownership';
     const bitmap = page.getByRole('group', { name: `${title} bitmap` });
-  await expect(bitmap.locator('[data-slot]')).toHaveCount(1024);
+  await expect(bitmap.locator('[data-hash-slot]')).toHaveCount(1024);
   await expect.poll(() => bitmap.evaluate(element => {
     const style = getComputedStyle(element);
     return [style.gridTemplateColumns.split(' ').length, style.gridTemplateRows.split(' ').length];
   })).toEqual([128, 8]);
-    expect(await bitmap.locator('[data-slot]').evaluateAll(elements => elements.map(element => element.getAttribute('data-owner')))).toEqual(observations[index].owners);
+    expect(await bitmap.locator('[data-hash-slot]').evaluateAll(elements => elements.map(element => element.getAttribute('data-owner')))).toEqual(observations[index].owners);
     await expect(bitmap).toHaveAttribute('data-generation', observations[index].generation);
   }
   const serving = page.getByRole('group', { name: 'Chunk Serving Ownership bitmap' });
@@ -33,14 +33,14 @@ test('native diagnostics: Chunk ownership matches both durable maps and node sco
   await expect(serving.locator('[data-scope="unknown"]')).toHaveCount(0);
   const storage = page.getByRole('group', { name: 'Chunk Storage Ownership bitmap' });
   await expect(storage.locator('[data-scope="inside"]')).toHaveCount(1024);
-  await serving.locator('[data-slot="1023"]').click();
-  await expect(page.getByRole('complementary', { name: 'Chunk Serving Ownership slot properties' })).toContainText('Slot 1023');
+  await serving.locator('[data-hash-slot="1023"]').click();
+  await expect(page.getByRole('complementary', { name: 'Chunk Serving Ownership hash slot properties' })).toContainText('Hash slot 1023');
   await page.getByRole('region', { name: 'Chunk Serving Ownership', exact: true }).getByRole('button', { name: /^CDB-1 ·/ }).click();
   await expect(page.getByRole('group', { name: 'Chunk Storage Ownership bitmap' })).toHaveCount(0);
   await expect(serving.locator('[data-scope="inside"]')).toHaveCount(observations[0].owners.filter((owner: string) => owner === '1').length);
   await page.goBack();
   await expect(page.getByRole('group', { name: 'Chunk Storage Ownership bitmap' })).toBeVisible();
-  await expect(serving.locator('[data-slot="1023"]')).toHaveAttribute('aria-pressed', 'true');
+  await expect(serving.locator('[data-hash-slot="1023"]')).toHaveAttribute('aria-pressed', 'true');
   await page.goForward();
   await expect(page.getByRole('group', { name: 'Chunk Storage Ownership bitmap' })).toHaveCount(0);
   await page.goBack();

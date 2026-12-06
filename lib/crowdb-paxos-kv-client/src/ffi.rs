@@ -237,13 +237,16 @@ pub unsafe extern "C" fn crowdb_hw_list_binds(
 
 // ── ServiceRegistryClient FFI ─────────────────────────────────────
 
-/// Create a `ServiceRegistryClient` from kv-server management seeds.
+/// Create a `ServiceRegistryClient` from kv-server management seeds. Its
+/// registrations stay live for `registration_ttl_ms` after each heartbeat;
+/// the caller keeps that above its heartbeat interval.
 #[no_mangle]
 pub unsafe extern "C" fn crowdb_svc_client_create(
     seeds: *const *const c_char,
     num_seeds: usize,
+    registration_ttl_ms: u64,
 ) -> crowdb_svc_client_t {
-    if seeds.is_null() {
+    if seeds.is_null() || registration_ttl_ms == 0 {
         return ptr::null_mut();
     }
     let seed_vec: Vec<String> = (0..num_seeds)
@@ -260,7 +263,8 @@ pub unsafe extern "C" fn crowdb_svc_client_create(
         return ptr::null_mut();
     }
     let kv = PaxosKvClient::new(ClientConfig::new(seed_vec));
-    let svc = ServiceRegistryClient::from_shared(Arc::new(kv));
+    let svc = ServiceRegistryClient::from_shared(Arc::new(kv))
+        .with_registration_ttl(std::time::Duration::from_millis(registration_ttl_ms));
     Box::into_raw(Box::new(svc)) as crowdb_svc_client_t
 }
 

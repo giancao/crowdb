@@ -6,9 +6,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::Bytes;
 use crowdb_chunk_stream::{
-    memory::MemoryStreamStore, ActiveChunkDescriptor, ChunkStream, CursorAdvance, DurableCursor, Result,
-    StreamChunkStore, StreamConfig, StreamMetadataStore, StreamName, StreamPurpose, StreamRecord,
-    StreamRecordState, StreamRegistry, TrimmedChunk,
+    memory::MemoryStreamStore, ActiveChunkDescriptor, ChunkStream, DurableCursor, Result, StreamChunkStore,
+    StreamConfig, StreamMetadataStore, StreamName, StreamPurpose, StreamRecord, StreamRecordState,
+    StreamRegistry, TrimmedChunk,
 };
 use crowdb_protocol::common::ChunkId;
 
@@ -77,20 +77,6 @@ impl StreamChunkStore for TestGrowingChunks {
         self.store.write_mirrors(name, epoch, chunk, write).await
     }
 
-    async fn advance_cursor(
-        &self,
-        name: StreamName,
-        epoch: u64,
-        chunk: ChunkId,
-        expected: u64,
-        new: u64,
-        checksum: u32,
-    ) -> Result<CursorAdvance> {
-        self.store
-            .advance_cursor(name, epoch, chunk, expected, new, checksum)
-            .await
-    }
-
     async fn durable_cursor(&self, chunk: ChunkId, epoch: u64) -> Result<DurableCursor> {
         self.store.durable_cursor(chunk, epoch).await
     }
@@ -110,6 +96,10 @@ impl StreamChunkStore for TestGrowingChunks {
 
     async fn seal(&self, chunk: ChunkId, epoch: u64, cursor: u64) -> Result<()> {
         self.store.seal(chunk, epoch, cursor).await
+    }
+
+    async fn record_valid_length(&self, chunk: ChunkId, physical_end: u64) -> Result<()> {
+        self.store.record_valid_length(chunk, physical_end).await
     }
 
     async fn read(&self, chunk: ChunkId, offset: u64, length: usize) -> Result<Bytes> {
@@ -240,10 +230,6 @@ async fn stale_stream_capacity_does_not_reject_a_newer_durable_chunk_layout() {
     chunks
         .store
         .write_groups_for_tests(name, 1, active.chunk_id, 0, data.clone())
-        .await
-        .unwrap();
-    chunks
-        .advance_cursor(name, 1, active.chunk_id, 0, end, crc32fast::hash(&data))
         .await
         .unwrap();
     assert_eq!(

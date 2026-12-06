@@ -1,7 +1,11 @@
 //! Native immutable file identity and storage, independent of general S3 metadata.
 
-/// Lifetime of a table file grant, shared by catalog admission, issuance and file HTTP verification.
+/// Longest lifetime of a table file grant, and the lifetime a server uses when its configuration
+/// names none. A server shares its lifetime between catalog admission, issuance and file HTTP
+/// verification.
 pub const FILE_GRANT_TTL_MS: u64 = 30 * 60 * 1000;
+/// Shortest lifetime a server may be configured with.
+pub const MIN_FILE_GRANT_TTL_MS: u64 = 1000;
 
 mod assembly;
 mod avro;

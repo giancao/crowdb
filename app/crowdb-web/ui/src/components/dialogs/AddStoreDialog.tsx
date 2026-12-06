@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Dialog } from '../Dialog';
 import { Input } from '../ui/Input';
 import { useToast } from '../../contexts/ToastContext';
-import { addStore } from '../../api';
+import { addStore, getFreeKvIds } from '../../api';
 import { Node, CrowdbKVServerView } from '../../types';
 import { isCrowdbKVServerAvailable } from '../../data/crowdbKvServers';
 
@@ -57,6 +57,17 @@ export function AddStoreDialog({
     wasOpenRef.current = isOpen;
   }, [defaultSelectedNodeIds, defaultStoreId, isOpen]);
 
+  // The id offered is the backend's: it knows what would refuse the store. What the user typed stays.
+  const editedRef = useRef(false);
+  const offer = () => getFreeKvIds()
+    .then((ids) => { if (!editedRef.current) setStoreId(String(ids.store_id)); })
+    .catch(() => undefined);
+  useEffect(() => {
+    if (!isOpen) return;
+    editedRef.current = false;
+    void offer();
+  }, [isOpen]);
+
   const handleSubmit = async () => {
     if (!valid) return;
     setIsLoading(true);
@@ -72,6 +83,8 @@ export function AddStoreDialog({
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to create KV store';
       error(message);
+      // The id was taken meanwhile: offer the next one.
+      if (/already exists/i.test(message)) { editedRef.current = false; void offer(); }
     } finally {
       setIsLoading(false);
     }
@@ -105,7 +118,7 @@ export function AddStoreDialog({
           placeholder="7"
           inputMode="numeric"
           value={storeId}
-          onChange={(e) => setStoreId(e.target.value)}
+          onChange={(e) => { editedRef.current = true; setStoreId(e.target.value); }}
           autoFocus
         />
         <div className="tw-space-y-2">

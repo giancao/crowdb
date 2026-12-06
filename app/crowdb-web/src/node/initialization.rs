@@ -9,7 +9,7 @@ use crowdb_protocol::mgmt::node::{NodeControl, NodeServiceCredentials};
 use serde_json::{json, Value};
 
 use crate::{
-    error::{err_404, err_502, map_config_err, ErrorBody},
+    error::{err_502, map_config_err, ErrorBody},
     state::AppState,
 };
 
@@ -49,9 +49,6 @@ pub(crate) async fn trigger(
 }
 
 pub(crate) async fn status(State(state): State<AppState>) -> Result<Json<Value>, Failure> {
-    if state.node_monitor_url.is_none() {
-        return Err(err_404("Node monitor is not configured"));
-    }
     let path = state.runtime_root.join("prepared-bootstrap.json");
     if !path.exists() {
         return Ok(Json(json!({"phase": "idle"})));

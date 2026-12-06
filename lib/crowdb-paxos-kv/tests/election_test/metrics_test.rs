@@ -43,8 +43,8 @@ fn counter_total(registry: &Mutex<MetricsRegistry>, name: &str) -> Option<u64> {
 fn election_count_bumps_on_become_candidate() {
     let (replica, registry) = replica_with_registry();
     let before = election_total(&registry);
-    replica.become_candidate(1);
-    replica.become_candidate(2);
+    assert!(replica.become_candidate(1));
+    assert!(replica.become_candidate(2));
     let after = election_total(&registry);
     assert_eq!(
         after - before,
@@ -56,7 +56,7 @@ fn election_count_bumps_on_become_candidate() {
 #[test]
 fn snapshot_reflects_current_term_and_role_state() {
     let replica = PxLocalReplica::new(7, PxLocalReplicaRole::Follower);
-    replica.become_candidate(5);
+    assert!(replica.become_candidate(5));
     let snap = replica.election_state_view(3, ElectionCounters::default());
     assert_eq!(snap.current_term, 5);
     assert_eq!(snap.bulk_phase1_in_flight_slots, 3);
@@ -90,7 +90,7 @@ fn follower_snapshot_has_no_lease_remaining() {
 #[test]
 fn step_down_preserves_term_and_does_not_rebump_election_counter() {
     let (replica, registry) = replica_with_registry();
-    replica.become_candidate(5);
+    assert!(replica.become_candidate(5));
     assert_eq!(
         election_total(&registry),
         1,

@@ -270,6 +270,7 @@ class DiskIOUring
         // Batched submission flag.
         std::atomic<bool> pending_submit{false};
 
+        std::atomic<size_t>          queued_entries{0};
         std::atomic<CallbackEntry *> owned_incoming{nullptr};
         CallbackEntry               *owned_pending{nullptr}; // poll owner only
 
@@ -315,7 +316,8 @@ class DiskIOUring
                              IOCompletion complete);
     void        submit_owned_command(int fd, const struct io_uring_sqe &command, IOCompletion complete);
     int         try_submit_owned_command(int fd, const struct io_uring_sqe &command, IOCompletion &complete);
-    void        enqueue_owned(Pipeline &pipeline, CallbackEntry *entry);
+    void        track_submission(int fd);
+    void        queue_submission(Pipeline &pipeline, CallbackEntry *entry);
     void        submit_pending_owned(Pipeline &pipeline);
     static void complete_entry(CallbackEntry *entry, int result);
     static void delete_entry(CallbackEntry *entry) noexcept;

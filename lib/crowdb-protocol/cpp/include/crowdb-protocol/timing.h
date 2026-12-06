@@ -10,7 +10,7 @@ namespace crowdb::protocol
 
 // Shared write-admission ceilings used by DiskIO and tail recovery.
 // A server may enforce shorter windows but cannot extend these bounds.
-inline constexpr uint64_t kMaxWriteRequestAgeMs     = 30'000;
+inline constexpr uint64_t kMaxWriteRequestAgeMs     = 60'000;
 inline constexpr uint64_t kMaxWriteClockSkewMs      = 1'000;
 inline constexpr uint64_t kDefaultSelfFenceMarginMs = 1'000;
 

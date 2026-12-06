@@ -1,6 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 #include "common/test_chunk_root.h"
+#include "common/test_page_member.h"
 
 #include <future>
 
@@ -8,7 +9,7 @@ namespace crowdb::tree::test_chunk
 {
 TEST(ChunkFixedPackAsync, MirrorFailureJoinsEveryAcceptedWriteBeforeTerminatingAndKeepsTheStage)
 {
-    TestRootBackend                                                backend;
+    TestRootPageStore                                              backend;
     std::array<std::optional<detail::ChunkTransportCompletion>, 2> pending;
     backend.transport->after_write_async = [&](uint32_t mirror, auto completion) {
         pending[mirror] = std::move(completion);
@@ -18,7 +19,7 @@ TEST(ChunkFixedPackAsync, MirrorFailureJoinsEveryAcceptedWriteBeforeTerminatingA
     detail::ChunkStageId        stage;
     detail::ChunkId             chunk;
     ASSERT_TRUE(backend.ids->next(PagePurpose::kBtreePage, &stage, &chunk).ok());
-    std::array<uint8_t, 32>                  bytes{};
+    const auto                               bytes = test_page::member<64>();
     detail::ChunkFixedPackRef                ref;
     const detail::ChunkFixedPackStore::Write input{.input = bytes, .out = &ref};
     std::promise<Status>                     result;

@@ -88,6 +88,7 @@ pub async fn seed(control: &Group0ControlPlane, distribution: &[(u64, u64)], gen
             instance_id: owner,
             rpc_endpoint: format!("127.0.0.1:{}", 17000 + owner),
             last_heartbeat_ms: u64::MAX,
+            ttl_ms: 15_000,
             extra: Some(ServiceExtra {
                 chunk_kv: Some(extra),
                 ..Default::default()

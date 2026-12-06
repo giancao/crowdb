@@ -104,10 +104,34 @@ impl NodeServiceForTests {
         super::stop_unhealthy(&self.profile, &mut self.processes, intent).await
     }
 
+    /// The configuration `intent` would start its service with.
+    ///
+    /// # Errors
+    /// Rejects a malformed override and one that changes a generated key.
+    pub fn compose_for_tests(profile: &DeploymentProfile, intent: &NodeServiceIntent) -> Result<String> {
+        super::composition::compose(profile, intent)
+    }
+
     /// # Errors
     /// Propagates production authority, process and readiness errors.
     pub async fn execute_for_tests(&mut self, intent: NodeServiceIntent) -> Result<Value> {
         execute(&self.profile, &mut self.processes, intent).await
+    }
+
+    /// Start what a setup pass has published, as the monitor does when the
+    /// pass ends.
+    ///
+    /// # Errors
+    /// Propagates journal and process observation errors.
+    pub async fn start_published_for_tests(&mut self) -> Result<()> {
+        if self.health.is_none() {
+            self.health = Some(super::super::health::NodeHealth::new(&self.profile)?);
+        }
+        self.health
+            .as_mut()
+            .ok_or("missing test health worker")?
+            .start_published(&self.profile, &mut self.processes)
+            .await
     }
 
     /// Reconcile committed recovery intents through the production dependency gate.

@@ -20,7 +20,7 @@ async fn append_offset_prefetch_survives_cursor_progress_and_live_writer_protect
             0,
             0,
             3,
-            ChunkType::S3,
+            ChunkType::S3Shared,
             writer_epoch,
             30_000,
         )
@@ -112,6 +112,7 @@ async fn assert_live_writer_protects_group(
             &group_id,
             fence,
             ReservationUpdate {
+                failed_parity: None,
                 strip_sequence: first.strip_sequence,
                 action: StripReservationAction::Consume,
                 acknowledged_cursor: u64::from(first.chunk_offset + first.capacity) * 1024,
@@ -142,6 +143,7 @@ pub(super) async fn confirm_group(
                 group_id,
                 *fence,
                 ReservationUpdate {
+                    failed_parity: None,
                     strip_sequence: strip.strip_sequence,
                     action: StripReservationAction::Consume,
                     acknowledged_cursor: cursor,
@@ -157,6 +159,7 @@ pub(super) async fn confirm_group(
                 group_id,
                 *fence,
                 ReservationUpdate {
+                    failed_parity: None,
                     strip_sequence: strip.strip_sequence,
                     action: StripReservationAction::Confirm,
                     acknowledged_cursor: cursor,
@@ -177,7 +180,18 @@ async fn reservation_confirmation_conflict_reloads_durable_chunk() {
     let harness = ChunkdbHarness::start(&cluster).await;
     let chunk = harness
         .handler
-        .allocate_chunk(None, 1, 1, StripType::Mirror, 0, 0, 3, ChunkType::S3, 91, 30_000)
+        .allocate_chunk(
+            None,
+            1,
+            1,
+            StripType::Mirror,
+            0,
+            0,
+            3,
+            ChunkType::S3Shared,
+            91,
+            30_000,
+        )
         .await
         .unwrap();
     let chunk_id = chunk.id.unwrap();
@@ -208,6 +222,7 @@ async fn reservation_confirmation_conflict_reloads_durable_chunk() {
     fence.expected_modify_ts = reserved.chunk.modify_ts;
     let strip = &reserved.group.as_ref().unwrap().strips[0];
     let mut update = ReservationUpdate {
+        failed_parity: None,
         strip_sequence: strip.strip_sequence,
         action: StripReservationAction::Consume,
         acknowledged_cursor: u64::from(strip.chunk_offset + strip.capacity) * 1024,

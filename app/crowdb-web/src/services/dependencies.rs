@@ -3,24 +3,11 @@
 
 use crate::state::AppState;
 
-pub(crate) async fn group0_ready(state: &AppState) -> bool {
-    if state.service_operations.load().contains("cluster/init") {
-        return false;
-    }
-    let sysmd = crowdb_paxos_kv_client::CrowdbSysmdClient::from_shared(state.kv_client().await);
-    tokio::time::timeout(std::time::Duration::from_secs(2), sysmd.get_group(0, 0))
-        .await
-        .is_ok_and(|result| result.is_ok_and(|group| group.is_some()))
-}
 use axum::{extract::State, Json};
 use crowdb_console_shared::config::ServiceType;
 use crowdb_paxos_kv_client::{HardwareClient, ServiceRegistryClient};
 use serde_json::{json, Value};
 use std::collections::HashSet;
-
-pub(super) async fn authority(State(state): State<AppState>) -> Json<Value> {
-    Json(json!({"ready": group0_ready(&state).await}))
-}
 
 pub(super) async fn storage(State(state): State<AppState>) -> Json<Value> {
     let reason = tokio::time::timeout(std::time::Duration::from_secs(2), storage_wait_reason(&state))
@@ -30,20 +17,11 @@ pub(super) async fn storage(State(state): State<AppState>) -> Json<Value> {
 }
 
 pub(super) async fn storage_wait_reason(state: &AppState) -> Option<String> {
-    let Ok(selected) = super::plans::selected_nodes(state, "diskio") else {
-        return Some("Waiting: DiskIO service plans could not be read".into());
-    };
     let servers = state.config.read().unwrap().servers.clone();
     let diskio: Vec<_> = servers
         .iter()
         .filter(|server| server.service_type == ServiceType::Diskio)
         .collect();
-    if selected
-        .iter()
-        .any(|node| !diskio.iter().any(|server| server.node_id == Some(*node)))
-    {
-        return Some("Waiting: deploy selected DiskIO services before starting ChunkDB".into());
-    }
     let client = state.kv_client().await;
     let registry = ServiceRegistryClient::from_shared(client.clone());
     let Ok(instances) = registry.read_all_diskio_instances().await else {
@@ -84,15 +62,9 @@ pub(super) async fn storage_wait_reason(state: &AppState) -> Option<String> {
 }
 
 pub(super) async fn chunk_kv_wait_reason(state: &AppState) -> Option<String> {
-    let Ok(selected) = super::plans::selected_nodes(state, "chunkdb") else {
-        return Some("Waiting: ChunkDB service plans could not be read".into());
-    };
     let registry = ServiceRegistryClient::from_shared(state.kv_client().await);
-    let Ok(instances) = registry.read_all_chunkdb_instances().await else {
+    if registry.read_all_chunkdb_instances().await.is_err() {
         return Some("Waiting: live ChunkDB registry is unavailable".into());
-    };
-    if instances.len() < selected.len() {
-        return Some("Waiting: every selected ChunkDB must register before starting Chunk-KV".into());
     }
     None
 }

@@ -1,8 +1,8 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! Per-node configuration cache: single JSON file replacing per-group
-//! `GroupConfigStore` files.
+//! Per-node configuration cache: one JSON file for all the groups a node
+//! hosts.
 //!
 //! `NodeConfig` is the durable, per-node snapshot of all stores and
 //! groups hosted on this node, including their membership. On restart,
@@ -46,6 +46,8 @@ pub struct NodeGroupEntry {
     pub members: Vec<PxGroupMember>,
     #[serde(default)]
     pub membership_epoch: u64,
+    #[serde(default)]
+    pub membership_boundary_slot: u64,
     #[serde(default)]
     pub term: u64,
 }
@@ -106,6 +108,7 @@ impl NodeConfig {
         {
             existing.members.clone_from(&config.members);
             existing.membership_epoch = config.membership_epoch;
+            existing.membership_boundary_slot = config.membership_boundary_slot;
             existing.term = config.term;
             existing.replica_id = replica_id;
         } else {
@@ -114,6 +117,7 @@ impl NodeConfig {
                 replica_id,
                 members: config.members.clone(),
                 membership_epoch: config.membership_epoch,
+                membership_boundary_slot: config.membership_boundary_slot,
                 term: config.term,
             });
         }
@@ -162,6 +166,15 @@ impl NodeConfigStore {
         &self.config_path
     }
 
+    /// Whether the config file exists. A node that has created a group has
+    /// one: the group's entry is written before its journal directory.
+    ///
+    /// # Errors
+    /// Returns IO error if the file's presence cannot be determined.
+    pub async fn exists(&self) -> io::Result<bool> {
+        fs::try_exists(&self.config_path).await
+    }
+
     /// Load the full node config, or `NodeConfig::default()` if no file
     /// exists.
     ///
@@ -192,6 +205,7 @@ impl NodeConfigStore {
             term: g.term,
             members: g.members.clone(),
             membership_epoch: g.membership_epoch,
+            membership_boundary_slot: g.membership_boundary_slot,
         }))
     }
 

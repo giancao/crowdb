@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026-present Gian <crow.db@outlook.com>
 # Licensed under the Apache License, Version 2.0.
-"""Explicit native measurement fixture; never an installed product command."""
+"""Explicit measurement fixture whose services run in containers of the node image; never an installed product command."""
 
 import argparse
 import json
@@ -90,10 +90,11 @@ def setup(args):
         empty = root / "owned"
         empty.mkdir(mode=0o700)
         environment = dict(os.environ)
-        for setting in ("LD_PRELOAD", "ASAN_OPTIONS"):
-            override = environment.pop("CROWDB_FIXTURE_" + setting, None)
-            if override is not None:
-                environment[setting] = override
+        # The worker hands these options to the servers of a sanitizer image; the
+        # caller's own ASAN_OPTIONS stay with the caller.
+        override = environment.pop("CROWDB_FIXTURE_ASAN_OPTIONS", None)
+        if override is not None:
+            environment["ASAN_OPTIONS"] = override
         worker = subprocess.Popen([str(binary), "--root", str(empty), "--state", str(args.state),
             "--owner-pid", str(args.owner_pid), "--", *args.arguments], stdout=log, stderr=log,
             start_new_session=True, env=environment)

@@ -37,7 +37,7 @@ async function deletion() {
     throw new Error(`Unexpected request: ${options?.method} ${input}`);
   });
   vi.stubGlobal('fetch', fetcher);
-  render(<DomainProvider initialDomain={Domain.S3}><SelectionProvider><S3View active readonly={false} onChunk={vi.fn()} /></SelectionProvider></DomainProvider>);
+  render(<DomainProvider initialDomain={Domain.S3}><SelectionProvider><S3View active onChunk={vi.fn()} /></SelectionProvider></DomainProvider>);
   const buckets = await screen.findByRole('table', { name: 'S3 bucket list' });
   fireEvent.click(await within(buckets).findByRole('button', { name: 'photos' }));
   fireEvent.click(await screen.findByRole('button', { name: 'delete.txt' }));

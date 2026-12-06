@@ -22,10 +22,10 @@ mod reconfiguration;
 mod routing;
 mod snapshot;
 
-mod slot_map;
-mod slot_map_recovery;
-mod slot_map_validation;
+mod hash_slot_map;
+mod hash_slot_map_recovery;
+mod hash_slot_map_validation;
 
 mod handoff_fixture;
-mod slot_handoff;
-mod slot_publication;
+mod hash_slot_handoff;
+mod hash_slot_publication;

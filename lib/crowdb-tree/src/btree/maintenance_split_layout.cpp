@@ -25,11 +25,13 @@ Status primary_bytes(Slice key, const LogicalCell &cell, const PageMaintenanceLi
 }
 } // namespace
 
-SplitWindowCursor::SplitWindowCursor(std::shared_ptr<const PageState> page, const PageMaintenanceLimits &limits)
+SplitWindowCursor::SplitWindowCursor(std::shared_ptr<const PageState> page, const PageMaintenanceLimits &limits,
+                                     bool final_pages)
     : page_(std::move(page)),
       limits_(limits),
       layout_(limits.metadata),
-      cursor_(page_, page_ ? page_->range : PageKeyRange{}, UINT64_MAX, limits.max_sources, false, limits.metadata)
+      cursor_(page_, page_ ? page_->range : PageKeyRange{}, UINT64_MAX, limits.max_sources, false, limits.metadata),
+      final_pages_(final_pages)
 {
     layout_.source = page_;
 }
@@ -78,6 +80,17 @@ Status SplitWindowCursor::advance(bool complete)
         if (complete && step_entries == limits.max_work_entries) {
             return Status::Ok();
         }
+        if (const auto cell = cursor_.cell(); final_pages_ && cell.tombstone() && cell.slot <= limits.gc_floor) {
+            ++step_entries;
+            cursor_.next();
+            if (!cursor_.status().ok()) {
+                return cursor_.status();
+            }
+            if (cursor_.needs_base()) {
+                return Status::Ok();
+            }
+            continue;
+        }
         const bool work_limit = !complete && entries_ == limits.max_work_entries;
         size_t     bytes      = 0;
         if (!work_limit) {
@@ -125,6 +138,29 @@ Status SplitWindowCursor::advance(bool complete)
     layout->statistics.push_back(current_stats_);
     done_ = true;
     return Status::Ok();
+}
+
+size_t SplitWindowCursor::whole_bytes() const noexcept
+{
+    size_t bytes = kPageOverhead;
+    for (const auto output : layout_.primary_bytes) {
+        bytes += output - kPageOverhead;
+    }
+    return bytes;
+}
+
+void SplitWindowCursor::keep_whole()
+{
+    LeafLayoutStats stats;
+    for (const auto &output : layout_.statistics) {
+        stats.kv_count += output.kv_count;
+        stats.kv_bytes += output.kv_bytes;
+        stats.key_bytes += output.key_bytes;
+    }
+    const auto bytes = whole_bytes();
+    layout_.separators.clear();
+    layout_.primary_bytes.assign(1, bytes);
+    layout_.statistics.assign(1, stats);
 }
 
 Status plan_split_window(const std::shared_ptr<const PageState> &page, const PageMaintenanceLimits &limits,

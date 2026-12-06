@@ -50,8 +50,11 @@ test('native topology: three racks grow one replica and retain three complete le
   await createStore(request, 199, [1]);
   await createGroup(request, 199, 1990, 19900, [1]);
   for (const node_id of [2, 3]) {
-    const response = await request.post('/api/stores/199/groups/1990/replicas', { data: { node_id, replica_id: 19899 + node_id } });
-    expect(response.status(), await response.text()).toBe(201);
+    const response = await request.post('/api/stores/199/groups/1990/replicas', { data: { node_id } });
+    expect(response.status(), await response.text()).toBe(202);
+    // The leader of Group 0 carries the addition out; the group takes the next one when it is done.
+    await expect.poll(async () => (await json(request, '/api/stores/199/groups/1990')).change?.step,
+      { timeout: 10_000, intervals: [100] }).toBe('done');
   }
   for (const group of [1991, 1992]) await createGroup(request, 199, group, group * 10, [1, 2, 3]);
   for (const group of [1990, 1991, 1992]) await leader(request, 199, group, [1, 2, 3]);

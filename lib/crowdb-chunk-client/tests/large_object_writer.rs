@@ -30,6 +30,7 @@ fn location_proto_round_trip_single() {
         length: 50 * 1024 * 1024,
         logical_offset: 0,
         logical_length: 50 * 1024 * 1024,
+        padding_length: 0,
     };
     let bytes = bincode::serialize(&loc).unwrap();
     let back: ProtoLocation = bincode::deserialize(&bytes).unwrap();
@@ -48,6 +49,7 @@ fn location_proto_bytes_round_trip_3_entries() {
             length: 8 * 1024 * 1024,
             logical_offset: i * 8 * 1024 * 1024,
             logical_length: 8 * 1024 * 1024,
+            padding_length: 0,
         })
         .collect();
 
@@ -60,7 +62,7 @@ fn location_proto_bytes_round_trip_3_entries() {
 
 #[test]
 fn chunk_client_config_defaults() {
-    let cfg = ChunkClientConfig::new(crowdb_protocol::chunkdb::rpc::ChunkType::S3);
+    let cfg = ChunkClientConfig::new(crowdb_protocol::chunkdb::rpc::ChunkType::S3Dedicated);
     assert_eq!(cfg.max_chunk_size, 1024 * 1024 * 1024);
     assert_eq!(cfg.prefetch_strips_per_chunk, 1);
     assert_eq!(cfg.parity_depth, 2);

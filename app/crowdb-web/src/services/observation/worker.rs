@@ -43,9 +43,6 @@ impl Drop for SamplingLease {
 /// # Errors
 /// Rejects an already running observer.
 pub fn start_service_observer(state: &AppState) -> Result<Option<ServiceObserver>, &'static str> {
-    if state.node_monitor_url.is_none() {
-        return Ok(None);
-    }
     start(state, Arc::new(Production)).map(Some)
 }
 
@@ -65,9 +62,6 @@ fn start(
     state: &AppState,
     source: Arc<dyn ServiceObservationSource>,
 ) -> Result<ServiceObserver, &'static str> {
-    if state.node_monitor_url.is_none() {
-        return Err("Service sampling requires an owning monitor");
-    }
     state
         .service_observations
         .running

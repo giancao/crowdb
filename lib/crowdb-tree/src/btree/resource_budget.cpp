@@ -93,12 +93,16 @@ struct ResourceBudget::State
         }
     }
 
-    std::optional<Credit> reserve(const std::shared_ptr<Account> &account, size_t category, size_t amount) noexcept
+    std::optional<Credit> reserve(const std::shared_ptr<Account> &account, size_t category, size_t amount,
+                                  bool *memory_denied = nullptr) noexcept
     {
         if (category >= kClasses || closed.load(std::memory_order_acquire)) {
             return {};
         }
         if (category == static_cast<size_t>(BudgetClass::kAdmittedWriter) && memory_exhausted(account)) {
+            if (memory_denied != nullptr) {
+                *memory_denied = true;
+            }
             denied(*account, category, false);
             return {};
         }
@@ -448,6 +452,11 @@ bool AllocationReservation::claim(size_t bytes) noexcept
 
 void AllocationReservation::release(size_t bytes) noexcept
 {
+    release(bytes, nullptr);
+}
+
+void AllocationReservation::release(size_t bytes, ResourceBudget::Wakeup *later) noexcept
+{
     auto state     = account_->state_;
     auto remaining = available_.load(std::memory_order_acquire);
     while ((remaining & kSealed) == 0) {
@@ -461,7 +470,7 @@ void AllocationReservation::release(size_t bytes) noexcept
         }
     }
     if (parent_) {
-        parent_->release(bytes);
+        parent_->release(bytes, later);
         return;
     }
     account_->allocated_[category_].fetch_sub(bytes, std::memory_order_relaxed);
@@ -469,6 +478,10 @@ void AllocationReservation::release(size_t bytes) noexcept
     state->freed_bytes(*account_, category_, bytes);
     account_->used_[category_].fetch_sub(bytes, std::memory_order_acq_rel);
     state->used[category_].fetch_sub(bytes, std::memory_order_acq_rel);
+    if (later != nullptr) {
+        later->add(std::move(state));
+        return;
+    }
     state->notify();
 }
 
@@ -593,7 +606,42 @@ std::optional<ResourceBudget::Credit> ResourceBudget::Credit::split(size_t amoun
     return part;
 }
 
+ResourceBudget::Wakeup::~Wakeup()
+{
+    deliver();
+}
+
+void ResourceBudget::Wakeup::add(std::shared_ptr<State> state) noexcept
+{
+    for (auto &held : states_) {
+        if (held == state) {
+            return;
+        }
+        if (!held) {
+            held = std::move(state);
+            return;
+        }
+    }
+    // More hosts than one scope can touch: wake this one now instead of losing it.
+    assert(false);
+    state->notify();
+}
+
+void ResourceBudget::Wakeup::deliver() noexcept
+{
+    for (auto &held : states_) {
+        if (auto state = std::move(held)) {
+            state->notify();
+        }
+    }
+}
+
 void ResourceBudget::Credit::release() noexcept
+{
+    release(nullptr);
+}
+
+void ResourceBudget::Credit::release(Wakeup *later) noexcept
 {
     if (!account_) {
         return;
@@ -614,6 +662,10 @@ void ResourceBudget::Credit::release() noexcept
     }
     account->used_[category_].fetch_sub(amount, std::memory_order_acq_rel);
     state->used[category_].fetch_sub(amount, std::memory_order_acq_rel);
+    if (later != nullptr) {
+        later->add(std::move(state));
+        return;
+    }
     state->notify();
 }
 
@@ -815,11 +867,12 @@ bool ResourceBudget::claim_allocation(const std::shared_ptr<Account> &account, B
     return true;
 }
 
-void ResourceBudget::release_allocation(const std::shared_ptr<Account> &account, BudgetClass category,
-                                        size_t bytes) noexcept
+void ResourceBudget::release_allocation(const std::shared_ptr<Account> &account, BudgetClass category, size_t bytes,
+                                        Wakeup *later) noexcept
 {
     if (account) {
         Credit allocation(account, static_cast<size_t>(category), bytes, true);
+        allocation.release(later);
     }
 }
 
@@ -830,7 +883,7 @@ const void *ResourceBudget::allocation_domain(const std::shared_ptr<Account> &ac
 
 bool ResourceBudget::transfer_allocation(
     const std::shared_ptr<Account> &from, const std::shared_ptr<Account> &to, BudgetClass category, size_t bytes,
-    const std::array<size_t, static_cast<size_t>(AllocationKind::kCount)> &physical) noexcept
+    const std::array<size_t, static_cast<size_t>(AllocationKind::kCount)> &physical, Wakeup *later) noexcept
 {
     const auto index = static_cast<size_t>(category);
     if (!to || (from && from->state_ != to->state_) || index >= kClasses || category == BudgetClass::kIo ||
@@ -867,7 +920,12 @@ bool ResourceBudget::transfer_allocation(
         assert(old >= physical[kind]);
     }
     // Host admission is unchanged: these are the same live allocations.
-    from->state_->notify();
+    if (later != nullptr) {
+        later->add(from->state_);
+    }
+    else {
+        from->state_->notify();
+    }
     return true;
 }
 
@@ -909,13 +967,14 @@ std::shared_ptr<ResourceBudget::Account> ResourceBudget::make_account(Limits    
 }
 
 std::optional<ResourceBudget::Credit> ResourceBudget::try_reserve(const std::shared_ptr<Account> &account,
-                                                                  BudgetClass category, size_t amount) noexcept
+                                                                  BudgetClass category, size_t amount,
+                                                                  bool *memory_denied) noexcept
 {
     if (!account) {
         return {};
     }
     auto state  = account->state_;
-    auto credit = state->reserve(account, static_cast<size_t>(category), amount);
+    auto credit = state->reserve(account, static_cast<size_t>(category), amount, memory_denied);
     if (!credit) {
         record_work(account->work_metrics(), TreeWorkCounter::AdmissionRejected, 1, TreeWorkCause::Allocation);
         // A failed host acquisition rolls back a temporary Tree charge. A

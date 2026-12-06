@@ -36,6 +36,12 @@ impl FileGrantIssuer {
         })
     }
 
+    /// The longest grant lifetime this issuer signs or accepts.
+    #[must_use]
+    pub const fn max_ttl_ms(&self) -> u64 {
+        self.max_ttl_ms
+    }
+
     /// # Errors
     /// Rejects invalid scopes, byte limits and grants exceeding the catalog's delegation bound.
     pub fn issue(&self, grant: FileGrant) -> Result<FileCredentials, FileGrantError> {

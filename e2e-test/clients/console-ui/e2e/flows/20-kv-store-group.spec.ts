@@ -5,6 +5,7 @@
 import { test, expect } from '../fixtures/realBackend';
 import { apiContext, addGroup, createStore } from '../fixtures/localSetup';
 import { step } from '../fixtures/stepTimer';
+import { containerControl } from '../fixtures/containerControl';
 import { javascriptErrors } from '../fixtures/javascriptErrors';
 
 test.describe('kv cluster · store + group CRUD', () => {
@@ -218,8 +219,117 @@ test.describe('kv cluster · store + group CRUD', () => {
       const stores = await groupApi.get('/api/stores');
       expect(stores.ok(), await stores.text()).toBe(true);
       expect(await stores.json()).not.toEqual(expect.arrayContaining([expect.objectContaining({ store_id: 88 })]));
+
+      // The ids the dialogs offer are accepted as they are: for a new store and its first group, and again
+      // for the store that takes the place of one that was deleted. Nothing is typed into the dialogs.
+      await step('del-replica-group: offered ids are accepted, also after a deletion', async () => {
+        const aside = page.getByRole('complementary', { name: 'Cluster tree sidebar' });
+        const offered = aside.getByTestId('tree-node-S-78').locator(':scope > [role="treeitem"]');
+        for (const round of ['first', 'again']) {
+          await aside.getByRole('button', { name: 'datacenter', exact: true }).click({ button: 'right' });
+          await page.getByRole('menuitem', { name: 'Add Store', exact: true }).click();
+          const addStore = page.getByRole('dialog', { name: 'Add KV Store' });
+          // Store 77 is the highest in use; store 88 is gone.
+          await expect(addStore.getByLabel('KV Store ID (numeric)'), round).toHaveValue('78', { timeout: 3_000 });
+          await addStore.getByRole('button', { name: /create kv store/i }).click();
+          await expect(offered, round).toBeVisible({ timeout: 3_000 });
+
+          await offered.click({ button: 'right' });
+          await page.getByRole('menuitem', { name: /add group/i }).click();
+          const addGroupDialog = page.getByRole('dialog', { name: 'Add Group' });
+          await expect(addGroupDialog.getByLabel('Group ID (numeric)'), round).toHaveValue('1', { timeout: 3_000 });
+          await expect(addGroupDialog.getByLabel('Starting Replica ID (numeric)'), round).toHaveValue('1', { timeout: 3_000 });
+          await addGroupDialog.getByRole('button', { name: /create group/i }).click();
+          await expect.poll(async () => {
+            const response = await groupApi.get('/api/stores/78/groups');
+            return response.ok() ? (await response.json()).map((group: { group_id: number }) => group.group_id) : [];
+          }, { message: round, timeout: 3_000, intervals: [100] }).toEqual([1]);
+          if (round === 'again') break;
+
+          await offered.click({ button: 'right' });
+          await page.getByRole('menuitem', { name: 'Delete Store', exact: true }).click();
+          await page.getByRole('dialog', { name: 'Delete Store', exact: true }).getByRole('button', { name: 'Delete Store', exact: true }).click();
+          await expect(offered).toHaveCount(0);
+        }
+      });
     } finally {
       await groupApi.dispose();
     }
   });
+});
+
+test('confirms replacement of a damaged voter and removal of an unreachable voter', async ({ page, baseURL }) => {
+  const api = await apiContext(baseURL!);
+  const path = '/api/stores/7/groups/70';
+  const aside = page.getByRole('complementary', { name: 'Cluster tree sidebar' });
+  const group = async () => {
+    const response = await api.get(path);
+    expect(response.ok(), await response.text()).toBeTruthy();
+    return response.json();
+  };
+  const witness = async () => {
+    const response = await api.get(path + '/kv/get?key=witness');
+    expect(response.ok(), await response.text()).toBeTruthy();
+    expect((await response.json()).value_utf8).toBe('chosen');
+  };
+  try {
+    await page.goto('/');
+    await page.getByTestId('domain-kv').click();
+    // Replica 3 also exists in Group 0. Scope the menu to the business group.
+    const groupItem = aside.getByTestId('tree-node-G-7-70');
+    const replicaRow = (id: number) => groupItem.getByTestId(`tree-node-LR-7-70-${id}`).getByRole('treeitem');
+    const openDeleteDialog = async (id: number) => {
+      await expect(page.locator('.crowdb-console')).toHaveAttribute('data-management', 'authorized', { timeout: 30_000 });
+      await replicaRow(id).click({ button: 'right' });
+      await page.getByRole('menuitem', { name: 'Delete Replica', exact: true }).click();
+      return page.getByRole('dialog', { name: 'Delete Replica' });
+    };
+    await expect(groupItem.getByTestId('replica-damaged')).toBeVisible();
+    await replicaRow(3).click({ button: 'right' });
+    await page.getByRole('menuitem', { name: 'Replace Damaged Replica…' }).click();
+    const replace = page.getByRole('dialog', { name: 'Replace damaged replica 3?' });
+    await expect(replace).toContainText('The damaged journal is kept');
+    await replace.getByRole('button', { name: 'Replace Replica', exact: true }).click();
+    await expect.poll(async () => {
+      const result = await group();
+      return result.state === 'healthy' && result.replicas.some((r: {replica_id: number, state: string}) =>
+        r.replica_id === 4 && r.state === 'running');
+    }, { timeout: 30_000, intervals: [100] }).toBe(true);
+    await witness();
+    const returned = replicaRow(4);
+    // The replacement also displays unknown health while it is catching up.
+    await expect(returned.getByTitle('Healthy', { exact: true })).toBeVisible({ timeout: 30_000 });
+    const control = process.env.CROWDB_E2E_CONTROL;
+    await containerControl(control, { action: 'pause', node: 2 });
+    try {
+      await expect.poll(async () => (await group()).replicas.find((r: {replica_id: number}) => r.replica_id === 4)?.state,
+        { timeout: 10_000, intervals: [100] }).toBe('unknown');
+      // The menu uses the sidebar snapshot. The health badge is icon-only,
+      // while an unknown role has the same title and displays a question mark.
+      const unknownHealth = returned.getByTitle('Unknown', { exact: true }).filter({ hasText: /^$/ });
+      await expect(unknownHealth).toBeVisible({ timeout: 30_000 });
+      const remove = await openDeleteDialog(4);
+      await expect(remove).toContainText('The node of replica 4 does not answer.');
+      await expect(remove).toContainText('2 voters remaining. Tolerated voter failures: 0.');
+      await remove.getByRole('button', { name: 'Cancel' }).click();
+      expect((await group()).replicas).toHaveLength(3);
+      await openDeleteDialog(4);
+      const request = page.waitForRequest(r => r.method() === 'DELETE' && r.url().endsWith('/replicas/4?unreachable=true'));
+      await remove.getByRole('button', { name: 'Delete Replica' }).click();
+      await request;
+      await expect.poll(async () => (await group()).replicas.map((r: {replica_id: number}) => r.replica_id).sort(),
+        { timeout: 30_000, intervals: [100] }).toEqual([1, 2]);
+      await witness();
+    } finally {
+      await containerControl(control, { action: 'unpause', node: 2 });
+    }
+    await expect(page.getByRole('dialog', {name:'Delete Replica'})).toBeHidden({timeout:30_000});
+    await expect(returned).toHaveCount(0, { timeout: 30_000 });
+    const shrink = await openDeleteDialog(1);
+    await expect(shrink).toContainText('1 voter remaining. Tolerated voter failures: 0.');
+    await shrink.getByRole('button', { name: 'Cancel' }).click();
+    expect((await group()).replicas).toHaveLength(2);
+  } finally {
+    await api.dispose();
+  }
 });

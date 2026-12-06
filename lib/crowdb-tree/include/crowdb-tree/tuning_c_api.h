@@ -34,7 +34,18 @@ struct ct_tree_tuning
     size_t   maintenance_metadata_bytes;
     size_t   cache_max_pages;
     uint32_t memtable_flush_count;
+    // Persistent root retention; see Config::min_retained_roots.
+    uint32_t min_retained_roots;
+    uint64_t root_retention_duration_ms;
+    uint32_t page_relocation_candidate_limit;
+    uint32_t page_relocation_reply_limit;
+    uint64_t page_relocation_min_age_ms;
+    uint32_t page_relocation_density_percent;
+    uint64_t page_relocation_interval_ms;
 };
 
-void ct_tree_tuning_default(ct_tree_tuning *out);
+// The original initializer writes the pre-relocation layout. Source callers
+// bind the matching initializer so older binaries can still use their buffer.
+#define ct_tree_tuning_default ct_tree_tuning_default_v2
+void ct_tree_tuning_default_v2(ct_tree_tuning *out);
 }

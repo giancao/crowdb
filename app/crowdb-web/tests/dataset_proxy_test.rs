@@ -1,6 +1,11 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
+#[path = "common/bound_node.rs"]
+mod bound_node;
+#[path = "common/memory_kv.rs"]
+mod memory_kv;
+
 use axum::{
     body::Body,
     http::{Request, StatusCode},
@@ -10,11 +15,17 @@ use crowdb_console_shared::{
     config::{ServerEntry, ServiceType},
     ConsoleConfig,
 };
-use crowdb_web::{router, AppState};
+use crowdb_web::router;
 use tower::ServiceExt;
 
-async fn fixture(readonly: bool) -> (axum::Router, tokio::task::JoinHandle<()>) {
-    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("dataset-proxy").keep();
+async fn fixture() -> (
+    axum::Router,
+    tokio::task::JoinHandle<()>,
+    bound_node::TestBoundNode,
+) {
+    let workspace = crowdb_test_harness::test_dirs::tempdir_in_test_data("dataset-proxy").keep();
+    let root = workspace.join("console");
+    std::fs::create_dir_all(&root).unwrap();
     let credentials = crowdb_monitor::ServerCredentials::load_or_create(&root).unwrap();
     let expected = format!("Bearer {}", credentials.dataset_token());
     let upstream = axum::Router::new().route(
@@ -51,14 +62,13 @@ async fn fixture(readonly: bool) -> (axum::Router, tokio::task::JoinHandle<()>) 
     entry.service_type = ServiceType::AccessServer;
     entry.access_origins.insert("dataset".into(), origin);
     config.servers.push(entry);
-    let mut state = AppState::with_runtime_root(config, root);
-    state.readonly = readonly;
-    (router(state), task)
+    let node = bound_node::TestBoundNode::start(config, &workspace).await;
+    (router(node.state.clone()), task, node)
 }
 
 #[tokio::test]
 async fn private_origin_bearer_and_metadata_bounds_are_enforced() {
-    let (app, task) = fixture(false).await;
+    let (app, task, _node) = fixture().await;
     for (suffix, expected) in [("", 200), ("?denied=1", 401), ("?large=1", 502)] {
         let response = app
             .clone()
@@ -94,52 +104,16 @@ async fn private_origin_bearer_and_metadata_bounds_are_enforced() {
 }
 
 #[tokio::test]
-async fn readonly_allows_exact_matrix_but_rejects_all_mutations() {
-    let (app, task) = fixture(true).await;
-    let base = "/api/access/dataset/api/dataset/v2/namespaces/dataset-ns/datasets/example";
-    let snapshot = "11111111111111111111111111111111";
-    for (method, suffix, status) in [
-        ("POST", format!("/snapshots/{snapshot}/matrix"), 200),
-        ("POST", format!("/snapshots/{snapshot}/split-preview"), 200),
-        ("GET", format!("/snapshots/{snapshot}/contains"), 200),
-        ("POST", "/compositions".into(), 403),
-        ("PUT", format!("/snapshots/{snapshot}"), 403),
-        (
-            "PUT",
-            format!("/snapshots/{snapshot}/split-revisions/{snapshot}"),
-            403,
-        ),
-        ("POST", format!("/snapshots/{snapshot}/reclaim"), 403),
-        ("PUT", String::new(), 403),
-        ("DELETE", "/uploads/123".into(), 403),
-        ("POST", format!("/snapshots/{snapshot}/matrix/extra"), 403),
-        ("POST", format!("/snapshots/{snapshot}/split-preview/extra"), 403),
-    ] {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(method)
-                    .uri(format!("{base}{suffix}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status().as_u16(), status, "{method} {suffix}");
-    }
-    task.abort();
-}
-
-#[tokio::test]
-async fn complete_snapshot_inputs_get_eight_mib_without_expanding_upload_part_limits() {
-    let (app, task) = fixture(false).await;
+async fn snapshot_inputs_and_upload_parts_accept_eight_mib_with_bounded_metadata() {
+    let (app, task, _node) = fixture().await;
     let root = "/api/access/dataset/api/dataset/v2/namespaces/dataset-ns/datasets/example";
     let snapshot = "11111111111111111111111111111111";
     for (suffix, bytes, expected) in [
         (format!("/snapshots/{snapshot}"), 6 * 1024 * 1024, 200),
         (format!("/snapshots/{snapshot}"), 8 * 1024 * 1024 + 1, 400),
-        (format!("/uploads/{snapshot}/parts/0"), 4 * 1024 * 1024 + 1, 400),
+        (format!("/uploads/{snapshot}/parts/0"), 8 * 1024 * 1024, 200),
+        (format!("/uploads/{snapshot}/parts/1"), 8 * 1024 * 1024 + 1, 400),
+        (format!("/uploads/{snapshot}"), 4 * 1024 * 1024 + 1, 400),
     ] {
         let response = app
             .clone()

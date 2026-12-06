@@ -38,6 +38,9 @@ pub struct ChunkKvServerConfig {
     pub catalog_refresh_interval_ms: u64,
     pub max_split_catchup_lag_records: u64,
     pub shutdown_drain_timeout_ms: u64,
+    /// How long this server lets the writes of a writer that lost its
+    /// authority age out. Not less than what any `DiskIO` of the cluster admits.
+    pub max_write_request_age_ms: u64,
     pub rpc_workers: u32,
     pub rpc_rdma: Option<crowdb_rpc_ffi::RdmaConfig>,
     pub storage: StorageConfig,
@@ -45,8 +48,10 @@ pub struct ChunkKvServerConfig {
     pub tree_runtime: crowdb_tree_ffi::TreeRuntimeConfig,
     pub tree: crowdb_tree_ffi::TreeEngineConfig,
     pub bootstrap_partition: Option<BootstrapPartitionConfig>,
+    #[serde(deserialize_with = "monitor_over_defaults")]
     pub monitor: DomainMonitorDescriptor,
     pub balance: BalanceConfig,
+    pub metrics: crowdb_common::config::MetricsConfig,
 }
 
 impl Default for ChunkKvServerConfig {
@@ -63,6 +68,7 @@ impl Default for ChunkKvServerConfig {
             catalog_refresh_interval_ms: 5_000,
             max_split_catchup_lag_records: 1_024,
             shutdown_drain_timeout_ms: 30_000,
+            max_write_request_age_ms: crowdb_protocol::timing::MAX_WRITE_REQUEST_AGE_MS,
             rpc_workers: 2,
             rpc_rdma: None,
             storage: StorageConfig::default(),
@@ -72,6 +78,7 @@ impl Default for ChunkKvServerConfig {
             bootstrap_partition: None,
             monitor: default_monitor(),
             balance: BalanceConfig::default(),
+            metrics: crowdb_common::config::MetricsConfig { interval_secs: 1 },
         }
     }
 }
@@ -148,6 +155,14 @@ impl ChunkKvServerConfig {
                 "partition capacity and lifecycle intervals must be nonzero".into(),
             ));
         }
+        if self.max_write_request_age_ms == 0
+            || self.max_write_request_age_ms > crowdb_protocol::timing::MAX_WRITE_REQUEST_AGE_MS
+        {
+            return Err(ConfigError::Invalid(format!(
+                "max_write_request_age_ms must be between 1 and {}",
+                crowdb_protocol::timing::MAX_WRITE_REQUEST_AGE_MS
+            )));
+        }
         self.validate_tree_config()?;
         self.storage.validate()?;
         self.partition
@@ -192,13 +207,13 @@ impl ChunkKvServerConfig {
             .validate(&self.tree_runtime)
             .map_err(ConfigError::Invalid)?;
         let iu = if self.tree.iu_size == 0 {
-            64 * 1024
+            4096
         } else {
             self.tree.iu_size
         };
         if self.tree.frame_bytes % iu != 0 {
             return Err(ConfigError::Invalid(
-                "tree.frame_bytes must align to the Chunk backend IU (64 KiB when tree.iu_size is zero)"
+                "tree.frame_bytes must align to the Chunk backend IU (4 KiB when tree.iu_size is zero)"
                     .to_owned(),
             ));
         }
@@ -249,7 +264,7 @@ impl Default for StorageConfig {
     fn default() -> Self {
         Self {
             metadata_store_id: 1,
-            stream_writer_lease_ms: 30_000,
+            stream_writer_lease_ms: crowdb_protocol::timing::DEFAULT_WRITER_LIVENESS_MS,
             stream_mirror_copies: 2,
             tree_chunk_capacity_bytes: 256 * 1024 * 1024,
             tree_strip_capacity_bytes: 0,
@@ -292,6 +307,20 @@ fn parse_address(field: &str, value: &str) -> Result<SocketAddr, ConfigError> {
     value
         .parse()
         .map_err(|error| ConfigError::Invalid(format!("{field}: {error}")))
+}
+
+/// `[monitor]` names the keys it changes and the others keep their
+/// defaults. The descriptor is also what the domain publishes, where every
+/// field is required, so the table is laid over the default descriptor here.
+fn monitor_over_defaults<'de, D>(deserializer: D) -> Result<DomainMonitorDescriptor, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    let named = toml::Table::deserialize(deserializer)?;
+    let mut monitor = toml::Table::try_from(default_monitor()).map_err(D::Error::custom)?;
+    monitor.extend(named);
+    monitor.try_into().map_err(D::Error::custom)
 }
 
 fn default_monitor() -> DomainMonitorDescriptor {

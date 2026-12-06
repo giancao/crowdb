@@ -1,0 +1,19 @@
+# Test timing for a ChunkDB started by a node monitor, merged into the
+# configuration the console generates. The production values are a ten-second
+# heartbeat with a twenty-second suspect and a thirty-second dead threshold;
+# the tests keep the values they were written against. The TTL and the suspect
+# threshold exceed the heartbeat interval plus the one-second retry plus the
+# time Group 0 takes to elect a leader, about a second with the election
+# preset of overrides/kv.toml.
+[server]
+keepalive_interval_secs = 1
+keepalive_ttl_secs = 10
+ownership_suspect_after_secs = 10
+ownership_dead_after_secs = 15
+
+# The oldest write this ChunkDB takes a DiskIO to admit: the value of
+# overrides/diskio.toml, where production names five minutes. The finalizer
+# waits it out after a writer's deadline and retired blocks stay allocated for
+# it after the layout validity.
+[lifecycle]
+max_write_request_age_ms = 5000

@@ -30,7 +30,7 @@ use crowdb_protocol::chunkdb::rpc::{
     ReplaceChunkStripRangeRequest, ReplaceChunkStripRangeResponse, SealChunkRequest, SealChunkResponse,
 };
 use crowdb_protocol::diskdb::rpc::Segment;
-use crowdb_protocol::frame::MAX_FRAME_V2_PAYLOAD_BYTES;
+use crowdb_protocol::frame::MAX_FRAME_PAYLOAD_BYTES;
 
 use crate::metrics::SmallWriteMetrics;
 use crate::negative_list::FailedDiskList;
@@ -59,6 +59,19 @@ pub struct ChunkIoClientConfig {
 pub struct LargeWritePolicy {
     pub ec_scheme: EcScheme,
     pub client: Arc<ChunkClientConfig>,
+}
+
+impl LargeWritePolicy {
+    /// Computes the routing boundary from the layout used to allocate dedicated strips.
+    #[must_use]
+    pub fn object_write_threshold(&self, ratio: f64) -> usize {
+        let shards = if self.client.large_mirror_copies.is_some() {
+            1
+        } else {
+            self.ec_scheme.data_num
+        };
+        crate::config::object_write_threshold(shards, self.client.read_buffer_size, ratio)
+    }
 }
 
 /// Completed large-write accounting returned to applications.
@@ -272,6 +285,11 @@ impl ChunkIoClient {
         self.reader.read_stream(locations)
     }
 
+    /// Read a write-ahead location after writer loss, synchronizing the source mirrors.
+    pub fn read_intent_stream(&self, locations: &[Location]) -> ReadResult<ChunkReadStream> {
+        self.reader.read_intent_stream(locations)
+    }
+
     /// Build a pull-based, memory-windowed stream for `[start, end)`.
     pub fn read_range_stream(
         &self,
@@ -287,10 +305,10 @@ impl ChunkIoClient {
         if object_size == 0 {
             return Ok(SharedObjectWriter::empty());
         }
-        if object_size > MAX_FRAME_V2_PAYLOAD_BYTES {
+        if object_size > MAX_FRAME_PAYLOAD_BYTES {
             return Err(IoError::ObjectTooLarge {
                 size: object_size,
-                limit: MAX_FRAME_V2_PAYLOAD_BYTES,
+                limit: MAX_FRAME_PAYLOAD_BYTES,
             });
         }
         let runtime = self.small_pool.prepare(object_size).await?;
@@ -312,10 +330,10 @@ impl ChunkIoClient {
         if object_size == 0 {
             return Ok(SharedObjectWriter::empty());
         }
-        if object_size > MAX_FRAME_V2_PAYLOAD_BYTES {
+        if object_size > MAX_FRAME_PAYLOAD_BYTES {
             return Err(IoError::ObjectTooLarge {
                 size: object_size,
-                limit: MAX_FRAME_V2_PAYLOAD_BYTES,
+                limit: MAX_FRAME_PAYLOAD_BYTES,
             });
         }
         let runtime = self.small_pool.prepare(object_size).await?;
@@ -344,7 +362,6 @@ impl ChunkIoClient {
             return Err(IoError::MemoryBudgetExhausted);
         }
         let mut writer = SharedObjectWriter::new(runtime, object_size, route, route_hash);
-        writer.require_durable_completion();
         while !writer.try_reserve_declared()? {
             writer.wait_for_route_capacity().await;
         }
@@ -528,6 +545,13 @@ impl ChunkAllocator for MetricsChunkAllocator {
         self.inner.advance_chunk_write(req).await
     }
 
+    async fn record_chunk_valid_length(
+        &self,
+        req: crowdb_protocol::chunkdb::rpc::RecordChunkValidLengthRequest,
+    ) -> Result<crowdb_protocol::chunkdb::rpc::RecordChunkValidLengthResponse> {
+        self.inner.record_chunk_valid_length(req).await
+    }
+
     async fn seal_chunk(&self, req: SealChunkRequest) -> Result<SealChunkResponse> {
         let mut operation = self.metrics.chunk_seal.start();
         let result = self.inner.seal_chunk(req).await;
@@ -643,6 +667,11 @@ pub struct PreparedLargeWrite {
 }
 
 impl PreparedLargeWrite {
+    #[must_use]
+    pub fn unpublished_locations(&self, locations: Vec<Location>) -> crate::UnpublishedLocations {
+        crate::UnpublishedLocations::new(self.writer.allocator.clone(), locations)
+    }
+
     /// Wait until this session owns its first allocated chunk.
     pub async fn wait_until_prepared(&mut self) -> Result<()> {
         self.writer.wait_until_prepared().await?;
@@ -677,14 +706,14 @@ impl PreparedLargeWrite {
         let mut operation = self.metrics.as_ref().map(|metrics| metrics.object_write.start());
         for buffer in buffers {
             if let Err(error) = self.writer.on_data(buffer).await {
-                let _ = self.writer.abort_pipeline().await;
+                self.writer.discard_pipeline().await;
                 return Err(error);
             }
         }
         let locations = match self.writer.on_finish().await {
             Ok(locations) => locations,
             Err(error) => {
-                let _ = self.writer.abort_pipeline().await;
+                self.writer.discard_pipeline().await;
                 return Err(error);
             }
         };
@@ -706,7 +735,8 @@ impl PreparedLargeWrite {
 
     /// Release a prepared session that will not be written.
     pub async fn abort(mut self) -> Result<()> {
-        self.writer.abort_pipeline().await.map(|_| ())
+        self.writer.discard_pipeline().await;
+        Ok(())
     }
 }
 

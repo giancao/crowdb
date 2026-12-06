@@ -40,6 +40,8 @@ async fn native_file_credentials_refresh_expire_and_follow_lifecycle_fences() {
     let first_grant = refresh(&endpoint, NAME, "w", &issuer, context).await;
     let next_grant = refresh(&other, NAME, "w", &issuer, context).await;
     assert_eq!(first_grant.grant().table, next_grant.grant().table);
+    assert_eq!(first_grant.grant().max_request_bytes, 5 << 30);
+    assert_eq!(next_grant.grant().max_request_bytes, 5 << 30);
     let writer = TestFileClient {
         client: Client::new(),
         credentials: next_grant,

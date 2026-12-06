@@ -5,8 +5,10 @@
 
 use axum::{extract::State, http::StatusCode, Json};
 use crowdb_console_shared::deployment::{registry, PreparedBootstrap, CLUSTER_KEY};
-use crowdb_paxos_kv_client::{GetOutcome, ReadMode};
+use crowdb_paxos_kv_client::{ClientConfig, GetOutcome, PaxosKvClient, ReadMode};
 use crowdb_protocol::mgmt::cluster::ClusterTargetIdentity;
+use futures::FutureExt;
+use std::sync::Arc;
 
 use crate::{
     error::{err_409, err_502, map_config_err},
@@ -23,12 +25,38 @@ pub(crate) async fn identity(State(state): State<AppState>) -> Result<Json<Clust
 }
 
 async fn observe(state: &AppState) -> Result<ClusterTargetIdentity, Failure> {
-    let kv = state.kv_client().await;
-    let GetOutcome::Found { value, .. } = kv
-        .get(0, 0, CLUSTER_KEY, ReadMode::Linearizable, None)
-        .await
-        .map_err(|_| err_502("Confirmed cluster target is unavailable"))?
-    else {
+    let binding = super::cluster_binding(state)?;
+    let (kv, outcome) = if let Some(binding) = &binding {
+        // An old leader can still accept TCP while frozen. Discover through
+        // each bound seed independently so it cannot consume the attach deadline.
+        if binding.management_seeds.is_empty() {
+            return Err(err_502("Confirmed cluster has no management seeds"));
+        }
+        let transport = state.kv_rpc_transport().await;
+        let probes = binding.management_seeds.iter().map(|seed| {
+            let kv = Arc::new(PaxosKvClient::new_with_rpc_transport(
+                ClientConfig::new(vec![seed.clone()]),
+                Arc::clone(&transport),
+            ));
+            async move {
+                let outcome = kv.get(0, 0, CLUSTER_KEY, ReadMode::Linearizable, None).await?;
+                Ok::<_, crowdb_paxos_kv_client::Error>((kv, outcome))
+            }
+            .boxed()
+        });
+        futures::future::select_ok(probes)
+            .await
+            .map_err(|_| err_502("Confirmed cluster target is unavailable"))?
+            .0
+    } else {
+        let kv = state.kv_client().await;
+        let outcome = kv
+            .get(0, 0, CLUSTER_KEY, ReadMode::Linearizable, None)
+            .await
+            .map_err(|_| err_502("Confirmed cluster target is unavailable"))?;
+        (kv, outcome)
+    };
+    let GetOutcome::Found { value, .. } = outcome else {
         return Err(err_409("Cluster identity has not been committed"));
     };
     if value.len() > 1024 * 1024 {
@@ -37,7 +65,7 @@ async fn observe(state: &AppState) -> Result<ClusterTargetIdentity, Failure> {
     let prepared: PreparedBootstrap =
         serde_json::from_slice(&value).map_err(|_| err_409("Committed cluster identity is invalid"))?;
     prepared.validate().map_err(map_config_err)?;
-    if let Some(binding) = super::cluster_binding(state)? {
+    if let Some(binding) = binding {
         if binding.bootstrap != prepared.identity {
             return Err(err_409("Bound and committed cluster identities differ"));
         }

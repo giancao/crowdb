@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 struct UploadRequest {
     id: String,
     length: u64,
-    part_size: u32,
-    md5: String,
+    part_size: u64,
+    md5: Option<String>,
 }
 #[derive(Serialize)]
 struct Part {
@@ -24,8 +24,8 @@ struct Part {
 struct Upload {
     id: String,
     length: u64,
-    part_size: u32,
-    md5: String,
+    part_size: u64,
+    md5: Option<String>,
     state: crowdb_access_dataset::UploadState,
     expires_at: u64,
     parts: Vec<Part>,
@@ -43,15 +43,15 @@ impl DatasetHttpService {
         match (request.method().clone(), tail) {
             (Method::POST, ["uploads"]) => {
                 let input: UploadRequest = read_json(request).await?;
-                let md5 = digest(&input.md5)?;
-                DatasetUploads::validate_creation(input.length, input.part_size)?;
+                let md5 = input.md5.as_deref().map(digest).transpose()?;
+                DatasetUploads::validate_multipart(input.length, input.part_size)?;
                 let location = DatasetUploads::location(identity, operation(&input.id)?)?;
                 self.reads
                     .authority()
                     .reserve_upload_creation(identity, operation(&input.id)?)
                     .await?;
                 let record = uploads
-                    .create(
+                    .create_multipart(
                         &location,
                         input.length,
                         input.part_size,
@@ -78,22 +78,14 @@ impl DatasetHttpService {
                 let location = DatasetUploads::location(identity, operation(id)?)?;
                 json(&wire((*id).into(), uploads.abort(&location).await?))
             }
+            (Method::PUT, ["uploads", id]) => {
+                let record = self.put_direct(identity, id, request).await?;
+                json(&wire((*id).into(), record))
+            }
             (Method::PUT, ["uploads", id, "parts", index]) => {
-                if request
-                    .headers()
-                    .get(hyper::header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    != Some("application/octet-stream")
-                {
-                    return Err(ApiError::invalid());
-                }
                 let location = DatasetUploads::location(identity, operation(id)?)?;
                 let index = index.parse::<u32>().map_err(|_| ApiError::invalid())?;
-                let data = super::read_body_limit(request, false, 4 * 1024 * 1024).await?;
-                if data.len() > crowdb_access_dataset::MAX_UPLOAD_PART_BYTES {
-                    return Err(ApiError::too_large());
-                }
-                let part = uploads.put_part(&location, index, data, unix_seconds()).await?;
+                let part = receive_part(uploads, &location, index, request, unix_seconds()).await?;
                 let receipt = Part {
                     index: part.index,
                     length: part.length,
@@ -122,7 +114,7 @@ fn wire(id: String, record: UploadRecord) -> Upload {
         id,
         length: record.length,
         part_size: record.part_size,
-        md5: hex::encode(record.md5),
+        md5: record.digest().map(hex::encode),
         state: record.state,
         expires_at: record.expires_at,
         cleanup_complete: record.cleanup_complete,
@@ -136,4 +128,84 @@ fn wire(id: String, record: UploadRecord) -> Upload {
             })
             .collect(),
     }
+}
+
+use crate::upload_flow::body_encoding::UploadBody;
+use crowdb_access_dataset::{UploadError, UploadPart};
+use futures::TryStreamExt;
+use http_body_util::BodyExt;
+
+fn upload_body(request: Request<Incoming>, max: u64) -> Result<UploadBody<Incoming>, ApiError> {
+    let (parts, body) = request.into_parts();
+    if parts
+        .headers
+        .get(hyper::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        != Some("application/octet-stream")
+    {
+        return Err(ApiError::invalid());
+    }
+    let mut body = UploadBody::for_request(body, &parts, None, max).map_err(|_| ApiError::invalid())?;
+    body.defer_md5();
+    Ok(body)
+}
+
+impl DatasetHttpService {
+    pub(super) async fn put_direct(
+        &self,
+        identity: &DatasetIdentity,
+        id: &str,
+        request: Request<Incoming>,
+    ) -> Result<UploadRecord, ApiError> {
+        let id = operation(id)?;
+        let key = DatasetUploads::location(identity, id)?;
+        let uploads = self.uploads.as_ref().ok_or_else(ApiError::unsupported)?;
+        let hint = request
+            .headers()
+            .get("x-crowdb-size-hint")
+            .map(|value| {
+                value
+                    .to_str()
+                    .ok()
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .ok_or_else(ApiError::invalid)
+            })
+            .transpose()?;
+        let body = upload_body(request, u64::MAX)?;
+        self.reads
+            .authority()
+            .reserve_upload_creation(identity, id)
+            .await?;
+        let now = unix_seconds();
+        Ok(uploads
+            .put_direct_stream(
+                &key,
+                body.decoded_length(),
+                hint,
+                body.expected_md5(),
+                body.into_data_stream().map_err(|_| UploadError::Invalid),
+                now,
+                now.saturating_add(86400),
+            )
+            .await?)
+    }
+}
+pub(super) async fn receive_part(
+    uploads: &DatasetUploads,
+    location: &[u8],
+    index: u32,
+    request: Request<Incoming>,
+    now: u64,
+) -> Result<UploadPart, ApiError> {
+    let body = upload_body(request, crowdb_access_dataset::MAX_UPLOAD_PART_BYTES as u64)?;
+    Ok(uploads
+        .put_part_stream(
+            location,
+            index,
+            body.decoded_length(),
+            body.expected_md5(),
+            body.into_data_stream().map_err(|_| UploadError::Invalid),
+            now,
+        )
+        .await?)
 }

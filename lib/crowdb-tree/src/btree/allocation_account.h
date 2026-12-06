@@ -8,7 +8,7 @@ namespace crowdb::tree::detail
 {
 template <class T> class AccountControlAllocator;
 
-// Stable allocation owner for backend metadata that can outlive a Tree. New
+// Stable allocation owner for page store metadata that can outlive a Tree. New
 // capacity is admitted against both its current Tree account and host limit.
 class AllocationAccount final : public AllocationBudget
 {
@@ -18,7 +18,7 @@ class AllocationAccount final : public AllocationBudget
     // Only controls and continuations of already-admitted work use this owner.
     static Status create_ongoing(std::shared_ptr<ResourceBudget::Account> account, BudgetClass category,
                                  std::shared_ptr<AllocationAccount> *out);
-    // Legacy backend construction records physical capacity before a Tree
+    // Legacy page store construction records physical capacity before a Tree
     // exists. First rebind admits every retained byte before runtime use.
     static Status      create_unbound(std::shared_ptr<AllocationAccount> *out);
     [[nodiscard]] bool claim(size_t bytes) noexcept override;
@@ -54,14 +54,16 @@ class AllocationAccount final : public AllocationBudget
         return allocated_.load(std::memory_order_acquire);
     }
 
-    // Transfer already-admitted operation credit into stable backend ownership.
+    // Transfer already-admitted operation credit into stable page store ownership.
     // Both forms preserve host admission; a different Tree must have quota.
     bool adopt_allocated(ResourceBudget::Credit *credit) noexcept;
     bool claim_from(AllocationReservation &source, size_t bytes) noexcept;
     void release_to(AllocationReservation &source, size_t bytes) noexcept;
 
-    // Caller excludes backend growth while reopening a Tree. Existing owners
-    // may free concurrently. Refusal leaves the original account usable.
+    // Caller excludes page store growth while reopening a Tree. Existing owners
+    // may free concurrently: the transfer waits for the accesses that are
+    // inside the account when it starts, and one that starts later does not
+    // delay it. Refusal leaves the original account usable.
     Status rebind(std::shared_ptr<ResourceBudget::Account> account);
 
   private:
@@ -79,7 +81,8 @@ class AllocationAccount final : public AllocationBudget
         kAcquiredDrained,
         kBeforeReopen,
         kReleaseEntered,
-        kWaitForWriter
+        kWaitForWriter,
+        kWaitForEntered
     };
     using Hook = void (*)(void *, Step, size_t) noexcept;
     AllocationAccount(std::shared_ptr<ResourceBudget::Account> account, BudgetClass category, bool ongoing);
@@ -91,13 +94,13 @@ class AllocationAccount final : public AllocationBudget
     void          leave() noexcept;
     bool          adopt_existing(const std::shared_ptr<ResourceBudget::Account> &source, BudgetClass category,
                                  size_t bytes) noexcept;
-    void          apply_release(size_t bytes) noexcept;
+    void          apply_release(size_t bytes, ResourceBudget::Wakeup *later) noexcept;
     void          apply_record(size_t kind, size_t bytes, bool acquired) noexcept;
     void          reopen(Hook hook, void *context) noexcept;
     void          destroy_control(void *storage, size_t bytes, size_t alignment) noexcept;
 
     // Bound payload accounts use the immutable host service across same-host
-    // ownership transfers. Unbound backend accounts do not observe payloads.
+    // ownership transfers. Unbound page store accounts do not observe payloads.
     const std::shared_ptr<RetirementQueue>   retirement_;
     const std::weak_ptr<TreeWorkMetrics>     work_;
     const std::weak_ptr<TreeResourceMetrics> resources_;
@@ -105,9 +108,10 @@ class AllocationAccount final : public AllocationBudget
     BudgetClass                              category_;
     const bool                               ongoing_;
     std::atomic<const void *>                domain_;
-    // Closing succeeds only between active account accesses. Closed releases
-    // publish bounded deltas without waiting. Reopen requires no active writer
-    // and no undrained delta in the same compare-and-exchange operation.
+    // Closing does not wait; the transfer that closed waits for the accesses
+    // that entered before it. Closed releases publish bounded deltas without
+    // waiting. Reopen requires no active writer and no undrained delta in the
+    // same compare-and-exchange operation.
     std::atomic<uint64_t>                   ingress_{0};
     std::atomic<size_t>                     allocated_{0};
     std::array<std::atomic<size_t>, kKinds> physical_{};

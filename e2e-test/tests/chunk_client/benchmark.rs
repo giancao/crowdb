@@ -25,7 +25,8 @@ fn small_policy() -> SmallWritePolicy {
         max_batch_objects: 4,
         scale_out_queue_bytes: 2 * KIB,
         scale_out_queue_objects: 2,
-        ..SmallWritePolicy::new(crowdb_protocol::chunkdb::rpc::ChunkType::S3)
+        writer_lease: std::time::Duration::from_secs(20),
+        ..SmallWritePolicy::new(crowdb_protocol::chunkdb::rpc::ChunkType::S3Shared)
     }
 }
 
@@ -36,7 +37,7 @@ fn large_policy() -> LargeWritePolicy {
             read_buffer_size: MIB,
             max_cached_buffer: 4 * MIB,
             max_chunk_size: 16 * MIB as u64,
-            ..ChunkClientConfig::new(crowdb_protocol::chunkdb::rpc::ChunkType::S3)
+            ..ChunkClientConfig::new(crowdb_protocol::chunkdb::rpc::ChunkType::S3Dedicated)
         }),
     }
 }
@@ -44,11 +45,12 @@ fn large_policy() -> LargeWritePolicy {
 #[tokio::test]
 #[ignore = "requires the owned release storage containers"]
 async fn small_write_benchmark_uses_real_metadata_and_null_disk() {
+    const OBJECTS: u64 = 1024;
     let stack = E2eStack::start_null(small_policy()).await;
     let result = run_small_write_benchmark(
         stack.client.clone(),
         SmallWriteBenchmarkConfig {
-            object_count: 8,
+            object_count: OBJECTS,
             duration: None,
             object_size: KIB,
             concurrency: 4,
@@ -57,8 +59,12 @@ async fn small_write_benchmark_uses_real_metadata_and_null_disk() {
     )
     .await;
 
-    assert_eq!(result.objects, 8);
-    assert_eq!(result.logical_bytes, 8 * KIB as u64);
+    eprintln!(
+        "small write benchmark {}",
+        serde_json::to_string(&result).unwrap()
+    );
+    assert_eq!(result.objects, OBJECTS);
+    assert_eq!(result.logical_bytes, OBJECTS * KIB as u64);
     assert_eq!(result.errors, 0, "{:?}", result.error_messages);
     assert_eq!(result.incomplete_objects, 0);
     assert_eq!(result.stop_reason, "complete");

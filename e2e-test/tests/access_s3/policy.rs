@@ -11,9 +11,9 @@ use crowdb_chunk_client::{
 };
 use crowdb_chunkdb_client::{ChunkdbClient, ChunkdbRpcTransport};
 use crowdb_paxos_kv_client::{
-    ChunkSlotMapClient, ClientConfig, GetOutcome, PaxosKvClient, ReadMode, ServiceRegistryClient,
+    ChunkHashSlotMapClient, ClientConfig, GetOutcome, PaxosKvClient, ReadMode, ServiceRegistryClient,
 };
-use crowdb_protocol::chunk_slot::ChunkSlot;
+use crowdb_protocol::chunk_hash_slot::ChunkHashSlot;
 use crowdb_protocol::chunkdb::rpc::{ChunkType, Location, QueryChunkRequest, Strip};
 use crowdb_protocol::common::ChunkId;
 
@@ -30,7 +30,7 @@ fn production_policies() -> (S3WritePolicies, LargeWritePolicy, SmallWritePolicy
         conversion_enabled: false,
         mirror_copies: 2,
         memory_budget: 288 * MIB,
-        ..SmallWritePolicy::new(crowdb_protocol::chunkdb::rpc::ChunkType::S3)
+        ..SmallWritePolicy::new(crowdb_protocol::chunkdb::rpc::ChunkType::S3Shared)
     };
     let s3 = S3WriteSettings {
         small: s3_small,
@@ -66,7 +66,7 @@ fn production_policies() -> (S3WritePolicies, LargeWritePolicy, SmallWritePolicy
         conversion_enabled: false,
         mirror_copies: 2,
         memory_budget: 384 * MIB,
-        ..SmallWritePolicy::new(crowdb_protocol::chunkdb::rpc::ChunkType::S3)
+        ..SmallWritePolicy::new(crowdb_protocol::chunkdb::rpc::ChunkType::S3Shared)
     };
     (s3, iceberg_large, iceberg_small)
 }
@@ -79,17 +79,17 @@ async fn assert_chunk_layouts(
     iceberg_large: Location,
 ) {
     let kv = Arc::new(PaxosKvClient::new(ClientConfig::new(seeds)));
-    let maps = ChunkSlotMapClient::new(Arc::clone(&kv));
+    let maps = ChunkHashSlotMapClient::new(Arc::clone(&kv));
     let storage = maps.read_storage().await.unwrap();
     assert_eq!(storage.bindings().len(), 3);
     assert_eq!(maps.read_service().await.unwrap().bindings().len(), 3);
     let registry = ServiceRegistryClient::from_shared(Arc::clone(&kv));
     let chunkdb = ChunkdbClient::new(registry, Arc::new(ChunkdbRpcTransport::new()));
     for (location, expected_type, expected_ec) in [
-        (s3_small, ChunkType::S3, None),
-        (iceberg_small, ChunkType::IcebergTable, None),
-        (s3_large, ChunkType::S3, Some((2, 1))),
-        (iceberg_large, ChunkType::IcebergTable, Some((4, 2))),
+        (s3_small, ChunkType::S3Shared, None),
+        (iceberg_small, ChunkType::IcebergTableShared, None),
+        (s3_large, ChunkType::S3Dedicated, Some((2, 1))),
+        (iceberg_large, ChunkType::IcebergTableDedicated, Some((4, 2))),
     ] {
         let chunk = chunkdb
             .query_chunk(QueryChunkRequest {
@@ -102,7 +102,7 @@ async fn assert_chunk_layouts(
         assert_eq!(chunk.chunk_type, expected_type as i32);
         assert_eq!(chunk.id.unwrap().high >> 56, expected_type as u64);
         let id = chunk.id.unwrap();
-        let destination = storage.owner(ChunkSlot::for_chunk(&id));
+        let destination = storage.owner(ChunkHashSlot::for_chunk(&id));
         let mut key = b"/chunk/".to_vec();
         key.extend_from_slice(&id.high.to_be_bytes());
         key.extend_from_slice(&id.low.to_be_bytes());
@@ -131,7 +131,9 @@ async fn assert_chunk_layouts(
 
 async fn assert_system_chunk_purposes(
     kv: &PaxosKvClient,
-    storage: &crowdb_protocol::chunk_slot::ChunkSlotMap<crowdb_protocol::chunk_slot::ChunkStorageGroup>,
+    storage: &crowdb_protocol::chunk_hash_slot::ChunkHashSlotMap<
+        crowdb_protocol::chunk_hash_slot::ChunkStorageGroup,
+    >,
 ) {
     let mut purposes = std::collections::HashSet::new();
     for group in 0..=3 {
@@ -160,7 +162,7 @@ async fn assert_system_chunk_purposes(
                     high: u64::from_be_bytes(key[7..15].try_into().unwrap()),
                     low: u64::from_be_bytes(key[15..23].try_into().unwrap()),
                 };
-                assert_eq!(storage.owner(ChunkSlot::for_chunk(&id)).group_id, group);
+                assert_eq!(storage.owner(ChunkHashSlot::for_chunk(&id)).group_id, group);
                 purposes.insert(id.high >> 56);
             }
             if !page.truncated {

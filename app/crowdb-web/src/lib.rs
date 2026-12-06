@@ -18,21 +18,19 @@ pub mod error;
 pub mod expand;
 pub mod health;
 pub mod kv;
-mod launch;
 pub mod lifecycle;
-mod managed;
-mod managed_hardware;
-mod managed_logical;
+mod local_config;
 pub mod mgmt;
 mod node;
 pub mod owner_assignment;
 pub mod physical;
 mod services;
 pub mod spa;
-mod standalone;
 pub mod state;
 
 pub use node::observation::{start_node_observer, NodeObserver};
+#[cfg(feature = "test-util")]
+pub use services::generated_configuration_for_tests;
 #[cfg(feature = "test-util")]
 pub use services::observation::remote_access_health_for_tests;
 #[cfg(feature = "test-util")]
@@ -47,6 +45,8 @@ pub use services::observation::{
 pub use state::AppState;
 
 #[cfg(feature = "test-util")]
+pub use mgmt::{project_group_for_tests, project_group_with_others_for_tests};
+#[cfg(feature = "test-util")]
 pub use node::authority::projection::project_confirmed_servers_for_tests;
 
 #[cfg(feature = "test-util")]
@@ -54,6 +54,9 @@ pub use node::observation::{node_observation_time_for_tests, start_node_observer
 
 #[cfg(feature = "test-util")]
 pub use node::observation::protocol_probe_for_tests;
+
+#[cfg(feature = "test-util")]
+pub use node::auto_join::step_goes_on_at_once_for_tests;
 #[cfg(feature = "test-util")]
 pub use node::observation::s3_protocol_probe_for_tests;
 #[cfg(feature = "test-util")]
@@ -67,153 +70,17 @@ pub fn start_node_auto_join(state: AppState) -> tokio::task::JoinHandle<()> {
     node::auto_join::start(state)
 }
 
+/// Take up the membership changes that a console which stopped left
+/// recorded as begun.
+#[must_use]
+pub fn start_membership_takeover(state: AppState) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(mgmt::membership_change::take_up_what_was_left(state))
+}
+
 /// Build the Axum router used by both the binary and integration tests.
 #[allow(clippy::too_many_lines)]
 pub fn router(state: AppState) -> axum::Router {
-    use axum::routing::{any, delete, get, post};
-
-    if state.managed_mode {
-        let disk_management =
-            axum::middleware::from_fn_with_state(state.clone(), health::require_disk_management);
-        let managed = axum::Router::new()
-            .route("/healthz", get(health::healthz))
-            .route("/api/mode", get(health::mode))
-            .route("/api/node/candidates", get(node::candidates))
-            .route("/api/node/disks", get(node::storage::local))
-            .route("/api/cluster/initialization", get(node::initialization::status))
-            .route("/api/nodes/:id/disk-inventory", get(node::storage::remote))
-            .route(
-                "/api/nodes/:id/disk-candidates",
-                get(node::storage::supplied::list).post(node::storage::supplied::create),
-            )
-            .route(
-                "/api/nodes/:id/disk-candidates/:operation_id",
-                get(node::storage::supplied::status),
-            )
-            .route("/api/node/admissions", get(node::admissions))
-            .route("/api/node/status", get(node::status))
-            .route("/api/cluster/target", get(node::target::identity))
-            .route("/api/cluster/node-observation", get(node::observation::read))
-            .route("/api/cluster/status", get(node::cluster_status::read))
-            .route("/api/authority", get(managed::authority))
-            .route("/api/preview", get(managed::snapshot))
-            .route("/api/chunk-kv/catalog", get(chunk_kv::catalog))
-            .route("/api/chunk-kv/runtime", get(chunk_kv::runtime))
-            .route("/api/chunks", get(chunk::list))
-            .route("/api/stores/:sid/groups/:gid/chunks", get(chunk::pxgroup_list))
-            .route("/api/chunk-slots", get(chunk::slots::list))
-            .route("/api/chunks/:id", get(chunk::detail))
-            .merge(access::read_router())
-            .route("/api/diskdb/instances", get(diskdb::http_list_diskdb_instances))
-            .route("/api/diskdb/usage", get(diskdb::http_diskdb_usage))
-            .route("/api/hardware/capacity", get(diskdb::http_hardware_capacity))
-            .route(
-                "/api/hardware/disk-group-bindings",
-                get(diskdb::http_disk_group_bindings),
-            )
-            .route("/api/diskdb/scan-status", get(diskdb::http_diskdb_scan_status))
-            .route(
-                "/api/diskdb/scan",
-                post(diskdb::http_diskdb_scan).route_layer(disk_management.clone()),
-            )
-            .route(
-                "/api/diskdb/recalc",
-                post(diskdb::http_diskdb_recalc).route_layer(disk_management.clone()),
-            )
-            .route(
-                "/api/diskdb/compact",
-                post(diskdb::http_diskdb_compact).route_layer(disk_management.clone()),
-            )
-            .route(
-                "/api/diskdb/rebuild",
-                post(diskdb::http_diskdb_rebuild).route_layer(disk_management.clone()),
-            )
-            .route("/api/stores/:sid/groups/:gid/kv/get", get(kv::http_kv_get))
-            .route("/api/stores/:sid/groups/:gid/kv/scan", get(kv::http_kv_scan))
-            .route("/api/stores/:sid/groups/:gid/kv/put", post(kv::http_kv_put))
-            .route("/api/stores/:sid/groups/:gid/kv/delete", post(kv::http_kv_delete))
-            .route(
-                "/api/management/check",
-                post(|| async { axum::http::StatusCode::NO_CONTENT }),
-            )
-            .route(
-                "/api/stores",
-                get(managed_logical::list_stores).merge(post(managed_logical::add_store)),
-            )
-            .route(
-                "/api/stores/:sid",
-                get(managed_logical::get_store).merge(delete(managed_logical::remove_store)),
-            )
-            .route(
-                "/api/stores/:sid/groups",
-                get(managed_logical::list_groups).merge(post(managed_logical::add_group)),
-            )
-            .route(
-                "/api/stores/:sid/groups/:gid",
-                get(managed_logical::get_group).merge(delete(managed_logical::remove_group)),
-            )
-            .route(
-                "/api/stores/:sid/groups/:gid/replicas",
-                get(managed_logical::list_replicas).merge(post(managed_logical::add_replica)),
-            )
-            .route(
-                "/api/stores/:sid/groups/:gid/replicas/:rid",
-                get(managed_logical::get_replica).merge(delete(managed_logical::remove_replica)),
-            )
-            .route("/api/*path", any(health::managed_api_unavailable))
-            .route("/internal/reset", any(health::managed_api_unavailable))
-            .fallback(spa::spa_fallback);
-        let managed = if state.web_mode == Some(crowdb_console_shared::config::web::WebMode::BareMetal) {
-            let hardware = axum::Router::new()
-                .route("/api/cluster/init", post(mgmt::http_cluster_init))
-                .route(
-                    "/api/racks",
-                    get(managed_hardware::list_racks).merge(post(managed_hardware::add_rack)),
-                )
-                .route(
-                    "/api/racks/:rack_id",
-                    get(managed_hardware::get_rack).merge(delete(managed_hardware::remove_rack)),
-                )
-                .route(
-                    "/api/racks/:rack_id/nodes",
-                    get(managed_hardware::list_rack_nodes),
-                )
-                .route(
-                    "/api/nodes",
-                    get(managed_hardware::list_nodes).merge(post(managed_hardware::add_node)),
-                )
-                .route(
-                    "/api/nodes/:id",
-                    get(managed_hardware::get_node).merge(delete(managed_hardware::remove_node)),
-                )
-                .route(
-                    "/api/nodes/:id/disk-groups",
-                    get(managed_hardware::list_disk_groups).merge(post(managed_hardware::add_disk_group)),
-                )
-                .route(
-                    "/api/nodes/:id/disk-groups/:dg_id",
-                    get(managed_hardware::get_disk_group).merge(delete(managed_hardware::remove_disk_group)),
-                )
-                .route(
-                    "/api/nodes/:id/disk-groups/:dg_id/disks",
-                    get(managed_hardware::list_disks).merge(post(managed_hardware::add_disk)),
-                )
-                .route(
-                    "/api/nodes/:id/disk-groups/:dg_id/disks/:disk_id",
-                    get(managed_hardware::get_disk).merge(delete(managed_hardware::remove_disk)),
-                );
-            managed.merge(hardware).merge(launch::routes())
-        } else {
-            managed
-        };
-        return managed
-            .layer(axum::middleware::from_fn_with_state(
-                state.clone(),
-                health::require_editable,
-            ))
-            .with_state(state)
-            .layer(axum::middleware::from_fn(corr_id::corr_id_layer));
-    }
+    use axum::routing::{delete, get, post};
 
     axum::Router::new()
         .merge(services::routes())
@@ -221,7 +88,7 @@ pub fn router(state: AppState) -> axum::Router {
         .route("/api/chunk-kv/runtime", get(chunk_kv::runtime))
         .route("/api/chunks", get(chunk::list))
         .route("/api/stores/:sid/groups/:gid/chunks", get(chunk::pxgroup_list))
-        .route("/api/chunk-slots", get(chunk::slots::list))
+        .route("/api/chunk-hash-slots", get(chunk::hash_slots::list))
         .route("/api/chunks/:id", get(chunk::detail))
         .merge(access::read_router())
         .route("/api/access/connections", post(access::configure))
@@ -303,18 +170,10 @@ pub fn router(state: AppState) -> axum::Router {
             "/api/racks/:rack_id",
             get(lifecycle::http_get_rack).delete(lifecycle::http_remove_rack),
         )
-        .route(
-            "/api/racks/:rack_id/nodes",
-            get(lifecycle::http_list_rack_nodes).post(lifecycle::http_add_rack_node),
-        )
-        .route(
-            "/api/nodes",
-            get(lifecycle::http_list_nodes).post(lifecycle::http_add_node),
-        )
-        .route(
-            "/api/nodes/:id",
-            get(lifecycle::http_get_node).delete(lifecycle::http_remove_node),
-        )
+        .route("/api/racks/:rack_id/nodes", get(lifecycle::http_list_rack_nodes))
+        .route("/api/nodes", get(lifecycle::http_list_nodes))
+        // Deleting a node, a disk group or a disk is answered by `node::guard` from Group 0.
+        .route("/api/nodes/:id", get(lifecycle::http_get_node))
         .route("/api/nodes/:id/ping", post(lifecycle::http_ping_node))
         // Disk-group lifecycle (R81).
         .route(
@@ -323,7 +182,7 @@ pub fn router(state: AppState) -> axum::Router {
         )
         .route(
             "/api/nodes/:id/disk-groups/:dg_id",
-            get(lifecycle::http_get_node_disk_group).delete(lifecycle::http_remove_node_disk_group),
+            get(lifecycle::http_get_node_disk_group),
         )
         // Disk lifecycle (R81).
         .route(
@@ -336,7 +195,7 @@ pub fn router(state: AppState) -> axum::Router {
         )
         .route(
             "/api/nodes/:id/disk-groups/:dg_id/disks/:disk_id",
-            get(lifecycle::http_get_disk).delete(lifecycle::http_remove_disk),
+            get(lifecycle::http_get_disk),
         )
         // Disk status set (R77).
         .route(
@@ -380,11 +239,7 @@ pub fn router(state: AppState) -> axum::Router {
         )
         .route(
             "/api/nodes/:id/server",
-            get(lifecycle::http_get_node_server).delete(lifecycle::http_delete_node_server),
-        )
-        .route(
-            "/api/nodes/:id/server/deploy",
-            post(lifecycle::http_deploy_node_server),
+            get(lifecycle::http_get_node_server).delete(mgmt::http_delete_node_server),
         )
         .route(
             "/api/nodes/:id/server/restart",
@@ -448,6 +303,19 @@ pub fn router(state: AppState) -> axum::Router {
             "/api/stores/:sid/groups/:gid/replicas/:rid",
             get(mgmt::http_get_replica).delete(mgmt::http_remove_replica),
         )
+        .route(
+            "/api/stores/:sid/groups/:gid/replicas/:rid/replace",
+            post(mgmt::http_replace_replica),
+        )
+        .route("/api/kv/free-ids", get(mgmt::http_free_ids))
+        .route(
+            "/api/stores/:sid/groups/:gid/change/cancel",
+            post(mgmt::http_cancel_change),
+        )
+        .route(
+            "/api/stores/:sid/groups/:gid/change/retry",
+            post(mgmt::http_retry_change),
+        )
         // Leader crowdb-rpc endpoint resolver (CLI bench dials crowdb-rpc directly).
         .route("/api/stores/:sid/groups/:gid/endpoint", get(kv::http_kv_endpoint))
         // KV data plane: leader resolved via the monitor cache; NotLeader triggers one retry (A8).
@@ -464,17 +332,9 @@ pub fn router(state: AppState) -> axum::Router {
         )
         // ── Cluster init (R2): system group bootstrap ────────────────
         .route("/api/cluster/init", post(mgmt::http_cluster_init))
-        .route("/api/cluster/destroy", post(lifecycle::http_internal_reset))
-        .route("/api/cluster/clean", post(lifecycle::http_cluster_clean))
-        // ── Internal: E2E test reset (alias for destroy) ─────────────
-        .route("/internal/reset", post(lifecycle::http_internal_reset))
         // React SPA fallback.
         .fallback(spa::spa_fallback)
         .layer(axum::middleware::from_fn_with_state(state.clone(), node::guard))
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            health::require_editable,
-        ))
         .with_state(state)
         // Propagate `x-crowdb-paxos-kv-corr-id` through every request: read it
         // (or mint one), open a task-local scope so outbound clients
@@ -489,12 +349,5 @@ mod tests {
     #[test]
     fn router_builds() {
         let _ = router(AppState::default());
-    }
-
-    #[tokio::test]
-    async fn startup_topology_check_no_nodes() {
-        let state = AppState::default();
-        // No nodes deployed → NoNodes path, should not panic or hang.
-        super::mgmt::startup_topology_check(&state).await;
     }
 }

@@ -14,6 +14,8 @@ pub use runtime::ChunkRuntimeOptions;
 pub mod protection;
 mod protection_async_callbacks;
 mod protection_callbacks;
+mod retention_async_callbacks;
+pub use retention_async_callbacks::RetainedRoots;
 pub mod stage;
 mod stage_async_callbacks;
 mod stage_callbacks;
@@ -102,9 +104,38 @@ pub trait RootCatalogStore: Send + Sync + 'static {
     fn reclaim_before(&self, _tree_id: u64, _generation: u64) -> u64 {
         0
     }
-    /// Prunes retained root history without using the synchronous callback.
-    /// Callback stores that support history pruning on the async path override this.
+    /// Retires root history without using the synchronous callback: the
+    /// roots it lets go can no longer be opened, pinned or listed, and stay
+    /// stored until `forget_roots_async`. Returns how many it retired.
+    /// Callback stores that support retirement on the async path override this.
     fn reclaim_before_async(&self, _tree_id: u64, _generation: u64) -> CatalogFuture<'_, u64> {
+        Box::pin(async { Err(CtError::NotSupported) })
+    }
+    /// The roots that are retired and not forgotten: generations from the
+    /// first value up to, not including, the second.
+    fn retired_roots_async(&self, _tree_id: u64) -> CatalogFuture<'_, (u64, u64)> {
+        Box::pin(async { Err(CtError::NotSupported) })
+    }
+    /// The manifest of a root that is not forgotten, retired or kept, for
+    /// the Tree to work out what a retired root leaves behind.
+    fn load_retiring_root_async(
+        &self,
+        _tree_id: u64,
+        _generation: u64,
+    ) -> CatalogFuture<'_, Option<Vec<u8>>> {
+        Box::pin(async { Err(CtError::NotSupported) })
+    }
+    /// Forgets the retired roots below `before`: deletes their manifests and
+    /// releases what they referenced. Returns the generation below which no
+    /// retired root is left, lower than `before` when one call cannot carry
+    /// everything.
+    fn forget_roots_async(&self, _tree_id: u64, _before: u64) -> CatalogFuture<'_, u64> {
+        Box::pin(async { Err(CtError::NotSupported) })
+    }
+    /// Lists the generations whose root this store still retains, pinned
+    /// ones included, in ascending order: those above `after` (zero starts
+    /// from the oldest), at most `limit`. Fewer than `limit` ends the list.
+    fn list_generations_async(&self, _tree_id: u64, _after: u64, _limit: u32) -> CatalogFuture<'_, Vec<u64>> {
         Box::pin(async { Err(CtError::NotSupported) })
     }
     fn pin_generation(
@@ -146,7 +177,7 @@ pub trait RootCatalogStore: Send + Sync + 'static {
 }
 
 impl ChunkRootCatalog {
-    /// Persistent intent/pin schema; the complete backend must also support fenced IO and drain.
+    /// Persistent intent/pin schema; the complete page store must also support fenced IO and drain.
     #[must_use]
     pub fn supports_protection_schema(&self) -> bool {
         unsafe { sys::ct_root_catalog_protection_capabilities(self.ptr.as_ptr()) & 1 != 0 }
@@ -216,6 +247,14 @@ impl ChunkRootCatalog {
                 sys::ct_callback_root_catalog_set_protection_async_v1(
                     catalog.ptr.as_ptr(),
                     &protection_async_callbacks::callbacks(),
+                )
+            })?;
+        }
+        if supports_staging {
+            check(unsafe {
+                sys::ct_callback_root_catalog_set_retention_async_v1(
+                    catalog.ptr.as_ptr(),
+                    &retention_async_callbacks::callbacks(),
                 )
             })?;
         }
@@ -487,7 +526,7 @@ impl PageStore {
         Ok(offset)
     }
 
-    /// Returns the root-catalog manifest generation currently backing this
+    /// Returns the root-catalog manifest generation currently page block this
     /// page-store view. This is distinct from the tree snapshot sequence.
     pub fn chunk_manifest_generation(&self) -> Result<u64, CtError> {
         let mut generation = 0;
@@ -499,6 +538,7 @@ impl PageStore {
 
     /// Reclaim catalog generations older than the supplied published
     /// retention watermark. Non-chunk stores have no catalog generations.
+    /// The host catalog additionally applies its root retention policy.
     #[must_use]
     pub fn reclaim_chunk_generations_before(&self, tree_id: u64, generation: u64) -> u64 {
         self.chunk_catalog
@@ -585,3 +625,32 @@ impl PageStore {
 
 #[cfg(feature = "test-util")]
 pub mod test_util;
+
+/// Commit time (committer's wall clock, milliseconds) of an encoded Chunk root
+/// manifest. `None` when the bytes are not a manifest of the current format
+/// with a valid checksum, so a caller never ages a root it cannot read.
+#[must_use]
+pub fn chunk_root_manifest_commit_time_ms(manifest: &[u8]) -> Option<u64> {
+    let mut commit_time_ms = 0;
+    (unsafe {
+        sys::ct_chunk_root_manifest_commit_time_ms(manifest.as_ptr(), manifest.len(), &mut commit_time_ms)
+    } != 0)
+        .then_some(commit_time_ms)
+}
+
+/// The epoch of the writer that committed an encoded Chunk root manifest, and
+/// the root's durable coverage (the last applied slot it contains), in that
+/// order. `None` under the same conditions as the commit time.
+#[must_use]
+pub fn chunk_root_manifest_frontier(manifest: &[u8]) -> Option<(u64, u64)> {
+    let (mut owner_epoch, mut coverage) = (0, 0);
+    (unsafe {
+        sys::ct_chunk_root_manifest_frontier(
+            manifest.as_ptr(),
+            manifest.len(),
+            &mut owner_epoch,
+            &mut coverage,
+        )
+    } != 0)
+        .then_some((owner_epoch, coverage))
+}

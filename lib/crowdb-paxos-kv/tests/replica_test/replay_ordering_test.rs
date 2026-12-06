@@ -4,29 +4,31 @@
 //! Multi-slot WAL replay ordering edge cases.
 //!
 //! `restore_from_replay` rebuilds a `PxLocalReplica` from WAL replay output.
-//! The restore walks slots 1..=watermark sequentially, applying each accepted
-//! entry to the learner. It stops at the first hole (a slot with no accepted
-//! value). Slots above the watermark are not applied — they're left for
-//! consensus recovery (bulk Phase 1).
+//! The journal holds what the replica accepted, not what was chosen, so the
+//! restore puts the accepted entries into the acceptor and applies nothing:
+//! the learner starts at the engine's durable coverage. The accepted slots
+//! are applied once they are proven, here by the recovery of the replica
+//! elected alone in its group.
 //!
 //! These tests verify:
-//! - Contiguous slots below watermark: all applied.
-//! - Hole below watermark: stops at hole, partial apply.
+//! - Accepted slots: in the acceptor, not applied by the restore, applied by
+//!   the recovery.
+//! - A hole: the recovery decides it, a no-op where nothing was accepted.
 //! - Out-of-order WAL records: acceptor state rebuilt regardless of record
-//!   order; learner applied in slot order.
-//! - Slots above watermark: not applied.
+//!   order.
 //! - Empty WAL: zero state, no panic.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bytes::Bytes;
+use crowdb_paxos_kv::cluster::group::PxGroup;
 use crowdb_paxos_kv::cluster::local_replica::{PxLocalReplica, PxLocalReplicaRole};
 use crowdb_paxos_kv::common::config::WalConfig;
 use crowdb_paxos_kv::paxos::roles::{PxAcceptReply, PxBallot, PxLogEntry};
 use crowdb_paxos_kv::wal::record::WALRecord;
 use crowdb_paxos_kv::wal::replay::replay_group;
-use crowdb_paxos_kv::wal::{IoBackend, WalEngine, WalRecordFormat};
+use crowdb_paxos_kv::wal::{IoBackend, WalEngine};
 
 const GROUP: u64 = 1;
 const REPLICA_ID: u64 = 7;
@@ -55,8 +57,7 @@ fn write_entry(slot: u64, key: &[u8], value: &[u8]) -> PxLogEntry {
 
 async fn create_file_wal(wal_dir: PathBuf) -> Arc<WalEngine> {
     let backend = Arc::new(IoBackend::File);
-    let mut config = WalConfig::with_root(wal_dir);
-    config.wal_record_format = WalRecordFormat::Binary;
+    let config = WalConfig::with_root(wal_dir);
     WalEngine::create(backend, config, GROUP)
         .await
         .expect("create file-backed wal")
@@ -102,13 +103,18 @@ async fn restore_contiguous_slots_all_applied() {
     }
 
     let restored = replay_and_restore(&wal_dir).await;
+    assert_eq!(restored.contiguous_applied(), 0, "the restore applies nothing");
+    assert_eq!(restored.contiguous_chosen(), 0);
+    assert!(restored.learner.engine_get(b"k").await.is_none());
+    let group = PxGroup::recover_single_for_tests(GROUP, restored).await;
+    let restored = group.local_replica();
 
-    // WAL replay now fully restores the learner: all 5 contiguous slots
-    // are applied, with highest-slot-wins for key "k".
+    // The recovery proves and applies all 5 contiguous slots, with
+    // highest-slot-wins for key "k".
     assert_eq!(
         restored.contiguous_applied(),
         5,
-        "all 5 slots applied after replay"
+        "all 5 slots applied after recovery"
     );
     assert_eq!(
         restored.learner.engine_get(b"k").await.map(|(_, v)| v),
@@ -126,7 +132,7 @@ async fn restore_contiguous_slots_all_applied() {
 // ── Hole in slot range (no snapshot) ──────────────────────────
 
 #[tokio::test]
-async fn restore_stops_at_hole_below_watermark() {
+async fn recovery_decides_a_hole_in_the_accepted_slots() {
     let tmp = crowdb_test_harness::test_dirs::tempdir_in_test_data("replay-ordering");
     let wal_dir = tmp.path().join("wal");
 
@@ -143,8 +149,7 @@ async fn restore_stops_at_hole_below_watermark() {
         }
         assert_eq!(replica.contiguous_applied(), 3);
 
-        // Persist slot 5 across a gap. Native application requires slot 4,
-        // so the restart must leave this suffix available for gap repair.
+        // Persist slot 5 across a gap.
         let entry5 = write_entry(5, b"k", b"5");
         let _ = replica.on_accept(&entry5).await;
 
@@ -152,27 +157,15 @@ async fn restore_stops_at_hole_below_watermark() {
     }
 
     let restored = replay_and_restore(&wal_dir).await;
-
-    // Replay applies only slots 1-3; the sparse suffix remains accepted.
-    assert_eq!(
-        restored.contiguous_applied(),
-        3,
-        "contiguous applied stops at hole (slot 4)"
-    );
-    assert_eq!(
-        restored.learner.engine_get(b"k").await.map(|(_, v)| v),
-        Some(b"3".to_vec()),
-        "slot 5 remains unapplied until its missing predecessor is repaired"
-    );
-    // Slot 5 is in the acceptor but not applied.
+    assert_eq!(restored.contiguous_applied(), 0, "the restore applies nothing");
     assert!(restored.accepted_at(5).await.is_some(), "slot 5 in acceptor");
     assert!(restored.accepted_at(4).await.is_none(), "slot 4 not accepted");
-    let gap = write_entry(4, b"k", b"4");
-    restored.on_accept(&gap).await;
-    restored.learn_chosen(&gap, &[]).await;
-    let suffix = restored.accepted_at(5).await.unwrap();
-    restored.learn_chosen(&suffix, &[]).await;
+    let group = PxGroup::recover_single_for_tests(GROUP, restored).await;
+    let restored = group.local_replica();
+
+    // Slot 4 is decided as a no-op; slot 5 keeps its accepted value.
     assert_eq!(restored.contiguous_applied(), 5);
+    assert!(restored.accepted_at(4).await.unwrap().payload.is_empty());
     assert_eq!(
         restored.learner.engine_get(b"k").await.map(|(_, v)| v),
         Some(b"5".to_vec())
@@ -210,13 +203,16 @@ async fn restore_out_of_order_accepted_records() {
 
     let restored = replay_and_restore(&wal_dir).await;
 
-    // Replay sorts by slot and applies all 3 slots in order.
+    // Replay sorts by slot; the recovery applies all 3 slots in order.
     for slot in 1..=3 {
         assert!(
             restored.accepted_at(slot).await.is_some(),
             "slot {slot} in acceptor"
         );
     }
+    assert_eq!(restored.contiguous_applied(), 0, "the restore applies nothing");
+    let group = PxGroup::recover_single_for_tests(GROUP, restored).await;
+    let restored = group.local_replica();
     assert_eq!(
         restored.contiguous_applied(),
         3,
@@ -229,10 +225,13 @@ async fn restore_out_of_order_accepted_records() {
     );
 }
 
-// ── Slots above snapshot not applied ─────────────────────────
+// ── Accepted and never chosen ────────────────────────────────
 
+/// Slots 4 and 5 were accepted and never learned: the restore does not
+/// apply them, and it does not apply slots 1-3 either, since the journal
+/// does not say which of its accepted values were chosen.
 #[tokio::test]
-async fn restore_does_not_apply_without_snapshot() {
+async fn restore_applies_no_accepted_slot() {
     let tmp = crowdb_test_harness::test_dirs::tempdir_in_test_data("replay-ordering");
     let wal_dir = tmp.path().join("wal");
 
@@ -258,12 +257,19 @@ async fn restore_does_not_apply_without_snapshot() {
     }
 
     let restored = replay_and_restore(&wal_dir).await;
+    assert_eq!(restored.contiguous_applied(), 0);
+    assert_eq!(restored.contiguous_chosen(), 0);
+    assert_eq!(restored.last_chosen_slot(), 0);
+    assert!(restored.learner.engine_get(b"k").await.is_none());
+    let group = PxGroup::recover_single_for_tests(GROUP, restored).await;
+    let restored = group.local_replica();
 
-    // WAL replay applies all accepted slots (1-5) to the learner.
+    // Alone in its group, the replica's own accepts are a quorum: the
+    // recovery chooses all five.
     assert_eq!(
         restored.contiguous_applied(),
         5,
-        "all 5 slots applied after replay"
+        "all 5 slots applied after recovery"
     );
     assert_eq!(
         restored.learner.engine_get(b"k").await.map(|(_, v)| v),

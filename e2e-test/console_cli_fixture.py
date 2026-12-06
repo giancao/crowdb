@@ -9,6 +9,7 @@ import signal
 import subprocess
 import time
 
+from allocation import overrides
 from fixture import Cluster, redact, request
 from console_cli_recovery import terminal_writer_recovery
 from console_cli_client import CliClient
@@ -35,7 +36,12 @@ class CliContainerCluster(CliClient, Cluster):
     def start_arguments(self):
         return ("cluster", "start", "--nodes", "3", "--image", self.image,
                 "--cpus", str(self.node_cpus), "--memory-mib", "2048",
-                "--port-base", str(self.port_base), "--wait", "180", "--json")
+                "--port-base", str(self.port_base), *self.override_arguments(), "--wait", "180", "--json")
+
+    def override_arguments(self):
+        # The nodes this launcher starts take the test timing every other
+        # fixture mounts, with the files the case replaces.
+        return ("--overrides", str(overrides(self)))
 
     def start(self):
         self.root.mkdir(parents=True, mode=0o700)
@@ -135,7 +141,10 @@ class CliContainerCluster(CliClient, Cluster):
         assert self.file_disks() == files, "restart must retain the accepted file disk identities"
         assert self.invoke("s3", "object", "get", "cli-replay", "witness") == "durable-container-witness"
         # Alternate-member endpoint attachment uses no local runtime selector.
-        report = json.loads(self.invoke("cluster", "check", "--json",
+        # The count balance goes on after the restart, and an owner is not
+        # ready between a catalog publication and its grant for that catalog,
+        # so the check waits for the phase instead of sampling it once.
+        report = json.loads(self.invoke("cluster", "check", "--wait", "30", "--json",
             endpoint=f"http://{self.addresses[2]}:6135"))
         assert report["phase"] == "ready" and report["observation"]["cluster_id"] == cluster_id
 

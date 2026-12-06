@@ -44,7 +44,7 @@ async fn committed(fixture: &TestClusterTarget) -> (Vec<u8>, u64) {
 }
 
 #[tokio::test]
-async fn readonly_target_observes_committed_identity_without_publishing_or_repairing_state() {
+async fn target_observes_committed_identity_without_publishing_or_repairing_state() {
     let fixture = TestClusterTarget::start().await;
     let before = committed(&fixture).await;
     let (status, value) = get(fixture.state.clone()).await;
@@ -144,6 +144,8 @@ async fn target_uses_confirmed_current_addresses_without_rewriting_the_manifest(
         cluster_id: fixture.prepared.identity.cluster_id.clone(),
         nodes: vec![NodeRecord {
             web_port: 9090,
+            kv_management_port: 10135,
+            kv_rpc_port: 11135,
             discovery_id: uuid::Uuid::new_v4().to_string(),
             node_id: 2,
             physical_host_id: "test-host".into(),

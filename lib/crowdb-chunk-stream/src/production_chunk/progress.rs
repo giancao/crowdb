@@ -4,7 +4,9 @@
 //! Admission and physical progress are separate from persisted layout checkpoints.
 
 use crowdb_protocol::chunkdb::rpc::{Chunk, ChunkStrip, Strip};
-use crowdb_protocol::frame::{parse_header, FrameMagic};
+use crowdb_protocol::frame::{
+    frame_length_from_prefix, is_stream_frame_type, FrameType, FRAME_FLAG_EXTENDED, FRAME_HEADER_PREFIX_BYTES,
+};
 use std::sync::atomic::Ordering;
 
 use super::ChunkStateView;
@@ -50,7 +52,7 @@ pub(super) fn admit_write(
             "stream write requires more allocated capacity".into(),
         ));
     }
-    let mut prefix = [0; 15];
+    let mut prefix = [0; FRAME_HEADER_PREFIX_BYTES];
     let mut copied = 0;
     for image in write.images {
         let count = (prefix.len() - copied).min(image.data.len());
@@ -60,9 +62,11 @@ pub(super) fn admit_write(
             break;
         }
     }
-    let header =
-        parse_header(&prefix[..copied]).map_err(|error| StreamError::InvalidRequest(error.to_string()))?;
-    if header.magic != FrameMagic::StreamV2 || copied < 15 || prefix[14] != 1 {
+    frame_length_from_prefix(&prefix[..copied])
+        .map_err(|error| StreamError::InvalidRequest(error.to_string()))?;
+    if !matches!(FrameType::try_from(i32::from(prefix[2])), Ok(frame_type) if is_stream_frame_type(frame_type))
+        || prefix[3] != FRAME_FLAG_EXTENDED
+    {
         return Err(StreamError::InvalidRequest(
             "stream writes require complete append groups".into(),
         ));

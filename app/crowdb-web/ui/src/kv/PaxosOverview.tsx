@@ -5,6 +5,7 @@ import { useState } from 'react';
 import { Domain, type EnrichedStoreView, type GroupView } from '../types';
 import { useSelection, type SelectedEntity } from '../contexts/SelectionContext';
 import { useDomain } from '../contexts/DomainContext';
+import { formatTerm } from '../utils/term';
 
 const WINDOW = 100;
 const button = 'tw-rounded tw-border tw-border-border tw-px-3 tw-py-1 tw-text-sm disabled:tw-opacity-40';
@@ -84,7 +85,7 @@ function GroupDetail({ group, selected }: { group: GroupView; selected: Selected
         }}>Node {replica.node_id}</button></td>
         <td className="tw-p-2">{replica.role} / {replica.state}</td>
         <td className="tw-p-2">{replica.engine_healthy == null ? 'Unknown' : replica.engine_healthy ? 'Healthy' : 'Unhealthy'}</td>
-        <td className="tw-p-2">{replica.election?.current_term ?? 'Unknown'}</td>
+        <td className="tw-p-2">{replica.election ? formatTerm(replica.election.current_term) : 'Unknown'}</td>
         <td className="tw-p-2">{replica.election?.lease_remaining_ms == null ? 'Unknown' : `${replica.election.lease_remaining_ms} ms`}</td>
       </tr>)}</tbody>
     </table></div>

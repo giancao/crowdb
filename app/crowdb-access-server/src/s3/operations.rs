@@ -16,8 +16,6 @@ use crowdb_access_s3::metadata::{ObjectRecord, TenantId};
 use crowdb_access_s3::retrieval::{ObjectHeaders, RetrievalError};
 use crowdb_access_s3::route::{S3Operation, S3Route};
 use crowdb_access_s3::streaming::{PutErrorCode, PutOutcome};
-use crowdb_chunk_client::{ChunkClientConfig, LargeWritePolicy};
-use crowdb_common::ec::EcScheme;
 use futures::stream;
 use http_body_util::{BodyExt, StreamBody};
 use hyper::body::{Frame, Incoming};
@@ -32,7 +30,7 @@ use crate::storage::S3StorageClients;
 use crate::upload_flow::body_encoding::{UploadBody, UploadEncodingError};
 use crowdb_access_s3::auth::StreamingPayloadVerifier;
 
-use super::{error_response, full_body, install_body_receive_provider, BoxError, ResponseBody};
+use super::{error_response, full_body, BoxError, ResponseBody};
 use crowdb_access_s3::wire;
 
 mod copy;
@@ -65,29 +63,22 @@ pub trait S3Operations: Send + Sync + 'static {
 pub struct S3ServiceConfig {
     pub tenant: TenantId,
     pub continuation_key: Vec<u8>,
-    pub small_object_limit: usize,
+    pub write_policy: S3WritePolicy,
     pub list_scan_items: usize,
     pub list_scan_bytes: usize,
     pub continuation_ttl_seconds: u64,
-    pub large_write: LargeWritePolicy,
 }
 
 impl S3ServiceConfig {
     #[must_use]
-    pub fn basic(tenant: TenantId, continuation_key: Vec<u8>, small_object_limit: usize) -> Self {
+    pub fn basic(tenant: TenantId, continuation_key: Vec<u8>, write_policy: S3WritePolicy) -> Self {
         Self {
             tenant,
             continuation_key,
-            small_object_limit,
+            write_policy,
             list_scan_items: DEFAULT_LIST_LIMIT + 1,
             list_scan_bytes: DEFAULT_LIST_SCAN_BYTES,
             continuation_ttl_seconds: 900,
-            large_write: LargeWritePolicy {
-                ec_scheme: EcScheme::new(8, 4),
-                client: Arc::new(ChunkClientConfig::new(
-                    crowdb_protocol::chunkdb::rpc::ChunkType::S3,
-                )),
-            },
         }
     }
 }
@@ -220,7 +211,6 @@ impl ProductionS3Operations {
         let bucket_name = required_bucket(&route)?;
         let key = required_key(&route)?.to_vec();
         let streaming = take_streaming(&mut request)?;
-        let content_length = upload_length(&request, streaming.is_some())?;
         let content_type = header(&request, CONTENT_TYPE)
             .unwrap_or("application/octet-stream")
             .to_owned();
@@ -229,6 +219,10 @@ impl ProductionS3Operations {
         let payload_sha256 = strict_header(&request, "x-amz-content-sha256", S3ErrorCode::InvalidRequest)?
             .filter(|value| *value != "UNSIGNED-PAYLOAD" && streaming.is_none())
             .map(str::to_owned);
+        let (mut parts, body) = request.into_parts();
+        let mut body = UploadBody::for_request(body, &parts, streaming, 6 * 1024 * 1024 * 1024)
+            .map_err(encoding_error)?;
+        let content_length = body.decoded_length();
         let mut put = self
             .execution
             .prepare_put(
@@ -239,23 +233,14 @@ impl ProductionS3Operations {
                     content_type,
                     user_metadata,
                 },
-                &S3WritePolicy {
-                    small_object_limit: self.config.small_object_limit,
-                    large_write: self.config.large_write.clone(),
-                },
+                &self.config.write_policy,
             )
             .await?;
-        let native_receiver = if put.is_large() && content_length.is_some() && streaming.is_none() {
-            install_body_receive_provider(&mut request)
+        let native_receiver = if put.is_large() {
+            body.enable_native_handoff(&mut parts)
         } else {
             None
         };
-        if let Some(receiver) = &native_receiver {
-            receiver.enable_owner_handoff();
-        }
-        let (parts, body) = request.into_parts();
-        let mut body = UploadBody::new(body, &parts.headers, streaming, 6 * 1024 * 1024 * 1024)
-            .map_err(encoding_error)?;
         body.defer_md5();
         let write_result = write_object_body(
             &mut body,
@@ -264,7 +249,7 @@ impl ProductionS3Operations {
             content_length,
             content_md5.as_deref(),
             payload_sha256.as_deref(),
-            self.config.large_write.client.large_held_buffers,
+            self.config.write_policy.large_write.client.large_held_buffers,
             self.metrics.as_deref(),
         )
         .await;
@@ -455,23 +440,9 @@ fn take_streaming(request: &mut Request<Incoming>) -> Result<Option<StreamingPay
         .transpose()
 }
 
-fn upload_length(request: &Request<Incoming>, streaming: bool) -> Result<Option<u64>, S3ErrorCode> {
-    if streaming {
-        strict_header(
-            request,
-            "x-amz-decoded-content-length",
-            S3ErrorCode::InvalidRequest,
-        )?
-        .map(str::parse)
-        .transpose()
-        .map_err(|_| S3ErrorCode::InvalidRequest)
-    } else {
-        content_length(request)
-    }
-}
-
 fn encoding_error(error: UploadEncodingError) -> S3ErrorCode {
     match error {
+        UploadEncodingError::TooLarge => S3ErrorCode::EntityTooLarge,
         UploadEncodingError::Checksum => S3ErrorCode::BadDigest,
         UploadEncodingError::Signature => S3ErrorCode::AccessDenied,
         _ => S3ErrorCode::InvalidRequest,

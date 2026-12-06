@@ -7,8 +7,8 @@
 //! leader whose own epoch has already advanced (its own node's mutation
 //! call landed first) must have its writes fenced by any follower that
 //! hasn't caught up yet -- not silently succeed on a stale quorum view.
-//! The stall must be bounded and self-heal the instant every node's
-//! epoch agrees again, per §6.3's confirmed trade-off.
+//! The stall ends once every node's epoch agrees again; until then no
+//! side takes the other's epoch.
 //!
 //! Uses the real 3-node `common::cluster` harness (separate `PxKvStore`
 //! processes-in-process, real crowdb-rpc wire messages, no mocks) rather than
@@ -111,33 +111,24 @@ async fn membership_epoch_mismatch_stalls_writes_until_fanout_completes() {
     // epoch 0.
     leader_group.set_membership_epoch(1);
 
-    // While the fan-out is mid-flight, the leader's Prepare/Accept to
-    // both stale followers is rejected by the exact-match fence on the
-    // first attempt. However, the acceptor-side convergence path
-    // (`adopt_membership_epoch`) makes each follower adopt the leader's
-    // higher epoch from the rejected request, so the retry within the
-    // same `propose()` call succeeds — the stall is bounded and
-    // self-healing, per §3's confirmed trade-off, without silently
-    // succeeding on a stale quorum view.
+    // While the fan-out is mid-flight, the leader's Accept to both stale
+    // followers is rejected by the exact-match fence. Neither side takes
+    // the other's epoch: the leader's voting set belongs to its own epoch,
+    // so it stops and the write fails without touching the value.
     let (ok, err) = put(&cluster, 1, 2, b"k", b"during-fanout").await;
-    assert!(
-        ok,
-        "write should self-heal via epoch convergence even mid-fanout: {err}"
-    );
-    assert_eq!(
-        get_via_leader(&cluster, b"k").await.as_deref(),
-        Some(b"during-fanout".as_slice()),
-        "value must reflect the converged write"
-    );
+    assert!(!ok, "a write must not be chosen across membership epochs");
+    assert!(!err.is_empty());
+    for node in cluster.nodes() {
+        let group = node.get_group(1).expect("group exists");
+        let expected = u64::from(group.local_replica().id == leader_id);
+        assert_eq!(group.membership_epoch(), expected);
+    }
 
     // The rest of the fan-out lands (both followers' own HTTP calls
     // arrive) -- the propagation window closes and every node agrees on
-    // epoch 1 again. This is now redundant with the convergence above,
-    // but mirrors the real-world sequence.
-    for node in cluster.followers() {
-        node.get_group(1)
-            .expect("follower group exists")
-            .set_membership_epoch(1);
+    // epoch 1 again.
+    for node in cluster.nodes() {
+        node.get_group(1).expect("group exists").set_membership_epoch(1);
     }
 
     // Post-fanout write succeeds immediately, with epochs matching.

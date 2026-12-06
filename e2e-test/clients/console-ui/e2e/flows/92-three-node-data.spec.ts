@@ -5,10 +5,9 @@ import { resourceAction } from '../fixtures/resourceMenus';
 import { parquetUploads } from '../fixtures/parquetUploads';
 import { test, expect } from '../fixtures/realBackend';
 import { waitForLeader } from '../fixtures/localSetup';
-import { queueFullPlans } from '../fixtures/fullServicePlans';
+import { deployServices } from '../fixtures/fullServices';
 import { step } from '../fixtures/stepTimer';
-import { observeDefaultDeployments } from '../fixtures/defaultDeployments';
-import { disklessExpansion, verifyDisklessSlotBalance } from '../fixtures/disklessExpansion';
+import { disklessExpansion, verifyDisklessHashSlotBalance } from '../fixtures/disklessExpansion';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { resolve } from 'node:path';
@@ -17,11 +16,11 @@ import type { TableLoad } from '../../src/iceberg/types';
 
 import type { APIRequestContext, Page } from '@playwright/test';
 
-type UIContext = { page: Page; request: APIRequestContext; baseURL: string; deployments: ReturnType<typeof observeDefaultDeployments> };
+type UIContext = { page: Page; request: APIRequestContext; baseURL: string };
 
 test('UI creates three storage nodes, adds three diskless nodes, then KV, S3 and Iceberg persist real data', async ({ page, request, baseURL }) => {
   test.setTimeout(Number(process.env.CROWDB_WEB_E2E_TEST_TIMEOUT_MS || 600_000));
-  const context = { page, request, baseURL: baseURL!, deployments: observeDefaultDeployments(page) };
+  const context = { page, request, baseURL: baseURL! };
   await page.goto('/');
   await createCluster(context);
   await addDisks(context);
@@ -29,10 +28,10 @@ test('UI creates three storage nodes, adds three diskless nodes, then KV, S3 and
   await disklessExpansion(context);
   await s3RoundTrip(context);
   await icebergRoundTrip(context);
-  await verifyDisklessSlotBalance(context);
+  await verifyDisklessHashSlotBalance(context);
 });
 
-async function createCluster({ page, request, baseURL, deployments }: UIContext) {
+async function createCluster({ page, request, baseURL }: UIContext) {
   const sidebar = page.getByRole('complementary', { name: 'Cluster tree sidebar' });
   await step('three-node: initialize both KV groups through UI', async () => {
     await page.getByTestId('domain-kv').click();
@@ -58,24 +57,11 @@ async function createCluster({ page, request, baseURL, deployments }: UIContext)
     await waitForLeader(baseURL!, 0, 1, 10_000);
     await expect(dialog).toHaveCount(0);
   });
-  await queueFullPlans(request, [1, 2, 3]);
-  await page.reload();
-  await step('three-node: missing disks keep storage services queued', async () => {
-    for (const kind of ['diskdb', 'diskio']) {
-      const pending = new Set([1, 2, 3]);
-      while (pending.size) {
-        const id = await deployments.nextCompleted([...pending], kind);
-        await deployments.verify(id, kind);
-        await expect.poll(async () => (await (await request.get('/api/service-plans')).json())[id].steps[kind].state,
-          { intervals: [100] }).toBe('deployed');
-        pending.delete(id);
-      }
-    }
-    await expect.poll(async () => {
-      const plans = await (await request.get('/api/service-plans')).json();
-      return Object.values(plans).map((plan: any) => plan.steps['chunk-kv'].state);
-    }, { intervals: [100] }).toEqual(['waiting', 'waiting', 'waiting']);
+  await step('three-node: DiskDB and DiskIO deploy before any disk exists', async () => {
+    await deployServices(request, [1, 2, 3], ['diskdb', 'diskio']);
+    expect((await (await request.get('/api/chunk-storage-readiness')).json()).ready).toBe(false);
   });
+  await page.reload();
 }
 
 async function addDisks({ page, request }: UIContext) {
@@ -128,23 +114,9 @@ async function addDisks({ page, request }: UIContext) {
   });
 }
 
-async function verifyServices({ page, request, deployments }: UIContext) {
-  await step('three-node: all six services resume without Retry', async () => {
-    for (const kind of ['diskdb', 'diskio', 'chunkdb', 'chunk-kv', 'access-server']) {
-      const pending = new Set([1, 2, 3]);
-      while (pending.size) {
-        // The serial plan may start any ready node first. Verify each actual
-        // completion before checking its durable progress, without charging
-        // earlier nodes' startup time to a later node's assertion.
-        const id = await deployments.nextCompleted([...pending], kind);
-        await deployments.verify(id, kind);
-        await expect.poll(async () => {
-          const plans = await (await request.get('/api/service-plans')).json();
-          return plans[id].steps[kind];
-        }, { intervals: [100], message: `Node ${id}: ${kind} automatically deploys` }).toEqual({ state: 'deployed' });
-        pending.delete(id);
-      }
-    }
+async function verifyServices({ page, request }: UIContext) {
+  await step('three-node: the storage consumers deploy once every node has a disk', async () => {
+    await deployServices(request, [1, 2, 3], ['chunkdb', 'chunk-kv', 'access-server']);
     // Completion observes the asynchronous startup before checking readiness.
     await expect.poll(async () => (await (await request.get('/api/chunk-storage-readiness')).json()), { intervals: [100] }).toMatchObject({ ready: true });
     const servers = await (await request.get('/api/servers')).json();

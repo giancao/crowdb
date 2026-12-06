@@ -47,17 +47,53 @@ pub trait BaseConfig: DeserializeOwned + Serialize + Default + Clone + Send + Sy
     fn fill_skip_defaults(&mut self) {}
 }
 
+/// `[metrics]`: the periodic metrics log of a service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct MetricsConfig {
+    /// static: seconds between two flushes of the metrics log. 0 writes none.
+    pub interval_secs: u64,
+}
+
+impl Default for MetricsConfig {
+    fn default() -> Self {
+        Self { interval_secs: 5 }
+    }
+}
+
 /// Load a TOML config file, fill skip defaults, and validate.
+///
+/// A key the config does not define is reported as an error and
+/// otherwise ignored: a misspelled setting must not go unnoticed, and
+/// must not keep the process from running on its other settings.
 ///
 /// # Errors
 /// Returns `Err(message)` if the file cannot be read, parsed, or
 /// fails validation.
 pub fn load_from_file<T: BaseConfig>(path: &Path) -> Result<T, String> {
+    let (config, unknown) = load_with_unknown_keys(path)?;
+    for key in unknown {
+        error!(path = %path.display(), key, "unknown configuration key is ignored");
+    }
+    Ok(config)
+}
+
+/// [`load_from_file`], returning the keys the file sets that the config
+/// does not define instead of reporting them.
+///
+/// # Errors
+/// Returns `Err(message)` if the file cannot be read, parsed, or
+/// fails validation.
+pub fn load_with_unknown_keys<T: BaseConfig>(path: &Path) -> Result<(T, Vec<String>), String> {
     let data = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let mut config: T = toml::from_str(&data).map_err(|e| e.to_string())?;
+    let mut unknown = Vec::new();
+    let mut config: T = serde_ignored::deserialize(toml::Deserializer::new(&data), |key| {
+        unknown.push(key.to_string());
+    })
+    .map_err(|e| e.to_string())?;
     config.fill_skip_defaults();
     config.validate()?;
-    Ok(config)
+    Ok((config, unknown))
 }
 
 /// Serialize a config to a pretty TOML string (for display/diff

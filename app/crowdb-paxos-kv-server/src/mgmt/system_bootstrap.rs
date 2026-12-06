@@ -212,7 +212,7 @@ fn validate(replica_id: u64, identity: &SystemBootstrapIdentity) -> Result<(), M
     Ok(())
 }
 
-async fn verify(path: &Path, expected: &AcceptedBootstrap) -> Result<(), ManagementError> {
+async fn load(path: &Path) -> Result<AcceptedBootstrap, ManagementError> {
     let metadata = fs::symlink_metadata(path)
         .await
         .map_err(|error| storage_error(&error))?;
@@ -233,15 +233,80 @@ async fn verify(path: &Path, expected: &AcceptedBootstrap) -> Result<(), Managem
         .read_to_end(&mut bytes)
         .await
         .map_err(|error| storage_error(&error))?;
-    let actual: AcceptedBootstrap = serde_json::from_slice(&bytes)
-        .map_err(|_| err_json(StatusCode::CONFLICT, "invalid durable system bootstrap ownership"))?;
-    if &actual != expected {
+    serde_json::from_slice(&bytes)
+        .map_err(|_| err_json(StatusCode::CONFLICT, "invalid durable system bootstrap ownership"))
+}
+
+async fn verify(path: &Path, expected: &AcceptedBootstrap) -> Result<(), ManagementError> {
+    if &load(path).await? != expected {
         return Err(err_json(
             StatusCode::CONFLICT,
             "system store is reserved by a conflicting bootstrap operation",
         ));
     }
     Ok(())
+}
+
+/// Accept a join of Group 0. Replica ids are not reused: a node whose replica
+/// left Group 0 joins again under a new id. Its ownership keeps the bootstrap
+/// identity and takes that id once no replica of Group 0 is left on the node.
+pub(super) async fn accept_join(
+    state: &RegistryArc,
+    replica_id: u64,
+    identity: Option<&SystemBootstrapIdentity>,
+) -> Result<(), ManagementError> {
+    if let Some(identity) = identity {
+        let root = &state.config.config_root;
+        if has_owner(state).await? {
+            let owner = load(&root.join(OWNERSHIP_FILE)).await?;
+            let departed = !state
+                .get_store(0)
+                .is_some_and(|store| store.get_group(0).is_some());
+            if departed && owner.identity == *identity && owner.replica_id != replica_id {
+                validate(replica_id, identity)?;
+                let rejoined = AcceptedBootstrap {
+                    version: 1,
+                    replica_id,
+                    identity: identity.clone(),
+                };
+                replace(root, &rejoined).await?;
+            }
+        }
+    }
+    accept(state, replica_id, identity).await
+}
+
+async fn replace(root: &Path, accepted: &AcceptedBootstrap) -> Result<(), ManagementError> {
+    let temporary = root.join(format!(
+        ".system-bootstrap-{}-{}.tmp",
+        std::process::id(),
+        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = async {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)
+            .await
+            .map_err(|error| storage_error(&error))?;
+        let bytes =
+            serde_json::to_vec(accepted).map_err(|error| storage_error(&std::io::Error::other(error)))?;
+        file.write_all(&bytes)
+            .await
+            .map_err(|error| storage_error(&error))?;
+        file.flush().await.map_err(|error| storage_error(&error))?;
+        file.sync_all().await.map_err(|error| storage_error(&error))?;
+        fs::rename(&temporary, root.join(OWNERSHIP_FILE))
+            .await
+            .map_err(|error| storage_error(&error))?;
+        sync_directory(root).await
+    }
+    .await;
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary).await;
+    }
+    result
 }
 
 async fn sync_directory(root: &Path) -> Result<(), ManagementError> {
@@ -267,4 +332,138 @@ pub async fn system_cleanup_pending(root: &Path) -> std::io::Result<bool> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+/// Read the local applied value even during a split epoch. The caller separately
+/// establishes that it is still the authorized transition on every participant.
+pub(super) async fn install_evidence(
+    State(state): State<RegistryArc>,
+) -> Result<Json<crowdb_protocol::mgmt::SystemInstallEvidence>, ManagementError> {
+    let store = state
+        .get_store(0)
+        .ok_or_else(|| err_json(StatusCode::NOT_FOUND, "system store absent"))?;
+    let guard = store.membership_guard(0);
+    let _membership = guard.lock().await;
+    read_install_evidence(&state, &store).await.map(Json)
+}
+
+#[derive(Deserialize)]
+struct Deployment {
+    identity: SystemBootstrapIdentity,
+}
+
+/// Caller holds the local Group 0 membership guard.
+pub(super) async fn read_install_evidence(
+    state: &RegistryArc,
+    store: &crowdb_paxos_kv::cluster::px_kv_store::PxKvStore,
+) -> Result<crowdb_protocol::mgmt::SystemInstallEvidence, ManagementError> {
+    use crowdb_paxos_kv::cluster::{group_operations::KvReadConsistency, node_config::NodeConfigStore};
+    use crowdb_protocol::mgmt::{RemoteReplicaInfo, SystemInstallEvidence};
+    let root = &state.config.config_root;
+    let owner = load(&root.join(OWNERSHIP_FILE)).await?;
+    validate(owner.replica_id, &owner.identity)?;
+    if owner.version != 1 {
+        return Err(err_json(
+            StatusCode::CONFLICT,
+            "unsupported bootstrap ownership version",
+        ));
+    }
+    let config = NodeConfigStore::new(root)
+        .load()
+        .await
+        .map_err(|e| storage_error(&e))?;
+    let local = config
+        .group(0, 0)
+        .ok_or_else(|| err_json(StatusCode::CONFLICT, "no persisted Group 0 configuration"))?;
+    let active = store
+        .get_group(0)
+        .ok_or_else(|| err_json(StatusCode::CONFLICT, "Group 0 is not running"))?;
+    if active.membership_boundary_slot() != local.membership_boundary_slot
+        || fs::try_exists(root.join(format!(
+            "system-bootstrap-retired-{}.json",
+            owner.identity.operation_id
+        )))
+        .await
+        .map_err(|e| storage_error(&e))?
+        || owner.replica_id != local.replica_id
+        || active.local_replica().id != local.replica_id
+        || active.membership_epoch() != local.membership_epoch
+        || system_cleanup_pending(root)
+            .await
+            .map_err(|e| storage_error(&e))?
+    {
+        return Err(err_json(
+            StatusCode::CONFLICT,
+            "inconsistent local Group 0 identity or epoch",
+        ));
+    }
+    let runtime = active.remote_replica_info();
+    if runtime.len() + 1 != local.members.len()
+        || !local.members.iter().all(|m| {
+            if m.replica_id == local.replica_id {
+                m.voting == active.local_replica().voting
+            } else {
+                runtime.contains(&(m.replica_id, m.endpoint.as_str(), m.voting))
+            }
+        })
+    {
+        return Err(err_json(
+            StatusCode::CONFLICT,
+            "running and persisted Group 0 members differ",
+        ));
+    }
+    let operations = store
+        .group_operations(0)
+        .ok_or_else(|| err_json(StatusCode::CONFLICT, "Group 0 unavailable"))?;
+    verify_applied_owner(&operations, &owner.identity).await?;
+    let value = operations
+        .get(b"/kv/members/0/0", KvReadConsistency::MinAppliedSlot(0))
+        .await
+        .map_err(|e| err_json(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?
+        .value;
+    let applied_membership = value
+        .as_deref()
+        .map(serde_json::from_slice)
+        .transpose()
+        .map_err(|e| err_json(StatusCode::CONFLICT, e.to_string()))?;
+    Ok(SystemInstallEvidence {
+        bootstrap: owner.identity,
+        replica_id: local.replica_id,
+        epoch: local.membership_epoch,
+        boundary: local.membership_boundary_slot,
+        members: local
+            .members
+            .iter()
+            .map(|m| RemoteReplicaInfo {
+                replica_id: m.replica_id,
+                endpoint: m.endpoint.clone(),
+                voting: m.voting,
+            })
+            .collect(),
+        applied_membership,
+        durable_slot: active.local_replica().wal().map_or(0, |wal| wal.snapshot_slot()),
+    })
+}
+
+async fn verify_applied_owner(
+    operations: &crowdb_paxos_kv::cluster::group_operations::KvGroupOperations,
+    identity: &SystemBootstrapIdentity,
+) -> Result<(), ManagementError> {
+    use crowdb_paxos_kv::cluster::group_operations::KvReadConsistency;
+    let applied = operations
+        .get(
+            crowdb_paxos_kv_client::membership_ops::CLUSTER_KEY,
+            KvReadConsistency::MinAppliedSlot(0),
+        )
+        .await
+        .map_err(|e| err_json(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
+    let deployment: Deployment = serde_json::from_slice(applied.value.as_deref().unwrap_or_default())
+        .map_err(|_| err_json(StatusCode::CONFLICT, "applied cluster identity unavailable"))?;
+    if deployment.identity != *identity {
+        return Err(err_json(
+            StatusCode::CONFLICT,
+            "applied cluster identity differs from bootstrap owner",
+        ));
+    }
+    Ok(())
 }

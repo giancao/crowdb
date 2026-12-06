@@ -2,7 +2,7 @@
 // Licensed under the Apache License, Version 2.0.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     time::{Duration, Instant},
 };
 
@@ -20,6 +20,7 @@ use crate::{
 
 pub(super) async fn run(state: AppState) {
     let mut attempts = BTreeMap::new();
+    let mut admitted = BTreeSet::new();
     loop {
         let observation = match step(&state, &mut attempts).await {
             Ok(value) => value,
@@ -28,8 +29,23 @@ pub(super) async fn run(state: AppState) {
         if let Err((_, error)) = node::save(&state.runtime_root.join("auto-join-status.json"), &observation) {
             tracing::error!(error = %error.error, "cannot persist Auto join observation");
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        if !admitted_for_formation(&observation, &mut admitted) {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
     }
+}
+
+/// A step that admitted a candidate of the initial formation has the next
+/// candidate, or the initialization, to go on with at once. Every other step
+/// waits for something, or, once the cluster is bound, may select the same
+/// candidate again until its advertisement shows it bound, and is followed by
+/// the pause. So is a step that admits a node a second time: the steps that
+/// go on at once are bounded by the nodes admitted.
+pub(super) fn admitted_for_formation(observation: &Value, admitted: &mut BTreeSet<u64>) -> bool {
+    observation["phase"] == "preparing"
+        && observation["node_id"]
+            .as_u64()
+            .is_some_and(|node| admitted.insert(node))
 }
 
 fn pin_target(state: &AppState, cluster_id: &str) -> Result<(), Failure> {

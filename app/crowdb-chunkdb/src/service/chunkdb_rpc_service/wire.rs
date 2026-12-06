@@ -108,18 +108,33 @@ pub(super) fn submit_chunk_result(
     req_id: u64,
     create_nano: u64,
     msg_type: u16,
-    result: Result<Chunk, LifecycleError>,
+    result: Result<(Chunk, u64), LifecycleError>,
     allocation_retryable: bool,
 ) {
     match result {
-        Ok(chunk) => {
-            let ctrl =
-                build_chunk_response(req_id, create_nano, FBChunkdbRetCode::Success, None, 0, 0, &chunk);
+        Ok((chunk, grant_ms)) => {
+            let ctrl = build_chunk_response(
+                req_id,
+                create_nano,
+                FBChunkdbRetCode::Success,
+                None,
+                0,
+                0,
+                (&chunk, grant_ms),
+            );
             submit_fb_response(server, conn_handle, ctrl, msg_type, req_id);
         }
         Err(e) => {
             let (code, msg, rs, re) = map_error_with_policy(&e, allocation_retryable);
-            let ctrl = build_chunk_response(req_id, create_nano, code, Some(&msg), rs, re, &Chunk::default());
+            let ctrl = build_chunk_response(
+                req_id,
+                create_nano,
+                code,
+                Some(&msg),
+                rs,
+                re,
+                (&Chunk::default(), 0),
+            );
             submit_fb_response(server, conn_handle, ctrl, msg_type, req_id);
         }
     }
@@ -240,7 +255,15 @@ pub(super) fn submit_error(
     ret_code: FBChunkdbRetCode,
     msg: &str,
 ) {
-    let ctrl = build_chunk_response(req_id, create_nano, ret_code, Some(msg), 0, 0, &Chunk::default());
+    let ctrl = build_chunk_response(
+        req_id,
+        create_nano,
+        ret_code,
+        Some(msg),
+        0,
+        0,
+        (&Chunk::default(), 0),
+    );
     submit_fb_response(server, conn_handle, ctrl, msg_type, req_id);
 }
 
@@ -262,9 +285,12 @@ pub(super) fn proto_chunk_type(fb: FBChunkType) -> Option<ProtoChunkType> {
         FBChunkType::BtreePage => Some(ProtoChunkType::BtreePage),
         FBChunkType::PageIndex => Some(ProtoChunkType::PageIndex),
         FBChunkType::Stream => Some(ProtoChunkType::Stream),
-        FBChunkType::S3 => Some(ProtoChunkType::S3),
-        FBChunkType::IcebergTable => Some(ProtoChunkType::IcebergTable),
-        FBChunkType::Dataset => Some(ProtoChunkType::Dataset),
+        FBChunkType::S3Dedicated => Some(ProtoChunkType::S3Dedicated),
+        FBChunkType::S3Shared => Some(ProtoChunkType::S3Shared),
+        FBChunkType::IcebergTableDedicated => Some(ProtoChunkType::IcebergTableDedicated),
+        FBChunkType::IcebergTableShared => Some(ProtoChunkType::IcebergTableShared),
+        FBChunkType::DatasetDedicated => Some(ProtoChunkType::DatasetDedicated),
+        FBChunkType::DatasetShared => Some(ProtoChunkType::DatasetShared),
         _ => None,
     }
 }
@@ -472,7 +498,7 @@ pub(super) fn submit_conversion_chunk_result(
             (code, Some(message), Chunk::default())
         }
     };
-    let response = build_chunk_response(req_id, create_nano, code, message.as_deref(), 0, 0, &chunk);
+    let response = build_chunk_response(req_id, create_nano, code, message.as_deref(), 0, 0, (&chunk, 0));
     submit_fb_response(server, conn_handle, response, msg_type, req_id);
 }
 
@@ -545,12 +571,8 @@ pub(super) fn submit_conversion_count_result(
 
 // ── Response builders ─────────────────────────────────────────────
 
-/// Build a chunk-carrying response (allocate/append/query/seal/delete/
-/// update_strip). All six response tables share the same field layout
-/// (`id`, `rpc_create_nano`, `ret_code`, `error_msg`, `range_start`,
-/// `range_end`, `chunk`), so a single builder covers all of them — the
-/// caller selects the table type via the `FBMsgType` constant used to
-/// finish + submit.
+/// These responses share the control fields through `chunk`. Allocate and
+/// advance also carry the remaining grant; other replies omit that field.
 pub(super) fn build_chunk_response(
     req_id: u64,
     create_nano: u64,
@@ -558,7 +580,7 @@ pub(super) fn build_chunk_response(
     error_msg: Option<&str>,
     range_start: u32,
     range_end: u32,
-    chunk: &Chunk,
+    (chunk, grant_ms): (&Chunk, u64),
 ) -> (Vec<u8>, usize) {
     let mut fbb = FlatBufferBuilder::new();
     let err_off = error_msg.map(|m| fbb.create_string(m));
@@ -567,9 +589,6 @@ pub(super) fn build_chunk_response(
     } else {
         None
     };
-    // All chunk-carrying response tables share the same Args shape, so
-    // we build an FBAllocateChunkResponse as the generic carrier. The
-    // client parses by msg_type and reads ret_code + error_msg + chunk.
     let off = FBAllocateChunkResponse::create(
         &mut fbb,
         &FBAllocateChunkResponseArgs {
@@ -580,6 +599,7 @@ pub(super) fn build_chunk_response(
             range_start,
             range_end,
             chunk: chunk_off,
+            writer_lease_remaining_ms: grant_ms,
         },
     );
     fbb.finish(off, None);
@@ -611,7 +631,8 @@ pub(super) fn build_query_response(
     fbb.collapse()
 }
 
-/// Build a `FBDeleteChunkRangeResponse` (no chunk field).
+/// Build a `FBDeleteChunkRangeResponse`. A successful one carries the chunk
+/// record the call left behind.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_delete_range_response(
     req_id: u64,
@@ -621,9 +642,11 @@ pub(super) fn build_delete_range_response(
     range_start: u32,
     range_end: u32,
     reclaimed: bool,
+    chunk: Option<&Chunk>,
 ) -> (Vec<u8>, usize) {
     let mut fbb = FlatBufferBuilder::new();
     let err_off = error_msg.map(|m| fbb.create_string(m));
+    let chunk_off = chunk.map(|chunk| build_chunk_offset(&mut fbb, chunk));
     let off = FBDeleteChunkRangeResponse::create(
         &mut fbb,
         &FBDeleteChunkRangeResponseArgs {
@@ -634,6 +657,7 @@ pub(super) fn build_delete_range_response(
             range_start,
             range_end,
             reclaimed,
+            chunk: chunk_off,
         },
     );
     fbb.finish(off, None);
@@ -782,6 +806,7 @@ pub(super) fn build_chunk_offset<'a>(
             cleanup_intents,
             last_strip_replacement: last_strip_replacement.as_ref(),
             owner_key,
+            bitmap_unit_bytes: chunk.bitmap_unit_bytes,
         },
     )
 }
@@ -1022,9 +1047,12 @@ pub(super) fn fb_chunk_type(t: ProtoChunkType) -> FBChunkType {
         ProtoChunkType::BtreePage => FBChunkType::BtreePage,
         ProtoChunkType::PageIndex => FBChunkType::PageIndex,
         ProtoChunkType::Stream => FBChunkType::Stream,
-        ProtoChunkType::S3 => FBChunkType::S3,
-        ProtoChunkType::IcebergTable => FBChunkType::IcebergTable,
-        ProtoChunkType::Dataset => FBChunkType::Dataset,
+        ProtoChunkType::S3Dedicated => FBChunkType::S3Dedicated,
+        ProtoChunkType::S3Shared => FBChunkType::S3Shared,
+        ProtoChunkType::IcebergTableDedicated => FBChunkType::IcebergTableDedicated,
+        ProtoChunkType::IcebergTableShared => FBChunkType::IcebergTableShared,
+        ProtoChunkType::DatasetDedicated => FBChunkType::DatasetDedicated,
+        ProtoChunkType::DatasetShared => FBChunkType::DatasetShared,
     }
 }
 

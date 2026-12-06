@@ -45,7 +45,6 @@ fn service(script: &str) -> ServiceProfile {
         env: BTreeMap::new(),
         dependencies: Vec::new(),
         fence_listeners: Vec::new(),
-        config_template: None,
         probe: ProbeProfile {
             kind: ProbeKind::Tcp,
             target: "127.0.0.1:1".into(),

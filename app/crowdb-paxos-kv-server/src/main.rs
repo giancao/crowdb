@@ -21,7 +21,7 @@ use crowdb_paxos_kv::cluster::px_kv_store::PxKvStore;
 use crowdb_paxos_kv::common::config::PaxosKvConfig;
 use crowdb_paxos_kv::metrics::MetricsRunner;
 
-use crowdb_paxos_kv_server::cli::{parse_id_list, parse_port_list, Cli};
+use crowdb_paxos_kv_server::cli::Cli;
 use crowdb_paxos_kv_server::mgmt::{self, persisted_port_for_store};
 use crowdb_paxos_kv_server::recovery::startup::create_group_with_wal_on_runtime;
 use crowdb_paxos_kv_server::store_registry::PaxosKvStoreRegistry;
@@ -31,11 +31,34 @@ use crowdb_paxos_kv_server::store_registry::PaxosKvStoreRegistry;
 async fn main() {
     let args = Cli::parse();
 
-    // The required node root owns every generated path, including logs.
+    // The file is the only source of configuration. It is read before
+    // logging starts because the node root names the default log directory.
+    let (config, unknown_keys) = crowdb_common::config::load_with_unknown_keys::<PaxosKvConfig>(&args.config)
+        .unwrap_or_else(|error| {
+            eprintln!(
+                "error: failed to load config from {}: {error}",
+                args.config.display()
+            );
+            std::process::exit(1);
+        });
+    if config.node.root.as_os_str().is_empty() {
+        eprintln!("error: {} sets no node.root", args.config.display());
+        std::process::exit(1);
+    }
+    let node = config.node.clone();
+    if args.format_local_volumes {
+        if let Err(e) = crowdb_paxos_kv::wal::local_host::format_empty_intervals(&node.local_intervals) {
+            eprintln!("local volume format failed: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    // The node root owns every generated path, including logs.
     let log_dir = args
         .log_dir
         .clone()
-        .unwrap_or_else(|| args.root.join("log").to_string_lossy().into_owned());
+        .unwrap_or_else(|| node.root.join("log").to_string_lossy().into_owned());
 
     // Derive C++ log level: --log-level > RUST_LOG first global > "info".
     let cpp_level = args
@@ -93,62 +116,56 @@ async fn main() {
 
     info!("crowdb-paxos-kv-server starting...");
 
+    info!("server config:");
+    info!("  config              {}", args.config.display());
+    info!("  root                {}", node.root.display());
+    info!("  stores              {:?}", node.stores);
+    info!("  groups              {:?}", node.groups);
+    info!("  replica             {}", node.replica);
+    info!("  rpc_ports           {:?}", node.rpc_ports);
+    info!("  management_addr     {}", node.management_addr);
+    info!("  management_port     {}", node.management_port);
+    info!("  kv_backend          {}", node.kv_backend);
+    info!("  wal_backend         {}", node.wal_backend);
+    info!("  wal_skip_fsync      {}", node.wal_skip_fsync);
+    for key in &unknown_keys {
+        error!(
+            key,
+            "the configuration file sets a key this server does not define; it is ignored"
+        );
+    }
+
+    let bootstrap = first_start_stores(&node);
+
     // Metrics runner: periodic flush to a dedicated metrics log file.
+    let metrics_interval = config.metrics.interval_secs;
     let mut metrics_runner = create_metrics_runner(
-        args.metrics_interval,
+        metrics_interval,
         &log_dir,
         args.log_max_file_mb,
         args.log_max_files,
     );
-
-    info!("server config:");
-    info!("  stores              {:?}", args.stores.as_deref());
-    info!("  groups              {:?}", args.groups.as_deref());
-    info!("  replica             {}", args.replica);
-    info!("  ports               {:?}", args.ports.as_deref());
-    info!("  management_addr     {}", args.management_addr);
-    info!("  management_port     {}", args.management_port);
-    info!("  election_profile    {:?}", args.election_profile);
-    info!("  kv_backend          {}", args.kv_backend);
-    info!("  wal_backend         {}", args.wal_backend);
-    info!("  max_inflight        {:?}", args.max_inflight);
-    info!("  coalesce_max_keys   {:?}", args.coalesce_max_keys);
-    info!("  peer_pool_size      {:?}", args.peer_pool_size);
-    info!("  event_write         {}", args.event_write);
-    info!("  enable_nagle        {}", args.enable_nagle);
-    info!("  quickack            {}", args.quickack);
-    info!("  send_queue_capacity {:?}", args.send_queue_capacity);
-    info!("  rpc_workers         {:?}", args.rpc_workers);
-    info!("  no_fsync            {}", args.no_fsync);
-
-    let bootstrap = parse_and_validate_cli_args(&args);
-
-    // Load config: from --config file (optional startup tunables). When
-    // omitted, use defaults. Paths are always derived from
-    // --root via apply_root (fixed on-disk layout).
-    let mut config = match args.config.as_ref() {
-        Some(path) => PaxosKvConfig::load_from_file(path)
-            .unwrap_or_else(|e| panic!("failed to load config from {}: {e}", path.display())),
-        None => PaxosKvConfig::default(),
-    };
-    config.apply_root(&args.root);
-    if let Some(root) = &args.node_recovery_root {
+    if let Some(root) = &node.recovery_root {
         crowdb_paxos_kv_server::recovery::member_routes::configure(&config.config_root, root)
             .expect("invalid monitor member recovery source");
     }
 
-    // CLI tunable overrides.
-    config.wal_backend = args.wal_backend.clone();
-    config.crowtree_backend = args.kv_backend.clone();
-    config.wal_skip_fsync = args.no_fsync;
-    args.apply_config_overrides(&mut config)
-        .unwrap_or_else(|e| panic!("invalid config after CLI overrides: {e}"));
-
-    let service_identity = (args.keepalive_interval > 0).then(|| {
+    let keepalive_timing = (config.server.keepalive_interval_secs > 0).then(|| {
+        crowdb_paxos_kv_server::background::keepalive::KeepAliveTiming::new(
+            std::time::Duration::from_secs(config.server.keepalive_interval_secs),
+            std::time::Duration::from_secs(config.server.keepalive_retry_interval_secs),
+            std::time::Duration::from_secs(config.server.keepalive_ttl_secs),
+            std::time::Duration::from_millis(
+                config.election.lease_duration_ms + config.election.election_max_ms,
+            ),
+        )
+        .unwrap_or_else(|error| panic!("invalid keep-alive timing: {error}"))
+    });
+    let service_identity = (config.server.keepalive_interval_secs > 0).then(|| {
         crowdb_paxos_kv_server::background::identity::load_or_create(
             &config.config_root,
-            args.instance_id,
-            args.node_id,
+            node.instance_id,
+            node.node_id,
         )
         .unwrap_or_else(|error| panic!("failed to load service registration identity: {error}"))
     });
@@ -167,43 +184,30 @@ async fn main() {
     );
 
     let member_routes = crowdb_paxos_kv_server::recovery::member_routes::start(Arc::clone(&registry));
-    // Spawn a config file watcher for diff logging. Only when --config is
-    // passed; with no toml there is nothing to watch.
+    // Spawn a config file watcher for diff logging.
+    let binding_monitor_interval_secs = config.server.binding_monitor_interval_secs;
     let watcher_old_config = Arc::new(std::sync::Mutex::new(config));
-    let _config_watcher = match args.config.as_ref() {
-        Some(path) => {
-            match crowdb_common::config::watch::<PaxosKvConfig, _>(std::path::Path::new(path), move |new| {
-                let mut old = watcher_old_config.lock().unwrap();
-                crowdb_common::config::log_diff(&*old, new);
-                *old = new.clone();
-            }) {
-                Ok(w) => Some(w),
-                Err(e) => {
-                    tracing::warn!(error = %e, "config file watcher failed to start; live reload disabled");
-                    None
-                }
-            }
+    let _config_watcher = match crowdb_common::config::watch::<PaxosKvConfig, _>(&args.config, move |new| {
+        let mut old = watcher_old_config.lock().unwrap();
+        crowdb_common::config::log_diff(&*old, new);
+        *old = new.clone();
+    }) {
+        Ok(w) => Some(w),
+        Err(e) => {
+            tracing::warn!(error = %e, "config file watcher failed to start; live reload disabled");
+            None
         }
-        None => None,
     };
 
-    // Populate the port pool from `--ports` even when `--stores` is not
-    // provided, so stores created later via the management API can use
+    // Populate the port pool from `node.rpc_ports` even when `node.stores`
+    // is empty, so stores created later via the management API can use
     // these ports instead of falling back to stale persisted config ports.
-    if let Some(ref port_str) = args.ports {
-        match parse_port_list(port_str) {
-            Ok(ports) => {
-                registry.set_port_pool(ports);
-            }
-            Err(e) => {
-                eprintln!("error: invalid --ports: {e}");
-                std::process::exit(1);
-            }
-        }
+    if !node.rpc_ports.is_empty() {
+        registry.set_port_pool(node.rpc_ports.clone());
     }
 
     // Start HTTP management server first
-    let mgmt_addr: SocketAddr = format!("{}:{}", args.management_addr, args.management_port)
+    let mgmt_addr: SocketAddr = format!("{}:{}", node.management_addr, node.management_port)
         .parse()
         .unwrap_or_else(|e| {
             eprintln!("error: invalid management address: {e}");
@@ -243,28 +247,40 @@ async fn main() {
     //   Scan local waldata, load every store/group from disk (replay WAL
     //   + open crowdb-tree + apply node-config.json membership), then
     //   reconcile with group 0 as verification/fallback. The toml and
-    //   --stores/--groups are ignored for topology.
-    // - First-boot mode: no group 0 on disk. Use --stores/--groups CLI
+    //   node.stores/node.groups are ignored for topology.
+    // - First-boot mode: no group 0 on disk. Use node.stores/node.groups
     //   args (if given) to create stores; otherwise boot empty so the
     //   operator can call POST /system/init.
-    let mut local_groups =
-        match crowdb_paxos_kv_server::recovery::restore::scan_local_groups(&registry.config.wal_root).await {
-            Ok(groups) => groups,
-            Err(error) => {
-                error!(
-                    error = %error,
-                    wal_root = %registry.config.wal_root.display(),
-                    "scan_local_groups failed; refusing to continue startup"
-                );
-                std::process::exit(1);
-            }
-        };
+    let scanned = match crowdb_paxos_kv_server::recovery::restore::scan_backend_groups(&registry).await {
+        Ok(groups) => groups,
+        Err(error) => {
+            error!(
+                error = %error,
+                wal_root = %registry.config.wal_root.display(),
+                "scan_local_groups failed; refusing to continue startup"
+            );
+            std::process::exit(1);
+        }
+    };
     let cleanup_pending = mgmt::system_cleanup_pending(&registry.config.config_root)
         .await
         .expect("cannot inspect system cleanup fence");
-    if cleanup_pending {
-        local_groups.retain(|group| group.store_id != 0);
-    }
+    // Hold the journal directories against the node's group entries before
+    // anything is restored: a removal that did not complete is completed,
+    // and a replica whose journal is missing keeps the node from starting.
+    let local_groups = match crowdb_paxos_kv_server::recovery::restore::groups_to_restore(
+        &registry,
+        &scanned,
+        cleanup_pending,
+    )
+    .await
+    {
+        Ok(groups) => groups,
+        Err(error) => {
+            error!(%error, "local groups do not match the node's records; refusing to start");
+            std::process::exit(1);
+        }
+    };
     if local_groups.is_empty() {
         info!("first-boot mode: no group 0 on disk");
         if let Some(b) = bootstrap.as_ref().filter(|_| !cleanup_pending) {
@@ -288,14 +304,10 @@ async fn main() {
             "restore mode: local groups present on disk, loading local stores/groups"
         );
         if bootstrap.is_some() {
-            warn!("restore mode: --stores/--groups ignored (local disk is the source of truth)");
+            warn!("restore mode: node.stores/node.groups ignored (local disk is the source of truth)");
         }
-        if let Err(error) = crowdb_paxos_kv_server::recovery::restore::load_local_groups(
-            &local_groups,
-            args.replica,
-            &registry,
-        )
-        .await
+        if let Err(error) =
+            crowdb_paxos_kv_server::recovery::restore::load_local_groups(&local_groups, &registry).await
         {
             error!(%error, "restore failed; refusing to continue with partial local state");
             std::process::exit(1);
@@ -305,13 +317,13 @@ async fn main() {
 
     // Start the keep-alive loop (registers under /srv/kv-server/<id>).
     let keepalive = if let Some(identity) = service_identity {
-        let mgmt_endpoint = args.management_advertise_addr.map_or_else(
+        let mgmt_endpoint = node.management_advertise_addr.map_or_else(
             || format!("http://{display_addr}"),
             |address| format!("http://{}", SocketAddr::new(address, bound_mgmt_addr.port())),
         );
         // The group-0 RPC endpoint is the first store's listen addr.
         // In first-boot mode (store 0 not created yet), derive it from
-        // the first port in --ports + the bind IP. Falling back to the
+        // the first port in node.rpc_ports + the bind IP. Falling back to the
         // HTTP management port would cause the crowdb-rpc client to
         // connect to axum, which doesn't speak the crowdb-rpc binary
         // protocol — the TCP connection succeeds but the client hangs
@@ -327,14 +339,14 @@ async fn main() {
                 identity,
                 mgmt_endpoint,
                 &group0_ep,
-                args.group0_management_seeds.clone(),
+                node.group0_management_seeds.clone(),
                 registry
                     .config
                     .node_root
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default(),
-                args.keepalive_interval,
+                keepalive_timing.expect("a registered server has keep-alive timing"),
             ),
         )
     } else {
@@ -344,24 +356,39 @@ async fn main() {
     // Every group-0 replica discovers persisted monitor descriptors and keeps
     // their compiled drivers prepared. Driver ticks acquire an exact local
     // leader tenure, so followers remain idle without loopback RPC.
-    let domain_monitors = if args.binding_monitor_interval > 0 {
+    let domain_monitors = if binding_monitor_interval_secs > 0 {
         use crowdb_paxos_kv_server::background::domain_monitor::{
             spawn_domain_monitor_supervisor, ChunkKvRangeMonitorDriver, ChunkdbDynamicMonitorDriver,
-            ChunkdbRangeMonitorDriver, DiskdbOwnershipMonitorDriver, DomainMonitorDrivers,
+            DiskdbOwnershipMonitorDriver, DomainMonitorDrivers,
         };
         Some(spawn_domain_monitor_supervisor(
             Arc::clone(&registry),
             DomainMonitorDrivers::new(vec![
-                Arc::new(ChunkdbRangeMonitorDriver::new()),
                 Arc::new(ChunkdbDynamicMonitorDriver),
                 Arc::new(ChunkKvRangeMonitorDriver::new()),
                 Arc::new(DiskdbOwnershipMonitorDriver::new()),
                 Arc::new(crowdb_paxos_kv_server::background::domain_monitor::DiskdbPlacementMonitorDriver),
             ]),
-            std::time::Duration::from_secs(args.binding_monitor_interval),
+            std::time::Duration::from_secs(binding_monitor_interval_secs),
         ))
     } else {
         None
+    };
+
+    // The leader of Group 0 carries out the membership operations recorded
+    // in it. Every server runs the task; it works only while it leads. The
+    // consoles rely on it for every membership change, so it does not stop
+    // with the domain monitors.
+    let membership_operations = {
+        let mgmt_endpoint = node.management_advertise_addr.map_or_else(
+            || format!("http://{display_addr}"),
+            |address| format!("http://{}", SocketAddr::new(address, bound_mgmt_addr.port())),
+        );
+        crowdb_paxos_kv_server::background::membership_operations::spawn(
+            Arc::clone(&registry),
+            mgmt_endpoint,
+            node.group0_management_seeds.clone(),
+        )
     };
 
     // Wire engine stats collector into the metrics runner, then start it.
@@ -372,7 +399,7 @@ async fn main() {
         let reg = runner.registry().clone();
         crowdb_paxos_kv_server::engine_collector::setup_engine_collector(&reg, &registry, runner);
         runner.start();
-        info!(interval_secs = args.metrics_interval, "metrics runner started");
+        info!(interval_secs = metrics_interval, "metrics runner started");
     }
 
     // Serve until shutdown signal
@@ -411,6 +438,8 @@ async fn main() {
         monitors.stop_and_wait().await;
         info!("domain monitor supervisor stopped");
     }
+    membership_operations.stop_and_wait().await;
+    info!("membership operations task stopped");
     graceful_shutdown(registry, member_routes, metrics_runner).await;
 }
 
@@ -449,8 +478,8 @@ async fn shutdown_signal() {
     }
 }
 
-/// Parsed bootstrap parameters. `None` means "no `--stores` was passed,
-/// so the server boots empty".
+/// Stores to create on a first start. `None` means `node.stores` is empty,
+/// so the server boots empty.
 struct Bootstrap {
     store_ids: Vec<u64>,
     group_ids: Vec<u64>,
@@ -458,51 +487,22 @@ struct Bootstrap {
     ports: Vec<u16>,
 }
 
-/// Parse and validate CLI arguments. Returns `None` when `--stores`
-/// was not provided (empty-boot mode). Groups are optional; if not
-/// provided, stores are created without groups.
-fn parse_and_validate_cli_args(args: &Cli) -> Option<Bootstrap> {
-    let stores_str = args.stores.as_ref()?;
-    let store_ids = parse_id_list(stores_str).unwrap_or_else(|e| {
-        eprintln!("error: invalid --stores: {e}");
-        std::process::exit(1);
-    });
-    let group_ids = if let Some(ref groups_str) = args.groups {
-        parse_id_list(groups_str).unwrap_or_else(|e| {
-            eprintln!("error: invalid --groups: {e}");
-            std::process::exit(1);
-        })
-    } else {
-        Vec::new()
-    };
-    let replica_id = args.replica;
-    if !(1..=128).contains(&replica_id) {
-        eprintln!("error: --replica must be in range [1, 128], got {replica_id}");
-        std::process::exit(1);
+/// The stores `[node]` asks for on a first start. Groups are optional;
+/// without them the stores are created empty. Validation of the table has
+/// already checked the replica and the number of ports.
+fn first_start_stores(node: &crowdb_paxos_kv::common::config::NodeConfig) -> Option<Bootstrap> {
+    if node.stores.is_empty() {
+        return None;
     }
-
-    let ports: Vec<u16> = if let Some(ref port_str) = args.ports {
-        let p = parse_port_list(port_str).unwrap_or_else(|e| {
-            eprintln!("error: invalid --ports: {e}");
-            std::process::exit(1);
-        });
-        if p.len() < store_ids.len() {
-            eprintln!(
-                "error: --ports has {} ports but --stores needs {}",
-                p.len(),
-                store_ids.len()
-            );
-            std::process::exit(1);
-        }
-        p
+    let ports = if node.rpc_ports.is_empty() {
+        vec![0u16; node.stores.len()]
     } else {
-        vec![0u16; store_ids.len()]
+        node.rpc_ports.clone()
     };
-
     Some(Bootstrap {
-        store_ids,
-        group_ids,
-        replica_id,
+        store_ids: node.stores.clone(),
+        group_ids: node.groups.clone(),
+        replica_id: node.replica,
         ports,
     })
 }
@@ -567,7 +567,7 @@ async fn create_and_start_stores(
                 PxLocalReplicaRole::Follower,
                 &registry.config,
                 registry.wal_backend.clone(),
-                registry.crowtree_backend,
+                registry.crowtree_store_kind,
                 registry.tree_runtime.clone(),
             )
             .await
@@ -644,7 +644,7 @@ async fn graceful_shutdown(
         return;
     }
 
-    // Tree and backend completions have returned. Stop the native loggers.
+    // Tree and page store completions have returned. Stop the native loggers.
     crowdb_tree_ffi::ct_flush_logging();
     crowdb_tree_ffi::ct_shutdown_logging();
     crowdb_rpc_ffi::flush_logging();

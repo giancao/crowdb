@@ -166,6 +166,7 @@ bool read_group0(const toml::table &root, DioConfig &config, std::string &err)
     if (!read_u64(*group0, "instance_id", config.instance_id, err) ||
         !read_u64(*group0, "rack_id", config.rack_id, err) || !read_u64(*group0, "disk_group_id", config.dg_id, err) ||
         !read_u32(*group0, "sync_interval_ms", config.sync_interval_ms, err) ||
+        !read_u32(*group0, "registration_ttl_ms", config.registration_ttl_ms, err) ||
         !read_value(*group0, "auto_discover_disks", config.auto_discover_disks, err)) {
         return false;
     }
@@ -266,8 +267,7 @@ bool DioConfig::load_file(const std::string &path, DioConfig &out, std::string &
     if (!read_section(root, "metrics", metrics, err)) {
         return false;
     }
-    if (metrics != nullptr && (!read_value(*metrics, "log_dir", candidate.metrics_log_dir, err) ||
-                               !read_u32(*metrics, "interval_secs", candidate.metrics_interval_secs, err))) {
+    if (metrics != nullptr && !read_u32(*metrics, "interval_secs", candidate.metrics_interval_secs, err)) {
         return false;
     }
     if (!read_disks(root, candidate, err) || !candidate.validate(err)) {

@@ -34,7 +34,6 @@ impl MemoryStreamStore {
                 sealed: false,
                 released: false,
                 writer_epoch,
-                last_advance_checksum: None,
             },
         );
         Ok(ActiveChunkDescriptor {

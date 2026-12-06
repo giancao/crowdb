@@ -45,7 +45,7 @@ For a shorter path through the design:
 | [Dataset HTTP SDK](../../sdk/README.md)                                   | Portable Dataset HTTP SDK for Rust/Python, examples, packaging, and limits.    |
 | [Native Rust SDK](../../lib/crowdb-sdk-native/README.md)                  | Native Rust API usage, memory budgets, transport options, and shutdown.        |
 | [Native Python SDK](../../lib/crowdb-sdk-native-python/README.md)         | Trusted native Python packaging, buffers, and application lifetime.            |
-| [Local node guide](../../container/single-node-container/README.md)       | Local node storage, listener setup, and client examples.                       |
+| [Local node guide](../../container/oci-image/local-node.md)       | Local node storage, listener setup, and client examples.                       |
 | [OCI image guide](../../container/oci-image/README.md)                    | OCI build, launch, host deployment, persistent data, and lifecycle.            |
 | [Access acceptance guide](../../app/crowdb-access-server/tests/README.md) | Access acceptance evidence and client/engine validation boundaries.            |
 | [E2E guide](../../e2e-test/README.md)                                     | Container suites, deployment/restart checks, service ownership, and artifacts. |

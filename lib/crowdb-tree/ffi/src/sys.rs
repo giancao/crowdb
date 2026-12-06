@@ -12,24 +12,26 @@ mod owned_allocation;
 mod owned_budget;
 pub(crate) use owned_allocation::*;
 pub use owned_budget::*;
-mod backend_release;
-pub(crate) use backend_release::*;
+mod page_store_release;
+pub(crate) use page_store_release::*;
 mod admission;
 pub(crate) use admission::*;
 mod maintenance;
 pub(crate) use maintenance::*;
 mod wait_metrics;
 pub(crate) use wait_metrics::*;
-mod backing_stats;
+mod page_block_stats;
 mod runtime;
 mod state_stats;
-pub(crate) use backing_stats::*;
+pub(crate) use page_block_stats::*;
 pub(crate) use runtime::*;
 pub(crate) use state_stats::*;
 mod chunk_protection;
+mod chunk_retention;
 mod chunk_runtime;
 mod chunk_stage;
 pub(crate) use chunk_protection::*;
+pub(crate) use chunk_retention::*;
 pub(crate) use chunk_runtime::*;
 pub(crate) use chunk_stage::*;
 mod split_overlay;
@@ -270,9 +272,17 @@ pub struct ct_tree_tuning {
     pub maintenance_metadata_bytes: usize,
     pub cache_max_pages: usize,
     pub memtable_flush_count: u32,
+    pub min_retained_roots: u32,
+    pub root_retention_duration_ms: u64,
+    pub page_relocation_candidate_limit: u32,
+    pub page_relocation_reply_limit: u32,
+    pub page_relocation_min_age_ms: u64,
+    pub page_relocation_density_percent: u32,
+    pub page_relocation_interval_ms: u64,
 }
 
 extern "C" {
+    #[link_name = "ct_tree_tuning_default_v2"]
     pub fn ct_tree_tuning_default(out: *mut ct_tree_tuning);
 }
 
@@ -290,7 +300,7 @@ pub struct ct_options {
     pub buffer_pool_bytes: u64,
     pub compression: u8,
     pub max_inline_value: u64,
-    pub backend: u8,
+    pub page_store_kind: u8,
     pub block_size: u64,
     pub store_id: u32,
     pub group_id: u32,
@@ -305,7 +315,33 @@ pub struct ct_options {
 
 extern "C" {
     pub fn ct_free_buf(buf: *mut ct_buf);
+    pub fn ct_list_local_roots(
+        opt: *const ct_options,
+        runtime: *mut ct_runtime,
+        binding: *const ct_tree_runtime_options,
+        visit: unsafe extern "C" fn(*mut std::ffi::c_void, u64, u64, u64),
+        context: *mut std::ffi::c_void,
+    ) -> c_int;
+    pub fn ct_list_open_roots(
+        tree: *mut ct_tree,
+        visit: unsafe extern "C" fn(*mut std::ffi::c_void, u64, u64, u64),
+        context: *mut std::ffi::c_void,
+    ) -> c_int;
+    pub fn ct_check_open_root(tree: *mut ct_tree, sequence: u64) -> c_int;
+    pub fn ct_check_local_root(
+        opt: *const ct_options,
+        runtime: *mut ct_runtime,
+        binding: *const ct_tree_runtime_options,
+        sequence: u64,
+    ) -> c_int;
+    pub fn ct_set_latest_local_root(
+        opt: *const ct_options,
+        runtime: *mut ct_runtime,
+        binding: *const ct_tree_runtime_options,
+        sequence: u64,
+    ) -> c_int;
     pub fn ct_page_store_open_mem(iu_size: u32, out: *mut *mut ct_page_store) -> c_int;
+    pub fn ct_retain_mem_page_store(tree: *mut ct_tree, out: *mut *mut ct_page_store) -> c_int;
     pub fn ct_page_store_free(store: *mut ct_page_store);
     pub fn ct_callback_root_catalog_open(
         callbacks: *const ct_root_catalog_callbacks,
@@ -324,8 +360,26 @@ extern "C" {
         store: *const ct_page_store,
         generation: *mut u64,
     ) -> c_int;
+    pub fn ct_prune_suffix(
+        tree: *mut ct_tree,
+        end: *const u8,
+        length: usize,
+        cutover: u64,
+        complete: *mut i32,
+    ) -> c_int;
     pub fn ct_materialize_ownership(tree: *mut ct_tree, bytes_written: *mut u64, complete: *mut i32)
         -> c_int;
+    pub fn ct_chunk_root_manifest_commit_time_ms(
+        manifest: *const u8,
+        length: usize,
+        out_commit_time_ms: *mut u64,
+    ) -> c_int;
+    pub fn ct_chunk_root_manifest_frontier(
+        manifest: *const u8,
+        length: usize,
+        out_owner_epoch: *mut u64,
+        out_coverage: *mut u64,
+    ) -> c_int;
     pub fn ct_root_catalog_reclaim_before(
         catalog: *mut ct_root_catalog,
         tree_id: u64,

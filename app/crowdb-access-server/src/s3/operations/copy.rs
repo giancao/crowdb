@@ -5,7 +5,7 @@
 
 use crowdb_access_s3::condition::ObjectConditions;
 use crowdb_access_s3::error::S3ErrorCode;
-use crowdb_access_s3::execution::{CopyFailure, CopyMetadata, S3WritePolicy};
+use crowdb_access_s3::execution::{CopyFailure, CopyMetadata};
 use crowdb_access_s3::metadata::ObjectRecord;
 use crowdb_access_s3::route::{S3Operation, S3Route};
 use crowdb_access_s3::{copy, retrieval, wire};
@@ -100,10 +100,7 @@ impl ProductionS3Operations {
                         destination,
                         &key,
                         metadata,
-                        &S3WritePolicy {
-                            small_object_limit: operations.config.small_object_limit,
-                            large_write: operations.config.large_write.clone(),
-                        },
+                        &operations.config.write_policy,
                     )
                     .await
                     .map_err(|error| match error {
@@ -150,10 +147,7 @@ impl ProductionS3Operations {
                         &session,
                         number,
                         range.as_deref(),
-                        &S3WritePolicy {
-                            small_object_limit: operations.config.small_object_limit,
-                            large_write: operations.config.large_write.clone(),
-                        },
+                        &operations.config.write_policy,
                     )
                     .await
                     .map_err(|error| error.code())?;

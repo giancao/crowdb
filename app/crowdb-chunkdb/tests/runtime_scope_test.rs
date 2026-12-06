@@ -9,20 +9,20 @@ use crowdb_chunkdb::routing::{BindingCache, BindingTable};
 use crowdb_chunkdb::storage::ChunkStore;
 use crowdb_chunkdb_client::ChunkdbRpcTransport;
 use crowdb_protocol::chunk_domain::ChunkDomain;
-use crowdb_protocol::chunk_slot::{ChunkSlotBootstrap, ChunkStorageGroup};
+use crowdb_protocol::chunk_hash_slot::{ChunkHashSlotBootstrap, ChunkStorageGroup};
 use crowdb_protocol::chunkdb::rpc::{ChunkState, DeleteChunkRequest, ListChunksRequest, QueryChunkRequest};
 use crowdb_protocol::{port::alloc::alloc_test_port, ServicePort};
 
+#[path = "common/hash_slot_groups.rs"]
+mod hash_slot_groups;
 #[path = "common/runtime_context.rs"]
 mod runtime_context;
-#[path = "common/slot_groups.rs"]
-mod slot_groups;
-use slot_groups::TestGroups;
+use hash_slot_groups::TestGroups;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn production_runtime_dispatches_all_purposes_and_lists_only_owned_chunks() {
     let test = TestGroups::start().await;
-    let layout = ChunkSlotBootstrap {
+    let layout = ChunkHashSlotBootstrap {
         service_instances: vec![1, 2],
         storage_groups: (1..=3)
             .map(|group_id| ChunkStorageGroup {
@@ -108,15 +108,15 @@ async fn production_runtime_dispatches_all_purposes_and_lists_only_owned_chunks(
 }
 
 #[tokio::test]
-async fn native_snapshots_route_by_service_slot_and_refresh_endpoints_without_storage_map() {
+async fn native_snapshots_route_by_service_hash_slot_and_refresh_endpoints_without_storage_map() {
     use crowdb_chunkdb_client::ChunkdbClient;
-    use crowdb_paxos_kv_client::{ChunkSlotMapClient, ServiceRegistryClient};
-    use crowdb_protocol::chunk_slot::ChunkSlot;
+    use crowdb_paxos_kv_client::{ChunkHashSlotMapClient, ServiceRegistryClient};
+    use crowdb_protocol::chunk_hash_slot::ChunkHashSlot;
     use crowdb_protocol::common::ChunkId;
 
     let test = TestGroups::start().await;
-    let maps = ChunkSlotMapClient::new(Arc::clone(&test.kv));
-    let services = ChunkSlotBootstrap {
+    let maps = ChunkHashSlotMapClient::new(Arc::clone(&test.kv));
+    let services = ChunkHashSlotBootstrap {
         service_instances: vec![10, 20],
         storage_groups: Vec::new(),
     }
@@ -150,7 +150,7 @@ async fn native_snapshots_route_by_service_slot_and_refresh_endpoints_without_st
         ids.push(
             (1..10_000)
                 .map(|low| ChunkId { high: 2 << 56, low })
-                .find(|id| services.owner(ChunkSlot::for_chunk(id)) == owner)
+                .find(|id| services.owner(ChunkHashSlot::for_chunk(id)) == owner)
                 .unwrap(),
         );
     }

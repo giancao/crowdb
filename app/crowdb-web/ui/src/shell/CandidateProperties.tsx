@@ -3,7 +3,7 @@
 import { Fields } from '../iceberg/Fields';
 import { useNodeCandidates } from './NodeCandidatesContext';
 
-export function CandidateProperties({ id, readonly }: { id: string; readonly?: boolean }) {
+export function CandidateProperties({ id }: { id: string }) {
   const { snapshot, candidates, admissions, policy, policyUnavailable, unavailable, saving, changeAutoJoin, actionError } = useNodeCandidates();
   const node = candidates.find(entry => entry.advertisement.discovery_id === id);
   const record = admissions.find(entry => entry.discovery_id === id);
@@ -14,7 +14,7 @@ export function CandidateProperties({ id, readonly }: { id: string; readonly?: b
       Admission: record ? record.confirmed ? 'Confirmed' : record.cancelled ? 'Cancelled' : 'Accepted' : 'Not accepted',
       Operation: record?.operation_id, 'Target Rack': record?.rack_id ?? 'Default Rack',
       Error: policy?.observation.needs_access?.find(entry => entry.discovery_id === id)?.error }} />
-    <label className="tw-block tw-text-sm">Auto join <select aria-label="Auto join" value={enabled === undefined ? 'unknown' : String(enabled)} disabled={readonly || unavailable || policyUnavailable || enabled === undefined || saving !== undefined || node?.state !== 'unbound'} onChange={event => void changeAutoJoin(id, event.target.value === 'true')} className="tw-bg-bg tw-border tw-border-border tw-rounded tw-p-1">
+    <label className="tw-block tw-text-sm">Auto join <select aria-label="Auto join" value={enabled === undefined ? 'unknown' : String(enabled)} disabled={unavailable || policyUnavailable || enabled === undefined || saving !== undefined || node?.state !== 'unbound'} onChange={event => void changeAutoJoin(id, event.target.value === 'true')} className="tw-bg-bg tw-border tw-border-border tw-rounded tw-p-1">
       {enabled === undefined && <option value="unknown">Unknown</option>}<option value="true">Enabled</option><option value="false">Disabled</option>
     </select></label>
     {record && !record.cancelled && !record.confirmed && <p className="tw-text-xs tw-text-muted">Accepted admission continues independently of Auto join.</p>}

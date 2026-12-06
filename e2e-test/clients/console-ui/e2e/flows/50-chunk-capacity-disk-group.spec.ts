@@ -21,7 +21,7 @@ test('native capacity: disk-group CRUD and explicit owner binding use mounted st
       .replicas.filter((replica: { role: string }) => replica.role === 'leader').length,
     { timeout: 10_000, intervals: [100] }).toBe(1);
   }
-  const deployed = await request.post('/api/nodes/1/diskdb/deploy', { data: { rpc_port: 7100, keepalive_interval_secs: 1 } });
+  const deployed = await request.post('/api/nodes/1/diskdb/deploy', { data: { rpc_port: 7100 } });
   expect(deployed.ok(), await deployed.text()).toBe(true);
   let instance = '';
   await expect.poll(async () => {
@@ -159,6 +159,9 @@ test('KV binding recommends the least loaded group and initialization creates Gr
     }, { timeout: 10_000, intervals: [100] }).toBe('active');
     await expect(page.getByRole('region', { name: 'Cluster initialization' })).toHaveCount(0);
   });
+  // The page asks for its authority once a second. Its menus act on the
+  // cluster only after it has itself seen the initialization end.
+  await expect(page.locator('.crowdb-console')).toHaveAttribute('data-management', 'authorized');
   const group = await request.get('/api/stores/0/groups/1');
   expect(group.ok(), await group.text()).toBe(true);
   await page.getByRole('complementary', { name: 'Cluster tree sidebar' }).getByRole('button', { name: 'datacenter', exact: true }).click();

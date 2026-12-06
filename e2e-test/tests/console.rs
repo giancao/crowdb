@@ -11,9 +11,7 @@ use crate::common::rpc_response_proxy;
 
 #[path = "console/common/bootstrap_authority.rs"]
 mod bootstrap_authority;
-mod bootstrap_intent;
 mod bootstrap_publication;
-mod cluster;
 mod deployment;
 mod logical_delete;
 mod logical_fanout;
@@ -21,33 +19,26 @@ mod observation;
 mod replica_cleanup;
 mod server_data;
 mod server_management;
-mod web_authority;
 mod web_catalog;
+mod web_hash_slots;
 mod web_isolation;
-mod web_kv_lifecycle;
-mod web_lifecycle;
-mod web_recovery;
-mod web_registry;
-mod web_slots;
-mod web_standalone;
+mod web_local_config;
 
 mod web_wal_restart;
 
-mod web_access;
-
-mod web_cluster_recovery;
-
-mod web_lifetime;
 mod web_metrics;
 
 mod web_kv;
-mod web_legacy;
+mod web_node;
+mod web_registration;
 
 mod web_management;
 
-mod web_bootstrap;
+mod web_admitted_node;
+mod web_disk_group_binding;
+mod web_kv_service;
+mod web_reconfiguration;
 mod web_replicas;
-mod web_sealed_bootstrap;
 mod web_voters;
 
 mod native_balance;
@@ -60,9 +51,10 @@ mod native_disk_lifecycle;
 mod native_disk_usage;
 mod native_load;
 mod native_recovery;
+mod native_retention;
 mod native_s3;
 mod native_storage;
-mod web_diskio_discovery;
+mod native_timing;
 mod web_leader_removal;
 
 mod native_journal;

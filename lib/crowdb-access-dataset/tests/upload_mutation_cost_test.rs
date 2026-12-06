@@ -212,11 +212,20 @@ async fn abort_reuses_conflicts_and_stops_when_an_owner_wins() {
 }
 
 #[tokio::test]
-async fn cleanup_part_reuses_observations_before_and_after_notification() {
+async fn cleanup_of_an_unaccepted_intent_reuses_observations_before_and_after_notification() {
     let store = Arc::new(TestStore::default());
     let payloads = Arc::new(TestPayload::default());
     let key = location();
-    complete_upload(store.clone(), payloads.clone(), &key).await;
+    let uploads = DatasetUploads::new(store.clone(), payloads.clone());
+    uploads
+        .create(&key, 4, 4, Md5::digest(b"data").into(), 100)
+        .await
+        .unwrap();
+    payloads.lose_reply.store(true, Ordering::Release);
+    assert!(matches!(
+        uploads.put_part(&key, 0, Bytes::from_static(b"data"), 1).await,
+        Err(UploadError::Storage(_))
+    ));
     let mut part_key = key.clone();
     part_key.extend_from_slice(b"\0P\0\0\0\0");
     let mut mutations = changed_records(&store, &part_key, "deadline").await;
@@ -237,6 +246,33 @@ async fn cleanup_part_reuses_observations_before_and_after_notification() {
         "the initial entry enumeration only"
     );
     assert_eq!(fault.writes.load(Ordering::Relaxed), 10);
+}
+
+#[tokio::test]
+async fn cleanup_of_an_accepted_part_keeps_its_proof_until_the_notification_succeeds() {
+    let store = Arc::new(TestStore::default());
+    let payloads = Arc::new(TestPayload::default());
+    let key = location();
+    complete_upload(store.clone(), payloads.clone(), &key).await;
+    let mut part_key = key.clone();
+    part_key.extend_from_slice(b"\0P\0\0\0\0");
+    let before = store.get(&part_key).await.unwrap().unwrap().bytes;
+    let conflicts = changed_records(&store, &part_key, "deadline").await;
+    let fault = TestUploadFaultStore::new(store.clone(), part_key.clone(), conflicts);
+    let uploads = DatasetUploads::new(fault.clone(), payloads.clone());
+    payloads.defer_reclaim.store(true, Ordering::Release);
+    assert!(!uploads.abort(&key).await.unwrap().cleanup_complete);
+    assert_eq!(fault.writes.load(Ordering::Relaxed), 0);
+    assert_eq!(store.get(&part_key).await.unwrap().unwrap().bytes, before);
+    payloads.defer_reclaim.store(false, Ordering::Release);
+    let reads = fault.reads.load(Ordering::Relaxed);
+    assert!(uploads.abort(&key).await.unwrap().cleanup_complete);
+    assert_eq!(fault.reads.load(Ordering::Relaxed) - reads, 1);
+    assert_eq!(
+        fault.writes.load(Ordering::Relaxed),
+        5,
+        "four conflicts and one successful retirement"
+    );
 }
 
 #[tokio::test]

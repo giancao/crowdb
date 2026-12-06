@@ -7,8 +7,8 @@
 //!
 //! Generic across services (diskdb, kv-server, future services). Each
 //! instance registers under `/srv/<service>/<instance_id>` and
-//! heartbeats periodically. Readers filter expired entries by
-//! `last_heartbeat_ms` against a configurable TTL.
+//! heartbeats periodically. Every registration carries the TTL its writer
+//! configured; readers filter expired entries by the record's own TTL.
 
 mod diskio;
 mod session;
@@ -26,8 +26,11 @@ use crate::{Error, PaxosKvClient, Result};
 const G0_STORE: u64 = 0;
 const G0_GROUP: u64 = 0;
 
-/// Default liveness TTL: 3× a 5s heartbeat interval = 15s.
-pub const DEFAULT_TTL_MS: u64 = 15_000;
+/// TTL of the registrations of a writer that names none: the production
+/// default, which covers a 10 s heartbeat interval, a 1 s retry and the 5 s
+/// Group 0 takes to elect a leader by default. A service passes the TTL of
+/// its own configuration instead.
+pub const DEFAULT_REGISTRATION_TTL_MS: u64 = 20_000;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -42,19 +45,38 @@ fn now_ms() -> u64 {
 #[derive(Clone)]
 pub struct ServiceRegistryClient {
     kv: Arc<PaxosKvClient>,
+    /// TTL written into the registrations of this client.
+    registration_ttl_ms: u64,
 }
 
 impl ServiceRegistryClient {
     /// Wrap a `PaxosKvClient` for group-0 service registry access.
     #[must_use]
     pub fn new(kv: PaxosKvClient) -> Self {
-        Self { kv: Arc::new(kv) }
+        Self::from_shared(Arc::new(kv))
     }
 
     /// Wrap an already-shared `PaxosKvClient` for group-0 service registry access.
     #[must_use]
     pub fn from_shared(kv: Arc<PaxosKvClient>) -> Self {
-        Self { kv }
+        Self {
+            kv,
+            registration_ttl_ms: DEFAULT_REGISTRATION_TTL_MS,
+        }
+    }
+
+    /// Write registrations that stay live for `ttl` after each heartbeat.
+    /// The caller has checked `ttl` against its heartbeat and retry intervals.
+    #[must_use]
+    pub fn with_registration_ttl(mut self, ttl: std::time::Duration) -> Self {
+        self.registration_ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+        self
+    }
+
+    /// TTL written into the registrations of this client.
+    #[must_use]
+    pub fn registration_ttl_ms(&self) -> u64 {
+        self.registration_ttl_ms
     }
 
     /// Access the underlying `PaxosKvClient`.
@@ -83,6 +105,7 @@ impl ServiceRegistryClient {
             instance_id,
             rpc_endpoint: rpc_endpoint.to_string(),
             last_heartbeat_ms: now_ms(),
+            ttl_ms: self.registration_ttl_ms,
             extra: Some(extra.clone()),
         };
         self.put_instance(service, instance_id, &value).await
@@ -153,22 +176,12 @@ impl ServiceRegistryClient {
     }
 
     /// Read all instances of a service (prefix scan
-    /// `/srv/<service>/`). Filters out expired entries (whose
-    /// `last_heartbeat_ms` is older than `now - ttl_ms`).
+    /// `/srv/<service>/`). Filters out the entries whose own TTL has run
+    /// out since their last heartbeat.
     pub async fn read_all_instances(&self, service: &str) -> Result<Vec<(InstanceId, InstanceValue)>> {
-        self.read_all_instances_with_ttl(service, DEFAULT_TTL_MS).await
-    }
-
-    /// Like [`read_all_instances`](Self::read_all_instances) but with
-    /// a custom liveness TTL in milliseconds.
-    pub async fn read_all_instances_with_ttl(
-        &self,
-        service: &str,
-        ttl_ms: u64,
-    ) -> Result<Vec<(InstanceId, InstanceValue)>> {
         let mut instances = self.read_all_instance_observations(service).await?;
-        let cutoff = now_ms().saturating_sub(ttl_ms);
-        instances.retain(|(_, value)| value.last_heartbeat_ms >= cutoff);
+        let now = now_ms();
+        instances.retain(|(_, value)| value.is_live(now));
         Ok(instances)
     }
 

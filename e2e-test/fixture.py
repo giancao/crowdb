@@ -17,7 +17,7 @@ from client import run_client
 from kv_node import arguments as kv_arguments
 from control import Control
 from fixture_result import CaseNotExecuted
-from kv_topology import ready_nodes, wire_nodes
+from kv_topology import create_groups, ready_nodes, wire_nodes
 
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -76,7 +76,8 @@ class Cluster:
 
     def __init__(self, image, artifacts, command=docker, data_root=None, node_count=3,
                  store_ids=None, wire_replicas=True, stores_per_node=None, groups=(1,), groups_per_node=None,
-                 node_args=None, advertise=False, preserve_network=False):
+                 node_keys=None, advertise=False, preserve_network=False, kv_config=None,
+                 service_overrides=()):
         if node_count < 1:
             raise ValueError("a cluster needs at least one node")
         self.run_id = "crowdb-e2e-" + uuid.uuid4().hex
@@ -86,9 +87,11 @@ class Cluster:
         self.containers, self.origins, self.addresses = [], [], []
         self.servers = []
         self.node_count = node_count
-        self.node_args = node_args or ((),) * node_count
-        if len(self.node_args) != node_count:
-            raise ValueError("startup arguments must match the node count")
+        self.node_keys = node_keys or ({},) * node_count
+        if len(self.node_keys) != node_count:
+            raise ValueError("node keys must match the node count")
+        self.kv_config = kv_config
+        self.service_overrides = tuple(service_overrides)
         self.advertise = advertise
         self.preserve_network = preserve_network
         store_ids = tuple(range(node_count)) if store_ids is None else tuple(store_ids)
@@ -108,6 +111,10 @@ class Cluster:
         if wire_replicas and any(groups != self.groups_per_node[0] for groups in self.groups_per_node):
             raise ValueError("mixed group layouts require explicit test-controlled wiring")
         self.wire_replicas = wire_replicas
+        # Wired nodes get their groups from the fixture, without an election
+        # driver until they are wired: see `create_groups`.
+        self.deferred_groups = wire_replicas and node_count > 1
+        self.groups_created = False
         self.data_root = Path(data_root).resolve() / self.run_id if data_root else self.artifacts / "nodes"
         self.data_paths = []
         self.network_created = False
@@ -120,7 +127,7 @@ class Cluster:
         for index in range(self.node_count):
             data = node_data(self, index)
             address = str(subnet.network_address + index + 2) if subnet else None
-            self.addresses.append(start_node(self, index, data, kv_arguments(self, index, address), address,
+            self.addresses.append(start_node(self, index, data, kv_arguments(self, index, address, data), address,
                                              preserve_network=self.preserve_network))
             self.origins.append(f"http://{self.addresses[-1]}:7000")
         self.ready()
@@ -131,11 +138,16 @@ class Cluster:
             for index, name in enumerate(self.servers)]}, indent=2))
         if not self.wire_replicas:
             return self
+        if self.deferred_groups:
+            create_groups(self.origins, self.stores_per_node, self.groups, request)
+            self.groups_created = True
         wire_nodes(self.origins, self.addresses, self.stores_per_node, self.groups, request)
         return self
 
     def ready(self):
-        ready_nodes(self.origins, self.stores_per_node, self.groups_per_node, request, wait)
+        waiting = self.deferred_groups and not self.groups_created
+        groups = ((),) * self.node_count if waiting else self.groups_per_node
+        ready_nodes(self.origins, self.stores_per_node, groups, request, wait)
 
     def crash_restart(self):
         started = time.monotonic()

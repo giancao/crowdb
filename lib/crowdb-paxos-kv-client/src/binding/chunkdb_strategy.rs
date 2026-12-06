@@ -62,7 +62,7 @@ impl BindingStrategy for ChunkdbRangeStrategy {
     ) -> impl std::future::Future<Output = Result<()>> {
         std::future::ready(Err(Error::SysdataDecode {
             key: ChunkdbRangeBindingKey::text_prefix_all(),
-            reason: "legacy range assignment is disabled; initialize fixed slot maps explicitly".into(),
+            reason: "legacy range assignment is disabled; initialize hash slot maps explicitly".into(),
         }))
     }
 
@@ -233,6 +233,7 @@ mod tests {
                 instance_id: id,
                 rpc_endpoint: endpoint.to_string(),
                 last_heartbeat_ms: 0,
+                ttl_ms: 15_000,
                 extra: None,
             },
         )

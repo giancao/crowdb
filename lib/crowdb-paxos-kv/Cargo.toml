@@ -44,9 +44,12 @@ crowdb-tree-ffi = { path = "../crowdb-tree/ffi" }
 crowdb-rpc-ffi = { path = "../crowdb-rpc/ffi" }
 flatbuffers = { workspace = true }
 crossbeam-skiplist = "0.1"
+getrandom = "0.2"
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time", "test-util"] }
+crossbeam-epoch = "0.9"
+crowdb-common = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time", "test-util", "process"] }
 criterion = { version = "0.8", features = ["html_reports"] }
 # Self dev-dependency: turns on the `test-util` feature for this crate's own
 # test/bench build so integration tests can reach the test-only hooks under

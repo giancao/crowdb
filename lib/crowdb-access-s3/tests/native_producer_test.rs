@@ -5,12 +5,12 @@ use std::future::poll_fn;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crowdb_access_s3::native_buffer::NativeBodyAllocator;
+use crowdb_access_s3::native_buffer::{NativeBodyAllocator, NativeFramedOwner};
 use crowdb_chunk_client::FramedWriteBuffer;
 use crowdb_protocol::common::ChunkId;
 use crowdb_protocol::fb::{ConnectionPingRequest, ConnectionPingRequestArgs};
 use crowdb_protocol::frame::{
-    parse_frame, FrameMagic, FRAME_V2_HEADER_BYTES, MAX_FRAME_BYTES, MAX_FRAME_V2_PAYLOAD_BYTES,
+    parse_frame, FrameType, FRAME_HEADER_BYTES, MAX_FRAME_BYTES, MAX_FRAME_PAYLOAD_BYTES,
 };
 use crowdb_rpc_ffi::{
     Buffer, BufferChain, BufferPool, ProducerBufferAllocator, RdmaConfig, RpcClient, RpcServer,
@@ -65,24 +65,27 @@ async fn framed_native_views_retain_storage_and_keep_original_payload_addresses(
         .unwrap();
     let receiver = allocator.object_receiver();
     receiver.enable_owner_handoff();
-    let mut region = poll_fn(|cx| receiver.poll_next_buffer(cx, MAX_FRAME_V2_PAYLOAD_BYTES))
+    let mut region = poll_fn(|cx| receiver.poll_next_buffer(cx, MAX_FRAME_PAYLOAD_BYTES))
         .await
         .unwrap();
     let pointer = region.spare_capacity_mut().as_ptr().cast::<u8>();
-    for byte in &mut region.spare_capacity_mut()[..MAX_FRAME_V2_PAYLOAD_BYTES] {
+    for byte in &mut region.spare_capacity_mut()[..MAX_FRAME_PAYLOAD_BYTES] {
         byte.write(0x5a);
     }
-    region.advance(MAX_FRAME_V2_PAYLOAD_BYTES).unwrap();
+    region.advance(MAX_FRAME_PAYLOAD_BYTES).unwrap();
     let payload = receiver.on_data_ready(region).unwrap();
     let mut owner = receiver.take_ready_owner().unwrap();
-    owner.prepare_frames(FrameMagic::RepoLargeV2, 123).unwrap();
-    let chunk = ChunkId { high: 17, low: 31 };
+    owner.prepare_frames(FrameType::S3Dedicated, 123).unwrap();
+    let chunk = ChunkId {
+        high: (5 << 56) + 17,
+        low: 31,
+    };
     let range = owner
-        .finalize_frame(0, FrameMagic::RepoLargeV2, chunk, 123)
+        .finalize_frame(0, FrameType::S3Dedicated, chunk, 123)
         .unwrap();
     let views = owner.views(range).unwrap();
     assert_eq!(views.len(), 1);
-    assert_eq!(views[0].as_ptr().wrapping_add(FRAME_V2_HEADER_BYTES), pointer);
+    assert_eq!(views[0].as_ptr().wrapping_add(FRAME_HEADER_BYTES), pointer);
     assert!(parse_frame(&views[0], chunk)
         .unwrap()
         .payload
@@ -95,10 +98,51 @@ async fn framed_native_views_retain_storage_and_keep_original_payload_addresses(
     drop(receiver);
     drop(payload);
     assert!(source.allocate(32).is_none());
-    assert_eq!(mirror.as_ptr().wrapping_add(FRAME_V2_HEADER_BYTES), pointer);
+    assert_eq!(mirror.as_ptr().wrapping_add(FRAME_HEADER_BYTES), pointer);
     drop(mirror);
     assert_eq!(allocator.retained_bytes(), 0);
     assert!(source.allocate(32).is_some());
+}
+
+/// A producer leaves its frames unprepared, so the owner takes the type of
+/// the chunk at its first finalization and each payload is summed once.
+#[test]
+fn a_producer_owner_takes_the_type_of_the_chunk_it_is_finalized_into() {
+    let source = ProducerBufferAllocator::new(Arc::new(RpcServer::new(None)), false);
+    let buffer = source
+        .allocate(u32::try_from(2 * MAX_FRAME_BYTES).unwrap())
+        .unwrap();
+    let mut owner = NativeFramedOwner::initialize_producer(
+        buffer,
+        MAX_FRAME_PAYLOAD_BYTES + 7,
+        0x32,
+        Box::new(()),
+        |offset, bytes| bytes[0] = u8::from(offset != 0),
+    )
+    .unwrap();
+    let chunk = ChunkId {
+        high: ((FrameType::DatasetShared as u64) << 56) + 17,
+        low: 31,
+    };
+    for (index, length) in [MAX_FRAME_PAYLOAD_BYTES, 7].into_iter().enumerate() {
+        let range = owner
+            .finalize_frame(index, FrameType::DatasetShared, chunk, 123)
+            .unwrap();
+        let views = owner.views(range).unwrap();
+        assert_eq!(views.len(), 1);
+        let frame = parse_frame(&views[0], chunk).unwrap();
+        assert_eq!(frame.header.frame_type, FrameType::DatasetShared);
+        assert_eq!(frame.payload.len(), length);
+        assert_eq!(frame.payload[0], u8::from(index != 0));
+        assert!(frame.payload[1..].iter().all(|byte| *byte == 0x32));
+    }
+    let elsewhere = ChunkId {
+        high: ((FrameType::S3Dedicated as u64) << 56) + 17,
+        low: 31,
+    };
+    assert!(owner
+        .finalize_frame(0, FrameType::S3Dedicated, elsewhere, 123)
+        .is_err());
 }
 
 #[tokio::test]
@@ -146,21 +190,24 @@ async fn hardware_http_framed_owner_uses_direct_payload_send() {
     let receiver = allocator.object_receiver();
     receiver.enable_owner_handoff();
     for index in 0..16 {
-        let mut region = poll_fn(|cx| receiver.poll_next_buffer(cx, MAX_FRAME_V2_PAYLOAD_BYTES))
+        let mut region = poll_fn(|cx| receiver.poll_next_buffer(cx, MAX_FRAME_PAYLOAD_BYTES))
             .await
             .unwrap();
-        for byte in &mut region.spare_capacity_mut()[..MAX_FRAME_V2_PAYLOAD_BYTES] {
+        for byte in &mut region.spare_capacity_mut()[..MAX_FRAME_PAYLOAD_BYTES] {
             byte.write(index);
         }
-        region.advance(MAX_FRAME_V2_PAYLOAD_BYTES).unwrap();
+        region.advance(MAX_FRAME_PAYLOAD_BYTES).unwrap();
         drop(receiver.on_data_ready(region).unwrap());
     }
     let mut owner = receiver.take_ready_owner().unwrap();
-    owner.prepare_frames(FrameMagic::RepoLargeV2, 123).unwrap();
-    let chunk = ChunkId { high: 11, low: 19 };
+    owner.prepare_frames(FrameType::S3Dedicated, 123).unwrap();
+    let chunk = ChunkId {
+        high: (5 << 56) + 11,
+        low: 19,
+    };
     for index in 0..16 {
         owner
-            .finalize_frame(index, FrameMagic::RepoLargeV2, chunk, 123)
+            .finalize_frame(index, FrameType::S3Dedicated, chunk, 123)
             .unwrap();
     }
     let views = owner.views(0..(1 << 20)).unwrap();

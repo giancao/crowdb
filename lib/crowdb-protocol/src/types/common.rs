@@ -249,7 +249,19 @@ pub struct InstanceValue {
     pub instance_id: u64,
     pub rpc_endpoint: String,
     pub last_heartbeat_ms: u64,
+    /// How long after `last_heartbeat_ms` the writer still counts as live.
+    /// The writer takes it from its own configuration, where it exceeds its
+    /// heartbeat interval plus its retry interval; readers hold no TTL.
+    pub ttl_ms: u64,
     pub extra: Option<ServiceExtra>,
+}
+
+impl InstanceValue {
+    /// Whether the writer of this registration counts as live at `now_ms`.
+    #[must_use]
+    pub fn is_live(&self, now_ms: u64) -> bool {
+        now_ms <= self.last_heartbeat_ms.saturating_add(self.ttl_ms)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
@@ -268,6 +280,9 @@ pub struct ChunkKvExtra {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_endpoint: Option<String>,
     pub capacity_bytes: u64,
+    /// Hard partition limit enforced by this process, independent of byte capacity.
+    #[serde(default)]
+    pub max_hosted_partitions: u64,
     pub durable_bytes: u64,
     pub request_rate: u64,
     pub hosted: Vec<crate::chunk_kv::HostedPartition>,

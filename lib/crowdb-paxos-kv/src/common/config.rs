@@ -18,7 +18,6 @@ use std::path::{Path, PathBuf};
 use crowdb_common::config::BaseConfig;
 
 use crate::wal::pipeline_backend::WalBlockAlignment;
-use crate::wal::record::WalRecordFormat;
 
 /// Paxos retry configuration (all fields static — bind at group
 /// creation).
@@ -70,7 +69,7 @@ impl Default for PaxosConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct ServerConfig {
-    /// static: number of crowdb-rpc I/O worker threads serving this process.
+    /// static: number of socket I/O workers per client or peer transport.
     #[serde(default = "default_rpc_workers")]
     pub rpc_workers: u32,
     /// static: per-layer graceful-shutdown timeout in milliseconds.
@@ -118,6 +117,22 @@ pub struct ServerConfig {
     pub snapshot_session_lease_ms: u64,
     /// Maximum number of fresh Begin attempts during a new-member join.
     pub snapshot_restart_attempts: usize,
+    /// static: seconds between two heartbeats of this server's registration
+    /// in Group 0. 0 writes no registration.
+    pub keepalive_interval_secs: u64,
+    /// static: seconds between attempts while a heartbeat is not written.
+    pub keepalive_retry_interval_secs: u64,
+    /// static: seconds readers count this server as live after a heartbeat;
+    /// written into its registration. Must exceed the heartbeat interval
+    /// plus the retry interval plus the election time of Group 0 (lease
+    /// duration plus upper election timeout), so that a heartbeat missed
+    /// while Group 0 elects a leader is retried before the registration
+    /// expires.
+    pub keepalive_ttl_secs: u64,
+    /// static: seconds between two discoveries of the persisted domain
+    /// monitor descriptors. 0 runs no domain monitor. Drivers tick at the
+    /// interval of their own descriptor.
+    pub binding_monitor_interval_secs: u64,
 }
 
 impl ServerConfig {
@@ -134,6 +149,10 @@ impl ServerConfig {
         snapshot_source_sessions: 4,
         snapshot_session_lease_ms: 30_000,
         snapshot_restart_attempts: 3,
+        keepalive_interval_secs: 10,
+        keepalive_retry_interval_secs: 1,
+        keepalive_ttl_secs: 20,
+        binding_monitor_interval_secs: 1,
     };
 }
 
@@ -183,9 +202,6 @@ pub struct WalConfig {
     /// 4096 (default 4 KiB), 8192, 16384, 65536. Must be a power of
     /// two.
     pub wal_io_unit_bytes: usize,
-    /// static: record encoding format. `Auto` selects binary frames
-    /// (zero-copy) on all backends.
-    pub wal_record_format: WalRecordFormat,
     /// static: skip the durable `fdatasync` on every write batch.
     /// Records are still written to the segment file, but the flush is
     /// not durable. Unsafe for production — only for benchmark
@@ -233,7 +249,6 @@ impl Default for WalConfig {
             gc_tick_secs: 30,
             wal_aligned: false,
             wal_io_unit_bytes: WalBlockAlignment::DEFAULT_IO_UNIT_BYTES,
-            wal_record_format: WalRecordFormat::Auto,
             wal_skip_fsync: false,
         }
     }
@@ -267,10 +282,6 @@ pub struct PxElectionConfig {
     pub max_clock_skew_ms: u64,
     /// Maximum concurrent slots in new-leader open-prefix recovery.
     pub bulk_prepare_window: u64,
-    /// Gap count at which snapshot catch-up would be useful. Atomic snapshot
-    /// replacement for running replicas is not implemented, so bounded
-    /// `FetchGap` continues above this diagnostic threshold. Default: 1024.
-    pub catchup_snapshot_threshold: u64,
     /// Test-only override: when `true`, the election driver task is not
     /// spawned. Used by `testkit::cluster::start_cluster` to keep legacy M1/M2
     /// tests deterministic (pinned leader via `set_leader_id`).
@@ -298,7 +309,7 @@ pub struct PxElectionConfig {
     /// Maximum wall-clock interval between WAL durable flushes, in
     /// milliseconds. The maintenance loop forces `wal.flush_all()`
     /// (real `fsync`) when this interval elapses, so WAL data is
-    /// persisted even with `--no-fsync`. `0` disables periodic WAL
+    /// persisted even with `node.wal_skip_fsync`. `0` disables periodic WAL
     /// flush (WAL is still flushed on shutdown).
     pub wal_flush_interval_ms: u64,
     /// Per-RPC deadline for peer consensus calls, in milliseconds. A hung
@@ -328,7 +339,6 @@ impl PxElectionConfig {
         lease_duration_ms: 3000,
         max_clock_skew_ms: 500,
         bulk_prepare_window: 1024,
-        catchup_snapshot_threshold: 1024,
         election_driver_disabled: false,
         // Maintenance loop tick: pure watchdog now that flush and snapshot
         // are event-driven (auto-trigger on freeze / dirty-page count). Only
@@ -358,7 +368,6 @@ impl PxElectionConfig {
             lease_duration_ms: 25,
             max_clock_skew_ms: 1,
             bulk_prepare_window: 1024,
-            catchup_snapshot_threshold: 1024,
             election_driver_disabled: false,
             maintenance_tick_ms: 500,
             snapshot_slot_threshold: 1000,
@@ -391,7 +400,6 @@ impl PxElectionConfig {
             lease_duration_ms: 800,
             max_clock_skew_ms: 100,
             bulk_prepare_window: 1024,
-            catchup_snapshot_threshold: 1024,
             election_driver_disabled: false,
             maintenance_tick_ms: 3_000,
             snapshot_slot_threshold: 1_000_000,
@@ -410,18 +418,147 @@ impl Default for PxElectionConfig {
     }
 }
 
+/// A deployment-owned interval on a pre-sized file image or Linux block device.
+/// Each UUID names one format generation. Array order selects WAL pipelines.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalIntervalConfig {
+    pub path: PathBuf,
+    pub start: u64,
+    pub end: u64,
+    pub uuid: [u8; 16],
+    pub alignment: u32,
+    pub block_bytes: u64,
+}
+
+/// What the party that starts a server decides for it: identity, listeners,
+/// paths and storage backends. None of these is a tunable. On a node the
+/// monitor writes them into the generated configuration file.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct NodeConfig {
+    /// Stable node identity published with the service-registry record.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<u64>,
+    /// Instance ID of the service-registry keep-alive. Generated at the
+    /// first start when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<u64>,
+    /// Node root directory. The WAL (`waldata`), group configuration
+    /// (`conf`), Tree data (`ctdata`) and default log directory (`log`) live
+    /// under it. A server does not start without it.
+    pub root: PathBuf,
+    /// Root of the owning monitor, for authenticated member address recovery.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_root: Option<PathBuf>,
+    /// HTTP management API bind address.
+    pub management_addr: String,
+    /// HTTP management API listen port.
+    pub management_port: u16,
+    /// Reachable address advertised in the Group 0 service registry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub management_advertise_addr: Option<std::net::IpAddr>,
+    /// RPC listen ports, one for each store in the order stores are created.
+    pub rpc_ports: Vec<u16>,
+    /// HTTP management seeds for discovering Group 0 when this node does not
+    /// host it.
+    pub group0_management_seeds: Vec<String>,
+    /// Tree page store: `block` or `mem-block`.
+    pub kv_backend: String,
+    /// WAL I/O backend: `local-volume`, `block-device`, `file`, `uring` or `mem-block`.
+    pub wal_backend: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub local_intervals: Vec<LocalIntervalConfig>,
+    /// Skip the durable fdatasync of the WAL.
+    pub wal_skip_fsync: bool,
+    /// Stores created on the first start over an empty root, with `groups`
+    /// in each and `replica` as the local replica. Test and measurement
+    /// environments use these; a node's stores come from Group 0.
+    pub stores: Vec<u64>,
+    pub groups: Vec<u64>,
+    pub replica: u64,
+}
+
+impl Default for NodeConfig {
+    fn default() -> Self {
+        Self {
+            node_id: None,
+            instance_id: None,
+            root: PathBuf::new(),
+            recovery_root: None,
+            management_addr: "0.0.0.0".to_owned(),
+            management_port: crowdb_protocol::PAXOS_KV_SERVER_MGMT_BASE,
+            management_advertise_addr: None,
+            rpc_ports: Vec::new(),
+            group0_management_seeds: Vec::new(),
+            kv_backend: "block".to_owned(),
+            wal_backend: "block-device".to_owned(),
+            local_intervals: Vec::new(),
+            wal_skip_fsync: false,
+            stores: Vec::new(),
+            groups: Vec::new(),
+            replica: 1,
+        }
+    }
+}
+
+impl NodeConfig {
+    fn validate(&self) -> Result<(), String> {
+        if !["block", "mem-block"].contains(&self.kv_backend.as_str()) {
+            return Err(format!(
+                "node.kv_backend {:?} is not block or mem-block",
+                self.kv_backend
+            ));
+        }
+        if !["block-device", "file", "uring", "mem-block", "local-volume"]
+            .contains(&self.wal_backend.as_str())
+        {
+            return Err(format!(
+                "node.wal_backend {:?} is not block-device, file, uring, mem-block or local-volume",
+                self.wal_backend
+            ));
+        }
+        if self.wal_backend == "local-volume" {
+            if self.local_intervals.is_empty() || self.kv_backend != "block" || self.wal_skip_fsync {
+                return Err(
+                    "node.local_intervals, durable WAL and block Tree are required for local-volume".into(),
+                );
+            }
+        } else if !self.local_intervals.is_empty() {
+            return Err("node.local_intervals requires local-volume".into());
+        }
+        if self.management_port == 0 {
+            return Err("node.management_port must be > 0".to_owned());
+        }
+        if self.rpc_ports.contains(&0) {
+            return Err("node.rpc_ports must not contain 0".to_owned());
+        }
+        if !(1..=128).contains(&self.replica) {
+            return Err(format!("node.replica must be in 1..=128, got {}", self.replica));
+        }
+        if !self.rpc_ports.is_empty() && self.rpc_ports.len() < self.stores.len() {
+            return Err(format!(
+                "node.rpc_ports has {} ports but node.stores needs {}",
+                self.rpc_ports.len(),
+                self.stores.len()
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Unified configuration for a `CrowDB` cluster node.
 ///
 /// Merges all sub-configs (`ServerConfig`, `PaxosConfig`,
 /// `PxElectionConfig`, `WalConfig`) and the former `PxGroup` internal
-/// flags (`force_classic`, `wal_early_ack`, `async_engine_apply`) into
+/// flags (`force_classic`, `async_engine_apply`) into
 /// one struct with `serde` derives for TOML file loading. Runtime
-/// paths and backends are `#[serde(skip)]` — set from CLI args after
+/// paths and backends are `#[serde(skip)]` and derived from `[node]` after
 /// loading.
 ///
 /// Usage: `crowdb_common::config::load_from_file::<PaxosKvConfig>(path)`
-/// or `PaxosKvConfig::default()`, then CLI args override individual
-/// fields, then pass `&PaxosKvConfig` to `create_group_with_wal`.
+/// or `PaxosKvConfig::default()`, then pass `&PaxosKvConfig` to
+/// `create_group_with_wal`.
 ///
 /// All top-level fields are static (bind at startup / group creation).
 /// Dynamic fields are inside `WalConfig` (GC tunables).
@@ -439,48 +576,53 @@ pub struct PaxosKvConfig {
     pub paxos: PaxosConfig,
     #[serde(default)]
     pub election: PxElectionConfig,
+    /// static: named election preset, `default`, `test` or `e2e`. When set
+    /// it replaces the whole `[election]` table.
+    #[serde(default)]
+    pub election_profile: Option<String>,
     #[serde(default)]
     pub wal: WalConfig,
+    #[serde(default)]
+    pub metrics: crowdb_common::config::MetricsConfig,
+    /// static: identity, listeners, paths and backends of this server.
+    #[serde(default)]
+    pub node: NodeConfig,
     /// static: force classic paxos path (no pipelining).
     #[serde(default)]
     pub force_classic: bool,
-    /// static: early WAL ack timing.
-    #[serde(default = "default_true")]
-    pub wal_early_ack: bool,
     /// static: async engine apply (R35).
     #[serde(default = "default_true")]
     pub async_engine_apply: bool,
-    /// static: WAL root directory. `#[serde(skip)]` — set from
-    /// `--wal-root` CLI.
+    /// static: WAL root directory. `#[serde(skip)]`, `node.root`/waldata.
     #[serde(skip)]
     pub wal_root: PathBuf,
-    /// static: group config root directory. `#[serde(skip)]` — set
-    /// from CLI.
+    /// static: group config root directory. `#[serde(skip)]`,
+    /// `node.root`/conf.
     #[serde(skip)]
     pub config_root: PathBuf,
-    /// static: crowtree data root directory. `#[serde(skip)]` — set
-    /// from CLI.
+    /// static: crowtree data root directory. `#[serde(skip)]`,
+    /// `node.root`/ctdata.
     #[serde(skip)]
     pub data_root: PathBuf,
-    /// static: WAL I/O backend label. `#[serde(skip)]` — set from
-    /// `--wal-backend`.
+    /// static: WAL I/O backend label. `#[serde(skip)]`, from
+    /// `node.wal_backend`.
     #[serde(skip)]
     pub wal_backend: String,
-    /// static: crowtree storage backend label. `#[serde(skip)]` — set
-    /// from `--kv-backend`.
+    /// static: crowtree page store label. `#[serde(skip)]`, from
+    /// `node.kv_backend`.
     #[serde(skip)]
-    pub crowtree_backend: String,
-    /// static: skip durable fdatasync. `#[serde(skip)]` — set from
-    /// `--no-fsync`.
+    pub crowtree_store_kind: String,
+    /// static: skip durable fdatasync. `#[serde(skip)]`, from
+    /// `node.wal_skip_fsync`.
     #[serde(skip)]
     pub wal_skip_fsync: bool,
-    /// static: log directory. `#[serde(skip)]` — set from CLI.
+    /// static: log directory. `#[serde(skip)]`, `node.root`/log unless the
+    /// launcher names another with `--log-dir`.
     #[serde(skip)]
     pub log_dir: String,
-    /// static: node root directory (the `--root` CLI arg). The four
-    /// path fields above are derived from it via `apply_root`.
-    /// `#[serde(skip)]` — set from CLI. Used to populate the
-    /// kv-server keep-alive's `data_root` field in group 0.
+    /// static: node root directory, `node.root`. The four path fields
+    /// above are derived from it via `apply_root`. `#[serde(skip)]`. Used
+    /// to populate the kv-server keep-alive's `data_root` field in group 0.
     #[serde(skip)]
     pub node_root: Option<PathBuf>,
 }
@@ -488,6 +630,14 @@ pub struct PaxosKvConfig {
 impl BaseConfig for PaxosKvConfig {
     fn validate(&self) -> Result<(), String> {
         self.validate_tree_config()?;
+        self.node.validate()?;
+        if let Some(profile) = &self.election_profile {
+            if !["default", "test", "e2e"].contains(&profile.as_str()) {
+                return Err(format!(
+                    "election_profile {profile:?} is not default, test or e2e"
+                ));
+            }
+        }
         if self.server.rpc_workers == 0 {
             return Err("server.rpc_workers must be > 0".to_string());
         }
@@ -528,24 +678,24 @@ impl BaseConfig for PaxosKvConfig {
     }
 
     fn fill_skip_defaults(&mut self) {
-        if self.wal_root.as_os_str().is_empty() {
+        match self.election_profile.as_deref() {
+            Some("default") => self.election = PxElectionConfig::DEFAULT,
+            Some("test") => self.election = PxElectionConfig::for_tests(),
+            Some("e2e") => self.election = PxElectionConfig::for_e2e(),
+            _ => {}
+        }
+        if self.node.root.as_os_str().is_empty() {
             self.wal_root = PathBuf::from("waldata");
-        }
-        if self.config_root.as_os_str().is_empty() {
             self.config_root = PathBuf::from("conf");
-        }
-        if self.data_root.as_os_str().is_empty() {
             self.data_root = PathBuf::from("ctdata");
-        }
-        if self.wal_backend.is_empty() {
-            self.wal_backend = "block-device".to_string();
-        }
-        if self.crowtree_backend.is_empty() {
-            self.crowtree_backend = "block".to_string();
-        }
-        if self.log_dir.is_empty() {
             self.log_dir = "log".to_string();
+        } else {
+            let root = self.node.root.clone();
+            self.apply_root(&root);
         }
+        self.wal_backend.clone_from(&self.node.wal_backend);
+        self.crowtree_store_kind.clone_from(&self.node.kv_backend);
+        self.wal_skip_fsync = self.node.wal_skip_fsync;
     }
 }
 
@@ -557,9 +707,11 @@ impl Default for PaxosKvConfig {
             server: ServerConfig::DEFAULT,
             paxos: PaxosConfig::DEFAULT,
             election: PxElectionConfig::DEFAULT,
+            election_profile: None,
             wal: WalConfig::default(),
+            metrics: crowdb_common::config::MetricsConfig::default(),
+            node: NodeConfig::default(),
             force_classic: false,
-            wal_early_ack: true,
             // R35: async engine apply on by default — the Linearizable
             // read path's apply fence (`PxLearner::await_applied`) preserves
             // read-your-writes, so moving `learn_chosen` off the write
@@ -570,7 +722,7 @@ impl Default for PaxosKvConfig {
             config_root: PathBuf::from("conf"),
             data_root: PathBuf::from("ctdata"),
             wal_backend: "block-device".to_string(),
-            crowtree_backend: "block".to_string(),
+            crowtree_store_kind: "block".to_string(),
             wal_skip_fsync: false,
             log_dir: "log".to_string(),
             node_root: None,
@@ -609,7 +761,7 @@ impl PaxosKvConfig {
         crowdb_common::config::load_from_file::<Self>(path)
     }
 
-    /// Test profile — fast election timings, `wal_early_ack` off.
+    /// Test profile — fast election timings.
     #[must_use]
     pub fn for_tests() -> Self {
         Self {
@@ -669,15 +821,15 @@ mod tests {
         let toml_str = toml::to_string(&config).unwrap();
         let restored: PaxosKvConfig = toml::from_str(&toml_str).unwrap();
         assert_eq!(restored.max_inflight(), config.max_inflight());
-        assert_eq!(restored.wal_early_ack, config.wal_early_ack);
+        assert_eq!(restored.async_engine_apply, config.async_engine_apply);
         assert_eq!(restored.election.election_min_ms, config.election.election_min_ms);
     }
 
     #[test]
     fn crowdb_paxos_kv_config_partial_toml_uses_defaults() {
-        let toml_str = "wal_early_ack = true";
+        let toml_str = "async_engine_apply = false";
         let config: PaxosKvConfig = toml::from_str(toml_str).unwrap();
-        assert!(config.wal_early_ack);
+        assert!(!config.async_engine_apply);
         assert_eq!(
             config.paxos.max_inflight_proposals,
             PaxosConfig::DEFAULT.max_inflight_proposals
@@ -749,7 +901,6 @@ mod tests {
         let config = PaxosKvConfig::load_from_file(&config_path).expect("load tracked config");
         assert_eq!(config.server.shutdown_timeout_ms, 10_000);
         assert_eq!(config.server.rpc_workers, 2);
-        assert!(config.wal_early_ack);
         assert!(config.async_engine_apply);
     }
 }

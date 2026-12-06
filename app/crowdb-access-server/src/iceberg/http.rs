@@ -12,14 +12,16 @@ use super::routes::{InstalledRoutes, Route};
 use crowdb_access_iceberg::catalog::{
     Capabilities, CatalogError, CatalogLifecycle, CatalogRepository, ManagementPrivilege, RootState,
 };
+use crowdb_access_iceberg::file::{FILE_GRANT_TTL_MS, MIN_FILE_GRANT_TTL_MS};
 use crowdb_access_iceberg::wire::{BearerAuthenticator, CatalogConfig, IcebergErrorResponse};
 use crowdb_access_s3::native_buffer::NativeBodyAllocator;
 use crowdb_chunk_client::LargeWritePolicy;
 use hyper::body::Incoming;
-use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
+use hyper_util::rt::TokioExecutor;
 use hyper_util::rt::TokioIo;
+use hyper_util::server::conn::auto::Builder as HttpServer;
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 
@@ -32,6 +34,7 @@ pub struct IcebergHttpService {
     tables: Option<super::table_read::TableHttp>,
     table_writes: Option<super::table_write::TableWrites>,
     table_credentials: Option<super::table_credentials::TableCredentials>,
+    file_grant_ttl_ms: u64,
     metrics: Arc<IcebergMetrics>,
 }
 
@@ -51,8 +54,27 @@ impl IcebergHttpService {
             tables: None,
             table_writes: None,
             table_credentials: None,
+            file_grant_ttl_ms: FILE_GRANT_TTL_MS,
             metrics: Arc::new(IcebergMetrics::default()),
         }
+    }
+
+    /// Sets the lifetime of the file grants this service issues and accepts. The file and table
+    /// routes take the lifetime in force when they are installed.
+    /// # Errors
+    /// Rejects a lifetime outside the supported range, and one given after those routes.
+    pub fn with_file_grant_ttl(
+        mut self,
+        ttl_ms: u64,
+    ) -> Result<Self, crowdb_access_iceberg::file::FileGrantError> {
+        if !(MIN_FILE_GRANT_TTL_MS..=FILE_GRANT_TTL_MS).contains(&ttl_ms)
+            || self.files.is_some()
+            || self.table_credentials.is_some()
+        {
+            return Err(crowdb_access_iceberg::file::FileGrantError::Invalid);
+        }
+        self.file_grant_ttl_ms = ttl_ms;
+        Ok(self)
     }
 
     #[must_use]
@@ -101,26 +123,10 @@ impl IcebergHttpService {
             store,
             blocks,
             self.authentication.namespace_token_key(),
+            self.file_grant_ttl_ms,
             region,
             native_allocator,
         )?));
-        Ok(self)
-    }
-
-    /// Applies the configured shared-chunk routing threshold to native file uploads.
-    /// # Errors
-    /// Rejects an unavailable file service or an invalid threshold.
-    pub fn with_small_object_threshold(
-        mut self,
-        threshold_exclusive: usize,
-    ) -> Result<Self, crowdb_access_iceberg::file::FileGrantError> {
-        Arc::get_mut(
-            self.files
-                .as_mut()
-                .ok_or(crowdb_access_iceberg::file::FileGrantError::Invalid)?,
-        )
-        .ok_or(crowdb_access_iceberg::file::FileGrantError::Invalid)?
-        .set_small_threshold(threshold_exclusive)?;
         Ok(self)
     }
 
@@ -130,6 +136,7 @@ impl IcebergHttpService {
     pub fn with_large_write_policy(
         mut self,
         policy: LargeWritePolicy,
+        threshold_ratio: f64,
     ) -> Result<Self, crowdb_access_iceberg::file::FileGrantError> {
         Arc::get_mut(
             self.files
@@ -137,7 +144,7 @@ impl IcebergHttpService {
                 .ok_or(crowdb_access_iceberg::file::FileGrantError::Invalid)?,
         )
         .ok_or(crowdb_access_iceberg::file::FileGrantError::Invalid)?
-        .set_large_write(policy)?;
+        .set_large_write(policy, threshold_ratio)?;
         Ok(self)
     }
 
@@ -198,6 +205,7 @@ impl IcebergHttpService {
         let config = super::table_credentials::TableFileConfig::new(
             endpoint,
             self.authentication.namespace_token_key(),
+            self.file_grant_ttl_ms,
         )?;
         self.tables
             .as_mut()
@@ -208,8 +216,12 @@ impl IcebergHttpService {
             .ok_or(crowdb_access_iceberg::error::ValidationError::Record)?
             .file_config = Some(config);
         self.table_credentials = Some(
-            super::table_credentials::TableCredentials::new(store, self.authentication.namespace_token_key())
-                .map_err(|_| crowdb_access_iceberg::error::ValidationError::Record)?,
+            super::table_credentials::TableCredentials::new(
+                store,
+                self.authentication.namespace_token_key(),
+                self.file_grant_ttl_ms,
+            )
+            .map_err(|_| crowdb_access_iceberg::error::ValidationError::Record)?,
         );
         Ok(self)
     }
@@ -409,12 +421,15 @@ pub async fn serve(
                     let stream = ActiveIo::new(stream, activity.clone());
                     let request_activity = activity.clone();
                     let handler = service_fn(move |request| {
+                        let request = crate::http_receive::with_authority(request);
+                        let deadline = if request.version() == hyper::Version::HTTP_2 { tokio::time::Instant::now() + request_timeout } else { deadline };
                         request_activity.mark_request_started();
                         let service = Arc::clone(&service);
                         async move { Box::pin(service.handle(request, deadline)).await }
                     });
-                    let connection = http1::Builder::new().keep_alive(false).max_buf_size(64 * 1024)
-                        .serve_connection(TokioIo::new(stream), handler);
+                    let mut server = HttpServer::new(TokioExecutor::new());
+                    server.http1().keep_alive(false).max_buf_size(64 * 1024);
+                    let connection = server.serve_connection(TokioIo::new(stream), handler);
                     tokio::select! {
                         result = connection => {
                             if let Err(error) = result {

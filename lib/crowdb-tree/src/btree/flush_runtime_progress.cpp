@@ -12,7 +12,7 @@ FlushRuntime::ProgressState::~ProgressState()
     assert(!active.load(std::memory_order_acquire));
 }
 
-void FlushRuntime::ProgressState::schedule(const std::shared_ptr<const void> &owner) noexcept
+void FlushRuntime::ProgressState::schedule(std::shared_ptr<const void> owner) noexcept
 {
     // The single owner reuses its operation after the previous task exits.
     runtime->lifecycle->jobs.fetch_add(1, std::memory_order_acq_rel);
@@ -20,11 +20,11 @@ void FlushRuntime::ProgressState::schedule(const std::shared_ptr<const void> &ow
     [[maybe_unused]] const auto previous = lane->jobs_.fetch_add(1, std::memory_order_acq_rel);
     assert((previous & Lane::kClosing) == 0 && "progress must join before closing its lane");
     auto *job = ::new (static_cast<void *>(operation_storage.data()))
-        State::Job(runtime, lane, task, context, weak_from_this().lock(), owner);
+        State::Job(runtime, lane, task, context, weak_from_this().lock(), std::move(owner));
     runtime->submit(*job);
 }
 
-void FlushRuntime::ProgressState::request(const std::shared_ptr<const void> &owner) noexcept
+void FlushRuntime::ProgressState::request(std::shared_ptr<const void> owner) noexcept
 {
     assert(owner);
     auto value = work.load(std::memory_order_acquire);
@@ -35,7 +35,10 @@ void FlushRuntime::ProgressState::request(const std::shared_ptr<const void> &own
     } while (!work.compare_exchange_weak(value, value + 1, std::memory_order_acq_rel));
     requested.store(true, std::memory_order_release);
     if (!active.exchange(true, std::memory_order_acq_rel)) {
-        schedule(owner);
+        // The job takes the producer's reference. A producer that returned
+        // after the job had finished would otherwise release the owner on
+        // its own thread, outside the lane's drain.
+        schedule(std::move(owner));
     }
     finish_work();
 }
@@ -115,7 +118,7 @@ FlushRuntime::Progress::Progress(std::shared_ptr<ProgressState> state) : state_(
 
 void FlushRuntime::Progress::request(std::shared_ptr<const void> owner) noexcept
 {
-    state_->request(owner);
+    state_->request(std::move(owner));
 }
 
 void FlushRuntime::Progress::drain() noexcept

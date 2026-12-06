@@ -46,8 +46,8 @@ impl FileS3ErrorCode {
             | Self::InvalidRequest
             | Self::RestartMultipart
             | Self::BadDigest
-            | Self::EntityTooSmall => StatusCode::BAD_REQUEST,
-            Self::EntityTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            | Self::EntityTooSmall
+            | Self::EntityTooLarge => StatusCode::BAD_REQUEST,
             Self::InternalError => StatusCode::INTERNAL_SERVER_ERROR,
             Self::InvalidRange => StatusCode::RANGE_NOT_SATISFIABLE,
             Self::SlowDown => StatusCode::SERVICE_UNAVAILABLE,

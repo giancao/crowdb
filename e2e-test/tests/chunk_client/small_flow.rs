@@ -22,7 +22,7 @@ use crowdb_protocol::chunkdb::rpc::{
 };
 use crowdb_protocol::common::DiskId;
 use crowdb_protocol::diskdb::rpc::Segment;
-use crowdb_protocol::frame::{parse_frame, FrameMagic, MAX_FRAME_V2_PAYLOAD_BYTES};
+use crowdb_protocol::frame::{parse_frame, MAX_FRAME_PAYLOAD_BYTES};
 
 use super::stack::TestStack as E2eStack;
 
@@ -41,6 +41,7 @@ struct FailWritesFromCall {
     inner: Arc<dyn DiskWriter>,
     calls: AtomicUsize,
     first_failed_call: usize,
+    parity_gate: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 #[async_trait]
@@ -53,20 +54,25 @@ impl DiskWriter for FailSelectedDiskWrite {
         self.inner.write(segment, unit_bytes, data).await
     }
 
-    async fn write_views_at_byte_offset(
+    async fn write_synchronized_views_until(
         &self,
         segment: &Segment,
         unit_bytes: u64,
         byte_offset: u64,
         data: Vec<Bytes>,
+        deadline: std::time::Instant,
     ) -> Result<()> {
         if self.calls.fetch_add(1, Ordering::AcqRel) + 1 == self.fail_on {
             *self.failed_disk.lock().unwrap() = segment.disk_id;
             return Err(IoError::WriteFailed("injected first replica failure".into()));
         }
         self.inner
-            .write_views_at_byte_offset(segment, unit_bytes, byte_offset, data)
+            .write_synchronized_views_until(segment, unit_bytes, byte_offset, data, deadline)
             .await
+    }
+
+    async fn fsync(&self, segment: &Segment) -> Result<()> {
+        self.inner.fsync(segment).await
     }
 
     async fn write_at_byte_offset(
@@ -95,19 +101,41 @@ impl DiskWriter for FailWritesFromCall {
         self.inner.write(segment, unit_bytes, data).await
     }
 
-    async fn write_views_at_byte_offset(
+    async fn write_synchronized_views_until(
         &self,
         segment: &Segment,
         unit_bytes: u64,
         byte_offset: u64,
         data: Vec<Bytes>,
+        deadline: std::time::Instant,
     ) -> Result<()> {
         if self.calls.fetch_add(1, Ordering::AcqRel) + 1 >= self.first_failed_call {
             return Err(IoError::WriteFailed("injected persistent disk failure".into()));
         }
         self.inner
-            .write_views_at_byte_offset(segment, unit_bytes, byte_offset, data)
+            .write_synchronized_views_until(segment, unit_bytes, byte_offset, data, deadline)
             .await
+    }
+
+    async fn write_priority_until(
+        &self,
+        segment: &Segment,
+        unit_bytes: u64,
+        byte_offset: u64,
+        data: Bytes,
+        deadline: std::time::Instant,
+    ) -> Result<()> {
+        if let Some(gate) = &self.parity_gate {
+            let _permit = gate.acquire().await;
+            return Err(IoError::WriteFailed("injected parity disk failure".into()));
+        }
+        self.inner
+            .write_priority_until(segment, unit_bytes, byte_offset, data, deadline)
+            .await
+    }
+
+    async fn fsync(&self, segment: &Segment) -> Result<()> {
+        self.inner.fsync(segment).await
     }
 
     async fn write_at_byte_offset(
@@ -138,9 +166,10 @@ fn policy() -> SmallWritePolicy {
         control_interval: Duration::from_millis(1),
         cooldown: Duration::from_millis(1),
         chunk_capacity: 2 * MIB as u64,
-        object_limit: MAX_FRAME_V2_PAYLOAD_BYTES,
+        object_limit: MAX_FRAME_PAYLOAD_BYTES,
         mirror_copies: 2,
-        ..SmallWritePolicy::new(crowdb_protocol::chunkdb::rpc::ChunkType::S3)
+        writer_lease: Duration::from_secs(20),
+        ..SmallWritePolicy::new(crowdb_protocol::chunkdb::rpc::ChunkType::S3Shared)
     }
 }
 
@@ -153,7 +182,7 @@ async fn write_object(client: &ChunkIoClient, data: Bytes) -> Location {
 async fn write_full_small_strip(client: &ChunkIoClient, value: u8) -> Vec<(Bytes, Location)> {
     let mut frames = Vec::with_capacity(FRAMES_PER_MIB_STRIP);
     for _ in 0..FRAMES_PER_MIB_STRIP {
-        let payload = Bytes::from(vec![value; MAX_FRAME_V2_PAYLOAD_BYTES]);
+        let payload = Bytes::from(vec![value; MAX_FRAME_PAYLOAD_BYTES]);
         let location = write_object(client, payload.clone()).await;
         frames.push((payload, location));
     }
@@ -235,9 +264,13 @@ async fn assert_mirror_data(stack: &E2eStack, chunk: &Chunk, location: &Location
                 u32::try_from(location.length).unwrap(),
             )
             .await;
-        let frame = parse_frame(&actual, location.chunk_id.expect("location chunk"))
-            .expect("durable RepoSmall frame");
-        assert_eq!(frame.header.magic, FrameMagic::RepoSmallV2);
+        let chunk_id = location.chunk_id.expect("location chunk");
+        let frame = parse_frame(&actual, chunk_id).expect("durable shared-chunk frame");
+        // A frame carries the type of the chunk it is written to.
+        assert_eq!(
+            frame.header.frame_type,
+            crowdb_protocol::frame::chunk_frame_type(chunk_id).unwrap()
+        );
         assert_eq!(frame.payload, expected);
     }
 }
@@ -290,3 +323,7 @@ mod background_conversion;
 mod replica_repair;
 
 mod repair_exhaustion;
+
+mod reclamation;
+
+mod interrupted_writer;

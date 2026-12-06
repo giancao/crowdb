@@ -1,8 +1,9 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
-#include "backend/chunk/chunk_stage_gc.h"
 #include "common/test_chunk_physical.h"
-#include "common/test_chunk_stage_backend.h"
+#include "common/test_page_chunk_store_stage.h"
+#include "common/test_page_member.h"
+#include "page_store/chunk/chunk_stage_gc.h"
 
 namespace crowdb::tree
 {
@@ -25,7 +26,7 @@ ChunkStageRecord retired()
             .packs               = {}};
 }
 
-TEST(ChunkPhysicalGc, LostDeleteReplyKeepsPhysicalChargeUntilDeletingNotFoundRetryAcknowledges)
+TEST(ChunkPhysicalGc, ALostRangeDeletionReplyKeepsThePhysicalChargeUntilTheRetrySeesTheChunkGone)
 {
     TestPhysicalHost host;
     auto             catalog = std::make_shared<TestStageCatalog>();
@@ -43,14 +44,31 @@ TEST(ChunkPhysicalGc, LostDeleteReplyKeepsPhysicalChargeUntilDeletingNotFoundRet
         return;
     }
     EXPECT_EQ(catalog->record->state, ChunkStageState::Deleting);
-    EXPECT_EQ(host.registry->backing_metrics()->snapshot().allocated_backing_bytes, 8192U);
+    EXPECT_EQ(host.registry->page_block_metrics()->snapshot().allocated_page_block_bytes, 8192U);
     transport.unknown_delete = false;
     result = reclaim_retired_stage(*catalog, transport, 17, 1, TestPhysicalHost::stage, host.budget, host.registry);
     ASSERT_TRUE(result.status.ok()) << result.status.to_string();
     EXPECT_TRUE(result.stage_removed);
     EXPECT_TRUE(result.deletion_acknowledged);
-    EXPECT_EQ(transport.deletions, 2U);
-    EXPECT_EQ(host.registry->backing_metrics()->snapshot().allocated_backing_bytes, 0U);
+    EXPECT_EQ(transport.range_deletions, 2U);
+    EXPECT_EQ(transport.deletions, 0U);
+    EXPECT_EQ(host.registry->page_block_metrics()->snapshot().allocated_page_block_bytes, 0U);
+}
+
+TEST(ChunkPhysicalGc, AChunkThatKeepsOtherStagesKeepsItsPhysicalCharge)
+{
+    TestPhysicalHost host;
+    auto             catalog = std::make_shared<TestStageCatalog>();
+    catalog->record          = retired();
+    TestFixedTransport transport(catalog);
+    transport.ranges_leave_chunk = true;
+    const auto result =
+        reclaim_retired_stage(*catalog, transport, 17, 1, TestPhysicalHost::stage, host.budget, host.registry);
+    ASSERT_TRUE(result.status.ok()) << result.status.to_string();
+    EXPECT_TRUE(result.stage_removed);
+    EXPECT_FALSE(result.deletion_acknowledged);
+    // The ledger entry is the chunk's, and the chunk is still there.
+    EXPECT_EQ(host.registry->page_block_metrics()->snapshot().allocated_page_block_bytes, 8192U);
 }
 
 TEST(ChunkPhysicalGc, ReusedChunkEpochCannotAuthorizeDeleteOrRemoveItsPhysicalCharge)
@@ -71,7 +89,7 @@ TEST(ChunkPhysicalGc, ReusedChunkEpochCannotAuthorizeDeleteOrRemoveItsPhysicalCh
         reclaim_retired_stage(*catalog, transport, 17, 2, TestPhysicalHost::stage, host.budget, host.registry);
     EXPECT_EQ(result.status.code(), Code::kUnavailable);
     EXPECT_EQ(transport.deletions, 0U);
-    EXPECT_EQ(host.registry->backing_metrics()->snapshot().allocated_backing_bytes, 8192U);
+    EXPECT_EQ(host.registry->page_block_metrics()->snapshot().allocated_page_block_bytes, 8192U);
 }
 
 TEST(ChunkPhysicalGc, UnknownAllocateReplyAlreadyAccountsTheExactMirrorsWhileStageRemainsReserved)
@@ -81,7 +99,7 @@ TEST(ChunkPhysicalGc, UnknownAllocateReplyAlreadyAccountsTheExactMirrorsWhileSta
     auto             transport  = std::make_shared<TestFixedTransport>(catalog);
     transport->unknown_allocate = true;
     ChunkFixedPackStore                store(17, 1, 2, catalog, transport, host.registry);
-    std::array<uint8_t, 32>            input{};
+    const auto                         input = test_page::member<64>();
     ChunkFixedPackRef                  output;
     std::shared_ptr<ChunkPhysicalPack> physical;
     const auto status = store.write(TestPhysicalHost::stage, TestPhysicalHost::chunk, PagePurpose::kBtreePage, input,
@@ -94,7 +112,7 @@ TEST(ChunkPhysicalGc, UnknownAllocateReplyAlreadyAccountsTheExactMirrorsWhileSta
     EXPECT_EQ(catalog->record->state, ChunkStageState::Reserved);
     EXPECT_EQ(transport->allocations, 1U);
     EXPECT_NE(catalog->record->capacity, 8192U);
-    EXPECT_EQ(host.registry->backing_metrics()->snapshot().allocated_backing_bytes, 8192U);
+    EXPECT_EQ(host.registry->page_block_metrics()->snapshot().allocated_page_block_bytes, 8192U);
     EXPECT_EQ(output.length, 0U);
 }
 
@@ -104,8 +122,8 @@ TEST(ChunkPhysicalGc, MissingCommandCreditRejectsBeforeExternalAllocation)
     auto                catalog   = std::make_shared<TestStageCatalog>();
     auto                transport = std::make_shared<TestFixedTransport>(catalog);
     ChunkFixedPackStore store(17, 1, 2, catalog, transport, host.registry);
-    host.budget->reject = true;
-    std::array<uint8_t, 32>            input{};
+    host.budget->reject                      = true;
+    const auto                         input = test_page::member<64>();
     ChunkFixedPackRef                  output;
     std::shared_ptr<ChunkPhysicalPack> physical;
     EXPECT_EQ(store
@@ -121,12 +139,12 @@ TEST(ChunkPhysicalGc, MissingCommandCreditRejectsBeforeExternalAllocation)
 
 TEST(ChunkPhysicalGc, AdvertisedWriteBoundPaysCanonicalOwnersAtTheHardLimit)
 {
-    TestPhysicalHost                host;
-    auto                            catalog   = std::make_shared<TestStageCatalog>();
-    auto                            transport = std::make_shared<TestFixedTransport>(catalog);
-    ChunkFixedPackStore             store(17, 1, 2, catalog, transport, host.registry);
-    const std::array<uint8_t, 4096> input{};
-    const auto                      bound = ChunkFixedPackStore::write_allocation_bound(input.size());
+    TestPhysicalHost    host;
+    auto                catalog   = std::make_shared<TestStageCatalog>();
+    auto                transport = std::make_shared<TestFixedTransport>(catalog);
+    ChunkFixedPackStore store(17, 1, 2, catalog, transport, host.registry);
+    const auto          input = test_page::member<4096>();
+    const auto          bound = ChunkFixedPackStore::write_allocation_bound(input.size());
     if (!bound) {
         FAIL() << "expected bounded admission";
         return;
@@ -140,7 +158,7 @@ TEST(ChunkPhysicalGc, AdvertisedWriteBoundPaysCanonicalOwnersAtTheHardLimit)
                                     credit, &output, &physical);
     ASSERT_TRUE(status.ok()) << status.to_string();
     EXPECT_LE(credit->claimed.load(), *bound);
-    EXPECT_EQ(host.registry->backing_stats().allocated_bytes, 8192U);
+    EXPECT_EQ(host.registry->page_block_stats().allocated_bytes, 8192U);
     ASSERT_TRUE(host.registry->deleted(TestPhysicalHost::stage, TestPhysicalHost::chunk, {}, credit).ok());
     physical.reset();
     catalog->record.reset();
@@ -155,9 +173,9 @@ TEST(ChunkPhysicalGc, RejectedStageReturnsAllPreallocatedRegistryMetadataWithout
     catalog->record               = retired();
     auto                transport = std::make_shared<TestFixedTransport>(catalog);
     ChunkFixedPackStore store(17, 1, 2, catalog, transport, host.registry);
-    auto                credit = std::make_shared<TestPhysicalBudget>();
-    credit->queue              = host.queue;
-    std::array<uint8_t, 32>            input{};
+    auto                credit               = std::make_shared<TestPhysicalBudget>();
+    credit->queue                            = host.queue;
+    const auto                         input = test_page::member<64>();
     ChunkFixedPackRef                  output;
     std::shared_ptr<ChunkPhysicalPack> physical;
     const auto status = store.write(TestPhysicalHost::stage, TestPhysicalHost::chunk, PagePurpose::kBtreePage, input,
@@ -171,7 +189,7 @@ TEST(ChunkPhysicalGc, RejectedStageReturnsAllPreallocatedRegistryMetadataWithout
     credit->reject = false;
 }
 
-TEST(ChunkPhysicalGc, DurableReclaimedReceiptEndsObservationBeforeInterruptedMetadataEraseRetries)
+TEST(ChunkPhysicalGc, AReclaimedStageIsErasedWithoutTouchingTheLedgerOfItsChunk)
 {
     TestPhysicalHost host;
     auto             pack = host.prepare();
@@ -188,6 +206,9 @@ TEST(ChunkPhysicalGc, DurableReclaimedReceiptEndsObservationBeforeInterruptedMet
     ASSERT_TRUE(result.status.ok()) << result.status.to_string();
     EXPECT_TRUE(result.stage_removed);
     EXPECT_EQ(transport.deletions, 0U);
-    EXPECT_EQ(host.registry->backing_metrics()->snapshot().allocated_backing_bytes, 0U);
+    EXPECT_EQ(transport.range_deletions, 0U);
+    // Reclaimed says the stage's range is marked deleted. Whether the chunk
+    // went with it was recorded when the range was marked.
+    EXPECT_EQ(host.registry->page_block_metrics()->snapshot().allocated_page_block_bytes, 8192U);
 }
 } // namespace crowdb::tree

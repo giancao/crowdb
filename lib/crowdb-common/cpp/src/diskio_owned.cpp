@@ -88,7 +88,8 @@ int DiskIOUring::try_submit_owned_command(int fd, const struct io_uring_sqe &com
     if (closing && tracked) {
         fd_table_[fd].registered = false;
     }
-    enqueue_owned(pipeline, entry);
+    track_submission(entry->fd);
+    queue_submission(pipeline, entry);
     return 0;
 }
 

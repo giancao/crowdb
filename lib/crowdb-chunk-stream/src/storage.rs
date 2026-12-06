@@ -5,18 +5,12 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use crowdb_protocol::chunk_stream::{ActiveChunkDescriptor, StreamName, StreamRecord};
 use crowdb_protocol::common::ChunkId;
-use crowdb_protocol::frame::{parse_frame, FrameMagic};
+use crowdb_protocol::frame::parse_frame;
 
 use crate::Result;
 
 mod unwritten;
 pub(crate) use unwritten::{padded_end, validate_write_bounds};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CursorAdvance {
-    Committed,
-    Ambiguous,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrimmedChunk {
@@ -27,7 +21,6 @@ pub struct TrimmedChunk {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DurableCursor {
     pub offset: u64,
-    pub last_advance_checksum: Option<u32>,
     pub sealed: bool,
 }
 
@@ -115,15 +108,6 @@ pub trait StreamChunkStore: Send + Sync {
         chunk_id: ChunkId,
         write: StreamMirrorWrite<'_>,
     ) -> Result<()>;
-    async fn advance_cursor(
-        &self,
-        stream_name: StreamName,
-        writer_epoch: u64,
-        chunk_id: ChunkId,
-        expected_cursor: u64,
-        new_cursor: u64,
-        checksum: u32,
-    ) -> Result<CursorAdvance>;
     async fn durable_cursor(&self, chunk_id: ChunkId, writer_epoch: u64) -> Result<DurableCursor>;
     /// Scan complete groups beyond the last checkpoint after excluding the old
     /// producer. Failed IO cannot be interpreted as an empty physical suffix.
@@ -136,6 +120,12 @@ pub trait StreamChunkStore: Send + Sync {
     /// Renews the one Active-chunk liveness task without advancing its cursor.
     async fn renew_liveness(&self, chunk_id: ChunkId, writer_epoch: u64) -> Result<()>;
     async fn seal(&self, chunk_id: ChunkId, writer_epoch: u64, cursor: u64) -> Result<()>;
+    /// Records on the chunk that it holds valid data up to `physical_end`
+    /// and leaves it open. A writer that takes a stream over does not own
+    /// the chunk the previous writer left: only a chunk's own writer seals
+    /// it, or `ChunkDB`'s task once that writer is gone. A later seal cannot
+    /// go below the recorded length.
+    async fn record_valid_length(&self, chunk_id: ChunkId, physical_end: u64) -> Result<()>;
     async fn read(&self, chunk_id: ChunkId, physical_offset: u64, length: usize) -> Result<Bytes>;
     /// Reads and validates a public stream frame before its payload is exposed.
     ///
@@ -162,7 +152,7 @@ pub trait StreamChunkStore: Send + Sync {
         let frame = self.read(chunk_id, physical_offset, length).await?;
         let parsed = parse_frame(&frame, chunk_id)
             .map_err(|error| crate::StreamError::Corruption(format!("invalid stream frame: {error}")))?;
-        if parsed.header.magic != FrameMagic::StreamV2 {
+        if !crowdb_protocol::frame::is_stream_frame_type(parsed.header.frame_type) {
             return Err(crate::StreamError::Corruption(
                 "stream extent has the wrong frame kind".into(),
             ));

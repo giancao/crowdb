@@ -91,6 +91,7 @@ fn native_routes_require_live_observer_proof_and_keep_canonical_membership() {
     apply(&group, &config, 0).unwrap();
     assert_eq!(group.status().remotes[0].endpoint, "192.0.2.3:10100");
     assert_eq!(group.remote_replica_info(), vec![(2, "192.0.2.2:10100", true)]);
+    supplied_addresses_are_used_until_verified(root, &config, &snapshot);
     snapshot.observer_boot_id = uuid::Uuid::new_v4().to_string();
     write(&root.join("member-endpoints.json"), &snapshot);
     apply(&group, &config, 0).unwrap();
@@ -98,4 +99,34 @@ fn native_routes_require_live_observer_proof_and_keep_canonical_membership() {
     std::fs::write(config.join("member-route-source.json"), "corrupt").unwrap();
     assert!(apply(&group, &config, 0).is_err());
     assert!(group.status().remotes[0].endpoint.is_empty());
+}
+
+/// An address the management API gave in this run is used before the monitor
+/// has verified one, taken over by the verified one, and from then on fenced
+/// like the address of a restored member.
+fn supplied_addresses_are_used_until_verified(root: &Path, config: &Path, snapshot: &MemberEndpoints) {
+    let mut fresh = PxGroup::new(0, PxLocalReplica::new(1, PxLocalReplicaRole::Follower));
+    fresh.set_remote_replicas(vec![
+        PxRemoteReplica::new(2, "192.0.2.2:10100".into()).with_supplied_endpoint(),
+        PxRemoteReplica::new(9, "192.0.2.9:10100".into()).with_supplied_endpoint(),
+    ]);
+    std::fs::remove_file(root.join("member-endpoints.json")).unwrap();
+    apply(&fresh, config, 0).unwrap();
+    assert_eq!(fresh.supplied_remote_ids(), [2, 9]);
+    assert_eq!(fresh.status().remotes[0].endpoint, "192.0.2.2:10100");
+    assert_eq!(fresh.status().remotes[1].endpoint, "192.0.2.9:10100");
+    write(&root.join("member-endpoints.json"), snapshot);
+    apply(&fresh, config, 0).unwrap();
+    assert_eq!(fresh.supplied_remote_ids(), [9]);
+    assert_eq!(fresh.status().remotes[0].endpoint, "192.0.2.3:10100");
+    assert_eq!(
+        fresh.status().remotes[1].endpoint,
+        "192.0.2.9:10100",
+        "a member the monitor does not know yet keeps the address it was given"
+    );
+    std::fs::remove_file(root.join("member-endpoints.json")).unwrap();
+    apply(&fresh, config, 0).unwrap();
+    assert!(fresh.status().remotes[0].endpoint.is_empty());
+    assert_eq!(fresh.status().remotes[1].endpoint, "192.0.2.9:10100");
+    write(&root.join("member-endpoints.json"), snapshot);
 }

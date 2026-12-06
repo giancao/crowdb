@@ -31,7 +31,6 @@ fn canonical_config_preserves_engine_and_runtime_defaults() {
         config.tree_runtime.binding_options().backend_queue_limit,
         defaults.tree_runtime.binding_options().backend_queue_limit
     );
-    assert!(config.wal_early_ack);
     assert!(config.async_engine_apply);
 }
 
@@ -100,6 +99,5 @@ fn partial_tables_keep_omitted_defaults() {
     assert_eq!(config.paxos.max_inflight_proposals, 32);
     assert_eq!(config.election.snapshot_time_threshold_ms, 600_000);
     assert_eq!(config.wal.wal_segment_size, 64 * 1024 * 1024);
-    assert!(config.wal_early_ack);
     assert!(config.async_engine_apply);
 }

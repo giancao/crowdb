@@ -31,9 +31,7 @@ pub(crate) enum AcceptAttempt {
     },
 }
 
-/// Tagged reply from the accept-phase fan-out. The R16b local path produces
-/// an infallible `PxAcceptReply` (wrapped in `Ok` to normalize); R16a local
-/// and all remotes produce `Result<PxAcceptReply, PxReplicaError>`.
+/// Tagged reply from the accept-phase fan-out.
 enum TaggedAcceptReply {
     Local(Result<PxAcceptReply, PxReplicaError>),
     Remote {
@@ -74,168 +72,84 @@ impl PxGroup {
             let entry_owned = entry.clone();
             let slot = entry.slot;
 
-            if self.config.wal_early_ack && self.cached_quorum > 1 {
-                // R16b: split path — CAS only, persist deferred.
-                let mut futs = build_accept_remote_futs(&group, &entry_owned, group_id, membership_epoch);
-                // Local CAS (infallible → wrapped in Ok to normalize).
-                {
-                    let group = group.clone();
-                    let entry = entry_owned.clone();
-                    futs.push(Box::pin(async move {
-                        let r = group.local_replica.on_accept_inner(&entry).await;
-                        TaggedAcceptReply::Local(Ok(r))
-                    }));
-                }
-                let mut local_accepted = false;
-                while let Some(tagged) = futs.next().await {
-                    match tagged {
-                        TaggedAcceptReply::Local(Ok(reply)) => {
-                            local_accepted = matches!(reply, PxAcceptReply::Accepted { .. });
-                            fold.fold_accept_local(replica.voting(), &reply);
-                        }
-                        TaggedAcceptReply::Local(Err(_)) => {
-                            unreachable!("on_accept_inner is infallible")
-                        }
-                        TaggedAcceptReply::Remote {
-                            voting,
-                            remote_id,
-                            endpoint,
-                            reply,
-                            ..
-                        } => {
-                            let ctx = RemoteFoldCtx {
-                                group_id,
-                                slot,
-                                remote_id,
-                                proposer_epoch: membership_epoch,
-                                phase: "accept",
-                            };
-                            match reply {
-                                Ok(reply) => fold.fold_accept_remote(voting, &ctx, &reply),
-                                Err(error) => {
-                                    error!(
-                                        slot, peer = remote_id, endpoint = %endpoint,
-                                        error = %error, "accept rpc failed"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    // R16b short-circuit: local CAS + quorum.
-                    if local_accepted && fold.accepted >= quorum {
-                        let cancel = group.tenure_cancel.clone();
-                        let group_drain = group.clone();
-                        tokio::spawn(
-                            async move {
-                                loop {
-                                    tokio::select! {
-                                        biased;
-                                        () = cancel.cancelled() => return,
-                                        tagged = futs.next() => match tagged {
-                                            Some(tagged) => accept_drain_side_effect(&group_drain, slot, tagged),
-                                            None => return,
-                                        },
-                                    }
-                                }
-                            }
-                            .instrument(tracing::Span::current()),
-                        );
-                        if let Some(h) = self.write_handles.get() {
-                            h.accept_quorum_rpc.observe(
-                                quorum_rpc_start
-                                    .elapsed()
-                                    .as_nanos()
-                                    .try_into()
-                                    .unwrap_or(u64::MAX),
+            // Local accept: CAS and WAL persist.
+            let mut futs = build_accept_remote_futs(&group, &entry_owned, group_id, membership_epoch);
+            {
+                let group = group.clone();
+                let entry = entry_owned.clone();
+                futs.push(Box::pin(async move {
+                    let r =
+                        <PxLocalReplica as ReplicaHandler>::on_accept(&group.local_replica, &entry, group_id)
+                            .await;
+                    TaggedAcceptReply::Local(r)
+                }));
+            }
+            while let Some(tagged) = futs.next().await {
+                match tagged {
+                    TaggedAcceptReply::Local(result) => match result {
+                        Ok(reply) => fold.fold_accept_local(replica.voting(), &reply),
+                        Err(error) => {
+                            error!(
+                                group_id, slot, peer = replica.id,
+                                error = %error, "local accept handler failed"
                             );
+                            fold.local_folded = true;
                         }
-                        replica.enqueue_accept_persist(entry);
-                        return AcceptAttempt::Chosen;
-                    }
-                }
-            } else {
-                // R16a: default path — local on_accept (CAS + WAL persist).
-                let mut futs = build_accept_remote_futs(&group, &entry_owned, group_id, membership_epoch);
-                {
-                    let group = group.clone();
-                    let entry = entry_owned.clone();
-                    futs.push(Box::pin(async move {
-                        let r = <PxLocalReplica as ReplicaHandler>::on_accept(
-                            &group.local_replica,
-                            &entry,
+                    },
+                    TaggedAcceptReply::Remote {
+                        voting,
+                        remote_id,
+                        endpoint,
+                        reply,
+                        ..
+                    } => {
+                        let ctx = RemoteFoldCtx {
                             group_id,
-                        )
-                        .await;
-                        TaggedAcceptReply::Local(r)
-                    }));
-                }
-                while let Some(tagged) = futs.next().await {
-                    match tagged {
-                        TaggedAcceptReply::Local(result) => match result {
-                            Ok(reply) => fold.fold_accept_local(replica.voting(), &reply),
+                            slot,
+                            remote_id,
+                            proposer_epoch: membership_epoch,
+                            phase: "accept",
+                        };
+                        match reply {
+                            Ok(reply) => fold.fold_accept_remote(voting, &ctx, &reply),
                             Err(error) => {
                                 error!(
-                                    group_id, slot, peer = replica.id,
-                                    error = %error, "local accept handler failed"
+                                    slot, peer = remote_id, endpoint = %endpoint,
+                                    error = %error, "accept rpc failed"
                                 );
-                                fold.local_folded = true;
-                            }
-                        },
-                        TaggedAcceptReply::Remote {
-                            voting,
-                            remote_id,
-                            endpoint,
-                            reply,
-                            ..
-                        } => {
-                            let ctx = RemoteFoldCtx {
-                                group_id,
-                                slot,
-                                remote_id,
-                                proposer_epoch: membership_epoch,
-                                phase: "accept",
-                            };
-                            match reply {
-                                Ok(reply) => fold.fold_accept_remote(voting, &ctx, &reply),
-                                Err(error) => {
-                                    error!(
-                                        slot, peer = remote_id, endpoint = %endpoint,
-                                        error = %error, "accept rpc failed"
-                                    );
-                                }
                             }
                         }
                     }
-                    // R16a short-circuit: quorum + local folded (W6).
-                    if fold.accepted >= quorum && fold.local_folded {
-                        let cancel = group.tenure_cancel.clone();
-                        let group_drain = group.clone();
-                        tokio::spawn(
-                            async move {
-                                loop {
-                                    tokio::select! {
-                                        biased;
-                                        () = cancel.cancelled() => return,
-                                        tagged = futs.next() => match tagged {
-                                            Some(tagged) => accept_drain_side_effect(&group_drain, slot, tagged),
-                                            None => return,
-                                        },
-                                    }
+                }
+                // Short-circuit: quorum + local folded (W6).
+                if fold.accepted >= quorum && fold.local_folded {
+                    let cancel = group.tenure_cancel.clone();
+                    let group_drain = group.clone();
+                    tokio::spawn(
+                        async move {
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    () = cancel.cancelled() => return,
+                                    tagged = futs.next() => match tagged {
+                                        Some(tagged) => accept_drain_side_effect(&group_drain, slot, tagged),
+                                        None => return,
+                                    },
                                 }
                             }
-                            .instrument(tracing::Span::current()),
+                        }
+                        .instrument(tracing::Span::current()),
+                    );
+                    if let Some(h) = self.write_handles.get() {
+                        h.accept_quorum_rpc.observe(
+                            quorum_rpc_start
+                                .elapsed()
+                                .as_nanos()
+                                .try_into()
+                                .unwrap_or(u64::MAX),
                         );
-                        if let Some(h) = self.write_handles.get() {
-                            h.accept_quorum_rpc.observe(
-                                quorum_rpc_start
-                                    .elapsed()
-                                    .as_nanos()
-                                    .try_into()
-                                    .unwrap_or(u64::MAX),
-                            );
-                        }
-                        break;
                     }
+                    break;
                 }
             }
         } else {
@@ -252,85 +166,45 @@ impl PxGroup {
                 })
                 .collect();
 
-            if self.config.wal_early_ack && self.cached_quorum > 1 {
-                let (local_result, accept_results) =
-                    tokio::join!(replica.on_accept_inner(entry), join_all(accept_futs),);
+            let (local_result, accept_results) = tokio::join!(
+                <PxLocalReplica as ReplicaHandler>::on_accept(replica, entry, group_id),
+                join_all(accept_futs),
+            );
 
-                let local_accepted = matches!(&local_result, PxAcceptReply::Accepted { .. });
-                fold.fold_accept_local(replica.voting(), &local_result);
-
-                for (remote, result) in self
-                    .remote_replicas
-                    .iter()
-                    .filter(|r| matches!(r, RemoteReplicaKind::Real(_)))
-                    .zip(accept_results)
-                {
-                    let RemoteReplicaKind::Real(remote) = remote else {
-                        continue;
-                    };
-                    let ctx = RemoteFoldCtx {
-                        group_id,
-                        slot: entry.slot,
-                        remote_id: remote.node_id,
-                        proposer_epoch: self.membership_epoch(),
-                        phase: "accept",
-                    };
-                    match result {
-                        Ok(reply) => fold.fold_accept_remote(remote.voting, &ctx, &reply),
-                        Err(error) => {
-                            error!(
-                                slot = entry.slot, peer = remote.node_id,
-                                endpoint = remote.endpoint, error = %error, "accept rpc failed"
-                            );
-                        }
-                    }
+            match local_result {
+                Ok(reply) => fold.fold_accept_local(replica.voting(), &reply),
+                Err(error) => {
+                    error!(
+                        group_id, slot = entry.slot, peer = replica.id,
+                        error = %error, "local accept handler failed"
+                    );
+                    fold.local_folded = true;
                 }
+            }
 
-                if local_accepted && fold.accepted >= quorum {
-                    replica.enqueue_accept_persist(entry);
-                    return AcceptAttempt::Chosen;
-                }
-            } else {
-                let (local_result, accept_results) = tokio::join!(
-                    <PxLocalReplica as ReplicaHandler>::on_accept(replica, entry, group_id),
-                    join_all(accept_futs),
-                );
-
-                match local_result {
-                    Ok(reply) => fold.fold_accept_local(replica.voting(), &reply),
+            for (remote, result) in self
+                .remote_replicas
+                .iter()
+                .filter(|r| matches!(r, RemoteReplicaKind::Real(_)))
+                .zip(accept_results)
+            {
+                let RemoteReplicaKind::Real(remote) = remote else {
+                    continue;
+                };
+                let ctx = RemoteFoldCtx {
+                    group_id,
+                    slot: entry.slot,
+                    remote_id: remote.node_id,
+                    proposer_epoch: self.membership_epoch(),
+                    phase: "accept",
+                };
+                match result {
+                    Ok(reply) => fold.fold_accept_remote(remote.voting, &ctx, &reply),
                     Err(error) => {
                         error!(
-                            group_id, slot = entry.slot, peer = replica.id,
-                            error = %error, "local accept handler failed"
+                            slot = entry.slot, peer = remote.node_id,
+                            endpoint = remote.endpoint, error = %error, "accept rpc failed"
                         );
-                        fold.local_folded = true;
-                    }
-                }
-
-                for (remote, result) in self
-                    .remote_replicas
-                    .iter()
-                    .filter(|r| matches!(r, RemoteReplicaKind::Real(_)))
-                    .zip(accept_results)
-                {
-                    let RemoteReplicaKind::Real(remote) = remote else {
-                        continue;
-                    };
-                    let ctx = RemoteFoldCtx {
-                        group_id,
-                        slot: entry.slot,
-                        remote_id: remote.node_id,
-                        proposer_epoch: self.membership_epoch(),
-                        phase: "accept",
-                    };
-                    match result {
-                        Ok(reply) => fold.fold_accept_remote(remote.voting, &ctx, &reply),
-                        Err(error) => {
-                            error!(
-                                slot = entry.slot, peer = remote.node_id,
-                                endpoint = remote.endpoint, error = %error, "accept rpc failed"
-                            );
-                        }
                     }
                 }
             }
@@ -341,6 +215,7 @@ impl PxGroup {
             highest_rejected_round,
             highest_seen_term,
             epoch_mismatch,
+            decided,
             adopted: _,
             local_folded: _,
         } = fold;
@@ -354,6 +229,12 @@ impl PxGroup {
                 error: PxPaxosError::TermStale {
                     current_term: new_term,
                 },
+            };
+        }
+
+        if decided {
+            return AcceptAttempt::Fail {
+                error: PxPaxosError::SlotDecided { slot: entry.slot },
             };
         }
 
@@ -394,33 +275,18 @@ fn accept_drain_side_effect(group: &Arc<PxGroup>, slot: u64, tagged: TaggedAccep
         TaggedAcceptReply::Local(_) => return,
         TaggedAcceptReply::Remote { remote_id, reply, .. } => (remote_id, reply),
     };
-    match reply {
-        Ok(PxAcceptReply::TermStale { new_term, .. }) => {
-            warn!(
-                group_id,
-                slot, remote_id, new_term, "late accept TermStale in drain; stepping down"
-            );
-            group.local_replica.become_follower(new_term);
-        }
-        Ok(PxAcceptReply::EpochMismatch { responder_epoch }) => {
-            let adopted = group.adopt_membership_epoch(responder_epoch);
-            warn!(
-                group_id,
-                slot,
-                remote_id,
-                responder_epoch,
-                adopted_epoch = adopted,
-                "late accept EpochMismatch in drain; adopted responder epoch"
-            );
-        }
-        _ => {}
+    if let Ok(PxAcceptReply::TermStale { new_term, .. }) = reply {
+        warn!(
+            group_id,
+            slot, remote_id, new_term, "late accept TermStale in drain; stepping down"
+        );
+        group.local_replica.become_follower(new_term);
     }
 }
 
 /// Build the `FuturesUnordered` of remote accept RPC futures for the E1
 /// short-circuit path. Each future captures `Arc<PxGroup>` (so it is
-/// `'static`) and resolves to a `TaggedAcceptReply::Remote`. Shared by the
-/// R16b and R16a accept paths (only the local future differs).
+/// `'static`) and resolves to a `TaggedAcceptReply::Remote`.
 fn build_accept_remote_futs(
     group: &Arc<PxGroup>,
     entry: &PxLogEntry,

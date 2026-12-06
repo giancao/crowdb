@@ -66,7 +66,7 @@ class S3ClientTestCase(unittest.TestCase):
 
     def signed_http(
         self, method, path, body=b"", headers=None, corrupt_signature=False, slow_chunk_size=0,
-        truncate_after=None,
+        truncate_after=None, outer_chunked=False, encode_signed_body=None,
     ):
         parsed = urlsplit(self.endpoint)
         self.assertEqual(parsed.scheme, "http")
@@ -84,7 +84,10 @@ class S3ClientTestCase(unittest.TestCase):
             os.environ.get("CROWDB_S3_E2E_SECRET_KEY", "test-secret"),
         )
         signer = SigV4Auth if signed_headers["x-amz-content-sha256"].startswith("STREAMING-") else S3SigV4Auth
-        signer(credentials, "s3", os.environ.get("CROWDB_S3_E2E_REGION", "us-east-1")).add_auth(request)
+        auth = signer(credentials, "s3", os.environ.get("CROWDB_S3_E2E_REGION", "us-east-1"))
+        auth.add_auth(request)
+        if encode_signed_body is not None:
+            body = encode_signed_body(auth, request, body)
         if corrupt_signature:
             authorization = request.headers["Authorization"]
             request.headers["Authorization"] = authorization[:-1] + (
@@ -100,7 +103,10 @@ class S3ClientTestCase(unittest.TestCase):
                 connection.send(body[:truncate_after])
                 connection.sock.shutdown(SHUT_WR)
                 return None
-            if slow_chunk_size:
+            if outer_chunked:
+                response = request_response(connection, method, path, iter([body]),
+                                            dict(request.headers.items()), encode_chunked=True)
+            elif slow_chunk_size:
                 connection.putrequest(method, path, skip_host=True)
                 for name, value in request.headers.items():
                     connection.putheader(name, value)

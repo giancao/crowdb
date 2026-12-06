@@ -25,7 +25,7 @@ Status publish(PublicationCoordinator &publisher, PublicationTransaction transac
     return status;
 }
 
-std::shared_ptr<PublishedPage> seed(PublicationCoordinator &publisher, size_t count)
+std::shared_ptr<PageEntry> seed(PublicationCoordinator &publisher, size_t count)
 {
     OverlayBuilder builder({});
     for (size_t i = 0; i < count; ++i) {
@@ -37,7 +37,7 @@ std::shared_ptr<PublishedPage> seed(PublicationCoordinator &publisher, size_t co
     EXPECT_TRUE(builder.finish(1, &run).ok());
     auto logical = std::make_shared<PageState>();
     logical->overlays.push_back(run);
-    auto page                     = std::make_shared<PublishedPage>();
+    auto page                     = std::make_shared<PageEntry>();
     page->leaf                    = logical;
     page->metrics.dirty           = true;
     page->metrics.overlay_entries = count;
@@ -87,9 +87,22 @@ TEST(MaintenanceSplitStep, OversizedLeafMakesBoundedProgressWithSharedPayloadsAn
     EXPECT_EQ(after->stats.page_size_unknown_pages, 0U);
     EXPECT_EQ(after->stats.kv_unknown_pages, 0U);
     EXPECT_EQ(after->stats.kv_known_count, 80U);
-    size_t   seen = 0;
-    uint64_t pid  = 0;
-    while (pid != kInvalidPageId) {
+    size_t                seen = 0;
+    std::vector<uint64_t> leaves;
+    std::vector<uint64_t> pending{after->root_page_id};
+    while (!pending.empty()) {
+        const auto pid = pending.back();
+        pending.pop_back();
+        const auto page = after->mapping.get(pid);
+        ASSERT_TRUE(page);
+        if (page->leaf) {
+            leaves.push_back(pid);
+            continue;
+        }
+        ASSERT_TRUE(page->inner);
+        pending.insert(pending.end(), page->inner->children.rbegin(), page->inner->children.rend());
+    }
+    for (const auto pid : leaves) {
         const auto page = after->mapping.get(pid);
         ASSERT_TRUE(page && page->leaf);
         EXPECT_LE(page->metrics.page_size_bytes, options.pages.primary_page_bytes);
@@ -100,7 +113,6 @@ TEST(MaintenanceSplitStep, OversizedLeafMakesBoundedProgressWithSharedPayloadsAn
             EXPECT_EQ(cursor.cell().owner, original->leaf->lookup(key).cell.owner);
             cursor.next();
         }
-        pid = page->leaf->right_sibling;
     }
     EXPECT_EQ(seen, 80U);
     EXPECT_EQ(before->mapping.get(0), original);
@@ -120,13 +132,13 @@ TEST(MaintenanceSplitStep, ColdInputRequestsLoadAndTinyTransactionBudgetLeavesRo
     EXPECT_FALSE(denied.changed());
     EXPECT_EQ(publisher.capture(), before);
 
-    auto old        = before->mapping.get(0);
-    auto logical    = std::make_shared<PageState>(*old->leaf);
-    auto backing    = std::make_shared<BackingRef>();
-    backing->length = 4096;
-    backing->owner  = std::make_shared<int>(1);
-    logical->bases.push_back({.identity = 1, .backing = backing});
-    auto proxy  = std::make_shared<PublishedPage>(*old);
+    auto old           = before->mapping.get(0);
+    auto logical       = std::make_shared<PageState>(*old->leaf);
+    auto page_block    = std::make_shared<PageBlockRef>();
+    page_block->length = 4096;
+    page_block->owner  = std::make_shared<int>(1);
+    logical->bases.push_back({.identity = 1, .page_block = page_block});
+    auto proxy  = std::make_shared<PageEntry>(*old);
     proxy->leaf = logical;
     ASSERT_TRUE(
         publish(publisher, {.record = record(2), .pages = {{.page_id = 0, .expected = old, .replacement = proxy}}})

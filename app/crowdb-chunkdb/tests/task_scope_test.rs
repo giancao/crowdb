@@ -7,17 +7,17 @@ use crowdb_chunkdb::range_guard::{OwnedRange, RangeGuard};
 use crowdb_chunkdb::routing::{BindingCache, BindingTable};
 use crowdb_chunkdb::task::{TaskManager, TaskStore, TaskStoreError};
 use crowdb_protocol::chunk_domain::ChunkDomain;
-use crowdb_protocol::chunk_slot::{ChunkSlot, ChunkSlotBootstrap, ChunkStorageGroup};
+use crowdb_protocol::chunk_hash_slot::{ChunkHashSlot, ChunkHashSlotBootstrap, ChunkStorageGroup};
 use crowdb_protocol::chunk_task::{ChunkTaskState, TASK_KIND_FINALIZE_CHUNK};
 use crowdb_protocol::common::ChunkId;
 use crowdb_protocol::ReadyChunkTaskKey;
 
-#[path = "common/slot_groups.rs"]
-mod slot_groups;
-use slot_groups::{finalize, TestGroups};
+#[path = "common/hash_slot_groups.rs"]
+mod hash_slot_groups;
+use hash_slot_groups::{finalize, TestGroups};
 
 fn routes() -> BindingCache {
-    let layout = ChunkSlotBootstrap {
+    let layout = ChunkHashSlotBootstrap {
         service_instances: vec![1],
         storage_groups: (1..=3)
             .map(|group_id| ChunkStorageGroup {
@@ -49,8 +49,53 @@ fn chunk(purpose: u8, owned: bool) -> ChunkId {
             high: u64::from(purpose) << 56,
             low,
         })
-        .find(|id| (ChunkSlot::for_chunk(id).value() < 512) == owned)
+        .find(|id| (ChunkHashSlot::for_chunk(id).value() < 512) == owned)
         .unwrap()
+}
+
+#[tokio::test]
+async fn finalize_renewal_respects_the_stored_deadline_after_restart() {
+    use crowdb_protocol::timing::{DEFAULT_SELF_FENCE_MARGIN_MS, MAX_WRITE_CLOCK_SKEW_MS};
+
+    let test = TestGroups::start().await;
+    let id = chunk(5, true);
+    let mut task = finalize(id);
+    task.eligible_at_ms = task.updated_at_ms + 20_000;
+    let original = TaskStore::new(Arc::clone(&test.kv), routes());
+    original.write_transition(None, &task).await.unwrap();
+    let restarted = TaskStore::new(Arc::clone(&test.kv), routes());
+    let early = restarted
+        .renew_finalize_chunk(&id, task.source_revision, task.updated_at_ms + 15_999, 20_000)
+        .await
+        .unwrap();
+    assert_eq!(early, task);
+    let margin = MAX_WRITE_CLOCK_SKEW_MS + DEFAULT_SELF_FENCE_MARGIN_MS;
+    let renewed_at = task.eligible_at_ms - margin - 1;
+    let renewed = restarted
+        .renew_finalize_chunk(&id, task.source_revision, renewed_at, 20_000)
+        .await
+        .unwrap();
+    assert_eq!(renewed.revision, task.revision + 1);
+    assert_eq!(renewed.eligible_at_ms, renewed_at + 20_000);
+    for now in [renewed.eligible_at_ms - margin, renewed.eligible_at_ms + 1] {
+        assert!(matches!(
+            restarted
+                .renew_finalize_chunk(&id, task.source_revision, now, 20_000)
+                .await,
+            Err(TaskStoreError::Conflict)
+        ));
+    }
+    let deadline = renewed.eligible_at_ms;
+    assert_eq!(restarted.get(&id, task.kind, &id).await.unwrap(), Some(renewed));
+    assert!(restarted
+        .scan_finalize_due(deadline - 1, 2)
+        .await
+        .unwrap()
+        .is_empty());
+    let due = restarted.scan_finalize_due(deadline, 2).await.unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].task_id, id);
+    assert_eq!(due[0].eligible_at_ms, deadline);
 }
 
 #[tokio::test]
@@ -64,7 +109,7 @@ async fn scope_precedes_limit_and_delayed_work_does_not_hide_due_tasks() {
     let user = TaskStore::new(Arc::clone(&test.kv), bindings).with_scope(authority, ChunkDomain::UserData);
     let owned = chunk(5, true);
     // Fill more than one scan page with future high-priority work in the
-    // same slot, followed by one eligible lower-priority task.
+    // same hash slot, followed by one eligible lower-priority task.
     for low in 1..=300 {
         let mut task = finalize(owned);
         task.task_id = ChunkId { high: 9, low };
@@ -88,7 +133,7 @@ async fn scope_precedes_limit_and_delayed_work_does_not_hide_due_tasks() {
 }
 
 #[tokio::test]
-async fn domain_and_slot_authority_fence_claims_and_publication() {
+async fn domain_and_hash_slot_authority_fence_claims_and_publication() {
     let test = TestGroups::start().await;
     let store =
         Arc::new(TaskStore::new(Arc::clone(&test.kv), routes()).with_scope(guard(), ChunkDomain::System));

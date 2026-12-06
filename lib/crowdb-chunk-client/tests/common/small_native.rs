@@ -41,46 +41,20 @@ async fn same_hash_admission_probes_other_pipelines_before_waiting() {
 }
 
 #[tokio::test]
-async fn half_group_refill_appends_and_does_not_block_existing_strips() {
-    let gate = Arc::new(tokio::sync::Notify::new());
-    let allocator = Arc::new(MockAllocator {
-        refill_gate: Some(gate.clone()),
-        ..MockAllocator::default()
-    });
-    let disk = Arc::new(RecordingDiskWriter::default());
+async fn ordinary_batches_extend_the_visible_layout_only_when_needed() {
     let mut configured = policy();
-    configured.small_strip_prefetch_count = 32;
-    configured.chunk_capacity = 256 * 1024 * 1024;
-    let client = ChunkIoClient::from_parts_with_small_policy(allocator.clone(), disk, configured).unwrap();
-    let writing_client = client.clone();
-    let writes = tokio::spawn(async move {
-        for _ in 0..18 * 16 {
-            let mut writer = writing_client
-                .prepare_shared_object_write_for_key(MAX_SMALL, b"aligned")
-                .await
-                .unwrap();
-            writer.on_data(Bytes::from(vec![0x5a; MAX_SMALL])).await.unwrap();
-            writer.on_finish().await.unwrap();
-        }
-    });
-    tokio::time::timeout(Duration::from_secs(10), allocator.refill_entered.notified())
-        .await
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), writes)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(allocator.reserve_calls.load(Ordering::Relaxed), 2);
-    gate.notify_one();
+    configured.small_strip_prefetch_count = 4;
+    let (client, allocator, _) = client(configured);
+    for index in 0..33 {
+        let mut writer = client.prepare_small_write(MAX_SMALL).await.unwrap();
+        writer.on_data(Bytes::from(vec![1; MAX_SMALL])).await.unwrap();
+        let location = writer.finish_durable().await.unwrap().remove(0);
+        assert_eq!(location.offset, index * 65536);
+        assert_eq!(allocator.snapshot().1, usize::from(index >= 16));
+        assert_eq!(allocator.snapshot().2, 0);
+    }
+    assert_eq!(allocator.reserve_calls.load(Ordering::Relaxed), 0);
     client.shutdown_small_writes().await.unwrap();
-    let state = allocator.state.lock().unwrap();
-    let mut groups: Vec<_> = state.reservations.values().collect();
-    groups.sort_by_key(|group| group.strips[0].chunk_offset);
-    assert_eq!(groups.len(), 2);
-    assert_eq!(groups[0].strips.len(), 32);
-    assert_eq!(groups[1].strips.len(), 32);
-    let a_end = groups[0].strips.last().unwrap().chunk_offset + groups[0].strips.last().unwrap().capacity;
-    assert_eq!(groups[1].strips[0].chunk_offset, a_end);
 }
 
 #[tokio::test]
@@ -112,60 +86,23 @@ async fn waiting_shared_admission_terminates_when_the_pool_closes() {
 }
 
 #[tokio::test]
-async fn a_mismatched_prefetch_offset_cannot_publish_overlapping_objects() {
-    let gate = Arc::new(tokio::sync::Notify::new());
+async fn an_overlapping_append_layout_is_rejected_before_disk_io() {
     let allocator = Arc::new(MockAllocator {
         mismatched_refill_response: true,
-        refill_gate: Some(gate.clone()),
-        ..MockAllocator::default()
+        ..Default::default()
     });
     let disk = Arc::new(RecordingDiskWriter::default());
     let client =
         ChunkIoClient::from_parts_with_small_policy(allocator.clone(), disk.clone(), policy()).unwrap();
-    let mut original_chunk_id = None;
-    for _ in 0..5 * 16 {
-        let mut writer = client
-            .prepare_shared_object_write_for_key(MAX_SMALL, b"aligned")
-            .await
-            .unwrap();
-        writer.on_data(Bytes::from(vec![0x5a; MAX_SMALL])).await.unwrap();
-        original_chunk_id = writer.on_finish().await.unwrap()[0].chunk_id;
+    for _ in 0..16 {
+        let mut writer = client.prepare_small_write(MAX_SMALL).await.unwrap();
+        writer.on_data(Bytes::from(vec![1; MAX_SMALL])).await.unwrap();
+        writer.finish_durable().await.unwrap();
     }
-    tokio::time::timeout(Duration::from_secs(1), allocator.refill_entered.notified())
-        .await
-        .unwrap();
-    assert_eq!(allocator.reserve_calls.load(Ordering::Relaxed), 2);
-    gate.notify_one();
-    let mut writer = client
-        .prepare_shared_object_write_for_key(MAX_SMALL, b"next")
-        .await
-        .unwrap();
-    writer.on_data(Bytes::from(vec![0x7b; MAX_SMALL])).await.unwrap();
-    let result = writer.on_finish().await;
-    assert!(
-        matches!(result, Err(IoError::WriteFailed(message)) if message.contains("prefetch append offset mismatch"))
-    );
-    assert_eq!(client.small_write_metrics().completed, 5 * 16);
-    assert_eq!(client.small_write_metrics().failed, 1);
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while client.small_write_metrics().pipeline_replacements == 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("failed prefetch pipeline should be replaced");
-    let mut recovered = client
-        .prepare_shared_object_write_for_key(MAX_SMALL, b"recovered")
-        .await
-        .unwrap();
-    recovered
-        .on_data(Bytes::from(vec![0x9c; MAX_SMALL]))
-        .await
-        .unwrap();
-    let locations = recovered.on_finish().await.unwrap();
-    assert_ne!(locations[0].chunk_id, original_chunk_id);
-    assert_eq!(locations[0].offset, 0);
-    assert_eq!(client.small_write_metrics().completed, 5 * 16 + 1);
-    assert_eq!(allocator.reserve_calls.load(Ordering::Relaxed), 3);
-    client.shutdown_small_writes().await.unwrap();
+    let completed_calls = disk.calls();
+    let mut writer = client.prepare_small_write(MAX_SMALL).await.unwrap();
+    writer.on_data(Bytes::from(vec![2; MAX_SMALL])).await.unwrap();
+    assert!(writer.finish_durable().await.is_err());
+    assert_eq!(disk.calls(), completed_calls);
+    let _ = client.shutdown_small_writes().await;
 }

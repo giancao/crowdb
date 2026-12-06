@@ -47,7 +47,30 @@ async fn finalized_empty_tail_recovers_without_reviving_the_deleted_chunk() {
     assert!(recovered.extents.is_empty());
     cold.seal(active.chunk_id, 10, 0).await.unwrap();
     assert_eq!(*allocator.chunk.lock().unwrap(), Some(deleted.clone()));
-    for field in 0..11 {
+    // The blocks of the retired strips stay allocated until their reuse time.
+    // The tombstone carries their cleanup intent until then and is the same
+    // proof of an empty tail.
+    let mut waiting = deleted.clone();
+    waiting
+        .cleanup_intents
+        .push(crowdb_protocol::chunkdb::rpc::StripCleanupIntent {
+            operation_id: None,
+            retired_segments: allocated
+                .strips
+                .iter()
+                .flat_map(|strip| match &strip.strip {
+                    Some(Strip::MirrorStrip(mirror)) => mirror.segments.clone(),
+                    _ => Vec::new(),
+                })
+                .collect(),
+            not_before_ms: u64::MAX,
+        });
+    *allocator.chunk.lock().unwrap() = Some(waiting.clone());
+    let recovered = cold.recover_tail(name, 10, &active).await.unwrap();
+    assert_eq!((recovered.physical_end, recovered.logical_end), (0, 42));
+    cold.seal(active.chunk_id, 10, 0).await.unwrap();
+    assert_eq!(*allocator.chunk.lock().unwrap(), Some(waiting));
+    for field in 0..10 {
         let mut invalid = deleted.clone();
         let mut descriptor = active.clone();
         match field {
@@ -58,11 +81,8 @@ async fn finalized_empty_tail_recovers_without_reviving_the_deleted_chunk() {
             4 => descriptor.physical_start = 1,
             5 => descriptor.acknowledged_cursor = 1,
             6 => invalid.writer_epoch = 0,
-            7 => invalid.chunk_type = crowdb_protocol::chunkdb::rpc::ChunkType::S3 as i32,
-            8 => invalid
-                .cleanup_intents
-                .push(crowdb_protocol::chunkdb::rpc::StripCleanupIntent::default()),
-            9 => invalid.strips.clone_from(&allocated.strips),
+            7 => invalid.chunk_type = crowdb_protocol::chunkdb::rpc::ChunkType::S3Dedicated as i32,
+            8 => invalid.strips.clone_from(&allocated.strips),
             _ => invalid.state = ChunkState::Active as i32,
         }
         *allocator.chunk.lock().unwrap() = Some(invalid);

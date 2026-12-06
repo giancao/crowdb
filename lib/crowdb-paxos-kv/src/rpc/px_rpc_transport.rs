@@ -7,6 +7,7 @@
 //! awaits `CallFuture`, and parses flatbuffer responses via the
 //! zero-copy `Ref` wrappers.
 
+mod dial;
 mod heartbeat;
 mod peer;
 
@@ -17,18 +18,19 @@ use flatbuffers::FlatBufferBuilder;
 
 use crowdb_protocol::fb::FBMsgType;
 use crowdb_protocol::fb_wrappers::kv_consensus::{
-    FBAcceptedResponseRef, FBFetchGapResponseRef, FBPreVoteResponseRef, FBPromiseResponseRef,
-    FBRequestVoteResponseRef, FBSnapshotAbortResponseRef, FBSnapshotBeginResponseRef,
-    FBSnapshotFinishResponseRef, FBSnapshotReadResponseRef, FBStepDownResponseRef,
+    FBAcceptedResponseRef, FBPreVoteResponseRef, FBPromiseResponseRef, FBRequestVoteResponseRef,
+    FBSnapshotAbortResponseRef, FBSnapshotBeginResponseRef, FBSnapshotFinishResponseRef,
+    FBSnapshotReadResponseRef, FBStepDownResponseRef,
 };
 use crowdb_protocol::kv_consensus_fb::{
     FBAcceptRequest, FBAcceptRequestArgs, FBAcceptedValue, FBAcceptedValueArgs, FBBatchChosenNotification,
-    FBBatchChosenNotificationArgs, FBChosenNotification, FBChosenNotificationArgs, FBFetchGapRequest,
-    FBFetchGapRequestArgs, FBKvRetCode, FBPreVoteRequest, FBPreVoteRequestArgs, FBPrepareRequest,
-    FBPrepareRequestArgs, FBRequestVoteRequest, FBRequestVoteRequestArgs, FBSnapshotAbortRequest,
-    FBSnapshotAbortRequestArgs, FBSnapshotBeginRequest, FBSnapshotBeginRequestArgs, FBSnapshotFinishRequest,
-    FBSnapshotFinishRequestArgs, FBSnapshotReadRequest, FBSnapshotReadRequestArgs, FBStepDownRequest,
-    FBStepDownRequestArgs,
+    FBBatchChosenNotificationArgs, FBChosenNotification, FBChosenNotificationArgs, FBKvRetCode,
+    FBPreVoteRequest, FBPreVoteRequestArgs, FBPrepareRequest, FBPrepareRequestArgs, FBRequestVoteRequest,
+    FBRequestVoteRequestArgs, FBResolveFetchRequest, FBResolveFetchRequestArgs, FBResolveFetchResponse,
+    FBResolveQueryRequest, FBResolveQueryRequestArgs, FBResolveQueryResponse, FBResolveSlot,
+    FBSnapshotAbortRequest, FBSnapshotAbortRequestArgs, FBSnapshotBeginRequest, FBSnapshotBeginRequestArgs,
+    FBSnapshotFinishRequest, FBSnapshotFinishRequestArgs, FBSnapshotReadRequest, FBSnapshotReadRequestArgs,
+    FBStepDownRequest, FBStepDownRequestArgs,
 };
 use crowdb_rpc_ffi::{
     Buffer, ConnectionPoolError, ConnectionPoolIndex, RpcClient, RpcError, RpcServer, SelectedConnection,
@@ -36,9 +38,12 @@ use crowdb_rpc_ffi::{
 
 use crate::cluster::px_kv_store::PxKvStore;
 use crate::cluster::replica::{
-    FetchGapReply, PxReplicaError, StepDownReply, StepDownRequestPayload, VoteReply, VoteRequestPayload,
+    PxReplicaError, StepDownReply, StepDownRequestPayload, VoteReply, VoteRequestPayload,
 };
-use crate::paxos::roles::{PxAcceptReply, PxBallot, PxLogEntry, PxPrepareReply, MIN_PAYLOAD_VIEW_BYTES};
+use crate::paxos::resolve::{PxResolveAnswer, PxResolveQueryReply, PxResolveSlot};
+use crate::paxos::roles::{
+    PxAcceptReply, PxBallot, PxLogEntry, PxPrepareReply, PxProposalNumber, SlotIndex, MIN_PAYLOAD_VIEW_BYTES,
+};
 
 /// crowdb-rpc transport for the KV consensus service. Holds the
 /// client-side `RpcServer` (manages connections), `RpcClient`
@@ -48,7 +53,9 @@ pub struct PxRpcTransport {
     server: Arc<RpcServer>,
     rpc: Arc<RpcClient>,
     connections: ConnectionPoolIndex,
+    dials: dial::PeerDials,
     peer_store: Option<Weak<PxKvStore>>,
+    discover_peer_listener: bool,
     next_req_id: AtomicU64,
     cluster_id: Option<String>,
     rdma_accept_prefix_bytes: usize,
@@ -135,7 +142,9 @@ impl PxRpcTransport {
             server,
             rpc,
             connections: ConnectionPoolIndex::new(pool_size, None),
+            dials: dial::PeerDials::default(),
             peer_store,
+            discover_peer_listener: false,
             next_req_id: AtomicU64::new(1),
             cluster_id,
             rdma_accept_prefix_bytes,
@@ -161,6 +170,9 @@ impl PxRpcTransport {
         }
         if self.peer_store.is_some() {
             return self.connect_peer(&normalized).await;
+        }
+        if self.discover_peer_listener {
+            return self.connect_snapshot_peer(&normalized).await;
         }
         self.connect_standalone(&normalized)
     }
@@ -262,6 +274,8 @@ impl PxRpcTransport {
             Ok(PxPrepareReply::EpochMismatch {
                 responder_epoch: r.membership_epoch(),
             })
+        } else if r.decided() {
+            Ok(PxPrepareReply::Decided { slot: r.slot() })
         } else if r.term_stale() {
             Ok(PxPrepareReply::TermStale {
                 slot: r.slot(),
@@ -391,6 +405,8 @@ impl PxRpcTransport {
             Ok(PxAcceptReply::EpochMismatch {
                 responder_epoch: r.membership_epoch(),
             })
+        } else if r.decided() {
+            Ok(PxAcceptReply::Decided { slot: r.slot() })
         } else if r.term_stale() {
             Ok(PxAcceptReply::TermStale {
                 slot: r.slot(),
@@ -431,6 +447,7 @@ impl PxRpcTransport {
             candidate_id: req.candidate_id,
             accepted_log_tip_slot: req.accepted_log_tip_slot,
             accepted_log_tip_term: req.accepted_log_tip_term,
+            membership_epoch: req.membership_epoch,
             target_replica_id,
             target_cluster_id,
         };
@@ -484,6 +501,7 @@ impl PxRpcTransport {
             candidate_id: req.candidate_id,
             accepted_log_tip_slot: req.accepted_log_tip_slot,
             accepted_log_tip_term: req.accepted_log_tip_term,
+            membership_epoch: req.membership_epoch,
             target_replica_id,
             target_cluster_id,
         };
@@ -566,36 +584,38 @@ impl PxRpcTransport {
         })
     }
 
-    /// Send a `FetchGap` request via crowdb-rpc.
-    pub async fn send_fetch_gap(
+    /// Ask a replica which proposals it accepted at `start_slot..=end_slot`.
+    /// With `journal_bytes` it also reports the bytes of journal it holds
+    /// from `start_slot` on. Read-only on the responder.
+    pub async fn send_resolve_query(
         &self,
         destination: ReplicaDestination<'_>,
         group_id: u64,
-        slot: u64,
-        term: u64,
-        leader_id: u64,
-    ) -> Result<FetchGapReply, PxReplicaError> {
+        membership_epoch: u64,
+        (start_slot, end_slot): (SlotIndex, SlotIndex),
+        journal_bytes: bool,
+    ) -> Result<PxResolveAnswer<PxResolveQueryReply>, PxReplicaError> {
         let rpc_endpoint = destination.endpoint;
-        let target_replica_id = destination.replica_id;
         let req_id = self.next_id();
         let conn = self.conn_for(rpc_endpoint).await?;
         let mut builder = FlatBufferBuilder::new();
         let target_cluster_id = self.cluster_id.as_deref().map(|id| builder.create_string(id));
-        let args = FBFetchGapRequestArgs {
+        let args = FBResolveQueryRequestArgs {
             id: req_id,
             rpc_create_nano: 0,
-            version: 1,
             group_id,
-            slot,
-            term,
-            leader_id,
-            target_replica_id,
+            target_replica_id: destination.replica_id,
             target_cluster_id,
+            version: 1,
+            membership_epoch,
+            start_slot,
+            end_slot,
+            journal_bytes,
         };
-        let fb_req = FBFetchGapRequest::create(&mut builder, &args);
+        let fb_req = FBResolveQueryRequest::create(&mut builder, &args);
         builder.finish(fb_req, None);
         let control = Buffer::from_bytes(builder.finished_data());
-        let msg_type = FBMsgType::EFetchGapRequest.0 as u16;
+        let msg_type = FBMsgType::EResolveQueryRequest.0 as u16;
         let fut = self
             .rpc
             .call(&self.server, &conn, req_id, control, None, msg_type)
@@ -603,23 +623,101 @@ impl PxRpcTransport {
         let resp = fut
             .await
             .map_err(|e| self.map_rpc_err(e, rpc_endpoint, conn.generation()))?;
-        let ctrl = resp
-            .control
-            .ok_or_else(|| PxReplicaError::Internal("fetch_gap response missing control buffer".into()))?;
-        let r = FBFetchGapResponseRef::new(ctrl.bytes());
-        if !r.valid() {
-            return Err(PxReplicaError::Internal("fetch_gap response malformed".into()));
-        }
+        let ctrl = resp.control.ok_or_else(|| {
+            PxReplicaError::Internal("resolve query response missing control buffer".into())
+        })?;
+        let r = flatbuffers::root::<FBResolveQueryResponse>(ctrl.bytes())
+            .map_err(|_| PxReplicaError::Internal("resolve query response malformed".into()))?;
         check_ret_code(r.ret_code(), r.error_msg())?;
-        let payload = r.payload().map(bytes::Bytes::copy_from_slice).unwrap_or_default();
-        Ok(FetchGapReply {
-            group_id: r.group_id(),
-            slot: r.slot(),
-            term: r.term(),
-            ballot_round: r.ballot_round(),
-            leader_id: r.leader_id(),
-            payload,
-        })
+        if r.epoch_mismatch() {
+            return Ok(PxResolveAnswer::EpochMismatch {
+                responder_epoch: r.membership_epoch(),
+            });
+        }
+        let slots = r
+            .slots()
+            .map(|slots| slots.iter().map(resolve_slot_from_fb).collect())
+            .unwrap_or_default();
+        Ok(PxResolveAnswer::Reply(PxResolveQueryReply {
+            contiguous_applied: r.contiguous_applied(),
+            trim_slot: r.trim_slot(),
+            highest_accepted_slot: r.highest_accepted_slot(),
+            slots,
+            journal_bytes: r.journal_bytes(),
+        }))
+    }
+
+    /// Fetch the entries a replica holds with the given identities. The
+    /// reply may hold fewer than asked for; every entry's identity is
+    /// checked by the caller.
+    pub async fn send_resolve_fetch(
+        &self,
+        destination: ReplicaDestination<'_>,
+        group_id: u64,
+        membership_epoch: u64,
+        wanted: &[(SlotIndex, PxProposalNumber)],
+    ) -> Result<PxResolveAnswer<Vec<PxLogEntry>>, PxReplicaError> {
+        let rpc_endpoint = destination.endpoint;
+        let req_id = self.next_id();
+        let conn = self.conn_for(rpc_endpoint).await?;
+        let mut builder = FlatBufferBuilder::new();
+        let target_cluster_id = self.cluster_id.as_deref().map(|id| builder.create_string(id));
+        let slots: Vec<FBResolveSlot> = wanted
+            .iter()
+            .map(|(slot, number)| resolve_slot_to_fb(*slot, *number, true))
+            .collect();
+        let slots = builder.create_vector(&slots);
+        let args = FBResolveFetchRequestArgs {
+            id: req_id,
+            rpc_create_nano: 0,
+            group_id,
+            target_replica_id: destination.replica_id,
+            target_cluster_id,
+            version: 1,
+            membership_epoch,
+            slots: Some(slots),
+        };
+        let fb_req = FBResolveFetchRequest::create(&mut builder, &args);
+        builder.finish(fb_req, None);
+        let control = Buffer::from_bytes(builder.finished_data());
+        let msg_type = FBMsgType::EResolveFetchRequest.0 as u16;
+        let fut = self
+            .rpc
+            .call(&self.server, &conn, req_id, control, None, msg_type)
+            .map_err(|e| self.map_rpc_err(e, rpc_endpoint, conn.generation()))?;
+        let resp = fut
+            .await
+            .map_err(|e| self.map_rpc_err(e, rpc_endpoint, conn.generation()))?;
+        let ctrl = resp.control.ok_or_else(|| {
+            PxReplicaError::Internal("resolve fetch response missing control buffer".into())
+        })?;
+        let r = flatbuffers::root::<FBResolveFetchResponse>(ctrl.bytes())
+            .map_err(|_| PxReplicaError::Internal("resolve fetch response malformed".into()))?;
+        check_ret_code(r.ret_code(), r.error_msg())?;
+        if r.epoch_mismatch() {
+            return Ok(PxResolveAnswer::EpochMismatch {
+                responder_epoch: r.membership_epoch(),
+            });
+        }
+        let entries = r
+            .entries()
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|entry| PxLogEntry {
+                        slot: entry.slot(),
+                        ballot: PxBallot::new(entry.round(), entry.leader_id()),
+                        term: entry.term(),
+                        payload: entry
+                            .payload()
+                            .map(|payload| bytes::Bytes::copy_from_slice(payload.bytes()))
+                            .unwrap_or_default()
+                            .into(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(PxResolveAnswer::Reply(entries))
     }
 
     /// Send a fire-and-forget `ChosenNotification` via crowdb-rpc. No
@@ -629,9 +727,7 @@ impl PxRpcTransport {
         destination: ReplicaDestination<'_>,
         group_id: u64,
         slot: u64,
-        term: u64,
-        leader_id: u64,
-        ballot_round: u64,
+        chosen: PxProposalNumber,
     ) -> Result<(), PxReplicaError> {
         let rpc_endpoint = destination.endpoint;
         let target_replica_id = destination.replica_id;
@@ -645,9 +741,9 @@ impl PxRpcTransport {
             version: 1,
             group_id,
             slot,
-            term,
-            leader_id,
-            ballot_round,
+            term: chosen.term,
+            leader_id: chosen.ballot.leader_id,
+            ballot_round: chosen.ballot.round,
             target_replica_id,
             target_cluster_id,
         };
@@ -660,17 +756,15 @@ impl PxRpcTransport {
             .map_err(|e| self.map_rpc_err(e, rpc_endpoint, conn.generation()))
     }
 
-    /// Send a fire-and-forget `BatchChosenNotification` via crowdb-rpc.
-    #[allow(clippy::too_many_arguments)]
+    /// Send a fire-and-forget `BatchChosenNotification` via crowdb-rpc: the
+    /// proposals of number `chosen` at `start_slot..=end_slot`.
     pub fn send_batch_chosen(
         &self,
         destination: ReplicaDestination<'_>,
         group_id: u64,
         start_slot: u64,
         end_slot: u64,
-        term: u64,
-        leader_id: u64,
-        ballot_round: u64,
+        chosen: PxProposalNumber,
     ) -> Result<(), PxReplicaError> {
         let rpc_endpoint = destination.endpoint;
         let target_replica_id = destination.replica_id;
@@ -685,9 +779,9 @@ impl PxRpcTransport {
             group_id,
             start_slot,
             end_slot,
-            term,
-            leader_id,
-            ballot_round,
+            term: chosen.term,
+            leader_id: chosen.ballot.leader_id,
+            ballot_round: chosen.ballot.round,
             target_replica_id,
             target_cluster_id,
         };
@@ -928,10 +1022,10 @@ impl PxRpcTransport {
     pub async fn send_raw_request(
         &self,
         rpc_endpoint: &str,
+        req_id: u64,
         msg_type: u16,
         control: Buffer,
     ) -> Result<crowdb_rpc_ffi::Response, PxReplicaError> {
-        let req_id = self.next_id();
         let conn = self.conn_for(rpc_endpoint).await?;
         let fut = self
             .rpc
@@ -1019,3 +1113,23 @@ use connection::{
 };
 
 pub use connection::ReplicaDestination;
+#[cfg(feature = "test-util")]
+pub use dial::{PeerDial, PeerDials};
+
+pub(crate) fn resolve_slot_to_fb(slot: SlotIndex, number: PxProposalNumber, durable: bool) -> FBResolveSlot {
+    FBResolveSlot::new(
+        slot,
+        number.term,
+        number.ballot.round,
+        number.ballot.leader_id,
+        durable,
+    )
+}
+
+pub(crate) fn resolve_slot_from_fb(slot: &FBResolveSlot) -> PxResolveSlot {
+    PxResolveSlot {
+        slot: slot.slot(),
+        number: PxProposalNumber::new(slot.term(), PxBallot::new(slot.round(), slot.leader_id())),
+        durable: slot.durable(),
+    }
+}

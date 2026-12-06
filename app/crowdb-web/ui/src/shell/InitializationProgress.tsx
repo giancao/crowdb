@@ -14,7 +14,7 @@ const phases: Record<InitializationStatus['phase'], string> = {
 };
 
 /** The browser observes the durable operation; unmounting never cancels it. */
-export function InitializationProgress({ readonly = false, deployment }: { readonly?: boolean; deployment?: NodeDeploymentStatus }) {
+export function InitializationProgress({ deployment }: { deployment?: NodeDeploymentStatus }) {
   const [status, setStatus] = useState<InitializationStatus>();
   const [unavailable, setUnavailable] = useState(false);
   const [retrying, setRetrying] = useState(false);
@@ -60,8 +60,8 @@ export function InitializationProgress({ readonly = false, deployment }: { reado
     {unavailable && status && <p className="tw-text-xs tw-text-muted">Status unavailable · last observation shown</p>}
     {status?.error && <p role="alert" className="tw-text-failed">{status.error}</p>}
     {error && <p role="alert" className="tw-text-failed">{error}</p>}
-    {recoverable && <Button size="sm" disabled={readonly} onClick={() => setResuming(true)}>Resume bootstrap</Button>}
+    {recoverable && <Button size="sm" onClick={() => setResuming(true)}>Resume bootstrap</Button>}
     {resuming && deployment && <NodeRecoveryDialog status={deployment} cleanup={false} onClose={() => setResuming(false)} />}
-    {!recoverable && status?.phase === 'failed' && <Button size="sm" disabled={readonly || unavailable || retrying || !status.members?.length} onClick={() => void retry()}>Retry accepted initialization</Button>}
+    {!recoverable && status?.phase === 'failed' && <Button size="sm" disabled={unavailable || retrying || !status.members?.length} onClick={() => void retry()}>Retry accepted initialization</Button>}
   </section>;
 }

@@ -10,7 +10,7 @@ async fn run(browser_phase: &str) {
     let context = super::native_context::TestNativeContext::connect().await;
     if phase == "prepare" {
         super::native_storage::start(&context).await;
-        // Finish the full production placement policy in the preparation phase.
+        // Finish the count balance on the seeded records in the preparation phase.
         super::native_balance::settle(&context).await;
         return;
     }

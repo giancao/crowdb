@@ -3,13 +3,11 @@
 
 //! Cluster initialization and optional first data group provisioning.
 
-use crate::error::{err_502, map_config_err, map_persist_err, ErrorBody};
-use crate::mgmt::refresh_node_cache;
+use crate::error::ErrorBody;
 use crate::state::AppState;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
-use crowdb_console_shared::ops;
 use serde::Deserialize;
 
 /// Request body for `POST /api/cluster/init`.
@@ -23,119 +21,22 @@ pub(crate) struct ClusterInitBody {
     /// Omitted by callers that manage their data topology separately.
     #[serde(default)]
     pub create_data_group: Option<bool>,
-    /// Optional versioned bootstrap topology file for a first bare-metal init.
-    #[serde(default)]
-    pub bootstrap_file: Option<std::path::PathBuf>,
 }
 
-/// `POST /api/cluster/init` — initialize the cluster by bootstrapping
-/// the system group (store 0, group 0) on the selected nodes, wiring
-/// remotes, and writing hardware + KV topology into group-0 sysdata.
-///
-/// Delegates to `ops::cluster::init` which handles the 5-phase
-/// bootstrap (system/init, remote wiring, config update, topology
-/// write). The handler retains web-specific concerns: monitor cache
-/// refresh after init so health badges reflect the new state.
-/// Node-managed deployments return `202` after monitor acceptance; progress
-/// and execution errors are available from `/api/cluster/initialization`.
+/// `POST /api/cluster/init` — have this node's monitor bootstrap the system
+/// group (store 0, group 0) on the selected nodes and publish the hardware and
+/// KV topology to Group 0. Answers `202` once the monitor accepted the prepared
+/// bootstrap; progress and execution errors are read from
+/// `/api/cluster/initialization`.
 ///
 /// # Errors
-/// Returns `502` if a node is unreachable or `system/init` fails,
-/// `500` if config persistence fails.
+/// Returns `409` while another initialization runs or when the members differ
+/// from an already prepared bootstrap, `502` if the monitor cannot be reached.
 pub(crate) async fn http_cluster_init(
     State(state): State<AppState>,
     Json(body): Json<ClusterInitBody>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<ErrorBody>)> {
     let _operation = crate::services::Operation::claim(&state, vec!["cluster/init".into()])?;
-    if state.node_monitor_url.is_some() {
-        let progress =
-            crate::node::initialization::trigger(&state, &body.nodes, body.create_data_group).await?;
-        return Ok((StatusCode::ACCEPTED, Json(progress)));
-    }
-    let ctx = state.op_context().await.map_err(|e| err_502(format!("{e}")))?;
-    let summary = if state.web_mode.is_some() || state.config_path.is_some() {
-        let path = state.runtime_root.join("bootstrap-intent.toml");
-        if state.web_mode == Some(crowdb_console_shared::config::web::WebMode::BareMetal) {
-            if let Some(source) = &body.bootstrap_file {
-                let intent = crowdb_console_shared::bootstrap_intent::BootstrapIntent::load(source)
-                    .map_err(map_config_err)?;
-                if intent.members() != body.nodes.as_slice() {
-                    return Err(map_config_err(crowdb_console_shared::error::Error::Validation {
-                        field: "nodes".into(),
-                        message: "bootstrap file members differ from requested nodes".into(),
-                    }));
-                }
-                intent.seal(&path).map_err(map_config_err)?;
-            } else if !path.exists() {
-                return Err(map_config_err(crowdb_console_shared::error::Error::Validation {
-                    field: "bootstrap_file".into(),
-                    message: "required for the first bare-metal cluster init".into(),
-                }));
-            }
-        }
-        ops::cluster::init_with_intent(&ctx, &body.nodes, &path).await
-    } else {
-        ops::cluster::init(&ctx, &body.nodes).await
-    }
-    .map_err(map_config_err)?;
-    state.commit_op_context(&ctx).map_err(map_persist_err)?;
-
-    // The cluster is now live — re-seed the shared kv_client with the
-    // current config's server URLs so topology refresh can find the
-    // new group-0 leader. Without this, a client left over from before
-    // reset has stale/empty seeds and every KV op retries for ~5s.
-    state.reseed_kv_client().await;
-
-    if body.create_data_group.unwrap_or(false) {
-        let nodes: Vec<_> = summary.nodes.iter().map(|(node, _)| *node).collect();
-        ensure_data_group(&ctx, &nodes).await.map_err(|error| {
-            err_502(format!("Group 0 is initialized, but Group 1 setup did not complete: {error}. Retry Initialize Cluster with the same nodes."))
-        })?;
-    }
-
-    // Refresh the monitor cache for all init nodes so health badges
-    // and RPC endpoint resolution reflect the new group-0 state.
-    futures::future::join_all(
-        summary
-            .nodes
-            .iter()
-            .map(|&(node_id, _)| refresh_node_cache(&state, node_id)),
-    )
-    .await;
-
-    Ok((
-        StatusCode::CREATED,
-        Json(serde_json::json!({
-            "store_id": summary.store_id,
-            "group_id": summary.group_id,
-            "data_group_id": body.create_data_group.unwrap_or(false).then_some(1),
-            "nodes": summary.nodes.iter().map(|(n, r)| serde_json::json!({
-                "node_id": n,
-                "replica_id": r,
-            })).collect::<Vec<_>>(),
-        })),
-    ))
-}
-
-async fn ensure_data_group(ctx: &ops::OpContext, nodes: &[u64]) -> crowdb_console_shared::error::Result<()> {
-    if ctx.sysmd().get_group(0, 1).await?.is_some() {
-        let mut actual: Vec<_> = ctx
-            .sysmd()
-            .list_replicas_in_group(0, 1)
-            .await?
-            .iter()
-            .map(|replica| replica.node_id)
-            .collect();
-        let mut expected = nodes.to_vec();
-        actual.sort_unstable();
-        expected.sort_unstable();
-        if actual != expected {
-            return Err(crowdb_console_shared::error::Error::Conflict {
-                kind: "existing Group 1 membership differs from initialization nodes".into(),
-                id: "0/1".into(),
-            });
-        }
-        return Ok(());
-    }
-    ops::kv_logical::add_group(ctx, 0, 1, 1, nodes).await
+    let progress = crate::node::initialization::trigger(&state, &body.nodes, body.create_data_group).await?;
+    Ok((StatusCode::ACCEPTED, Json(progress)))
 }

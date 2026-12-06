@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use crowdb_paxos_kv::paxos::roles::{PxBallot, PxProposalNumber};
 use crowdb_paxos_kv::rpc::{PxRpcTransport, ReplicaDestination};
 use crowdb_protocol::fb::FBMsgType;
 use crowdb_rpc_ffi::{flush_cpp_global_metrics, RpcServer};
@@ -32,9 +33,10 @@ async fn chosen_notifications_do_not_create_reply_timeouts() {
     };
     let transport = PxRpcTransport::new();
     for slot in 1..=32 {
-        transport.send_chosen(destination, 1, slot, 1, 1, 1).unwrap();
+        let chosen = PxProposalNumber::new(1, PxBallot::new(1, 1));
+        transport.send_chosen(destination, 1, slot, chosen).unwrap();
         transport
-            .send_batch_chosen(destination, 1, slot, slot + 1, 1, 1, 1)
+            .send_batch_chosen(destination, 1, slot, slot + 1, chosen)
             .unwrap();
     }
     let mut received = [0; 2];

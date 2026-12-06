@@ -1,14 +1,10 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! Immutable pre-Group-0 topology intent for interrupted bootstrap recovery.
+//! The topology a bootstrap starts from, before Group 0 exists: the racks, nodes and KV servers of its
+//! members, without anything private to the console that captured it.
 
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -16,7 +12,6 @@ use crate::config::{ConsoleConfig, NodeEntry, RackEntry, ServerEntry, ServiceTyp
 use crate::error::{Error, Result};
 
 const VERSION: u32 = 1;
-static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -155,80 +150,6 @@ impl BootstrapIntent {
         &self.members
     }
 
-    /// Create the intent once, accepting an identical interrupted attempt.
-    ///
-    /// # Errors
-    /// Rejects changed intent, symlinks, invalid content or I/O errors.
-    pub fn seal(&self, path: &Path) -> Result<()> {
-        if path.exists() || fs::symlink_metadata(path).is_ok() {
-            return if Self::load(path)? == *self {
-                Ok(())
-            } else {
-                Err(Error::Conflict {
-                    kind: "bootstrap intent".into(),
-                    id: path.display().to_string(),
-                })
-            };
-        }
-        let parent = path
-            .parent()
-            .ok_or_else(|| Error::Config("bootstrap intent has no parent".into()))?;
-        fs::create_dir_all(parent)?;
-        let data = toml::to_string(self).map_err(|error| Error::Config(error.to_string()))?;
-        let temporary = path.with_extension(format!(
-            "bootstrap-tmp-{}-{}",
-            std::process::id(),
-            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
-        ));
-        let result = (|| {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temporary)?;
-            file.write_all(data.as_bytes())?;
-            file.sync_all()?;
-            match fs::hard_link(&temporary, path) {
-                Ok(()) => {
-                    fs::File::open(parent)?.sync_all()?;
-                    Ok(())
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if Self::load(path)? == *self {
-                        Ok(())
-                    } else {
-                        Err(Error::Conflict {
-                            kind: "bootstrap intent".into(),
-                            id: path.display().to_string(),
-                        })
-                    }
-                }
-                Err(error) => Err(Error::Io(error)),
-            }
-        })();
-        let _ = fs::remove_file(&temporary);
-        result
-    }
-
-    /// Read a previously sealed intent without accepting a legacy console file.
-    ///
-    /// # Errors
-    /// Rejects symlinks, unknown fields, invalid version or I/O errors.
-    pub fn load(path: &Path) -> Result<Self> {
-        if !fs::symlink_metadata(path)?.file_type().is_file() {
-            return Err(Error::Config("bootstrap intent is not a regular file".into()));
-        }
-        let intent: Self =
-            toml::from_str(&fs::read_to_string(path)?).map_err(|error| Error::Config(error.to_string()))?;
-        if intent.version != VERSION {
-            return Err(Error::Config("unsupported bootstrap intent version".into()));
-        }
-        if Self::capture(&intent.to_config(), &intent.members)? != intent {
-            return Err(Error::Config("bootstrap intent contents are inconsistent".into()));
-        }
-        Ok(intent)
-    }
-
     /// Restore only the bootstrap inputs into a fresh in-memory console context.
     #[must_use]
     pub fn to_config(&self) -> ConsoleConfig {
@@ -277,17 +198,5 @@ impl BootstrapIntent {
                 .collect(),
             ..Default::default()
         }
-    }
-
-    /// Remove the intent only after Group 0 contents were verified.
-    ///
-    /// # Errors
-    /// Returns an I/O error if removal fails.
-    pub(crate) fn clear_verified(path: &Path) -> Result<()> {
-        fs::remove_file(path)?;
-        if let Some(parent) = path.parent() {
-            fs::File::open(parent)?.sync_all()?;
-        }
-        Ok(())
     }
 }

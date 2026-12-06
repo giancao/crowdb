@@ -44,32 +44,61 @@ class TempConfig
 };
 } // namespace
 
-TEST(DioConfigTest, ParsesRpcWorkerCount)
-{
-    char        program[] = "crowdb-diskio";
-    char        flag[]    = "--rpc-workers";
-    char        value[]   = "4";
-    char       *argv[]    = {program, flag, value};
-    DioConfig   config;
-    std::string error;
-
-    ASSERT_TRUE(DioConfig::parse_args(3, argv, config, error)) << error;
-    EXPECT_EQ(config.rpc_workers, 4U);
-    EXPECT_TRUE(config.validate(error)) << error;
-}
-
 TEST(DioConfigTest, RejectsZeroRpcWorkers)
 {
-    char        program[] = "crowdb-diskio";
-    char        flag[]    = "--rpc-workers";
-    char        value[]   = "0";
-    char       *argv[]    = {program, flag, value};
+    DioConfig   config;
+    std::string error;
+    config.rpc_workers = 0;
+
+    EXPECT_FALSE(config.validate(error));
+    EXPECT_EQ(error, "rpc_workers must be > 0");
+}
+
+// The configuration file is the only source of configuration.
+TEST(DioConfigTest, CommandLineTakesTheConfigurationFileAndNothingElse)
+{
+    TempConfig  file("[server]\nlisten_port = 13042\nrpc_workers = 7\n[engine]\nthread_pool_size = 6\n"
+                     "[group0]\nsync_interval_ms = 200\nregistration_ttl_ms = 10000\n");
+    std::string path          = file.path().string();
+    char        program[]     = "crowdb-diskio";
+    char        config_flag[] = "--config";
+    char       *argv[]        = {program, config_flag, path.data()};
     DioConfig   config;
     std::string error;
 
     ASSERT_TRUE(DioConfig::parse_args(3, argv, config, error)) << error;
-    EXPECT_FALSE(config.validate(error));
-    EXPECT_EQ(error, "rpc_workers must be > 0");
+    EXPECT_EQ(config.listen_port, 13042);
+    EXPECT_EQ(config.rpc_workers, 7U);
+    EXPECT_EQ(config.thread_pool_size, 6U);
+    EXPECT_EQ(config.sync_interval_ms, 200U);
+    EXPECT_EQ(config.registration_ttl_ms, 10000U);
+    EXPECT_TRUE(config.validate(error)) << error;
+
+    char *missing[] = {program};
+    EXPECT_FALSE(DioConfig::parse_args(1, missing, config, error));
+    EXPECT_EQ(error, "--config <path> is required");
+
+    char *twice[] = {program, config_flag, path.data(), config_flag, path.data()};
+    EXPECT_FALSE(DioConfig::parse_args(5, twice, config, error));
+    EXPECT_EQ(error, "--config may be specified only once");
+
+    // Where the log goes is the launcher's choice, like every other service.
+    char  log_flag[]  = "--log-dir";
+    char  log_path[]  = "/var/log/crowdb";
+    char *with_logs[] = {program, config_flag, path.data(), log_flag, log_path};
+    ASSERT_TRUE(DioConfig::parse_args(5, with_logs, config, error)) << error;
+    EXPECT_EQ(config.metrics_log_dir, "/var/log/crowdb");
+    EXPECT_EQ(config.listen_port, 13042);
+
+    for (const char *removed :
+         {"--port", "--bind", "--rpc-workers", "--threads", "--disk", "--kv-seeds", "--sync-interval-ms",
+          "--registration-ttl-ms", "--no-o-direct", "--auto-discover-disks", "--metrics-interval"}) {
+        std::string flag    = removed;
+        char        value[] = "1";
+        char       *argv[]  = {program, config_flag, path.data(), flag.data(), value};
+        EXPECT_FALSE(DioConfig::parse_args(5, argv, config, error)) << removed;
+        EXPECT_EQ(error, "unknown argument: " + flag);
+    }
 }
 
 TEST(DioConfigTest, LoadsCompleteToml)
@@ -98,10 +127,10 @@ instance_id = 10
 rack_id = 11
 disk_group_id = 12
 sync_interval_ms = 900
+registration_ttl_ms = 2700
 auto_discover_disks = true
 
 [metrics]
-log_dir = "/var/log/crowdb"
 interval_secs = 13
 
 [[disk]]
@@ -133,8 +162,9 @@ zone_capacity = 4096
     EXPECT_EQ(config.rack_id, 11U);
     EXPECT_EQ(config.dg_id, 12U);
     EXPECT_EQ(config.sync_interval_ms, 900U);
+    EXPECT_EQ(config.registration_ttl_ms, 2700U);
     EXPECT_TRUE(config.auto_discover_disks);
-    EXPECT_EQ(config.metrics_log_dir, "/var/log/crowdb");
+    EXPECT_EQ(config.metrics_log_dir, DioConfig{}.metrics_log_dir);
     EXPECT_EQ(config.metrics_interval_secs, 13U);
     ASSERT_EQ(config.disks.size(), 1U);
     EXPECT_EQ(config.disks[0].id.high, 0xAU);
@@ -159,24 +189,22 @@ TEST(DioConfigTest, RejectsPoliciesBeyondSharedRecoveryBounds)
     EXPECT_TRUE(config.validate(error)) << error;
 }
 
-TEST(DioConfigTest, CliOverridesFileRegardlessOfArgumentOrder)
+// A registration must outlive one heartbeat that was not written.
+TEST(DioConfigTest, RejectsRegistrationTtlWithinOneSyncInterval)
 {
-    TempConfig  file("[server]\nlisten_port = 13042\nrpc_workers = 7\n[engine]\nthread_pool_size = 6\n");
-    std::string path           = file.path().string();
-    char        program[]      = "crowdb-diskio";
-    char        config_flag[]  = "--config";
-    char        workers_flag[] = "--rpc-workers";
-    char        workers[]      = "3";
-    char        port_flag[]    = "--port";
-    char        port[]         = "13099";
-    char       *argv[]         = {program, workers_flag, workers, config_flag, path.data(), port_flag, port};
     DioConfig   config;
     std::string error;
-
-    ASSERT_TRUE(DioConfig::parse_args(7, argv, config, error)) << error;
-    EXPECT_EQ(config.rpc_workers, 3U);
-    EXPECT_EQ(config.listen_port, 13099);
-    EXPECT_EQ(config.thread_pool_size, 6U);
+    EXPECT_EQ(config.sync_interval_ms, 5000U);
+    EXPECT_EQ(config.registration_ttl_ms, 20000U);
+    EXPECT_TRUE(config.validate(error)) << error;
+    config.sync_interval_ms    = 2000;
+    config.registration_ttl_ms = 6000;
+    EXPECT_TRUE(config.validate(error)) << error;
+    config.registration_ttl_ms = 2000;
+    EXPECT_FALSE(config.validate(error));
+    EXPECT_EQ(error, "group0.registration_ttl_ms must exceed a positive group0.sync_interval_ms");
+    config.sync_interval_ms = 0;
+    EXPECT_FALSE(config.validate(error));
 }
 
 TEST(DioConfigTest, FailedLoadLeavesOutputUnchanged)

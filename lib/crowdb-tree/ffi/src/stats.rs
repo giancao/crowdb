@@ -6,9 +6,9 @@ use crate::sys;
 use crate::tree::Crowdbtree;
 use crate::CtError;
 
-mod backing;
+mod page_block;
 mod state;
-pub use backing::BackingStatsSnapshot;
+pub use page_block::PageBlockStatsSnapshot;
 mod work;
 pub use state::{TreeLogicalStats, TreeProgressSnapshot, TreeResourceStats, TreeStatsSnapshot};
 pub use work::{
@@ -115,7 +115,7 @@ impl Crowdbtree {
 
     /// Selects sparse source blocks,
     /// relocates their live extents through a snapshot, and deletes blocks
-    /// unreachable from any retained anchor. Non-block stores and disabled
+    /// unreachable from any retained root. Non-block stores and disabled
     /// configurations return an empty stats result with no snapshot write.
     pub fn compact_sparse_blocks(&self) -> Result<MergeGcStats, CtError> {
         let mut stats = sys::ct_merge_gc_stats::default();

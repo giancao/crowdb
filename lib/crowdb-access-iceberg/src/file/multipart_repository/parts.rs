@@ -40,6 +40,20 @@ impl MultipartRepository {
         part: &MultipartPart,
         now_ms: u64,
     ) -> Result<Option<MultipartPart>, CatalogError> {
+        self.put_stream_part_with_ownership(session, part, now_ms, None)
+            .await
+    }
+
+    /// Transfers ownership immediately before the conditional part mutation.
+    /// # Errors
+    /// Returns invalid inputs, an expired session or an unconfirmed part mutation.
+    pub async fn put_stream_part_with_ownership(
+        &self,
+        session: &MultipartSession,
+        part: &MultipartPart,
+        now_ms: u64,
+        ownership: Option<&mut crowdb_chunk_client::UnpublishedLocations>,
+    ) -> Result<Option<MultipartPart>, CatalogError> {
         session.validate()?;
         check_live(session, now_ms)?;
         if session.phase != MultipartPhase::Open || session.pending.is_some() {
@@ -66,6 +80,9 @@ impl MultipartRepository {
         let key = after.key().encode()?;
         let expected = before.as_ref().map(encode_part).transpose()?;
         let value = encode_part(&after)?;
+        if let Some(guard) = ownership {
+            guard.submitted();
+        }
         let outcome = self
             .store
             .compare_exchange(

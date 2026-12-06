@@ -1,11 +1,11 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! Client-to-service slot routing. Storage placement is never read here.
+//! Client-to-service hash slot routing. Storage placement is never read here.
 
-use crate::{ChunkSlotMapClient, Error, PaxosKvClient, Result, ServiceRegistryClient};
+use crate::{ChunkHashSlotMapClient, Error, PaxosKvClient, Result, ServiceRegistryClient};
 use arc_swap::ArcSwapOption;
-use crowdb_protocol::chunk_slot::{ChunkSlot, ChunkSlotBitmap, ChunkSlotMap};
+use crowdb_protocol::chunk_hash_slot::{ChunkHashSlot, ChunkHashSlotBitmap, ChunkHashSlotMap};
 use crowdb_protocol::common::ChunkId;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -15,12 +15,12 @@ pub struct ChunkdbRangeBinding {
     pub instance_id: u64,
     pub rpc_endpoint: String,
     pub generation: u64,
-    pub slots: ChunkSlotBitmap,
+    pub hash_slots: ChunkHashSlotBitmap,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum RangeRouteError {
-    #[error("chunk service slot map is not initialized")]
+    #[error("chunk service hash slot map is not initialized")]
     NoBinding,
     #[error("chunk service owner {0} has no live endpoint")]
     NoEndpoint(u64),
@@ -29,7 +29,7 @@ pub enum RangeRouteError {
 }
 
 struct ServiceSnapshot {
-    map: ChunkSlotMap<u64>,
+    map: ChunkHashSlotMap<u64>,
     bindings: HashMap<u64, ChunkdbRangeBinding>,
     dynamic: bool,
 }
@@ -53,13 +53,13 @@ impl RangeBindingClient {
         &self.kv
     }
 
-    /// Refresh live endpoints without changing initialized slot authority.
+    /// Refresh live endpoints without changing initialized hash slot authority.
     ///
     /// # Errors
     /// Rejects incomplete layouts, storage-independent service read failures,
     /// or unsupported changes to the fixed service assignment.
     pub async fn refresh(&self) -> Result<()> {
-        let maps = ChunkSlotMapClient::new(Arc::clone(&self.kv));
+        let maps = ChunkHashSlotMapClient::new(Arc::clone(&self.kv));
         let service = ServiceRegistryClient::from_shared(Arc::clone(&self.kv));
         let (layout, instances) = tokio::join!(
             async {
@@ -88,7 +88,7 @@ impl RangeBindingClient {
                         instance_id: binding.owner,
                         rpc_endpoint: endpoints.get(&binding.owner).cloned().unwrap_or_default(),
                         generation: map.head().generation,
-                        slots: binding.slots.clone(),
+                        hash_slots: binding.hash_slots.clone(),
                     },
                 )
             })
@@ -105,7 +105,7 @@ impl RangeBindingClient {
                     replacement.dynamic && replacement.map.head().generation > current.map.head().generation;
                 if current.dynamic && !replacement.dynamic {
                     return Err(Error::SysdataDecode {
-                        key: "/chunkdb/slot_head/authority".into(),
+                        key: "/chunkdb/hash_slot_head/authority".into(),
                         reason: "dynamic authority disappeared".into(),
                     });
                 }
@@ -118,8 +118,8 @@ impl RangeBindingClient {
                             .any(|binding| !replacement.map.bindings().contains(binding)))
                 {
                     return Err(Error::SysdataDecode {
-                        key: "/chunkdb/slot_service/".into(),
-                        reason: "service slot assignment is fixed; handoff is required".into(),
+                        key: "/chunkdb/hash_slot_service/".into(),
+                        reason: "service hash slot assignment is fixed; handoff is required".into(),
                     });
                 }
             }
@@ -150,7 +150,7 @@ impl RangeBindingClient {
                 .await
                 .map_err(|error| RangeRouteError::Refresh(error.to_string()))?;
         }
-        match self.route_slot(ChunkSlot::for_chunk(chunk_id)) {
+        match self.route_hash_slot(ChunkHashSlot::for_chunk(chunk_id)) {
             Err(RangeRouteError::NoEndpoint(_)) => self.refresh_and_route(chunk_id).await,
             result => result,
         }
@@ -167,17 +167,20 @@ impl RangeBindingClient {
         self.refresh()
             .await
             .map_err(|error| RangeRouteError::Refresh(error.to_string()))?;
-        self.route_slot(ChunkSlot::for_chunk(chunk_id))
+        self.route_hash_slot(ChunkHashSlot::for_chunk(chunk_id))
     }
 
-    /// Resolve a validated slot without locking or reading the storage map.
+    /// Resolve a validated hash slot without locking or reading the storage map.
     ///
     /// # Errors
-    /// Rejects missing initialization or a slot owner without a live endpoint.
-    pub fn route_slot(&self, slot: ChunkSlot) -> std::result::Result<ChunkdbRangeBinding, RangeRouteError> {
+    /// Rejects missing initialization or a hash slot owner without a live endpoint.
+    pub fn route_hash_slot(
+        &self,
+        hash_slot: ChunkHashSlot,
+    ) -> std::result::Result<ChunkdbRangeBinding, RangeRouteError> {
         let snapshot = self.snapshot.load();
         let snapshot = snapshot.as_ref().ok_or(RangeRouteError::NoBinding)?;
-        let owner = snapshot.map.owner(slot);
+        let owner = snapshot.map.owner(hash_slot);
         let binding = snapshot
             .bindings
             .get(&owner)

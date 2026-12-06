@@ -12,7 +12,7 @@ use std::os::unix::fs::PermissionsExt;
 use tower::ServiceExt;
 
 #[tokio::test]
-async fn a_preflight_review_is_not_admission_and_discard_is_operation_fenced_and_readonly_guarded() {
+async fn a_preflight_review_is_not_admission_and_discard_is_operation_fenced() {
     let directory = crowdb_test_harness::test_dirs::tempdir_in_test_data("node-preflight-api");
     let root = directory.path().join("console");
     std::fs::create_dir(&root).unwrap();
@@ -20,6 +20,8 @@ async fn a_preflight_review_is_not_admission_and_discard_is_operation_fenced_and
     let operation = uuid::Uuid::new_v4().to_string();
     let record = NodeRecord {
         web_port: 9090,
+        kv_management_port: 10135,
+        kv_rpc_port: 11135,
         discovery_id: discovery.clone(),
         operation_id: operation.clone(),
         node_id: 1,
@@ -71,11 +73,6 @@ async fn a_preflight_review_is_not_admission_and_discard_is_operation_fenced_and
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::CONFLICT);
-    assert_eq!(std::fs::read(&path).unwrap(), bytes);
-    let mut readonly = state;
-    readonly.readonly = true;
-    let response = router(readonly).oneshot(discard(&operation)).await.unwrap();
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     for _ in 0..2 {
         let response = app.clone().oneshot(discard(&operation)).await.unwrap();

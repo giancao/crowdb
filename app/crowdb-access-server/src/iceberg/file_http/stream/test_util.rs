@@ -3,7 +3,7 @@
 
 use super::{
     drive_transfer, multipart, receive_body, write_buffers, DigestPipe, FileS3ErrorCode,
-    FileTransferAdmission, FrameMagic, UploadBody, UploadFlowMetrics, WriteFlow, TARGET_BUFFER_BYTES,
+    FileTransferAdmission, FrameType, UploadBody, UploadFlowMetrics, WriteFlow, TARGET_BUFFER_BYTES,
 };
 use crate::iceberg::UploadFlowSnapshot;
 use crowdb_chunk_client::ChunkIoWriter;
@@ -46,7 +46,7 @@ pub async fn write_iceberg_fallback_body_for_tests<B: Body<Data = Bytes> + Unpin
         None,
         length,
         target,
-        FrameMagic::RepoLargeV2,
+        FrameType::IcebergTableDedicated,
         WriteFlow::new(sender, &progress, &peak),
         &mut observation,
     );

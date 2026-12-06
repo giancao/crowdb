@@ -2,6 +2,20 @@
 // Licensed under the Apache License, Version 2.0.
 // Compile artifacts may be cached; HTTP acceptance must execute against this run.
 allprojects {
+  if (System.getenv('GITHUB_ACTIONS') == 'true') {
+    // Shared runners can exhaust Central's anonymous quota during a cold build.
+    // Keep the upstream repositories for artifacts exclusive to the plugin portal.
+    def centralMirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+    buildscript.repositories.maven { url = uri(centralMirror) }
+    repositories.maven { url = uri(centralMirror) }
+  }
+  if (path == ':iceberg-open-api') {
+    tasks.register('prepareRck') {
+      def testClasspath = providers.provider { tasks.named('test', Test).get().classpath }
+      dependsOn(testClasspath)
+      doLast { logger.lifecycle("Prepared RCK classpath with ${testClasspath.get().files.size()} entries") }
+    }
+  }
   tasks.withType(Test).configureEach {
     outputs.upToDateWhen { false }
     outputs.cacheIf { false }

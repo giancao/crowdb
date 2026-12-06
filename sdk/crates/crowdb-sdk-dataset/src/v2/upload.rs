@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 pub struct CreateUpload {
     pub id: OpaqueId,
     pub length: Decimal,
-    pub part_size: u32,
-    pub md5: String,
+    pub part_size: u64,
+    pub md5: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UploadPart {
@@ -21,8 +21,8 @@ pub struct UploadPart {
 pub struct UploadStatus {
     pub id: OpaqueId,
     pub length: Decimal,
-    pub part_size: u32,
-    pub md5: String,
+    pub part_size: u64,
+    pub md5: Option<String>,
     pub state: crate::UploadState,
     pub expires_at: Decimal,
     pub cleanup_complete: bool,

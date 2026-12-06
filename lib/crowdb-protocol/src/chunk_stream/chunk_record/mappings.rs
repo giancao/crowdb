@@ -191,7 +191,7 @@ fn advance_physical(physical: u64, length: u32) -> Result<u64, StreamChunkRecord
     if length == 0 {
         return Err(Invalid("empty append"));
     }
-    let length = FrameLayout::StreamGroupV2
+    let length = FrameLayout::Extended
         .physical_length(u64::from(length))
         .map_err(|_| Invalid("frame geometry"))?;
     physical

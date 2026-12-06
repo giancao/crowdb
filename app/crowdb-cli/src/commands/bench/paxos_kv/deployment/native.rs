@@ -81,26 +81,10 @@ fn inspect_process(args: &PaxosKvArgs, pid: u32, endpoint: &str) -> Result<Serve
 
 fn validate_command(args: &PaxosKvArgs, command: &[String], endpoint: &str) -> Result<(), String> {
     let flag = |name: &str| command.windows(2).find(|v| v[0] == name).map(|v| v[1].as_str());
-    for name in ["--kv-backend", "--wal-backend"] {
-        if flag(name) != Some("mem-block") {
-            return Err("native benchmark requires explicit mem-block KV and WAL backends".into());
-        }
-    }
-    for (expected, name) in [
-        (args.expect_window, "--max-inflight"),
-        (args.expect_coalesce, "--coalesce-max-keys"),
-    ] {
-        if let Some(expected) = expected {
-            if flag(name).and_then(|s| s.parse::<u64>().ok()) != Some(expected) {
-                return Err(format!("native server {name} does not match expected {expected}"));
-            }
-        }
-    }
+    let config = flag("--config").ok_or("native server command names no configuration file")?;
     let origin = reqwest::Url::parse(endpoint).map_err(|e| e.to_string())?;
-    if !matches!(origin.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
-        || flag("--management-port").and_then(|p| p.parse::<u16>().ok()) != origin.port_or_known_default()
-    {
-        return Err("native endpoint must match the server's loopback management port".into());
+    if !matches!(origin.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")) {
+        return Err("native endpoint must be the server's loopback management address".into());
     }
-    Ok(())
+    super::expect_server_settings(args, std::path::Path::new(config), &origin)
 }

@@ -25,7 +25,7 @@ fn step_down_req(term: u64, target_leader_id: u64, reason: &str) -> StepDownRequ
 #[tokio::test]
 async fn step_down_accepts_when_leader_at_matching_term() {
     let replica = PxLocalReplica::new(1, PxLocalReplicaRole::Follower);
-    replica.become_candidate(5);
+    assert!(replica.become_candidate(5));
     replica.become_leader();
 
     assert_eq!(replica.role(), PxLocalReplicaRole::Leader);
@@ -51,7 +51,7 @@ async fn step_down_accepts_when_leader_at_matching_term() {
 #[tokio::test]
 async fn step_down_accept_preserves_term() {
     let replica = PxLocalReplica::new(1, PxLocalReplicaRole::Follower);
-    replica.become_candidate(7);
+    assert!(replica.become_candidate(7));
     replica.become_leader();
 
     let reply =
@@ -68,7 +68,7 @@ async fn step_down_accept_preserves_term() {
 #[tokio::test]
 async fn step_down_rejects_when_not_leader() {
     let replica = PxLocalReplica::new(1, PxLocalReplicaRole::Follower);
-    replica.become_candidate(3); // bumps to term 3, becomes candidate
+    assert!(replica.become_candidate(3)); // bumps to term 3, becomes candidate
 
     let reply = <PxLocalReplica as ReplicaHandler>::on_step_down(&replica, &step_down_req(3, 1, "admin"), 1)
         .await
@@ -81,7 +81,7 @@ async fn step_down_rejects_when_not_leader() {
 #[tokio::test]
 async fn step_down_rejects_when_term_mismatches_lower() {
     let replica = PxLocalReplica::new(1, PxLocalReplicaRole::Follower);
-    replica.become_candidate(5);
+    assert!(replica.become_candidate(5));
     replica.become_leader();
 
     let reply = <PxLocalReplica as ReplicaHandler>::on_step_down(&replica, &step_down_req(3, 1, "stale"), 1)
@@ -96,7 +96,7 @@ async fn step_down_rejects_when_term_mismatches_lower() {
 #[tokio::test]
 async fn step_down_rejects_when_term_mismatches_higher() {
     let replica = PxLocalReplica::new(1, PxLocalReplicaRole::Follower);
-    replica.become_candidate(5);
+    assert!(replica.become_candidate(5));
     replica.become_leader();
 
     let reply =
@@ -114,7 +114,7 @@ async fn step_down_rejects_when_term_mismatches_higher() {
 #[tokio::test]
 async fn step_down_rejects_when_target_leader_id_mismatches() {
     let replica = PxLocalReplica::new(1, PxLocalReplicaRole::Follower);
-    replica.become_candidate(5);
+    assert!(replica.become_candidate(5));
     replica.become_leader();
 
     let reply =
@@ -156,7 +156,7 @@ async fn step_down_rejects_when_precandidate() {
 #[tokio::test]
 async fn step_down_reply_reports_current_term_even_on_reject() {
     let replica = PxLocalReplica::new(1, PxLocalReplicaRole::Follower);
-    replica.become_candidate(8);
+    assert!(replica.become_candidate(8));
     replica.become_leader();
 
     // Reject with wrong target — reply should still report actual term.
@@ -186,7 +186,7 @@ async fn step_down_reply_reports_zero_leader_when_not_leader() {
 #[tokio::test]
 async fn double_step_down_second_is_rejected() {
     let replica = PxLocalReplica::new(1, PxLocalReplicaRole::Follower);
-    replica.become_candidate(5);
+    assert!(replica.become_candidate(5));
     replica.become_leader();
 
     // First step-down: accepted.

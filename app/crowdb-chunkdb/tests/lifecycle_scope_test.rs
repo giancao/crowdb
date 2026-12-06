@@ -7,18 +7,18 @@ use crowdb_chunkdb::range_guard::RangeGuard;
 use crowdb_chunkdb::routing::{BindingCache, BindingTable};
 use crowdb_chunkdb::storage::{ChunkStore, StoreError};
 use crowdb_protocol::chunk_domain::ChunkDomain;
-use crowdb_protocol::chunk_slot::{ChunkSlotBootstrap, ChunkStorageGroup};
+use crowdb_protocol::chunk_hash_slot::{ChunkHashSlotBootstrap, ChunkStorageGroup};
 use crowdb_protocol::chunkdb::rpc::{Chunk, ChunkState, StripReservationGroup};
 use crowdb_protocol::common::ChunkId;
 
-#[path = "common/slot_groups.rs"]
-mod slot_groups;
-use slot_groups::{finalize, TestGroups};
+#[path = "common/hash_slot_groups.rs"]
+mod hash_slot_groups;
+use hash_slot_groups::{finalize, TestGroups};
 
 #[tokio::test]
 async fn lifecycle_metadata_and_reservations_cannot_escape_domain_authority() {
     let test = TestGroups::start().await;
-    let layout = ChunkSlotBootstrap {
+    let layout = ChunkHashSlotBootstrap {
         service_instances: vec![1, 2],
         storage_groups: (1..=3)
             .map(|group_id| ChunkStorageGroup {
@@ -39,7 +39,7 @@ async fn lifecycle_metadata_and_reservations_cannot_escape_domain_authority() {
     let system =
         ChunkStore::new(Arc::clone(&test.kv), bindings).with_scope(Arc::clone(&guard), ChunkDomain::System);
     let mut expected = Vec::new();
-    for (purpose, count) in [(1_u64, 300), (5, 10), (7, 10)] {
+    for (purpose, count) in [(1_u64, 300), (5, 10), (10, 10)] {
         for low in 1..=count {
             let id = ChunkId {
                 high: purpose << 56,

@@ -17,6 +17,7 @@ use crowdb_tree_ffi::{RootCatalogObject, RootCatalogStore};
 mod prepared;
 mod protection;
 mod retention;
+pub(super) use retention::RootRetention;
 mod staging;
 mod transaction;
 
@@ -36,6 +37,7 @@ pub(super) struct KvRootCatalogStore {
     recovered: ArcSwapOption<protection::RecoveryReceipt>,
     publication_authorized: AtomicBool,
     prepared_assignment: Option<ChunkKvRangeCatalogEntry>,
+    retention: retention::RootRetention,
 }
 
 impl KvRootCatalogStore {
@@ -102,6 +104,7 @@ impl KvRootCatalogStore {
             recovered: ArcSwapOption::empty(),
             publication_authorized: AtomicBool::new(true),
             prepared_assignment: None,
+            retention: retention::RootRetention::default(),
         })
     }
 
@@ -146,6 +149,7 @@ impl KvRootCatalogStore {
             recovered: ArcSwapOption::empty(),
             publication_authorized: AtomicBool::new(false),
             prepared_assignment: Some(entry.clone()),
+            retention: retention::RootRetention::default(),
         })
     }
 
@@ -260,6 +264,13 @@ impl RootCatalogStore for KvRootCatalogStore {
                 return Err(crowdb_tree_ffi::CtError::InvalidArgument);
             }
             let key = object_key(tree_id, object);
+            // A retired root is still stored until the Tree has cleared what
+            // it leaves behind, but nobody may open it any more.
+            if let RootCatalogObject::Manifest(generation) = object {
+                if self.retired(generation).await? {
+                    return Ok(None);
+                }
+            }
             // Exact generations can be reclaimed by another catalog instance.
             // A cached descriptor must not resurrect an absent durable root.
             let value = self
@@ -340,6 +351,31 @@ impl RootCatalogStore for KvRootCatalogStore {
     ) -> crowdb_tree_ffi::chunk::CatalogFuture<'_, u64> {
         Box::pin(async move { Ok(self.reclaim_generations_async(tree_id, generation).await) })
     }
+    fn list_generations_async(
+        &self,
+        tree_id: u64,
+        after: u64,
+        limit: u32,
+    ) -> crowdb_tree_ffi::chunk::CatalogFuture<'_, Vec<u64>> {
+        Box::pin(self.list_generations(tree_id, after, limit))
+    }
+    fn retired_roots_async(&self, tree_id: u64) -> crowdb_tree_ffi::chunk::CatalogFuture<'_, (u64, u64)> {
+        Box::pin(self.retired_roots(tree_id))
+    }
+    fn load_retiring_root_async(
+        &self,
+        tree_id: u64,
+        generation: u64,
+    ) -> crowdb_tree_ffi::chunk::CatalogFuture<'_, Option<Vec<u8>>> {
+        Box::pin(self.load_retiring_root(tree_id, generation))
+    }
+    fn forget_roots_async(
+        &self,
+        tree_id: u64,
+        before: u64,
+    ) -> crowdb_tree_ffi::chunk::CatalogFuture<'_, u64> {
+        Box::pin(self.forget_roots(tree_id, before))
+    }
     fn pin_generation(
         &self,
         _tree_id: u64,
@@ -384,6 +420,28 @@ fn catalog_key(tree_id: u64, kind: &[u8], object_id: u64) -> Vec<u8> {
     key.push(b'/');
     key.extend_from_slice(&object_id.to_be_bytes());
     key
+}
+
+pub(super) async fn pinned_generation(
+    kv: &PaxosKvClient,
+    store_id: u64,
+    group_id: u64,
+    tree_id: u64,
+    transition: crowdb_chunk_kv::TransitionId,
+) -> Result<u64, StorageRuntimeError> {
+    let key = catalog_pin_key(tree_id, transition.high, transition.low);
+    let value = kv
+        .get(store_id, group_id, &key, ReadMode::Linearizable, None)
+        .await
+        .map_err(|e| StorageRuntimeError::Tree(e.to_string()))?;
+    if let GetOutcome::Found { value, .. } = value {
+        if let Some(generation) = decode_u64(&value).filter(|generation| *generation != 0) {
+            return Ok(generation);
+        }
+    }
+    Err(StorageRuntimeError::Tree(
+        "split tree has no valid durable root pin".into(),
+    ))
 }
 
 fn catalog_pin_prefix(tree_id: u64) -> Vec<u8> {

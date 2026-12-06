@@ -86,6 +86,8 @@ impl TestReclaimedJournal {
             max_segment_id: 1,
             current_term: 1,
             voted_for: None,
+            pending_entries: Vec::new(),
+            unread_segments: Vec::new(),
         };
         PxLocalReplica::restore_from_replay_with_engine(
             1,

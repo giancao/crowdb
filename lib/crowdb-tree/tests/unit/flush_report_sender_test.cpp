@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include <future>
+#include <optional>
 #include <thread>
 
 namespace crowdb::tree
@@ -36,7 +37,7 @@ class FlushReportTest : public testing::Test
         const auto catalog = sources.catalog();
         inputs->floor      = catalog->floor;
         inputs->tables.assign(catalog->tables.begin(), catalog->tables.end());
-        auto page            = std::make_shared<PublishedPage>();
+        auto page            = std::make_shared<PageEntry>();
         page->leaf           = std::make_shared<PageState>();
         auto request         = std::make_shared<PublicationRequest>();
         request->transaction = {.record           = std::make_shared<InstallRecord>(InstallToken{.generation = 1}),
@@ -162,10 +163,38 @@ struct PausedReportReceiver
 
 TEST_F(FlushReportTest, ReconnectCannotOverwriteAnUndeliveredTerminalValue)
 {
-    size_t                  attempts = 0;
+    size_t attempts = 0;
+    // The first result is delivered from a thread outside the pool. The
+    // paused receiver holds that thread, so every worker stays free for the
+    // jobs of the retry, whichever worker each of them is given to.
+    std::optional<std::packaged_task<void()>> first_result;
+    std::atomic<bool>                         handed{false};
+    std::jthread                              deliverer([&] {
+        handed.wait(false, std::memory_order_acquire);
+        if (first_result) {
+            (*first_result)();
+        }
+    });
+
+    struct HandOnExit
+    {
+        std::atomic<bool> &gate;
+
+        ~HandOnExit()
+        {
+            gate.store(true, std::memory_order_release);
+            gate.notify_one();
+        }
+    } hand_on_exit{handed};
+
     FlushController         controller(publisher, runtime, sources, contiguous, lane, {}, [&](auto, auto complete) {
-        ++attempts;
-        complete(attempts == 1 ? Status::io_error() : Status::Ok(), attempts == 1 ? 7 : 0);
+        if (++attempts == 1) {
+            first_result.emplace([complete = std::move(complete)]() mutable { complete(Status::io_error(), 7); });
+            handed.store(true, std::memory_order_release);
+            handed.notify_one();
+            return;
+        }
+        complete(Status::Ok(), 0);
     });
     SourceAdmission::Writer writer;
     ASSERT_TRUE(sources.try_admit(0, &writer).ok());
@@ -199,6 +228,7 @@ TEST_F(FlushReportTest, ReconnectCannotOverwriteAnUndeliveredTerminalValue)
     release.store(true, std::memory_order_release);
     release.notify_one();
     const auto original = finished.get();
+    deliverer.join();
     runtime.drain();
     if (!retry.has_value()) {
         FAIL() << "retry stopped without a progress report";

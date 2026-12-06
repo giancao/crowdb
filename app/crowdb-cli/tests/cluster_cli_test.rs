@@ -76,3 +76,112 @@ fn retired_storage_process_commands_are_absent_and_measurements_remain() {
         assert!(output.status.success(), "{family}: {output:?}");
     }
 }
+
+const DISK: &str = "0000000000000001-0000000000000002";
+
+/// Arguments of `cluster disk` that are wrong, each with what is said of it.
+fn wrong_disk_arguments() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("add --group 3 --file", "--node is required"),
+        ("add --node 7 --file", "--group is required"),
+        ("add --node 7 --group 3", "one of --file and --device"),
+        (
+            "add --node 7 --group 3 --file --device /dev/sdb",
+            "one of --file and --device",
+        ),
+        ("add --node 7 --group 3 --file --capacity 1000", "--capacity"),
+        ("add --node 7 --group 3 --file --initialize", "belong to --device"),
+        (
+            "add --node 7 --group 3 --file --operation not-a-uuid",
+            "--operation",
+        ),
+        (
+            "add --node 7 --group 3 --device /dev/sdb --initialize",
+            "--resource is required",
+        ),
+        (
+            "add --node 7 --group 3 --device /dev/sdb --resource device:1",
+            "--initialize is required",
+        ),
+        (
+            "add --node 7 --group 3 --device /dev/sdb --resource device:1 --initialize --media tape",
+            "--media",
+        ),
+        (
+            "add --node 7 --group 3 --device /dev/sdb --resource device:1 --initialize --sparse",
+            "belong to --file",
+        ),
+        ("candidates", "--node is required"),
+        ("status", "--node with --operation, or --disk"),
+        (
+            "status --operation 12345678-1234-4234-8234-123456789abc",
+            "--node is required",
+        ),
+        ("status --disk 1-2", "--disk"),
+        ("offline --revision 4", "--disk is required"),
+        (
+            "offline --disk 0000000000000001-0000000000000002",
+            "--revision is required",
+        ),
+        (
+            "offline --disk 0000000000000001-0000000000000002 --revision 04",
+            "--revision",
+        ),
+        (
+            "online --disk 0000000000000001-0000000000000002 --revision 0",
+            "--revision",
+        ),
+        // A removal moves no data: it is not carried out without --yes.
+        (
+            "remove --disk 0000000000000001-0000000000000002 --revision 4",
+            "Confirm with --yes",
+        ),
+        (
+            "re-add --disk 0000000000000001-0000000000000002",
+            "--removal-operation is required",
+        ),
+    ]
+}
+
+/// Run `cluster disk` with `arguments` where no cluster is selected.
+fn disk_command(root: &std::path::Path, arguments: &[&str]) -> (Option<i32>, String) {
+    let output = Command::new(crowdb_cli_bin())
+        .current_dir(root)
+        .env("CROWDB_RUNTIME_ROOT", root.join(".crowdb-runtime"))
+        .env_remove("CROWDB_CLUSTER")
+        .args(["cluster", "disk"])
+        .args(arguments)
+        .output()
+        .expect("run crowdb-cli");
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// `cluster disk` says what is wrong with its arguments and exits 1
+/// before it looks for a cluster: nothing is asked of one.
+#[test]
+fn disk_commands_reject_wrong_arguments_before_a_cluster_is_asked() {
+    let root = tempdir("cli-disk-arguments");
+    for (arguments, said) in wrong_disk_arguments() {
+        let words: Vec<&str> = arguments.split(' ').collect();
+        let (code, stderr) = disk_command(&root, &words);
+        assert_eq!(code, Some(1), "{arguments}: {stderr}");
+        assert!(stderr.contains(said), "{arguments}: {stderr}");
+    }
+    // The commands that wrote a disk record directly are gone.
+    for arguments in [
+        vec!["add", "--id", DISK, "--rack", "1", "--node", "7", "--group", "3"],
+        vec!["remove", "--id", DISK],
+    ] {
+        let (code, stderr) = disk_command(&root, &arguments);
+        assert_eq!(code, Some(2), "{arguments:?}: {stderr}");
+        assert!(stderr.contains("unexpected argument"), "{stderr}");
+    }
+    // Arguments that are right reach the cluster, of which none is selected.
+    let confirmed = ["remove", "--disk", DISK, "--revision", "4", "--yes"];
+    let (code, stderr) = disk_command(&root, &confirmed);
+    assert_eq!(code, Some(2), "{stderr}");
+    let _ = fs::remove_dir_all(root);
+}

@@ -52,7 +52,14 @@ elif args[0] == "run":
         path.write_text(json.dumps(state))
         print("injected interrupted creation", file=sys.stderr)
         sys.exit(1)
-    volume = dict(part.split("=", 1) for part in one("--mount").split(","))
+    mounts = []
+    for value in values("--mount"):
+        fields = dict(part.split("=", 1) for part in value.split(",") if "=" in part)
+        if fields["type"] == "volume":
+            mounts.append({"Destination": fields["target"], "Type": "volume", "Name": fields["source"], "RW": True})
+        else:
+            mounts.append({"Destination": fields["target"], "Type": fields["type"], "Source": fields["source"],
+                           "RW": "readonly" not in value.split(",")})
     ports = {}
     for value in values("-p"):
         ip, host, container = value.split(":")
@@ -63,7 +70,7 @@ elif args[0] == "run":
         "HostConfig": {"NanoCpus": round(float(one("--cpus")) * 1_000_000_000),
                        "Memory": int(one("--memory")[:-1]) * 1024 * 1024,
                        "NetworkMode": one("--network"), "PortBindings": ports},
-        "Mounts": [{"Destination": volume["target"], "Type": "volume", "Name": volume["source"], "RW": True}]}
+        "Mounts": mounts}
     result = name
 elif args[0] in ("start", "stop"):
     state["container"][args[-1]]["State"]["Running"] = args[0] == "start"

@@ -127,21 +127,27 @@ TEST(LocalRecoveryFailure, BudgetExhaustionAfterReadCannotPublishPartialOwnershi
     TestRecovery test;
     test.checkpoint();
     ASSERT_TRUE(test.prepare().ok());
-    test.store->defer_at = 1;
+    // Both commit record slots are read before the first catalog allocation.
+    test.store->defer_at = 2;
     Completion done;
     auto       connected = stdexec::connect(test.operation->sender(), Receiver{.done = &done});
     stdexec::start(connected);
     test.original.source.runtime->drain();
     ASSERT_TRUE(test.store->pending);
     AllocationLease pressure(test.credits.credits.reservation(), test.credits.credits.reservation()->available());
+    // Whoever completes a read frees its step after the operation has been
+    // told, so the operation may continue before those bytes are back. The
+    // store keeps the step here, which leaves the operation nothing at all.
+    test.store->retain_completed = true;
     test.store->finish();
     test.original.source.runtime->drain();
     EXPECT_EQ(done.errors.load(), 1U);
     EXPECT_EQ(done.status.code(), Code::kResourceExhausted);
     EXPECT_FALSE(test.operation->result().ledger);
     EXPECT_FALSE(test.operation->result().registry);
-    EXPECT_EQ(test.store->reads, 1U);
+    EXPECT_EQ(test.store->reads, 2U);
     pressure.reset();
+    test.store->retained_completion = {};
     test.operation.reset();
     test.credits.seal();
     EXPECT_EQ(test.credits.budget.snapshot().allocated[LoadCredits::kBytes], 0U);

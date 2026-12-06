@@ -7,13 +7,15 @@ import io
 import json
 import tempfile
 import subprocess
+import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from fixture import LABEL, Cluster, redact, docker
+from kv_node import arguments as kv_arguments
 from run import capacity
-from allocation import start_node
+from allocation import OVERRIDES, OVERRIDES_TARGET, merged, start_node, toml_text
 
 
 class Daemon:
@@ -77,6 +79,107 @@ class FixtureTest(unittest.TestCase):
             start_node(cluster, 0, Path(directory), (), "10.20.30.4")
             self.assertIn(("--security-opt", "seccomp=unconfined"),
                           tuple(zip(calls[0], calls[0][1:])))
+
+    def test_a_case_adds_its_service_overrides_to_those_every_node_container_carries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            info = lambda cluster: json.dumps(
+                [{"NetworkSettings": {"Networks": {cluster.run_id: {"IPAddress": "10.20.30.4"}}}}])
+
+            def mounted(cluster):
+                calls = []
+                cluster.command = lambda *args: calls.append(args) or (info(cluster) if args[0] == "inspect" else "created")
+                start_node(cluster, 0, Path(directory), (), "10.20.30.4")
+                return next(value for flag, value in zip(calls[0], calls[0][1:])
+                            if flag == "--mount" and value.endswith(f"target={OVERRIDES_TARGET},readonly"))
+
+            self.assertEqual(mounted(Cluster("image", directory)),
+                             f"type=bind,source={OVERRIDES},target={OVERRIDES_TARGET},readonly")
+            text = "[storage]\nstream_chunk_capacity_bytes = 1048576\n[balance]\ntarget_partitions_per_owner = 4\n"
+            cluster = Cluster("image", directory, service_overrides=(("chunk-kv", text),))
+            source = cluster.artifacts / "overrides"
+            self.assertEqual(mounted(cluster), f"type=bind,source={source},target={OVERRIDES_TARGET},readonly")
+            # The case's keys are laid over the file of its kind: it keeps the test timing it does not name.
+            shared = tomllib.loads((OVERRIDES / "chunk-kv.toml").read_text())
+            carried = tomllib.loads((source / "chunk-kv.toml").read_text())
+            self.assertEqual(carried["storage"],
+                             {**shared.get("storage", {}), "stream_chunk_capacity_bytes": 1048576})
+            self.assertEqual(carried["balance"], {**shared["balance"], "target_partitions_per_owner": 4})
+            self.assertEqual({key: value for key, value in carried.items() if key not in ("storage", "balance")},
+                             {key: value for key, value in shared.items() if key not in ("storage", "balance")})
+            # The other kinds are carried as they are.
+            others = lambda directory: {path.name: path.read_text() for path in directory.iterdir()
+                                        if path.name != "chunk-kv.toml"}
+            self.assertEqual(others(source), others(OVERRIDES))
+            # A case about the defaults of the product carries no file for that kind.
+            plain = Cluster("image", directory, service_overrides=(("chunk-kv", None),))
+            mounted(plain)
+            self.assertFalse((plain.artifacts / "overrides" / "chunk-kv.toml").exists())
+            self.assertEqual(others(plain.artifacts / "overrides"), others(OVERRIDES))
+
+    def test_an_override_table_is_written_back_as_the_toml_it_was_read_from(self):
+        table = {"catalog_refresh_interval_ms": 1000, "name": "a \"quoted\" value", "enabled": True,
+                 "ports": [1, 2], "storage": {"stream_chunk_capacity_bytes": 1048576},
+                 "outer": {"inner": {"key": 1.5}}}
+        self.assertEqual(tomllib.loads(toml_text(table)), table)
+        self.assertEqual(merged({"a": {"b": 1, "c": 2}, "d": 3}, {"a": {"c": 4}, "e": {"f": 5}}),
+                         {"a": {"b": 1, "c": 4}, "d": 3, "e": {"f": 5}})
+        with self.assertRaisesRegex(ValueError, "nested array"):
+            toml_text({"servers": [{"host": "a"}]})
+
+    def test_a_direct_kv_node_takes_its_tunables_from_the_configuration_of_its_case(self):
+        with tempfile.TemporaryDirectory() as directory:
+            text = "[server]\nkeepalive_interval_secs = 1\n"
+            cluster = Cluster("image", directory, wire_replicas=False, kv_config=text)
+            started = []
+
+            def start(*args, **options):
+                started.append((args, options))
+                return "10.20.30.4"
+
+            with patch("fixture.create_network", return_value=None), patch("fixture.start_node", start), \
+                    patch.object(Cluster, "ready"):
+                cluster.start()
+            data, arguments, options = started[0][0][2], started[0][0][3], started[0][1]
+            written = (data / "kv.toml").read_text()
+            self.assertTrue(written.startswith('election_profile = "e2e"\n' + text))
+            node = written[written.index("[node]"):]
+            for line in ('root = "/opt/crowdb/data/kv"', "management_port = 7000", "replica = 1",
+                         'kv_backend = "block"', 'wal_backend = "block-device"', "stores = [0]", "groups = [1]"):
+                self.assertIn(line, node)
+            self.assertEqual(arguments, ("server", "paxos-kv", "--config", "/opt/crowdb/data/kv.toml",
+                                         "--log-dir", "/opt/crowdb/data/log/kv", "--log"))
+            self.assertNotIn("mounts", options)
+
+    def test_wired_nodes_get_their_groups_from_the_fixture_before_they_are_wired(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cluster = Cluster("image", directory, node_count=2, store_ids=(0, 0), groups=(0, 1))
+            calls, written = [], []
+
+            def start(_cluster, _index, data, *_args, **_options):
+                written.append((data / "kv.toml").read_text())
+                return "10.20.30.4"
+
+            with patch("fixture.create_network", return_value=None), patch("fixture.start_node", start), \
+                    patch("fixture.ready_nodes", lambda _origins, _stores, groups, *_: calls.append(("ready", groups))), \
+                    patch("fixture.create_groups", lambda _origins, _stores, groups, _: calls.append(("create", groups))), \
+                    patch("fixture.wire_nodes", lambda *args: calls.append(("wire", args[3]))):
+                cluster.start()
+                cluster.ready()
+            self.assertTrue(all("groups = []" in text.split("[node]")[1] for text in written))
+            self.assertEqual(calls, [("ready", ((), ())), ("create", (0, 1)), ("wire", (0, 1)),
+                                     ("ready", ((0, 1), (0, 1)))])
+
+    def test_kv_node_keys_are_written_into_the_node_table(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cluster = Cluster("image", directory, node_count=1, store_ids=(0,),
+                              node_keys=({"node_id": 2, "instance_id": 9001},))
+            data = Path(directory) / "data"
+            data.mkdir()
+            kv_arguments(cluster, 0, "10.20.30.4", data)
+            node = (data / "kv.toml").read_text().split("[node]")[1]
+            for line in ("node_id = 2", "instance_id = 9001", 'management_addr = "10.20.30.4"',
+                         'management_advertise_addr = "10.20.30.4"'):
+                self.assertIn(line, node)
 
     def test_invalid_pid_budget_fails_before_allocating_a_node(self):
         with tempfile.TemporaryDirectory() as directory:

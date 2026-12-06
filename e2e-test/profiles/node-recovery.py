@@ -5,7 +5,6 @@
 """Independent cluster cleanup, persistent endpoint changes and voting catch-up."""
 import json
 from bridge_node import start_node, origin_for, browser
-import default_ports as ports
 from setup_choices import diskless_setup
 
 
@@ -61,15 +60,24 @@ def verify(docker, request, wait, image, network, names, origins, cluster):
         assert updated["node_id"] == joined["node_id"] and updated["rack_id"] == 2 and updated["host"] == changed, updated
         assert updated["physical_host_id"] == "one-docker-host"
     origins.append(origin)
-    for gid, replica_id in [(0, 601), (3, 600)]:
-        request(origins[0], f"/api/stores/0/groups/{gid}/replicas", {"node_id":joined["node_id"], "replica_id":replica_id})
-        topology = json.loads(docker("exec", name, "curl", "-fsS", f"http://127.0.0.1:{ports.PAXOS_KV_SERVER_MGMT_BASE}/topology"))
+    # The kv-server of these nodes listens where their setup says, not on the default port.
+    kv_port = diskless_setup()["services"][0]["listeners"]["http_port"]
+    for gid in (0, 3):
+        # Group 0 gives the replica its id; the request does not name one.
+        replica_id = request(origins[0], f"/api/stores/0/groups/{gid}/replicas", {"node_id":joined["node_id"]})["replica_id"]
+        # The request returns once the addition is checked; the console reports when it is done.
+        wait(lambda: request(origins[0], f"/api/stores/0/groups/{gid}"),
+             lambda group: (group.get("change") or {}).get("step") == "done", "replica addition", budget=60)
+        topology = json.loads(docker("exec", name, "curl", "-fsS", f"http://127.0.0.1:{kv_port}/topology"))
         group = next(group for store in topology["stores"] if store["store_id"] == 0 for group in store["groups"] if group["group_id"] == gid)
         assert group["local_replica_id"] == replica_id and group["read_state"]["contiguous_applied"] > 0, group
         for peer in names[:3]:
-            topology = json.loads(docker("exec", peer, "curl", "-fsS", f"http://127.0.0.1:{ports.PAXOS_KV_SERVER_MGMT_BASE}/topology"))
+            topology = json.loads(docker("exec", peer, "curl", "-fsS", f"http://127.0.0.1:{kv_port}/topology"))
             group = next(group for store in topology["stores"] if store["store_id"] == 0 for group in store["groups"] if group["group_id"] == gid)
             assert any(remote["id"] == replica_id and remote["voting"] for remote in group["remotes"]), group
-    assert request(origin, "/api/stores/0/groups/3/kv/get?key=remote-quorum")["value_utf8"] == "wired"
+    # A membership change returns before the group has elected the leader of
+    # its new epoch: the read is answered once it has.
+    wait(lambda: request(origin, "/api/stores/0/groups/3/kv/get?key=remote-quorum"),
+         lambda result: result["value_utf8"] == "wired", "data group read after its membership change")
     assert request(origin, "/api/node/status")["cluster_id"] == cluster
     print("Independent cluster cleanup, authenticated persistent IP/rack update and snapshot/WAL voting catch-up passed", flush=True)

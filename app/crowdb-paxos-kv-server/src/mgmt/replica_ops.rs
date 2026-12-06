@@ -8,9 +8,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use tracing::{debug, info};
 
-use crowdb_paxos_kv::cluster::group_election::LeaderElection;
 use crowdb_paxos_kv::cluster::paxos_kv_server::PaxosKvServer;
-use crowdb_paxos_kv::cluster::remote_replica::PxRemoteReplica;
+use crowdb_paxos_kv::paxos::MAX_MEMBERSHIP_EPOCH;
 use crowdb_protocol::mgmt::{RemoteListResponse, RemoteReplicaInfo, TopologyResponse};
 
 use super::{err_json, ErrorResponse, RegistryArc};
@@ -65,8 +64,8 @@ pub(super) async fn list_remote_replicas(
         ),
         request_body = Vec<RemoteReplicaInfo>,
         responses(
-            (status = 200, description = "Remote replicas added"),
-            (status = 400, description = "Invalid remote replica", body = ErrorResponse),
+            (status = 200, description = "Remote replicas added; with the local replica's own entry, the local replica became a voting member"),
+            (status = 400, description = "Invalid remote replica, or the local replica's entry without `voting: true` and a membership epoch", body = ErrorResponse),
             (status = 404, description = "Store or group not found", body = ErrorResponse)
         )
     )]
@@ -76,11 +75,53 @@ pub(super) async fn add_remote_replicas(
     headers: HeaderMap,
     Json(remotes): Json<Vec<RemoteReplicaInfo>>,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
+    if headers.contains_key(crowdb_protocol::mgmt::SYSTEM_INSTALL_CONDITION) {
+        if (sid, gid) != (0, 0) {
+            return Err(err_json(
+                StatusCode::BAD_REQUEST,
+                "install evidence applies only to Group 0",
+            ));
+        }
+        return super::system_bootstrap::begin(&state)?
+            .run(async move { apply_add(state, (sid, gid), headers, remotes).await })
+            .await;
+    }
+    apply_add(state, (sid, gid), headers, remotes).await
+}
+
+async fn verify_install_condition(
+    state: &RegistryArc,
+    store: &crowdb_paxos_kv::cluster::px_kv_store::PxKvStore,
+    headers: &HeaderMap,
+) -> Result<(), super::system_bootstrap::ManagementError> {
+    if let Some(condition) = headers.get(crowdb_protocol::mgmt::SYSTEM_INSTALL_CONDITION) {
+        let current = super::system_bootstrap::read_install_evidence(state, store).await?;
+        let digest = current
+            .fingerprint()
+            .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let boundary = check_boundary_slot(headers, current.boundary)?.unwrap_or(0);
+        if current.durable_slot < boundary || condition.as_bytes() != digest.as_bytes() {
+            return Err(err_json(
+                StatusCode::CONFLICT,
+                "Group 0 identity, membership or applied evidence changed; collect evidence again",
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn apply_add(
+    state: RegistryArc,
+    (sid, gid): (u64, u64),
+    headers: HeaderMap,
+    remotes: Vec<RemoteReplicaInfo>,
+) -> Result<StatusCode, super::system_bootstrap::ManagementError> {
     let store = state
         .get_store(sid)
         .ok_or_else(|| err_json(StatusCode::NOT_FOUND, format!("store {sid} not found")))?;
-    let membership_guard = store.membership_guard(gid);
-    let _membership_guard = membership_guard.lock().await;
+    let guard = store.membership_guard(gid);
+    let _membership = guard.lock().await;
+    verify_install_condition(&state, &store, &headers).await?;
     // Resolve the group after taking the membership guard. A concurrent
     // membership mutation may have published a replacement while this
     // request was waiting; continuing with the earlier Arc would apply the
@@ -92,21 +133,25 @@ pub(super) async fn add_remote_replicas(
         )
     })?;
     let expected_epoch = check_expected_epoch(&headers, group.membership_epoch())?;
+    let boundary = check_boundary_slot(&headers, group.membership_boundary_slot())?;
 
+    // The local replica's own entry belongs to one request only: the install
+    // that promotes a joining replica. It votes from the membership epoch
+    // that request installs. The entry's endpoint is not used.
     let local_id = group.local_replica().id;
-    for r in &remotes {
-        if r.replica_id == local_id {
-            return Err(err_json(
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "cannot add local replica {} as remote; local replicas are managed with the group",
-                    r.replica_id
-                ),
-            ));
-        }
+    let (local, remotes): (Vec<_>, Vec<_>) = remotes.into_iter().partition(|r| r.replica_id == local_id);
+    let promote_local = !local.is_empty();
+    if promote_local && (expected_epoch.is_none() || local.iter().any(|r| !r.voting)) {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "local replica {local_id} is named only by the install that makes it a voting member: \
+                 `voting: true` with a membership epoch"
+            ),
+        ));
     }
     if expected_epoch == Some(group.membership_epoch()) {
-        if remotes_match_existing(&group, &remotes) {
+        if remotes_match_existing(&group, &remotes) && (!promote_local || group.local_replica().voting) {
             return Ok(StatusCode::OK);
         }
         return Err(err_json(
@@ -122,6 +167,7 @@ pub(super) async fn add_remote_replicas(
         s = sid,
         g = gid,
         count = remotes.len(),
+        promote_local,
         "adding remote replicas via management API"
     );
     for r in &remotes {
@@ -138,10 +184,15 @@ pub(super) async fn add_remote_replicas(
         .iter()
         .map(|r| (r.replica_id, r.endpoint.clone(), r.voting))
         .collect();
-    let new_group = rebuild_group_with_new_remotes(&group, &new_remotes);
-    let new_group = new_group;
+    let mut new_group = rebuild_group_with_new_remotes(&group, &new_remotes, true);
+    if promote_local {
+        new_group.set_local_voting(true);
+    }
     if let Some(epoch) = expected_epoch {
         new_group.set_membership_epoch(epoch);
+    }
+    if let Some(boundary) = boundary {
+        new_group.set_membership_boundary_slot(boundary);
     }
     new_group.local_replica().set_endpoint(
         store
@@ -162,6 +213,7 @@ pub(super) async fn add_remote_replicas(
         s = sid,
         g = gid,
         count = remotes.len(),
+        promote_local,
         "remote replicas added via management API"
     );
     Ok(StatusCode::OK)
@@ -199,6 +251,7 @@ pub(super) async fn remove_remote_replica(
         )
     })?;
     let expected_epoch = check_expected_epoch(&headers, group.membership_epoch())?;
+    let boundary = check_boundary_slot(&headers, group.membership_boundary_slot())?;
 
     let local_id = group.local_replica().id;
     if rid == local_id {
@@ -243,25 +296,13 @@ pub(super) async fn remove_remote_replica(
     // `add_remote_replica` calls over the *surviving* members would bump
     // the epoch once per survivor instead of once for the actual removal.
     let mut new_group = rebuild_group_with_same_config(&group);
-    new_group.set_remote_replicas(
-        group
-            .remote_replica_info()
-            .into_iter()
-            .map(|(id, endpoint, voting)| PxRemoteReplica::new(id, endpoint.to_string()).with_voting(voting))
-            .collect(),
-    );
+    new_group.set_remote_replicas(crate::recovery::group_rebuild::carried_remotes(&group));
     new_group.remove_remote_replica(rid);
     if let Some(epoch) = expected_epoch {
         new_group.set_membership_epoch(epoch);
     }
-    let current_term = group.local_replica().current_term_snapshot();
-    if new_group.quorum() == 1 {
-        new_group.local_replica().become_leader();
-        new_group.local_replica().persist_current_vote().await;
-        new_group.stamp_proposing_term(current_term);
-    } else if group.leader_id() == rid {
-        new_group.local_replica().become_follower(current_term);
-        new_group.local_replica().clear_vote_lockout();
+    if let Some(boundary) = boundary {
+        new_group.set_membership_boundary_slot(boundary);
     }
     new_group.local_replica().set_endpoint(
         store
@@ -319,6 +360,7 @@ pub(super) async fn batch_add_remote_replicas(
         )
     })?;
     let expected_epoch = check_expected_epoch(&headers, group.membership_epoch())?;
+    let boundary = check_boundary_slot(&headers, group.membership_boundary_slot())?;
 
     let local_id = group.local_replica().id;
     let mut new_remotes = Vec::new();
@@ -376,10 +418,13 @@ pub(super) async fn batch_add_remote_replicas(
         .iter()
         .map(|r| (r.replica_id, r.endpoint.clone(), r.voting))
         .collect();
-    let new_group = rebuild_group_with_new_remotes(&group, &remotes_tuple);
+    let new_group = rebuild_group_with_new_remotes(&group, &remotes_tuple, true);
     let new_group = new_group;
     if let Some(epoch) = expected_epoch {
         new_group.set_membership_epoch(epoch);
+    }
+    if let Some(boundary) = boundary {
+        new_group.set_membership_boundary_slot(boundary);
     }
     new_group.local_replica().set_endpoint(
         store
@@ -419,6 +464,13 @@ pub(super) fn check_expected_epoch(
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
         .ok_or_else(|| err_json(StatusCode::BAD_REQUEST, "invalid membership epoch header"))?;
+    // The epoch is the high half of the election term.
+    if expected > MAX_MEMBERSHIP_EPOCH {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            format!("membership epoch {expected} exceeds {MAX_MEMBERSHIP_EPOCH}"),
+        ));
+    }
     // A freshly-created replacement replica has no persisted peers yet, so
     // it can legitimately join an already-advanced authority epoch. The
     // endpoint callers pass the complete successor from Group 0; retain a
@@ -435,6 +487,58 @@ pub(super) fn check_expected_epoch(
         ));
     }
     Ok(Some(expected))
+}
+
+const REPLICA_ID_HEADER: &str = "x-crowdb-replica-id";
+
+/// A removal that names the replica it means removes that replica only:
+/// one that arrives late, or at the wrong node, finds another replica of
+/// the group here and removes nothing. The named replica is not on this
+/// node, which the caller hears as it hears a group that is gone.
+pub(super) fn check_named_replica(
+    headers: &HeaderMap,
+    local_replica_id: u64,
+) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+    let Some(value) = headers.get(REPLICA_ID_HEADER) else {
+        return Ok(());
+    };
+    let named = value
+        .to_str()
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| err_json(StatusCode::BAD_REQUEST, "invalid replica id header"))?;
+    if named != local_replica_id {
+        return Err(err_json(
+            StatusCode::NOT_FOUND,
+            format!("replica {named} is not on this node: the replica here is {local_replica_id}"),
+        ));
+    }
+    Ok(())
+}
+
+const MEMBERSHIP_BOUNDARY_HEADER: &str = "x-crowdb-membership-boundary-slot";
+
+/// The boundary that comes with the epoch being installed: the highest slot
+/// an earlier configuration may have decided. It never moves back.
+fn check_boundary_slot(
+    headers: &HeaderMap,
+    current: u64,
+) -> Result<Option<u64>, (StatusCode, Json<ErrorResponse>)> {
+    let Some(value) = headers.get(MEMBERSHIP_BOUNDARY_HEADER) else {
+        return Ok(None);
+    };
+    let boundary = value
+        .to_str()
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| err_json(StatusCode::BAD_REQUEST, "invalid membership boundary header"))?;
+    if boundary < current {
+        return Err(err_json(
+            StatusCode::CONFLICT,
+            format!("membership boundary {boundary} is below the installed boundary {current}"),
+        ));
+    }
+    Ok(Some(boundary))
 }
 
 fn remotes_match_existing(

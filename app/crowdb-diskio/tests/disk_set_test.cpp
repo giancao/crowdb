@@ -67,7 +67,7 @@ TEST(DiskSet, AddAndFindDisk)
     auto found = set.find_disk({1, 1});
     ASSERT_NE(found, nullptr);
     EXPECT_EQ(found->id(), (crowdb::diskio::DiskId{1, 1}));
-    EXPECT_EQ(found->type(), crowdb::diskio::DiskType::Block);
+    EXPECT_EQ(found->type(), crowdb::diskio::DiskType::File);
 
     set.shutdown();
     EXPECT_EQ(set.size(), 0u);

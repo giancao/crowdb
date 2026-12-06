@@ -1,12 +1,12 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-use crowdb_paxos_kv_client::{ChunkSlotMapClient, PaxosKvClient};
-use crowdb_protocol::chunk_slot::{
-    ChunkServiceHandoff, ChunkServiceIncarnation, ChunkSlot, ChunkSlotAuthority, ChunkSlotBootstrap,
-    ChunkSlotTransfer, ChunkStorageGroup,
+use crowdb_paxos_kv_client::{ChunkHashSlotMapClient, PaxosKvClient};
+use crowdb_protocol::chunk_hash_slot::{
+    ChunkHashSlot, ChunkHashSlotAuthority, ChunkHashSlotBootstrap, ChunkHashSlotTransfer,
+    ChunkServiceHandoff, ChunkServiceIncarnation, ChunkStorageGroup,
 };
-use crowdb_protocol::key::{ChunkSlotFenceKey, TextKey};
+use crowdb_protocol::key::{ChunkHashSlotFenceKey, TextKey};
 use std::sync::Arc;
 
 pub(super) struct TestHandoffCluster {
@@ -16,8 +16,8 @@ pub(super) struct TestHandoffCluster {
 impl TestHandoffCluster {
     pub(super) async fn start() -> Self {
         let kv = Arc::new(super::client_data::fixture_client().await);
-        ChunkSlotMapClient::new(Arc::clone(&kv))
-            .initialize_layout(&ChunkSlotBootstrap {
+        ChunkHashSlotMapClient::new(Arc::clone(&kv))
+            .initialize_layout(&ChunkHashSlotBootstrap {
                 service_instances: vec![1, 2],
                 storage_groups: vec![ChunkStorageGroup {
                     store_id: 0,
@@ -27,7 +27,10 @@ impl TestHandoffCluster {
             .await
             .unwrap();
         for transfer in &Self::plan(2).record().transfers {
-            let path = ChunkSlotFenceKey { slot: transfer.slot }.to_path();
+            let path = ChunkHashSlotFenceKey {
+                hash_slot: transfer.hash_slot,
+            }
+            .to_path();
             kv.put_cas(
                 0,
                 1,
@@ -43,13 +46,13 @@ impl TestHandoffCluster {
 
     pub(super) fn plan(target_id: u64) -> ChunkServiceHandoff {
         let transfers = [0, 1]
-            .map(|slot| ChunkSlotTransfer {
-                slot: ChunkSlot::try_from(slot).unwrap(),
+            .map(|hash_slot| ChunkHashSlotTransfer {
+                hash_slot: ChunkHashSlot::try_from(hash_slot).unwrap(),
                 previous: Some(
-                    ChunkSlotAuthority::new(1, ChunkServiceIncarnation::try_from([1; 16]).unwrap(), 7)
+                    ChunkHashSlotAuthority::new(1, ChunkServiceIncarnation::try_from([1; 16]).unwrap(), 7)
                         .unwrap(),
                 ),
-                target: ChunkSlotAuthority::new(
+                target: ChunkHashSlotAuthority::new(
                     target_id,
                     ChunkServiceIncarnation::try_from([2; 16]).unwrap(),
                     8,

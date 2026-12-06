@@ -21,7 +21,7 @@ vi.mock('./api', async original => ({ ...await original<typeof import('./api')>(
 }));
 afterEach(() => { vi.clearAllMocks(); localStorage.clear(); });
 it('creates through the parent menu and keeps resource operations out of the center toolbar', async () => {
-  render(<DomainProvider><SelectionProvider><DatasetView active readonly={false} showActivity={false} /></SelectionProvider></DomainProvider>);
+  render(<DomainProvider><SelectionProvider><DatasetView active showActivity={false} /></SelectionProvider></DomainProvider>);
   await act(async () => {});
   fireEvent.contextMenu(screen.getByRole('button', { name: 'Datasets' }));
   await act(async () => fireEvent.click(screen.getByRole('menuitem', { name: 'Create Dataset…' })));
@@ -70,18 +70,6 @@ it('renaming a weighted member keeps every partition definition on the same weig
     if (value.definition.kind === 'weighted_partition') expect(value.definition.weights.map(weight => weight.name)).toEqual(['training', 'test']);
   }
 });
-it('readonly exposes inspection without creation, import or lifecycle mutations', async () => {
-  vi.mocked(api.listDatasets).mockResolvedValueOnce({ entries: [{ id: '1'.repeat(32), name: 'readonly-demo', namespace: 'dataset-ns', latest: null, stable: null }], after: null });
-  render(<DomainProvider><SelectionProvider><DatasetView active readonly showActivity={false} /></SelectionProvider></DomainProvider>);
-  await act(async () => {});
-  expect(screen.queryByRole('button', { name: 'Create Dataset' })).toBeNull();
-  fireEvent.click(within(screen.getByRole('navigation', { name: 'Dataset tree' })).getByRole('button', { name: 'readonly-demo' }));
-  await act(async () => {});
-  expect(screen.queryByRole('button', { name: 'New Snapshot' })).toBeNull();
-  expect(screen.queryByRole('button', { name: 'Reclaim Snapshot' })).toBeNull();
-  expect(api.mutate).not.toHaveBeenCalled();
-  expect(screen.queryByText('Session activity')).toBeNull();
-});
 it('identical retry preserves the candidate and uses the returned head without status queries', async () => {
   const { publish, retryIdentical, useObservedHead } = await import('./operation');
   const operation: import('./operation').Operation = { version: 2, dataset: 'retry', kind: 'snapshot', resource: '3'.repeat(32), expectedHead: null,
@@ -113,7 +101,7 @@ it('storage failure stops a preparation before its network mutation', async () =
 it('reclamation confirmation keeps its exact Snapshot target across navigation', async () => {
   const { Actions } = await import('./Actions');
   const complete = vi.fn();
-  const props = { action: 'reclaim' as const, readonly: false, capabilities: ['snapshot-reclaim'], complete };
+  const props = { action: 'reclaim' as const, capabilities: ['snapshot-reclaim'], complete };
   const { rerender } = render(<Actions {...props} selected={{ kind: 'snapshot', dataset: 'demo', snapshot: '1'.repeat(32) }} />);
   rerender(<Actions {...props} selected={{ kind: 'snapshot', dataset: 'demo', snapshot: '2'.repeat(32) }} />);
   await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Confirm reclamation' })));

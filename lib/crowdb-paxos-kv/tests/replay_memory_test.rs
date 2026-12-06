@@ -33,10 +33,7 @@ async fn binary_replay_keeps_small_record_history_within_one_gibibyte() {
     let directory = temp.path().join("group1");
     std::fs::create_dir(&directory).unwrap();
     let mut file = std::io::BufWriter::new(std::fs::File::create(directory.join("seg-0000001.ck")).unwrap());
-    file.write_all(&0x5345_474D_u32.to_le_bytes()).unwrap();
-    file.write_all(&1_u16.to_le_bytes()).unwrap();
-    file.write_all(&1_u64.to_le_bytes()).unwrap();
-    file.write_all(&1_u64.to_le_bytes()).unwrap();
+    let mut offset = 0_u64;
     for slot in 1..=COUNT {
         let entry = PxLogEntry {
             slot,
@@ -44,8 +41,12 @@ async fn binary_replay_keeps_small_record_history_within_one_gibibyte() {
             term: 7,
             payload: Bytes::from(vec![u8::try_from(slot % 251).unwrap(); PAYLOAD]).into(),
         };
-        file.write_all(&WALRecord::from_accepted(1, &entry).encode())
-            .unwrap();
+        let encoded = WALRecord::from_accepted(1, &entry).encode_at(
+            crowdb_paxos_kv::wal::record::SegmentEpoch::from_bits(1).unwrap(),
+            offset,
+        );
+        offset += encoded.len() as u64;
+        file.write_all(&encoded).unwrap();
     }
     file.flush().unwrap();
     drop(file);

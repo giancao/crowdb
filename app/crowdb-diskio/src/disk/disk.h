@@ -19,6 +19,7 @@ namespace crowdb::diskio
 
 enum class DiskType : std::uint8_t {
     Block,
+    File,
     Null,
     Mem,
 };
@@ -35,6 +36,18 @@ class Disk
     virtual IoEngine              *engine()                       = 0;
     [[nodiscard]] virtual DiskId   id() const                     = 0;
     virtual Zone                  *find_zone(uint32_t zone_index) = 0;
+
+    [[nodiscard]] bool requires_fsync(bool requested) const
+    {
+        switch (type()) {
+        case DiskType::File:
+            return true;
+        case DiskType::Block:
+            return !is_o_direct();
+        default:
+            return requested;
+        }
+    }
 
   protected:
     std::vector<Zone> zones_;

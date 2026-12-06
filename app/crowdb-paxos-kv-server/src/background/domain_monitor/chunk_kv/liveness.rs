@@ -11,7 +11,10 @@ use crowdb_protocol::{
 };
 use std::collections::HashSet;
 
-pub(super) async fn live_processes(control: &Group0ControlPlane) -> Result<HashSet<u64>, String> {
+pub(super) async fn live_processes(
+    control: &Group0ControlPlane,
+    max_clock_skew_ms: u64,
+) -> Result<HashSet<u64>, String> {
     let rows = control
         .scan_all_prefix(Bytes::from(StreamProcessLeaseKey::prefix_all()), 256)
         .await
@@ -28,7 +31,14 @@ pub(super) async fn live_processes(control: &Group0ControlPlane) -> Result<HashS
         if row.key.as_ref() != key.to_path().as_bytes() {
             return Err("stream process lease differs from its key".into());
         }
-        if lease.identity.purpose == StreamPurpose::Wal && lease.expires_at_ms > now {
+        if lease.identity.purpose == StreamPurpose::Wal
+            && lease
+                .expires_at_ms
+                .max(lease.grant_expires_at_ms)
+                .max(lease.prior_exclusion_deadline_ms)
+                .saturating_add(max_clock_skew_ms)
+                > now
+        {
             live.insert(lease.identity.instance_id);
         }
     }

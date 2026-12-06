@@ -1,5 +1,10 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
+#[path = "common/bound_node.rs"]
+mod bound_node;
+#[path = "common/memory_kv.rs"]
+mod memory_kv;
+
 use axum::response::IntoResponse;
 use axum::{
     body::Body,
@@ -7,7 +12,7 @@ use axum::{
     routing::any,
 };
 use crowdb_console_shared::{config::ServerEntry, ConsoleConfig};
-use crowdb_web::{router, AppState};
+use crowdb_web::router;
 use tower::ServiceExt;
 const PREFIX: &str = "s3://iceberg/11111111111111111111111111111111/22222222222222222222222222222222/33333333333333333333333333333333/";
 const CREDENTIALS: &str = "/v1/namespaces/ns/tables/events/credentials?table-id=33333333333333333333333333333333&storage-namespace-id=22222222222222222222222222222222&format-version=2";
@@ -15,7 +20,8 @@ const CREDENTIALS: &str = "/v1/namespaces/ns/tables/events/credentials?table-id=
 #[tokio::test]
 async fn files_use_configured_origin_fresh_writer_grants_and_authorized_table_prefix() {
     let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("iceberg-file-proxy");
-    crowdb_monitor::ServerCredentials::load_or_create(root.path()).unwrap();
+    std::fs::create_dir_all(root.path().join("console")).unwrap();
+    crowdb_monitor::ServerCredentials::load_or_create(&root.path().join("console")).unwrap();
     let upstream = axum::Router::new().route("/*path", any(|request: Request<Body>| async move {
         if request.uri().path().ends_with("/credentials") {
             assert!(request.headers()["authorization"].to_str().unwrap().starts_with("Bearer "));
@@ -40,7 +46,8 @@ async fn files_use_configured_origin_fresh_writer_grants_and_authorized_table_pr
     config
         .servers
         .push(ServerEntry::new("console-access-iceberg", origin));
-    let app = router(AppState::with_runtime_root(config, root.path().to_owned()));
+    let node = bound_node::TestBoundNode::start(config, root.path()).await;
+    let app = router(node.state.clone());
     for (credential, location, expected) in [
         (CREDENTIALS.to_owned(), format!("{PREFIX}data/new.parquet"), StatusCode::OK),
         (CREDENTIALS.to_owned(), format!("{}data/new.parquet", PREFIX.replace("33333333", "44444444")), StatusCode::BAD_REQUEST),

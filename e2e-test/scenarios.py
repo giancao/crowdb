@@ -7,8 +7,10 @@ import threading
 import time
 from dataclasses import dataclass
 from contextlib import nullcontext
+from pathlib import Path
 
 from browser_batch import run_browser_batches
+from case_times import longest_first, previous_seconds
 from resource_dispatch import run_with_resources
 
 from fixture import Cluster
@@ -31,21 +33,13 @@ from deployment_anonymous_fixture import AnonymousReleaseCluster
 from deployment_browser_fixture import DeploymentBrowserCluster
 from deployment_listener_fixture import FixedListenerAccessCluster
 from console_fixture import ConsoleCluster
-from console_access_fixture import AccessDeploymentCluster
-from console_lifetime_fixture import DisposableWebCluster
-from console_recovery_fixture import RecoveringWebCluster
-from console_web_fixture import ConsoleWebCluster
-from console_bootstrap_fixture import BootstrapWebCluster
 from console_shell_fixture import ShellBrowserCluster
 from console_discovery_browser_fixture import DiscoveryBrowserCluster
 from console_cli_fixture import CliContainerCluster
-from console_cli_target import CliAttachedCluster
+from console_cli_target import CliAttachedCluster, CliMembershipCluster
 from oci_reference_fixture import OciReferenceCluster
 from console_native_fixture import NativeConsoleCluster
-from console_standalone_fixture import StandaloneWebCluster
-from console_registry_fixture import RegistryWebCluster
-from console_typed_fixture import TypedWebCluster
-from console_wal_fixture import WalWebCluster
+from console_node_web_fixture import NodeWebCluster, NODE_MEMORY_MIB
 from diskio_fixture import DiskioCluster, DiskioDiscoveryCluster, DiskioSemanticCluster
 
 
@@ -60,7 +54,9 @@ class Case:
     restart: bool = False
     groups_per_node: tuple | None = None
     persisted_paths: tuple = ()
-    node_args: tuple | None = None
+    node_keys: tuple | None = None
+    kv_config: str | None = None
+    service_overrides: tuple = ()
     advertise: bool = False
     service_selection: tuple = ()
     diskio_backend: str | None = None
@@ -82,14 +78,16 @@ class Case:
     s3_node_fault: bool = False
     s3_policy: bool = False
     access_protocol: bool = False
+    large_part_disks: bool = False
     iceberg_native_files: bool = False
     iceberg_catalog_lifecycle: bool = False
     iceberg_gc: bool = False
     iceberg_gc_page_items: int | None = None
     iceberg_gc_interval_ms: int | None = 100
+    iceberg_file_grant_ttl_ms: int | None = None
+    iceberg_gc_retry_base_ms: int | None = None
     iceberg_gc_catalogs: tuple = ()
     iceberg_deferred_access: bool = False
-    console_web: bool = False
     preserve_network: bool = False
     native_client: bool = False
     native_disk_gib: tuple = (80, 8, 8)
@@ -104,7 +102,8 @@ class Case:
     native_observations: bool = False
     native_browser: str | None = None
     shell_browser: str | None = None
-    shell_observations: bool = False
+    node_stage: str = "formed"
+    spare_node: bool = False
     console_browser: str | None = None
     cli_replay: str | None = None
     oci_reference: str | None = None
@@ -115,23 +114,25 @@ class Case:
     client_timeout: int = 120
 
 
+KV_HEARTBEAT_EVERY_SECOND = "[server]\nkeepalive_interval_secs = 1\n"
+
 KV_CASES = (
-    Case("kv.metadata", "kv::slot_handoff::a_replacement_controller_resumes_partial_fences_without_replacing_the_cohort", groups=(0, 1)),
-    Case("kv.metadata", "kv::slot_handoff::competing_cohorts_use_the_service_head_revision_and_reject_stale_maps", groups=(0, 1)),
-    Case("kv.metadata", "kv::slot_publication::missing_cached_endpoint_refreshes_dynamic_owner_before_routing", groups=(0, 1)),
-    Case("kv.metadata", "kv::slot_publication::stale_epoch_publications_are_conflicts_and_concurrent_regrants_preserve_all_slots", groups=(0, 1)),
-    Case("kv.metadata", "kv::slot_publication::complete_epoch_publication_is_atomic_idempotent_and_storage_independent", groups=(0, 1)),
-    Case("kv.metadata", "kv::slot_publication::competing_publications_choose_one_complete_epoch_map_without_changing_data_fences", groups=(0, 1)),
-    Case("kv.metadata", "kv::slot_map::initialize_is_atomic_idempotent_and_layer_independent", groups=(0,)),
-    Case("kv.metadata", "kv::slot_map::concurrent_initializers_cannot_combine_different_assignments", groups=(0,)),
-    Case("kv.metadata", "kv::slot_map::paginated_owner_records_preserve_empty_instances", groups=(0,)),
-    Case("kv.metadata", "kv::slot_map_recovery::interrupted_large_bootstrap_resumes_after_crash", groups=(0,),
+    Case("kv.metadata", "kv::hash_slot_handoff::a_replacement_controller_resumes_partial_fences_without_replacing_the_cohort", groups=(0, 1)),
+    Case("kv.metadata", "kv::hash_slot_handoff::competing_cohorts_use_the_service_head_revision_and_reject_stale_maps", groups=(0, 1)),
+    Case("kv.metadata", "kv::hash_slot_publication::missing_cached_endpoint_refreshes_dynamic_owner_before_routing", groups=(0, 1)),
+    Case("kv.metadata", "kv::hash_slot_publication::stale_epoch_publications_are_conflicts_and_concurrent_regrants_preserve_all_hash_slots", groups=(0, 1)),
+    Case("kv.metadata", "kv::hash_slot_publication::complete_epoch_publication_is_atomic_idempotent_and_storage_independent", groups=(0, 1)),
+    Case("kv.metadata", "kv::hash_slot_publication::competing_publications_choose_one_complete_epoch_map_without_changing_data_fences", groups=(0, 1)),
+    Case("kv.metadata", "kv::hash_slot_map::initialize_is_atomic_idempotent_and_layer_independent", groups=(0,)),
+    Case("kv.metadata", "kv::hash_slot_map::concurrent_initializers_cannot_combine_different_assignments", groups=(0,)),
+    Case("kv.metadata", "kv::hash_slot_map::paginated_owner_records_preserve_empty_instances", groups=(0,)),
+    Case("kv.metadata", "kv::hash_slot_map_recovery::interrupted_large_bootstrap_resumes_after_crash", groups=(0,),
          restart=True, persisted_paths=("kv/waldata/store0/group0",)),
-    Case("kv.metadata", "kv::slot_map::service_client_needs_no_storage_map_and_refreshes_same_owner_endpoints", groups=(0,)),
-    Case("kv.metadata", "kv::slot_map_validation::legacy_records_are_never_overwritten", groups=(0,)),
-    Case("kv.metadata", "kv::slot_map_validation::legacy_chunk_state_without_range_bindings_is_not_reinterpreted", groups=(0,)),
-    Case("kv.metadata", "kv::slot_map_validation::corrupt_owner_and_partial_generation_fail_closed", groups=(0,)),
-    Case("kv.metadata", "kv::slot_map_validation::orphan_binding_is_preserved_without_creating_a_head", groups=(0,)),
+    Case("kv.metadata", "kv::hash_slot_map::service_client_needs_no_storage_map_and_refreshes_same_owner_endpoints", groups=(0,)),
+    Case("kv.metadata", "kv::hash_slot_map_validation::legacy_records_are_never_overwritten", groups=(0,)),
+    Case("kv.metadata", "kv::hash_slot_map_validation::legacy_chunk_state_without_range_bindings_is_not_reinterpreted", groups=(0,)),
+    Case("kv.metadata", "kv::hash_slot_map_validation::corrupt_owner_and_partial_generation_fail_closed", groups=(0,)),
+    Case("kv.metadata", "kv::hash_slot_map_validation::orphan_binding_is_preserved_without_creating_a_head", groups=(0,)),
     Case("kv.client", "kv::client_data::put_get_delete_round_trip_via_topology_discovery", (1,)),
     Case("kv.client", "kv::client_data::revision_cas_and_conditional_batch_round_trip", (1,)),
     Case("kv.client", "kv::client_data::batch_write_and_scan", (1,)),
@@ -140,14 +141,15 @@ KV_CASES = (
     Case("kv.client", "kv::domain_monitor::concurrent_domain_monitor_ensure_reconciles_cas_busy", groups=(0,)),
     Case("kv.group0", "kv::membership_cas::independent_clients_cannot_submit_two_changes_or_skip_installation", groups=(0,)),
     Case("kv.membership", "kv::authority::incarnation_change_revokes_old_writes_and_preserves_record_cas", (1,)),
-    Case("kv.membership", "kv::authority::ordinary_and_malformed_writes_cannot_change_slot_authority", (1,)),
+    Case("kv.membership", "kv::authority::ordinary_and_malformed_writes_cannot_change_hash_slot_authority", (1,)),
     Case("kv.membership", "kv::authority::raw_owner_rpc_rejects_malformed_authority_and_cross_namespace_mutation", (1,)),
     Case("kv.group0", "kv::discovery::paused_bootstrap_admits_no_registration_writes",
-         stores_per_node=((),), groups=(), node_args=(("--node-id", "2", "--keepalive-interval", "1"),), advertise=True),
+         stores_per_node=((),), groups=(), node_keys=({"node_id": 2},), kv_config=KV_HEARTBEAT_EVERY_SECOND,
+         advertise=True),
     Case("kv.group0", "kv::discovery::nonmember_recovers_discovery_and_registration_identity",
-         stores_per_node=((), ()), groups=(), node_args=(
-             ("--instance-id", "9001", "--node-id", "1", "--keepalive-interval", "1"),
-             ("--node-id", "2", "--keepalive-interval", "1")), advertise=True),
+         stores_per_node=((), ()), groups=(), node_keys=(
+             {"instance_id": 9001, "node_id": 1}, {"node_id": 2}),
+         kv_config=KV_HEARTBEAT_EVERY_SECOND, advertise=True),
     Case("kv.recovery", "kv::failover::graceful_leader_shutdown", (0, 1, 2), True),
     Case("kv.membership", "kv::failover::remove_leader_and_continue", (0, 1, 2), True),
     Case("kv.membership", "kv::failover::unavailable_voter_and_follower_removal",
@@ -170,6 +172,9 @@ KV_CASES = (
     Case("kv.management", "kv::progressive::topology_wiring_and_progressive_setup", (0, 0)),
     Case("kv.management", "kv::maintenance::synchronous_step_down_fence"),
     Case("kv.management", "kv::maintenance::flush_and_wipe_preserve_group_and_resume_writes"),
+    Case("kv.management", "kv::maintenance::idle_local_tree_retires_old_roots_without_advancing_coverage",
+         kv_config=("[tree.tuning]\nmin_retained_roots = 1\nroot_retention_duration_ms = 5000\n"
+                    "[election]\nmaintenance_tick_ms = 200\nsnapshot_time_threshold_ms = 500\n")),
     Case("kv.management", "kv::operations::async_and_sync_leader_lifecycle", (0, 1, 2), True),
     Case("kv.routing", "kv::routing::multi_store_isolation_and_recovery", wired=True,
          stores_per_node=((1, 2),) * 3, groups=(10,), restart=True),
@@ -191,10 +196,12 @@ DEPLOYMENT_CASES = (
     Case("deployment.reference", "deployment::reference::direct_docker_three_nodes", oci_reference="docker-three", oci_address_recovery=True),
     Case("deployment.reference", "deployment::reference::compose_one_node", oci_reference="compose-one"),
     Case("deployment.reference", "deployment::reference::compose_three_nodes", oci_reference="compose-three"),
-    Case("deployment.balance", "deployment::balance::single_node_preserves_default_chunk_kv_balance_policy", service_selection=("kv", "diskdb", "diskio", "chunkdb", "chunk-kv", "access", "web")),
+    # The published policy is compared with the defaults of the product, so this Chunk-KV carries no test override.
+    Case("deployment.balance", "deployment::balance::single_node_preserves_default_chunk_kv_balance_policy", service_selection=("kv", "diskdb", "diskio", "chunkdb", "chunk-kv", "access", "web"),
+         service_overrides=(("chunk-kv", None),)),
     Case("deployment.listeners", "deployment::listeners::fixed_s3_listener_recovers_after_explicit_termination", service_selection=("kv", "diskdb", "diskio", "chunkdb", "chunk-kv", "access", "web")),
     Case("deployment.listeners", "deployment::listeners::fixed_iceberg_listener_recovers_after_explicit_termination", service_selection=("kv", "diskdb", "diskio", "chunkdb", "chunk-kv", "access", "web")),
-    Case("deployment.browser", "deployment::browser::readonly_release_ui_preserves_domains_and_live_authority", service_selection=("kv", "diskdb", "diskio", "chunkdb", "chunk-kv", "access", "web")),
+    Case("deployment.browser", "deployment::browser::release_ui_preserves_domains_and_live_authority", service_selection=("kv", "diskdb", "diskio", "chunkdb", "chunk-kv", "access", "web")),
     Case("deployment.anonymous", "deployment::anonymous::default_anonymous_volume_is_ready_and_monitor_death_exits_container", service_selection=("kv", "diskdb", "diskio", "chunkdb", "chunk-kv", "access", "web")),
     Case("deployment.failures", "deployment::failures::restart_exhaustion_exits_the_container", service_selection=("kv", "diskdb", "diskio", "chunkdb", "chunk-kv", "access", "web"), client_timeout=540),
     Case("deployment.failures", "deployment::failures::recovery_rejects_changed_durable_credentials", service_selection=("kv", "diskdb", "diskio", "chunkdb", "chunk-kv", "access", "web"), client_timeout=540),
@@ -202,11 +209,9 @@ DEPLOYMENT_CASES = (
     Case("deployment.kv", "deployment::kv_bootstrap::monitor_creates_real_kv_groups_then_validates_after_restart", restart=True, service_selection=("kv",)),
     Case("deployment.validation", "deployment::validation::invalid_profile_is_rejected", service_selection=("kv",)),
     Case("deployment.validation", "deployment::validation::invalid_node_policy_is_rejected", service_selection=("kv",)),
-    Case("deployment.storage", "deployment::storage::chunk_services_validate_live_registration_and_logical_topology", restart=True, service_selection=("kv", "diskdb", "diskio", "chunkdb", "chunk-kv", "access", "web")),
+    Case("deployment.storage", "deployment::storage::chunk_services_keep_logical_topology_and_acknowledged_data", restart=True, service_selection=("kv", "diskdb", "diskio", "chunkdb", "chunk-kv", "access", "web")),
     Case("deployment.storage", "deployment::storage::real_iceberg_catalog_and_listener_survive_restart", restart=True, service_selection=("kv", "diskdb", "diskio", "chunkdb", "chunk-kv", "access", "web")),
     Case("deployment.bootstrap", "deployment::bootstrap::interrupted_setup_preserves_completed_steps", service_selection=("kv", "diskdb", "diskio", "chunkdb", "chunk-kv", "access", "web")),
-    Case("deployment.hardware", "deployment::hardware_bootstrap::writes_and_validates_hardware_with_real_group_zero", (0, 0, 0), True, groups=(0,)),
-    Case("deployment.hardware", "deployment::hardware_bootstrap::conflicting_group_zero_record_rejects_without_creating_hardware", (0, 0, 0), True, groups=(0,)),
     Case("deployment.selection", "deployment::selected_kv_services_recover_acknowledged_data", restart=True),
     Case("deployment.selection", "deployment::selected_storage_services_recover_acknowledged_data", restart=True,
          service_selection=("kv", "diskdb")),
@@ -242,7 +247,7 @@ CHUNKDB_CASES = (
     Case("chunkdb.handoff", "chunkdb::handoff::relocation_journal_copies_publishes_then_frees_exact_source", chunkdb_storage=True),
     Case("chunkdb.repair", "chunkdb::repair::topology::degraded_ec_recovers_protection_and_exact_bytes_after_node_returns", chunkdb_storage=True),
     Case("chunkdb.conversion", "chunkdb::conversion::foreground::expired_client_claim_preserves_dirty_destination_tail_and_completes_once", chunkdb_storage=True),
-    Case("chunkdb.slots", "chunkdb::slots::three_service_owners_preserve_all_purposes_across_paxos_failover", chunkdb_multi=True),
+    Case("chunkdb.hash-slots", "chunkdb::hash_slots::three_service_owners_preserve_all_purposes_across_paxos_failover", chunkdb_multi=True),
     Case("chunkdb.repair", "chunkdb::repair::four_missing_shards_repair_partial_data_and_parity", chunkdb_storage=True),
     Case("chunkdb.conversion", "chunkdb::conversion::manual_partial_mirror_to_ec_preserves_exact_shards", chunkdb_storage=True),
     Case("chunkdb.io", "chunkdb::io::all_failure_domains_route_exact_segment_bytes", chunkdb_storage=True),
@@ -277,7 +282,7 @@ CHUNK_CLIENT_CASES = (
     Case("chunk-client.small_flow", "chunk_client::small_flow::batching::eight_closed_mirror_strips_become_one_durable_ec_strip_without_reread", chunkdb_storage=True, storage_backend="mem"),
     Case("chunk-client.small_flow", "chunk_client::small_flow::conversion::consecutive_conversion_groups_keep_one_mibibyte_shard_geometry", chunkdb_storage=True, storage_backend="mem"),
     Case("chunk-client.small_flow", "chunk_client::small_flow::conversion::chunkdb_takes_over_durable_conversion_task_after_client_io_failure", chunkdb_storage=True, storage_backend="mem"),
-    Case("chunk-client.small_flow", "chunk_client::small_flow::conversion::manual_chunkdb_trigger_converts_closed_active_range_end_to_end", chunkdb_storage=True),
+    Case("chunk-client.small_flow", "chunk_client::small_flow::conversion::manual_chunkdb_trigger_converts_full_mirrors_after_seal", chunkdb_storage=True),
     Case("chunk-client.small_flow", "chunk_client::small_flow::background_conversion::automatic_chunkdb_scan_converts_three_groups_and_preserves_tail", chunkdb_storage=True),
     Case("chunk-client.small_flow", "chunk_client::small_flow::background_conversion::chunkdb_restart_recovers_an_inflight_conversion_claim", chunkdb_storage=True, storage_backend="mem"),
     Case("chunk-client.small_flow", "chunk_client::small_flow::replica_repair::small_write_repairs_failed_replica_through_real_chunkdb_and_diskio", chunkdb_storage=True, storage_backend="mem"),
@@ -288,6 +293,8 @@ CHUNK_CLIENT_CASES = (
     Case("chunk-client.small_flow", "chunk_client::small_flow::batching::small_write_scales_out_on_queued_bytes_then_scales_in_when_empty", chunkdb_storage=True, storage_backend="mem"),
     Case("chunk-client.small_flow", "chunk_client::small_flow::queue_pressure::small_write_scales_out_on_queued_object_count", chunkdb_storage=True, storage_backend="mem"),
     Case("chunk-client.small_flow", "chunk_client::small_flow::queue_pressure::small_write_carry_does_not_underflow_queue_pressure", chunkdb_storage=True, storage_backend="mem"),
+    Case("chunk-client.small_flow", "chunk_client::small_flow::reclamation::reclaiming_a_small_object_retires_its_units_and_keeps_its_neighbours", chunkdb_storage=True, storage_backend="mem"),
+    Case("chunk-client.small_flow", "chunk_client::small_flow::interrupted_writer::finalizer_seals_what_an_interrupted_small_writer_left_and_marks_its_units", chunkdb_storage=True, storage_backend="mem"),
     Case("chunk-client.benchmark", "chunk_client::benchmark::small_write_benchmark_uses_real_metadata_and_null_disk", chunkdb_storage=True, storage_backend="null"),
     Case("chunk-client.benchmark", "chunk_client::benchmark::mixed_read_benchmark_prepares_and_verifies_real_frames", chunkdb_storage=True, storage_backend="mem"),
 
@@ -335,6 +342,7 @@ S3_RECOVERY_CASES = tuple(Case("s3.recovery", "s3.recovery::" + service, sdk_cli
 S3_SPECIAL_CASES = tuple(Case("s3.nodes", f"access_s3::node_failure::node_{node}_outage_preserves_existing_and_new_objects", s3_node_fault=True)
                         for node in ("one", "two", "three")) + (
                     Case("s3.recovery", "access_s3::node_failure::protected_restart_preserves_objects_and_fixed_endpoints", s3_node_fault=True),
+                    Case("s3.policy", "access_s3::protocol_http::streaming_put_and_part_obey_http_boundaries_and_reclaim_failed_chunks", access_protocol=True, large_part_disks=True, client_timeout=600),
                     Case("s3.policy", "access_s3::protocol_http::combined_http_listeners_keep_protocol_chunk_policies_separate", access_protocol=True),
                     Case("s3.policy", "access_s3::policy::s3_and_iceberg_keep_distinct_policies_on_protected_storage", s3_policy=True),
                     Case("s3.policy", "access_s3::policy_failure::protected_two_copy_write_stops_after_repair_and_chunk_rotation_fail", s3_policy=True, diskio_process_exit=True),
@@ -369,6 +377,7 @@ ICEBERG_CASES = (
 
     Case("iceberg.files", "access_iceberg::file_http::streaming::ordinary_put_size_matrix_streams_and_reads_ranges", iceberg_deferred_access=True),
     Case("iceberg.files", "access_iceberg::file_http::streaming::slow_socket_resumes_upload_after_writer_drains", iceberg_deferred_access=True),
+    Case("iceberg.files", "access_iceberg::file_http::streaming::unsigned_streams_and_standard_parts_reclaim_failed_chunks", iceberg_deferred_access=True, large_part_disks=True, client_timeout=600),
     Case("iceberg.files", "access_iceberg::file_http::routing::small_routing_is_strict_at_the_strip_threshold", iceberg_deferred_access=True),
 
     Case("iceberg.files", "access_iceberg::file_http::cleanup::concurrent_multipart_creates_use_independent_sessions", iceberg_deferred_access=True),
@@ -376,14 +385,17 @@ ICEBERG_CASES = (
     Case("iceberg.files", "access_iceberg::file_http::cleanup::explicit_cleanup_rejects_a_retained_metadata_file", iceberg_deferred_access=True),
 
     Case("iceberg.sdk.rust", "access_iceberg::rust_sdk::official_rust_client_namespace_and_table_lifecycle", iceberg_deferred_access=True, client_timeout=600),
-    Case("iceberg.gc", "access_iceberg::gc::foreground::official_sdk_foreground_progresses_under_gc_backlog", iceberg_gc=True, iceberg_gc_page_items=1, iceberg_gc_interval_ms=None, client_timeout=180),
+    Case("iceberg.gc", "access_iceberg::gc::foreground::official_sdk_foreground_progresses_under_gc_backlog", iceberg_gc=True, iceberg_gc_page_items=1, iceberg_gc_interval_ms=None, iceberg_gc_retry_base_ms=200, client_timeout=180),
+    # These four leave the idle interval at the server's thirty minutes, so that progress
+    # comes from the work at hand and not from the timer, and take the next window after
+    # 200 ms where the server waits a second.
     # Keep the long SDK workload within its measured replay capacity while GC advances.
-    Case("iceberg.gc", "access_iceberg::gc::convergence::expired_inline_backlog_completes_with_foreground_progress", iceberg_gc=True, iceberg_gc_interval_ms=None, chunk_kv_replay_budget_bytes=1 << 30, client_timeout=3600),
-    Case("iceberg.gc", "access_iceberg::gc::notifications::mixed_external_and_tree_notifications_complete_without_reclaiming_live_ranges", iceberg_gc=True, iceberg_gc_page_items=1, iceberg_gc_interval_ms=None, client_timeout=600),
-    Case("iceberg.gc", "access_iceberg::gc::notifications::matrix::restarted_cleaners_finish_large_and_sparse_backlogs_beside_an_invalid_catalog", iceberg_gc=True, iceberg_gc_page_items=1, iceberg_gc_interval_ms=None, iceberg_gc_catalogs=("01010101010101010101010101010101",), client_timeout=900),
+    Case("iceberg.gc", "access_iceberg::gc::convergence::expired_inline_backlog_completes_with_foreground_progress", iceberg_gc=True, iceberg_gc_interval_ms=None, iceberg_gc_retry_base_ms=200, chunk_kv_replay_budget_bytes=1 << 30, client_timeout=3600),
+    Case("iceberg.gc", "access_iceberg::gc::notifications::mixed_external_and_tree_notifications_complete_without_reclaiming_live_ranges", iceberg_gc=True, iceberg_gc_page_items=1, iceberg_gc_interval_ms=None, iceberg_gc_retry_base_ms=200, client_timeout=600),
+    Case("iceberg.gc", "access_iceberg::gc::notifications::matrix::restarted_cleaners_finish_large_and_sparse_backlogs_beside_an_invalid_catalog", iceberg_gc=True, iceberg_gc_page_items=1, iceberg_gc_interval_ms=None, iceberg_gc_retry_base_ms=200, iceberg_gc_catalogs=("01010101010101010101010101010101",), client_timeout=900),
     Case("iceberg.sdk.rust", "access_iceberg::rust_sdk::official_rust_client_lost_reply_survives_native_storage_restart", iceberg_deferred_access=True, client_timeout=1200),
-    # Covers the 35-minute Clear grace, the Rust SDK timeout margin and fixture setup.
-    Case("iceberg.sdk.rust", "access_iceberg::rust_retired::official_rust_client_rejects_retired_native_catalog_after_full_grace", iceberg_deferred_access=True, client_timeout=40 * 60),
+    # Waits out a whole Clear grace, which the short file grant lifetime keeps to seconds.
+    Case("iceberg.sdk.rust", "access_iceberg::rust_retired::official_rust_client_rejects_retired_native_catalog_after_full_grace", iceberg_deferred_access=True, iceberg_file_grant_ttl_ms=4000, client_timeout=300),
     Case("iceberg.gc", "access_iceberg::gc::authenticated_gc_controls_survive_separate_processes", iceberg_gc=True),
     Case("iceberg.gc", "access_iceberg::gc::enabled_scheduler_admits_durable_purge_markers_once", iceberg_gc=True),
     Case("iceberg.gc", "access_iceberg::gc::enabled_scheduler_admits_and_advances_completed_clear", iceberg_gc=True, iceberg_gc_page_items=1),
@@ -405,9 +417,6 @@ CONSOLE_OPERATION_CASES = (
     Case("console.native.browser.topology", "console::browser_topology::multi_rack_leaders", native_browser="native topology: three racks grow one replica and retain three complete leaders", native_rack_ids=(1, 2, 3)),
     Case("console.native.browser.topology", "console::browser_topology::independent_subsets", native_browser="native topology: overlapping three-voter subsets retain independent keys and scans", native_disk_gib=(80, 8, 8, 8, 8), native_zone_gib=(1, 1, 1, 1, 1)),
     Case("console.native.browser.topology", "console::browser_topology::simple_and_complex", native_browser="native topology: SIMPLE and COMPLEX store layouts route every populated group"),
-    Case("console.native.browser.retry", "console::browser_plan::fixed_ports_and_failed_retry", native_browser="native plans: fixed ports isolate three nodes and failed DiskDB retries preserve identity", native_observations=True),
-    Case("console.browser.lifecycle", "console::browser_lifecycle::standalone_kv_and_cascade", shell_browser="standalone release KV lifecycle preserves node records and cascades owned processes", shell_observations=True),
-    Case("console.browser.registry", "console::browser_registry::selected_services_before_group0", shell_browser="persists all six selected services but starts only PKV before Group 0", shell_observations=True),
     Case("console.browser.discovery", "console::browser_discovery::stale_provider_observations", shell_browser="discovery: release monitor observations remain visible and stale after provider loss"),
     Case("console.native.geometry", "console::native_geometry::mixed_units_reject_consumers_without_starting_services", native_client=True),
     Case("console.native.browser.hardware", "console::native_browser::hardware_capacity_and_dashed_status", native_client=True, native_auto_bootstrap=True, native_supplied_candidates=True, client_timeout=360),
@@ -417,16 +426,20 @@ CONSOLE_OPERATION_CASES = (
     Case("console.native.browser.diskdb", "console::browser_lifecycle::diskdb_and_kv_independence", native_browser="full deploy flow: deploy diskdb via UI, restart, stop, delete via context menu", native_observations=True),
     Case("console.native.browser.crud", "console::browser_capacity::mounted_crud_and_owner_binding", native_browser="native capacity: disk-group CRUD and explicit owner binding use mounted storage", native_spare_disk_gib=4096),
     Case("console.native.browser.shell", "console::browser_shell::defaults_and_tree", native_browser="shell defaults and tree interactions distinguish live and stopped release nodes", native_disk_gib=(80, 8, 8, 8), native_zone_gib=(1, 1, 1, 1)),
-    Case("console.native.browser.transition", "console::native_browser::production_split_and_transfer_journals", native_client=True, native_disk_gib=(256, 256, 256), client_timeout=1020),
+    # Four partitions an owner make eleven splits, which the browser watches for one whose overlay it can show.
+    Case("console.native.browser.transition", "console::native_browser::split_and_transfer_journals", native_client=True, native_disk_gib=(256, 256, 256), client_timeout=360,
+         service_overrides=(("chunk-kv", "[balance]\ntarget_partitions_per_owner = 4\n"),)),
     Case("console.native.browser.lifecycle", "console::native_browser::auxiliary_process_menus", native_client=True, client_timeout=360),
     Case("console.native.browser.defaults", "console::native_browser::auxiliary_dialog_defaults", native_client=True, client_timeout=360),
-    Case("console.native.browser.plan", "console::native_browser::interrupted_plan_reconciliation", native_client=True, client_timeout=360),
-    Case("console.native.browser.prerequisites", "console::native_browser::waiting_plan_prerequisites", native_client=True, client_timeout=360),
     Case("console.native.browser.storage-windows", "console::native_browser::storage_windows_and_access_recovery", native_client=True, native_disk_gib=(80, 256, 256), client_timeout=360),
     Case("console.native.browser.scanner", "console::native_browser::scanner_and_scoped_recalc", native_client=True, client_timeout=360),
-    Case("console.native.browser.journal-windows", "console::native_browser::large_journal_records_and_restart", native_client=True, client_timeout=480),
+    Case("console.native.browser.journal-windows", "console::native_browser::large_journal_records_and_restart", native_client=True,
+         service_overrides=(("chunk-kv", "[storage]\nstream_chunk_capacity_bytes = 1048576\n"),), client_timeout=480),
     Case("console.native.recovery", "console::native_recovery::all_typed_restarts_preserve_objects_and_keep_one_live_process", native_client=True),
     Case("console.native.load", "console::native_load::production_load_keeps_heartbeats_and_durable_bytes_across_owner_restart", native_client=True),
+    # The product keeps three roots for an hour. One root and five seconds let the roots the balance leaves behind retire within the case.
+    Case("console.native.retention", "console::native_retention::maintenance_retires_old_roots_and_deletes_their_tree_chunks", native_client=True,
+         service_overrides=(("chunk-kv", "[tree.tuning]\nmin_retained_roots = 1\nroot_retention_duration_ms = 5000\n"),)),
     Case("console.native.inspection", "console::native_browser::page_layout_and_iceberg_inspection", native_client=True, native_disk_gib=(80, 256, 256), client_timeout=3840),
     Case("console.native.inspection", "console::native_browser::catalog_resource_navigation", native_client=True, native_disk_gib=(80, 256, 256), client_timeout=360),
     Case("console.native.browser.ownership", "console::native_browser::chunk_ownership_scope", native_client=True, client_timeout=360),
@@ -434,13 +447,16 @@ CONSOLE_OPERATION_CASES = (
     Case("console.native.browser.s3", "console::native_browser::multipart_upload_and_physical_navigation", native_client=True, client_timeout=360),
     Case("console.native.s3", "console::native_s3::multipart_locations_bind_actual_chunks_and_reject_stale_cursors", native_client=True),
     Case("console.native.binding", "console::native_binding::prebound_groups_acquire_live_owners_and_require_explicit_binding_repair", native_client=True),
-    Case("console.browser.registry", "console::browser_registry::duplicate_ids", shell_browser="rejects duplicate rack and node IDs from the add dialogs"),
+    Case("console.native.binding", "console::native_timing::storage_services_take_the_timing_their_node_overrides", native_client=True),
+    Case("console.browser.registry", "console::browser_registry::duplicate_ids", shell_browser="rejects a duplicate rack ID from the add dialog"),
     Case("console.browser.node", "console::browser_node::replica_navigation", native_browser="cross-jumps between views and shows local + remote replicas"),
     Case("console.browser.node", "console::browser_node::store_navigation", native_browser="physical node with store shows cross-jump to logical store"),
     Case("console.browser.logical", "console::browser_logical::create", native_browser="creates stores, groups and replicas through the UI against a real deployed server"),
+    Case("console.browser.logical", "console::browser_logical::replica_recovery", stores=(0, 0, 0),
+         shell_browser="confirms replacement of a damaged voter and removal of an unreachable voter"),
     Case("console.browser.logical", "console::browser_logical::delete", native_browser="deletes a replica and a group through the UI and verifies the real backend"),
-    Case("console.browser.inspector", "console::browser_inspector::activity", shell_browser="records mutations and async operations, and clear empties the log"),
-    Case("console.browser.inspector", "console::browser_inspector::selection", shell_browser="clears stale properties when the domain changes or the cluster resets"),
+    Case("console.browser.inspector", "console::browser_inspector::activity", shell_browser="records mutations and async operations, and clear empties the log", spare_node=True),
+    Case("console.browser.inspector", "console::browser_inspector::selection", shell_browser="clears stale properties when the domain changes"),
     Case("console.cli.container", "console::cli_container::pending_free_accounting", oci_reference="docker-one", cli_workload=True),
     Case("console.cli.container", "console::cli_container::confirmed_group_zero_replay", cli_replay="bound"),
     Case("console.cli.container", "console::cli_container::confirmed_storage_replay", cli_replay="storage"),
@@ -448,8 +464,16 @@ CONSOLE_OPERATION_CASES = (
     Case("console.cli.container", "console::cli_container::plain_docker_target_attachment", cli_replay="attachment"),
     Case("console.cli.container", "console::cli_container::observation_round_trip", cli_replay="observation"),
     Case("console.cli.container", "console::cli_container::hardware_round_trip", cli_replay="hardware"),
+    Case("console.cli.container", "console::cli_container::unreachable_member", cli_replay="unreachable"),
+    Case("console.cli.container", "console::cli_container::group_zero_survivor", cli_replay="group-zero-survivor"),
+    Case("console.cli.container", "console::cli_container::healthy_migration", cli_replay="healthy-migration"),
+    Case("console.cli.container", "console::cli_container::frozen_system_leader", cli_replay="frozen-leader"),
+    Case("console.cli.container", "console::cli_container::stopped_system_follower", cli_replay="stopped-follower"),
+    Case("console.cli.container", "console::cli_container::group_deletion", cli_replay="group-deletion"),
+    Case("console.cli.container", "console::cli_container::recorded_install", cli_replay="recorded-install"),
     Case("console.cli.container", "console::cli_container::logical_round_trip", cli_replay="logical"),
     Case("console.cli.container", "console::cli_container::data_round_trip", cli_replay="data"),
+    Case("console.cli.container", "console::cli_container::disk_round_trip", cli_replay="disk"),
     Case("console.managed", "console::managed::authority_outage", console_browser="Node authority outage rejects mutations and marks retained observations stale"),
     Case("console.managed", "console::managed::hardware_and_user_flows", console_browser="Managed native KV, Iceberg, S3, Dataset and Chunk operations retain hardware boundaries"),
     Case("console.browser.kv", "console::browser_kv::pagination", shell_browser="Group selection opens data directly; pages replace rows and expose complete values"),
@@ -459,42 +483,51 @@ CONSOLE_OPERATION_CASES = (
     Case("console.browser.canvas", "console::browser_canvas::collapse", shell_browser="parent cards collapse children, retain nested state and keep context menus"),
     Case("console.browser.canvas", "console::browser_canvas::pan", shell_browser="clicking Fit All resets the viewport after panning"),
     Case("console.browser.canvas", "console::browser_canvas::navigation", shell_browser="switching views always fits to window, not the stale viewport"),
-    Case("console.browser.registry", "console::browser_registry::empty", shell_browser="renders the SPA shell against a real empty backend"),
-    Case("console.browser.registry", "console::browser_registry::datacenter", shell_browser="datacenter root wraps racks; Add Rack from datacenter context menu"),
-    Case("console.browser.registry", "console::browser_registry::ownership_scope", shell_browser="keeps Cluster and unprovisioned Chunk selections free of ownership probes"),
-    Case("console.browser.registry", "console::browser_registry::access_plan", shell_browser="persists an Access-only plan with four independent ports across reload"),
-    Case("console.browser.registry", "console::browser_registry::slot_warning", shell_browser="fixed-slot warning stays healthy and persists across reload"),
-    Case("console.browser.shell", "console::shell::embedding", shell_browser="embedding honors apiPrefix, readonly, and module opt-out"),
+    Case("console.browser.registry", "console::browser_registry::empty", shell_browser="renders the SPA shell against a real empty backend", node_stage="started"),
+    Case("console.browser.registry", "console::browser_registry::datacenter", shell_browser="datacenter root wraps racks; Add Rack from datacenter context menu", node_stage="started"),
+    Case("console.browser.registry", "console::browser_registry::ownership_scope", shell_browser="keeps Cluster and unprovisioned Chunk selections free of ownership probes", node_stage="admitted"),
+    Case("console.browser.shell", "console::shell::embedding", shell_browser="embedding honors apiPrefix and module opt-out"),
     Case("console.browser.shell", "console::shell::backend_unavailable", shell_browser="shows an alert when backend API requests fail"),
     Case("console.browser.shell", "console::shell::domain_toggle", shell_browser="domain toggle switches between seven domains and shared Cluster views"),
-    Case("console.web.standalone", "console::web_diskio_discovery::diskio_discovers_disk_groups_created_after_web_deployment"),
     Case("console.web.wal", "console::web_leader_removal::remove_leader_from_five_node_group_elects_new_leader", stores=(0, 0, 0, 0, 0)),
     Case("console.web.wal", "console::web_leader_removal::remove_unreachable_leader_retains_group0_membership", stores=(0, 0, 0, 0, 0), preserve_network=True),
+    Case("console.web.wal", "console::web_reconfiguration::quorum_grows_and_shrinks_while_the_group_is_written", stores=(0, 0, 0, 0, 0), client_timeout=300),
+    Case("console.web.wal", "console::web_reconfiguration::group_zero_loses_and_gains_a_member", stores=(0, 0, 0, 0), client_timeout=300),
+    Case("console.web.wal", "console::web_reconfiguration::the_leader_of_group_zero_is_removed", stores=(0, 0, 0, 0), client_timeout=300),
+    Case("console.web.wal", "console::web_reconfiguration::an_operation_goes_on_without_the_console_that_submitted_it", stores=(0, 0, 0), client_timeout=300),
+    Case("console.web.wal", "console::web_reconfiguration::an_addition_is_completed_when_the_leader_of_group_zero_stops", stores=(0, 0, 0, 0, 0), client_timeout=300, preserve_network=True),
+    Case("console.web.wal", "console::web_reconfiguration::an_addition_waits_for_group_zero_and_its_group_does_not", stores=(0, 0, 0, 0, 0), client_timeout=300),
+    Case("console.web.wal", "console::web_reconfiguration::a_member_whose_node_stopped_is_removed_and_the_group_gets_another", stores=(0, 0, 0, 0), client_timeout=300, preserve_network=True),
+    Case("console.web.wal", "console::web_reconfiguration::peer_partition::the_isolated_leader_loses_its_lease_and_is_removed", stores=(0, 0, 0), client_timeout=180),
+    Case("console.web.wal", "console::web_reconfiguration::a_frozen_staying_or_removed_member_returns_or_is_removed_without_its_node", stores=(0, 0, 0, 0), client_timeout=300),
+    Case("console.web.wal", "console::web_reconfiguration::a_change_that_waits_for_a_frozen_node_is_completed_without_it", stores=(0, 0, 0, 0), client_timeout=300),
     Case("console.web.wal", "console::web_replicas::replica_add_remove_wires_peers_bidirectionally", stores=(0, 0)),
-    Case("console.web.bootstrap", "console::web_sealed_bootstrap::bare_metal_bootstrap_consumes_sealed_topology_without_local_topology"),
-    Case("console.web.standalone", "console::web_bootstrap::bootstrap_replays_data_group_without_changing_replica_or_publishing_invalid_bindings"),
-    Case("console.web.standalone", "console::web_management::store_and_group_management_cycle_preserves_identity"),
-    Case("console.web.standalone", "console::web_kv::put_get_delete_and_binary_values_through_web_routes"),
-    Case("console.web.standalone", "console::web_metrics::structured_metrics_preserve_node_group_and_store_scopes"),
-    Case("console.web.disposable", "console::web_lifetime::test_mode_termination_reaps_children_and_preserves_persistent_runtime"),
-    Case("console.web.disposable", "console::web_lifetime::test_mode_forced_exit_recovers_owned_children_without_removing_persistent_data"),
-    Case("console.web.recovery", "console::web_cluster_recovery::standalone_recovers_three_member_group0_and_diskdb"),
-    Case("console.web.access", "console::web_access::native_access_deployment_provisions_private_credentials_and_reuses_them"),
+    Case("console.web.wal", "console::web_kv_service::deleting_a_kv_server_deletes_its_replicas_within_what_their_groups_tolerate", stores=(0, 0, 0), client_timeout=300),
+    Case("console.web.wal", "console::web_replicas::damaged_replica_is_reported_and_replaced", stores=(0, 0, 0), client_timeout=300),
+    Case("console.web.wal", "console::web_replicas::damaged_replica_is_replaced_while_the_group_is_written", stores=(0, 0, 0), client_timeout=300),
+    Case("console.web.wal", "console::web_replicas::damaged_replica_is_deleted_and_a_replica_added_back", stores=(0, 0, 0), client_timeout=300),
+    Case("console.web.wal", "console::web_replicas::add_replica_finishes_a_replacement_stopped_after_its_first_step", stores=(0, 0, 0), client_timeout=300),
+    Case("console.web.wal", "console::web_replicas::add_replica_completes_while_the_group_is_written", stores=(0, 0, 0), client_timeout=300),
+    Case("console.web.wal", "console::web_replicas::a_replica_left_catching_up_is_deleted_and_its_node_gets_a_replica", stores=(0, 0)),
+    Case("console.web.wal", "console::web_replicas::an_addition_that_fails_after_it_started_is_reported_by_the_group", stores=(0, 0, 0)),
+    Case("console.web.node", "console::web_disk_group_binding::names_an_existing_data_group_and_leaves_its_replica"),
+    Case("console.web.node", "console::web_management::store_and_group_management_cycle_preserves_identity"),
+    Case("console.web.node", "console::web_kv::put_get_delete_and_binary_values_through_web_routes"),
+    Case("console.web.node", "console::web_metrics::structured_metrics_preserve_node_group_and_store_scopes"),
+    Case("console.web.node", "console::web_registration::the_kv_server_of_a_node_registers_with_the_timing_its_container_overrides"),
     Case("console.web.wal", "console::web_wal_restart::restart_3node_1group", stores=(0, 0, 0)),
     Case("console.web.wal", "console::web_wal_restart::restart_5node_1group", stores=(0, 0, 0, 0, 0)),
     Case("console.web.wal", "console::web_wal_restart::restart_5node_2group", stores=(0, 0, 0, 0, 0)),
     Case("console.web.wal", "console::web_wal_restart::restart_6node_2group_overlap", stores=(0, 0, 0, 0, 0, 0)),
-    Case("console.web.standalone", "console::web_wal_restart::restart_1node_1group"),
-    Case("console.web.standalone", "console::web_kv_lifecycle::deploy_restart_and_stop_retains_fixed_ports_and_workspace"),
-    Case("console.web.standalone", "console::web_isolation::survives_peer_fixture_retirement"),
-    Case("console.web.lifecycle", "console::web_lifecycle::deploys_real_chunkdb_with_fixed_cluster_seeds_and_retained_launch"),
-    Case("console.web.standalone", "console::web_recovery::standalone_recovers_kv_before_and_after_group0_init"),
-    Case("console.web.registry", "console::web_registry::bare_metal_web_loads_launch_policy_without_restoring_topology"),
-    Case("console.web.standalone", "console::web_standalone::empty_ui_persists_rack_and_node_across_restart"),
-    Case("console.web.standalone", "console::web_standalone::malformed_standalone_config_is_preserved_and_rejected"),
-    Case("console.web.catalog", "console::web_catalog::published_owner_change_invalidates_saved_catalog_and_runtime_cursors", console_web=True),
+    Case("console.web.wal", "console::web_wal_restart::restart_1node_1group", stores=(0,)),
+    Case("console.web.wal", "console::web_admitted_node::a_node_admitted_after_bootstrap_is_reached_at_its_own_kv_ports", stores=(0,)),
+    Case("console.web.node", "console::web_isolation::survives_peer_fixture_retirement"),
+    Case("console.web.node", "console::web_local_config::rack_saved_before_group_zero_survives_restart"),
+    Case("console.web.node", "console::web_local_config::malformed_config_is_preserved_and_rejected"),
+    Case("console.web.catalog", "console::web_catalog::published_owner_change_invalidates_saved_catalog_and_runtime_cursors", stores=(0, 0, 0)),
     Case("console.clients", "console::observation::formal_server_appears_healthy_in_aggregate_snapshot", stores_per_node=((),), groups=()),
-    Case("console.web.slots", "console::web_slots::owner_windows_keep_disjoint_slots_generations_and_exact_ids", console_web=True),
+    Case("console.web.hash-slots", "console::web_hash_slots::owner_windows_keep_disjoint_hash_slots_generations_and_exact_ids", stores=(0, 0, 0)),
+    Case("console.web.hash-slots", "console::web_hash_slots::chunk_list_reports_hash_slot_owners_without_a_live_registration", stores=(0, 0, 0)),
     Case("console.discovery", "console::discovery::discover_registered_diskdb_instance", (0, 0, 0), True, groups=(0,)),
     Case("console.discovery", "console::discovery::chunk_kv_raw_observation_preserves_load_and_partition_state", (0, 0, 0), True, groups=(0,)),
     Case("console.discovery", "console::discovery::cache_hit_within_ttl", (0, 0, 0), True, groups=(0,)),
@@ -510,6 +543,7 @@ CONSOLE_OPERATION_CASES = (
     Case("console.hardware", "console::hardware::committed_rack_survives_a_lost_conditional_write_response", (0, 0, 0), True, groups=(0,)),
     Case("console.hardware", "console::hardware::two_consoles_share_disk_groups_and_disks_without_local_topology", (0, 0, 0), True, groups=(0,)),
     Case("console.hardware", "console::hardware::committed_disk_group_survives_a_lost_response", (0, 0, 0), True, groups=(0,)),
+    Case("console.hardware", "console::hardware::the_ids_of_removed_hardware_are_accepted_again", (0, 0, 0), True, groups=(0,)),
     Case("console.logical", "console::group_publication::group_and_initial_replica_share_one_committed_revision", (0, 0, 0), True, groups=(0,)),
     Case("console.logical", "console::group_publication::lost_batch_response_confirms_complete_group_membership", (0, 0, 0), True, groups=(0,)),
     Case("console.logical", "console::group_publication::group_creation_prepares_a_local_store_on_new_nodes", (0, 0, 0), True, groups=(0,)),
@@ -538,28 +572,24 @@ CONSOLE_OPERATION_CASES = (
     Case("console.cleanup", "console::logical_fanout::replica_creation_requires_every_existing_peer_registration", (0, 0, 0), True, groups=(0,)),
     Case("console.cleanup", "console::logical_fanout::replica_creation_requires_every_existing_peer_endpoint", (0, 0, 0), True, groups=(0,)),
     Case("console.cleanup", "console::logical_fanout::replica_creation_rolls_back_when_new_endpoint_is_missing", (0, 0, 0), True, groups=(0,)),
-    Case("console.bootstrap", "console::bootstrap_intent::interrupted_bootstrap_restores_identity_then_clears_verified_intent", (0, 0, 0), True, groups=(0,)),
-    Case("console.bootstrap", "console::bootstrap_intent::committed_group_zero_is_verified_before_stale_intent_is_removed", (0, 0, 0), True, groups=(0,)),
-    Case("console.bootstrap", "console::bootstrap_intent::changed_bootstrap_topology_is_rejected_before_group_zero_mutation", (0, 0, 0), True, groups=(0,)),
     Case("console.deployment", "console::deployment::concurrent_admissions_allocate_unique_stable_ids_through_group_zero", (0, 0, 0), True, groups=(0,)),
     Case("console.deployment", "console::deployment::service_retries_retain_identity_and_other_nodes_cannot_claim_the_same_service", (0, 0, 0), True, groups=(0,)),
     Case("console.deployment", "console::deployment::authenticated_node_update_preserves_ids_and_converges_from_another_console", (0, 0, 0), True, groups=(0,)),
-    Case("console.bootstrap", "console::cluster::clean_requires_confirmed_group_replicas", (0, 0, 0), True, groups=(0,)),
 
 
 
     Case("console.clients", "console::server_management::full_store_group_remote_cycle", stores_per_node=((),), groups=()),
     Case("console.clients", "console::server_data::put_get_delete_cycle", stores_per_node=((),), groups=()),
 
-    Case("console.web.authority", "console::web_authority::bare_metal_hardware_routes_share_confirmed_group_zero_state", console_web=True),
-    Case("console.web.authority", "console::web_authority::bare_metal_snapshot_requires_live_authority_without_a_docker_monitor", console_web=True),
-    Case("console.web.authority", "console::web_authority::snapshot_validates_later_replica_hosts_as_well_as_original_store_hosts", console_web=True),
 )
 
 DATASET_CASES = (
     Case("dataset.sdk", "dataset::sdk_real_payload_restart",dataset_sdk=True,client_timeout=600),
     Case("dataset.sdk", "dataset::sdk_split_revision_round_trip",dataset_sdk=True,client_timeout=600),
     Case("dataset.http", "access_dataset_split::split_commit_restart_preserves_candidates_receipts_and_historical_members",client_timeout=600),
+    Case("dataset.http", "access_dataset::upload_faults::lost_receipt_and_failed_delete_preserve_only_reachable_or_unreclaimed_chunks", client_timeout=600),
+    Case("dataset.http", "access_dataset::streaming::wire_and_session_lengths_select_independent_writers", client_timeout=600),
+    Case("dataset.http", "access_dataset::streaming::direct_and_retried_part_use_the_active_ec_layout",client_timeout=600),
     Case("dataset.http", "access_dataset::listener_authenticates_and_serves_create_open"),
     Case("dataset.http", "access_dataset::publish_persist_restart_and_scan_round_trip"),
 )
@@ -589,30 +619,18 @@ def case_nodes(case):
     if case.native_browser or case.native_client:
         return len(case.native_disk_gib)
     if case.cli_replay:
-        return 3
+        return 4 if case.cli_replay in ("unreachable", "recorded-install", "group-deletion", "healthy-migration", "frozen-leader", "stopped-follower", "group-zero-survivor") else 3
     if case.shell_browser:
-        return 1
-    if case.scope == "console.web.bootstrap":
-        return 2
-    if case.scope == "console.web.disposable":
-        return 1
-    if case.scope == "console.web.recovery":
-        return 4
-    if case.scope == "console.web.access":
-        return 13
+        return len(case.stores) + case.spare_node
     if case.s3_node_fault:
         return 14
-    if case.scope == "console.web.wal":
+    if case.scope in ("console.web.wal", "console.web.catalog", "console.web.hash-slots"):
         return len(case.stores) + 1
-    if case.scope == "console.web.lifecycle":
-        return 4
-    if case.scope in ("console.web.standalone", "console.web.registry"):
+    if case.scope == "console.web.node":
         return 1
     if case.scope == "deployment.listeners":
         return 2
-    if case.console_web:
-        return 5
-    if case.console_browser or case.service_selection or (case.scope.startswith("deployment.") and case.scope != "deployment.hardware"):
+    if case.console_browser or case.service_selection or case.scope.startswith("deployment."):
         return 1
     if case.access_protocol or case.scope.startswith("dataset."):
         return 13
@@ -643,11 +661,13 @@ def case_resources(case, node_cpus):
     # CPU shares allow nodes to borrow idle capacity; memory remains a hard bound.
     if case.scope == "console.browser.discovery":
         return 1.5, 3072
+    if case.cli_replay in ("unreachable", "recorded-install", "group-deletion", "healthy-migration", "frozen-leader", "stopped-follower", "group-zero-survivor"):
+        return 1.5, case_nodes(case) * NODE_MEMORY_MIB + 512
     if case.cli_replay or case.native_browser or case.native_client:
         count = case_nodes(case)
         return 1.5, 2048 * count + 512
     if case.shell_browser:
-        return 1.5, 2560
+        return 1.5, 2560 + (case_nodes(case) - 1) * NODE_MEMORY_MIB
     if case.scope == "iceberg.manual.tpc":
         return 1.5, (case_nodes(case) + 1) * 512 + 8192
     if case.scope == "deployment.listeners":
@@ -656,6 +676,8 @@ def case_resources(case, node_cpus):
         return 1.5, case_nodes(case) * 512 + 4096
     if case.console_browser or len(case.service_selection) > 2:
         return 1.5, 2560
+    if case.scope.startswith("console.web."):
+        return 1.5, case_nodes(case) * NODE_MEMORY_MIB + 512 + (len(case.stores) * 16 if case.preserve_network else 0)
     nodes = case_nodes(case)
     retained_networks = (len(case.stores) if case.preserve_network else
                          12 if case.s3_node_fault else 6 if case.diskio_process_exit else 0)
@@ -679,30 +701,26 @@ def allocate_cluster(case, image, artifacts, bundle, data_root):
                                     rack_ids=case.native_rack_ids,
                                     admission_count=case.native_admission_count,
                                     diskless_nodes=case.native_diskless_nodes,
+                                    service_overrides=case.service_overrides,
                                     data_root=data_root)
     if case.cli_replay:
-        if case.cli_replay in ("attachment", "observation", "hardware", "logical", "data"):
+        if case.cli_replay in ("unreachable", "recorded-install", "group-deletion", "healthy-migration", "frozen-leader", "stopped-follower", "group-zero-survivor"):
+            return CliMembershipCluster(image, artifacts, bundle, data_root=data_root)
+        if case.cli_replay in ("attachment", "observation", "hardware", "logical", "data", "disk"):
             return CliAttachedCluster(image, artifacts, bundle, data_root=data_root)
-        return CliContainerCluster(image, artifacts, bundle, checkpoint=case.cli_replay, data_root=data_root)
+        return CliContainerCluster(image, artifacts, bundle, checkpoint=case.cli_replay, data_root=data_root,
+                                   service_overrides=case.service_overrides)
     if case.shell_browser:
-        return ShellBrowserCluster(image, artifacts, bundle, data_root=data_root)
-    if case.scope == "console.web.bootstrap":
-        return BootstrapWebCluster(image, artifacts, data_root=data_root)
-    if case.scope == "console.web.disposable":
-        return DisposableWebCluster(image, artifacts, data_root=data_root)
-    if case.scope == "console.web.recovery":
-        return RecoveringWebCluster(image, artifacts, bundle, data_root=data_root)
-    if case.scope == "console.web.access":
-        return AccessDeploymentCluster(image, artifacts, bundle, data_root=data_root)
+        return ShellBrowserCluster(image, artifacts, bundle, voters=len(case.stores), spare=case.spare_node,
+                                   stage=case.node_stage, data_root=data_root)
     if case.scope == "console.web.wal":
-        return WalWebCluster(image, artifacts, len(case.stores), data_root=data_root,
-                             preserve_network=case.preserve_network)
-    if case.scope == "console.web.lifecycle":
-        return TypedWebCluster(image, artifacts, data_root=data_root)
-    if case.scope == "console.web.registry":
-        return RegistryWebCluster(image, artifacts, data_root=data_root)
-    if case.scope == "console.web.standalone":
-        return StandaloneWebCluster(image, artifacts, rejected="malformed" in case.name, data_root=data_root)
+        return NodeWebCluster(image, artifacts, len(case.stores), data_root=data_root,
+                              preserve_network=case.preserve_network)
+    if case.scope == "console.web.node":
+        local = "web_local_config" in case.name
+        return NodeWebCluster(image, artifacts, 1, console=False, stage="started" if local else "formed",
+                              web_config="broken config" if "malformed" in case.name else None,
+                              data_root=data_root)
     if case.scope == "deployment.listeners":
         protocol = "iceberg" if "fixed_iceberg" in case.name else "s3"
         return FixedListenerAccessCluster(image, artifacts, protocol, services=case.service_selection, data_root=data_root)
@@ -719,8 +737,8 @@ def allocate_cluster(case, image, artifacts, bundle, data_root):
         return RejectedBootstrapCluster(image, artifacts, kind, data_root=data_root)
     if case.scope == "deployment.bootstrap":
         return InterruptedBootstrapCluster(image, artifacts, services=case.service_selection, data_root=data_root)
-    if case.console_web:
-        return ConsoleWebCluster(image, artifacts, data_root=data_root)
+    if case.scope in ("console.web.catalog", "console.web.hash-slots"):
+        return NodeWebCluster(image, artifacts, len(case.stores), data_root=data_root)
     if case.scope.startswith("dataset."):
         return AccessDatasetCluster(image, artifacts, bundle, data_root=data_root)
     if case.console_browser:
@@ -729,12 +747,14 @@ def allocate_cluster(case, image, artifacts, bundle, data_root):
         return AccessIcebergCluster(image, artifacts, bundle, native_files=case.iceberg_native_files, catalog_lifecycle=case.iceberg_catalog_lifecycle,
                                     gc_worker=case.iceberg_gc, gc_page_items=case.iceberg_gc_page_items,
                                     gc_interval_ms=case.iceberg_gc_interval_ms,
+                                    file_grant_ttl_ms=case.iceberg_file_grant_ttl_ms,
+                                    gc_retry_base_ms=case.iceberg_gc_retry_base_ms,
                                     gc_catalogs=case.iceberg_gc_catalogs,
-                                    deferred_access=case.iceberg_deferred_access,
+                                    deferred_access=case.iceberg_deferred_access, large_part_disks=case.large_part_disks,
                                     replay_budget_bytes=case.chunk_kv_replay_budget_bytes,
                                     data_root=data_root)
     if case.access_protocol:
-        return AccessProtocolCluster(image, artifacts, bundle, data_root=data_root)
+        return AccessProtocolCluster(image, artifacts, bundle, large_part_disks=case.large_part_disks, data_root=data_root)
     if case.s3_node_fault:
         return S3NodeCluster(image, artifacts, bundle, data_root=data_root)
     if case.s3_policy:
@@ -757,8 +777,9 @@ def allocate_cluster(case, image, artifacts, bundle, data_root):
                                      diskio_process_exit=case.diskio_process_exit, data_root=data_root)
     if case.chunkdb_server:
         return ChunkdbCluster(image, artifacts, bundle, data_root=data_root)
-    if case.scope.startswith("deployment.") and case.scope != "deployment.hardware":
-        return ManagedCluster(image, artifacts, services=case.service_selection or ("kv",), data_root=data_root)
+    if case.scope.startswith("deployment."):
+        return ManagedCluster(image, artifacts, services=case.service_selection or ("kv",), data_root=data_root,
+                              service_overrides=case.service_overrides)
     if case.diskio_backend == "semantic":
         return DiskioSemanticCluster(image, artifacts, bundle, data_root=data_root)
     if case.diskio_backend:
@@ -773,7 +794,7 @@ def allocate_cluster(case, image, artifacts, bundle, data_root):
                    node_count=len(case.stores_per_node or case.stores),
                    store_ids=case.stores, wire_replicas=case.wired,
                    stores_per_node=case.stores_per_node, groups=case.groups,
-                   groups_per_node=case.groups_per_node, node_args=case.node_args,
+                   groups_per_node=case.groups_per_node, node_keys=case.node_keys, kv_config=case.kv_config,
                    advertise=case.advertise)
 
 
@@ -822,8 +843,8 @@ def run_cases(image, artifacts, bundle, slots, data_root=None, scope="all", case
                 else:
                     cluster.browser(case.native_browser, config=config)
             elif case.shell_browser:
-                if case.shell_observations:
-                    cluster.observed_browser(case.shell_browser)
+                if case.name == "console::browser_logical::replica_recovery":
+                    cluster.recovery_browser(case.shell_browser)
                 else:
                     cluster.browser(case.shell_browser)
             elif case.scope == "deployment.browser":
@@ -869,7 +890,9 @@ def run_cases(image, artifacts, bundle, slots, data_root=None, scope="all", case
     errors = run_with_resources([case for case in selected if not stable_network(case)],
                                 slots, run, resources, budget, stopped)
     if not stopped.is_set():
-        browsers = [case for case in selected if stable_network(case)]
+        # A batch lasts as long as its slowest case: batch the slow ones together.
+        browsers = longest_first([case for case in selected if stable_network(case)],
+                                 previous_seconds(Path(artifacts).parent, artifacts))
         errors.extend(run_browser_batches(browsers, slots, prepare, run, fail_fast=fail_fast,
                                           resources=resources, budget=budget))
     if errors:

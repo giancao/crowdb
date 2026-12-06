@@ -20,6 +20,7 @@ fn twelve_partitions_cover_the_hash_space_with_balanced_widths() {
         instance_id: 7,
         rpc_endpoint: "127.0.0.1:17007".into(),
         last_heartbeat_ms: u64::MAX,
+        ttl_ms: 15_000,
         extra: None,
     };
     let bindings = compute_sub_range_assignment(&[(7, instance)], DEFAULT_SUB_RANGE_COUNT);

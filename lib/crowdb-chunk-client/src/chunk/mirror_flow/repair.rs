@@ -62,6 +62,12 @@ impl MirrorStripFlow {
         self.failed_disks.insert(failed_disk);
         let mut last_error = "no replacement attempt completed".to_string();
         for _ in 0..self.attempts {
+            if self
+                .writer_deadline
+                .is_some_and(|at| tokio::time::Instant::now() >= at)
+            {
+                return Err(IoError::WriterLeaseExpired);
+            }
             if let Some(metrics) = &self.metrics {
                 metrics.repair_attempts.fetch_add(1, Ordering::Relaxed);
             }
@@ -112,6 +118,13 @@ impl MirrorStripFlow {
                 ChunkType::try_from(chunk.chunk_type),
                 Ok(ChunkType::Stream | ChunkType::Wal)
             );
+            if self
+                .writer_deadline
+                .is_some_and(|at| tokio::time::Instant::now() >= at)
+            {
+                self.discard(chunk.id, replacement).await;
+                return Err(IoError::WriterLeaseExpired);
+            }
             let write = if stream_initialization {
                 let capacity = usize::try_from(u64::from(old_strip.capacity) * 1024)
                     .map_err(|_| IoError::WriteFailed("replacement capacity overflows".into()))?;
@@ -122,8 +135,31 @@ impl MirrorStripFlow {
                 }
                 let mut initialized = BytesMut::zeroed(capacity);
                 initialized[..image.len()].copy_from_slice(&image);
+                let image = initialized.freeze();
+                if let Some(deadline) = self.writer_deadline {
+                    self.disk_writer
+                        .initialize_synchronized_until(
+                            &replacement,
+                            unit_bytes,
+                            0,
+                            image,
+                            deadline.into_std(),
+                        )
+                        .await
+                } else {
+                    self.disk_writer
+                        .initialize_synchronized_at_byte_offset(&replacement, unit_bytes, 0, image)
+                        .await
+                }
+            } else if let Some(deadline) = self.writer_deadline {
                 self.disk_writer
-                    .initialize_synchronized_at_byte_offset(&replacement, unit_bytes, 0, initialized.freeze())
+                    .write_synchronized_views_until(
+                        &replacement,
+                        unit_bytes,
+                        0,
+                        vec![image.clone()],
+                        deadline.into_std(),
+                    )
                     .await
             } else if self.sync {
                 self.disk_writer
@@ -143,6 +179,13 @@ impl MirrorStripFlow {
                     self.discard(chunk.id, replacement).await;
                 }
                 continue;
+            }
+            if self
+                .writer_deadline
+                .is_some_and(|at| tokio::time::Instant::now() >= at)
+            {
+                self.discard(chunk.id, replacement).await;
+                return Err(IoError::WriterLeaseExpired);
             }
             let Some(slot) = mirror.segments.iter_mut().find(|segment| **segment == failed) else {
                 self.discard(chunk.id, replacement).await;

@@ -21,7 +21,6 @@ use super::small_manager::{self, ManagerCommand};
 
 pub(crate) struct PendingObject {
     pub intent: Option<Arc<dyn super::shared_object::SmallWriteIntent>>,
-    pub durable_completion: bool,
     pub route_hash: u64,
     pub route: Arc<PipelineRoute>,
     pub fragments: Vec<Bytes>,
@@ -270,7 +269,7 @@ impl SmallWritePool {
 
     pub async fn runtime(self: &Arc<Self>) -> Result<Arc<SmallPoolRuntime>> {
         self.runtime
-            .get_or_try_init(|| small_manager::start(Arc::clone(self)))
+            .get_or_try_init(|| Box::pin(small_manager::start(Arc::clone(self))))
             .await
             .map(Arc::clone)
     }

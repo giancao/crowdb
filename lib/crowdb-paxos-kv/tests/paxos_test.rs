@@ -12,6 +12,12 @@
 #[path = "common/payload_owner.rs"]
 mod payload_owner;
 
+#[path = "common/race.rs"]
+mod race;
+
+#[path = "paxos_test/resolve_test.rs"]
+mod resolve;
+
 #[path = "paxos_test/acceptor_test.rs"]
 mod acceptor;
 

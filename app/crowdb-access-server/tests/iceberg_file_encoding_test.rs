@@ -165,7 +165,7 @@ async fn corrupt_chunks_checksums_signatures_suffixes_and_truncation_fail_closed
 async fn encoded_byte_budget_and_plain_checksum_headers_are_enforced() {
     let (headers, verifier, bytes) = signed::fixture();
     let body = UploadBody::new(Full::new(Bytes::from(bytes)), &headers, Some(verifier), 66560).unwrap();
-    assert!(matches!(body.collect().await, Err(UploadEncodingError::Length)));
+    assert!(matches!(body.collect().await, Err(UploadEncodingError::TooLarge)));
     for (name, value) in [("crc32", "y/Q5Jg=="), ("crc32c", "4waSgw==")] {
         let mut headers = HeaderMap::new();
         headers.insert(

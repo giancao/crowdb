@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include <future>
+#include <thread>
 
 namespace crowdb::tree
 {
@@ -187,11 +188,11 @@ TEST(PublishedSnapshotEntriesRange, AsyncWindowKeepsTheFixedViewUntilALateReadCo
 {
     Config config;
     ASSERT_TRUE(TreeRuntime::create({.workers = 1, .backend_workers = 1}, &config.runtime).ok());
-    auto store           = std::make_shared<test_write::TestCheckpointStore>();
-    store->device        = std::make_shared<MemPageStore>(4096);
-    config.page_store    = store->device.get();
-    config.backend_owner = store;
-    config.frame_bytes   = 4096;
+    auto store              = std::make_shared<test_write::TestCheckpointStore>();
+    store->device           = std::make_shared<PageMemStore>(4096);
+    config.page_store       = store->device.get();
+    config.page_store_owner = store;
+    config.frame_bytes      = 4096;
     std::unique_ptr<Crowdbtree> tree;
     ASSERT_TRUE(Crowdbtree::open(config, &tree).ok());
     ASSERT_TRUE(tree->apply(1, Batch{.ops = {{.key = "b", .kind = OpKind::kDelete, .value = ""}}}).ok());
@@ -262,6 +263,12 @@ TEST(PublishedSnapshotEntriesRange, AsyncWindowKeepsTheFixedViewUntilALateReadCo
         ADD_FAILURE() << "read-only view lost the tombstone";
     }
     ASSERT_EQ(closed.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+    // The worker that delivered the close holds the view's runtime binding
+    // until its job returns. Destroyed there, the runtime would wait for its
+    // own worker to drain, so this thread keeps the last reference.
+    while (config.runtime.use_count() > 1) {
+        std::this_thread::yield();
+    }
 }
 } // namespace
 } // namespace crowdb::tree

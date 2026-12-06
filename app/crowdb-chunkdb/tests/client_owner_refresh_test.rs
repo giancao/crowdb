@@ -2,12 +2,12 @@
 // Licensed under the Apache License, Version 2.0.
 
 #[allow(dead_code)]
-#[path = "common/slot_groups.rs"]
-mod slot_groups;
+#[path = "common/hash_slot_groups.rs"]
+mod hash_slot_groups;
 
 use crowdb_chunkdb_client::{ChunkdbClient, ChunkdbRpcTransport};
-use crowdb_paxos_kv_client::{ChunkSlotMapClient, RangeBindingClient, ServiceRegistryClient};
-use crowdb_protocol::chunk_slot::{ChunkSlot, ChunkSlotBootstrap, ChunkStorageGroup};
+use crowdb_paxos_kv_client::{ChunkHashSlotMapClient, RangeBindingClient, ServiceRegistryClient};
+use crowdb_protocol::chunk_hash_slot::{ChunkHashSlot, ChunkHashSlotBootstrap, ChunkStorageGroup};
 use crowdb_protocol::chunkdb::rpc::AllocateChunkRequest;
 use crowdb_protocol::fb::FBMsgType;
 use crowdb_rpc_ffi::RpcServer;
@@ -19,9 +19,9 @@ use std::time::Duration;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn registry_refresh_replaces_stale_owner_before_an_idless_allocation() {
-    let test = slot_groups::TestGroups::start().await;
-    let maps = ChunkSlotMapClient::new(Arc::clone(&test.kv));
-    maps.initialize_layout(&ChunkSlotBootstrap {
+    let test = hash_slot_groups::TestGroups::start().await;
+    let maps = ChunkHashSlotMapClient::new(Arc::clone(&test.kv));
+    maps.initialize_layout(&ChunkHashSlotBootstrap {
         service_instances: vec![1],
         storage_groups: vec![ChunkStorageGroup {
             store_id: 0,
@@ -50,7 +50,11 @@ async fn registry_refresh_replaces_stale_owner_before_an_idless_allocation() {
     assert_eq!(binding.snapshot()[0].instance_id, 1);
     let moved = initial
         .authority()
-        .reassign(&ChunkSlot::all().map(|slot| (slot, 2)).collect::<Vec<_>>())
+        .reassign(
+            &ChunkHashSlot::all()
+                .map(|hash_slot| (hash_slot, 2))
+                .collect::<Vec<_>>(),
+        )
         .unwrap();
     maps.publish_service_epochs(&moved).await.unwrap();
     let new = RpcServer::new(None);

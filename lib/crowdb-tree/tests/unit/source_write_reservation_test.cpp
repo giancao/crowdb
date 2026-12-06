@@ -60,6 +60,23 @@ TEST(SourceWriteReservation, CancellationReturnsCreditWithoutEnteringASource)
     EXPECT_EQ(budget.writer_usage(), baseline);
 }
 
+TEST(SourceWriteReservation, PermitCoversItsFootprintAfterPayingForItsOwnControl)
+{
+    // The permit's reservation is allocated from the permit's own credit.
+    // What is left must still cover the footprint in its largest form: the
+    // epoch participant and one version whose key node has the tallest tower.
+    TestAdmissionBudget    budget;
+    SourceAdmission        sources(0, 1, budget.options());
+    SourceWriteReservation reservation;
+    ASSERT_TRUE(SourceWriteReservation::create(budget.options(), {1, 1, 0}, kWriter, &reservation).ok());
+    SourceAdmission::Writer writer;
+    ASSERT_TRUE(sources.try_admit_reserved(0, &reservation, &writer).ok());
+    const auto footprint = EpochManager::participant_allocation_bytes() +
+                           Node::alloc_size(ConcurrentSkipList::kMaxHeight, 0) + CellVersion::allocation_bound() + 1;
+    EXPECT_GE(writer.allocation_budget()->available(), footprint);
+    writer.release();
+}
+
 TEST(SourceWriteReservation, BoundPermitDoesNotReserveTheSameMemoryTwice)
 {
     TestAdmissionBudget    budget;

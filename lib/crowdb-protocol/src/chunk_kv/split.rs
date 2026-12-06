@@ -44,6 +44,15 @@ pub struct SplitReadinessProof {
     pub child_tail_overlay: TailOverlayArtifact,
 }
 
+/// Writer assignment during recovery of an unpublished durable handoff.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SplitRecoveryAssignment {
+    pub owner: OwnerDescriptor,
+    pub parent_epoch: u64,
+    pub child_epoch: u64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SplitTransition {
@@ -62,34 +71,95 @@ pub struct SplitTransition {
     pub phase: SplitPhase,
     /// Durable local handoff evidence, independent of final readiness.
     pub handoff_proof: Option<TailOverlayArtifact>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_assignment: Option<SplitRecoveryAssignment>,
     pub readiness_proof: Option<SplitReadinessProof>,
     pub failure: Option<String>,
 }
 
 impl SplitTransition {
+    #[must_use]
+    pub fn preparing_owner(&self) -> &OwnerDescriptor {
+        self.recovery_assignment
+            .as_ref()
+            .map_or(&self.parent_owner, |a| &a.owner)
+    }
+
+    #[must_use]
+    pub fn retained_writer_epoch(&self) -> u64 {
+        self.recovery_assignment
+            .as_ref()
+            .map_or(self.parent_next_epoch, |a| a.parent_epoch)
+    }
+
+    #[must_use]
+    pub fn child_writer_epoch(&self) -> u64 {
+        self.recovery_assignment
+            .as_ref()
+            .map_or(self.child.owner_epoch, |a| a.child_epoch)
+    }
+
+    #[must_use]
+    pub fn child_writer_owner(&self) -> &OwnerDescriptor {
+        self.recovery_assignment
+            .as_ref()
+            .map_or(&self.child.owner, |a| &a.owner)
+    }
+
+    /// Verifies both still-dependent catalog assignments against their fixed
+    /// split artifacts. Each published takeover advances both epochs once.
+    #[must_use]
+    pub fn matches_marked_pair(
+        &self,
+        parent: &super::ChunkKvRangeCatalogEntry,
+        child: &super::ChunkKvRangeCatalogEntry,
+    ) -> bool {
+        let Some(takeovers) = parent.owner_epoch.checked_sub(self.retained_writer_epoch()) else {
+            return false;
+        };
+        self.parent_owner.instance_id == self.child.owner.instance_id
+            && parent.owner.instance_id == child.owner.instance_id
+            && (takeovers != 0 || parent.owner.instance_id == self.preparing_owner().instance_id)
+            && (takeovers == 0 || self.phase == SplitPhase::CatalogCommitted)
+            && child.owner_epoch.checked_sub(self.child_writer_epoch()) == Some(takeovers)
+            && parent.partition_id == self.parent_id
+            && child.partition_id == self.child.partition_id
+            && parent.range.start == self.parent_range.start
+            && parent.range.end.as_deref() == Some(self.split_key.as_slice())
+            && child.range == self.child.range
+            && parent.artifact == self.retained_parent_artifact
+            && child.artifact == self.child.artifact
+            && [parent, child].iter().all(|entry| {
+                entry.transition_id == Some(self.transition_id)
+                    && entry.state == super::ChunkKvRangeCatalogPartitionState::Serving
+            })
+    }
+
     /// Checks that a successor retains the exact committed handoff obligation.
     #[must_use]
     pub fn preserves_handoff(&self, successor: &Self) -> bool {
-        self.handoff_proof.is_none()
-            || (self.handoff_proof == successor.handoff_proof
-                && preserves_handoff_phase(self.phase, successor.phase)
-                && self.transition_id == successor.transition_id
-                && self.parent_id == successor.parent_id
-                && self.parent_range == successor.parent_range
-                && self.parent_owner == successor.parent_owner
-                && self.parent_epoch == successor.parent_epoch
-                && self.parent_next_epoch == successor.parent_next_epoch
-                && self.parent_artifact == successor.parent_artifact
-                && self.split_key == successor.split_key
-                && self.retained_parent_artifact.tree_id == successor.retained_parent_artifact.tree_id
-                && self.retained_parent_artifact.stream_name
-                    == successor.retained_parent_artifact.stream_name
-                && self.child.partition_id == successor.child.partition_id
-                && self.child.range == successor.child.range
-                && self.child.owner == successor.child.owner
-                && self.child.owner_epoch == successor.child.owner_epoch
-                && self.child.artifact.tree_id == successor.child.artifact.tree_id
-                && self.child.artifact.stream_name == successor.child.artifact.stream_name)
+        self.recovery_assignment == successor.recovery_assignment
+            && (self.readiness_proof.is_none() || self.readiness_proof == successor.readiness_proof)
+            && (self.handoff_proof.is_none()
+                || (self.handoff_proof == successor.handoff_proof
+                    && preserves_handoff_phase(self.phase, successor.phase)
+                    && self.transition_id == successor.transition_id
+                    && self.parent_id == successor.parent_id
+                    && self.parent_range == successor.parent_range
+                    && self.parent_owner == successor.parent_owner
+                    && self.parent_epoch == successor.parent_epoch
+                    && self.parent_next_epoch == successor.parent_next_epoch
+                    && self.parent_artifact == successor.parent_artifact
+                    && self.split_key == successor.split_key
+                    && self.retained_parent_artifact.tree_id == successor.retained_parent_artifact.tree_id
+                    && self.retained_parent_artifact.stream_name
+                        == successor.retained_parent_artifact.stream_name
+                    && self.child.partition_id == successor.child.partition_id
+                    && self.child.range == successor.child.range
+                    && self.child.owner == successor.child.owner
+                    && self.child.owner_epoch == successor.child.owner_epoch
+                    && self.child.artifact.tree_id == successor.child.artifact.tree_id
+                    && self.child.artifact.stream_name == successor.child.artifact.stream_name))
     }
 
     /// Validates exact half-open child coverage and phase-bound readiness.
@@ -104,6 +174,7 @@ impl SplitTransition {
             && self.child.partition_id != Id128::default()
             && self.parent_id != self.child.partition_id
             && self.parent_owner.instance_id != 0
+            && self.child.owner == self.parent_owner
             && !self.parent_owner.rpc_endpoint.is_empty()
             && self.parent_epoch != 0
             && self.parent_next_epoch > self.parent_epoch
@@ -127,6 +198,20 @@ impl SplitTransition {
             ));
         }
         self.validate_handoff()?;
+        if let Some(assignment) = &self.recovery_assignment {
+            let delta = assignment.parent_epoch.checked_sub(self.parent_next_epoch);
+            if self.handoff_proof.is_none()
+                || assignment.owner.instance_id == 0
+                || assignment.owner.rpc_endpoint.is_empty()
+                || delta.unwrap_or(0) == 0
+                || delta != assignment.child_epoch.checked_sub(self.child.owner_epoch)
+                || (delta == Some(1) && assignment.owner.instance_id == self.parent_owner.instance_id)
+            {
+                return Err(ChunkKvProtocolError::InvalidSplitTransition(
+                    "handoff recovery assignment",
+                ));
+            }
+        }
         if let Some(proof) = &self.readiness_proof {
             if self
                 .handoff_proof
@@ -139,7 +224,7 @@ impl SplitTransition {
             }
             let invalid_readiness = if proof.cutover_seq == 0 {
                 Some("zero cutover sequence")
-            } else if proof.parent_next_epoch != self.parent_next_epoch {
+            } else if proof.parent_next_epoch != self.retained_writer_epoch() {
                 Some("readiness parent epoch")
             } else if proof.retained_parent_artifact != self.retained_parent_artifact {
                 Some("readiness retained-parent artifact")
@@ -171,7 +256,10 @@ impl SplitTransition {
             SplitPhase::ChildPrepared | SplitPhase::CatalogCommitted => {
                 self.readiness_proof.is_some() && self.failure.is_none()
             }
-            SplitPhase::Aborted => self.failure.as_ref().is_some_and(|failure| !failure.is_empty()),
+            SplitPhase::Aborted => {
+                self.readiness_proof.is_none()
+                    && self.failure.as_ref().is_some_and(|failure| !failure.is_empty())
+            }
         };
         if !fields_match_phase {
             return Err(ChunkKvProtocolError::InvalidSplitTransition(

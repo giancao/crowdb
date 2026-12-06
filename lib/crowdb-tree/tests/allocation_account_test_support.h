@@ -13,6 +13,18 @@ struct AllocationAccountTestAccess
 {
     using Step = AllocationAccount::Step;
 
+    // How many threads are inside an access of the account right now.
+    static uint64_t accesses(const AllocationAccount &budget) noexcept
+    {
+        return budget.ingress_.load(std::memory_order_acquire) & AllocationAccount::kActive;
+    }
+
+    // Whether a transfer has the account closed.
+    static bool closed(const AllocationAccount &budget) noexcept
+    {
+        return (budget.ingress_.load(std::memory_order_acquire) & AllocationAccount::kClosed) != 0;
+    }
+
     template <class F> static void release_for_tests(AllocationAccount &budget, size_t bytes, F &&callback)
     {
         budget.release(

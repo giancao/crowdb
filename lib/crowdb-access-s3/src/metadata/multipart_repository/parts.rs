@@ -41,9 +41,20 @@ impl MultipartRepository {
         part: &MultipartPartRecord,
         now_ms: u64,
     ) -> Result<Option<MultipartPartRecord>, MultipartRepositoryError> {
+        self.put_stream_part_tracked(session, part, now_ms, &mut None)
+            .await
+    }
+
+    pub(crate) async fn put_stream_part_tracked(
+        &self,
+        session: &MultipartSessionRecord,
+        part: &MultipartPartRecord,
+        now_ms: u64,
+        retained: &mut Option<u64>,
+    ) -> Result<Option<MultipartPartRecord>, MultipartRepositoryError> {
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            self.put_part_until_settled(session, part, now_ms),
+            self.put_part_until_settled(session, part, now_ms, retained),
         )
         .await
         .map_err(|_| MultipartRepositoryError::Busy)?
@@ -54,20 +65,21 @@ impl MultipartRepository {
         session: &MultipartSessionRecord,
         part: &MultipartPartRecord,
         now_ms: u64,
+        retained: &mut Option<u64>,
     ) -> Result<Option<MultipartPartRecord>, MultipartRepositoryError> {
         let mut current = self
             .load(session)
             .await?
             .ok_or(MultipartRepositoryError::Conflict)?;
         if current.uses_independent_parts() {
-            return self.put_independent_part(&current, part, now_ms).await;
+            return self.put_independent_part(&current, part, now_ms, retained).await;
         }
         loop {
             let helping = current.pending.is_some();
             let progress = if helping {
                 self.settle_current_part(&current).await?
             } else {
-                self.reserve_stream_part(&current, part, now_ms).await?
+                self.reserve_stream_part(&current, part, now_ms, retained).await?
             };
             if let Some(saved) = progress.accepted {
                 if !helping
@@ -87,6 +99,7 @@ impl MultipartRepository {
         current: &MultipartSessionRecord,
         part: &MultipartPartRecord,
         now_ms: u64,
+        retained: &mut Option<u64>,
     ) -> Result<PartProgress, MultipartRepositoryError> {
         if current.phase != MultipartPhase::Open
             || !live_at(current.created_ms, current.expires_ms, now_ms)
@@ -122,7 +135,7 @@ impl MultipartRepository {
             current.max_staged_bytes,
         )
         .map_err(|_| MultipartRepositoryError::InvalidPart)?;
-        let after = self.persist_generation(current, after).await?;
+        let after = self.persist_generation(current, after, retained).await?;
         let mut reserved = current.clone();
         reserved.revision = next_revision(current.revision).ok_or(MultipartRepositoryError::Conflict)?;
         reserved.part_count = accounting.count;
@@ -153,6 +166,7 @@ impl MultipartRepository {
         &self,
         session: &MultipartSessionRecord,
         mut after: MultipartPartRecord,
+        retained_revision: &mut Option<u64>,
     ) -> Result<MultipartPartRecord, MultipartRepositoryError> {
         loop {
             let key = MetadataKey::multipart_part_generation(
@@ -163,6 +177,8 @@ impl MultipartRepository {
                 after.revision,
             )?;
             let value = after.encode()?;
+            let previous = *retained_revision;
+            retained_revision.get_or_insert(after.revision);
             match self.store.put_if_absent(key, value).await? {
                 PutIfAbsentOutcome::Inserted { .. } => return Ok(after),
                 PutIfAbsentOutcome::Existing(existing) => {
@@ -172,6 +188,9 @@ impl MultipartRepository {
                         &after.upload_id,
                         after.number,
                     )?;
+                    if retained.locations != after.locations {
+                        *retained_revision = previous;
+                    }
                     if retained.revision != after.revision {
                         return Err(MultipartRepositoryError::InvalidPart);
                     }

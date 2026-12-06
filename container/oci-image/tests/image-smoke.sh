@@ -1,0 +1,49 @@
+#!/bin/bash
+set -euo pipefail
+
+image=${CROWDB_CONTAINER_IMAGE:-crowdb-node:dev}
+docker image inspect "$image" >/dev/null
+# Containerd includes both compressed content and unpacked snapshots in Size.
+# Keep the same layer-size bound on either Docker storage backend.
+image_bytes=$(python container/oci-image/tests/image-size.py "$image")
+if ((image_bytes > 375000000)); then
+    echo "node image exceeds 375 MB: $image_bytes bytes" >&2
+    exit 1
+fi
+test "$(docker image inspect --format '{{.Architecture}}' "$image")" = amd64
+test "$(docker image inspect --format '{{.Config.User}}' "$image")" = root
+test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$image")" = "$(cat VERSION)"
+test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" = "$(git rev-parse HEAD)"
+volumes=$(docker image inspect --format '{{json .Config.Volumes}}' "$image")
+jq -e 'has("/opt/crowdb/data")' <<<"$volumes" >/dev/null
+exposed=$(docker image inspect --format '{{json .Config.ExposedPorts}}' "$image")
+PYTHONPATH=tools/ports python - "$exposed" <<'PY'
+import json
+import sys
+import default_ports
+
+expected = {f"{port}/tcp" for name, port in vars(default_ports).items()
+            if name.endswith("_BASE") or name == "SSH_PORT"}
+actual = set(json.loads(sys.argv[1]))
+if actual != expected:
+    raise SystemExit(f"image ports differ: missing={expected - actual}, extra={actual - expected}")
+PY
+
+docker run --rm --network none --entrypoint /opt/crowdb/bin/crowdb-monitor "$image" validate /opt/crowdb/etc/profile.toml
+docker run --rm --network none --entrypoint /bin/sh "$image" -ec '
+    test -f /opt/crowdb/lib/libcrypto.so.3
+    LD_LIBRARY_PATH=/opt/crowdb/lib ldd /opt/crowdb/bin/crowdb-access-server |
+        grep -F "libcrypto.so.3 => /opt/crowdb/lib/libcrypto.so.3" >/dev/null
+    for tool in pixi cargo rustc gcc g++ cmake npm; do
+        if command -v "$tool" >/dev/null 2>&1; then
+            echo "Build tool was packaged into the runtime image: $tool" >&2
+            exit 1
+        fi
+    done
+    for library in /opt/crowdb/lib/libboost_regex* /opt/crowdb/lib/libicu*; do
+        if [ -e "$library" ]; then
+            echo "Unused Boost.Regex/ICU dependency was packaged: $library" >&2
+            exit 1
+        fi
+    done
+'

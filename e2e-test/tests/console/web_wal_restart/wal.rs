@@ -58,7 +58,7 @@ pub(super) async fn read_wal_records(wal_dir: &Path, store_id: u64, group_id: u6
 
     let mut records = Vec::new();
     for (_seg_id, path) in &segments {
-        let mut seg = SegmentReader::open(&backend, path).await.unwrap();
+        let mut seg = SegmentReader::open(&backend, path, group_id).await.unwrap();
         while let Ok(Some((record, _))) = seg.next_record().await {
             records.push(record);
         }

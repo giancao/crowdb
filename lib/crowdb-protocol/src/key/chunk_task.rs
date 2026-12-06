@@ -4,7 +4,7 @@
 //! Persistent chunk task keys and runnable/lease indexes.
 
 use crate::chunk_domain::ChunkDomain;
-use crate::chunk_slot::ChunkSlot;
+use crate::chunk_hash_slot::ChunkHashSlot;
 use crate::common::ChunkId;
 
 use super::encoding::{
@@ -58,7 +58,7 @@ impl ChunkTaskKey {
     }
 }
 
-/// Runnable task index: domain, slot, inverse priority, eligibility, identity.
+/// Runnable task index: domain, hash slot, inverse priority, eligibility, identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ReadyChunkTaskKey {
     pub priority_inverse: u8,
@@ -107,7 +107,7 @@ impl ReadyChunkTaskKey {
     }
 }
 
-/// Liveness index: domain, slot, expiry, identity. Independent of generic
+/// Liveness index: domain, hash slot, expiry, identity. Independent of generic
 /// work priority so finalization never scans unrelated task kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FinalizeChunkTaskKey {
@@ -149,7 +149,7 @@ impl FinalizeChunkTaskKey {
     }
 }
 
-/// Claimed task index: domain, slot, lease deadline, identity.
+/// Claimed task index: domain, hash slot, lease deadline, identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LeasedChunkTaskKey {
     pub lease_deadline_ms: u64,
@@ -202,7 +202,7 @@ fn prefix(type_tag: u16) -> Vec<u8> {
 
 fn encode_scope(out: &mut Vec<u8>, id: &ChunkId) {
     encode_u8(out, ChunkDomain::for_chunk(id).map_or(0, |domain| domain as u8));
-    encode_u16(out, ChunkSlot::for_chunk(id).value());
+    encode_u16(out, ChunkHashSlot::for_chunk(id).value());
 }
 
 fn check_scope(fields: &[u8], id: &ChunkId) -> Result<(), KeyError> {

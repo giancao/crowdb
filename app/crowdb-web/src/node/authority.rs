@@ -17,6 +17,7 @@ use crate::{
     state::AppState,
 };
 pub(crate) mod projection;
+mod reload;
 
 type Failure = (StatusCode, Json<ErrorBody>);
 
@@ -26,12 +27,6 @@ pub(crate) async fn status(State(state): State<AppState>) -> Json<Value> {
         .is_err()
     {
         return Json(json!({"phase": "recovery_required", "available": false}));
-    }
-    if state.managed_mode {
-        let (status, _) = crate::managed::authority(State(state.clone())).await;
-        return Json(
-            json!({"phase": if status.is_success() { "active" } else { "authority_unavailable" }, "available": status.is_success(), "readonly": true}),
-        );
     }
     let prepared = state.runtime_root.join("prepared-bootstrap.json");
     if let Ok(bytes) = std::fs::read(state.runtime_root.join("cleanup-progress.json")) {
@@ -92,9 +87,6 @@ pub(crate) async fn guard(State(state): State<AppState>, request: Request, next:
     if observation_request(&request) {
         return next.run(request).await;
     }
-    if state.node_monitor_url.is_none() {
-        return next.run(request).await;
-    }
     if let Err(error) = reconcile_cleanup(&state).and_then(|()| super::preparation::recover(&state)) {
         return error.into_response();
     }
@@ -138,7 +130,7 @@ pub(crate) async fn guard(State(state): State<AppState>, request: Request, next:
                 return response;
             }
         }
-        if *request.method() == Method::GET {
+        if matches!(*request.method(), Method::GET | Method::HEAD) {
             if let Some(response) = super::hardware::read(&state, &path).await {
                 return response;
             }

@@ -11,7 +11,7 @@ use crowdb_access_s3::metrics::S3Metrics;
 use crowdb_access_s3::native_buffer::NativeBodyReceiver;
 use crowdb_access_s3::streaming::{PutErrorCode, PutOutcome};
 use crowdb_chunk_client::FramedWriteBuffer;
-use crowdb_protocol::frame::FrameMagic;
+use crowdb_protocol::frame::FrameType;
 use http_body_util::BodyExt;
 use hyper::body::{Body, Bytes};
 use tokio::sync::mpsc;
@@ -195,7 +195,7 @@ async fn handoff_owner(
             u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
         });
     owner
-        .prepare_frames(FrameMagic::RepoLargeV2, now_ms)
+        .prepare_frames(FrameType::S3Dedicated, now_ms)
         .map_err(|error| failed(PutErrorCode::ChunkWrite, &error))?;
     handoff(flow, digest, UploadBuffer::Framed(Box::new(owner)), payload).await
 }

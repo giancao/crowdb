@@ -3,7 +3,7 @@
 
 //! Grant publication serialized with process replacement and renewal.
 
-use super::{catalog, operation_error, read_transfers, wall_time_ms};
+use super::{catalog, operation_error, wall_time_ms};
 use crate::group0_control_plane::Group0ControlPlane;
 use bytes::Bytes;
 use crowdb_paxos_kv::cluster::group_operations::KvGroupMutation;
@@ -23,23 +23,12 @@ struct ReadyInstance {
 pub(super) async fn issue(
     control: &Group0ControlPlane,
     descriptor: &DomainMonitorDescriptor,
+    released: super::ReleasedAssignments,
 ) -> Result<(), String> {
     let Some(catalog) = catalog::load_current(control).await? else {
         return Ok(());
     };
     let ready = read_ready(control, descriptor).await?;
-    let released: HashSet<_> = read_transfers(control)
-        .await?
-        .into_iter()
-        .filter(|(transition, _)| transition.release_proof.is_some())
-        .map(|(transition, _)| {
-            (
-                transition.source.instance_id,
-                transition.partition_id,
-                transition.source_epoch,
-            )
-        })
-        .collect();
     let mut assignments: BTreeMap<u64, Vec<ServingAssignment>> = BTreeMap::new();
     for entry in catalog.pages.iter().flat_map(|page| &page.entries) {
         let assignment = ServingAssignment {
@@ -47,7 +36,7 @@ pub(super) async fn issue(
             owner_epoch: entry.owner_epoch,
         };
         if entry.state == ChunkKvRangeCatalogPartitionState::Serving
-            && !released.contains(&(entry.owner.instance_id, entry.partition_id, entry.owner_epoch))
+            && !released.contains(entry)
             && ready
                 .get(&entry.owner.instance_id)
                 .is_some_and(|instance| instance.assignments.contains(&assignment))

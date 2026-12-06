@@ -77,6 +77,54 @@ async fn a_local_chunk_kv_listener_cannot_admit_access_before_catalog_authority_
     assert!(!root.path().join("services/access-1/execution.json").exists());
 }
 
+/// The caller shows the error as the reason a service waits, so it says
+/// which dependency keeps it waiting.
+#[tokio::test]
+async fn a_dependency_that_is_not_ready_is_named_in_the_reason() {
+    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("access-dependency-name");
+    let mut profile =
+        DeploymentProfile::load(Path::new(env!("CARGO_MANIFEST_DIR")).join("../oci-image/node-profile.toml"))
+            .unwrap();
+    profile.paths.data_root = root.path().to_path_buf();
+    profile
+        .services
+        .iter_mut()
+        .find(|service| service.id == "access")
+        .unwrap()
+        .dependencies = vec!["chunk-kv".into()];
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = axum::Router::new().route(
+        "/ready",
+        axum::routing::get(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let local = NodeServiceIntent {
+        cluster_id: uuid::Uuid::new_v4().to_string(),
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        node_id: 1,
+        service_id: "chunk-kv-1".into(),
+        kind: "chunk-kv".into(),
+        action: NodeServiceAction::Start,
+        configuration: format!("http_listen_addr = \"{address}\"\n"),
+        environment: BTreeMap::new(),
+    };
+    let access = NodeServiceIntent {
+        kind: "access".into(),
+        service_id: "access-1".into(),
+        configuration: String::new(),
+        ..local.clone()
+    };
+    let readiness = NodeServiceForTests::dependencies_ready_for_tests(&profile, &access, &[local]).await;
+    server.abort();
+    assert_eq!(
+        readiness.unwrap_err().to_string(),
+        "chunk-kv-1 is not ready: probe endpoint is unavailable"
+    );
+}
+
 #[path = "common/node_setup.rs"]
 mod node_setup;
 #[path = "common/service_dependency.rs"]

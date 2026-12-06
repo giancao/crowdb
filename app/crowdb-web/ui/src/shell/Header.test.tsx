@@ -12,13 +12,11 @@ function renderHeader(overrides: Partial<{
   refreshing: boolean;
   onShowTopology: () => void;
   onShowCapacity: () => void;
-  onResetCluster: () => void;
   initialDomain: Domain;
 }> = {}) {
   const onRefresh = overrides.onRefresh ?? vi.fn();
   const onShowTopology = overrides.onShowTopology ?? vi.fn();
   const onShowCapacity = overrides.onShowCapacity ?? vi.fn();
-  const onResetCluster = overrides.onResetCluster ?? vi.fn();
   return render(
     <DomainProvider initialDomain={overrides.initialDomain ?? Domain.Cluster}>
       <Header
@@ -27,7 +25,6 @@ function renderHeader(overrides: Partial<{
         refreshing={overrides.refreshing ?? false}
         onShowTopology={onShowTopology}
         onShowCapacity={onShowCapacity}
-        onResetCluster={onResetCluster}
       />
     </DomainProvider>,
   );

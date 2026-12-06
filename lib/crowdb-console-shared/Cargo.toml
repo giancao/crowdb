@@ -25,7 +25,7 @@ hmac = "0.12"
 percent-encoding = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 uuid = { version = "1", features = ["v4", "serde"] }
-tokio = { workspace = true, features = ["rt", "macros", "time", "process", "io-util", "net"] }
+tokio = { workspace = true, features = ["rt", "macros", "time", "io-util", "net"] }
 futures = "0.3"
 tracing = { workspace = true }
 dirs = "5"
@@ -40,7 +40,7 @@ clap = { version = "4", features = ["derive"] }
 crowdb-paxos-kv-server = { path = "../../app/crowdb-paxos-kv-server" }
 crowdb-paxos-kv = { path = "../crowdb-paxos-kv" }
 crowdb-console-shared = { path = ".", features = ["test-util"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net", "signal"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net", "process", "signal", "test-util"] }
 axum = "0.7"
 # KV data-plane crowdb-rpc client for `tests/kv_e2e_test.rs` (C6's own crowdb-rpc
 # `KvClient` wrapper is gone; that test now exercises the real

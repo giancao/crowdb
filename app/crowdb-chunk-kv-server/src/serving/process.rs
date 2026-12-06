@@ -197,7 +197,7 @@ async fn renew(
             if observation_turn {
                 if let Ok(request) = observations.try_recv() {
                     return LeaseUpdate::Observation {
-                        fenced: apply_observation(&client, &authority, request).await,
+                        fenced: apply_observation(&client, &authority, lease_ms, request).await,
                     };
                 }
             }
@@ -207,7 +207,7 @@ async fn renew(
                     client.renew(context.identity(), wall_ms(), lease_ms).await
                 ),
                 Some(request) = observations.recv() => LeaseUpdate::Observation {
-                    fenced: apply_observation(&client, &authority, request).await,
+                    fenced: apply_observation(&client, &authority, lease_ms, request).await,
                 },
             }
         };
@@ -245,6 +245,7 @@ async fn renew(
 async fn apply_observation(
     client: &StreamProcessLeaseClient,
     authority: &StreamProcessAuthority,
+    lease_ms: u64,
     request: ObservationRequest,
 ) -> bool {
     if request.reply.is_closed() {
@@ -262,7 +263,13 @@ async fn apply_observation(
                 observation,
             } => {
                 client
-                    .publish_chunk_kv_observation(context.identity(), &endpoint, &observation, wall_ms())
+                    .publish_chunk_kv_observation(
+                        context.identity(),
+                        &endpoint,
+                        &observation,
+                        wall_ms(),
+                        lease_ms,
+                    )
                     .await
             }
             ObservationUpdate::Withdraw => {

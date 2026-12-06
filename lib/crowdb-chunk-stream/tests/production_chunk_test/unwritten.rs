@@ -3,7 +3,7 @@
 
 use super::*;
 use crowdb_chunk_client::{select_frame_prefix, MirroredFrameReaders};
-use crowdb_protocol::frame::{encode_append_group_views, MAX_FRAME_GROUP_PAYLOAD_BYTES};
+use crowdb_protocol::frame::{encode_append_group_views, MAX_FRAME_EXTENDED_PAYLOAD_BYTES};
 use tokio::time::{Duration, Instant};
 
 fn prepared_group(chunk: ChunkId, payload: &Bytes, padding: usize) -> (u64, MirrorStripImage) {
@@ -129,7 +129,7 @@ async fn exact_hard_capacity_needs_no_extra_header() {
         .unwrap();
     let (end, image) = prepared_group(
         active.chunk_id,
-        &Bytes::from(vec![0x51; 16 * MAX_FRAME_GROUP_PAYLOAD_BYTES]),
+        &Bytes::from(vec![0x51; 16 * MAX_FRAME_EXTENDED_PAYLOAD_BYTES]),
         0,
     );
     assert_eq!(end, active.capacity);
@@ -190,7 +190,7 @@ async fn cross_strip_tail_header_survives_later_growth_and_the_next_append() {
     )
     .await
     .unwrap();
-    let prefix = Bytes::from(vec![0x51; 16 * MAX_FRAME_GROUP_PAYLOAD_BYTES - 7]);
+    let prefix = Bytes::from(vec![0x51; 16 * MAX_FRAME_EXTENDED_PAYLOAD_BYTES - 7]);
     let range = stream.append(std::slice::from_ref(&prefix)).await.unwrap();
     let chunk_id = range.chunk_id.unwrap();
     let complete_end = 1024 * 1024 - 7;
@@ -211,14 +211,19 @@ async fn cross_strip_tail_header_survives_later_growth_and_the_next_append() {
         stream.read_at(range.end, 4).await.unwrap(),
         Bytes::from_static(b"next")
     );
-    assert_eq!(observed_end(&allocator, &disks, name).await, complete_end + 51);
-    assert_eq!(allocator.advance_calls.load(Ordering::Acquire), 0);
-    stream.checkpoint().await.unwrap();
     assert_eq!(
-        chunks.durable_cursor(chunk_id, 9).await.unwrap().offset,
-        complete_end + 51
+        observed_end(&allocator, &disks, name).await,
+        complete_end
+            + 4
+            + (crowdb_protocol::frame::FRAME_EXTENDED_HEADER_BYTES
+                + crowdb_protocol::frame::FRAME_FOOTER_BYTES) as u64
     );
-    assert_eq!(allocator.advance_calls.load(Ordering::Acquire), 1);
+    assert_eq!(allocator.advance_calls.load(Ordering::Acquire), 0);
+    // A checkpoint publishes the stream's record and leaves the chunk's own
+    // record where it was.
+    stream.checkpoint().await.unwrap();
+    assert_eq!(chunks.durable_cursor(chunk_id, 9).await.unwrap().offset, 0);
+    assert_eq!(allocator.advance_calls.load(Ordering::Acquire), 0);
 }
 
 #[tokio::test]

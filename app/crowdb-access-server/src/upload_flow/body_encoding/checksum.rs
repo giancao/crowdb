@@ -12,6 +12,7 @@ const NAMES: [&str; 5] = ["crc32", "crc32c", "crc64nvme", "sha1", "sha256"];
 
 #[derive(Clone)]
 enum DigestState {
+    Md5(md5::Md5),
     Crc32(crc::Digest<'static, u32>),
     Crc64(crc::Digest<'static, u64>),
     Sha1(Sha1),
@@ -52,6 +53,16 @@ impl Checksum {
                 None,
             )?);
         }
+        if let Some(names) = super::header(headers, "trailer")? {
+            for name in names.split(',').map(|s| s.trim().to_ascii_lowercase()) {
+                if name == "content-md5" || name.starts_with("x-amz-checksum-") {
+                    if trailer || selected.is_some() || headers.contains_key(&name) {
+                        return Err(UploadEncodingError::Framing);
+                    }
+                    selected = Some(Self::new(&name, None)?);
+                }
+            }
+        }
         if let Some(algorithm) = super::header(headers, "x-amz-sdk-checksum-algorithm")? {
             if selected.as_ref().map_or(true, |selected| {
                 selected.name != format!("x-amz-checksum-{}", algorithm.to_ascii_lowercase())
@@ -64,6 +75,7 @@ impl Checksum {
 
     fn new(name: &str, expected: Option<String>) -> Result<Self, UploadEncodingError> {
         let state = match name {
+            "content-md5" => DigestState::Md5(md5::Md5::new()),
             "x-amz-checksum-crc32" => DigestState::Crc32(CRC32.digest()),
             "x-amz-checksum-crc32c" => DigestState::Crc32(CRC32C.digest()),
             "x-amz-checksum-crc64nvme" => DigestState::Crc64(CRC64.digest()),
@@ -80,6 +92,7 @@ impl Checksum {
 
     pub(super) fn update(&mut self, bytes: &[u8]) {
         match &mut self.state {
+            DigestState::Md5(digest) => digest.update(bytes),
             DigestState::Crc32(digest) => digest.update(bytes),
             DigestState::Crc64(digest) => digest.update(bytes),
             DigestState::Sha1(digest) => digest.update(bytes),
@@ -98,6 +111,7 @@ impl Checksum {
 
     pub(super) fn verify(&self) -> Result<(), UploadEncodingError> {
         let value = match self.state.clone() {
+            DigestState::Md5(digest) => STANDARD.encode(digest.finalize()),
             DigestState::Crc32(digest) => STANDARD.encode(digest.finalize().to_be_bytes()),
             DigestState::Crc64(digest) => STANDARD.encode(digest.finalize().to_be_bytes()),
             DigestState::Sha1(digest) => STANDARD.encode(digest.finalize()),
@@ -109,4 +123,21 @@ impl Checksum {
             Err(UploadEncodingError::Checksum)
         }
     }
+}
+
+pub(super) fn accept_http_trailers(
+    checksum: &mut Option<Checksum>,
+    trailers: &HeaderMap,
+) -> Result<(), UploadEncodingError> {
+    for name in trailers.keys() {
+        let name = name.as_str();
+        if name == "content-md5" || name.starts_with("x-amz-checksum-") {
+            let check = checksum
+                .as_mut()
+                .filter(|check| check.name == name && check.expected.is_none())
+                .ok_or(UploadEncodingError::Framing)?;
+            check.expected = super::header(trailers, name)?.map(str::to_owned);
+        }
+    }
+    Ok(())
 }

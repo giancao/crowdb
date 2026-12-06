@@ -3,7 +3,8 @@
 
 //! Production chunk-stream dependency assembly.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 
 use crowdb_chunk_client::{ChunkIoClient, ChunkIoClientConfig, ChunkReadPolicy, SmallWritePolicy};
 use crowdb_chunk_kv::{
@@ -64,6 +65,10 @@ pub struct ChunkKvStorage {
     tree_chunk_capacity_bytes: u64,
     metadata_store_id: u64,
     owner_process: arc_swap::ArcSwapOption<crowdb_paxos_kv_client::StreamProcessAuthority>,
+    /// Root catalog writers of the split children this process built, by
+    /// tree id. A child's page store keeps its writer alive; the entry of a
+    /// child that was dropped goes with the next registration.
+    split_child_catalogs: arc_swap::ArcSwap<HashMap<u64, Weak<KvRootCatalogStore>>>,
 }
 
 struct TreeStorageOptions {
@@ -244,6 +249,7 @@ impl ChunkKvStorage {
             tree_chunk_capacity_bytes: tree.chunk_capacity_bytes,
             metadata_store_id,
             owner_process: arc_swap::ArcSwapOption::empty(),
+            split_child_catalogs: arc_swap::ArcSwap::from_pointee(HashMap::new()),
         })
     }
 
@@ -377,6 +383,38 @@ impl ChunkKvStorage {
         &self,
         entry: &ChunkKvRangeCatalogEntry,
     ) -> Result<Partition, StorageRuntimeError> {
+        self.recover_assignment(entry, None).await
+    }
+
+    /// Reopens a retained parent while the published child depends on its WAL.
+    ///
+    /// # Errors
+    /// Fails recovery if the parent marker or its durable generation pin is missing.
+    pub async fn recover_split_parent(
+        &self,
+        entry: &ChunkKvRangeCatalogEntry,
+        split_id: crowdb_protocol::chunk_kv::Id128,
+    ) -> Result<Partition, StorageRuntimeError> {
+        if entry.transition_id != Some(split_id) || entry.artifact.tail_overlay.is_some() {
+            return Err(StorageRuntimeError::Partition(
+                "split parent marker conflicts with its child".into(),
+            ));
+        }
+        self.recover_assignment(
+            entry,
+            Some(TransitionId {
+                high: split_id.high,
+                low: split_id.low,
+            }),
+        )
+        .await
+    }
+
+    async fn recover_assignment(
+        &self,
+        entry: &ChunkKvRangeCatalogEntry,
+        parent_pin: Option<TransitionId>,
+    ) -> Result<Partition, StorageRuntimeError> {
         let stream_name = entry.artifact.stream_name;
         let record = self
             .streams
@@ -403,8 +441,32 @@ impl ChunkKvStorage {
                 entry.owner_epoch
             ))
         })?;
-        let (page_store, catalog) = self.open_assignment_tree(entry, record.metadata_group_id).await?;
-        if let Some(overlay) = &entry.artifact.tail_overlay {
+        let recovered = self
+            .recover_open_assignment(entry, record.metadata_group_id, stream.clone(), parent_pin)
+            .await;
+        if let Err(error) = &recovered {
+            // A failed replay never installed this writer. Release it so a
+            // retry by this same process can claim the stream again.
+            stream.release_writer().await.map_err(|release| {
+                StorageRuntimeError::Stream(format!(
+                    "{error}; could not release the failed recovery writer: {release}"
+                ))
+            })?;
+        }
+        recovered
+    }
+
+    async fn recover_open_assignment(
+        &self,
+        entry: &ChunkKvRangeCatalogEntry,
+        metadata_group_id: u64,
+        stream: ChunkStream,
+        parent_pin: Option<TransitionId>,
+    ) -> Result<Partition, StorageRuntimeError> {
+        let (page_store, catalog, materialized) = self.open_assignment_tree(entry, metadata_group_id).await?;
+        // A materialized overlay is recovered like an assignment without one:
+        // from the newest root and this partition's own WAL.
+        if let Some(overlay) = entry.artifact.tail_overlay.as_ref().filter(|_| !materialized) {
             let parent_stream = self
                 .streams
                 .open_read_only_current(overlay.source_stream_name, self.metadata_store_id)
@@ -429,7 +491,7 @@ impl ChunkKvStorage {
             Self::complete_tree_recovery(&partition, &page_store, &catalog).await?;
             return Ok(partition);
         }
-        let partition = Partition::recover_native_latest_prepared_assignment(
+        let mut partition = Partition::recover_native_latest_prepared_assignment(
             PartitionId {
                 high: entry.partition_id.high,
                 low: entry.partition_id.low,
@@ -447,6 +509,21 @@ impl ChunkKvStorage {
         )
         .await
         .map_err(|error| assignment_recovery_error(entry, &error))?;
+        if let Some(id) = parent_pin {
+            partition
+                .restore_split_parent_pin(
+                    id,
+                    root_catalog::pinned_generation(
+                        &self.kv,
+                        self.metadata_store_id,
+                        metadata_group_id,
+                        entry.artifact.tree_id,
+                        id,
+                    )
+                    .await?,
+                )
+                .map_err(|error| assignment_recovery_error(entry, &error))?;
+        }
         Self::complete_tree_recovery(&partition, &page_store, &catalog).await?;
         Ok(partition)
     }
@@ -663,7 +740,30 @@ impl ChunkKvStorage {
             .await
             .map_err(|error| storage_plan_error(&error.to_string()))?;
         validate_prepared_split(transition, &prepared.artifact)?;
+        self.complete_split_child(&prepared.artifact.child).await;
         Ok(prepared)
+    }
+
+    /// Records the completed recovery of a split child this process built,
+    /// so its Tree storage is collected before the process restarts. The
+    /// handoff is committed by now and a failure does not fail the split:
+    /// the writer keeps the receipt and records it with its next root.
+    async fn complete_split_child(&self, child: &crowdb_chunk_kv::PreparedSplitWriterArtifact) {
+        let Some(catalog) = self
+            .split_child_catalogs
+            .load()
+            .get(&child.tree_id)
+            .and_then(Weak::upgrade)
+        else {
+            tracing::warn!(
+                tree_id = child.tree_id,
+                "split child has no root catalog writer to record its recovery"
+            );
+            return;
+        };
+        if let Err(error) = catalog.complete_split_handoff(child).await {
+            tracing::warn!(tree_id = child.tree_id, %error, "split child recovery was not recorded");
+        }
     }
 
     /// Pins a live source checkpoint and registers the target WAL identity.
@@ -752,8 +852,8 @@ impl ChunkKvStorage {
         let stream = self
             .open_or_create_stream(artifact.stream_name, partition_id, owner_epoch, metadata_group_id)
             .await?;
-        let page_store = self
-            .open_durable_tree_page_store(
+        let (page_store, catalog) = self
+            .open_durable_tree(
                 ChunkRuntimeOptions {
                     tree_id: artifact.tree_id,
                     owner_epoch,
@@ -766,6 +866,15 @@ impl ChunkKvStorage {
             )
             .await
             .map_err(|error| storage_plan_error(&error.to_string()))?;
+        self.split_child_catalogs.rcu(|current| {
+            let mut next: HashMap<_, _> = current
+                .iter()
+                .filter(|(_, writer)| writer.strong_count() != 0)
+                .map(|(tree_id, writer)| (*tree_id, Weak::clone(writer)))
+                .collect();
+            next.insert(artifact.tree_id, Arc::downgrade(&catalog));
+            Arc::new(next)
+        });
         Ok(SplitWriterTarget {
             tree_id: artifact.tree_id,
             tree_config: crowdb_tree_ffi::Config {
@@ -915,6 +1024,8 @@ fn assignment_recovery_error(
 }
 
 /// Opens the production root authority adapter without a chunk IO fixture.
+/// It keeps the two newest generations and applies no retention duration, so
+/// reclamation depends only on the caller's watermark and pins.
 ///
 /// # Errors
 ///
@@ -926,6 +1037,29 @@ pub async fn open_root_catalog_for_tests(
     group_id: u64,
     entry: &ChunkKvRangeCatalogEntry,
 ) -> Result<Arc<dyn crowdb_tree_ffi::RootCatalogStore>, StorageRuntimeError> {
-    let catalog = KvRootCatalogStore::for_assignment(kv, store_id, group_id, entry).await?;
+    open_root_catalog_with_retention_for_tests(kv, store_id, group_id, entry, 2, 0).await
+}
+
+/// Opens the production root authority adapter with an explicit root
+/// retention policy.
+///
+/// # Errors
+///
+/// Returns a root identity, KV availability or stale authority error.
+#[cfg(feature = "test-util")]
+pub async fn open_root_catalog_with_retention_for_tests(
+    kv: Arc<PaxosKvClient>,
+    store_id: u64,
+    group_id: u64,
+    entry: &ChunkKvRangeCatalogEntry,
+    min_retained_roots: u64,
+    root_retention_duration_ms: u64,
+) -> Result<Arc<dyn crowdb_tree_ffi::RootCatalogStore>, StorageRuntimeError> {
+    let catalog = KvRootCatalogStore::for_assignment(kv, store_id, group_id, entry)
+        .await?
+        .with_retention(root_catalog::RootRetention {
+            min_retained_roots,
+            duration_ms: root_retention_duration_ms,
+        });
     Ok(Arc::new(catalog))
 }

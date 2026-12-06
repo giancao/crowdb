@@ -9,16 +9,18 @@ mod owners;
 mod snapshot;
 use crate::group0_control_plane::Group0ControlPlane;
 use crowdb_paxos_kv::cluster::group_operations::KvGroupMutation;
-use crowdb_protocol::chunk_kv::{DomainFailurePolicy, DomainMonitorDescriptor};
-use crowdb_protocol::chunk_slot::{
-    ChunkSlot, ChunkSlotAuthority, ChunkSlotBinding, ChunkSlotBitmap, ChunkSlotMap,
+use crowdb_protocol::chunk_hash_slot::{
+    ChunkHashSlot, ChunkHashSlotAuthority, ChunkHashSlotBinding, ChunkHashSlotBitmap, ChunkHashSlotMap,
 };
-use crowdb_protocol::key::{ChunkServiceAuthorityKey, ChunkServiceSlotsKey, ChunkSlotMapHeadKey, TextKey};
+use crowdb_protocol::chunk_kv::{DomainFailurePolicy, DomainMonitorDescriptor};
+use crowdb_protocol::key::{
+    ChunkHashSlotMapHeadKey, ChunkServiceAuthorityKey, ChunkServiceHashSlotsKey, TextKey,
+};
 use owners::live_owners;
 use snapshot::load_maps;
 use std::collections::{BTreeMap, HashMap};
 
-/// Each tick moves at most 64 slots; a one-slot count difference is already balanced.
+/// Each tick moves at most 64 hash slots; a count difference of one hash slot is already balanced.
 #[derive(Default)]
 pub struct ChunkdbDynamicMonitorDriver;
 
@@ -37,7 +39,7 @@ impl DomainMonitorDriver for ChunkdbDynamicMonitorDriver {
         Box::pin(async move {
             if descriptor.driver_version != 3
                 || descriptor.failure_policy != DomainFailurePolicy::AutomaticSharedStorage
-                || descriptor.balance_policy != "dynamic-service-slots-v1"
+                || descriptor.balance_policy != "dynamic-service-hash-slots-v1"
             {
                 return Err("chunkdb dynamic monitor requires explicit dynamic service policy".into());
             }
@@ -57,16 +59,16 @@ async fn balance(control: &Group0ControlPlane, descriptor: &DomainMonitorDescrip
 }
 
 fn plan_moves(
-    authority: &ChunkSlotMap<ChunkSlotAuthority>,
+    authority: &ChunkHashSlotMap<ChunkHashSlotAuthority>,
     live: &mut BTreeMap<u64, usize>,
     eligible: &HashMap<u64, bool>,
-) -> Result<Vec<(ChunkSlot, u64)>, String> {
+) -> Result<Vec<(ChunkHashSlot, u64)>, String> {
     let mut moves = Vec::with_capacity(64);
-    for slot in ChunkSlot::all() {
+    for hash_slot in ChunkHashSlot::all() {
         if moves.len() == 64 {
             break;
         }
-        let owner = authority.owner(slot).instance_id();
+        let owner = authority.owner(hash_slot).instance_id();
         let (&target, &minimum) = live
             .iter()
             .min_by_key(|(owner, count)| (**count, **owner))
@@ -80,7 +82,7 @@ fn plan_moves(
                 *count -= 1;
             }
             *live.get_mut(&target).ok_or("live target disappeared")? += 1;
-            moves.push((slot, target));
+            moves.push((hash_slot, target));
         }
     }
     Ok(moves)
@@ -89,22 +91,22 @@ fn plan_moves(
 async fn publish(
     control: &Group0ControlPlane,
     revision: u64,
-    service: &ChunkSlotMap<u64>,
-    authority: &ChunkSlotMap<ChunkSlotAuthority>,
-    moves: &[(ChunkSlot, u64)],
+    service: &ChunkHashSlotMap<u64>,
+    authority: &ChunkHashSlotMap<ChunkHashSlotAuthority>,
+    moves: &[(ChunkHashSlot, u64)],
 ) -> Result<(), String> {
-    let path = ChunkSlotMapHeadKey::Service.to_path();
+    let path = ChunkHashSlotMapHeadKey::Service.to_path();
     let next = authority.reassign(moves).map_err(|error| error.to_string())?;
-    let mut routes: BTreeMap<_, ChunkSlotBitmap> = service
+    let mut routes: BTreeMap<_, ChunkHashSlotBitmap> = service
         .bindings()
         .iter()
-        .map(|binding| (binding.owner, ChunkSlotBitmap::default()))
+        .map(|binding| (binding.owner, ChunkHashSlotBitmap::default()))
         .collect();
-    for slot in ChunkSlot::all() {
+    for hash_slot in ChunkHashSlot::all() {
         routes
-            .entry(next.owner(slot).instance_id())
+            .entry(next.owner(hash_slot).instance_id())
             .or_default()
-            .insert(slot);
+            .insert(hash_slot);
     }
     let mut mutations =
         Vec::with_capacity(authority.bindings().len() + next.bindings().len() + routes.len() + 2);
@@ -131,18 +133,18 @@ async fn publish(
     let mut service_head = service.head().clone();
     service_head.generation = next.head().generation;
     service_head.owner_count = u32::try_from(routes.len()).map_err(|error| error.to_string())?;
-    for (owner, slots) in routes {
+    for (owner, hash_slots) in routes {
         mutations.push(put(
-            (ChunkServiceSlotsKey { instance_id: owner }).to_path(),
-            &ChunkSlotBinding {
+            (ChunkServiceHashSlotsKey { instance_id: owner }).to_path(),
+            &ChunkHashSlotBinding {
                 generation: service_head.generation,
                 owner,
-                slots,
+                hash_slots,
             },
         )?);
     }
     mutations.push(put(path.clone(), &service_head)?);
-    mutations.push(put(ChunkSlotMapHeadKey::Authority.to_path(), next.head())?);
+    mutations.push(put(ChunkHashSlotMapHeadKey::Authority.to_path(), next.head())?);
     control
         .compare_and_batch(&mutations, path.into(), revision)
         .await

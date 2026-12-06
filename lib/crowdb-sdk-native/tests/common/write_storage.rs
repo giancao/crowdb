@@ -30,6 +30,7 @@ pub struct TestWriteStorage {
     pub shutdown_entered: tokio::sync::Notify,
     pub shutdown_resume: tokio::sync::Notify,
     pub fail_write: AtomicBool,
+    pub fail_one_delete: AtomicBool,
     pub block_write: AtomicBool,
     pub write_started: tokio::sync::Notify,
     pub write_allowed: tokio::sync::Notify,
@@ -49,12 +50,24 @@ impl TestWriteStorage {
             shutdown_entered: tokio::sync::Notify::new(),
             shutdown_resume: tokio::sync::Notify::new(),
             fail_write: AtomicBool::new(false),
+            fail_one_delete: AtomicBool::new(false),
             block_write: AtomicBool::new(false),
             write_started: tokio::sync::Notify::new(),
             write_allowed: tokio::sync::Notify::new(),
             producer: ProducerBufferAllocator::new(Arc::new(RpcServer::new(None)), false),
             allocations: AtomicUsize::new(0),
         })
+    }
+
+    #[allow(dead_code)] // Shared by several independent SDK test binaries.
+    pub fn live_dedicated(&self, kind: ChunkType) -> usize {
+        self.chunks
+            .iter()
+            .filter(|entry| {
+                let chunk = entry.value().load();
+                chunk.chunk_type == kind as i32 && chunk.state != ChunkState::Deleted as i32
+            })
+            .count()
     }
 
     fn chunk(&self, id: ChunkId) -> Chunk {
@@ -103,7 +116,7 @@ impl TestWriteStorage {
                 chunks: Arc::new(ChunkIoClient::from_parts(
                     self.clone(),
                     self.clone(),
-                    ChunkType::S3,
+                    ChunkType::S3Shared,
                 )),
             },
             RuntimeLimits::default(),
@@ -112,26 +125,41 @@ impl TestWriteStorage {
     }
 }
 
-fn strip(id: ChunkId, index: u32, size: u32, copies: u32) -> ChunkStrip {
+fn strip(id: ChunkId, index: u32, block: u32, copies: u32, data: u32, parity: u32) -> ChunkStrip {
+    let count = if data == 0 { copies } else { data + parity };
+    let segments = (0..count)
+        .map(|shard| Segment {
+            disk_id: Some(DiskId {
+                high: id.high ^ u64::from(shard),
+                low: id.low,
+            }),
+            owner_chunk: Some(id),
+            unit_offset: u64::from(index),
+            unit_count: 1,
+            ..Segment::default()
+        })
+        .collect();
+    let (kind, layout) = if data == 0 {
+        (StripType::Mirror, Strip::MirrorStrip(MirrorStrip { segments }))
+    } else {
+        (
+            StripType::Ec,
+            Strip::EcStrip(EcStrip {
+                data_num: data,
+                code_num: parity,
+                ec_state: 0,
+                segments,
+            }),
+        )
+    };
+    let capacity = block * data.max(1);
     ChunkStrip {
-        unit_kb: size,
-        capacity: size,
-        chunk_offset: index * size,
+        unit_kb: block,
+        capacity,
+        chunk_offset: index * capacity,
         strip_sequence: index,
-        strip_type: StripType::Mirror as i32,
-        strip: Some(Strip::MirrorStrip(MirrorStrip {
-            segments: (0..copies)
-                .map(|copy| Segment {
-                    disk_id: Some(DiskId {
-                        high: id.high ^ u64::from(copy),
-                        low: id.low,
-                    }),
-                    unit_offset: u64::from(index),
-                    unit_count: 1,
-                    ..Segment::default()
-                })
-                .collect(),
-        })),
+        strip_type: kind as i32,
+        strip: Some(layout),
         ..ChunkStrip::default()
     }
 }
@@ -139,26 +167,37 @@ fn strip(id: ChunkId, index: u32, size: u32, copies: u32) -> ChunkStrip {
 #[async_trait]
 impl ChunkAllocator for TestWriteStorage {
     async fn allocate_chunk(&self, request: AllocateChunkRequest) -> Result<AllocateChunkResponse> {
-        assert_eq!(request.strip_type, StripType::Mirror as i32);
         let id = request.chunk_id.unwrap_or_else(|| ChunkId {
-            high: 91,
+            high: (u64::try_from(request.chunk_type).unwrap() << 56) + 91,
             low: self.allocations.fetch_add(1, Ordering::Relaxed) as u64 + 1,
         });
         let chunk = Chunk {
             id: Some(id),
             modify_ts: 1,
             state: ChunkState::Active as i32,
-            capacity: request.write_granularity * request.strip_count,
+            capacity: request.write_granularity * request.strip_count * request.data_num.max(1),
             chunk_type: request.chunk_type,
             writer_epoch: request.writer_epoch,
             strips: (0..request.strip_count)
-                .map(|index| strip(id, index, request.write_granularity, request.copy_count))
+                .map(|index| {
+                    strip(
+                        id,
+                        index,
+                        request.write_granularity,
+                        request.copy_count,
+                        request.data_num,
+                        request.code_num,
+                    )
+                })
                 .collect(),
             ..Chunk::default()
         };
         self.chunks
             .insert((id.high, id.low), ArcSwap::from_pointee(chunk.clone()));
-        Ok(AllocateChunkResponse { chunk: Some(chunk) })
+        Ok(AllocateChunkResponse {
+            writer_lease_remaining_ms: request.writer_lease_ms,
+            chunk: Some(chunk),
+        })
     }
     async fn append_chunk(&self, request: AppendChunkRequest) -> Result<AppendChunkResponse> {
         let id = request.chunk_id.unwrap();
@@ -173,10 +212,19 @@ impl ChunkAllocator for TestWriteStorage {
         let start = u32::try_from(previous.strips.len()).unwrap();
         let size = previous.strips.first().map_or(1024, |strip| strip.unit_kb) * request.strip_size;
         let strips: Vec<_> = (0..request.strip_count)
-            .map(|index| strip(id, start + index, size, request.copy_count))
+            .map(|index| {
+                strip(
+                    id,
+                    start + index,
+                    size,
+                    request.copy_count,
+                    request.data_num,
+                    request.code_num,
+                )
+            })
             .collect();
         let chunk = self.update(id, |chunk| {
-            chunk.capacity += size * request.strip_count;
+            chunk.capacity += size * request.strip_count * request.data_num.max(1);
             chunk.strips.extend(strips.clone());
         });
         Ok(AppendChunkResponse {
@@ -205,14 +253,47 @@ impl ChunkAllocator for TestWriteStorage {
         let chunk = self.update(id, |chunk| {
             chunk.acknowledged_cursor = request.acknowledged_cursor;
         });
-        Ok(AdvanceChunkWriteResponse { chunk: Some(chunk) })
+        Ok(AdvanceChunkWriteResponse {
+            writer_lease_remaining_ms: request.writer_lease_ms,
+            chunk: Some(chunk),
+        })
     }
     async fn delete_chunk(&self, request: DeleteChunkRequest) -> Result<DeleteChunkResponse> {
         self.deletes.fetch_add(1, Ordering::AcqRel);
+        if self.fail_one_delete.swap(false, Ordering::AcqRel) {
+            return Err(crowdb_chunk_client::IoError::WriteFailed(
+                "injected delete failure".into(),
+            ));
+        }
         let chunk = self.update(request.chunk_id.unwrap(), |chunk| {
             chunk.state = ChunkState::Deleted as i32;
         });
         Ok(DeleteChunkResponse { chunk: Some(chunk) })
+    }
+    async fn ad_hoc_ec_recovery(&self, request: AdHocEcRecoveryRequest) -> Result<AdHocEcRecoveryResponse> {
+        let id = request.chunk_id.unwrap();
+        let failed = request.failed_segment.unwrap();
+        assert_eq!(failed.owner_chunk, Some(id));
+        if self.chunk(id).modify_ts != request.expected_modify_ts {
+            return Ok(AdHocEcRecoveryResponse {
+                disposition: AdHocEcRecoveryDisposition::Stale,
+                data: vec![],
+            });
+        }
+        self.update(id, |chunk| {
+            let strip = chunk
+                .strips
+                .iter_mut()
+                .find(|s| s.strip_sequence == request.strip_sequence)
+                .unwrap();
+            if !strip.unavailable_segments.contains(&failed) {
+                strip.unavailable_segments.push(failed);
+            }
+        });
+        Ok(AdHocEcRecoveryResponse {
+            disposition: AdHocEcRecoveryDisposition::Marked,
+            data: vec![],
+        })
     }
     async fn query_chunk(&self, request: QueryChunkRequest) -> Result<QueryChunkResponse> {
         Ok(QueryChunkResponse {
@@ -237,6 +318,10 @@ impl DiskWriter for TestWriteStorage {
 
     async fn write(&self, segment: &Segment, unit_bytes: u64, data: Bytes) -> Result<()> {
         self.write_views_at_byte_offset(segment, unit_bytes, 0, vec![data])
+            .await
+    }
+    async fn write_views(&self, segment: &Segment, unit_bytes: u64, data: Vec<Bytes>) -> Result<()> {
+        self.write_views_at_byte_offset(segment, unit_bytes, 0, data)
             .await
     }
     async fn write_at_byte_offset(

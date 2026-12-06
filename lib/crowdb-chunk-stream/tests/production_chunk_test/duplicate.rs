@@ -2,7 +2,7 @@
 // Licensed under the Apache License, Version 2.0.
 
 use super::*;
-use crowdb_protocol::frame::{parse_header, FrameMagic};
+use crowdb_protocol::frame::{parse_header, FrameType};
 
 #[tokio::test]
 async fn delayed_duplicate_append_preserves_later_acknowledged_groups() {
@@ -38,7 +38,9 @@ async fn delayed_duplicate_append_preserves_later_acknowledged_groups() {
         .lock()
         .unwrap()
         .iter()
-        .filter(|(_, _, _, data)| parse_header(data).is_ok_and(|header| header.magic == FrameMagic::StreamV2))
+        .filter(|(_, _, _, data)| {
+            parse_header(data).is_ok_and(|header| header.frame_type == FrameType::Stream)
+        })
         .cloned()
         .collect();
     assert_eq!(delayed.len(), 2);

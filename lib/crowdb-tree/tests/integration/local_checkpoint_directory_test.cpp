@@ -10,9 +10,9 @@ using namespace test_write;
 
 namespace
 {
-std::shared_ptr<PublishedTreeState> sparse_captured_tree(size_t leaves, bool first_pair_shared = false)
+std::shared_ptr<TreeRoot> sparse_captured_tree(size_t leaves, bool first_pair_shared = false)
 {
-    auto       captured = std::make_shared<PublishedTreeState>();
+    auto       captured = std::make_shared<TreeRoot>();
     auto       index    = std::make_shared<InnerPageState>();
     const auto page_id  = [first_pair_shared](size_t i) {
         return first_pair_shared && i == 1 ? 1 : i * kMappingSegmentSize;
@@ -30,15 +30,14 @@ std::shared_ptr<PublishedTreeState> sparse_captured_tree(size_t leaves, bool fir
         }
         const auto pid = page_id(i);
         index->children.push_back(pid);
-        auto leaf           = std::make_shared<PageState>(*page(
+        auto leaf = std::make_shared<PageState>(*page(
             {
                 {.key = key, .value = "v"}
         },
             range));
-        leaf->right_sibling = i + 1 == leaves ? kInvalidPageId : page_id(i + 1);
         replacements.push_back({.page_id = pid, .expected = {}, .replacement = published(std::move(leaf))});
     }
-    auto root              = std::make_shared<PublishedPage>();
+    auto root              = std::make_shared<PageEntry>();
     root->level            = 1;
     root->inner            = index;
     root->metrics.leaf     = false;
@@ -46,21 +45,20 @@ std::shared_ptr<PublishedTreeState> sparse_captured_tree(size_t leaves, bool fir
     captured->next_page_id = captured->root_page_id + 1;
     captured->coverage     = 10;
     replacements.push_back({.page_id = captured->root_page_id, .expected = {}, .replacement = root});
-    MappingView::CopyStats copied;
+    MappingTable::CopyStats copied;
     captured->mapping = captured->mapping.replace(replacements, copied);
     return captured;
 }
 
-DurableCapturedFrame rewrite_leaf(TestCheckpoint &test, const PublishedTreeState &tree, uint64_t pid, std::string key,
+DurableCapturedFrame rewrite_leaf(TestCheckpoint &test, const TreeRoot &tree, uint64_t pid, std::string key,
                                   std::string value)
 {
-    const auto old      = tree.mapping.get(pid)->leaf;
-    auto       leaf     = std::make_shared<PageState>(*page(
+    const auto          old  = tree.mapping.get(pid)->leaf;
+    auto                leaf = std::make_shared<PageState>(*page(
         {
             {.key = std::move(key), .value = std::move(value)}
     },
         old->range));
-    leaf->right_sibling = old->right_sibling;
     CapturedWriteLimits limits{
         .frames = {.encode = {.frame_bytes = 4096, .metadata = test.source.credits.credits.reservation()}},
         .write  = {.max_frame_bytes = 4096}};
@@ -94,7 +92,7 @@ DurableCapturedFrame rewrite_leaf(TestCheckpoint &test, const PublishedTreeState
 TEST(LocalCheckpoint, SparseMappingStreamsDirectoryAcrossWindowsAndEnforcesSegmentCap)
 {
     TestCheckpoint test;
-    // 385 segment entries require 12,340 logical directory bytes, crossing
+    // 385 mapping segment entries require 12,332 logical directory bytes, crossing
     // the single 12,288-byte aligned metadata window.
     constexpr size_t leaves = 384;
     ASSERT_TRUE(test.source
@@ -109,11 +107,11 @@ TEST(LocalCheckpoint, SparseMappingStreamsDirectoryAcrossWindowsAndEnforcesSegme
     Completion done;
     test.run(&done);
     ASSERT_EQ(done.values.load(), 1U) << done.status.to_string();
-    const auto &anchor = test.operation->result().checkpoint->anchor;
-    EXPECT_EQ(anchor.segdir_len, 12340U);
+    const auto &anchor = test.operation->result().checkpoint->root;
+    EXPECT_EQ(anchor.segdir_len, 12332U);
     EXPECT_EQ(anchor.leaf_count, leaves);
     EXPECT_EQ(anchor.inner_count, 1U);
-    EXPECT_EQ(test.store->events.size(), leaves + 6);
+    EXPECT_EQ(test.store->events.size(), leaves + 7);
     Config config;
     config.page_store     = test.store->device.get();
     config.frame_bytes    = 16384;
@@ -142,7 +140,7 @@ TEST(LocalCheckpoint, SparseMappingStreamsDirectoryAcrossWindowsAndEnforcesSegme
 
 TEST(LocalCheckpoint, MultiplePageUpdatesWriteOneSegmentAndRetainUnchangedImages)
 {
-    TestCheckpoint test;
+    TestCheckpoint test(kLatestRootOnly);
     auto           tree = sparse_captured_tree(3, true);
     ASSERT_TRUE(
         test.source.prepare(tree, {}, {.frames = {.encode = {.frame_bytes = 4096}}, .write = {.max_frame_bytes = 4096}})
@@ -168,7 +166,7 @@ TEST(LocalCheckpoint, MultiplePageUpdatesWriteOneSegmentAndRetainUnchangedImages
     test.run(&second);
     ASSERT_EQ(second.values.load(), 1U) << second.status.to_string();
     const auto current = test.operation->result().checkpoint;
-    EXPECT_EQ(test.store->events.size() - before, 5U);
+    EXPECT_EQ(test.store->events.size() - before, 6U);
     ASSERT_EQ(current->metadata->segments.size(), 3U);
     EXPECT_NE(current->metadata->segments[0].first.image_addr, reader->metadata->segments[0].first.image_addr);
     for (size_t i = 1; i < current->metadata->segments.size(); ++i) {

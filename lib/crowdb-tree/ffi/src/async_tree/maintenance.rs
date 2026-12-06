@@ -18,7 +18,7 @@ impl AsyncCrowdbtree {
         drive_completion(future, &self.inner, poll_flush).await
     }
 
-    /// Materialize reloadable local pages without committing a durable anchor.
+    /// Materialize reloadable local pages without committing a durable root.
     pub async fn writeback_report(&self) -> Result<CheckpointReport, CtError> {
         self.checkpoint_with(sys::ct_writeback_async).await
     }
@@ -27,6 +27,20 @@ impl AsyncCrowdbtree {
     pub async fn flush_with_persistent_report(&self) -> Result<CheckpointReport, CtError> {
         self.checkpoint_with(sys::ct_flush_with_persistent_report_async)
             .await
+    }
+
+    /// Run a durable checkpoint and relocate any sparse page strips observed by GC.
+    /// # Errors
+    /// Returns the same admission and completion errors as a durable checkpoint.
+    pub async fn flush_with_page_relocation_report(&self) -> Result<CheckpointReport, CtError> {
+        let future = {
+            let mut raw = std::ptr::null_mut();
+            check(unsafe {
+                sys::ct_checkpoint_report_with_options_async(self.inner.as_ptr(), 1, 1, &mut raw)
+            })?;
+            FutureGuard(raw)
+        };
+        drive_completion(future, &self.inner, poll_checkpoint).await
     }
 
     async fn checkpoint_with(

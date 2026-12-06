@@ -4,7 +4,7 @@
 use bytes::Bytes;
 use crowdb_paxos_kv::rpc::{KvBatchItem, KvErrorCode};
 use crowdb_paxos_kv_client::{BatchOp, Error, GetOutcome, PaxosKvRpcTransport, ReadMode};
-use crowdb_protocol::chunk_slot::{ChunkServiceIncarnation, ChunkSlotAuthority};
+use crowdb_protocol::chunk_hash_slot::{ChunkHashSlotAuthority, ChunkServiceIncarnation};
 
 const FENCE: &[u8] = b"/chunkdb/ownership-fence/0";
 
@@ -24,10 +24,10 @@ async fn kv() -> (PaxosKvClient, String) {
 #[ignore = "requires the owned release-container KV authority profile"]
 async fn incarnation_change_revokes_old_writes_and_preserves_record_cas() {
     let (client, _) = kv().await;
-    let old = ChunkSlotAuthority::new(4, ChunkServiceIncarnation::try_from([1; 16]).unwrap(), 7)
+    let old = ChunkHashSlotAuthority::new(4, ChunkServiceIncarnation::try_from([1; 16]).unwrap(), 7)
         .unwrap()
         .to_fence_value();
-    let new = ChunkSlotAuthority::new(4, ChunkServiceIncarnation::try_from([2; 16]).unwrap(), 8)
+    let new = ChunkHashSlotAuthority::new(4, ChunkServiceIncarnation::try_from([2; 16]).unwrap(), 8)
         .unwrap()
         .to_fence_value();
     let initial = client.put_cas(1, 1, FENCE, &old, 0).await.unwrap();
@@ -73,9 +73,9 @@ async fn incarnation_change_revokes_old_writes_and_preserves_record_cas() {
 
 #[tokio::test]
 #[ignore = "requires the owned release-container KV authority profile"]
-async fn ordinary_and_malformed_writes_cannot_change_slot_authority() {
+async fn ordinary_and_malformed_writes_cannot_change_hash_slot_authority() {
     let (client, _) = kv().await;
-    let value = ChunkSlotAuthority::new(4, ChunkServiceIncarnation::try_from([1; 16]).unwrap(), 1)
+    let value = ChunkHashSlotAuthority::new(4, ChunkServiceIncarnation::try_from([1; 16]).unwrap(), 1)
         .unwrap()
         .to_fence_value();
     client.put_cas(1, 1, FENCE, &value, 0).await.unwrap();
@@ -134,7 +134,7 @@ async fn raw_owner_rpc_rejects_malformed_authority_and_cross_namespace_mutation(
     let (client, endpoint) = kv().await;
     let endpoint = &endpoint;
     let transport = PaxosKvRpcTransport::new();
-    let value = ChunkSlotAuthority::new(4, ChunkServiceIncarnation::try_from([1; 16]).unwrap(), 1)
+    let value = ChunkHashSlotAuthority::new(4, ChunkServiceIncarnation::try_from([1; 16]).unwrap(), 1)
         .unwrap()
         .to_fence_value();
     client.put_cas(1, 1, FENCE, &value, 0).await.unwrap();

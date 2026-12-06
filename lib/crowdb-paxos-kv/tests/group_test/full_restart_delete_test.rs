@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use crowdb_paxos_kv::cluster::group::PxGroup;
-use crowdb_paxos_kv::cluster::group_config::GroupConfigStore;
 use crowdb_paxos_kv::cluster::group_election::LeaderElection;
+use crowdb_paxos_kv::cluster::node_config::NodeConfigStore;
 use crowdb_paxos_kv::cluster::{PaxosKvServer, PxKvStore, PxLocalReplica, PxLocalReplicaRole};
 use crowdb_paxos_kv::common::config::{PxElectionConfig, WalConfig};
 use crowdb_paxos_kv::rpc::{KvDeleteRequest, KvGetRequest, KvSetRequest};
@@ -72,11 +72,11 @@ async fn build_wal_group(
     replica.set_wal(wal);
 
     let mut group = PxGroup::new(GROUP, replica);
-    let store = GroupConfigStore::new(conf_dir, 0, GROUP);
-    if let Some(persisted) = store.load().await.expect("load config") {
+    let store = NodeConfigStore::new(conf_dir);
+    if let Some(persisted) = store.load_group(0, GROUP).await.expect("load config") {
         group.apply_config(&persisted);
     }
-    group.set_config_store(store);
+    group.set_node_config_store(store, 0, GROUP);
     // Caller-supplied endpoints (e.g., after restart rewiring) override the
     // persisted endpoints so ephemeral ports can be reconciled.
     for (peer_id, endpoint) in peers {

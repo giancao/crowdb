@@ -15,9 +15,11 @@ use crowdb_paxos_kv::paxos::roles::{Learner, PxBallot, PxLogEntry};
 use crowdb_paxos_kv::wal::replay::replay_group;
 use crowdb_paxos_kv::wal::wal_engine::WalEngine;
 use crowdb_paxos_kv::wal::{IoBackend, MemBlockDevice, WalConfig};
-use crowdb_tree_ffi::{PageStore, SyncMode, TreeRuntime, TreeRuntimeOptions};
+use crowdb_tree_ffi::{PageStore, SyncMode, TreeRuntime, TreeRuntimeOptions, TreeTuningOptions};
 
-fn native_engine() -> CrowdbTreeEngine {
+/// `leaf_split_bytes` of `None` keeps the default, under which the 256
+/// records of `learn_prefix` stay below the size an ordinary flush splits at.
+fn native_engine(leaf_split_bytes: Option<usize>) -> CrowdbTreeEngine {
     let runtime = Arc::new(
         TreeRuntime::new(TreeRuntimeOptions {
             workers: 1,
@@ -25,8 +27,13 @@ fn native_engine() -> CrowdbTreeEngine {
         })
         .unwrap(),
     );
+    let mut tuning = TreeTuningOptions::default();
+    if let Some(bytes) = leaf_split_bytes {
+        tuning.leaf_split_bytes = bytes;
+    }
     CrowdbTreeEngine::open(&CrowdbTreeConfig {
         runtime: Some(runtime),
+        tuning,
         page_store: Some(Arc::new(PageStore::open_mem(4096).unwrap())),
         frame_bytes: 4096,
         max_inline_value: 64,
@@ -34,6 +41,19 @@ fn native_engine() -> CrowdbTreeEngine {
         ..Default::default()
     })
     .unwrap()
+}
+
+fn idle_group(replica: PxLocalReplica) -> PxGroup {
+    let mut group = PxGroup::new(1, replica);
+    group.set_election_config(PxElectionConfig {
+        snapshot_slot_threshold: u64::MAX,
+        snapshot_time_threshold_ms: u64::MAX,
+        snapshot_flush_count_threshold: 0,
+        wal_flush_interval_ms: 0,
+        merge_gc_interval_ms: 0,
+        ..PxElectionConfig::for_tests()
+    });
+    group
 }
 
 async fn native_replica(engine: CrowdbTreeEngine) -> (PxLocalReplica, Arc<WalEngine>) {
@@ -87,7 +107,9 @@ async fn learn_prefix(replica: &PxLocalReplica) {
 
 #[tokio::test(flavor = "current_thread")]
 async fn idle_host_pass_retries_abandoned_writeback_without_checkpoint_or_new_writes() {
-    let engine = native_engine();
+    // Small enough for the flush below to reach its split size, so the
+    // passes start from several dirty pages.
+    let engine = native_engine(Some(1024));
     let tree = engine.handle();
     let (replica, wal) = native_replica(engine).await;
     learn_prefix(&replica).await;
@@ -105,15 +127,7 @@ async fn idle_host_pass_retries_abandoned_writeback_without_checkpoint_or_new_wr
         before.logical.writeback_candidate_pages
     );
 
-    let mut group = PxGroup::new(1, replica);
-    group.set_election_config(PxElectionConfig {
-        snapshot_slot_threshold: u64::MAX,
-        snapshot_time_threshold_ms: u64::MAX,
-        snapshot_flush_count_threshold: 0,
-        wal_flush_interval_ms: 0,
-        merge_gc_interval_ms: 0,
-        ..PxElectionConfig::for_tests()
-    });
+    let group = idle_group(replica);
     let mut passes = 0;
     while tree.state_stats().unwrap().logical.writeback_candidate_pages != 0 && passes < 16 {
         let candidates = tree.state_stats().unwrap().logical.writeback_candidate_pages;
@@ -139,4 +153,36 @@ async fn idle_host_pass_retries_abandoned_writeback_without_checkpoint_or_new_wr
         tree.get(&256_u64.to_be_bytes()).unwrap(),
         Some((256, vec![7; 512]))
     );
+}
+
+/// The flush keeps the leaf whole, larger than one page; the idle passes lay
+/// it out, split it and write every page.
+#[tokio::test(flavor = "current_thread")]
+async fn idle_host_passes_lay_out_and_write_a_leaf_the_flush_left_whole() {
+    let engine = native_engine(None);
+    let tree = engine.handle();
+    let (replica, wal) = native_replica(engine).await;
+    learn_prefix(&replica).await;
+    let engine = replica.learner.engine();
+    let flushed = engine.flush_async().unwrap().await.unwrap();
+    assert_eq!(flushed.status(), Ok(()));
+    let before = tree.state_stats().unwrap();
+    assert_eq!(before.logical.leaf_pages, 1);
+    assert_eq!(before.logical.writeback_candidate_pages, 1);
+
+    let group = idle_group(replica);
+    let mut passes = 0;
+    while tree.state_stats().unwrap().logical.writeback_candidate_pages != 0 && passes < 32 {
+        group.run_maintenance_pass_for_tests().await;
+        passes += 1;
+        assert_eq!(tree.durable_coverage(), 0);
+        assert_eq!(wal.snapshot_slot(), 0);
+    }
+    let settled = tree.state_stats().unwrap();
+    assert_eq!(settled.logical.writeback_candidate_pages, 0);
+    assert!(settled.logical.leaf_pages > 1);
+    assert!(passes > 1);
+    for slot in [1_u64, 128, 256] {
+        assert_eq!(tree.get(&slot.to_be_bytes()).unwrap(), Some((slot, vec![7; 512])));
+    }
 }

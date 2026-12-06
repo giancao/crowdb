@@ -54,7 +54,7 @@ fn defaults_close_the_documented_timing_contract() {
     assert_eq!(config.balance.cooldown_ms, 60_000);
     assert_eq!(config.max_split_catchup_lag_records, 1_024);
     assert_eq!(config.storage.metadata_store_id, 1);
-    assert_eq!(config.storage.stream_writer_lease_ms, 30_000);
+    assert_eq!(config.storage.stream_writer_lease_ms, 900_000);
     assert_eq!(config.storage.tree_chunk_capacity_bytes, 256 * 1024 * 1024);
     assert_eq!(config.storage.tree_strip_capacity_bytes, 0);
     assert_eq!(config.storage.tree_pin_release_slots, 1_048_576);
@@ -69,6 +69,29 @@ fn defaults_close_the_documented_timing_contract() {
 
     config.monitor.self_fence_margin_ms = 3_000;
     assert!(matches!(config.validate(), Err(ConfigError::Invalid(_))));
+}
+
+#[test]
+fn a_balance_table_that_names_one_key_keeps_the_other_defaults() {
+    let config: ChunkKvServerConfig = toml::from_str("[balance]\ncooldown_ms = 1000\n").unwrap();
+    let expected = BalanceConfig {
+        cooldown_ms: 1000,
+        ..BalanceConfig::default()
+    };
+    assert_eq!(config.balance, expected);
+    assert_eq!(config.balance.target_partitions_per_owner, 4);
+}
+
+#[test]
+fn a_monitor_table_that_names_one_key_keeps_the_other_defaults() {
+    let defaults = ChunkKvServerConfig::default().monitor;
+    let config: ChunkKvServerConfig = toml::from_str("[monitor]\nheartbeat_interval_ms = 500\n").unwrap();
+    assert_eq!(config.monitor.heartbeat_interval_ms, 500);
+    assert_eq!(config.monitor.lease_duration_ms, defaults.lease_duration_ms);
+    assert_eq!(config.monitor.domain, defaults.domain);
+    assert_eq!(config.monitor.failure_policy, defaults.failure_policy);
+    let unchanged: ChunkKvServerConfig = toml::from_str("[balance]\ncooldown_ms = 1000\n").unwrap();
+    assert_eq!(unchanged.monitor, defaults);
 }
 
 #[test]
@@ -211,4 +234,50 @@ fn pin_release_capacity_rejects_zero_and_the_native_closed_bit() {
     config.validate().unwrap();
     let restored: ChunkKvServerConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
     assert_eq!(restored.storage.tree_pin_release_slots, 64);
+}
+
+/// The configuration file is the only source of configuration: no argument
+/// sets a value the file can set.
+#[test]
+fn command_line_sets_no_configuration_value() {
+    for argument in ["--http-addr", "--rpc-addr", "--metrics-interval"] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_crowdb-chunk-kv-server"))
+            .args(["--config", "/nonexistent/config.toml", argument, "1"])
+            .output()
+            .expect("the service binary runs");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.code() == Some(2) && stderr.contains("unexpected argument"),
+            "{argument} is no longer an argument: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn metrics_interval_is_a_configuration_key() {
+    assert_eq!(ChunkKvServerConfig::default().metrics.interval_secs, 1);
+    let config: ChunkKvServerConfig =
+        toml::from_str("[metrics]\ninterval_secs = 5\n").expect("config parses");
+    assert_eq!(config.metrics.interval_secs, 5);
+}
+
+#[test]
+fn the_write_request_age_is_the_protocol_ceiling_unless_named_within_it() {
+    let mut config = ChunkKvServerConfig::default();
+    assert_eq!(config.max_write_request_age_ms, 60_000);
+    config.instance_id = 1;
+    for accepted in [1, 5_000, 30_000, 60_000] {
+        config.max_write_request_age_ms = accepted;
+        config.validate().unwrap();
+    }
+    for rejected in [0, 60_001] {
+        config.max_write_request_age_ms = rejected;
+        assert!(config
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("max_write_request_age_ms"));
+    }
+    let named: ChunkKvServerConfig = toml::from_str("max_write_request_age_ms = 5000\n").unwrap();
+    assert_eq!(named.max_write_request_age_ms, 5_000);
 }

@@ -18,13 +18,37 @@ mod services;
 mod storage;
 mod supplied;
 
-pub(super) async fn run(profile: DeploymentProfile, mut state: AcceptedSetup) -> Result<()> {
+/// Run one pass and report whether it moved a step. A pass that did is
+/// followed by the next one at once; a pass that only found what it waits
+/// for, or that failed, is tried again after a pause.
+pub(super) async fn run(profile: DeploymentProfile, mut state: AcceptedSetup) -> Result<bool> {
     let root = &profile.paths.data_root;
-    match advance(&profile, &mut state).await {
+    let before = phases(&state);
+    let outcome = advance(&profile, &mut state).await;
+    let advanced = outcome.is_ok() && phases(&state) != before;
+    match outcome {
         Ok(()) => state.status.error = None,
         Err(error) => state.status.error = Some(journal::bounded(&error.to_string(), 512)),
     }
-    journal::save(root, &state)
+    journal::save(root, &state)?;
+    Ok(advanced)
+}
+
+/// Where setup and each of its disk and service steps stand. Every phase
+/// only moves forward, so the passes that change one are bounded by the
+/// number of steps.
+fn phases(
+    state: &AcceptedSetup,
+) -> (
+    NodeSetupPhase,
+    Vec<crowdb_protocol::mgmt::node::setup::SetupStepPhase>,
+    Vec<crowdb_protocol::mgmt::node::setup::SetupStepPhase>,
+) {
+    (
+        state.status.phase,
+        state.status.disks.iter().map(|step| step.phase).collect(),
+        state.status.services.iter().map(|step| step.phase).collect(),
+    )
 }
 
 async fn advance(profile: &DeploymentProfile, state: &mut AcceptedSetup) -> Result<()> {

@@ -120,12 +120,13 @@ crowdb::rpc::OutFrame *DiskioServer::handle_write(crowdb::rpc::Frame *request, c
                      msg_type](int16_t code, bool synchronized) {
         send_response(transport, connection, req_id, create_nano, msg_type, code, nullptr, synchronized);
     };
-    uint64_t ordering_phys_offset = zone->base_offset + ordering_zone_offset;
-    auto     started              = std::chrono::steady_clock::now();
+    uint64_t   ordering_phys_offset = zone->base_offset + ordering_zone_offset;
+    const bool flush                = (size != 0 || sync) && disk->requires_fsync(sync);
+    auto       started              = std::chrono::steady_clock::now();
     aligned_writer_.submit_ordered(
         disk, phys_offset, data_buf != nullptr ? data_buf->payload_data() : nullptr, size, ordering_phys_offset,
-        [latency = write_latency_, flush_latency = fsync_latency_, disk, complete = std::move(complete), sync, size,
-         started](int res) mutable {
+        [latency = write_latency_, flush_latency = fsync_latency_, disk, complete = std::move(complete), sync, flush,
+         size, started](int res) mutable {
             latency->observe(elapsed_nanos(started));
             if (res == -ETIMEDOUT) {
                 complete(static_cast<int16_t>(dproto::FBDiskIoRetCode_OldRequest), false);
@@ -136,17 +137,17 @@ crowdb::rpc::OutFrame *DiskioServer::handle_write(crowdb::rpc::Frame *request, c
             else if (std::cmp_less(res, size)) {
                 complete(static_cast<int16_t>(dproto::FBDiskIoRetCode_PartialWrite), false);
             }
-            else if (!sync) {
-                complete(static_cast<int16_t>(dproto::FBDiskIoRetCode_Success), false);
+            else if (!flush) {
+                complete(static_cast<int16_t>(dproto::FBDiskIoRetCode_Success), sync);
             }
             else {
                 auto flush_started = std::chrono::steady_clock::now();
-                disk->engine()->submit_fsync(disk.get(), [flush_latency, disk, complete = std::move(complete),
+                disk->engine()->submit_fsync(disk.get(), [flush_latency, disk, complete = std::move(complete), sync,
                                                           flush_started](int result) mutable {
                     flush_latency->observe(elapsed_nanos(flush_started));
                     complete(static_cast<int16_t>(result < 0 ? dproto::FBDiskIoRetCode_FsyncFailed
                                                              : dproto::FBDiskIoRetCode_Success),
-                             result >= 0);
+                             sync && result >= 0);
                 });
             }
         },

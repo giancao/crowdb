@@ -21,6 +21,7 @@ async fn seed() {
         &HardwareClient::new(crate::common::hardware::kv_client()),
         &[(100, vec![10]), (101, vec![11]), (102, vec![12]), (103, vec![13])],
         4,
+        ZONE_SIZE_UNITS,
         1000,
     )
     .await;
@@ -36,6 +37,7 @@ async fn seed_storage() {
             .map(|index| (100 + index, vec![10 + index]))
             .collect::<Vec<_>>(),
         4,
+        ZONE_SIZE_UNITS,
         1000,
     )
     .await;
@@ -44,6 +46,16 @@ async fn seed_storage() {
 #[tokio::test]
 #[ignore = "requires the owned file-backed storage containers"]
 async fn seed_persistent_storage() {
+    seed_file_disks(ZONE_SIZE_UNITS).await;
+}
+
+#[tokio::test]
+#[ignore = "requires file disks sized for maximum-size multipart requests"]
+async fn seed_multipart_storage() {
+    seed_file_disks(16 * ZONE_SIZE_UNITS).await;
+}
+
+async fn seed_file_disks(zone_size_units: u64) {
     super::voting::register_actual_voters().await;
     seed_hardware_layout_from_disk_group(
         &HardwareClient::new(crate::common::hardware::kv_client()),
@@ -51,6 +63,7 @@ async fn seed_persistent_storage() {
             .map(|index| (100 + index, vec![10 + index]))
             .collect::<Vec<_>>(),
         1,
+        zone_size_units,
         1000,
     )
     .await;
@@ -60,9 +73,10 @@ async fn seed_hardware_layout_from_disk_group(
     hw: &HardwareClient,
     layout: &[(u64, Vec<u64>)],
     zone_count: u32,
+    zone_size_units: u64,
     first_dg_id: u64,
 ) -> Vec<u64> {
-    let capacity_units = ZONE_SIZE_UNITS.saturating_mul(u64::from(zone_count));
+    let capacity_units = zone_size_units.saturating_mul(u64::from(zone_count));
     let lease_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -131,7 +145,7 @@ async fn seed_hardware_layout_from_disk_group(
                     &DiskValue {
                         disk_type: DiskType::BlockSsd as i32,
                         capacity_units,
-                        zone_size_units: ZONE_SIZE_UNITS,
+                        zone_size_units,
                         unit_size_bytes: UNIT_SIZE_BYTES,
                         zone_count,
                         status: HwStatus::Up as i32,

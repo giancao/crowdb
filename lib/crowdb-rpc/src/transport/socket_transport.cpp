@@ -38,8 +38,8 @@ namespace crowdb::rpc
 thread_local Worker *tl_current_worker = nullptr;
 
 // Forward declarations — defined after Worker (shared I/O logic).
-static void on_readable_impl(Connection *conn, int fd, uint8_t *recv_buf, size_t recv_buf_size,
-                             std::vector<Connection *> &pending_writes);
+static bool on_readable_impl(Connection *conn, int fd, uint8_t *recv_buf, size_t recv_buf_size,
+                             std::vector<Connection *> &pending_writes, int max_reads);
 static bool on_writable_impl(Connection *conn, int fd, TransportStats *stats);
 
 static void close_connection_fds(SocketEngine *engine, Connection *conn, SocketTransport *transport)
@@ -216,7 +216,9 @@ void Worker::run_loop()
     try {
 
         while (running_.load(std::memory_order_relaxed)) {
-            int n = engine_->wait(events, MAX_EVENTS, 1000); // 1s timeout
+            // Connections waiting for their next read turn must not wait for a
+            // new event; the poll still picks up every other ready source.
+            int n = engine_->wait(events, MAX_EVENTS, ready_reads_.empty() ? 1000 : 0); // 1s timeout
             closed_fds.clear();
 
             // Pin each kernel event by its non-reused connection identity. Another
@@ -247,7 +249,7 @@ void Worker::run_loop()
                     transport_->run_scheduled(true);
                     break;
                 case SocketEvent::Readable:
-                    process_readable(ev, closed_fds);
+                    process_readable(ev);
                     break;
                 case SocketEvent::Writable:
                     process_writable(ev, closed_fds);
@@ -264,10 +266,13 @@ void Worker::run_loop()
                 }
             }
 
+            read_ready(closed_fds);
             drain_closes(closed_fds);
             flush_responses(closed_fds);
             retire_closed(closed_fds);
+            finished_reads_.clear();
         }
+        ready_reads_.clear();
         CRB_LOG_INFO("worker {} event loop exited", id_);
     }
     catch (const std::exception &e) {
@@ -306,28 +311,65 @@ void Worker::drain_notified()
     }
 }
 
-void Worker::process_readable(const EngineEvent &ev, ClosedConnections &closed_fds)
+void Worker::process_readable(const EngineEvent &ev)
 {
-    if (ev.conn != nullptr && ev.conn->is_open()) {
-        on_readable_impl(ev.conn, ev.fd, recv_buf_.data(), recv_buf_.size(), pending_write_conns_);
-        if (!ev.conn->is_open()) {
+    // A level-triggered engine reports a connection again while it waits
+    // for its turn; it is already queued.
+    if (ev.conn == nullptr || !ev.conn->is_open() || ev.conn->read_queued.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    auto connection = ev.conn->weak_from_this().lock();
+    if (!connection) {
+        ev.conn->read_queued.store(false, std::memory_order_release);
+        return;
+    }
+    ready_reads_.push_back({.connection = std::move(connection), .fd = ev.fd});
+}
+
+void Worker::read_ready(ClosedConnections &closed_fds)
+{
+    size_t kept = 0;
+    for (size_t index = 0; index < ready_reads_.size(); ++index) {
+        auto      &turn     = ready_reads_[index];
+        auto      *conn     = turn.connection.get();
+        const bool was_open = conn->is_open();
+        bool       more     = false;
+        if (was_open) {
+            more = !on_readable_impl(conn, turn.fd, recv_buf_.data(), recv_buf_.size(), pending_write_conns_,
+                                     READS_PER_TURN);
+        }
+        if (!conn->is_open()) {
             // Connection closed (EOF or fatal read error).
             // Remove from epoll and close the fd to stop
             // level-triggered re-firing on the dead fd.
             // Map erase is deferred to after the pending-write
             // flush to avoid dangling raw pointers.
-            CRB_LOG_INFO("rpc transport: connection closed (read) fd={} conn_id={} peer={}", ev.fd,
-                         static_cast<long long>(ev.conn->id()), ev.conn->name());
-            close_connection_fds(engine_, ev.conn, transport_);
-            closed_fds.emplace_back(ev.fd, ev.conn->id());
+            if (was_open) {
+                CRB_LOG_INFO("rpc transport: connection closed (read) fd={} conn_id={} peer={}", turn.fd,
+                             static_cast<long long>(conn->id()), conn->name());
+            }
+            close_connection_fds(engine_, conn, transport_);
+            closed_fds.emplace_back(turn.fd, conn->id());
+            more = false;
         }
-        else if (engine_->oneshot()) {
+        if (more) {
+            if (kept != index) {
+                ready_reads_[kept] = std::move(turn);
+            }
+            ++kept;
+            continue;
+        }
+        // Clear before re-arming: another worker may get the next event at once.
+        conn->read_queued.store(false, std::memory_order_release);
+        if (conn->is_open() && engine_->oneshot()) {
             // In one-shot mode, re-arm read after processing
             // (EV_ONESHOT consumed the event). Without this, the
             // connection goes silent — no more read events fire.
-            engine_->arm_read(ev.fd, ev.conn);
+            engine_->arm_read(turn.fd, conn);
         }
+        finished_reads_.push_back(std::move(turn.connection));
     }
+    ready_reads_.erase(ready_reads_.begin() + static_cast<std::ptrdiff_t>(kept), ready_reads_.end());
 }
 
 void Worker::process_writable(const EngineEvent &ev, ClosedConnections &closed_fds)
@@ -423,12 +465,14 @@ void Worker::retire_closed(const ClosedConnections &closed_fds)
 // hot-path read/write methods — the engine tells the worker *when* to
 // read/write, and these do the actual I/O + parsing.
 
-static void on_readable_impl(Connection *conn, int fd, uint8_t *recv_buf, size_t recv_buf_size,
-                             std::vector<Connection *> &pending_writes)
+// Reads at most `max_reads` times. Returns false when it stopped there and
+// the socket may hold more input; true when the socket was drained or closed.
+static bool on_readable_impl(Connection *conn, int fd, uint8_t *recv_buf, size_t recv_buf_size,
+                             std::vector<Connection *> &pending_writes, int max_reads)
 {
     const auto socket_use = conn->use_socket();
     if (!socket_use) {
-        return;
+        return true;
     }
 
     auto &parser      = conn->parser();
@@ -477,7 +521,12 @@ static void on_readable_impl(Connection *conn, int fd, uint8_t *recv_buf, size_t
     // After the worker buffer is exhausted, read a large remaining control
     // or data directly into the frame. The target ends at that field boundary.
     constexpr uint32_t direct_control_min = 4 * 1024;
-    while (true) {
+    bool               drained            = true;
+    for (int reads = 0;; ++reads) {
+        if (reads == max_reads) {
+            drained = false;
+            break;
+        }
         const bool direct =
             parser.state() == ParseState::ReadingData || parser.control_remaining() >= direct_control_min;
         const auto target = direct ? parser.next_read_target()
@@ -524,6 +573,7 @@ static void on_readable_impl(Connection *conn, int fd, uint8_t *recv_buf, size_t
     if (conn->has_pending_send()) {
         pending_writes.push_back(conn);
     }
+    return drained;
 }
 
 static bool on_writable_impl(Connection *conn, int fd, TransportStats *stats)

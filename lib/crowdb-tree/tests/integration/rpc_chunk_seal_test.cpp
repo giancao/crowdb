@@ -1,8 +1,8 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-#include "backend/chunk/rpc_chunk_transport.h"
 #include "common/test_chunk_route_service.h"
+#include "page_store/chunk/rpc_chunk_transport.h"
 
 #include <gtest/gtest.h>
 
@@ -27,7 +27,7 @@ TEST(RpcChunkTransport, SealsEmptyAndPartialKibBoundariesWithExactBytes)
                         transport, allocated, 4U * 1024U * 1024U, 17, PagePurpose::kBtreePage)
                         .ok());
         if (bytes != 0) {
-            ASSERT_TRUE(await_chunk_rpc<&RpcChunkTransport::submit_advance_write>(transport, allocated, 0, bytes).ok());
+            ASSERT_TRUE(transport.record_written(allocated, bytes).ok());
         }
         ASSERT_TRUE(await_chunk_rpc<&RpcChunkTransport::submit_seal_chunk>(transport, allocated, 17, bytes).ok());
         EXPECT_EQ(fixture.services[0].sealed_bytes.load(), bytes);
@@ -56,7 +56,7 @@ TEST(RpcChunkTransport, RejectsASealReplyWithoutTheExactSealedBoundary)
         ASSERT_TRUE(await_chunk_rpc<&RpcChunkTransport::submit_allocate_fixed_chunk>(
                         transport, allocated, 4U * 1024U * 1024U, 17, PagePurpose::kBtreePage)
                         .ok());
-        ASSERT_TRUE(await_chunk_rpc<&RpcChunkTransport::submit_advance_write>(transport, allocated, 0, 4).ok());
+        ASSERT_TRUE(transport.record_written(allocated, 4).ok());
         EXPECT_FALSE(await_chunk_rpc<&RpcChunkTransport::submit_seal_chunk>(transport, allocated, 17, 4).ok());
     }
 }

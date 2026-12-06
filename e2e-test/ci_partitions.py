@@ -17,7 +17,6 @@ NATIVE_DATA_SCOPES = frozenset({
     "console.native.browser.dataset",
     "console.native.browser.six-node",
     "console.native.browser.topology",
-    "console.native.browser.retry",
     "console.native.geometry",
     "console.native.browser.hardware",
     "console.native.browser.maintenance",
@@ -27,7 +26,7 @@ NATIVE_DATA_SCOPES = frozenset({
 
 def partition_for(case):
     if case.scope.startswith("console."):
-        if case.name == "console::native_browser::production_split_and_transfer_journals":
+        if case.name == "console::native_browser::split_and_transfer_journals":
             return "console-transition"
         if case.name == "console::native_browser::page_layout_and_iceberg_inspection":
             return "console-inspection"

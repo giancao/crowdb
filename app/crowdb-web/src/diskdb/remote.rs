@@ -8,7 +8,6 @@ use crate::{
 };
 use axum::{http::StatusCode, Json};
 use crowdb_protocol::mgmt::node::{NodeServiceAction, NodeServiceIntent};
-use std::fmt::Write as _;
 
 pub(super) async fn deploy(
     state: &AppState,
@@ -66,15 +65,13 @@ pub fn configuration(
     body: &DeployDiskdbBody,
 ) -> Result<String, crate::services::Failure> {
     let (http, rpc) = super::lifecycle::validate_diskdb_ports(body)?;
-    let mut configuration = format!("[server]\nrpc_workers = 2\nhttp_listen_addr = {:?}\nrpc_listen_addr = {:?}\ninstance_id = {:?}\nkv_server_mgmt_seeds = {:?}\n",
-        format!("{}:{http}", node.host), format!("{}:{rpc}", node.host), node.id.to_string(), seeds);
-    if let Some(interval) = body.keepalive_interval_secs {
-        writeln!(configuration, "\n[heartbeat]\ninterval_secs = {interval}")
-            .expect("writing configuration to a String cannot fail");
-    }
-    // Managed setup advances as ownership and provisional disks are published.
-    // Their change notifications avoid a full polling interval at each step.
-    configuration.push_str("\n[notify]\nnotify_enabled = true\n");
+    let configuration = format!(
+        "[server]\nhttp_listen_addr = {:?}\nrpc_listen_addr = {:?}\ninstance_id = {:?}\nkv_server_mgmt_seeds = {:?}\n",
+        format!("{}:{http}", node.host),
+        format!("{}:{rpc}", node.host),
+        node.id.to_string(),
+        seeds
+    );
     Ok(configuration)
 }
 

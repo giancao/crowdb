@@ -16,7 +16,7 @@ use std::time::Instant;
 #[tokio::test]
 async fn quorum_leased_leader_rejects_prevote_after_its_self_vote_lockout_expires() {
     let replica = PxLocalReplica::new(1, PxLocalReplicaRole::Follower);
-    replica.become_candidate(1);
+    assert!(replica.become_candidate(1));
     replica.become_leader();
     // The original self-vote lockout expires during a long healthy tenure;
     // quorum heartbeats continue renewing only the lock-free leader lease.
@@ -38,7 +38,7 @@ async fn quorum_leased_leader_rejects_prevote_after_its_self_vote_lockout_expire
 #[tokio::test]
 async fn quorum_leased_leader_rejects_request_vote_after_its_self_vote_lockout_expires() {
     let replica = PxLocalReplica::new(1, PxLocalReplicaRole::Follower);
-    replica.become_candidate(1);
+    assert!(replica.become_candidate(1));
     replica.become_leader();
     replica.clear_vote_lockout();
     replica.renew_lease(Instant::now(), &PxElectionConfig::DEFAULT);
@@ -63,7 +63,7 @@ async fn two_lagging_voters_cannot_use_the_healthy_leader_to_form_a_prevote_quor
         .map(|id| PxLocalReplica::new(id, PxLocalReplicaRole::Follower))
         .collect();
     let leader = &voters[0];
-    leader.become_candidate(1);
+    assert!(leader.become_candidate(1));
     leader.become_leader();
     leader.clear_vote_lockout();
     leader.renew_lease(Instant::now(), &PxElectionConfig::DEFAULT);
@@ -89,12 +89,13 @@ async fn two_lagging_voters_cannot_use_the_healthy_leader_to_form_a_prevote_quor
     assert_eq!(leader.role(), PxLocalReplicaRole::Leader);
 }
 
-fn make_vote_req(term: u64, candidate_id: u64, tip_slot: u64, tip_term: u64) -> VoteRequestPayload {
+fn make_vote_req(term: u64, candidate_id: u64, tip_term: u64, tip_slot: u64) -> VoteRequestPayload {
     VoteRequestPayload {
         term,
         candidate_id,
         accepted_log_tip_slot: tip_slot,
         accepted_log_tip_term: tip_term,
+        membership_epoch: 0,
     }
 }
 
@@ -156,21 +157,21 @@ async fn prevote_rejects_when_log_not_up_to_date() {
     let replica = PxLocalReplica::new(1, PxLocalReplicaRole::Follower);
     replica.clear_vote_lockout();
 
-    // Accept an entry at slot 10, term 4 — our log tip is (10, 4).
+    // Accept an entry at slot 10, term 4 — our log tip is (4, 10).
     let _ = replica.on_accept(&accept_entry(10, 4, 1)).await;
 
-    let reply = <PxLocalReplica as ReplicaHandler>::on_pre_vote(&replica, make_vote_req(2, 2, 5, 3), 1)
+    let reply = <PxLocalReplica as ReplicaHandler>::on_pre_vote(&replica, make_vote_req(2, 2, 3, 5), 1)
         .await
         .expect("pre-vote reply");
 
-    assert!(!reply.granted, "candidate log tip (5, 3) < ours (10, 4) → reject");
+    assert!(!reply.granted, "candidate log tip (3, 5) < ours (4, 10) → reject");
 }
 
 #[tokio::test]
 async fn prevote_rejects_during_vote_lockout() {
     let replica = PxLocalReplica::new(1, PxLocalReplicaRole::Follower);
     // become_candidate extends vote_lockout.
-    replica.become_candidate(1);
+    assert!(replica.become_candidate(1));
 
     let reply = <PxLocalReplica as ReplicaHandler>::on_pre_vote(&replica, make_vote_req(3, 2, 0, 0), 1)
         .await
@@ -218,10 +219,10 @@ async fn request_vote_rejects_candidate_with_stale_log() {
     let replica = PxLocalReplica::new(1, PxLocalReplicaRole::Follower);
     replica.clear_vote_lockout();
 
-    // Our log tip is (10, 4).
+    // Our log tip is (4, 10).
     let _ = replica.on_accept(&accept_entry(10, 4, 1)).await;
 
-    let reply = <PxLocalReplica as ReplicaHandler>::on_request_vote(&replica, make_vote_req(2, 2, 5, 3), 1)
+    let reply = <PxLocalReplica as ReplicaHandler>::on_request_vote(&replica, make_vote_req(2, 2, 3, 5), 1)
         .await
         .expect("request-vote reply");
 
@@ -234,7 +235,7 @@ async fn request_vote_grants_for_matching_log_tip_even_if_learner_cold() {
     let replica = PxLocalReplica::new(1, PxLocalReplicaRole::Follower);
     replica.clear_vote_lockout();
 
-    // Accept at (11, 6) — learner is cold (no learn_chosen called).
+    // Accept at slot 11, term 6 — learner is cold (no learn_chosen called).
     // on_accept at term=6 bumps current_term to 6.
     let _ = replica.on_accept(&accept_entry(11, 6, 1)).await;
     assert_eq!(replica.last_chosen_slot(), 0, "learner cold");
@@ -242,7 +243,7 @@ async fn request_vote_grants_for_matching_log_tip_even_if_learner_cold() {
 
     let reply = <PxLocalReplica as ReplicaHandler>::on_request_vote(
         &replica,
-        make_vote_req(current_term + 1, 2, 11, 6),
+        make_vote_req(current_term + 1, 2, 6, 11),
         1,
     )
     .await
@@ -254,7 +255,7 @@ async fn request_vote_grants_for_matching_log_tip_even_if_learner_cold() {
 #[tokio::test]
 async fn request_vote_rejects_during_vote_lockout() {
     let replica = PxLocalReplica::new(1, PxLocalReplicaRole::Follower);
-    replica.become_candidate(1);
+    assert!(replica.become_candidate(1));
 
     let reply = <PxLocalReplica as ReplicaHandler>::on_request_vote(&replica, make_vote_req(3, 2, 0, 0), 1)
         .await
@@ -298,6 +299,23 @@ async fn request_vote_grants_again_for_same_candidate_same_term() {
     assert!(!r2.granted, "lockout extended after first grant → reject");
 }
 
+/// A `PreVote` round for term 5 began before this replica voted for
+/// candidate 2 in term 5, and reports its win afterwards. Standing for term 5
+/// then would turn the vote into one for itself: two votes in one term.
+#[tokio::test]
+async fn become_candidate_keeps_a_vote_given_in_its_term() {
+    let replica = PxLocalReplica::new(1, PxLocalReplicaRole::Follower);
+    replica.clear_vote_lockout();
+    let reply = <PxLocalReplica as ReplicaHandler>::on_request_vote(&replica, make_vote_req(5, 2, 0, 0), 1)
+        .await
+        .expect("reply");
+    assert!(reply.granted);
+
+    assert!(!replica.become_candidate(5));
+    assert_eq!(replica.voted_for(), Some(2));
+    assert_eq!(replica.role(), PxLocalReplicaRole::Follower);
+}
+
 #[tokio::test]
 async fn request_vote_reply_carries_frontier_triple() {
     let replica = PxLocalReplica::new(1, PxLocalReplicaRole::Follower);
@@ -309,7 +327,7 @@ async fn request_vote_reply_carries_frontier_triple() {
 
     let reply = <PxLocalReplica as ReplicaHandler>::on_request_vote(
         &replica,
-        make_vote_req(current_term + 1, 2, 7, 3),
+        make_vote_req(current_term + 1, 2, 3, 7),
         1,
     )
     .await

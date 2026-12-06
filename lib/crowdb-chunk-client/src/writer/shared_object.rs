@@ -32,7 +32,6 @@ pub struct SharedObjectWriter {
     fragments: Vec<Bytes>,
     framed: Option<Box<dyn crate::FramedWriteBuffer>>,
     finished: bool,
-    durable_completion: bool,
     intent: Option<Arc<dyn SmallWriteIntent>>,
 }
 
@@ -55,7 +54,6 @@ impl SharedObjectWriter {
             fragments: Vec::new(),
             framed: None,
             finished: false,
-            durable_completion: false,
             intent: None,
         }
     }
@@ -72,7 +70,6 @@ impl SharedObjectWriter {
             fragments: Vec::new(),
             framed: None,
             finished: false,
-            durable_completion: false,
             intent: None,
         }
     }
@@ -123,18 +120,15 @@ impl SharedObjectWriter {
         }
     }
 
-    /// Completes only after the readable chunk cursor covers this object's bytes.
+    /// Returns the published location after the required mirrors synchronize.
     /// # Errors
     /// Returns admission, physical write, metadata confirmation or size failures.
     pub async fn finish_durable(&mut self) -> Result<Vec<ProtoLocation>> {
-        self.durable_completion = true;
         self.on_finish().await
     }
 
-    /// Require readable metadata before a caller publishes this object's location.
-    pub fn require_durable_completion(&mut self) {
-        self.durable_completion = true;
-    }
+    /// All shared writes now complete after synchronized mirror IO.
+    pub fn require_durable_completion(&mut self) {}
 
     /// Persists exact object ownership before any physical write for the batch.
     /// # Errors
@@ -224,7 +218,6 @@ impl ChunkIoWriter for SharedObjectWriter {
         let (completion, result) = oneshot::channel();
         let object = PendingObject {
             intent: self.intent.take(),
-            durable_completion: self.durable_completion,
             route_hash: self.route_hash,
             route: self
                 .route

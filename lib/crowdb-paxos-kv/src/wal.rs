@@ -24,6 +24,10 @@
 mod block_backend;
 mod file_backend;
 pub mod io_backend;
+#[cfg(unix)]
+pub mod local_host;
+#[cfg(unix)]
+pub mod local_volume;
 mod uring_backend;
 
 pub mod gc;
@@ -33,13 +37,17 @@ pub mod pipeline_backend;
 pub mod pipeline_writer;
 pub mod record;
 pub mod replay;
+pub mod scan;
 pub mod segment;
+pub mod segment_meta;
+mod segment_repair;
+pub use segment_repair::SegmentRepairWal;
 pub mod wal_engine;
 
 pub use crate::common::config::WalConfig;
 pub use block_backend::{BlockDevice, BlockDeviceController, MemBlockDevice};
 pub use io_backend::{IoBackend, OpenOptions};
-pub use record::{RecordType, WALRecord, WalRecordFormat};
+pub use record::{RecordType, WALRecord};
 pub use wal_engine::{BatchStats, BlockDeviceCounterHandles, BlockDeviceSnapshot, WalEngine};
 pub use wal_file::WalFile;
 pub(crate) use wal_file::WalFileInner;

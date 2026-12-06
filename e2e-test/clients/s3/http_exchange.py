@@ -4,9 +4,9 @@
 """Read an early HTTP rejection even when its peer has stopped accepting body bytes."""
 
 
-def request_response(connection, method, path, body, headers):
+def request_response(connection, method, path, body, headers, *, encode_chunked=False):
     try:
-        connection.request(method, path, body=body, headers=headers)
+        connection.request(method, path, body=body, headers=headers, encode_chunked=encode_chunked)
     except (BrokenPipeError, ConnectionResetError):
         response = connection.getresponse()
         if response.status < 400:

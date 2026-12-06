@@ -7,8 +7,8 @@ use super::{NativeFramedOwner, NativePhysicalFrameView};
 use crowdb_chunk_client::FramedWriteBuffer;
 use crowdb_protocol::common::ChunkId;
 use crowdb_protocol::frame::{
-    encode_frame_regions, prepare_frame_regions, set_frame_chunk_id, FrameError, FrameMagic,
-    FRAME_FOOTER_BYTES, FRAME_V2_HEADER_BYTES, MAX_FRAME_BYTES,
+    encode_frame_regions, is_repo_frame_type, prepare_frame_regions, set_frame_chunk_id, FrameError,
+    FrameType, FRAME_FOOTER_BYTES, FRAME_HEADER_BYTES, MAX_FRAME_BYTES,
 };
 use hyper::body::Bytes;
 use std::ops::Range;
@@ -27,9 +27,9 @@ impl FramedWriteBuffer for NativeFramedOwner {
         self.payload_lengths.get(index).copied().map(usize::from)
     }
 
-    fn prepare_frames(&mut self, magic: FrameMagic, write_time_ms: u64) -> Result<(), FrameError> {
-        if !matches!(magic, FrameMagic::RepoSmallV2 | FrameMagic::RepoLargeV2) {
-            return Err(FrameError::InvalidRole);
+    fn prepare_frames(&mut self, magic: FrameType, write_time_debug_ms: u64) -> Result<(), FrameError> {
+        if !is_repo_frame_type(magic) {
+            return Err(FrameError::InvalidExtension);
         }
         if self.magic != magic && self.finalized_chunks.iter().any(Option::is_some) {
             return Err(FrameError::InvalidLocationRange);
@@ -50,13 +50,13 @@ impl FramedWriteBuffer for NativeFramedOwner {
             let frame_offset = index
                 .checked_mul(MAX_FRAME_BYTES)
                 .ok_or(FrameError::LengthOverflow)?;
-            let payload_offset = frame_offset + FRAME_V2_HEADER_BYTES;
+            let payload_offset = frame_offset + FRAME_HEADER_BYTES;
             // SAFETY: socket receive has completed this slot. Header and
             // footer regions are disjoint from immutable payload views.
             unsafe {
                 let header = std::slice::from_raw_parts_mut(
                     self.owner.pointer.as_ptr().add(frame_offset),
-                    FRAME_V2_HEADER_BYTES,
+                    FRAME_HEADER_BYTES,
                 );
                 let payload =
                     std::slice::from_raw_parts(self.owner.pointer.as_ptr().add(payload_offset), payload_len);
@@ -64,7 +64,7 @@ impl FramedWriteBuffer for NativeFramedOwner {
                     self.owner.pointer.as_ptr().add(payload_offset + payload_len),
                     FRAME_FOOTER_BYTES,
                 );
-                prepare_frame_regions(magic, payload, write_time_ms, header, footer)?;
+                prepare_frame_regions(magic, payload, write_time_debug_ms, header, footer)?;
             }
         }
         self.prepared = true;
@@ -74,12 +74,12 @@ impl FramedWriteBuffer for NativeFramedOwner {
     fn finalize_frame(
         &mut self,
         index: usize,
-        magic: FrameMagic,
+        magic: FrameType,
         chunk_id: ChunkId,
-        write_time_ms: u64,
+        write_time_debug_ms: u64,
     ) -> Result<Range<usize>, FrameError> {
-        if !matches!(magic, FrameMagic::RepoSmallV2 | FrameMagic::RepoLargeV2) {
-            return Err(FrameError::InvalidRole);
+        if !is_repo_frame_type(magic) {
+            return Err(FrameError::InvalidExtension);
         }
         let payload_len = self
             .frame_payload_len(index)
@@ -87,8 +87,8 @@ impl FramedWriteBuffer for NativeFramedOwner {
         let frame_offset = index
             .checked_mul(MAX_FRAME_BYTES)
             .ok_or(FrameError::LengthOverflow)?;
-        let payload_offset = frame_offset + FRAME_V2_HEADER_BYTES;
-        let frame_len = FRAME_V2_HEADER_BYTES + payload_len + FRAME_FOOTER_BYTES;
+        let payload_offset = frame_offset + FRAME_HEADER_BYTES;
+        let frame_len = FRAME_HEADER_BYTES + payload_len + FRAME_FOOTER_BYTES;
         if let Some(previous) = self.finalized_chunks[index] {
             if previous == chunk_id && self.magic == magic {
                 return Ok(frame_offset..frame_offset + frame_len);
@@ -96,7 +96,7 @@ impl FramedWriteBuffer for NativeFramedOwner {
             return Err(FrameError::InvalidLocationRange);
         }
         if self.magic != magic {
-            self.prepare_frames(magic, write_time_ms)?;
+            self.prepare_frames(magic, write_time_debug_ms)?;
         }
         // SAFETY: the provider never exposes the reserved header/footer bytes.
         // This consumed slot is their only writer; payload views alias only
@@ -104,7 +104,7 @@ impl FramedWriteBuffer for NativeFramedOwner {
         unsafe {
             let header = std::slice::from_raw_parts_mut(
                 self.owner.pointer.as_ptr().add(frame_offset),
-                FRAME_V2_HEADER_BYTES,
+                FRAME_HEADER_BYTES,
             );
             let payload =
                 std::slice::from_raw_parts(self.owner.pointer.as_ptr().add(payload_offset), payload_len);
@@ -115,7 +115,7 @@ impl FramedWriteBuffer for NativeFramedOwner {
             if self.prepared {
                 set_frame_chunk_id(chunk_id, footer)?;
             } else {
-                encode_frame_regions(magic, chunk_id, payload, write_time_ms, header, footer)?;
+                encode_frame_regions(magic, chunk_id, payload, write_time_debug_ms, header, footer)?;
             }
         }
         self.finalized_chunks[index] = Some(chunk_id);

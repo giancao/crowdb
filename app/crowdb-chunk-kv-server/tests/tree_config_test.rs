@@ -82,11 +82,11 @@ fn configured_native_engine_and_shared_runtime_are_used() {
 
 #[test]
 fn configured_chunk_tree_survives_range_rebuild() {
-    use crowdb_tree_ffi::chunk::test_util::TestChunkBackend;
+    use crowdb_tree_ffi::chunk::test_util::TestPageChunkStore;
 
     let config = load(&CANONICAL.replace("max_key_size = 0", "max_key_size = 4")).unwrap();
-    let source_backend = TestChunkBackend::new(84, 1).unwrap();
-    let child_backend = TestChunkBackend::new(85, 1).unwrap();
+    let source_backend = TestPageChunkStore::new(84, 1).unwrap();
+    let child_backend = TestPageChunkStore::new(85, 1).unwrap();
     let source_options = crowdb_tree_ffi::Config {
         runtime: Some(source_backend.runtime.clone()),
         page_store: Some(source_backend.page_store(0).unwrap()),
@@ -108,15 +108,18 @@ fn configured_chunk_tree_survives_range_rebuild() {
 #[test]
 fn chunk_backend_alignment_is_validated_before_open() {
     let mut config = load(CANONICAL).unwrap();
+    // The Chunk backend defaults to a 4 KiB IU, one chunk bitmap unit.
     config.tree.frame_bytes = 16 * 1024;
+    config.validate().unwrap();
+    config.tree.frame_bytes = 6 * 1024;
     assert!(config
         .validate()
         .unwrap_err()
         .to_string()
         .contains("Chunk backend IU"));
-    config.tree.iu_size = 4096;
+    config.tree.iu_size = 2048;
     config.validate().unwrap();
-    assert_eq!(config.native_tree_options().iu_size, 4096);
+    assert_eq!(config.native_tree_options().iu_size, 2048);
 }
 
 #[test]

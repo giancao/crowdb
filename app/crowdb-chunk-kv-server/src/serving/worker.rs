@@ -1,6 +1,8 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
+mod split_recovery;
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -170,7 +172,9 @@ impl TransitionExecutor {
     }
 
     /// Idempotently releases a transfer's exact-root pin after durable
-    /// transition evidence no longer requires its overlay.
+    /// transition evidence no longer requires its overlay. The pin belongs to
+    /// the transition, so the instance that hosts the partition releases it
+    /// whether or not the transition names it.
     ///
     /// # Errors
     ///
@@ -183,6 +187,14 @@ impl TransitionExecutor {
         let Some(partition) = self.service.hosted_partition(transition.partition_id) else {
             return Ok(());
         };
+        // A committed transfer leaves its source a fenced handle of the old
+        // epoch, which reconciliation is about to drop. The release is left
+        // to the target or a later owner.
+        if transition.phase == TransferPhase::CatalogCommitted
+            && partition.snapshot().ownership_epoch < transition.target_epoch
+        {
+            return Ok(());
+        }
         partition
             .release_generation_pin(crowdb_chunk_kv::TransitionId {
                 high: transition.transition_id.high,
@@ -234,6 +246,15 @@ impl TransitionExecutor {
                     .await
                     .map_err(|error| plan_error(&error.to_string()))?;
             }
+        }
+        if transition.phase == SplitPhase::Aborted
+            && self.service.hosted_partition(transition.parent_id).is_some()
+            && self
+                .service
+                .hosted_partition(transition.child.partition_id)
+                .is_none()
+        {
+            self.storage.release_aborted_child_pin(transition).await?;
         }
         Ok(())
     }
@@ -345,10 +366,13 @@ impl TransitionExecutor {
         transition
             .validate()
             .map_err(|error| plan_error(&error.to_string()))?;
-        if transition.parent_owner.instance_id != self.instance_id
+        if transition.preparing_owner().instance_id != self.instance_id
             || transition.phase != SplitPhase::ParentPreparing
         {
             return Err(plan_error("split does not request local parent preparation"));
+        }
+        if transition.recovery_assignment.is_some() {
+            return self.prepare_reassigned_split(transition).await;
         }
         let parent = self
             .service
@@ -424,6 +448,13 @@ impl TransitionExecutor {
 
 #[async_trait]
 pub trait TransitionStorage: Send + Sync {
+    async fn recover_split_parent(
+        &self,
+        entry: &ChunkKvRangeCatalogEntry,
+        id: crowdb_protocol::chunk_kv::Id128,
+    ) -> Result<Partition, MonitorError>;
+    async fn recover_handoff_child(&self, split: &SplitTransition) -> Result<Partition, MonitorError>;
+    async fn release_aborted_child_pin(&self, split: &SplitTransition) -> Result<(), MonitorError>;
     async fn recover_partition(&self, entry: &ChunkKvRangeCatalogEntry) -> Result<Partition, MonitorError>;
     async fn catch_up_transfer_target(
         &self,
@@ -447,6 +478,22 @@ pub trait TransitionStorage: Send + Sync {
 
 #[async_trait]
 impl TransitionStorage for ChunkKvStorage {
+    async fn recover_split_parent(
+        &self,
+        entry: &ChunkKvRangeCatalogEntry,
+        id: crowdb_protocol::chunk_kv::Id128,
+    ) -> Result<Partition, MonitorError> {
+        ChunkKvStorage::recover_split_parent(self, entry, id)
+            .await
+            .map_err(|e| plan_error(&e.to_string()))
+    }
+    async fn recover_handoff_child(&self, split: &SplitTransition) -> Result<Partition, MonitorError> {
+        Ok(ChunkKvStorage::recover_handoff_child(self, split).await?.0)
+    }
+    async fn release_aborted_child_pin(&self, split: &SplitTransition) -> Result<(), MonitorError> {
+        ChunkKvStorage::release_aborted_child_pin(self, split).await
+    }
+
     async fn recover_partition(&self, entry: &ChunkKvRangeCatalogEntry) -> Result<Partition, MonitorError> {
         ChunkKvStorage::recover_partition(self, entry)
             .await

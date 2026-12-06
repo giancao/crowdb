@@ -305,16 +305,25 @@ test('native diagnostics: large Journal exposes a bounded tail chunk record acro
   const owner = `chunk-kv-${target.owner_id}`;
   expect((await request.post(`/api/services/${owner}/restart`, { data: {} })).ok()).toBe(true);
   expect((await request.get(`/api/chunk-kv/runtime?${query}`)).status()).toBe(409);
-  await page.getByRole('region', { name: 'Partition runtime', exact: true }).getByRole('button', { name: 'Refresh runtime', exact: true }).click();
+  // The restart may publish a new catalog, under which the selection made
+  // before it no longer observes anything: observe the same partition from
+  // the current range map.
+  const currentMap = page.waitForResponse(response => new URL(response.url()).pathname === '/api/chunk-kv/catalog');
+  await page.getByRole('button', { name: 'Refresh catalog', exact: true }).click();
+  const mapResponse = await currentMap;
+  expect(mapResponse.ok(), await mapResponse.text()).toBe(true);
+  const restored = await selectActiveJournal(page, request, await mapResponse.json(), target.id);
+  expect(restored.partition.id).toBe(target.id);
+  await page.getByRole('tab', { name: 'Journal', exact: true }).click();
   await expect(journal.getByLabel('Stream chunk record', { exact: true })).toBeVisible();
   await expect(page.getByRole('complementary', { name: 'Selected stream chunk record', exact: true })).toHaveCount(0);
 });
 
-// The slow fixture uses the one-minute production split cooldown.
-// Only catalog preparation has that horizon; DOM assertions keep their budget.
-test('native diagnostics: production split displays actual inherited and current journals', async ({ page, request }) => {
-  test.skip(!process.env.CROWDB_NATIVE_TRANSITION_ACCEPTANCE, 'requires the owned slow production-policy fixture');
-  test.setTimeout(12 * 60_000);
+// The fixture splits toward four partitions an owner, one split after another.
+// Only the wait for a split has that horizon; DOM assertions keep their budget.
+test('native diagnostics: a split displays actual inherited and current journals', async ({ page, request }) => {
+  test.skip(!process.env.CROWDB_NATIVE_TRANSITION_ACCEPTANCE, 'requires the owned fixture whose count balance is still splitting');
+  test.setTimeout(180_000);
   const initial = page.waitForResponse(response => new URL(response.url()).pathname === '/api/chunk-kv/catalog');
   await page.goto('/?domain=Chunk-KV');
   const first = await initial;
@@ -342,10 +351,10 @@ test('native diagnostics: production split displays actual inherited and current
     await expect(page.getByRole('button', { name: 'Refresh catalog', exact: true })).toBeEnabled();
     observed.partition = catalog.entries.find(entry => entry.artifact.tail_overlay);
     return Boolean(observed.partition);
-  }, { timeout: 11 * 60_000, intervals: [100], message: 'normal policy must publish a real split overlay' }).toBe(true);
+  }, { timeout: 120_000, intervals: [100], message: 'the count balance must publish a real split overlay' }).toBe(true);
   const { catalog, partition } = observed;
   if (!catalog || !partition || !partition.artifact.tail_overlay) throw new Error('Expected an observed catalog partition with a real split overlay');
-  console.log(`Observed production split after ${Date.now() - started}ms, generation ${catalog.generation}`);
+  console.log(`Observed a split after ${Date.now() - started}ms, generation ${catalog.generation}`);
   await page.getByLabel('Partition range map').getByRole('button', { name: `Partition ${partition.id}`, exact: true }).click();
   const overlay = partition.artifact.tail_overlay;
   const identity = (value: { high: string; low: string }) => `${BigInt(value.high).toString(16).padStart(16, '0')}${BigInt(value.low).toString(16).padStart(16, '0')}`;
@@ -376,6 +385,6 @@ test('native diagnostics: production split displays actual inherited and current
     current = await response.json();
     if (!current) throw new Error('Expected an observed catalog generation');
     return current.generation;
-  }, { timeout: 11 * 60_000, intervals: [100] }).not.toBe(catalog.generation);
+  }, { timeout: 120_000, intervals: [100] }).not.toBe(catalog.generation);
   expect((await request.get(`/api/chunk-kv/runtime?${stale}`)).status()).toBe(409);
 });

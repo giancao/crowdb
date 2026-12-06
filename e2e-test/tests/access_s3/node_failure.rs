@@ -92,13 +92,13 @@ async fn seed() {
     }
     if std::env::var("CROWDB_E2E_PHASE").as_deref() == Ok("seed") {
         crate::chunkdb::voting::register_actual_voters().await;
-        let maps = crowdb_paxos_kv_client::ChunkSlotMapClient::new(std::sync::Arc::new(
+        let maps = crowdb_paxos_kv_client::ChunkHashSlotMapClient::new(std::sync::Arc::new(
             crate::common::hardware::kv_client(),
         ));
-        maps.initialize_layout(&crowdb_protocol::chunk_slot::ChunkSlotBootstrap {
+        maps.initialize_layout(&crowdb_protocol::chunk_hash_slot::ChunkHashSlotBootstrap {
             service_instances: vec![20000, 20001, 20002],
             storage_groups: (1..=3)
-                .map(|group_id| crowdb_protocol::chunk_slot::ChunkStorageGroup {
+                .map(|group_id| crowdb_protocol::chunk_hash_slot::ChunkStorageGroup {
                     store_id: 0,
                     group_id,
                 })

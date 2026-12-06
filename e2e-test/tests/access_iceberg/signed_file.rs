@@ -182,6 +182,26 @@ impl TestFileClient {
         .header("content-length", length)
     }
 
+    pub fn unsigned_body(
+        &self,
+        method: Method,
+        path: &str,
+        query: &str,
+        body: reqwest::Body,
+    ) -> reqwest::RequestBuilder {
+        self.signed_request(
+            method,
+            path,
+            query,
+            SignedPayload {
+                body,
+                hash: "UNSIGNED-PAYLOAD".into(),
+                content_md5: None,
+            },
+            None,
+        )
+    }
+
     fn signed_request(
         &self,
         method: Method,

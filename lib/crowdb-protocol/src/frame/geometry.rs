@@ -6,8 +6,8 @@
 use std::ops::Range;
 
 use super::{
-    ChunkId, FrameError, FRAME_FOOTER_BYTES, FRAME_V2_HEADER_BYTES, MAX_FRAME_BYTES,
-    MAX_FRAME_V2_PAYLOAD_BYTES,
+    ChunkId, FrameError, FRAME_EXTENDED_HEADER_BYTES, FRAME_FOOTER_BYTES, FRAME_HEADER_BYTES,
+    MAX_FRAME_BYTES, MAX_FRAME_PAYLOAD_BYTES,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -133,7 +133,7 @@ pub fn framed_physical_length(logical_length: u64) -> Result<u64, FrameError> {
         Ok(full_bytes)
     } else {
         full_bytes
-            .checked_add(FRAME_V2_HEADER_BYTES as u64)
+            .checked_add(FRAME_HEADER_BYTES as u64)
             .and_then(|value| value.checked_add(tail))
             .and_then(|value| value.checked_add(FRAME_FOOTER_BYTES as u64))
             .ok_or(FrameError::LengthOverflow)
@@ -145,5 +145,73 @@ fn frame_count(logical_length: u64) -> u64 {
 }
 
 const fn max_payload_u64() -> u64 {
-    MAX_FRAME_V2_PAYLOAD_BYTES as u64
+    MAX_FRAME_PAYLOAD_BYTES as u64
+}
+
+/// Canonical framing geometry carried by the owning location or verified frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameLayout {
+    Ordinary,
+    Extended,
+}
+
+impl FrameLayout {
+    #[must_use]
+    pub const fn header_bytes(self) -> usize {
+        match self {
+            Self::Ordinary => FRAME_HEADER_BYTES,
+            Self::Extended => FRAME_EXTENDED_HEADER_BYTES,
+        }
+    }
+
+    #[must_use]
+    pub const fn payload_capacity(self) -> u64 {
+        (MAX_FRAME_BYTES - self.header_bytes() - FRAME_FOOTER_BYTES) as u64
+    }
+
+    /// # Errors
+    /// Returns an error when the physical length overflows.
+    pub fn physical_length(self, logical_length: u64) -> Result<u64, FrameError> {
+        let count = logical_length.div_ceil(self.payload_capacity());
+        count
+            .checked_mul((self.header_bytes() + FRAME_FOOTER_BYTES) as u64)
+            .and_then(|overhead| logical_length.checked_add(overhead))
+            .ok_or(FrameError::LengthOverflow)
+    }
+
+    /// Map a logical subrange to its smallest complete-frame range.
+    /// # Errors
+    /// Returns an error for an invalid range or arithmetic overflow.
+    pub fn physical_range(
+        self,
+        location: ChunkLocation,
+        range: std::ops::Range<u64>,
+    ) -> Result<std::ops::Range<u64>, FrameError> {
+        if range.start > range.end || range.end > location.logical_length {
+            return Err(FrameError::InvalidLocationRange);
+        }
+        if range.is_empty() {
+            return Ok(location.frame_offset..location.frame_offset);
+        }
+        let first = range.start / self.payload_capacity();
+        let last = (range.end - 1) / self.payload_capacity();
+        let start = first
+            .checked_mul(MAX_FRAME_BYTES as u64)
+            .ok_or(FrameError::LengthOverflow)?;
+        let end = if last + 1 == location.logical_length.div_ceil(self.payload_capacity()) {
+            self.physical_length(location.logical_length)?
+        } else {
+            (last + 1)
+                .checked_mul(MAX_FRAME_BYTES as u64)
+                .ok_or(FrameError::LengthOverflow)?
+        };
+        Ok(location
+            .frame_offset
+            .checked_add(start)
+            .ok_or(FrameError::LengthOverflow)?
+            ..location
+                .frame_offset
+                .checked_add(end)
+                .ok_or(FrameError::LengthOverflow)?)
+    }
 }

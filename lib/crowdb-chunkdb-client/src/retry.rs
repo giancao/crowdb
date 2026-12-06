@@ -109,7 +109,7 @@ impl ChunkdbClient {
                 attempts += 1;
             }
             // Ownership rejection is a local admission outcome: immediately reroute,
-            // including to the same process after its slot epoch advances.
+            // including to the same process after its hash slot epoch advances.
             if !matches!(error, ChunkdbClientError::NotMyRange(_)) {
                 tokio::time::sleep(backoff).await;
                 backoff = backoff.saturating_mul(2);
@@ -179,7 +179,7 @@ impl ChunkdbClient {
                 attempts += 1;
             }
             // Ownership rejection is a local admission outcome: immediately reroute,
-            // including to the same process after its slot epoch advances.
+            // including to the same process after its hash slot epoch advances.
             if !matches!(error, ChunkdbClientError::NotMyRange(_)) {
                 tokio::time::sleep(backoff).await;
                 backoff = backoff.saturating_mul(2);

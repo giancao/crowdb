@@ -15,7 +15,7 @@ pub struct ct_chunk_runtime_options {
 }
 
 extern "C" {
-    pub fn ct_chunk_runtime_page_store_open(
+    pub fn ct_page_chunk_store_open(
         runtime: *mut ct_runtime,
         options: *const ct_chunk_runtime_options,
         catalog: *mut ct_root_catalog,
@@ -31,6 +31,7 @@ pub struct ct_chunk_collection_result_v1 {
     pub version: u32,
     pub terminal_status: i32,
     pub more: u32,
+    pub roots_retired: u64,
     pub candidates_examined: u64,
     pub reference_windows: u64,
     pub stages_examined: u64,

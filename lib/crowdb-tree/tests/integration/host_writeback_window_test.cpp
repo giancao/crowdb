@@ -15,7 +15,7 @@ namespace
 struct TestHostWriteback
 {
     Config                        config;
-    std::shared_ptr<MemPageStore> store = std::make_shared<MemPageStore>(4096);
+    std::shared_ptr<PageMemStore> store = std::make_shared<PageMemStore>(4096);
     std::shared_ptr<TreeCore>     core;
 
     Status open()
@@ -29,7 +29,7 @@ struct TestHostWriteback
         config.frame_bytes                          = 4096;
         config.max_inline_value                     = 64;
         config.page_store                           = store.get();
-        config.backend_owner                        = store;
+        config.page_store_owner                     = store;
         config.runtime_binding.limits.io_operations = 1;
         return TreeCore::open(config, &core);
     }
@@ -51,7 +51,10 @@ struct TestHostWriteback
 TEST(HostWritebackWindow, OnePrimaryPerPassConvergesAfterTheLastLeafAndRemainsCheckpointable)
 {
     TestHostWriteback test;
-    auto              status = test.open();
+    // Small enough for the ordinary flush in populate() to reach its split
+    // size, so the passes below start from several dirty pages.
+    test.config.leaf_split_bytes = 1024;
+    auto status                  = test.open();
     ASSERT_TRUE(status.ok()) << status.to_string();
     test.populate();
     auto initial = test.core->capture();
@@ -125,11 +128,11 @@ TEST(HostWritebackWindow, ImportedRawChildrenKeepTheirCapturedFenceProofWithoutB
     TestHostWriteback test;
     ASSERT_TRUE(test.open().ok());
     std::vector<NativeFrame> frames;
-    frames.push_back({.page_id = 0, .frame = std::vector<uint8_t>(4096)});
-    ASSERT_TRUE(inner_frame_build(frames[0].frame.data(), 4096, 0, {1, 2}, {"m"}));
-    frame_set_inner_fence_pages(frames[0].frame.data(), 4096, 1, 2);
+    frames.push_back({.page_id = 0, .frame = std::vector<uint8_t>(test_import::kFrameBytes)});
+    ASSERT_TRUE(inner_frame_build(frames[0].frame.data(), frames[0].frame.size(), 0, {1, 2}, {"m"}));
+    frame_set_inner_fence_pages(frames[0].frame.data(), frames[0].frame.size(), 1, 2);
     const auto left = encode_cell_buf(7, OpKind::kPut, "old-left");
-    frames.push_back(test_import::leaf(1, "a", Slice(left), 2));
+    frames.push_back(test_import::leaf(1, "a", Slice(left)));
     frames.push_back(test_import::inline_leaf(2, "z", "old-right"));
     auto info   = test_import::info(frames);
     auto status = test.core->install_native(std::move(frames), info);
@@ -186,7 +189,7 @@ TEST(HostWritebackWindow, FailedAndCancelledWindowsLeaveTheCandidateForALaterPas
     auto                   connected = stdexec::connect(operation->sender(), test_write::Receiver{.done = &done});
     stdexec::start(connected);
     test.core->binding()->cpu()->drain();
-    // Backend submission runs on a separate worker from the CPU continuation.
+    // Page store submission runs on a separate worker from the CPU continuation.
     store.wait_deferred();
     ASSERT_TRUE(store.pending);
     operation->request_stop();

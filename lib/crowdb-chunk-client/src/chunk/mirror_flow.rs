@@ -20,6 +20,7 @@ pub struct MirrorStripFlow {
     attempts: usize,
     writer_epoch: u64,
     sync: bool,
+    writer_deadline: Option<tokio::time::Instant>,
     resolve_ambiguity: bool,
     metrics: Option<Arc<SmallWriteMetrics>>,
 }
@@ -60,6 +61,7 @@ impl MirrorStripFlow {
             attempts,
             writer_epoch,
             sync,
+            writer_deadline: None,
             resolve_ambiguity: false,
             metrics: None,
         })
@@ -69,6 +71,10 @@ impl MirrorStripFlow {
     pub fn resolve_ambiguity(mut self) -> Self {
         self.resolve_ambiguity = true;
         self
+    }
+
+    pub(crate) fn set_writer_deadline(&mut self, deadline: tokio::time::Instant) {
+        self.writer_deadline = Some(deadline);
     }
 
     pub(crate) fn with_small_write_metrics(
@@ -196,8 +202,22 @@ impl MirrorStripFlow {
             let disk_writer = Arc::clone(&self.disk_writer);
             let data = data.clone();
             let sync = self.sync;
+            let deadline = self.writer_deadline;
             writes.spawn(async move {
-                let result = if sync {
+                let result = if let Some(deadline) = deadline {
+                    if tokio::time::Instant::now() >= deadline {
+                        return (segment, Err(IoError::WriterLeaseExpired));
+                    }
+                    disk_writer
+                        .write_synchronized_views_until(
+                            &segment,
+                            unit_bytes,
+                            block_offset,
+                            data,
+                            deadline.into_std(),
+                        )
+                        .await
+                } else if sync {
                     disk_writer
                         .write_synchronized_views_at_byte_offset(&segment, unit_bytes, block_offset, data)
                         .await
@@ -217,6 +237,13 @@ impl MirrorStripFlow {
                 tracing::warn!(?chunk_id, strip_sequence, ?segment, %error, "mirror strip disk write failed");
                 failed.push(segment);
             }
+        }
+        if !failed.is_empty()
+            && self
+                .writer_deadline
+                .is_some_and(|at| tokio::time::Instant::now() >= at)
+        {
+            return Err(IoError::WriterLeaseExpired);
         }
         Ok(failed)
     }

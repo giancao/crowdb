@@ -15,7 +15,6 @@ interface UseLogicalTreeOptions {
   enabled?: boolean;
   /** Recursive depth to fetch */
   recursive?: number;
-  managed?: boolean;
 }
 
 interface UseLogicalTreeResult {
@@ -47,7 +46,6 @@ export function useLogicalTree({
   pollIntervalInactive = 30000,
   enabled = true,
   recursive = 3,
-  managed = false,
 }: UseLogicalTreeOptions = {}): UseLogicalTreeResult {
   const [stores, setStores] = useState<EnrichedStoreView[]>([]);
   const [groups, setGroups] = useState<GroupView[]>([]);
@@ -167,7 +165,7 @@ export function useLogicalTree({
         setLoading(false);
       }
     }
-  }, [enabled, recursive, managed]);
+  }, [enabled, recursive]);
 
   // Initial fetch
   useEffect(() => {

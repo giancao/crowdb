@@ -3,7 +3,7 @@
 #include "btree/tree_core_access.h"
 #include "btree/tree_options.h"
 #include "crowdb-common/log.h"
-#include "crowdb-tree/backend/page_store.h"
+#include "crowdb-tree/page_store/page_store.h"
 
 namespace crowdb::tree
 {
@@ -38,7 +38,7 @@ void TreeCoreAccess::finish_open(const std::shared_ptr<TreeCore> &core, std::uni
     out->reset(new Crowdbtree(options, core));
     auto &tree = **out;
     tree.init_metrics("s." + std::to_string(options.store_id) + ".g." + std::to_string(options.group_id) + ".tree",
-                      options.backend_label);
+                      options.page_store_label);
     CRB_LOG_INFO("[{}] open: frame_bytes={}", tree.name_, options.frame_bytes);
 }
 
@@ -72,6 +72,11 @@ Status Crowdbtree::materialize_ownership(uint64_t *bytes_written, bool *complete
     *bytes_written = 0;
     *complete      = true;
     return Status::Ok();
+}
+
+Status Crowdbtree::prune_suffix(Slice upper, uint64_t cutover, bool *complete)
+{
+    return core_->prune_suffix(upper, cutover, complete);
 }
 
 Status Crowdbtree::compact_sparse_blocks(MergeGcStats *out)

@@ -177,6 +177,7 @@ async fn diskdb_operator_only_driver_observes_expired_instances_without_reassign
         instance_id: 8,
         rpc_endpoint: "127.0.0.1:17008".into(),
         last_heartbeat_ms: 1,
+        ttl_ms: 15_000,
         extra: Some(ServiceExtra::default()),
     };
     put_json(
@@ -336,6 +337,7 @@ async fn assert_ready_transfer_publication() -> (Group0ControlPlane, TransferTra
             instance_id: 1,
             rpc_endpoint: "127.0.0.1:17001".into(),
             last_heartbeat_ms: u64::MAX,
+            ttl_ms: 15_000,
             extra: Some(ServiceExtra {
                 chunk_kv: Some(ChunkKvExtra {
                     process_epoch: 1,
@@ -367,6 +369,7 @@ async fn assert_ready_transfer_publication() -> (Group0ControlPlane, TransferTra
         instance_id: 2,
         rpc_endpoint: target.rpc_endpoint,
         last_heartbeat_ms: u64::MAX,
+        ttl_ms: 15_000,
         extra: Some(ServiceExtra {
             chunk_kv: Some(ChunkKvExtra {
                 process_epoch: 1,
@@ -552,7 +555,7 @@ async fn chunk_kv_driver_plans_dead_owner_recovery_once_and_waits_for_target() {
 }
 
 #[allow(clippy::too_many_lines)]
-async fn assert_chunk_kv_split_plan(
+async fn planned_split(
     target_partitions_per_owner: u32,
     target_partition_bytes: u64,
 ) -> (Group0ControlPlane, SplitTransition) {
@@ -620,6 +623,7 @@ async fn assert_chunk_kv_split_plan(
             instance_id: 1,
             rpc_endpoint: "127.0.0.1:17001".into(),
             last_heartbeat_ms: u64::MAX,
+            ttl_ms: 15_000,
             extra: Some(ServiceExtra {
                 chunk_kv: Some(ChunkKvExtra {
                     process_epoch: 1,
@@ -681,7 +685,10 @@ async fn assert_chunk_kv_split_plan(
     assert_eq!(transition.split_key, b"m");
     assert_eq!(transition.phase, SplitPhase::Planned);
 
-    let mut prepared = transition;
+    (control, transition)
+}
+
+fn ready_split(mut prepared: SplitTransition) -> SplitTransition {
     let overlay = TailOverlayArtifact {
         source_partition_id: prepared.parent_id,
         source_epoch: prepared.parent_epoch,
@@ -699,7 +706,7 @@ async fn assert_chunk_kv_split_plan(
     prepared.phase = SplitPhase::ChildPrepared;
     prepared.readiness_proof = Some(crowdb_protocol::chunk_kv::SplitReadinessProof {
         cutover_seq: 11,
-        parent_next_epoch: prepared.parent_next_epoch,
+        parent_next_epoch: prepared.retained_writer_epoch(),
         retained_parent_artifact: prepared.retained_parent_artifact.clone(),
         retained_parent_tree_manifest: 1,
         retained_parent_root_manifest_generation: 1,
@@ -711,15 +718,25 @@ async fn assert_chunk_kv_split_plan(
         child_tail_overlay: overlay,
     });
     prepared.validate().unwrap();
-    control
-        .compare_and_put(
-            transitions[0].key.clone(),
-            Bytes::from(serde_json::to_vec(&prepared).unwrap()),
-            transitions[0].revision,
-        )
-        .await
-        .unwrap();
-    driver.tick(&control, &policy).await.unwrap();
+    prepared
+}
+
+async fn assert_chunk_kv_split_plan(
+    target_partitions_per_owner: u32,
+    target_partition_bytes: u64,
+) -> (Group0ControlPlane, SplitTransition) {
+    let (control, transition) = planned_split(target_partitions_per_owner, target_partition_bytes).await;
+    let prepared = ready_split(transition);
+    catalog_publication::replace_json(
+        &control,
+        ChunkKvSplitKey {
+            transition_id: prepared.transition_id,
+        }
+        .to_path(),
+        &prepared,
+    )
+    .await;
+    catalog_publication::tick(&control).await.unwrap();
 
     let published_head: ChunkKvRangeCatalogHead =
         get_json(&control, &ChunkKvRangeCatalogHeadKey.to_path()).await;
@@ -901,6 +918,7 @@ async fn put_chunk_kv_instance(control: &Group0ControlPlane, instance_id: u64, c
             instance_id,
             rpc_endpoint: format!("127.0.0.1:{}", 17_000 + instance_id),
             last_heartbeat_ms: u64::MAX,
+            ttl_ms: 15_000,
             extra: Some(ServiceExtra {
                 chunk_kv: Some(chunk_kv),
                 ..ServiceExtra::default()

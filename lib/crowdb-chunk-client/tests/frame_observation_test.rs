@@ -49,7 +49,51 @@ async fn shortest_complete_replica_prefix_is_selected_and_replayed_without_histo
 }
 
 #[tokio::test]
-async fn a_mid_scan_failure_and_a_corrupt_replica_never_force_a_shorter_prefix() {
+async fn ordinary_data_selects_the_longest_valid_mirror_and_checks_every_overlap() {
+    use crowdb_protocol::frame::{encode_frame, FrameScanMode, FrameType};
+    let id = crowdb_protocol::common::ChunkId {
+        high: 6 << 56,
+        low: 7,
+    };
+    let first = encode_frame(FrameType::S3Shared, id, b"prefix", 1).unwrap();
+    let tail = encode_frame(FrameType::S3Shared, id, b"tail", 1).unwrap();
+    let full = [first.as_slice(), tail.as_slice()].concat();
+    let capacity = full.len() + 1024;
+    let reader = |data: &[u8]| -> Arc<dyn FrameWindowReader> {
+        Arc::new(TestWindowReader::new(Test::backing(data, capacity)))
+    };
+    let mut failed = TestWindowReader::new(Test::backing(&full, capacity));
+    failed.fail_at = Some(0);
+    let config = crowdb_protocol::frame::FrameScanConfig {
+        chunk_id: id,
+        mode: FrameScanMode::Ordinary,
+        ..Test::config(capacity)
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let readers = vec![reader(&first), Arc::new(failed), reader(&full)];
+    let selected = select_frame_prefix(&readers, config, 4096, deadline)
+        .await
+        .unwrap();
+    assert_eq!(selected.selected_index(), 2);
+    assert_eq!(
+        selected.valid_ends(),
+        &[(0, first.len() as u64), (2, full.len() as u64)]
+    );
+    assert_eq!(selected.failures().len(), 1);
+
+    let different = encode_frame(FrameType::S3Shared, id, b"other!", 1).unwrap();
+    let readers = vec![reader(&[]), reader(&different), reader(&full)];
+    assert!(matches!(
+        select_frame_prefix(&readers, config, 4096, deadline).await,
+        Err(FrameObservationError::ConflictingPrefixes { .. })
+    ));
+}
+
+/// A replica that cannot be read is left out. One that reads but whose second
+/// append does not carry a matching checksum holds this chunk's data up to
+/// the first append only, and the shortest of the replicas that read decides.
+#[tokio::test]
+async fn a_replica_that_fails_to_read_is_left_out_and_one_that_ends_early_decides_the_prefix() {
     let first = Test::group(0, &vec![0x41; 1024]);
     let second = Test::group(first.len(), &vec![0x42; 100_000]);
     let prefix = [first.as_slice(), second.as_slice()].concat();
@@ -58,7 +102,7 @@ async fn a_mid_scan_failure_and_a_corrupt_replica_never_force_a_shorter_prefix()
     let mut failed = TestWindowReader::new(Test::backing(&prefix, capacity));
     failed.fail_at = Some(8192);
     let mut corrupt = prefix.clone();
-    corrupt[first.len() + 27] ^= 1;
+    corrupt[first.len() + crowdb_protocol::frame::FRAME_EXTENDED_HEADER_BYTES] ^= 1;
     let readers: Vec<Arc<dyn FrameWindowReader>> = vec![
         good,
         Arc::new(failed),
@@ -72,11 +116,15 @@ async fn a_mid_scan_failure_and_a_corrupt_replica_never_force_a_shorter_prefix()
     )
     .await
     .unwrap();
-    assert_eq!(selected.selected_index(), 0);
-    assert_eq!(selected.healthy_replicas(), 1);
-    assert_eq!(selected.failures().len(), 2);
-    assert_eq!(selected.observation().summary().physical_end, prefix.len() as u64);
-    assert_eq!(selected.observation().summary().logical_end, 101_024);
+    assert_eq!(selected.selected_index(), 2);
+    assert_eq!(selected.healthy_replicas(), 2);
+    assert_eq!(selected.failures().len(), 1);
+    assert_eq!(selected.observation().summary().physical_end, first.len() as u64);
+    assert_eq!(selected.observation().summary().logical_end, 1024);
+    assert_eq!(
+        selected.observation().summary().stop,
+        crowdb_protocol::frame::FrameScanStop::NotOfChunk
+    );
 }
 
 #[tokio::test]

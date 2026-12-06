@@ -4,10 +4,9 @@
 import { useEffect, useState } from 'react';
 import { nodeDeploymentStatus, type NodeDeploymentStatus } from '../api';
 
-export function useNodeAuthority(enabled: boolean) {
+export function useNodeAuthority() {
   const [status, setStatus] = useState<NodeDeploymentStatus>();
   useEffect(() => {
-    if (!enabled) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     const refresh = async () => {
@@ -22,6 +21,6 @@ export function useNodeAuthority(enabled: boolean) {
     };
     void refresh();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [enabled]);
+  }, []);
   return status;
 }

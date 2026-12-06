@@ -6,6 +6,7 @@
 import { test, expect } from "../fixtures/realBackend";
 import { step } from "../fixtures/stepTimer";
 import { consoleProxy } from "../fixtures/consoleProxy";
+import { fixtureNode } from "../fixtures/localSetup";
 
 test.describe("shell · embedding", () => {
   test('shows an alert when backend API requests fail', async ({ page, baseURL }) => {
@@ -19,6 +20,8 @@ test.describe("shell · embedding", () => {
   });
 
   test('domain toggle switches between seven domains and shared Cluster views', async ({ page }) => {
+    const probes: string[] = [];
+    page.on('request', request => { if (request.url().includes('/api/chunk-hash-slots')) probes.push(request.url()); });
     await step('shell: goto', () => page.goto('/'));
 
     await expect(page).toHaveTitle('CrowDB Console');
@@ -61,6 +64,14 @@ test.describe("shell · embedding", () => {
     // Switch to Chunk.
     await page.getByTestId('domain-chunk').click();
     await expect(page.getByTestId('domain-chunk')).toHaveAttribute('aria-pressed', 'true');
+    // Group 0 owns no chunk hash slot: a cluster that has only Group 0 shows no ownership and asks for none.
+    const chunkTree = page.getByRole('navigation', { name: 'Chunk hierarchy' });
+    for (const label of [`N-${fixtureNode}`, `PKV-${fixtureNode}`, 'S-0']) {
+      await chunkTree.getByRole('treeitem').filter({ has: page.getByRole('button', { name: label, exact: true }) }).getByRole('button', { name: 'Expand', exact: true }).click();
+    }
+    await expect(chunkTree.getByRole('button', { name: 'G-0', exact: true })).toBeVisible();
+    await expect(page.getByRole('region', { name: 'Chunk ownership', exact: true })).toHaveCount(0);
+    expect(probes).toEqual([]);
 
     // Switch back to Cluster.
     await page.getByTestId('domain-cluster').click();
@@ -68,19 +79,13 @@ test.describe("shell · embedding", () => {
     await expect(page.getByTestId('cluster-topology')).toHaveCount(0);
     await expect(page.getByTestId('domain-capacity')).toHaveCount(0);
   });
-  test('embedding honors apiPrefix, readonly, and module opt-out', async ({ page, baseURL, request }) => {
+  test('embedding honors apiPrefix and module opt-out', async ({ page, baseURL, request }) => {
     const post = async (path: string, data: Record<string, unknown>, status = 201) => {
       const response = await request.post(path, { data, timeout: 20_000 });
       expect(response.status(), await response.text()).toBe(status);
     };
-    await step('shell: seed rack/node', async () => {
-      await post('/api/racks', { id: 23, name: 'rack-23' });
-      await post('/api/nodes', { id: 23, rack_id: 23, host: '127.0.0.1', ssh_user: '' });
-    });
-    await step('shell: deploy server', () => post('/api/nodes/23/server/deploy', { rest_port: 7000, rpc_port: 7001 }));
-    await step('shell: initialize authority', () => post('/api/cluster/init', { nodes: [23] }));
-    await step('shell: create store', () => post('/api/stores', { store_id: 233, nodes: [23] }));
-    await step('shell: add group', () => post('/api/stores/233/groups', { group_id: 2330, replica_id: 23300, nodes: [23] }));
+    await step('shell: create store', () => post('/api/stores', { store_id: 233, nodes: [fixtureNode] }));
+    await step('shell: add group', () => post('/api/stores/233/groups', { group_id: 2330, replica_id: 23300, nodes: [fixtureNode] }));
 
     const proxy = await consoleProxy(baseURL!);
     const seen: string[] = [];
@@ -92,7 +97,7 @@ test.describe("shell · embedding", () => {
       const apiPrefix = encodeURIComponent('/proxy/api');
       await Promise.all([
         page.waitForRequest('**/proxy/api/**', { timeout: 3_000 }),
-        step('shell: goto embed', () => page.goto(`${proxy.url}/?domain=KV&readonly=1&disableModules=${encodeURIComponent('kv')}&apiPrefix=${apiPrefix}`)),
+        step('shell: goto embed', () => page.goto(`${proxy.url}/?domain=KV&disableModules=${encodeURIComponent('kv')}&apiPrefix=${apiPrefix}`)),
       ]);
 
       // apiPrefix: the SPA re-roots every data-plane call under /proxy/api.
@@ -102,14 +107,10 @@ test.describe("shell · embedding", () => {
       // Data still loads through the actual reverse proxy.
       await expect(aside.getByText('S-233', { exact: true })).toBeVisible({ timeout: 3_000 });
 
-      // readonly: no Add control in the sidebar.
-      await expect(aside.getByRole('button', { name: 'Add Store' })).toHaveCount(0);
-
       // modules: selecting the group exposes Details/Activity but no KV tab.
       await page.getByTestId('domain-cluster').click();
-      await expect(page.getByRole('button', { name: 'Open candidates', exact: true })).toHaveCount(0);
-      const node = page.getByRole('treeitem').filter({ hasText: 'N-23' });
-      await node.getByRole('button', { name: 'N-23', exact: true }).click();
+      const node = page.getByRole('treeitem').filter({ hasText: `N-${fixtureNode}` });
+      await node.getByRole('button', { name: `N-${fixtureNode}`, exact: true }).click();
       const inspector = page.getByRole('complementary', { name: 'Entity inspector', exact: true });
       await expect(inspector.getByRole('tab', { name: 'Details', exact: true })).toBeVisible();
       await expect(inspector.getByRole('tab', { name: 'KV', exact: true })).toHaveCount(0);
@@ -121,7 +122,6 @@ test.describe("shell · embedding", () => {
       await expect(page.getByRole('button', { name: 'Put', exact: true })).toHaveCount(0);
     } finally {
       await proxy.close();
-      await step('shell: stop server', () => post('/api/nodes/23/server/stop', {}, 200));
     }
   });
 

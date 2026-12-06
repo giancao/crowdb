@@ -4,6 +4,51 @@
 //! Read-only deployment evidence and cgroup v2 resource accounting.
 mod memory;
 mod native;
+
+/// Check what a server was started with against the benchmark's
+/// expectations: the proposal window and coalescing bound, mem-block KV and
+/// WAL backends, and the management port of `endpoint`. All of them are keys
+/// of the server's configuration file.
+fn expect_server_settings(
+    args: &PaxosKvArgs,
+    config: &std::path::Path,
+    endpoint: &reqwest::Url,
+) -> Result<(), String> {
+    let text = std::fs::read_to_string(config).map_err(|e| format!("{}: {e}", config.display()))?;
+    let table: toml::Table = toml::from_str(&text).map_err(|e| format!("{}: {e}", config.display()))?;
+    for (expected, key) in [
+        (args.expect_window, "max_inflight_proposals"),
+        (args.expect_coalesce, "coalesce_max_keys"),
+    ] {
+        if let Some(expected) = expected {
+            let configured = table
+                .get("paxos")
+                .and_then(|paxos| paxos.get(key))
+                .and_then(toml::Value::as_integer);
+            if configured != i64::try_from(expected).ok() {
+                return Err(format!(
+                    "server paxos.{key} is {configured:?}, expected {expected}"
+                ));
+            }
+        }
+    }
+    let node = table.get("node");
+    for key in ["kv_backend", "wal_backend"] {
+        if node.and_then(|node| node.get(key)).and_then(toml::Value::as_str) != Some("mem-block") {
+            return Err("benchmark requires explicit mem-block KV and WAL backends".into());
+        }
+    }
+    let port = node
+        .and_then(|node| node.get("management_port"))
+        .and_then(toml::Value::as_integer);
+    if port != endpoint.port_or_known_default().map(i64::from) {
+        return Err(format!(
+            "{}: endpoint port does not match node.management_port",
+            config.display()
+        ));
+    }
+    Ok(())
+}
 use super::args::PaxosKvArgs;
 use serde_json::{json, Value};
 use std::{
@@ -126,20 +171,15 @@ pub(super) async fn inspect(args: &PaxosKvArgs) -> Result<Vec<ServerProcess>, St
             .as_array()
             .ok_or("container has no command")?;
         let flag = |name: &str| cmd.windows(2).find(|v| v[0] == name).and_then(|v| v[1].as_str());
-        if flag("--kv-backend") != Some("mem-block") || flag("--wal-backend") != Some("mem-block") {
-            return Err("benchmark requires explicit mem-block KV and WAL backends".into());
-        }
-        for (expected, name) in [
-            (args.expect_window, "--max-inflight"),
-            (args.expect_coalesce, "--coalesce-max-keys"),
-        ] {
-            if let Some(expected) = expected {
-                if flag(name).and_then(|s| s.parse::<u64>().ok()) != Some(expected) {
-                    return Err(format!("container {name} does not match expected {expected}"));
-                }
-            }
-        }
+        let config = flag("--config").ok_or("container command names no configuration file")?;
+        let source = node["Mounts"]
+            .as_array()
+            .and_then(|mounts| mounts.iter().find(|mount| mount["Destination"] == config))
+            .and_then(|mount| mount["Source"].as_str())
+            .ok_or("the container's configuration file is not a host mount")?;
         let origin = reqwest::Url::parse(endpoint).map_err(|e| e.to_string())?;
+        expect_server_settings(args, std::path::Path::new(source), &origin)
+            .map_err(|error| format!("{name}: {error}"))?;
         let host = origin.host_str().ok_or("management endpoint has no host")?;
         // A RoCE local-loop endpoint uses the address assigned to the local
         // adapter. Validate that address by binding it without sending traffic.
@@ -150,11 +190,6 @@ pub(super) async fn inspect(args: &PaxosKvArgs) -> Result<Vec<ServerProcess>, St
                 .is_ok_and(|ip| !ip.is_unspecified() && UdpSocket::bind((ip, 0)).is_ok());
         if !local {
             return Err("host-network benchmark endpoints must use a local address".into());
-        }
-        if flag("--management-port").and_then(|v| v.parse::<u16>().ok()) != origin.port_or_known_default() {
-            return Err(format!(
-                "{name}: endpoint port does not match the container command"
-            ));
         }
         let pid = node["State"]["Pid"].as_u64().ok_or("missing container PID")?;
         let groups = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).map_err(|e| e.to_string())?;

@@ -2,6 +2,7 @@
 // Licensed under the Apache License, Version 2.0.
 #include "btree/tree_core.h"
 #include "btree/tree_core_access.h"
+#include "crowdb-tree/maptable/compressor.h"
 #include "local_checkpoint_test_support.h"
 #include "snapshot/checkpoint_operation.h"
 #include "snapshot/operation_wait.h"
@@ -13,7 +14,7 @@ namespace
 struct TestPublicCheckpoint
 {
     std::shared_ptr<TreeRuntime>    runtime;
-    std::shared_ptr<MemPageStore>   device = std::make_shared<MemPageStore>(4096);
+    std::shared_ptr<PageMemStore>   device = std::make_shared<PageMemStore>(4096);
     test_write::TestCheckpointStore store;
     Config                          config;
     std::unique_ptr<Crowdbtree>     tree;
@@ -106,7 +107,8 @@ TEST(TreeCoreCheckpoint, ActualWritebackCheckpointReuseAndColdReadKeepSeparateCa
     const auto written  = writeback->result().written_frames;
     auto       pressure = work->counters.snapshot()[static_cast<size_t>(TreeWorkCause::CachePressure)];
     EXPECT_EQ(pressure[static_cast<size_t>(TreeWorkCounter::WriteOperations)], written);
-    EXPECT_EQ(pressure[static_cast<size_t>(TreeWorkCounter::EncodedFrameBytes)], written * test.config.frame_bytes);
+    EXPECT_EQ(pressure[static_cast<size_t>(TreeWorkCounter::EncodedFrameBytes)],
+              written * (test.config.frame_bytes - kDurablePageOverhead));
     EXPECT_EQ(test.tree->durable_coverage(), 0U);
     writeback.reset();
     test.read(value, 1);
@@ -117,7 +119,7 @@ TEST(TreeCoreCheckpoint, ActualWritebackCheckpointReuseAndColdReadKeepSeparateCa
     ASSERT_TRUE(status.ok()) << status.to_string();
     const auto checkpoint = work->counters.snapshot()[static_cast<size_t>(TreeWorkCause::Checkpoint)];
     EXPECT_EQ(checkpoint[static_cast<size_t>(TreeWorkCounter::ReusedFrames)], written);
-    EXPECT_GT(checkpoint[static_cast<size_t>(TreeWorkCounter::ReusedBackingBytes)], 0U);
+    EXPECT_GT(checkpoint[static_cast<size_t>(TreeWorkCounter::ReusedPageBlockBytes)], 0U);
     EXPECT_GT(checkpoint[static_cast<size_t>(TreeWorkCounter::WriteBytes)], 0U);
     EXPECT_EQ(checkpoint[static_cast<size_t>(TreeWorkCounter::EncodedFrameBytes)], 0U);
     EXPECT_EQ(work->counters.snapshot()[static_cast<size_t>(TreeWorkCause::CachePressure)]

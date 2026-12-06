@@ -175,10 +175,40 @@ export interface GroupView {
   group_id: GroupId;
   leader?: ReplicaId;
   replicas: ReplicaView[];
+  voting_replica_ids?: ReplicaId[];
   state: GroupHealth;
   read_state?: ReadState;
   membership_epoch?: number;
   membership_state?: 'installing' | 'ready';
+  /** The membership change of the group that is in progress, or the last one that ended. */
+  change?: GroupChange;
+}
+
+export type GroupChangeStep = 'preparing' | 'removing' | 'joining' | 'catching_up' | 'promoting' | 'done' | 'failed';
+
+/** `submitted` and `running` are being carried out, `stopped` waits to be tried again, the others ended. */
+export type GroupChangeState = 'submitted' | 'running' | 'stopped' | 'succeeded' | 'failed' | 'cancelled';
+
+/**
+ * The membership operation Group 0 records for the group, the same for
+ * every console. Group 0 records none for itself: its change is the one
+ * the console runs, and has no `id`.
+ */
+export interface GroupChange {
+  id?: number;
+  state: GroupChangeState;
+  kind: 'add_replica' | 'replace_replica' | 'remove_replica';
+  /** The replica the change adds or, for a removal, removes. Absent until the id of a replica that is added is taken. */
+  replica_id?: ReplicaId;
+  node_id: NodeId;
+  replaced_replica_id?: ReplicaId;
+  step: GroupChangeStep;
+  /** What the step waits for, with the values last read. */
+  waiting?: string;
+  /** Why the change failed or stopped. */
+  error?: string;
+  started_unix_ms: number;
+  finished_unix_ms?: number;
 }
 
 export interface ReplicaView {
@@ -191,6 +221,16 @@ export interface ReplicaView {
   engine_healthy: boolean;
   crowtree_stats?: CrowdbTreeStats;
   election?: ElectionState;
+  /** Present when `state` is `damaged`: what the node found wrong with the journal. */
+  damage?: ReplicaDamage;
+  /** For a replica that is `catching_up`: the slot it has applied and the slot the leader has. */
+  applied?: number;
+  catch_up_target?: number;
+}
+
+export interface ReplicaDamage {
+  reason: string;
+  detected_unix_ms: number;
 }
 
 // Common Enums
@@ -205,7 +245,11 @@ export enum ReplicaState {
   Initializing = 'initializing',
   Running = 'running',
   Draining = 'draining',
-  Failed = 'failed'
+  Failed = 'failed',
+  /** The node found the replica's journal damaged and does not run it. */
+  Damaged = 'damaged',
+  /** The replica is joining the group: it does not vote yet. */
+  CatchingUp = 'catching_up'
 }
 
 export enum GroupHealth {

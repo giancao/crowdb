@@ -29,11 +29,29 @@ pub struct TestFinalization {
     pub task: ChunkTaskValue,
     diskio: Vec<TestDiskio>,
     _diskdb: DiskdbServer,
-    _cluster: KvCluster,
+    cluster: KvCluster,
 }
 
 impl TestFinalization {
     pub async fn start(chunk_type: ChunkType) -> Self {
+        Self::start_with_strips(chunk_type, 1).await
+    }
+
+    pub async fn start_with_strips(chunk_type: ChunkType, strip_count: u32) -> Self {
+        Self::start_configured(chunk_type, strip_count, None).await
+    }
+
+    /// One strip, with a lifecycle handler that waits `window` for the writes
+    /// of a writer that lost its authority.
+    pub async fn start_with_stale_write_window(chunk_type: ChunkType, window: std::time::Duration) -> Self {
+        Self::start_configured(chunk_type, 1, Some(window)).await
+    }
+
+    async fn start_configured(
+        chunk_type: ChunkType,
+        strip_count: u32,
+        window: Option<std::time::Duration>,
+    ) -> Self {
         let cluster = KvCluster::start_pinned().await;
         let hardware = cluster.make_hardware_client();
         seed_hardware(&hardware).await;
@@ -44,14 +62,20 @@ impl TestFinalization {
             diskio
                 .push(TestDiskio::start(&service, 9000 + index, 100 + index, 10 + index, 1000 + index).await);
         }
-        let harness = ChunkdbHarness::start(&cluster).await;
+        let harness = match window {
+            Some(window) => {
+                ChunkdbHarness::start_with_reuse_delays(&cluster, std::time::Duration::from_secs(30), window)
+                    .await
+            }
+            None => ChunkdbHarness::start(&cluster).await,
+        };
         let io = Arc::new(ConversionDiskIo::connect(&service, &hardware).await.unwrap());
         let chunk = harness
             .handler
             .allocate_chunk_owned(
                 None,
                 1024,
-                1,
+                strip_count,
                 StripType::Mirror,
                 0,
                 0,
@@ -64,6 +88,7 @@ impl TestFinalization {
                 } else {
                     Vec::new()
                 },
+                chunk_type.bitmap_unit_bytes(),
             )
             .await
             .unwrap();
@@ -86,8 +111,23 @@ impl TestFinalization {
             task,
             diskio,
             _diskdb: diskdb,
-            _cluster: cluster,
+            cluster,
         }
+    }
+
+    /// Replaces the lifecycle handler with a fresh one over the same stores,
+    /// which is what a restarted `ChunkDB` has.
+    pub async fn restart(&mut self) {
+        self.harness = ChunkdbHarness::start(&self.cluster).await;
+    }
+
+    /// A task store over the same KV groups as the lifecycle handler.
+    pub fn tasks(&self) -> Arc<TaskStore> {
+        let bindings = BindingCache::new();
+        bindings
+            .replace(default_binding_table(STORE_ID, DATA_GROUP_ID))
+            .unwrap();
+        Arc::new(TaskStore::new(self.cluster.make_crowdb_client(), bindings))
     }
 
     pub fn reject_drains(&self, reject: bool) {
@@ -117,7 +157,12 @@ impl TestFinalization {
     }
 
     pub async fn write(&self, replica: usize, bytes: Vec<u8>) {
-        let strip = &self.chunk.strips[0];
+        self.write_strip(0, replica, bytes).await;
+    }
+
+    /// Writes `bytes` at the start of one replica of the given strip.
+    pub async fn write_strip(&self, strip: usize, replica: usize, bytes: Vec<u8>) {
+        let strip = &self.chunk.strips[strip];
         let Some(Strip::MirrorStrip(mirror)) = &strip.strip else {
             panic!("expected mirrors")
         };
@@ -149,6 +194,10 @@ impl TestFinalization {
 
     pub async fn run(&self) -> TaskOutcome {
         FinalizeChunkTaskHandler::new(Arc::clone(&self.harness.handler), Arc::clone(&self.io))
+            .with_repair(Arc::new(crowdb_chunkdb::repair::RepairCoordinator::new(
+                Arc::clone(&self.harness.handler),
+                self.tasks(),
+            )))
             .execute(&self.task)
             .await
     }

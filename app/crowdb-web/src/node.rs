@@ -37,10 +37,7 @@ pub(crate) struct NodeCandidates {
 }
 
 pub(crate) async fn candidates(State(state): State<AppState>) -> Result<Json<NodeCandidates>, StatusCode> {
-    let base = state
-        .node_monitor_url
-        .as_deref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let base = &*state.node_monitor_url;
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(3))

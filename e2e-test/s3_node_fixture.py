@@ -7,6 +7,7 @@ import json
 import socket
 
 from allocation import node_data, start_node
+from diskio_config import WRITE_REQUEST_AGE_MS, diskio_arguments
 from fixture import Cluster, HTTP, wait
 from timeout_budget import scaled_timeout
 
@@ -71,7 +72,10 @@ rpc_listen_addr = "{address}:7102"
 instance_id = "{10001 + logical}"
 kv_server_mgmt_seeds = {json.dumps(self.origins)}
 [heartbeat]
-interval_secs = 1
+interval_secs = 2
+ttl_secs = 10
+ownership_suspect_after_secs = 10
+ownership_dead_after_secs = 15
 '''
         self.launch_service(index, ("server", "diskdb", "--config", "/opt/crowdb/etc/e2e-service.toml",
                                    "--log-dir", "/opt/crowdb/data/log/diskdb", "--log"), config,
@@ -82,8 +86,7 @@ interval_secs = 1
     def chunkdb(self, logical):
         index = logical + 6
         address = str(ipaddress.ip_address(self.addresses[0]) + index)
-        config = f'''service_ownership = "dynamic"
-[deployment]
+        config = f'''[deployment]
 mode = "production"
 [server]
 rpc_workers = 2
@@ -92,14 +95,15 @@ rpc_listen_addr = "{address}:7302"
 instance_id = "{20000 + logical}"
 kv_server_mgmt_seeds = {json.dumps(self.origins)}
 keepalive_interval_secs = 1
-[topology]
-refresh_interval_secs = 1
-[range_guard]
-allow_all_when_empty = false
+keepalive_ttl_secs = 10
+ownership_suspect_after_secs = 10
+ownership_dead_after_secs = 15
 [placement]
 mode = "protected"
 allow_unsafe_ec = false
 allow_degraded_failure_domains = false
+[lifecycle]
+max_write_request_age_ms = {WRITE_REQUEST_AGE_MS}
 '''
         self.launch_service(index, ("server", "chunkdb", "--config", "/opt/crowdb/etc/e2e-service.toml",
                                    "--log-dir", "/opt/crowdb/data/log/chunkdb", "--log"), config,
@@ -116,13 +120,12 @@ allow_degraded_failure_domains = false
         with path.open("wb") as output:
             output.truncate(capacity)
         path.chmod(0o666)
-        self.launch_service(index, (
-            "server", "diskio", "--port", "7200", "--bind", address, "--no-o-direct",
-            "--disk", f"{logical + 1:x}:/opt/crowdb/data/disk.dat:{capacity}",
-            "--kv-seeds", ",".join(self.origins), "--instance-id", str(11001 + logical),
-            "--rack-id", str(logical + 1), "--node-id", str(logical + 1),
-            "--dg-id", str(logical + 1), "--sync-interval-ms", "200", "--auto-discover-disks",
-            "--log-dir", "/opt/crowdb/data/log/diskio"), preserve_network=True, data=data)
+        self.launch_service(index, diskio_arguments(
+            data, address, o_direct=False, disks=((f"{logical + 1:x}", "/opt/crowdb/data/disk.dat", capacity),),
+            log=True, group0={"kv_seeds": list(self.origins), "instance_id": 11001 + logical,
+                              "rack_id": logical + 1, "node_id": logical + 1, "disk_group_id": logical + 1,
+                              "sync_interval_ms": 200, "registration_ttl_ms": 10000,
+                              "auto_discover_disks": True}), preserve_network=True, data=data)
         wait(lambda: socket.create_connection((address, 7200), timeout=1).close() or True,
              bool, "three-node DiskIO endpoint", seconds=scaled_timeout(90))
 
@@ -136,6 +139,7 @@ http_advertise_addr = "{address}:7401"
 group0_mgmt_seeds = {json.dumps(self.origins)}
 catalog_refresh_interval_ms = 200
 rpc_workers = 1
+max_write_request_age_ms = {WRITE_REQUEST_AGE_MS}
 [balance]
 enabled = false
 target_partitions_per_owner = 1

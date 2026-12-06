@@ -71,6 +71,23 @@ Status append_range(const PageState &source, const PageKeyRange &range, const Pa
 }
 } // namespace
 
+Status clip_leaf_prefix(const std::shared_ptr<const PageState> &source, Slice end, const PageMaintenanceLimits &limits,
+                        PageVersion version, std::shared_ptr<const PageState> *out)
+{
+    if (!source || out == nullptr || !source->range.contains(end)) {
+        return Status::invalid_argument("prefix boundary is outside the leaf");
+    }
+    auto page   = detail::reserved_shared<PageState>(limits.metadata, limits.metadata);
+    page->range = source->range;
+    page->range.upper.emplace(end, limits.metadata);
+    set_version(page.get(), version);
+    auto status = append_range(*source, page->range, limits, page.get());
+    if (status.ok()) {
+        *out = std::move(page);
+    }
+    return status;
+}
+
 LeafSplitResult split_leaf_ranges(const LeafLayoutPlan &layout, std::span<const SplitTarget> targets,
                                   const PageMaintenanceLimits &limits)
 {
@@ -108,7 +125,6 @@ LeafSplitResult split_leaf_ranges(const LeafLayoutPlan &layout, std::span<const 
         auto page         = detail::reserved_shared<PageState>(limits.metadata, limits.metadata);
         page->range.lower = i == 0 ? layout.source->range.lower : std::optional(layout.separators[i - 1]);
         page->range.upper = i + 1 == targets.size() ? layout.source->range.upper : std::optional(layout.separators[i]);
-        page->right_sibling = i + 1 == targets.size() ? layout.source->right_sibling : targets[i + 1].page_id;
         set_version(page.get(), targets[i].version);
         result.status = append_range(*layout.source, page->range, limits, page.get());
         if (!result.status.ok()) {
@@ -128,8 +144,7 @@ PageMaintenanceResult plan_leaf_merge(const LeafMergeInput &input, const PageMai
     if (input.left == nullptr || input.right == nullptr || input.left_page_id == input.right_page_id ||
         input.left_page_id == kInvalidPageId || input.right_page_id == kInvalidPageId ||
         input.left_parent == kInvalidPageId || input.left_parent != input.right_parent ||
-        input.left->right_sibling != input.right_page_id || !input.left->range.upper.has_value() ||
-        input.left->range.upper != input.right->range.lower ||
+        !input.left->range.upper.has_value() || input.left->range.upper != input.right->range.lower ||
         version.route_generation <= std::max(input.left->route_generation, input.right->route_generation) ||
         limits.merge_target_bytes >= limits.target_page_bytes) {
         result.status = Status::invalid_argument("merge requires adjacent leaves of one parent and hysteresis");
@@ -151,10 +166,7 @@ PageMaintenanceResult plan_leaf_merge(const LeafMergeInput &input, const PageMai
     if (result.readiness == MaintenanceReadiness::kNeedsBase) {
         return result;
     }
-    constexpr size_t overhead = kFrameHeaderSize + kFrameTrailerSize;
-    if (std::min(left.total_primary_bytes, right.total_primary_bytes) >= limits.merge_trigger_bytes ||
-        left.total_primary_bytes > limits.merge_target_bytes ||
-        right.total_primary_bytes - overhead > limits.merge_target_bytes - left.total_primary_bytes) {
+    if (!leaf_merge_fits(left.total_primary_bytes, right.total_primary_bytes, limits)) {
         return result;
     }
     auto joined = join_leaf_ranges(input, limits, version);
@@ -170,16 +182,14 @@ PageMaintenanceResult join_leaf_ranges(const LeafMergeInput &input, const PageMa
     PageMaintenanceResult result(limits.metadata);
     if (!input.left || !input.right || input.left_page_id == input.right_page_id ||
         input.left_page_id == kInvalidPageId || input.right_page_id == kInvalidPageId ||
-        input.left_parent == kInvalidPageId || input.left_parent != input.right_parent ||
-        input.left->right_sibling != input.right_page_id || !input.left->range.upper ||
+        input.left_parent == kInvalidPageId || input.left_parent != input.right_parent || !input.left->range.upper ||
         input.left->range.upper != input.right->range.lower ||
         version.route_generation <= std::max(input.left->route_generation, input.right->route_generation)) {
         result.status = Status::invalid_argument("range join requires adjacent leaves of one parent and a new version");
         return result;
     }
-    auto joined           = detail::reserved_shared<PageState>(limits.metadata, limits.metadata);
-    joined->range         = {.lower = input.left->range.lower, .upper = input.right->range.upper};
-    joined->right_sibling = input.right->right_sibling;
+    auto joined   = detail::reserved_shared<PageState>(limits.metadata, limits.metadata);
+    joined->range = {.lower = input.left->range.lower, .upper = input.right->range.upper};
     set_version(joined.get(), version);
     for (const auto &source : {input.left, input.right}) {
         result.status = append_range(*source, source->range, limits, joined.get());
