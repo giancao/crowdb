@@ -33,7 +33,7 @@ pub const REPAIR_STRIP_TASK_VERSION: u16 = 1;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RepairStripTaskV1 {
     pub chunk_id: ChunkId,
-    pub strip_sequence: u32,
+    pub strip_sequence: u16,
     pub failed_segments: Vec<Segment>,
     #[serde(default)]
     pub targets: Vec<RepairTargetCheckpoint>,
@@ -644,7 +644,7 @@ fn segment_identity(segment: &Segment) -> (u64, u64, u32, u64, u64) {
     )
 }
 
-pub(crate) fn repair_task_id(strip_sequence: u32, segments: &[Segment]) -> ChunkId {
+pub(crate) fn repair_task_id(strip_sequence: u16, segments: &[Segment]) -> ChunkId {
     let mut high = 0x1110_0000_0000_0002 ^ u64::from(strip_sequence);
     let mut low = 0xcbf2_9ce4_8422_2325_u64;
     for segment in segments {
@@ -662,7 +662,7 @@ fn repair_operation_id(chunk_id: ChunkId, task_id: ChunkId) -> ChunkId {
     }
 }
 
-fn failure_operation_id(operation_id: ChunkId, strip_sequence: u32) -> ChunkId {
+fn failure_operation_id(operation_id: ChunkId, strip_sequence: u16) -> ChunkId {
     ChunkId {
         high: operation_id.high ^ 0xfa11_ed00_0000_0002,
         low: operation_id.low ^ u64::from(strip_sequence),

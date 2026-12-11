@@ -137,7 +137,7 @@ struct RpcChunkTransport::Impl : std::enable_shared_from_this<Impl>
         uint64_t             chunk_offset = 0;
         uint64_t             capacity     = 0;
         uint32_t             unit_kb      = 0;
-        uint32_t             sequence     = 0;
+        uint16_t             sequence     = 0;
         std::vector<Segment> mirrors;
     };
 
@@ -299,7 +299,7 @@ struct RpcChunkTransport::Impl : std::enable_shared_from_this<Impl>
         parsed.modify_ts   = chunk->modify_ts();
         if (chunk->strips() == nullptr || chunk->strips()->empty()) {
             const bool retired = chunk->state() == crowdb::chunkdb::proto::FBChunkState_Active &&
-                                 chunk->closed_strip_sequence() != UINT32_MAX && parsed.layout.logical_capacity != 0 &&
+                                 chunk->closed_strip_sequence() != UINT16_MAX && parsed.layout.logical_capacity != 0 &&
                                  parsed.layout.acknowledged_bytes == parsed.layout.logical_capacity;
             if (!retired && (!parsed.layout.sealed || parsed.layout.logical_capacity != 0 ||
                              parsed.layout.acknowledged_bytes != 0)) {

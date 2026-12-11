@@ -214,7 +214,7 @@ impl ChunkdbRpcTransport {
                 writer_epoch: req.writer_epoch,
                 expected_modify_ts: req.expected_modify_ts,
                 acknowledged_cursor: req.acknowledged_cursor,
-                closed_strip_sequence: req.closed_strip_sequence.unwrap_or(u32::MAX),
+                closed_strip_sequence: req.closed_strip_sequence.unwrap_or(u16::MAX),
                 writer_lease_ms: req.writer_lease_ms,
             },
         );
@@ -420,7 +420,7 @@ impl ChunkdbRpcTransport {
                 strip_sequence: req.strip_sequence,
                 action,
                 acknowledged_cursor: req.acknowledged_cursor,
-                closed_strip_sequence: req.closed_strip_sequence.unwrap_or(u32::MAX),
+                closed_strip_sequence: req.closed_strip_sequence.unwrap_or(u16::MAX),
                 lease_ms: req.lease_ms,
             },
         );
@@ -1132,7 +1132,7 @@ fn parse_fb_chunk(fb: &crowdb_protocol::chunkdb_fb::FBChunk<'_>) -> Result<Chunk
         chunk_type: chunk_type as i32,
         writer_epoch: fb.writer_epoch(),
         acknowledged_cursor: fb.acknowledged_cursor(),
-        closed_strip_sequence: (fb.closed_strip_sequence() != u32::MAX).then(|| fb.closed_strip_sequence()),
+        closed_strip_sequence: (fb.closed_strip_sequence() != u16::MAX).then(|| fb.closed_strip_sequence()),
         writer_lease_deadline_ms: fb.writer_lease_deadline_ms(),
         next_strip_sequence: fb.next_strip_sequence(),
         cleanup_intents,

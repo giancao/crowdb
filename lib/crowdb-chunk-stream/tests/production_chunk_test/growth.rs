@@ -4,36 +4,6 @@
 use super::*;
 
 #[tokio::test]
-async fn growth_respects_bounded_initialization_admission() {
-    use super::initialization_window::TestInitializationWindow;
-
-    let allocator = Arc::new(Allocator::new());
-    let disks = Arc::new(Disks::default());
-    let window = Arc::new(TestInitializationWindow::new(disks.clone(), 4));
-    let store =
-        ProductionStreamChunkStore::new(allocator, window.clone(), 30_000, ChunkReadPolicy::default())
-            .unwrap();
-    let name = StreamName { high: 197, low: 199 };
-    let active = store
-        .allocate_mirrored(name, 9, crowdb_chunk_stream::StreamPurpose::Stream)
-        .await
-        .unwrap();
-    let grown = store
-        .grow_mirrored(name, 9, active.chunk_id, 8 * 1024 * 1024)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(grown.capacity, 8 * 1024 * 1024);
-    assert_eq!(window.rejected(), 0);
-    assert_eq!(disks.fsyncs.load(Ordering::Acquire), 14);
-    let media = disks.bytes.lock().unwrap();
-    assert_eq!(media.len(), 14);
-    assert!(media
-        .values()
-        .all(|bytes| bytes.len() == 1024 * 1024 && bytes.iter().all(|byte| *byte == 0)));
-}
-
-#[tokio::test]
 async fn a_small_waiting_append_uses_a_smaller_growth_window() {
     let allocator = Arc::new(Allocator::new());
     let disks = Arc::new(Disks::default());
@@ -80,7 +50,7 @@ async fn a_small_waiting_append_uses_a_smaller_growth_window() {
         .unwrap();
     assert_eq!(grown.capacity, 2 * 1024 * 1024);
     assert_eq!(grown.acknowledged_cursor, end);
-    assert_eq!(disks.fsyncs.load(Ordering::Acquire), 4);
+    assert_eq!(disks.fsyncs.load(Ordering::Acquire), 2);
     let grown = store
         .grow_mirrored(name, 9, active.chunk_id, end + 3 * 1024 * 1024)
         .await
@@ -88,11 +58,11 @@ async fn a_small_waiting_append_uses_a_smaller_growth_window() {
         .unwrap();
     assert_eq!(grown.capacity, 4 * 1024 * 1024);
     assert_eq!(grown.acknowledged_cursor, end);
-    assert_eq!(disks.fsyncs.load(Ordering::Acquire), 8);
+    assert_eq!(disks.fsyncs.load(Ordering::Acquire), 2);
 }
 
 #[tokio::test]
-async fn growth_honors_requested_capacity_and_initializes_every_replica_within_the_hard_limit() {
+async fn growth_honors_requested_capacity_without_writing_the_new_mirrors() {
     const MIB: u64 = 1024 * 1024;
     let allocator = Arc::new(Allocator::new());
     let disks = Arc::new(Disks::default());
@@ -117,7 +87,7 @@ async fn growth_honors_requested_capacity_and_initializes_every_replica_within_t
         .unwrap()
         .unwrap();
     assert_eq!(grown.capacity, 8 * MIB);
-    assert_eq!(disks.fsyncs.load(Ordering::Acquire), 14);
+    assert_eq!(disks.fsyncs.load(Ordering::Acquire), 0);
     let revision = allocator.chunk.lock().unwrap().as_ref().unwrap().modify_ts;
     for required in [2 * MIB, 4 * MIB, 7 * MIB, 8 * MIB] {
         assert_eq!(
@@ -134,7 +104,7 @@ async fn growth_honors_requested_capacity_and_initializes_every_replica_within_t
         allocator.chunk.lock().unwrap().as_ref().unwrap().modify_ts,
         revision
     );
-    assert_eq!(disks.fsyncs.load(Ordering::Acquire), 14);
+    assert_eq!(disks.fsyncs.load(Ordering::Acquire), 0);
     assert_eq!(
         store
             .grow_mirrored(name, 9, active.chunk_id, 10 * MIB)
@@ -144,15 +114,12 @@ async fn growth_honors_requested_capacity_and_initializes_every_replica_within_t
             .capacity,
         10 * MIB
     );
-    assert_eq!(disks.fsyncs.load(Ordering::Acquire), 18);
+    assert_eq!(disks.fsyncs.load(Ordering::Acquire), 0);
     assert!(store
         .grow_mirrored(name, 9, active.chunk_id, 10 * MIB + 1)
         .await
         .unwrap()
         .is_none());
-    let media = disks.bytes.lock().unwrap();
-    assert_eq!(media.len(), 18);
-    assert!(media
-        .values()
-        .all(|bytes| bytes.len() == usize::try_from(MIB).unwrap() && bytes.iter().all(|byte| *byte == 0)));
+    assert!(disks.writes.lock().unwrap().is_empty());
+    assert!(disks.bytes.lock().unwrap().is_empty());
 }

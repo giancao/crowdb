@@ -8,9 +8,8 @@
 //! talk to peers through a uniform RPC surface.
 //!
 //! Key work: Prepare/Accept/PreVote/RequestVote/Heartbeat/StepDown RPC
-//! bridges over crowdb-rpc, fire-and-forget `ChosenNotification` /
-//! `BatchChosenNotification`, resolve queries, cached status snapshots for the
-//! management API.
+//! bridges over crowdb-rpc, fire-and-forget `ChosenNotification`,
+//! resolve queries, cached status snapshots for the management API.
 
 use crate::cluster::replica::{
     HeartbeatReply, HeartbeatRequestPayload, PxReplicaError, Replica, ReplicaClient, StepDownReply,
@@ -51,8 +50,8 @@ pub struct PxRemoteReplica {
     /// crowdb-rpc transport — the only RPC path. Set via
     /// [`Self::with_rpc_transport`] or [`Self::set_rpc_transport`] when
     /// the store wires the shared transport. All Prepare/Accept/PreVote/
-    /// RequestVote/Heartbeat/`StepDown`/`ChosenNotification`/
-    /// `BatchChosenNotification`/resolve calls route through it.
+    /// RequestVote/Heartbeat/`StepDown`/`ChosenNotification`/resolve calls
+    /// route through it.
     rpc_transport: OnceLock<Arc<PxRpcTransport>>,
 }
 
@@ -296,34 +295,6 @@ impl PxRemoteReplica {
         )
     }
 
-    /// Fire-and-forget batch chosen notice: the proposals of number
-    /// `chosen` at `start_slot..=end_slot`.
-    ///
-    /// # Errors
-    /// Returns [`PxReplicaError::Internal`] if the transport is not set
-    /// or the fire-and-forget send fails.
-    #[allow(dead_code)]
-    pub(crate) fn send_batch_chosen_notice(
-        &self,
-        start_slot: u64,
-        end_slot: u64,
-        chosen: PxProposalNumber,
-        group_id: u64,
-    ) -> Result<(), PxReplicaError> {
-        let transport = self.transport_or_err_sync()?;
-        let endpoint = self.rpc_endpoint.load();
-        transport.send_batch_chosen(
-            ReplicaDestination {
-                endpoint: &endpoint,
-                replica_id: self.node_id,
-            },
-            group_id,
-            start_slot,
-            end_slot,
-            chosen,
-        )
-    }
-
     /// Ask this replica which proposals it accepted at
     /// `start_slot..=end_slot`. Read-only on the replica.
     ///
@@ -402,7 +373,7 @@ impl PxRemoteReplica {
     }
 
     /// Sync variant of [`Self::transport_or_err`] for fire-and-forget
-    /// methods (`send_chosen_notice`, `send_batch_chosen_notice`).
+    /// methods (`send_chosen_notice`).
     /// Returns a borrowed `&Arc` so the caller can dispatch without
     /// cloning.
     fn transport_or_err_sync(&self) -> Result<&Arc<PxRpcTransport>, PxReplicaError> {

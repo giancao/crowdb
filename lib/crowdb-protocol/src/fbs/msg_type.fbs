@@ -68,7 +68,6 @@ enum FBMsgType : int16 {
     EStepDownRequest = 1010,
     EStepDownResponse = 1011,
     EChosenNotification = 1012,
-    EBatchChosenNotification = 1013,
     EResolveQueryRequest = 1016,
     EResolveQueryResponse = 1017,
     ESnapshotBeginRequest = 1018,

@@ -162,7 +162,7 @@ impl ChunkAllocator for TestChunkAllocator {
         let strip_seq = st
             .chunks
             .get(&(chunk_id.high, chunk_id.low))
-            .map_or(0, |e| e.0.len() as u32);
+            .map_or(0, |e| u16::try_from(e.0.len()).unwrap());
 
         let mut segments = Vec::with_capacity(total);
         for i in 0..total {

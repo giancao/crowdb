@@ -64,10 +64,12 @@ pub(crate) fn rebuild_group_with_new_remotes(
             new_group.add_remote_replica(added(*id, endpoint, *voting));
         }
     }
-    // A deferred bootstrap role has never won a vote. Once its remotes
-    // establish a multi-replica quorum, election must establish the leader.
-    if new_group.quorum() > 1 && new_group.local_replica().current_term_snapshot() == 0 {
-        new_group.local_replica().become_follower(0);
+    // A deferred bootstrap role has never won a vote: its term is still the
+    // lowest of its membership epoch. Once its remotes establish a
+    // multi-replica quorum, election must establish the leader.
+    let unelected = crowdb_paxos_kv::paxos::membership_epoch_floor(new_group.membership_epoch());
+    if new_group.quorum() > 1 && new_group.local_replica().current_term_snapshot() == unelected {
+        new_group.local_replica().become_follower(unelected);
     }
     new_group
 }

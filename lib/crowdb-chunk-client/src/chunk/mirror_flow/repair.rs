@@ -18,7 +18,7 @@ impl MirrorStripFlow {
     pub(super) async fn repair(
         &self,
         chunk: &mut Chunk,
-        strip_sequence: u32,
+        strip_sequence: u16,
         failed: Segment,
         image: &[crowdb_diskio_client::DiskWriteView],
         unit_bytes: u64,
@@ -45,7 +45,7 @@ impl MirrorStripFlow {
     async fn try_repair(
         &self,
         chunk: &mut Chunk,
-        strip_sequence: u32,
+        strip_sequence: u16,
         failed: Segment,
         image: &[crowdb_diskio_client::DiskWriteView],
         unit_bytes: u64,
@@ -134,14 +134,16 @@ impl MirrorStripFlow {
                 {
                     return Err(IoError::WriteFailed("invalid stream replacement image".into()));
                 }
-                let mut initialized = BytesMut::zeroed(capacity);
-                let mut pos = 0;
-                for view in image.iter().cloned() {
-                    let bytes = view.into_bytes();
-                    initialized[pos..pos + bytes.len()].copy_from_slice(&bytes);
-                    pos += bytes.len();
-                }
-                let image = initialized.freeze();
+                // Stream writers already own the complete prefix in one buffer.
+                let image = if let [view] = image {
+                    view.clone().into_bytes()
+                } else {
+                    let mut prefix = BytesMut::with_capacity(length);
+                    for view in image.iter().cloned() {
+                        prefix.extend_from_slice(&view.into_bytes());
+                    }
+                    prefix.freeze()
+                };
                 if let Some(deadline) = self.writer_deadline {
                     self.disk_writer
                         .initialize_synchronized_until(

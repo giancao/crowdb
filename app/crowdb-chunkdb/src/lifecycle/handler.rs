@@ -42,7 +42,7 @@ mod allocation;
 mod cleanup;
 mod deletion;
 
-use super::replacement::validate_replacement_geometry;
+use super::replacement::{validate_replacement_geometry, validate_stream_mirror_replacement};
 use super::state::{ChunkState, StateTransitionError};
 
 /// Default lock wait time for `LockPolicy::default()`.
@@ -574,7 +574,7 @@ impl LifecycleHandler {
         writer_epoch: u64,
         expected_modify_ts: u64,
         acknowledged_cursor: u64,
-        closed_strip_sequence: Option<u32>,
+        closed_strip_sequence: Option<u16>,
         writer_lease_ms: u64,
     ) -> Result<Chunk, LifecycleError> {
         self.advance_chunk_write_with_grant(
@@ -595,7 +595,7 @@ impl LifecycleHandler {
         writer_epoch: u64,
         expected_modify_ts: u64,
         acknowledged_cursor: u64,
-        closed_strip_sequence: Option<u32>,
+        closed_strip_sequence: Option<u16>,
         writer_lease_ms: u64,
     ) -> Result<(Chunk, u64), LifecycleError> {
         self.check_range(chunk_id)?;
@@ -648,7 +648,7 @@ impl LifecycleHandler {
                     .iter()
                     .find(|strip| strip.strip_sequence == sequence)
                     .ok_or(LifecycleError::StripIndexOutOfRange {
-                        index: sequence,
+                        index: u32::from(sequence),
                         len: chunk.strips.len(),
                     })?;
                 let strip_end = u64::from(strip.chunk_offset.saturating_add(strip.capacity)) * 1024;
@@ -954,6 +954,7 @@ impl LifecycleHandler {
         if chunk.modify_ts != expected_modify_ts || chunk.strips[start..end] != *old_strips {
             return Err(LifecycleError::StateConflict);
         }
+        validate_stream_mirror_replacement(chunk.chunk_type, old_strips, replacement_strips)?;
         validate_replacement_geometry(old_strips, replacement_strips, chunk_id)?;
         let next_strip_sequence = validate_replacement_sequences(&chunk, start..end, replacement_strips)?;
 
@@ -1508,7 +1509,7 @@ fn validate_replacement_sequences(
     chunk: &Chunk,
     replaced: std::ops::Range<usize>,
     replacement: &[ChunkStrip],
-) -> Result<u32, LifecycleError> {
+) -> Result<u16, LifecycleError> {
     let retained: HashSet<_> = chunk
         .strips
         .iter()
@@ -1521,7 +1522,8 @@ fn validate_replacement_sequences(
         let sequence_is_invalid = index > 0
             && (strip.strip_sequence < chunk.next_strip_sequence
                 || strip.strip_sequence <= replacement[index - 1].strip_sequence);
-        if !seen.insert(strip.strip_sequence)
+        if strip.strip_sequence == u16::MAX
+            || !seen.insert(strip.strip_sequence)
             || retained.contains(&strip.strip_sequence)
             || sequence_is_invalid
         {

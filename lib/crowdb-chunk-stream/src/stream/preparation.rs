@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! One bounded strip preparation overlaps writes to the initialized prefix.
+//! One bounded strip preparation overlaps writes to the validated prefix.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -61,8 +61,8 @@ pub(super) async fn poll_ready(state: &mut WorkerState) -> Result<()> {
     {
         complete(state).await;
     }
-    // A failed initialization cannot make the new suffix writable. The old
-    // initialized prefix remains usable unless authority itself was lost.
+    // A failed preparation cannot make the new suffix writable. The old
+    // validated prefix remains usable unless authority itself was lost.
     if let Some((id, StreamError::StaleWriter)) = &state.capacity_failure {
         if state
             .progress
@@ -80,7 +80,7 @@ pub(super) async fn drain(state: &mut WorkerState) -> Result<()> {
     complete(state).await;
     if matches!(state.capacity_failure, Some((_, StreamError::ReadUnavailable(_)))) {
         // Allocation availability may recover. The ordinary slow path can
-        // retry it; uncertain initialization is InvalidRequest and stays fatal.
+        // retry it; errors in the published layout remain fatal.
         state.capacity_failure = None;
     }
     if let Some((id, error)) = &state.capacity_failure {
@@ -111,7 +111,7 @@ async fn complete(state: &mut WorkerState) {
         ))),
     };
     if let Err(error) = install(state, chunk_id, result) {
-        tracing::warn!(?chunk_id, %error, "capacity preparation failed; retaining only initialized capacity");
+        tracing::warn!(?chunk_id, %error, "capacity preparation failed; retaining only validated capacity");
         state.capacity_failure = Some((chunk_id, error));
     }
 }

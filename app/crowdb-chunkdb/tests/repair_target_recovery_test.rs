@@ -9,14 +9,14 @@ use crowdb_chunkdb::repair::decode_payload;
 use crowdb_chunkdb::task::SegmentOwnerResolver;
 use crowdb_paxos_kv_client::{GetOutcome, ReadMode};
 use crowdb_protocol::chunk_task::{ChunkTaskState, RepairTargetPhase};
-use crowdb_protocol::chunkdb::rpc::{SegmentOwnerDisposition, Strip};
+use crowdb_protocol::chunkdb::rpc::{ChunkType, SegmentOwnerDisposition, Strip};
 use crowdb_protocol::key::{BinaryKey, BusyBlockKey};
 use repair_targets::TestRepairTargets;
 use std::sync::Arc;
 
 #[tokio::test]
 async fn expired_unpublished_repair_target_is_replaced_without_freeing_its_allocation() {
-    let mut test = TestRepairTargets::start().await;
+    let mut test = TestRepairTargets::start(ChunkType::Wal).await;
     test.stop_target(true).await;
     let task = test.execute().await;
     assert_eq!(task.state, ChunkTaskState::Completed, "{}", task.last_error);
@@ -70,7 +70,7 @@ async fn expired_unpublished_repair_target_is_replaced_without_freeing_its_alloc
 
 #[tokio::test]
 async fn live_unpublished_repair_target_is_retained_after_a_transport_failure() {
-    let mut test = TestRepairTargets::start().await;
+    let mut test = TestRepairTargets::start(ChunkType::S3Dedicated).await;
     test.stop_target(false).await;
     let task = test.execute().await;
     assert_eq!(task.state, ChunkTaskState::RetryWait);
@@ -90,7 +90,7 @@ async fn live_unpublished_repair_target_is_retained_after_a_transport_failure() 
 
 #[tokio::test]
 async fn published_repair_target_survives_expiry_before_its_task_checkpoint() {
-    let mut test = TestRepairTargets::start().await;
+    let mut test = TestRepairTargets::start(ChunkType::S3Dedicated).await;
     let published = test.publish_before_checkpoint().await;
     test.stop_target(true).await;
     let task = test.execute().await;

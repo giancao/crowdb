@@ -13,7 +13,7 @@ impl LifecycleHandler {
     async fn allocate_reservation_resources(
         &self,
         chunk_id: &ChunkId,
-        start_sequence: u32,
+        start_sequence: u16,
         spec: ReserveGroupSpec,
     ) -> Result<(Vec<ChunkStrip>, Vec<Segment>, Vec<u32>, ReservationPermit), LifecycleError> {
         let snap = self.topology.snapshot();
@@ -120,9 +120,7 @@ impl LifecycleHandler {
             ));
         }
         let start_sequence = chunk.next_strip_sequence;
-        let next_sequence = start_sequence
-            .checked_add(spec.strip_count)
-            .ok_or_else(|| LifecycleError::InvalidRequest("chunk strip sequence space exhausted".into()))?;
+        let next_sequence = crate::allocator::strip_sequences(start_sequence, spec.strip_count)?.end;
         drop(guard);
         let resources = self
             .allocate_reservation_resources(chunk_id, start_sequence, spec)
@@ -144,7 +142,7 @@ impl LifecycleHandler {
         group_id: &ChunkId,
         fence: ReservationFence,
         spec: ReserveGroupSpec,
-        placement: (u32, u32, u32),
+        placement: (u16, u16, u32),
         resources: (Vec<ChunkStrip>, Vec<Segment>, Vec<u32>, ReservationPermit),
     ) -> Result<ReservationMutation, LifecycleError> {
         let (start_sequence, next_sequence, offset) = placement;
@@ -210,7 +208,7 @@ impl LifecycleHandler {
             data_num: spec.conversion_data_num,
             code_num: spec.conversion_code_num,
             planned_cursors: vec![0; spec.strip_count as usize],
-            planned_closed_sequences: vec![u32::MAX; spec.strip_count as usize],
+            planned_closed_sequences: vec![u16::MAX; spec.strip_count as usize],
         };
         let attached = attached_group(&chunk, spec);
         if attached {

@@ -31,7 +31,11 @@ async fn paused_bootstrap_admits_no_registration_writes() {
         let group = &topology["stores"][0]["groups"][0];
         assert_eq!(group["leader_id"], 0);
         assert_eq!(group["local_replica"]["role"], "follower");
-        assert_eq!(group["local_replica"]["election"]["current_term"], 0);
+        // No election has run: the term is the lowest of the first epoch.
+        assert_eq!(
+            group["local_replica"]["election"]["current_term"],
+            crowdb_paxos_kv::paxos::membership_epoch_floor(1)
+        );
         assert_eq!(group["inflight"]["total_enqueued"], 0);
         if Instant::now() >= deadline {
             break;

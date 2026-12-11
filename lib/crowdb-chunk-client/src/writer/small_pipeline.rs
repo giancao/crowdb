@@ -418,7 +418,7 @@ struct OwnedChunk {
     pending_conversion: Option<tokio::task::JoinHandle<Result<Chunk>>>,
     reservation_group_id: Option<ChunkId>,
     reservation_generation: u64,
-    reservation_first_sequence: Option<u32>,
+    reservation_first_sequence: Option<u16>,
     reservation_parity_segments: Vec<Segment>,
     owns_conversion_gate: bool,
 }

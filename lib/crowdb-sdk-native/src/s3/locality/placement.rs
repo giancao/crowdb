@@ -32,7 +32,7 @@ pub struct FragmentPlacement {
 
 #[derive(Clone, Debug)]
 pub struct StripPlacement {
-    pub sequence: u32,
+    pub sequence: u16,
     pub physical: ByteRange,
     pub unit_bytes: u64,
     pub fragments: Vec<FragmentPlacement>,

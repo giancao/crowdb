@@ -767,7 +767,7 @@ impl ChunkdbRpcService {
                 return;
             };
             let closed_sequence =
-                (fb_req.closed_strip_sequence() != u32::MAX).then(|| fb_req.closed_strip_sequence());
+                (fb_req.closed_strip_sequence() != u16::MAX).then(|| fb_req.closed_strip_sequence());
             let result = handler
                 .advance_chunk_write_with_grant(
                     &chunk_id,

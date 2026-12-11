@@ -468,16 +468,10 @@ pub(super) fn check_expected_epoch(
             format!("membership epoch {expected} exceeds {MAX_MEMBERSHIP_EPOCH}"),
         ));
     }
-    // A freshly-created replacement replica has no persisted peers yet, so
-    // it can legitimately join an already-advanced authority epoch. The
-    // endpoint callers pass the complete successor from Group 0; retain a
-    // narrow bootstrap allowance for a newly-created replica (the supported
-    // membership size is at most seven voters) while still rejecting
-    // arbitrary jumps such as stale requests with epoch 99.
-    if expected != actual
-        && expected != actual.saturating_add(1)
-        && !(actual == 0 && (2..=8).contains(&expected))
-    {
+    // The same epoch is a retry, the next one the install of the authorized
+    // successor. A replica holds the epoch of the configuration it is in
+    // from its creation or its join, so nothing else is an install.
+    if expected != actual && expected != actual.saturating_add(1) {
         return Err(err_json(
             StatusCode::CONFLICT,
             format!("membership epoch conflict: expected {expected}, actual {actual}"),

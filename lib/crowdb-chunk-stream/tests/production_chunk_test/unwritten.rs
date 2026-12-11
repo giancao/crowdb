@@ -238,7 +238,7 @@ async fn cross_strip_tail_header_survives_later_growth_and_the_next_append() {
 }
 
 #[tokio::test]
-async fn uncertain_growth_initialization_cannot_be_retried_or_written() {
+async fn invalid_growth_layout_never_admits_a_write_to_the_new_suffix() {
     let allocator = Arc::new(Allocator::new());
     let disks = Arc::new(Disks::default());
     let store = ProductionStreamChunkStore::new(
@@ -255,21 +255,25 @@ async fn uncertain_growth_initialization_cannot_be_retried_or_written() {
         .unwrap();
     let mut strip = TestGroupedStrip::default();
     let end = strip.append(&store, name, 9, active.chunk_id, b"retained").await;
-    disks.fail_fsync_once.store(11, Ordering::Release);
+    allocator.invalid_growth.store(true, Ordering::Release);
     assert!(store
         .grow_mirrored(name, 9, active.chunk_id, 4 * 1024 * 1024)
         .await
         .is_err());
-    // All three added strips complete their submitted work, including the healthy
-    // replica of the failing strip, before uncertain initialization is returned.
-    assert_eq!(disks.fsyncs.load(Ordering::Acquire), 7);
+    // Only the original append performed disk IO.
+    assert_eq!(disks.fsyncs.load(Ordering::Acquire), 2);
     let submissions = disks.writes.lock().unwrap().len();
     assert!(store
         .grow_mirrored(name, 9, active.chunk_id, 4 * 1024 * 1024)
         .await
         .is_err());
     assert_eq!(disks.writes.lock().unwrap().len(), submissions);
-    assert_eq!(observed_end(&allocator, &disks, name).await, end);
+    let published = Arc::new(allocator.chunk.lock().unwrap().clone().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    assert!(matches!(
+        MirroredFrameReaders::new(published, name, disks.clone(), deadline),
+        Err(crowdb_chunk_client::FrameObservationError::InvalidLayout(_))
+    ));
     let (complete_end, image) = prepared_group(active.chunk_id, &Bytes::from(vec![7; 1024 * 1024]), 0);
     assert!(store
         .write_mirrors(

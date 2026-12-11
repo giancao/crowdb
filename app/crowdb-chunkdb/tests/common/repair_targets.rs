@@ -37,7 +37,7 @@ pub struct TestRepairTargets {
 }
 
 impl TestRepairTargets {
-    pub async fn start() -> Self {
+    pub async fn start(chunk_type: ChunkType) -> Self {
         let cluster = KvCluster::start_pinned().await;
         let hardware = cluster.make_hardware_client();
         seed_hardware(&hardware).await;
@@ -52,7 +52,7 @@ impl TestRepairTargets {
         let harness = ChunkdbHarness::start(&cluster).await;
         let chunk = harness
             .handler
-            .allocate_chunk(
+            .allocate_chunk_owned(
                 None,
                 1,
                 1,
@@ -60,9 +60,15 @@ impl TestRepairTargets {
                 0,
                 0,
                 2,
-                ChunkType::S3Dedicated,
+                chunk_type,
                 0,
                 0,
+                if chunk_type == ChunkType::Wal {
+                    crowdb_protocol::chunk_stream::StreamName { high: 1, low: 1 }.chunk_owner_key()
+                } else {
+                    Vec::new()
+                },
+                chunk_type.bitmap_unit_bytes(),
             )
             .await
             .unwrap();

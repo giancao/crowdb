@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use tracing::{debug, info};
 
@@ -177,14 +177,32 @@ pub(super) async fn add_store(
         responses(
             (status = 200, description = "Store removed"),
             (status = 404, description = "Store not found", body = ErrorResponse),
+            (status = 409, description = "The request names the store as empty and it holds a group", body = ErrorResponse),
             (status = 503, description = "Removal is waiting for accepted work or resource release", body = ErrorResponse)
         )
     )]
 pub(super) async fn remove_store(
     State(state): State<RegistryArc>,
     Path(sid): Path<u64>,
+    headers: HeaderMap,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
     let execution = super::system_bootstrap::begin(&state)?;
+    // A caller that gives back a store it created names it as empty: what
+    // another caller put in the store meanwhile stays. The node directory
+    // is held from here on, so no group comes to the store after the check.
+    if headers.contains_key(crowdb_protocol::mgmt::EMPTY_STORE_CONDITION) {
+        let groups = state
+            .get_store(sid)
+            .map(|store| store.group_ids())
+            .unwrap_or_default();
+        let damaged = state.damaged_in_store(sid).len();
+        if !groups.is_empty() || damaged > 0 {
+            return Err(err_json(
+                StatusCode::CONFLICT,
+                format!("store {sid} is not empty: it holds groups {groups:?} and {damaged} damaged; nothing is removed"),
+            ));
+        }
+    }
     let timeout = Duration::from_millis(state.config.server.shutdown_timeout_ms);
     let removal = prepare_store_removal(&state, sid).await?;
     super::runtime_shutdown::finish_removal(timeout, format!("remove store {sid}"), async move {

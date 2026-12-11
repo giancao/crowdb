@@ -340,6 +340,9 @@ impl SystemInstallEvidence {
 
 pub const SYSTEM_INSTALL_CONDITION: &str = "x-crowdb-system-install-condition";
 
+/// On `DELETE /stores/{sid}`: the store is removed only when no group is in it.
+pub const EMPTY_STORE_CONDITION: &str = "x-crowdb-empty-store";
+
 /// Reserve bootstrap ownership without creating stores or starting elections.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]

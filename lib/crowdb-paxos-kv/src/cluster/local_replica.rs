@@ -241,7 +241,7 @@ pub struct PxLocalReplica {
     /// Replication flow counters + gauges. Set via
     /// [`Self::set_metrics_registry`] when a registry is wired.
     pub(crate) replication_handles: OnceLock<ReplicationRegistryHandles>,
-    /// R63: latest commit point from heartbeat / batch-chosen / accept.
+    /// R63: latest commit point from heartbeat / accept.
     /// Advanced via `fetch_max` by `handle_heartbeat` and
     /// `handle_accept_inner`. The background apply loop reads this to know
     /// how far it can apply. `Arc`-wrapped so the spawned apply task can

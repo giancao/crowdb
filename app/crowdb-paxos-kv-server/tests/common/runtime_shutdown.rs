@@ -93,7 +93,7 @@ impl TestRuntimeShutdown {
             .local_replica()
             .on_heartbeat(
                 HeartbeatRequestPayload {
-                    term: 0,
+                    term: group.local_replica().current_term_snapshot(),
                     leader_id: 2,
                     prev_log_slot: 0,
                     prev_log_term: 0,
@@ -144,6 +144,16 @@ impl TestRuntimeShutdown {
         replica_id: u64,
     ) -> (reqwest::StatusCode, String) {
         self.send(method, path, &[("x-crowdb-replica-id", replica_id)])
+            .await
+    }
+
+    /// As [`Self::request`], naming the store as one that holds no group.
+    pub async fn request_for_empty_store(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+    ) -> (reqwest::StatusCode, String) {
+        self.send(method, path, &[(crowdb_protocol::mgmt::EMPTY_STORE_CONDITION, 1)])
             .await
     }
 
@@ -216,7 +226,7 @@ async fn accept(group: &PxGroup, slot: u64) {
     payload.extend_from_slice(&slot.to_le_bytes());
     let entry = PxLogEntry {
         slot,
-        term: 0,
+        term: group.local_replica().current_term_snapshot(),
         ballot: PxBallot::new(1, 1),
         payload: Bytes::from(payload).into(),
     };

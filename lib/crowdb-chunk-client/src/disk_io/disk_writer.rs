@@ -86,7 +86,7 @@ pub trait DiskWriter: Send + Sync {
         self.fsync(seg).await
     }
 
-    /// Initialize fresh storage with one synchronized submission and no retries.
+    /// Populate a replacement segment with one synchronized submission and no retries.
     /// An ambiguous result must never authorize subsequent writes or reuse.
     async fn initialize_synchronized_at_byte_offset(
         &self,
@@ -151,7 +151,7 @@ pub trait DiskWriter: Send + Sync {
             .await
     }
 
-    /// Initialize once under the original owner deadline; never retry zeroing.
+    /// Write the replacement prefix once under the original owner deadline.
     async fn initialize_synchronized_until(
         &self,
         seg: &Segment,

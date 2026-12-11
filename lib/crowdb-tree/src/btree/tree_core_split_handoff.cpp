@@ -144,6 +144,9 @@ Status TreeCore::State::prepare_split_handoff(const SplitSourceSession &session,
 Status TreeCore::publish_split_view(uint64_t generation, uint64_t journal_frontier, TreeCore &destination,
                                     const KeyRange &range)
 try {
+    if (detail::FlushRuntime::on_worker_thread()) {
+        return Status::unavailable("a runtime worker cannot wait for a split publication");
+    }
     if (&destination == this || config().runtime != destination.config().runtime || !range.validate().ok() ||
         range.start() != destination.config().key_range.start() ||
         range.end() != destination.config().key_range.end()) {

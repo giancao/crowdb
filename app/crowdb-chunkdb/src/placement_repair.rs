@@ -543,14 +543,14 @@ fn now_ms() -> u64 {
         })
 }
 
-fn placement_task_id(chunk_id: ChunkId, strip_sequence: u32) -> ChunkId {
+fn placement_task_id(chunk_id: ChunkId, strip_sequence: u16) -> ChunkId {
     ChunkId {
         high: chunk_id.high ^ 0x706c_6163_656d_656e,
         low: chunk_id.low ^ u64::from(strip_sequence),
     }
 }
 
-fn placement_operation_id(chunk_id: ChunkId, strip_sequence: u32) -> ChunkId {
+fn placement_operation_id(chunk_id: ChunkId, strip_sequence: u16) -> ChunkId {
     ChunkId {
         high: chunk_id.high ^ 0x7265_7061_6972_706c,
         low: chunk_id.low ^ u64::from(strip_sequence),

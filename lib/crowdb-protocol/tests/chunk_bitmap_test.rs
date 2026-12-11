@@ -88,8 +88,8 @@ fn set_range_marks_exact_units_and_rejects_unaligned_or_out_of_range_input() {
 }
 
 fn bitmap_chunk(unit_bytes: u32) -> Chunk {
-    let strip = |sequence: u32| ChunkStrip {
-        chunk_offset: sequence * 1024,
+    let strip = |sequence: u16| ChunkStrip {
+        chunk_offset: u32::from(sequence) * 1024,
         strip_sequence: sequence,
         capacity: 1024,
         usage_bitmap: if unit_bytes == 0 {

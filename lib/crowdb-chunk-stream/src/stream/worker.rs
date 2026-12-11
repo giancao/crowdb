@@ -71,7 +71,7 @@ pub(super) async fn run_worker(mut state: WorkerState, mut receiver: mpsc::Recei
             }
         }
     }
-    // Never detach initialization IO that could outlive its owner or a seal.
+    // Drain capacity preparation before releasing the writer or sealing.
     if let Err(error) = preparation::drain(&mut state).await {
         state.log_unavailable("drain_capacity", &error);
     }

@@ -134,9 +134,8 @@ impl PxLocalReplica {
 
     /// R63: advance `known_commit_slot` to at least `slot` via `fetch_max`.
     /// Called by `handle_heartbeat` (with the leader's `committed_safe_slot`)
-    /// and by `handle_accept_inner` / `BatchChosen` handler (with the accepted
-    /// slot). The background apply loop reads this to know how far it can
-    /// apply.
+    /// and by `handle_accept_inner` (with the accepted slot). The background
+    /// apply loop reads this to know how far it can apply.
     pub(crate) fn advance_known_commit_slot(&self, slot: SlotIndex) {
         self.known_commit_slot.fetch_max(slot, Ordering::AcqRel);
     }
@@ -149,8 +148,7 @@ impl PxLocalReplica {
 
     /// R63: wake the background apply loop. Also ensures the loop is running
     /// (lazily spawned on first call). Called after `advance_known_commit_slot`
-    /// from `handle_heartbeat`, `handle_accept_inner`, and the `BatchChosen`
-    /// handler.
+    /// from `handle_heartbeat` and `handle_accept_inner`.
     pub(crate) fn wake_apply_loop(&self) {
         self.ensure_apply_loop();
         self.apply_notify.notify_one();

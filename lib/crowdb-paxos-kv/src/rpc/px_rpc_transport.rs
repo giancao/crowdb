@@ -23,14 +23,13 @@ use crowdb_protocol::fb_wrappers::kv_consensus::{
     FBSnapshotReadResponseRef, FBStepDownResponseRef,
 };
 use crowdb_protocol::kv_consensus_fb::{
-    FBAcceptRequest, FBAcceptRequestArgs, FBAcceptedValue, FBAcceptedValueArgs, FBBatchChosenNotification,
-    FBBatchChosenNotificationArgs, FBChosenNotification, FBChosenNotificationArgs, FBKvRetCode,
-    FBPreVoteRequest, FBPreVoteRequestArgs, FBPrepareRequest, FBPrepareRequestArgs, FBRequestVoteRequest,
-    FBRequestVoteRequestArgs, FBResolveFetchRequest, FBResolveFetchRequestArgs, FBResolveFetchResponse,
-    FBResolveQueryRequest, FBResolveQueryRequestArgs, FBResolveQueryResponse, FBResolveSlot,
-    FBSnapshotAbortRequest, FBSnapshotAbortRequestArgs, FBSnapshotBeginRequest, FBSnapshotBeginRequestArgs,
-    FBSnapshotFinishRequest, FBSnapshotFinishRequestArgs, FBSnapshotReadRequest, FBSnapshotReadRequestArgs,
-    FBStepDownRequest, FBStepDownRequestArgs,
+    FBAcceptRequest, FBAcceptRequestArgs, FBAcceptedValue, FBAcceptedValueArgs, FBChosenNotification,
+    FBChosenNotificationArgs, FBKvRetCode, FBPreVoteRequest, FBPreVoteRequestArgs, FBPrepareRequest,
+    FBPrepareRequestArgs, FBRequestVoteRequest, FBRequestVoteRequestArgs, FBResolveFetchRequest,
+    FBResolveFetchRequestArgs, FBResolveFetchResponse, FBResolveQueryRequest, FBResolveQueryRequestArgs,
+    FBResolveQueryResponse, FBResolveSlot, FBSnapshotAbortRequest, FBSnapshotAbortRequestArgs,
+    FBSnapshotBeginRequest, FBSnapshotBeginRequestArgs, FBSnapshotFinishRequest, FBSnapshotFinishRequestArgs,
+    FBSnapshotReadRequest, FBSnapshotReadRequestArgs, FBStepDownRequest, FBStepDownRequestArgs,
 };
 use crowdb_rpc_ffi::{
     Buffer, ConnectionPoolError, ConnectionPoolIndex, RpcClient, RpcError, RpcServer, SelectedConnection,
@@ -751,44 +750,6 @@ impl PxRpcTransport {
         builder.finish(fb_req, None);
         let control = Buffer::from_bytes(builder.finished_data());
         let msg_type = FBMsgType::EChosenNotification.0 as u16;
-        self.rpc
-            .send_one_way(&self.server, &conn, req_id, control, None, msg_type)
-            .map_err(|e| self.map_rpc_err(e, rpc_endpoint, conn.generation()))
-    }
-
-    /// Send a fire-and-forget `BatchChosenNotification` via crowdb-rpc: the
-    /// proposals of number `chosen` at `start_slot..=end_slot`.
-    pub fn send_batch_chosen(
-        &self,
-        destination: ReplicaDestination<'_>,
-        group_id: u64,
-        start_slot: u64,
-        end_slot: u64,
-        chosen: PxProposalNumber,
-    ) -> Result<(), PxReplicaError> {
-        let rpc_endpoint = destination.endpoint;
-        let target_replica_id = destination.replica_id;
-        let req_id = self.next_id();
-        let conn = self.notification_connection(rpc_endpoint)?;
-        let mut builder = FlatBufferBuilder::new();
-        let target_cluster_id = self.cluster_id.as_deref().map(|id| builder.create_string(id));
-        let args = FBBatchChosenNotificationArgs {
-            id: req_id,
-            rpc_create_nano: 0,
-            version: 1,
-            group_id,
-            start_slot,
-            end_slot,
-            term: chosen.term,
-            leader_id: chosen.ballot.leader_id,
-            ballot_round: chosen.ballot.round,
-            target_replica_id,
-            target_cluster_id,
-        };
-        let fb_req = FBBatchChosenNotification::create(&mut builder, &args);
-        builder.finish(fb_req, None);
-        let control = Buffer::from_bytes(builder.finished_data());
-        let msg_type = FBMsgType::EBatchChosenNotification.0 as u16;
         self.rpc
             .send_one_way(&self.server, &conn, req_id, control, None, msg_type)
             .map_err(|e| self.map_rpc_err(e, rpc_endpoint, conn.generation()))

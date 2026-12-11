@@ -26,8 +26,12 @@ use crowdb_protocol::kv_membership::{
 };
 use membership_nodes::{record, replica_ids, single_member_group, single_member_group_layered, TestNode};
 
+#[path = "membership_operation/cleanup_bounds.rs"]
+mod cleanup_bounds;
 #[path = "membership_operation/registration.rs"]
 mod registration;
+#[path = "membership_operation/store_rollback.rs"]
+mod store_rollback;
 
 const ADD_ON_7: GroupOperationKind = GroupOperationKind::AddReplica { node_id: 7 };
 const ADD_ON_9: GroupOperationKind = GroupOperationKind::AddReplica { node_id: 9 };

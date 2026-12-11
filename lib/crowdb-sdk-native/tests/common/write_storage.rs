@@ -157,7 +157,7 @@ fn strip(id: ChunkId, index: u32, block: u32, copies: u32, data: u32, parity: u3
         unit_kb: block,
         capacity,
         chunk_offset: index * capacity,
-        strip_sequence: index,
+        strip_sequence: u16::try_from(index).unwrap(),
         strip_type: kind as i32,
         strip: Some(layout),
         ..ChunkStrip::default()

@@ -13,7 +13,7 @@ use crowdb_rpc_ffi::OwnedPayload;
 
 struct MirrorViews {
     range: usize,
-    sequence: u32,
+    sequence: u16,
     candidates: Vec<(Segment, OwnedPayload)>,
 }
 

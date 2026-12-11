@@ -50,10 +50,10 @@ pub struct ReservationFence {
 #[derive(Debug, Clone, Copy)]
 pub struct ReservationUpdate {
     pub failed_parity: Option<Segment>,
-    pub strip_sequence: u32,
+    pub strip_sequence: u16,
     pub action: StripReservationAction,
     pub acknowledged_cursor: u64,
-    pub closed_strip_sequence: Option<u32>,
+    pub closed_strip_sequence: Option<u16>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -323,7 +323,7 @@ impl LifecycleHandler {
             .iter()
             .position(|strip| strip.strip_sequence == update.strip_sequence)
             .ok_or(LifecycleError::StripIndexOutOfRange {
-                index: update.strip_sequence,
+                index: u32::from(update.strip_sequence),
                 len: group.strips.len(),
             })?;
         let state = StripReservationState::try_from(group.states[index])
@@ -353,7 +353,7 @@ impl LifecycleHandler {
                     }
                     group.states[index] = StripReservationState::Consumed as i32;
                     group.planned_cursors[index] = update.acknowledged_cursor;
-                    group.planned_closed_sequences[index] = update.closed_strip_sequence.unwrap_or(u32::MAX);
+                    group.planned_closed_sequences[index] = update.closed_strip_sequence.unwrap_or(u16::MAX);
                     self.store.put_reservation_group(&group).await?;
                 } else if state != StripReservationState::Consumed {
                     return Err(LifecycleError::StateConflict);

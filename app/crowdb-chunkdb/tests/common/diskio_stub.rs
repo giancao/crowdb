@@ -109,6 +109,24 @@ async fn serve(mut stream: TcpStream, blocks: Blocks, control: Arc<TestDiskioCon
     }
 }
 
+/// The bytes a write puts on the disk: its payload with the padding holes,
+/// which the request names and does not carry, put back as zeros.
+fn physical_bytes(request: &FBDiskWriteRequest<'_>, data: Vec<u8>) -> Vec<u8> {
+    let Some(holes) = request.padding() else {
+        return data;
+    };
+    let mut bytes = Vec::with_capacity(request.size() as usize);
+    let mut rest = data.as_slice();
+    for hole in holes {
+        let (kept, after) = rest.split_at(hole.offset() as usize - bytes.len());
+        bytes.extend_from_slice(kept);
+        bytes.resize(bytes.len() + hole.length() as usize, 0);
+        rest = after;
+    }
+    bytes.extend_from_slice(rest);
+    bytes
+}
+
 fn response(
     kind: u16,
     ctrl: &[u8],
@@ -129,6 +147,7 @@ fn response(
     let mut payload = vec![];
     if kind == FBMsgType::EDiskWriteRequest.0 as u16 {
         let request = flatbuffers::root::<FBDiskWriteRequest>(ctrl).unwrap();
+        let data = physical_bytes(&request, data);
         assert_eq!(data.len(), request.size() as usize);
         let mut sync_completed = request.sync();
         if data.is_empty() && request.sync() {

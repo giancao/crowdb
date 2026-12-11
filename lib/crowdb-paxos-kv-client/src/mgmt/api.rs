@@ -89,6 +89,23 @@ impl ServerClient {
         self.delete_path(&format!("/stores/{sid}")).await
     }
 
+    /// Remove the store when no group is in it: the node removes nothing
+    /// of a store that holds a group.
+    ///
+    /// # Errors
+    /// Returns an upstream error; a node without the store answers not
+    /// found, one whose store holds a group answers a conflict.
+    pub async fn remove_empty_store(&self, sid: u64) -> Result<()> {
+        self.delete_with_conditions(
+            &format!("/stores/{sid}"),
+            DeleteConditions {
+                empty_store: true,
+                ..DeleteConditions::default()
+            },
+        )
+        .await
+    }
+
     /// `GET /stores/{sid}/groups`.
     ///
     /// # Errors
@@ -137,8 +154,7 @@ impl ServerClient {
     /// # Errors
     /// Transport / non-2xx status codes surface as `Error::UpstreamRpc`.
     pub async fn remove_group(&self, sid: u64, gid: u64) -> Result<()> {
-        self.delete_with_conditions(&format!("/stores/{sid}/groups/{gid}"), None, None, None)
-            .await
+        self.delete_path(&format!("/stores/{sid}/groups/{gid}")).await
     }
 
     /// Remove the group of one replica: the node removes nothing when the
@@ -150,9 +166,10 @@ impl ServerClient {
     pub async fn remove_replica(&self, sid: u64, gid: u64, replica_id: u64) -> Result<()> {
         self.delete_with_conditions(
             &format!("/stores/{sid}/groups/{gid}"),
-            None,
-            Some(replica_id),
-            None,
+            DeleteConditions {
+                replica_id: Some(replica_id),
+                ..DeleteConditions::default()
+            },
         )
         .await
     }
@@ -170,9 +187,11 @@ impl ServerClient {
     ) -> Result<()> {
         self.delete_with_conditions(
             &format!("/stores/{sid}/groups/{gid}"),
-            None,
-            Some(replica_id),
-            Some(revision),
+            DeleteConditions {
+                replica_id: Some(replica_id),
+                deletion: Some(revision),
+                ..DeleteConditions::default()
+            },
         )
         .await
     }
@@ -192,9 +211,11 @@ impl ServerClient {
     ) -> Result<()> {
         self.delete_with_conditions(
             &format!("/stores/{sid}/groups/{gid}"),
-            Some((epoch, None)),
-            Some(replica_id),
-            None,
+            DeleteConditions {
+                install: Some((epoch, None)),
+                replica_id: Some(replica_id),
+                ..DeleteConditions::default()
+            },
         )
         .await
     }
@@ -279,9 +300,10 @@ impl ServerClient {
     ) -> Result<()> {
         self.delete_with_conditions(
             &format!("/stores/{sid}/groups/{gid}/remotes/{rid}"),
-            install,
-            None,
-            None,
+            DeleteConditions {
+                install,
+                ..DeleteConditions::default()
+            },
         )
         .await
     }
@@ -450,28 +472,28 @@ impl ServerClient {
     }
 
     async fn delete_path(&self, path: &str) -> Result<()> {
-        self.delete_with_conditions(path, None, None, None).await
+        self.delete_with_conditions(path, DeleteConditions::default())
+            .await
     }
 
-    async fn delete_with_conditions(
-        &self,
-        path: &str,
-        install: Option<(u64, Option<u64>)>,
-        replica_id: Option<u64>,
-        deletion: Option<u64>,
-    ) -> Result<()> {
+    async fn delete_with_conditions(&self, path: &str, conditions: DeleteConditions) -> Result<()> {
         let url = format!("{}{path}", self.base_url());
         let cid = crate::corr_id::current_or_new();
         let started = std::time::Instant::now();
         let request = self.inner().delete(&url).header(crate::corr_id::HEADER, &cid);
-        let request = install_headers(request, install);
-        let request = match replica_id {
+        let request = install_headers(request, conditions.install);
+        let request = match conditions.replica_id {
             Some(replica_id) => request.header("x-crowdb-replica-id", replica_id),
             None => request,
         };
-        let request = match deletion {
+        let request = match conditions.deletion {
             Some(revision) => request.header("x-crowdb-deletion-revision", revision),
             None => request,
+        };
+        let request = if conditions.empty_store {
+            request.header(crowdb_protocol::mgmt::EMPTY_STORE_CONDITION, "true")
+        } else {
+            request
         };
         let resp = request.send().await.map_err(|e| {
             log_ops_http(
@@ -506,6 +528,20 @@ impl ServerClient {
             status: status.into(),
         }
     }
+}
+
+/// What a node checks before it deletes: it deletes nothing when one of
+/// them does not hold.
+#[derive(Default)]
+struct DeleteConditions {
+    /// The membership epoch the request is fenced to, and its boundary.
+    install: Option<(u64, Option<u64>)>,
+    /// The replica the node must hold of the group.
+    replica_id: Option<u64>,
+    /// The revision of the deletion record Group 0 must still hold.
+    deletion: Option<u64>,
+    /// The store must hold no group.
+    empty_store: bool,
 }
 
 /// The membership epoch an install is fenced to, and the boundary that

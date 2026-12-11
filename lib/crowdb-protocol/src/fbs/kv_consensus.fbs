@@ -284,20 +284,6 @@ table FBChosenNotification {
     ballot_round:uint64;
 }
 
-table FBBatchChosenNotification {
-    id:uint64;
-    rpc_create_nano:uint64;
-    group_id:uint64;
-    target_replica_id:uint64;
-    target_cluster_id:string;
-    version:uint32;
-    start_slot:uint64;
-    end_slot:uint64;
-    term:uint64;
-    leader_id:uint64;
-    ballot_round:uint64;
-}
-
 // ── Resolve (read-only: which proposal a slot was given) ─────────
 
 // One accepted proposal, named by its number.

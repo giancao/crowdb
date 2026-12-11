@@ -92,7 +92,7 @@ impl MirrorStripFlow {
     pub async fn write(
         &self,
         chunk: &mut Chunk,
-        strip_sequence: u32,
+        strip_sequence: u16,
         block_offset: u64,
         data: Bytes,
         full_image: Bytes,
@@ -113,7 +113,7 @@ impl MirrorStripFlow {
     pub async fn write_views(
         &self,
         chunk: &mut Chunk,
-        strip_sequence: u32,
+        strip_sequence: u16,
         block_offset: u64,
         data: Vec<Bytes>,
         full_image: &[Bytes],
@@ -134,7 +134,7 @@ impl MirrorStripFlow {
     pub(crate) async fn write_extents(
         &self,
         chunk: &mut Chunk,
-        strip_sequence: u32,
+        strip_sequence: u16,
         block_offset: u64,
         data: Vec<DiskWriteView>,
         full_image: &[DiskWriteView],
@@ -203,7 +203,7 @@ impl MirrorStripFlow {
     async fn write_segments(
         &self,
         chunk_id: Option<ChunkId>,
-        strip_sequence: u32,
+        strip_sequence: u16,
         segments: &[Segment],
         unit_bytes: u64,
         block_offset: u64,

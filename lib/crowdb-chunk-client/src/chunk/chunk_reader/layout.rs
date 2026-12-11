@@ -10,7 +10,7 @@ use crowdb_protocol::common::ChunkId;
 use crowdb_protocol::diskdb::rpc::Segment;
 
 pub(super) struct StripFailureObservation {
-    pub(super) strip_sequence: u32,
+    pub(super) strip_sequence: u16,
     pub(super) range_start: u64,
     pub(super) failed_segments: Vec<Segment>,
     pub(super) served_segments: Vec<Segment>,

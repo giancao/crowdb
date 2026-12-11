@@ -228,7 +228,7 @@ pub struct PlacementAssessment {
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct ChunkStrip {
     pub chunk_offset: u32,
-    pub strip_sequence: u32,
+    pub strip_sequence: u16,
     pub unit_kb: u32,
     pub capacity: u32,
     pub create_ts_ms: u64,
@@ -266,11 +266,11 @@ pub struct Chunk {
     /// Durable physical byte cursor acknowledged to readers.
     pub acknowledged_cursor: u64,
     /// Highest mirror strip durably closed by the writer.
-    pub closed_strip_sequence: Option<u32>,
+    pub closed_strip_sequence: Option<u16>,
     /// Server-clock deadline after which an Active shared chunk is orphaned.
     pub writer_lease_deadline_ms: u64,
     /// Next identity assigned by append; never decreases after range splices.
-    pub next_strip_sequence: u32,
+    pub next_strip_sequence: u16,
     /// Retired segment sets awaiting the reader layout-validity grace.
     pub cleanup_intents: Vec<StripCleanupIntent>,
     /// Most recently committed fenced replacement operation.
@@ -378,7 +378,7 @@ pub struct StripReservationGroup {
     pub data_num: u32,
     pub code_num: u32,
     pub planned_cursors: Vec<u64>,
-    pub planned_closed_sequences: Vec<u32>,
+    pub planned_closed_sequences: Vec<u16>,
 }
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
@@ -411,10 +411,10 @@ pub struct MutateStripReservationRequest {
     pub group_id: Option<ChunkId>,
     pub writer_epoch: u64,
     pub lease_generation: u64,
-    pub strip_sequence: u32,
+    pub strip_sequence: u16,
     pub action: i32,
     pub acknowledged_cursor: u64,
-    pub closed_strip_sequence: Option<u32>,
+    pub closed_strip_sequence: Option<u16>,
     pub lease_ms: u64,
     pub failed_parity: Option<Segment>,
 }
@@ -431,7 +431,7 @@ pub struct AdvanceChunkWriteRequest {
     pub writer_epoch: u64,
     pub expected_modify_ts: u64,
     pub acknowledged_cursor: u64,
-    pub closed_strip_sequence: Option<u32>,
+    pub closed_strip_sequence: Option<u16>,
     pub writer_lease_ms: u64,
 }
 
@@ -638,7 +638,7 @@ pub struct AdHocEcRecoveryRequest {
     pub version: u16,
     pub chunk_id: Option<ChunkId>,
     pub expected_modify_ts: u64,
-    pub strip_sequence: u32,
+    pub strip_sequence: u16,
     pub failed_segment: Option<Segment>,
     pub operation_id: Option<ChunkId>,
     /// False records verified corruption; true also waits for rebuilt bytes.

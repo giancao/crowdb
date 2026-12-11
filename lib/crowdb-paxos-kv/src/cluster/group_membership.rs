@@ -247,10 +247,13 @@ impl PxGroup {
     }
 
     pub fn inherit_local_state_from(&mut self, prior: &Self) {
+        // The lowest term of the epoch: a replica at it has won no election
+        // and given no vote in the epoch.
+        let unelected = crate::paxos::membership_epoch_floor(self.membership_epoch());
         let elect_bootstrap = prior.quorum() == 1
             && self.quorum() > 1
             && self.local_replica.role() == crate::cluster::local_replica::PxLocalReplicaRole::Follower
-            && self.local_replica.current_term_snapshot() == 0;
+            && self.local_replica.current_term_snapshot() == unelected;
         // Inherited learners must also share admission state with requests
         // still finishing against the prior topology snapshot.
         self.owner_admission = Arc::clone(&prior.owner_admission);
@@ -273,8 +276,8 @@ impl PxGroup {
         self.flush_notify = Arc::clone(&prior.flush_notify);
         // Preserve the caller's bootstrap demotion after the last state handoff.
         // An elected tenure acquired meanwhile must always be inherited.
-        if elect_bootstrap && self.local_replica.current_term_snapshot() == 0 {
-            self.local_replica.become_follower(0);
+        if elect_bootstrap && self.local_replica.current_term_snapshot() == unelected {
+            self.local_replica.become_follower(unelected);
         }
         self.next_slot.store(
             self.next_slot

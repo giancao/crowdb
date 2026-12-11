@@ -791,7 +791,7 @@ fn crossing_layout(id: ChunkId, healthy: [Segment; 2], bad_segment: Segment, cor
         .into_iter()
         .enumerate()
         .map(|(index, segment)| ChunkStrip {
-            strip_sequence: u32::try_from(index).unwrap(),
+            strip_sequence: u16::try_from(index).unwrap(),
             chunk_offset: u32::try_from(index).unwrap(),
             unit_kb: 1,
             capacity: 1,

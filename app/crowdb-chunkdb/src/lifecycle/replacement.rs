@@ -5,10 +5,35 @@
 
 use super::handler::{extract_segments, LifecycleError};
 use crowdb_protocol::{
-    chunkdb::rpc::{ChunkStrip, Strip},
+    chunkdb::rpc::{ChunkStrip, ChunkType, Strip},
     common::ChunkId,
 };
 use std::collections::HashSet;
+
+pub(super) fn validate_stream_mirror_replacement(
+    kind: i32,
+    old: &[ChunkStrip],
+    replacement: &[ChunkStrip],
+) -> Result<(), LifecycleError> {
+    if !matches!(ChunkType::try_from(kind), Ok(ChunkType::Stream | ChunkType::Wal)) {
+        return Ok(());
+    }
+    for strip in replacement {
+        if !matches!(strip.strip, Some(Strip::MirrorStrip(_))) {
+            return Err(LifecycleError::InvalidRequest(
+                "stream replacement requires a mirror strip".into(),
+            ));
+        }
+        if old
+            .iter()
+            .find(|previous| previous.strip_sequence == strip.strip_sequence)
+            .is_some_and(|previous| !matches!(previous.strip, Some(Strip::MirrorStrip(_))))
+        {
+            return Err(LifecycleError::StateConflict);
+        }
+    }
+    Ok(())
+}
 
 pub(super) fn validate_replacement_geometry(
     old: &[ChunkStrip],

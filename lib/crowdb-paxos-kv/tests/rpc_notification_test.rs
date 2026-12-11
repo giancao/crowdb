@@ -9,21 +9,15 @@ use crowdb_protocol::fb::FBMsgType;
 use crowdb_rpc_ffi::{flush_cpp_global_metrics, RpcServer};
 
 /// A receiver deliberately sends no replies, as required for chosen notices.
-/// Both notification variants must arrive without later timing out in the sender.
+/// The notices must arrive without later timing out in the sender.
 #[tokio::test]
 async fn chosen_notifications_do_not_create_reply_timeouts() {
     let server = RpcServer::with_engines(None, 1, 1);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    for kind in [
-        FBMsgType::EChosenNotification,
-        FBMsgType::EBatchChosenNotification,
-    ] {
-        let tx = tx.clone();
-        let msg_type = u16::try_from(kind.0).unwrap();
-        server.register_handler(msg_type, move |_| {
-            tx.send(msg_type).unwrap();
-        });
-    }
+    let msg_type = u16::try_from(FBMsgType::EChosenNotification.0).unwrap();
+    server.register_handler(msg_type, move |_| {
+        tx.send(msg_type).unwrap();
+    });
     server.listen("127.0.0.1", 0).unwrap();
     server.start();
     let endpoint = format!("127.0.0.1:{}", server.port());
@@ -35,20 +29,14 @@ async fn chosen_notifications_do_not_create_reply_timeouts() {
     for slot in 1..=32 {
         let chosen = PxProposalNumber::new(1, PxBallot::new(1, 1));
         transport.send_chosen(destination, 1, slot, chosen).unwrap();
-        transport
-            .send_batch_chosen(destination, 1, slot, slot + 1, chosen)
-            .unwrap();
     }
-    let mut received = [0; 2];
-    for _ in 0..64 {
+    for _ in 0..32 {
         let kind = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .expect("notification delivery timeout")
             .expect("notification receiver closed");
-        let is_batch = kind == u16::try_from(FBMsgType::EBatchChosenNotification.0).unwrap();
-        received[usize::from(is_batch)] += 1;
+        assert_eq!(kind, msg_type);
     }
-    assert_eq!(received, [32, 32]);
 
     // The consensus client's reply deadline is 3s and its reaper scans every
     // 500ms. Keep it alive beyond both so the old request-response path fails.

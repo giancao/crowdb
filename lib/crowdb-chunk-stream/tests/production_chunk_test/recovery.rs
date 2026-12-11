@@ -77,6 +77,65 @@ async fn recover_case(shorter: bool, corrupt: bool) {
 }
 
 #[tokio::test]
+async fn wal_replacement_syncs_only_the_prefix_and_recovers_with_a_clean_peer() {
+    use crowdb_protocol::frame::{FRAME_EXTENDED_HEADER_BYTES, FRAME_FOOTER_BYTES};
+    const BODY: usize = 4096 - FRAME_EXTENDED_HEADER_BYTES - FRAME_FOOTER_BYTES;
+    let allocator = Arc::new(Allocator::new());
+    let disks = Arc::new(Disks::default());
+    let make = || {
+        ProductionStreamChunkStore::new(
+            allocator.clone(),
+            disks.clone(),
+            30_000,
+            ChunkReadPolicy::default(),
+        )
+        .unwrap()
+    };
+    let writer = make();
+    let name = StreamName { high: 807, low: 97 };
+    let active = writer
+        .allocate_mirrored(name, 9, crowdb_chunk_stream::StreamPurpose::Wal)
+        .await
+        .unwrap();
+    let mut strip = TestGroupedStrip::default();
+    let first_end = strip
+        .append(&writer, name, 9, active.chunk_id, &[0x31; BODY])
+        .await;
+    assert_eq!(first_end, 4096);
+    let mut old = vec![0xa5; 1024 * 1024];
+    {
+        let mut media = disks.bytes.lock().unwrap();
+        old[8192..12288].copy_from_slice(&media[&1][..4096]);
+        media.insert(101, old.clone());
+    }
+    disks.fail_disk_once.store(1, Ordering::Release);
+    let end = strip
+        .append(&writer, name, 9, active.chunk_id, &[0x32; BODY])
+        .await;
+    assert_eq!(end, 8192);
+    {
+        let media = disks.bytes.lock().unwrap();
+        assert_eq!(media[&101][..8192], media[&2][..8192]);
+        assert_eq!(media[&101][8192..], old[8192..]);
+        let submissions = disks.writes.lock().unwrap();
+        let mut replacement = submissions
+            .iter()
+            .filter(|(segment, ..)| segment.disk_id.unwrap().high == 101);
+        let (_, _, offset, data) = replacement.next().unwrap();
+        assert_eq!((*offset, data.len()), (0, 8192));
+        assert!(replacement.next().is_none());
+    }
+    assert_eq!(writer.durable_cursor(active.chunk_id, 9).await.unwrap().offset, 0);
+    drop(writer);
+    let cold = make();
+    let memory = MemoryStreamStore::new(1024);
+    cold.bind_writer(name, 10, memory.claim_writer(name, 10).await.unwrap());
+    let recovered = cold.recover_tail(name, 10, &active).await.unwrap();
+    assert_eq!(recovered.physical_end, end);
+    assert_eq!(recovered.extents.len(), 2);
+}
+
+#[tokio::test]
 async fn cold_adapter_recovers_complete_writes_beyond_zero_checkpoint() {
     recover_case(false, false).await;
 }

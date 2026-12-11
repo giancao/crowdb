@@ -72,6 +72,7 @@ impl LifecycleHandler {
                 "chunk owner key does not match chunk type".into(),
             ));
         }
+        let next_strip_sequence = crate::allocator::strip_sequences(0, strip_count)?.end;
         let id = match chunk_id {
             Some(id) => id,
             None => self.generate_owned_chunk_id(chunk_type)?,
@@ -118,7 +119,7 @@ impl LifecycleHandler {
             acknowledged_cursor: 0,
             closed_strip_sequence: None,
             writer_lease_deadline_ms: writer_lease_deadline(now_ms, writer_epoch, writer_lease_ms),
-            next_strip_sequence: strip_count,
+            next_strip_sequence,
             cleanup_intents: Vec::new(),
             last_strip_replacement: None,
             owner_key,

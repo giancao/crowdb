@@ -85,6 +85,9 @@ Status TreeCore::State::install_split_sources(const SplitSourceSession &session,
 
 Status TreeCore::install_split_overlay(TreeCore &source, uint64_t journal_frontier)
 try {
+    if (detail::FlushRuntime::on_worker_thread()) {
+        return Status::unavailable("a runtime worker cannot wait for a split overlay");
+    }
     if (&source == this || config().runtime != source.config().runtime) {
         return Status::invalid_argument("split trees must be distinct and share their host runtime");
     }

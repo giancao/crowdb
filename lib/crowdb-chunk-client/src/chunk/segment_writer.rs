@@ -20,7 +20,7 @@ use crate::{ChunkAllocator, DiskWriter, IoError, Result};
 
 #[derive(Debug, Clone)]
 pub(crate) struct FailedSegmentWrite {
-    pub strip_sequence: u32,
+    pub strip_sequence: u16,
     pub segment: Segment,
     pub unit_bytes: u64,
     pub data: Vec<Bytes>,
@@ -31,7 +31,7 @@ pub(crate) type SegmentWriteHandle = JoinHandle<Option<FailedSegmentWrite>>;
 
 pub(crate) fn spawn_segment_write(
     disk_writer: Arc<dyn DiskWriter>,
-    strip_sequence: u32,
+    strip_sequence: u16,
     segment: Segment,
     unit_bytes: u64,
     data: Bytes,
@@ -41,7 +41,7 @@ pub(crate) fn spawn_segment_write(
 
 pub(crate) fn spawn_segment_write_views(
     disk_writer: Arc<dyn DiskWriter>,
-    strip_sequence: u32,
+    strip_sequence: u16,
     segment: Segment,
     unit_bytes: u64,
     data: Vec<Bytes>,
@@ -240,7 +240,7 @@ impl SegmentRepair<'_> {
     }
 }
 
-fn operation_id(chunk_id: ChunkId, strip_sequence: u32, segment: Segment) -> ChunkId {
+fn operation_id(chunk_id: ChunkId, strip_sequence: u16, segment: Segment) -> ChunkId {
     let disk = segment.disk_id.unwrap_or_default();
     ChunkId {
         high: chunk_id.high ^ disk.high ^ segment.allocation_ts,

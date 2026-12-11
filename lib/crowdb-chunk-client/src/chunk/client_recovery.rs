@@ -22,7 +22,7 @@ use crate::ChunkAllocator;
 struct Key {
     chunk_id: ChunkId,
     revision: u64,
-    strip_sequence: u32,
+    strip_sequence: u16,
     segment: Segment,
 }
 
@@ -108,7 +108,7 @@ impl ClientRecovery {
         &self,
         chunk_id: ChunkId,
         revision: u64,
-        strip_sequence: u32,
+        strip_sequence: u16,
         segment: Segment,
         shard_bytes: u64,
         offset: u64,

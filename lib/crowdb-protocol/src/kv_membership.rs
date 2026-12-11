@@ -22,6 +22,10 @@ pub enum GroupMembershipState {
     Ready,
 }
 
+/// The membership epoch of a group's first configuration: the record of it
+/// carries this epoch, and its replicas hold it from their creation.
+pub const FIRST_MEMBERSHIP_EPOCH: u64 = 1;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupMembership {
     pub store_id: u64,

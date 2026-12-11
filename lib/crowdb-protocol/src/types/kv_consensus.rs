@@ -284,24 +284,6 @@ pub struct ChosenNotification {
     pub ballot_round: u64,
 }
 
-/// R63: fire-and-forget batch chosen notice covering a slot range. Carries
-/// only `(start_slot, end_slot, term, leader_id)` — no per-slot payload. The
-/// follower checks its local acceptor for each slot and advances the chosen
-/// frontier for present ones; missing slots remain gaps for the full-accept
-/// catch-up to fill.
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
-pub struct BatchChosenNotification {
-    pub version: u32,
-    pub group_id: u64,
-    pub start_slot: u64,
-    pub end_slot: u64,
-    pub term: u64,
-    pub leader_id: u64,
-    /// R65: ballot round of the chosen values in this range. All slots in
-    /// the batch share the same ballot (leader's current ballot).
-    pub ballot_round: u64,
-}
-
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct LearnerStreamRequest {
     pub frame: Option<learner_stream_request::Frame>,
@@ -314,7 +296,6 @@ pub mod learner_stream_request {
         Accept(super::AcceptRequest),
         Heartbeat(super::HeartbeatRequest),
         Chosen(super::ChosenNotification),
-        BatchChosen(super::BatchChosenNotification),
     }
 }
 

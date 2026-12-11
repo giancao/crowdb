@@ -14,6 +14,7 @@ pub(super) struct ReplicaRollback<'a> {
     pub group_id: u64,
     pub replica_id: u64,
     pub target_node: u64,
+    /// The operation created the store on the target node.
     pub remove_store: bool,
     pub wired_peers: Vec<u64>,
 }
@@ -42,16 +43,31 @@ impl ReplicaRollback<'_> {
             .map(|_| ())
     }
 
+    /// Delete the replica by its id, then the store this operation created
+    /// when nothing else is in it: another group may have put a replica in
+    /// that store meanwhile, which is not this operation's to delete.
     async fn remove_target(&self) -> Result<()> {
         let client = server_client(self.ctx, self.target_node).await?;
-        if self.remove_store {
-            client.remove_store(self.store_id).await
-        } else {
-            client
-                .remove_replica(self.store_id, self.group_id, self.replica_id)
-                .await
+        match client
+            .remove_replica(self.store_id, self.group_id, self.replica_id)
+            .await
+        {
+            Err(error) if !already_absent(&error) => return Err(error),
+            _ => {}
+        }
+        if !self.remove_store {
+            return Ok(());
+        }
+        match client.remove_empty_store(self.store_id).await {
+            Err(error) if !still_used(&error) => Err(error),
+            _ => Ok(()),
         }
     }
+}
+
+/// The node keeps the store: a group is in it.
+fn still_used(error: &Error) -> bool {
+    matches!(error, Error::UpstreamRpc { status, .. } if status.contains("HTTP 409"))
 }
 
 /// Remove `replica_id` from a member's remotes when the member holds it as

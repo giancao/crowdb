@@ -61,8 +61,8 @@ impl CapacityPlan {
     }
 
     fn ahead(&self, limit: u64) -> u64 {
-        // Cover twice the observed preparation time, including allocation and every
-        // replica's initialization. Bound speculative capacity independently of
+        // Cover twice the observed preparation time, including allocation and
+        // layout validation. Bound speculative capacity independently of
         // stream length and leave room for the batch already being submitted.
         let latency = self.preparation.max(INITIAL_PREPARATION).as_nanos();
         u64::try_from(

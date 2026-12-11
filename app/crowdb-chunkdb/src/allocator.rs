@@ -35,6 +35,8 @@ const MAX_ALLOC_RETRIES: usize = 3;
 /// Allocator error.
 #[derive(Debug, thiserror::Error)]
 pub enum AllocError {
+    #[error("chunk strip sequence space exhausted")]
+    StripSequenceExhausted,
     #[error("no contiguous allocation available on disk group {0}")]
     NoSpace(u64),
     #[error("placement failed: {0}")]
@@ -87,7 +89,7 @@ pub enum StripAllocType {
 pub struct StripBatchSpec {
     pub strip_type: StripAllocType,
     pub unit_count: u32,
-    pub start_sequence: u32,
+    pub start_sequence: u16,
     pub strip_count: u32,
 }
 
@@ -95,6 +97,15 @@ pub struct ConversionGroupAllocation {
     pub mirrors: Vec<ChunkStrip>,
     pub parity_segments: Vec<Segment>,
     pub preferred_survivors: Vec<u32>,
+}
+
+/// The end is exclusive. u16::MAX is the exhausted cursor and the wire sentinel for an open strip.
+pub(crate) fn strip_sequences(start: u16, count: u32) -> Result<std::ops::Range<u16>, AllocError> {
+    let count = u16::try_from(count).map_err(|_| AllocError::StripSequenceExhausted)?;
+    let end = start
+        .checked_add(count)
+        .ok_or(AllocError::StripSequenceExhausted)?;
+    Ok(start..end)
 }
 
 /// Chunk allocator — orchestrates placement + parallel diskdb calls.
@@ -111,12 +122,14 @@ impl ChunkAllocator {
         snap: &TopologySnapshot,
         owner_chunk: &ChunkId,
         unit_count: u32,
-        start_sequence: u32,
+        start_sequence: u16,
         data_num: usize,
         code_num: usize,
         copy_count: usize,
         constraints: &PlacementConstraints,
     ) -> Result<ConversionGroupAllocation, AllocError> {
+        let count = u32::try_from(data_num).map_err(|_| AllocError::StripSequenceExhausted)?;
+        let sequences = strip_sequences(start_sequence, count)?;
         if copy_count < 1 {
             return Err(crate::selector::PlacementError::InvalidShape(
                 "conversion mirror copy count must be nonzero".into(),
@@ -165,7 +178,7 @@ impl ChunkAllocator {
         };
         let mut mirrors = Vec::with_capacity(data_num);
         let extras_start = data_num + code_num;
-        for index in 0..data_num {
+        for (index, sequence) in sequences.enumerate() {
             let mut mirror_segments = Vec::with_capacity(copy_count);
             mirror_segments.push(segments[index]);
             let start = extras_start + index * (copy_count - 1);
@@ -173,7 +186,7 @@ impl ChunkAllocator {
             mirrors.push(assemble_strip(
                 &mirror_segments,
                 StripAllocType::Mirror { copy_count },
-                start_sequence.saturating_add(u32::try_from(index).unwrap_or(u32::MAX)),
+                sequence,
                 unit_count,
                 (snap.unit_size_bytes() / 1024).max(1),
                 placement_priority(ec_plan.priority),
@@ -230,7 +243,7 @@ impl ChunkAllocator {
         owner_chunk: &ChunkId,
         strip_type: StripAllocType,
         unit_count: u32,
-        strip_sequence: u32,
+        strip_sequence: u16,
         constraints: &PlacementConstraints,
     ) -> Result<ChunkStrip, AllocError> {
         snap.validate_allocation_geometry()?;
@@ -330,13 +343,13 @@ impl ChunkAllocator {
         spec: StripBatchSpec,
         constraints: &PlacementConstraints,
     ) -> Result<Vec<ChunkStrip>, AllocError> {
-        let allocations = (0..spec.strip_count).map(|index| {
+        let allocations = strip_sequences(spec.start_sequence, spec.strip_count)?.map(|sequence| {
             self.allocate_strip(
                 snap,
                 owner_chunk,
                 spec.strip_type,
                 spec.unit_count,
-                spec.start_sequence.saturating_add(index),
+                sequence,
                 constraints,
             )
         });
@@ -783,7 +796,7 @@ fn extract_segments(strip: &ChunkStrip) -> Vec<Segment> {
 fn assemble_strip(
     segments: &[Segment],
     strip_type: StripAllocType,
-    strip_sequence: u32,
+    strip_sequence: u16,
     unit_count: u32,
     unit_kb: u32,
     placement_priority: PlacementPriority,
@@ -887,9 +900,21 @@ pub(crate) fn assess_physical_placement(
 }
 
 #[cfg(test)]
-mod placement_assessment_tests {
+mod tests {
     use super::*;
     use crate::topology::{DiskLocation, TopologyCache};
+
+    #[test]
+    fn strip_ids_stop_before_the_exhausted_cursor() {
+        let last = u16::MAX - 1;
+        assert_eq!(strip_sequences(last, 1).unwrap(), last..u16::MAX);
+        for (start, count) in [(last, 2), (u16::MAX, 1), (0, u32::from(u16::MAX) + 1)] {
+            assert!(matches!(
+                strip_sequences(start, count),
+                Err(AllocError::StripSequenceExhausted)
+            ));
+        }
+    }
 
     #[test]
     fn duplicate_physical_disk_is_reported_independently() {

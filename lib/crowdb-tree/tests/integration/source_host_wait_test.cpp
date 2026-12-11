@@ -149,6 +149,73 @@ TEST(SourceHostWait, SplitCaptureRejectsWorkerWaitBeforeCreatingASession)
     EXPECT_TRUE(tree.release_split_memtable_view(request.session).ok());
 }
 
+// The synchronous split and native-cursor entries wait for a publication.
+// Called on a runtime worker they return at once and change nothing; the
+// same calls succeed on the host thread afterwards.
+TEST(SourceHostWait, SplitInstallPublishAndNativeCursorRejectWorkerWait)
+{
+    Config             config;
+    TreeRuntimeOptions host;
+    host.workers         = 1;
+    host.backend_workers = 1;
+    ASSERT_TRUE(TreeRuntime::create(host, &config.runtime).ok());
+    Crowdbtree parent(config);
+    Crowdbtree child(config);
+    ASSERT_TRUE(parent.put("key", "value").ok());
+    uint64_t generation = 0;
+    uint64_t frontier   = 0;
+    ASSERT_TRUE(parent.begin_split_memtable_view(&generation, &frontier).ok());
+    ASSERT_EQ(frontier, 1U);
+
+    struct Request
+    {
+        Crowdbtree                          *parent;
+        Crowdbtree                          *child;
+        uint64_t                             generation;
+        Status                               install;
+        Status                               publish;
+        Status                               cursor;
+        std::unique_ptr<NativeFrameIterator> frames;
+        std::atomic<bool>                    done{false};
+    } request{.parent     = &parent,
+              .child      = &child,
+              .generation = generation,
+              .install    = Status::Ok(),
+              .publish    = Status::Ok(),
+              .cursor     = Status::Ok(),
+              .frames     = nullptr};
+
+    auto call = [](void *context) noexcept {
+        auto &state   = *static_cast<Request *>(context);
+        state.install = state.child->install_split_memtable_overlay(*state.parent, 1);
+        state.publish =
+            state.parent->publish_split_memtable_view(state.generation, 1, *state.child, KeyRange::unbounded());
+        state.cursor = state.parent->open_native_frame_iterator(nullptr, &state.frames);
+        state.done.store(true, std::memory_order_release);
+        state.done.notify_one();
+    };
+    auto *core = TreeCoreAccess::get(parent);
+    ASSERT_TRUE(core->binding()->cpu()->try_submit(core->binding()->lane(), call, &request).ok());
+    while (!request.done.load(std::memory_order_acquire)) {
+        request.done.wait(false);
+    }
+    EXPECT_EQ(request.install.code(), Code::kUnavailable) << request.install.to_string();
+    EXPECT_EQ(request.publish.code(), Code::kUnavailable) << request.publish.to_string();
+    EXPECT_EQ(request.cursor.code(), Code::kUnavailable) << request.cursor.to_string();
+    EXPECT_EQ(request.frames, nullptr);
+    EXPECT_EQ(child.contiguous_slot(), 0U);
+
+    auto status = child.install_split_memtable_overlay(parent, 1);
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    EXPECT_EQ(child.contiguous_slot(), 1U);
+    status = parent.publish_split_memtable_view(generation, 1, child, KeyRange::unbounded());
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    EXPECT_TRUE(parent.release_split_memtable_view(generation).ok());
+    status = parent.open_native_frame_iterator(nullptr, &request.frames);
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    EXPECT_NE(request.frames, nullptr);
+}
+
 TEST(SourceHostWait, PreparedFlushPreservesInputsAndResumesAnOrdinaryWriter)
 {
     Config             config;

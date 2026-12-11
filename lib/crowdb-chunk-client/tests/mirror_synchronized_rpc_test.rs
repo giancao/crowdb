@@ -184,10 +184,18 @@ async fn run_flow(repair: bool) {
     let flow = MirrorStripFlow::new(allocation, writer, 1, 1, true).unwrap();
     let operation = tokio::spawn(async move {
         let mut chunk = allocator::chunk();
+        chunk.chunk_type = ChunkType::Stream as i32;
         let data = Bytes::from_static(&[7; 32]);
-        flow.write(&mut chunk, 0, 0, data.clone(), data, &mut None)
-            .await
-            .unwrap();
+        flow.write_views(
+            &mut chunk,
+            0,
+            0,
+            vec![data.clone()],
+            &[data.slice(..16), data.slice(16..)],
+            &mut None,
+        )
+        .await
+        .unwrap();
     });
     let gated = if repair { 3 } else { 2 };
     peers[gated].wait_for_write().await;
@@ -198,6 +206,8 @@ async fn run_flow(repair: bool) {
     for (index, peer) in peers.iter().enumerate() {
         let expected = usize::from(index < 3 || repair);
         assert_eq!(peer.counts.writes.load(Ordering::Relaxed), expected);
+        assert_eq!(peer.counts.bytes.load(Ordering::Relaxed), 32 * expected);
+        assert_eq!(peer.counts.physical_bytes.load(Ordering::Relaxed), 32 * expected);
         assert_eq!(peer.counts.sync_requests.load(Ordering::Relaxed), expected);
         assert_eq!(peer.counts.fsyncs.load(Ordering::Relaxed), 0);
     }

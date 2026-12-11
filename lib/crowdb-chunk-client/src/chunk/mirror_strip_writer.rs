@@ -79,7 +79,7 @@ impl MirrorStripWriter {
         }
     }
 
-    fn geometry(&self) -> Result<(u64, u64, u32, Vec<Segment>)> {
+    fn geometry(&self) -> Result<(u64, u64, u16, Vec<Segment>)> {
         let strip = self
             .chunk
             .strips

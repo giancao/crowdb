@@ -8,6 +8,7 @@ use std::sync::Arc;
 use crowdb_protocol::key::{KvGroupMembersKey, KvNextReplicaKey, TextKey};
 use crowdb_protocol::kv_membership::{
     canonical_members, validate_single_voter_change, GroupMember, GroupMembership, GroupMembershipState,
+    FIRST_MEMBERSHIP_EPOCH,
 };
 
 use crate::{Error, GetOutcome, PaxosKvClient, ReadMode, Result, ScanOutcome};
@@ -112,7 +113,7 @@ impl GroupMembershipClient {
         }
     }
 
-    /// Create fresh membership at epoch one in Installing state.
+    /// Create fresh membership at the first epoch in Installing state.
     ///
     /// # Errors
     /// Existing authority returns conflict. Unknown CAS outcomes stay unknown;
@@ -129,7 +130,7 @@ impl GroupMembershipClient {
             GroupMembership {
                 store_id,
                 group_id,
-                epoch: 1,
+                epoch: FIRST_MEMBERSHIP_EPOCH,
                 members,
                 installation: GroupMembershipState::Installing {
                     previous_members: Vec::new(),

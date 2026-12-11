@@ -247,9 +247,9 @@ fn make_segments(chunk_id: ChunkId, count: usize, offset: &mut u64) -> Vec<Segme
     segments
 }
 
-fn make_strip(strip_seq: u32, data_num: u32, code_num: u32, segments: Vec<Segment>) -> ChunkStrip {
+fn make_strip(strip_seq: u16, data_num: u32, code_num: u32, segments: Vec<Segment>) -> ChunkStrip {
     ChunkStrip {
-        chunk_offset: strip_seq,
+        chunk_offset: u32::from(strip_seq),
         strip_sequence: strip_seq,
         unit_kb: 4,
         capacity: data_num,
@@ -282,7 +282,7 @@ impl ChunkAllocator for MockChunkAllocator {
         let total = data_num + code_num;
 
         let mut strips = Vec::with_capacity(req.strip_count as usize);
-        for sequence in 0..req.strip_count {
+        for sequence in 0..u16::try_from(req.strip_count).unwrap() {
             let segments = make_segments(chunk_id, total, &mut st.next_segment_offset);
             strips.push(make_strip(sequence, req.data_num, req.code_num, segments));
         }
@@ -300,7 +300,7 @@ impl ChunkAllocator for MockChunkAllocator {
             acknowledged_cursor: 0,
             closed_strip_sequence: None,
             writer_lease_deadline_ms: 0,
-            next_strip_sequence: req.strip_count,
+            next_strip_sequence: u16::try_from(req.strip_count).unwrap(),
             cleanup_intents: vec![],
             last_strip_replacement: None,
             owner_key: req.owner_key,
@@ -336,10 +336,11 @@ impl ChunkAllocator for MockChunkAllocator {
         let strip_seq = st
             .chunks
             .get(&(chunk_id.high, chunk_id.low))
-            .map_or(0, |e| e.0.len() as u32);
+            .map_or(0, |e| u16::try_from(e.0.len()).unwrap());
 
         let mut strips = Vec::with_capacity(req.strip_count as usize);
-        for index in 0..req.strip_count {
+        let count = u16::try_from(req.strip_count).unwrap();
+        for index in 0..count {
             let segments = make_segments(chunk_id, total, &mut st.next_segment_offset);
             strips.push(make_strip(
                 strip_seq.saturating_add(index),
@@ -355,7 +356,7 @@ impl ChunkAllocator for MockChunkAllocator {
             .expect("append to unknown chunk");
         entry.0.extend(strips.iter().cloned());
         Ok(AppendChunkResponse {
-            modify_ts: u64::from(strip_seq.saturating_add(req.strip_count)),
+            modify_ts: u64::from(strip_seq + count),
             strips,
             chunk: None,
         })
@@ -528,7 +529,7 @@ async fn stale_prefetch_reuses_the_strip_already_appended_by_another_writer() {
         .map(|sequence| {
             let mut strip = make_strip(sequence, 1, 1, make_segments(id, 2, &mut offset));
             strip.capacity = 4;
-            strip.chunk_offset = sequence * 4;
+            strip.chunk_offset = u32::from(sequence) * 4;
             strip
         })
         .collect();
@@ -680,7 +681,7 @@ async fn mirror_strip_writes_keep_four_in_flight_and_commit_in_order() {
     let mut offset = 0;
     let strips = (0..5)
         .map(|index| ChunkStrip {
-            chunk_offset: index * 4,
+            chunk_offset: u32::from(index) * 4,
             strip_sequence: index,
             unit_kb: 4,
             capacity: 4,

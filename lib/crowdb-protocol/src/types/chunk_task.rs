@@ -25,7 +25,7 @@ pub const RELOCATE_SEGMENT_KIND_VERSION: u16 = 1;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlacementRepairTaskPayload {
     pub chunk_id: ChunkId,
-    pub strip_sequence: u32,
+    pub strip_sequence: u16,
     pub placement_priority: i32,
     pub repair_rack: bool,
     pub repair_node: bool,

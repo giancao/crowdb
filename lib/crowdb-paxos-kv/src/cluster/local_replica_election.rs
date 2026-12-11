@@ -52,9 +52,20 @@ impl PxLocalReplica {
     /// The term of a replica that starts in membership epoch `epoch` is at
     /// least the epoch's lowest term. The floor is not journaled: it follows
     /// from the persisted epoch.
+    ///
+    /// A replica that has been in no term has no tenure to end: it takes the
+    /// floor in the role it was created with. Any other replica below the
+    /// floor becomes a follower.
     pub fn restore_membership_epoch(&self, epoch: u64) {
         let floor = membership_epoch_floor(epoch);
-        if floor > self.current_term() {
+        let created = self.with_election_state(|state| {
+            let created = state.current_term == 0 && state.voted_for.is_none();
+            if created {
+                state.current_term = floor;
+            }
+            created
+        });
+        if !created && floor > self.current_term() {
             self.become_follower(floor);
         }
     }

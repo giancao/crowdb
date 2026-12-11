@@ -105,7 +105,7 @@ impl ChunkdbRpcService {
                             strip_sequence: value.strip_sequence(),
                             action,
                             acknowledged_cursor: value.acknowledged_cursor(),
-                            closed_strip_sequence: (value.closed_strip_sequence() != u32::MAX)
+                            closed_strip_sequence: (value.closed_strip_sequence() != u16::MAX)
                                 .then(|| value.closed_strip_sequence()),
                         },
                     ))

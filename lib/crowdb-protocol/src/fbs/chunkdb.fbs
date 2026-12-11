@@ -112,7 +112,7 @@ table FBPlacementAssessment {
 // A single strip within a chunk.
 table FBChunkStrip {
     chunk_offset:uint32;
-    strip_sequence:uint32;
+    strip_sequence:uint16;
     unit_kb:uint32;
     capacity:uint32;
     create_ts_ms:uint64;
@@ -140,9 +140,9 @@ table FBChunk {
     chunk_type:FBChunkType;
     writer_epoch:uint64;
     acknowledged_cursor:uint64;
-    closed_strip_sequence:uint32 = 4294967295;
+    closed_strip_sequence:uint16 = 65535;
     writer_lease_deadline_ms:uint64;
-    next_strip_sequence:uint32;
+    next_strip_sequence:uint16;
     cleanup_intents:[FBStripCleanupIntent];
     last_strip_replacement:crowdb.rpc.proto.FBInt128;
     owner_key:[ubyte];
@@ -245,7 +245,7 @@ table FBStripReservationGroup {
     data_num:uint32;
     code_num:uint32;
     planned_cursors:[uint64];
-    planned_closed_sequences:[uint32];
+    planned_closed_sequences:[uint16];
 }
 
 table FBReserveStripGroupRequest {
@@ -284,10 +284,10 @@ table FBMutateStripReservationRequest {
     group_id:crowdb.rpc.proto.FBInt128;
     writer_epoch:uint64;
     lease_generation:uint64;
-    strip_sequence:uint32;
+    strip_sequence:uint16;
     action:FBStripReservationAction;
     acknowledged_cursor:uint64;
-    closed_strip_sequence:uint32 = 4294967295;
+    closed_strip_sequence:uint16 = 65535;
     lease_ms:uint64;
     failed_parity:crowdb.diskdb.proto.FBSegment;
 }
@@ -312,7 +312,7 @@ table FBAdvanceChunkWriteRequest {
     writer_epoch:uint64;
     expected_modify_ts:uint64;
     acknowledged_cursor:uint64;
-    closed_strip_sequence:uint32 = 4294967295;
+    closed_strip_sequence:uint16 = 65535;
     writer_lease_ms:uint64;
 }
 
@@ -669,7 +669,7 @@ table FBAdHocEcRecoveryRequest {
     version:uint16;
     chunk_id:crowdb.rpc.proto.FBInt128;
     expected_modify_ts:uint64;
-    strip_sequence:uint32;
+    strip_sequence:uint16;
     failed_segment:crowdb.diskdb.proto.FBSegment;
     operation_id:crowdb.rpc.proto.FBInt128;
     request_full_block:bool;

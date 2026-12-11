@@ -17,6 +17,10 @@ use crowdb_paxos_kv_server::recovery::restore::{load_local_groups, LocalGroup};
 use crowdb_paxos_kv_server::recovery::startup::{create_group_with_wal, store_wal_root};
 use crowdb_paxos_kv_server::store_registry::PaxosKvStoreRegistry;
 
+/// The lowest term of a group's first membership epoch: the terms a
+/// journal of that epoch holds are above it.
+const FIRST_EPOCH_TERM: u64 = crowdb_paxos_kv::paxos::membership_epoch_floor(1);
+
 #[cfg(target_os = "linux")]
 #[path = "startup_test/reclamation.rs"]
 mod reclamation;
@@ -196,7 +200,7 @@ async fn create_group_with_wal_restores_and_resumes_at_next_slot() {
         &PxLogEntry {
             slot: 1,
             ballot: PxBallot::new(2, replica_id),
-            term: 2,
+            term: FIRST_EPOCH_TERM + 2,
             payload: Bytes::new().into(),
         },
     ))
@@ -206,13 +210,13 @@ async fn create_group_with_wal_restores_and_resumes_at_next_slot() {
     let accepted_entry = PxLogEntry {
         slot: 2,
         ballot: PxBallot::new(3, replica_id),
-        term: 3,
+        term: FIRST_EPOCH_TERM + 3,
         payload: Bytes::from(encode_put_payload(b"restore-key", b"restore-value")).into(),
     };
     wal.append(&WALRecord::from_accepted(group_id, &accepted_entry))
         .await
         .unwrap();
-    wal.append(&WALRecord::from_vote_granted(group_id, 5, 99))
+    wal.append(&WALRecord::from_vote_granted(group_id, FIRST_EPOCH_TERM + 5, 99))
         .await
         .unwrap();
     wal.seal_all().await.unwrap();
@@ -237,12 +241,15 @@ async fn create_group_with_wal_restores_and_resumes_at_next_slot() {
     .unwrap();
 
     let replica = group.local_replica();
-    assert_eq!(replica.current_term(), 5);
+    assert_eq!(replica.current_term(), FIRST_EPOCH_TERM + 5);
     assert_eq!(replica.voted_for(), Some(99));
     assert_eq!(replica.accepted_at(2).await, Some(accepted_entry.clone()));
     assert_eq!(
         replica.promised_at(1).await,
-        Some(PxProposalNumber::new(2, PxBallot::new(2, replica_id)))
+        Some(PxProposalNumber::new(
+            FIRST_EPOCH_TERM + 2,
+            PxBallot::new(2, replica_id)
+        ))
     );
     // Accepted is not chosen: the restore applies nothing. Alone in its
     // group, the replica is elected and its recovery decides both slots.

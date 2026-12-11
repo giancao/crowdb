@@ -3,12 +3,9 @@
 
 //! Fresh attributed Stream/Wal allocation before attachment publication.
 
-use crate::perf::{perf, PhaseTimer};
-use bytes::Bytes;
 use crowdb_chunk_client::STREAM_STRIP_BYTES;
 use crowdb_protocol::chunk_stream::StreamPurpose;
 use crowdb_protocol::chunkdb::rpc::{AllocateChunkRequest, Chunk, ChunkState, ChunkStrip, Strip, StripType};
-use futures::{stream::FuturesUnordered, StreamExt};
 
 use super::{
     io_error, progress, ActiveChunkDescriptor, Ordering, ProductionStreamChunkStore, Result, StreamError,
@@ -63,7 +60,7 @@ impl ProductionStreamChunkStore {
         let state = self.install(chunk.clone())?;
         // ChunkDB minted this identity. Frames from prior owners fail the footer check.
         state
-            .initialized_capacity
+            .validated_capacity
             .store(STREAM_STRIP_BYTES, Ordering::Release);
         state.fresh_grouped_allocation.store(true, Ordering::Release);
         Ok(ActiveChunkDescriptor {
@@ -74,61 +71,18 @@ impl ProductionStreamChunkStore {
             capacity: STREAM_STRIP_BYTES,
         })
     }
-
-    pub(super) async fn initialize_strips(&self, chunk: &Chunk, strips: &[ChunkStrip]) -> Result<()> {
-        // Await every submitted synchronization even if another strip failed.
-        let mut pending = FuturesUnordered::new();
-        let mut strips = strips.iter();
-        // Bound mirrored zeroing bursts so initialization leaves transport
-        // capacity for writes using the already initialized prefix.
-        for strip in strips.by_ref().take(2) {
-            pending.push(self.initialize_strip(chunk, strip));
-        }
-        let mut error = None;
-        while let Some(result) = pending.next().await {
-            if let Err(failure) = result {
-                error.get_or_insert(failure);
-            }
-            if let Some(strip) = strips.next() {
-                pending.push(self.initialize_strip(chunk, strip));
-            }
-        }
-        error.map_or(Ok(()), Err)
-    }
-
-    pub(super) async fn initialize_strip(&self, chunk: &Chunk, strip: &ChunkStrip) -> Result<()> {
-        let _timer = PhaseTimer::start(&perf().initialize);
-        let mirror = validate_mirror_segments(chunk, strip, self.mirror_copies)?;
-        let unit_bytes = u64::from(strip.unit_kb) * 1024;
-        let strip_bytes = usize::try_from(STREAM_STRIP_BYTES).expect("bounded stream strip");
-        let zeroes = Bytes::from(vec![0; strip_bytes]);
-        let name = StreamName::from_chunk_owner_key(&chunk.owner_key).ok_or(StreamError::StaleWriter)?;
-        let disk_writer = self.owned_disk_writer(self.owner_context(name, chunk.writer_epoch)?);
-        let writes = mirror.segments.iter().map(|segment| {
-            disk_writer.initialize_synchronized_at_byte_offset(segment, unit_bytes, 0, zeroes.clone())
-        });
-        let results = futures::future::join_all(writes).await;
-        for result in results {
-            result.map_err(io_error)?;
-        }
-        Ok(())
-    }
 }
 
-fn validate_mirror_segments<'a>(
-    chunk: &Chunk,
-    strip: &'a ChunkStrip,
-    required: u32,
-) -> Result<&'a crowdb_protocol::chunkdb::rpc::MirrorStrip> {
+pub(super) fn validate_mirror_segments(chunk: &Chunk, strip: &ChunkStrip, required: u32) -> Result<()> {
     progress::ensure_mirror_copies(strip, required)?;
     if u64::from(strip.capacity) * 1024 != STREAM_STRIP_BYTES {
         return Err(StreamError::Corruption(
-            "stream strip has invalid initialization capacity".into(),
+            "stream strip has invalid capacity".into(),
         ));
     }
     let Some(Strip::MirrorStrip(mirror)) = &strip.strip else {
         return Err(StreamError::Corruption(
-            "fresh stream allocation is not mirrored".into(),
+            "stream allocation is not mirrored".into(),
         ));
     };
     let unit_bytes = u64::from(strip.unit_kb) * 1024;
@@ -150,11 +104,11 @@ fn validate_mirror_segments<'a>(
             })
         {
             return Err(StreamError::Corruption(
-                "fresh stream segment identity or geometry is invalid".into(),
+                "stream segment identity or geometry is invalid".into(),
             ));
         }
     }
-    Ok(mirror)
+    Ok(())
 }
 
 fn validate_allocation(chunk: &Chunk, name: StreamName, epoch: u64, purpose: StreamPurpose) -> Result<()> {

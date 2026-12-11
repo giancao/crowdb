@@ -77,9 +77,7 @@ impl LifecycleHandler {
         } else {
             chunk.next_strip_sequence
         };
-        let next_strip_sequence = start_seq
-            .checked_add(strip_count)
-            .ok_or_else(|| LifecycleError::InvalidRequest("chunk strip sequence space exhausted".into()))?;
+        let next_strip_sequence = crate::allocator::strip_sequences(start_seq, strip_count)?.end;
 
         super::validate_batch_capacity(
             chunk.capacity,
@@ -112,7 +110,7 @@ impl LifecycleHandler {
         chunk_id: &ChunkId,
         mut chunk: super::Chunk,
         mut appended: Vec<super::ChunkStrip>,
-        next_strip_sequence: u32,
+        next_strip_sequence: u16,
     ) -> Result<AppendChunkOutcome, LifecycleError> {
         let publication = async {
             let guard = if let Some(locks) = &self.locks {
