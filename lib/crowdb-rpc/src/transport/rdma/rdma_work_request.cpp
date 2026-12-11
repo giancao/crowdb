@@ -17,19 +17,22 @@ RdmaTransport::WorkRequest *RdmaTransport::acquire_work(WorkKind kind, Connectio
                                                         Buffer *prefix)
 {
     auto owner = conn->weak_from_this().lock();
-    if (owner == nullptr)
+    if (owner == nullptr) {
         return nullptr;
+    }
     auto          *pools    = pools_for(conn);
     const uint32_t cq_index = pools == nullptr ? 0 : pools->cq_index;
-    if (cq_index >= completion_queues_.size())
+    if (cq_index >= completion_queues_.size()) {
         return nullptr;
+    }
     auto &queue = *completion_queues_[cq_index];
     for (uint32_t attempt = 0; attempt < config_.cq_depth; ++attempt) {
         const uint32_t index = queue.next_work.fetch_add(1, std::memory_order_relaxed) % config_.cq_depth;
         auto          &work  = queue.work_requests[index];
         uint64_t       empty = 0;
-        if (!work.token.compare_exchange_strong(empty, WORK_RESERVED, std::memory_order_acq_rel))
+        if (!work.token.compare_exchange_strong(empty, WORK_RESERVED, std::memory_order_acq_rel)) {
             continue;
+        }
         work.kind = kind;
         work.conn = std::move(owner);
         work.connection_identity.store(conn, std::memory_order_relaxed);
@@ -44,9 +47,10 @@ RdmaTransport::WorkRequest *RdmaTransport::acquire_work(WorkKind kind, Connectio
         work.sequence       = slot->sequence;
         work.logical_offset = slot->logical_offset;
         uint64_t generation = queue.generation.fetch_add(1, std::memory_order_relaxed);
-        if (generation == 0)
+        if (generation == 0) {
             generation = queue.generation.fetch_add(1, std::memory_order_relaxed);
-        const uint64_t global_index = static_cast<uint64_t>(cq_index) * config_.cq_depth + index;
+        }
+        const uint64_t global_index = (static_cast<uint64_t>(cq_index) * config_.cq_depth) + index;
         work.token.store((generation << 32) | global_index, std::memory_order_release);
         return &work;
     }
@@ -57,8 +61,9 @@ RdmaTransport::WorkRequest *RdmaTransport::claim_work(uint64_t token)
 {
     const auto index = static_cast<uint32_t>(token);
     if (token == 0 || token == WORK_RESERVED ||
-        static_cast<uint64_t>(index) >= static_cast<uint64_t>(config_.cq_depth) * config_.cq_count)
+        static_cast<uint64_t>(index) >= static_cast<uint64_t>(config_.cq_depth) * config_.cq_count) {
         return nullptr;
+    }
     auto &work = completion_queues_[index / config_.cq_depth]->work_requests[index % config_.cq_depth];
     return work.token.compare_exchange_strong(token, WORK_RESERVED, std::memory_order_acq_rel) ? &work : nullptr;
 }
@@ -77,8 +82,9 @@ void RdmaTransport::release_work(WorkRequest *work)
 void RdmaTransport::dispatch_completion(const ibv_wc &wc)
 {
     WorkRequest *work = claim_work(wc.wr_id);
-    if (work == nullptr)
+    if (work == nullptr) {
         return;
+    }
     // Error completions do not provide a trustworthy opcode. The retained
     // work record owns dispatch, even after disconnect or QP destruction.
     auto &queue   = *completion_queues_[static_cast<uint32_t>(wc.wr_id) / config_.cq_depth];
@@ -99,8 +105,9 @@ void RdmaTransport::dispatch_completion(const ibv_wc &wc)
         else {
             valid = wc.byte_len <= work->slot->capacity &&
                     parse_rdma_aggregate(std::span(work->slot->data, wc.byte_len), aggregate);
-            for (uint32_t index = 0; valid && index < aggregate.count; ++index)
+            for (uint32_t index = 0; valid && index < aggregate.count; ++index) {
                 application |= aggregate.frames[index].header.msg_type != RDMA_HANDSHAKE_MSG_TYPE;
+            }
         }
         deferred = application;
     }
@@ -110,7 +117,7 @@ void RdmaTransport::dispatch_completion(const ibv_wc &wc)
     }
     if (deferred || !release_completed_receive(work, wc)) {
         const uint32_t index = static_cast<uint32_t>(wc.wr_id) / config_.cq_depth;
-        completion_queues_[index]->deferred.push_back({work, wc});
+        completion_queues_[index]->deferred.push_back({.work = work, .completion = wc});
         if (work->pools != nullptr) {
             ++work->pools->deferred_receives;
         }

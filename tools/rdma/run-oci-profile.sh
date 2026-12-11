@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the R239 OCI profiles. The host owns the kernel driver and HCA; the
+# Run the OCI profiles. The host owns the kernel driver and HCA; the
 # image supplies userspace verbs, CM, and provider libraries.
 set -Eeuo pipefail
 

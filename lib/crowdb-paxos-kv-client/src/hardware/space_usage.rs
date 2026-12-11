@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! R74 §10 — space-usage aggregation client. Reads
+//! space-usage aggregation client. Reads
 //! `/hw/dg_usage/<dg_id>` summaries from group 0 (piggybacked on
 //! diskdb keepalive) and joins them with the hardware hierarchy for
 //! cluster/rack/node/disk-group capacity views.

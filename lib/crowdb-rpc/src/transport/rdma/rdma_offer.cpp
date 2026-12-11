@@ -11,15 +11,17 @@ constexpr uint32_t OFFER_MAGIC = 0x434d5244;
 
 void put(std::span<uint8_t> bytes, size_t offset, uint64_t value, size_t size)
 {
-    for (size_t index = 0; index < size; ++index)
+    for (size_t index = 0; index < size; ++index) {
         bytes[offset + index] = static_cast<uint8_t>(value >> (index * 8));
+    }
 }
 
 uint64_t get(std::span<const uint8_t> bytes, size_t offset, size_t size)
 {
     uint64_t value = 0;
-    for (size_t index = 0; index < size; ++index)
+    for (size_t index = 0; index < size; ++index) {
         value |= static_cast<uint64_t>(bytes[offset + index]) << (index * 8);
+    }
     return value;
 }
 } // namespace
@@ -45,8 +47,9 @@ bool parse_rdma_offer(std::span<const uint8_t> bytes, RdmaCmOffer *out)
 {
     if (out == nullptr || bytes.size() < RDMA_CM_OFFER_SIZE || get(bytes, 0, 4) != OFFER_MAGIC ||
         get(bytes, 4, 2) != RDMA_PROTOCOL_VERSION ||
-        get(bytes, 12, 4) > static_cast<uint32_t>(RdmaWireLayout::ControlData))
+        get(bytes, 12, 4) > static_cast<uint32_t>(RdmaWireLayout::ControlData)) {
         return false;
+    }
     RdmaCmOffer offer;
     offer.receive_frame_limit       = static_cast<uint16_t>(get(bytes, 6, 2));
     offer.receive_slot_capacity     = static_cast<uint32_t>(get(bytes, 8, 4));
@@ -58,8 +61,9 @@ bool parse_rdma_offer(std::span<const uint8_t> bytes, RdmaCmOffer *out)
     offer.max_control_message_bytes = static_cast<uint32_t>(get(bytes, 48, 4));
     if (!valid_rdma_wire_capacity(offer.receive_slot_capacity, offer.wire_layout) || offer.receive_frame_limit == 0 ||
         offer.receive_frame_limit > 256 || offer.generation == 0 || offer.identity == 0 ||
-        (offer.expected_generation == 0) != (offer.expected_identity == 0) || offer.max_control_message_bytes == 0)
+        (offer.expected_generation == 0) != (offer.expected_identity == 0) || offer.max_control_message_bytes == 0) {
         return false;
+    }
     *out = offer;
     return true;
 }
@@ -76,13 +80,16 @@ std::array<uint8_t, RDMA_CM_OFFER_SIZE> serialize_rdma_reply(const RdmaEndpointC
 bool validate_rdma_offer(const RdmaCmOffer &offer, const RdmaEndpointCapability &local,
                          const RdmaEndpointCapability *expected_peer, bool require_preflight)
 {
-    if (offer.wire_layout != local.wire_layout)
+    if (offer.wire_layout != local.wire_layout) {
         return false;
-    if (require_preflight && offer.expected_generation == 0)
+    }
+    if (require_preflight && offer.expected_generation == 0) {
         return false;
+    }
     if (offer.expected_generation != 0 &&
-        (offer.expected_generation != local.generation || offer.expected_identity != rdma_capability_identity(local)))
+        (offer.expected_generation != local.generation || offer.expected_identity != rdma_capability_identity(local))) {
         return false;
+    }
     return expected_peer == nullptr || (offer.generation == expected_peer->generation &&
                                         offer.identity == rdma_capability_identity(*expected_peer) &&
                                         offer.receive_slot_capacity == expected_peer->receive_slot_capacity &&

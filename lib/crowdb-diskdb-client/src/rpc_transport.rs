@@ -3,7 +3,7 @@
 
 #![allow(clippy::missing_errors_doc)]
 
-//! crowdb-rpc transport for `DiskdbClient` (R115 migration).
+//! crowdb-rpc transport for `DiskdbClient` (migration).
 //!
 //! Builds flatbuffer requests, sends via `RpcClient::call`, awaits
 //! `CallFuture`, and parses flatbuffer responses into the existing

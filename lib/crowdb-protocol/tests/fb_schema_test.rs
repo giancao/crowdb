@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! Flatbuffer control-message schema layout tests (R104).
+//! Flatbuffer control-message schema layout tests.
 
 use crowdb_protocol::diskdb_fb::{
     FBExecuteRelocationRequest, FBExecuteRelocationRequestArgs, FBInt128 as FBDiskdbInt128, FBSegment,

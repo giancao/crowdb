@@ -363,7 +363,7 @@ pub trait KVEngine: Send + Sync {
         None
     }
 
-    /// Cadence-driven block compaction (R129). Selects sparse source blocks,
+    /// Cadence-driven block compaction. Selects sparse source blocks,
     /// relocates their live extents through a snapshot, and deletes blocks
     /// unreachable from any retained root. Non-block stores and disabled
     /// configurations return a no-op result. Default is a no-op.

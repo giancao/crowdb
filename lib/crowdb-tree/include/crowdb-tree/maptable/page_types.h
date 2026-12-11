@@ -68,7 +68,7 @@ struct PageBase
     uint32_t durable_plen = 0;
 
     // Logical-clock stamp of this page's last `Crowdbtree::resident()` touch
-    // (plan-tree #17), used to rank eviction candidates by real recency
+    //, used to rank eviction candidates by real recency
     // instead of arbitrary DFS order. Updated with a single relaxed atomic
     // store on every access -- no lock, so the lock-free read path stays
     // lock-free. `0` (never touched since construction) sorts oldest/most
@@ -76,7 +76,7 @@ struct PageBase
     // should be at least as evictable as one that's actually been used.
     std::atomic<uint64_t> last_touch_tick{0};
 
-    // R6: cross-thread pin state for handoff paths (get_async slow path,
+    // Cross-thread pin state for handoff paths (get_async slow path,
     // snapshot_view → PinnedSnapshot). Composes with EBR: EBR protects the
     // same-thread walk; pin_state_ extends page lifetime across threads after
     // the walk hands off a borrowed Slice or pinned snapshot. NOT touched on
@@ -122,7 +122,7 @@ struct PageBase
 // One leaf entry: key + encoded slot-aware cell payload (see cell.h). The key is
 // std::string (copyable/SSO); the cell is a move-only `buffer` (single-allocation,
 // SBO-inline for small cells) so it moves end-to-end from the MemTable into the
-// leaf frame with no intermediate copy (plan-tree #5 B2c).
+// leaf frame with no intermediate copy.
 struct leaf_entry
 {
     std::string key;

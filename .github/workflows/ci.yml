@@ -38,10 +38,12 @@ jobs:
       uses: ./.github/actions/compilation-cache
     - name: Check formatting
       run: pixi run cargo fmt --all -- --check
+    - name: Check C++ formatting
+      run: pixi run tree-fmt-check
     - name: Check CI test tasks
       run: pixi run check-ci-test-tasks
-    - name: Run clippy
-      run: pixi run cargo clippy --all-targets -- -D warnings
+    - name: Run lint checks and clippy
+      run: pixi run rs-lint
 
   CppTests:
     runs-on: ubuntu-24.04
@@ -49,6 +51,8 @@ jobs:
     - uses: actions/checkout@v4
       with:
         submodules: true
+        # A pull request checks out the merge commit; its first parent is the base.
+        fetch-depth: 2
     - name: Free disk space
       run: |
         sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache
@@ -78,6 +82,11 @@ jobs:
         CCACHE_COMPILERCHECK: content
         CCACHE_MAXSIZE: 1G
       run: pixi run test-cpp
+    - name: Lint changed C++ sources
+      if: github.event_name == 'pull_request'
+      env:
+        CT_LINT_WARNINGS_AS_ERRORS: "1"
+      run: pixi run tree-lint --since HEAD^1
     - name: Report compiler cache usage
       run: ccache --show-stats
     - name: Capture runner state on failure

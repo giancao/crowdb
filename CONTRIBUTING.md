@@ -36,7 +36,9 @@ pixi run ts-lint
 pixi run test-console-ui
 ```
 
-For changed C++ files, run `clang-format --dry-run --Werror` and `tree-lint` through Pixi, passing the affected file paths. `tree-fmt` rewrites all C++ trees listed in its task; it is not limited to changed files.
+For changed C++ files, run `clang-format --dry-run --Werror` and `tree-lint` through Pixi, passing the affected file paths. `tree-fmt` rewrites all C++ trees listed in its task; it is not limited to changed files. `tree-fmt-check` verifies the same trees without rewriting them.
+
+On a host without swap, run heavy builds and suites inside a memory-capped scope: `pixi run guarded pixi run test-storage`.
 
 Playwright uses an installed system browser; do not install one locally. See [pixi.toml](pixi.toml) for tasks and environments, and [tools/README.md](tools/README.md) for test selection, scripts, and CI coverage.
 
@@ -58,6 +60,10 @@ pixi run test-oci-image-acceptance
 Public [design articles](doc/design/README.md) explain architecture and advantages in English; update them only for an explicit documentation task. Keep usage instructions in the owning README and public documents self-contained.
 
 ## Code and tests
+
+Comments and documentation describe behavior in their own words; they do not cite tracker numbers or planning documents. `pixi run check-tracker-refs` enforces this for new lines.
+
+`pixi run rs-lint` holds per-file counts of locks, blocking bridges, lint allowances and oversized files at the baseline in `tools/ci-checks/code-ratchets.json`. A count may fall. An agreed addition raises its entry in the same change, so the exception is visible in review.
 
 ### Rust
 

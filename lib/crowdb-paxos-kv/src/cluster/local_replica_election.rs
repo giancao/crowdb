@@ -320,14 +320,14 @@ impl PxLocalReplica {
         }
         if success {
             self.publish_term(term);
-            // R63: reset the election deadline first (liveness). The follower
+            // Reset the election deadline first (liveness). The follower
             // has confirmed the leader is alive (term check passed) and must
             // not time out regardless of how long the background apply takes.
             self.deadline_reset_signal.notify_one();
             // Timestamp the heartbeat so the metrics snapshot can
             // report `last_heartbeat_age_ms`.
             self.note_heartbeat_received();
-            // R63: store the leader's commit point and wake the background
+            // Store the leader's commit point and wake the background
             // apply loop. The heartbeat reply returns immediately with the
             // current `contiguous_applied` (which may lag behind
             // `known_commit_slot`). The leader's catch-up replay handles

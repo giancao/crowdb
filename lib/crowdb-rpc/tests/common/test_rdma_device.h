@@ -19,23 +19,28 @@ struct TestRdmaDevice
         auto   device  = std::make_shared<TestRdmaDevice>();
         int    count   = 0;
         auto **devices = ibv_get_device_list(&count);
-        if (devices == nullptr)
+        if (devices == nullptr) {
             return nullptr;
-        for (int index = 0; index < count && device->context == nullptr; ++index)
+        }
+        for (int index = 0; index < count && device->context == nullptr; ++index) {
             device->context = ibv_open_device(devices[index]);
+        }
         ibv_free_device_list(devices);
-        if (device->context == nullptr)
+        if (device->context == nullptr) {
             return nullptr;
+        }
         device->pd = ibv_alloc_pd(device->context);
         return device->pd == nullptr ? nullptr : device;
     }
 
     ~TestRdmaDevice()
     {
-        if (pd != nullptr)
+        if (pd != nullptr) {
             release_result->store(ibv_dealloc_pd(pd), std::memory_order_release);
-        if (context != nullptr)
+        }
+        if (context != nullptr) {
             ibv_close_device(context);
+        }
     }
 };
 } // namespace crowdb::rpc

@@ -78,7 +78,7 @@ pub(crate) struct ReadRegistryHandles {
     pub(crate) minslot_fallback: Arc<Counter>,
     pub(crate) barrier: Arc<LatencySummary>,
     pub(crate) engine_get: Arc<LatencySummary>,
-    /// R35 apply-fence wait latency (fast path is a single atomic load).
+    /// Apply-fence wait latency (fast path is a single atomic load).
     pub(crate) apply_fence: Arc<LatencySummary>,
     /// End-to-end read latency: `resolve_read_point` + `engine_get`.
     pub(crate) e2e: Arc<LatencySummary>,
@@ -94,7 +94,7 @@ pub(crate) struct PendingReadBarrier {
     pub(crate) waiters: Vec<tokio::sync::oneshot::Sender<ReadBarrierOutcome>>,
 }
 
-/// R45: an accumulating batch for the *next* Paxos round. Held in
+/// An accumulating batch for the *next* Paxos round. Held in
 /// `PxGroup::coalescer` while a round is in flight — ops that arrive
 /// during the round append here instead of starting their own round.
 /// When the in-flight round completes, this batch is drained and
@@ -244,7 +244,7 @@ pub struct PxGroup {
     pub(crate) last_wal_flush_time: parking_lot::Mutex<std::time::Instant>,
     /// Monotonic timestamp of the last `compact_sparse_blocks` pass. Used by
     /// `run_pass` to gate cadence-driven block compaction on
-    /// `merge_gc_interval_ms` (R129).
+    /// `merge_gc_interval_ms`.
     pub(crate) last_merge_gc_time_ms: AtomicU64,
     /// Gap 5 step 2: notified when a memtable freeze happens in the C++
     /// engine, so the maintenance loop can flush immediately instead of
@@ -295,11 +295,11 @@ pub struct PxGroup {
     pub(crate) coalesce_empty_drain_gate: std::sync::atomic::AtomicU8,
     #[cfg(feature = "test-util")]
     pub(crate) repair_gate: std::sync::atomic::AtomicU8,
-    /// R36 self-weak back-reference, set once the group is wrapped in an
+    /// Self-weak back-reference, set once the group is wrapped in an
     /// [`Arc`] via [`Self::set_self_weak`]. Coalescer tasks upgrade this only
     /// for one operation, so a watchdog cannot keep the group alive.
     pub(crate) self_weak: OnceLock<Weak<PxGroup>>,
-    /// R45 coalescer state. `None` when idle (no round in flight, no
+    /// Coalescer state. `None` when idle (no round in flight, no
     /// batch accumulating); `Some(PendingBatch)` while a Paxos round is
     /// in flight and ops are accumulating for the next round. Drained on
     /// round completion to start the next round, or on `max_keys`
@@ -318,7 +318,7 @@ pub struct PxGroup {
     /// group shutdown through the cold-path async mutex.
     pub(crate) coalesce_watchdog_handle:
         OnceLock<Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>>,
-    /// R59 snapshot versioning API: per-group snapshot handle registry.
+    /// Snapshot versioning API: per-group snapshot handle registry.
     /// Each entry is a pinned `SnapshotHandle` with a lease/expiry. Reaped
     /// lazily on `create`/`list`/`scan` when the lease has elapsed.
     pub(crate) snapshots: DashMap<u64, Arc<SnapshotHandle>>,
@@ -331,7 +331,7 @@ pub struct PxGroup {
     pub watch_registry: Arc<crate::cluster::watch_registry::WatchRegistry>,
 }
 
-/// R59 snapshot versioning API: a pinned point-in-time-consistent L1 view.
+/// Snapshot versioning API: a pinned point-in-time-consistent L1 view.
 /// Created by `kv_create_snapshot` (flush + `snapshot_view`), iterated by
 /// `kv_snapshot_scan` (binary-search + linear scan over `entries`),
 /// released by `kv_release_snapshot` (drop from the registry). Reaped
@@ -493,7 +493,7 @@ impl PxGroup {
         self.node_config_store = Some((store, store_id, group_id));
     }
 
-    /// Enable or disable R17 async engine apply (return Chosen before
+    /// Enable or disable async engine apply (return Chosen before
     /// local engine apply completes). Default off.
     pub fn set_async_engine_apply(&mut self, enabled: bool) {
         self.config.async_engine_apply = enabled;
@@ -629,7 +629,7 @@ impl PxGroup {
         *guard = Some(handle);
     }
 
-    /// Set the `Weak<PxGroup>` self-reference used by the R36 coalescer to
+    /// Set the `Weak<PxGroup>` self-reference used by the coalescer to
     /// spawn per-batch flush tasks without holding a strong self-reference.
     /// Must be called once after the group is wrapped in an [`Arc`]; idempotent
     /// (a second call is a no-op). Mirrors the `Weak` back-reference pattern of
@@ -739,7 +739,7 @@ impl PxGroup {
         self.config.force_classic
     }
 
-    /// Whether R17 async engine apply is enabled (deferred engine apply).
+    /// Whether async engine apply is enabled (deferred engine apply).
     #[must_use]
     pub fn async_engine_apply(&self) -> bool {
         self.config.async_engine_apply
@@ -821,7 +821,7 @@ impl PxGroup {
         self.leader_read_ready.load(Ordering::Acquire)
     }
 
-    // ── R45 coalescer ─────────────────────────────────────
+    // ── Coalescer ─────────────────────────────────────
 
     /// One background-repair step: find the lowest gap in the open prefix
     /// (the first unchosen slot below the highest slot this leader has seen

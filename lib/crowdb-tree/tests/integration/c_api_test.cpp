@@ -189,7 +189,7 @@ TEST(CApi, InjectedStoreRetainedAndFutureSignalsCompletionFd)
     ct_close(t);
 }
 
-// plan-tree #20: ct_apply_batch lets a caller (crowkv's CrowdbtreeEngine) apply
+// ct_apply_batch lets a caller (crowkv's CrowdbtreeEngine) apply
 // several ops atomically at one slot in a single call into Crowdbtree::apply,
 // instead of looping ct_apply_put/ct_apply_delete per key (which would let a
 // concurrent reader observe a partially applied batch).
@@ -258,10 +258,10 @@ TEST(CApi, ApplyBatchAtomicMultiKey)
     ct_close(t);
 }
 
-// plan-tree #5 B2d: ct_apply_put/ct_apply_delete/ct_apply_batch now build a
+// ct_apply_put/ct_apply_delete/ct_apply_batch now build a
 // Crowdbtree::encoded_op vector (key+pre-encoded cell) and call apply_encoded
 // instead of going through Batch/apply. apply_encoded re-implements the
-// oversized-key guard (plan-tree #15) independently of apply()'s -- exercise
+// oversized-key guard independently of apply()'s -- exercise
 // all three call paths through the C boundary to confirm that guard still
 // fires (and, for the batch case, still rejects atomically -- no partial
 // writes) after the refactor.
@@ -538,7 +538,7 @@ TEST(CApi, SyncSkipSnapshotReopen)
     }
 }
 
-// R3: zero-copy handle-based write path — alloc → write → apply round-trip,
+// Zero-copy handle-based write path — alloc → write → apply round-trip,
 // alloc → free (no leak), large value, and oversized key rejection.
 TEST(CApi, ZeroCopyHandleAllocApplyRoundTrip)
 {
@@ -618,7 +618,7 @@ TEST(CApi, ZeroCopyHandleAllocApplyRoundTrip)
     ct_close(t);
 }
 
-// R3: alloc → free (no apply) — ASan verifies no leak.
+// Alloc → free (no apply) — ASan verifies no leak.
 TEST(CApi, ZeroCopyHandleAllocFreeNoLeak)
 {
     ct_options opt  = {};
@@ -640,7 +640,7 @@ TEST(CApi, ZeroCopyHandleAllocFreeNoLeak)
     ct_close(t);
 }
 
-// R3: oversized key rejected at alloc time.
+// Oversized key rejected at alloc time.
 TEST(CApi, ZeroCopyHandleOversizedKeyRejected)
 {
     ct_options opt  = {};
@@ -656,7 +656,7 @@ TEST(CApi, ZeroCopyHandleOversizedKeyRejected)
     ct_close(t);
 }
 
-// R3: null tree alloc (no key validation, still allocates).
+// Null tree alloc (no key validation, still allocates).
 TEST(CApi, ZeroCopyHandleAllocNullTree)
 {
     ct_write_handle *h = nullptr;

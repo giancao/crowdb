@@ -84,8 +84,9 @@ class RdmaSendTest : public ::testing::Test
     OutFrame *frame(uint64_t id, uint32_t bytes = 128)
     {
         auto *data = buffers.alloc(bytes);
-        if (data == nullptr)
+        if (data == nullptr) {
             return nullptr;
+        }
         std::memset(data->data, static_cast<uint8_t>(id), bytes);
         data->len = bytes;
         return build_out_frame(id, 100, build_ping_request(&buffers, id, 0), data);
@@ -94,21 +95,24 @@ class RdmaSendTest : public ::testing::Test
 
 TEST_F(RdmaSendTest, BoundedQueueCoalescesInOrderWithinPeerFrameLimit)
 {
-    for (uint64_t id = 1; id <= 4; ++id)
+    for (uint64_t id = 1; id <= 4; ++id) {
         ASSERT_TRUE(transport.submit(connection.get(), frame(id)));
+    }
     auto *rejected = frame(5);
     EXPECT_FALSE(transport.submit(connection.get(), rejected));
     release_rdma_frames(rejected);
     EXPECT_TRUE(sends.empty()) << "submit transfers ownership; the CQ owner performs SEND";
     EXPECT_GT(transport.drain_cq(8), 0);
     ASSERT_EQ(sends.size(), 2U);
-    RdmaAggregate first, second;
+    RdmaAggregate first;
+    RdmaAggregate second;
     ASSERT_TRUE(parse_rdma_aggregate(sends[0], first));
     ASSERT_TRUE(parse_rdma_aggregate(sends[1], second));
     EXPECT_EQ(first.count, 3U);
     EXPECT_EQ(second.count, 1U);
-    for (uint32_t index = 0; index < first.count; ++index)
+    for (uint32_t index = 0; index < first.count; ++index) {
         EXPECT_EQ(sends[0][first.frames[index].data_offset], index + 1);
+    }
     EXPECT_EQ(sends[1][second.frames[0].data_offset], 4);
     EXPECT_EQ(transport.stats().rpc_frames_sent.load(), 4U);
     EXPECT_EQ(transport.stats().sends.load(), 2U);
@@ -201,8 +205,9 @@ TEST_F(RdmaSendTest, PartiallyAcceptedBatchDoesNotReplayOrPrematurelyReleaseTheP
 
 TEST_F(RdmaSendTest, SlotByteLimitSplitsWithoutReorderingPendingFrame)
 {
-    for (uint64_t id = 1; id <= 4; ++id)
+    for (uint64_t id = 1; id <= 4; ++id) {
         ASSERT_TRUE(transport.submit(connection.get(), frame(id, 400)));
+    }
     EXPECT_GT(transport.drain_cq(8), 0);
     ASSERT_EQ(sends.size(), 2U);
     uint32_t expected = 1;
@@ -211,16 +216,18 @@ TEST_F(RdmaSendTest, SlotByteLimitSplitsWithoutReorderingPendingFrame)
         RdmaAggregate decoded;
         ASSERT_TRUE(parse_rdma_aggregate(wire, decoded));
         EXPECT_EQ(decoded.count, 2U);
-        for (uint32_t index = 0; index < decoded.count; ++index)
+        for (uint32_t index = 0; index < decoded.count; ++index) {
             EXPECT_EQ(wire[decoded.frames[index].data_offset], expected++);
+        }
     }
 }
 
 TEST_F(RdmaSendTest, DisabledAggregationUsesOneSendPerFrame)
 {
     TestRdmaTransport::set_aggregation_for_tests(transport, false);
-    for (uint64_t id = 1; id <= 4; ++id)
+    for (uint64_t id = 1; id <= 4; ++id) {
         ASSERT_TRUE(transport.submit(connection.get(), frame(id)));
+    }
     EXPECT_GT(transport.drain_cq(8), 0);
     ASSERT_EQ(sends.size(), 4U);
     for (const auto &wire : sends) {
@@ -233,8 +240,9 @@ TEST_F(RdmaSendTest, DisabledAggregationUsesOneSendPerFrame)
 TEST_F(RdmaSendTest, FailedPostClosesAndRetiresAllAdmittedFrames)
 {
     fail_send = true;
-    for (uint64_t id = 1; id <= 4; ++id)
+    for (uint64_t id = 1; id <= 4; ++id) {
         ASSERT_TRUE(transport.submit(connection.get(), frame(id)));
+    }
     (void)transport.drain_cq();
     EXPECT_FALSE(connection->is_open());
     EXPECT_EQ(transport.stats().send_errors.load(), 1U);

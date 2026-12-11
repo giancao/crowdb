@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-// Implementation of the crowdb-tree logging facade (plan-tree #10). See log.h for
+// Implementation of the crowdb-tree logging facade. See log.h for
 // the contract. Split into an spdlog-backed build and a no-op build so the Rust
 // FFI `cc` build (no spdlog) still compiles this translation unit cleanly.
 #include "crowdb-common/log.h"
@@ -21,6 +21,7 @@
 
 #    include <array>
 #    include <atomic>
+#    include <cstdio>
 #    include <exception>
 #    include <memory>
 #    include <mutex>
@@ -214,8 +215,9 @@ void add_log_file(const std::string &log_dir, size_t max_file_mb, size_t max_fil
         // is safe under g_log_mu (never on the logging hot path).
         g_logger->sinks().push_back(sink);
     }
-    catch (const std::exception &) {
+    catch (const std::exception &e) {
         // Never take down the engine on a logging failure.
+        std::fprintf(stderr, "crowdb log: cannot add the file sink: %s\n", e.what());
     }
 }
 
@@ -230,8 +232,9 @@ void add_log_stderr(const std::string &level)
         sink->set_level(spdlog::level::from_str(level));
         g_logger->sinks().push_back(sink);
     }
-    catch (const std::exception &) {
+    catch (const std::exception &e) {
         // Never take down the engine on a logging failure.
+        std::fprintf(stderr, "crowdb log: cannot add the stderr sink: %s\n", e.what());
     }
 }
 

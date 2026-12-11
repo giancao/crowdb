@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! Integration tests for R19 read-path metrics: barrier latency,
+//! Integration tests for read-path metrics: barrier latency,
 //! `engine_get` latency, MinSlot-fallback counter, e2e read latency,
 //! and read-state gauges.
 

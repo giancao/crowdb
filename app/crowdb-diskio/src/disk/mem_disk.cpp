@@ -33,7 +33,7 @@ int create_memfd(int64_t capacity)
     return fd;
 #else
     char path[] = "/tmp/crowdb-mem-disk-XXXXXX";
-    int  fd      = ::mkstemp(path);
+    int  fd     = ::mkstemp(path);
     if (fd < 0) {
         return -1;
     }

@@ -17,8 +17,7 @@ use super::{build_snapshot, TopologyCache};
 
 /// Periodic refresh loop. Runs until the stop signal.
 ///
-/// Does an initial synchronous refresh on startup (design decision:
-/// option (c) from R86 Open Questions), then switches to periodic.
+/// Does an initial synchronous refresh on startup, then switches to periodic.
 pub async fn run_refresh_loop(
     cache: TopologyCache,
     hw: HardwareClient,

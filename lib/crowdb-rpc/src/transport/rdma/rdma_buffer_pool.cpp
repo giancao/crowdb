@@ -23,23 +23,27 @@ struct RdmaRegion
     ~RdmaRegion()
     {
         const int error = mr == nullptr ? 0 : ibv_dereg_mr(mr);
-        if (error != 0)
+        if (error != 0) {
             CRB_LOG_ERROR("rdma MR deregistration failed error={}", error);
+        }
     }
 };
 
 std::shared_ptr<BufferRegion> register_region(ibv_pd *pd, uint64_t size, std::shared_ptr<void> owner)
 {
-    if (pd == nullptr)
+    if (pd == nullptr) {
         return nullptr;
+    }
     auto region = BufferRegion::allocate(size, 0, 4096);
-    if (region->data == nullptr)
+    if (region->data == nullptr) {
         return nullptr;
+    }
     auto registration          = std::make_shared<RdmaRegion>();
     registration->device_owner = std::move(owner);
     registration->mr           = ibv_reg_mr(pd, region->data, size, IBV_ACCESS_LOCAL_WRITE);
-    if (registration->mr == nullptr)
+    if (registration->mr == nullptr) {
         return nullptr;
+    }
     registration->allocation    = std::move(region->owner);
     auto *mr                    = registration->mr;
     region->owner               = std::move(registration);

@@ -4,4 +4,7 @@ InheritParentConfig: true
 # gtest's TEST()/TEST_F() expand to a static `test_info_` initialized from a
 # throwing std::string constructor. clang-tidy reports the warning at the
 # TEST() line in our file, but there is no fix available in CROWDB code.
-Checks: '-bugprone-throwing-static-initialization'
+# Configuration validation tests cast out-of-range values to enums on purpose.
+Checks: >-
+  -bugprone-throwing-static-initialization,
+  -clang-analyzer-optin.core.EnumCastOutOfRange

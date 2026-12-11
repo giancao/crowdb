@@ -20,16 +20,17 @@ using namespace crowdb::rpc;
 TEST(RdmaBufferPoolTest, HeldLeaseRetainsMrAndPdAfterPoolDestruction)
 {
     auto device = TestRdmaDevice::open();
-    if (device == nullptr)
+    if (device == nullptr) {
         GTEST_SKIP() << "no accessible RDMA device";
+    }
     auto                          result      = device->release_result;
     std::weak_ptr<TestRdmaDevice> weak_device = device;
     auto                          pool        = std::make_unique<RdmaBufferPool>(device->pd, 4096, 4, device);
     auto                         *buffer      = pool->alloc(32);
     ASSERT_NE(buffer, nullptr);
     buffer->write("held registered payload", 23);
-    auto original = new crowdb_rpc_buffer_s{buffer};
-    auto clone    = crowdb_rpc_buffer_ref(original);
+    auto *original = new crowdb_rpc_buffer_s{buffer};
+    auto *clone    = crowdb_rpc_buffer_ref(original);
     ASSERT_NE(original, clone);
     pool.reset();
     device.reset();
@@ -46,11 +47,13 @@ TEST(RdmaBufferPoolTest, HeldLeaseRetainsMrAndPdAfterPoolDestruction)
 TEST(RdmaBufferPoolTest, FailedLargeAllocationPreservesSmallBufferAdmission)
 {
     auto device = TestRdmaDevice::open();
-    if (device == nullptr)
+    if (device == nullptr) {
         GTEST_SKIP() << "no accessible RDMA device";
+    }
     RdmaBufferPool pool(device->pd, 2048, 2, device);
-    for (int attempt = 0; attempt < 8; ++attempt)
+    for (int attempt = 0; attempt < 8; ++attempt) {
         EXPECT_EQ(pool.alloc(65536), nullptr);
+    }
     auto *first  = pool.alloc(1);
     auto *second = pool.alloc(1);
     ASSERT_NE(first, nullptr);
@@ -64,8 +67,9 @@ TEST(RdmaBufferPoolTest, FailedLargeAllocationPreservesSmallBufferAdmission)
 TEST(RdmaBufferPoolTest, ConcurrentRecyclingNeverPublishesOneSlotTwice)
 {
     auto device = TestRdmaDevice::open();
-    if (device == nullptr)
+    if (device == nullptr) {
         GTEST_SKIP() << "no accessible RDMA device";
+    }
     RdmaBufferPool                    pool(device->pd, 32 * 1024, 32, device);
     std::array<std::atomic<bool>, 32> occupied{};
     std::atomic<uint64_t>             errors{0};
@@ -74,23 +78,27 @@ TEST(RdmaBufferPoolTest, ConcurrentRecyclingNeverPublishesOneSlotTwice)
         threads.emplace_back([&, producer] {
             for (uint32_t iteration = 0; iteration < 20000; ++iteration) {
                 Buffer *buffer;
-                while ((buffer = pool.alloc(32)) == nullptr)
+                while ((buffer = pool.alloc(32)) == nullptr) {
                     std::this_thread::yield();
-                if (occupied[buffer->pool_index].exchange(true))
+                }
+                if (occupied[buffer->pool_index].exchange(true)) {
                     errors.fetch_add(1);
+                }
                 std::memset(buffer->data, producer, 32);
                 auto *clone = buffer->ref_clone();
                 if (!std::all_of(buffer->data, buffer->data + 32,
-                                 [producer](uint8_t value) { return value == producer; }))
+                                 [producer](uint8_t value) { return value == producer; })) {
                     errors.fetch_add(1);
+                }
                 buffer->release();
                 occupied[clone->pool_index].store(false);
                 clone->release();
             }
         });
     }
-    for (auto &thread : threads)
+    for (auto &thread : threads) {
         thread.join();
+    }
     EXPECT_EQ(errors.load(), 0U);
     EXPECT_TRUE(pool.quiescent());
 }
@@ -99,8 +107,9 @@ TEST(RdmaBufferPoolTest, ConcurrentRecyclingNeverPublishesOneSlotTwice)
 TEST(RdmaHardwareTest, HeldReceiveOutlivesTransportAndCmIds)
 {
     const char *address = std::getenv("CROWDB_RDMA_E2E_LISTEN_ADDR");
-    if (std::getenv("CROWDB_RDMA_E2E") == nullptr || address == nullptr)
+    if (std::getenv("CROWDB_RDMA_E2E") == nullptr || address == nullptr) {
         GTEST_SKIP() << "set CROWDB_RDMA_E2E and local HCA address";
+    }
     RdmaConfig config;
     config.wire_slot_capacity = 1024;
     config.sq_depth = config.rq_depth = config.posted_receive_target = 8;

@@ -34,24 +34,28 @@ bool RdmaTransport::release_completed_packed_receive(WorkRequest *work, const ib
         auto connection = work->conn;
         stats_.protocol_errors.fetch_add(1, std::memory_order_relaxed);
         (void)slot->quarantine();
-        if (prefix != nullptr)
+        if (prefix != nullptr) {
             (void)prefix->quarantine();
+        }
         release_work(work);
         connection->close();
         slot->release();
-        if (prefix != nullptr)
+        if (prefix != nullptr) {
             prefix->release();
+        }
         return true;
     }
     queue.charge_receive(wc.byte_len, aggregate.count);
-    slot->len              = data_offset + wc.byte_len - RDMA_CONTROL_CAPACITY;
-    auto connection        = std::move(work->conn);
-    auto pools             = std::move(work->pools);
-    slot->last_release_cb  = &RdmaTransport::repost_frame_release;
-    slot->last_release_ctx = new RepostContext{repost_state_, connection, std::move(pools)};
+    slot->len             = data_offset + wc.byte_len - RDMA_CONTROL_CAPACITY;
+    auto connection       = std::move(work->conn);
+    auto pools            = std::move(work->pools);
+    slot->last_release_cb = &RdmaTransport::repost_frame_release;
+    slot->last_release_ctx =
+        new RepostContext{.state = repost_state_, .connection = connection, .pools = std::move(pools)};
     release_work(work);
-    if (prefix != nullptr)
+    if (prefix != nullptr) {
         prefix->release();
+    }
     stats_.receives.fetch_add(1, std::memory_order_relaxed);
     stats_.rpc_frames_received.fetch_add(aggregate.count, std::memory_order_relaxed);
     stats_.wire_bytes_received.fetch_add(wc.byte_len, std::memory_order_relaxed);

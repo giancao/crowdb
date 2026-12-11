@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! R65 replication tests: async catch-up, `ChosenNotice` ballot verification,
+//! Replication tests: async catch-up, `ChosenNotice` ballot verification,
 //! out-of-order apply, `FetchGap` follower-driven catch-up, heartbeat strip.
 
 use crate::common::cluster::{
@@ -52,7 +52,7 @@ async fn assert_cluster_value(cluster: &TestCluster, key: &[u8], expected: Optio
     }
 }
 
-/// R65-1: Follower does NOT apply on Accept. After a successful proposal,
+/// Follower does NOT apply on Accept. After a successful proposal,
 /// the follower's acceptor has the value but the engine does NOT have it
 /// yet (apply is driven by `ChosenNotice`, not Accept). The leader applies
 /// immediately; followers converge after `ChosenNotice` + apply loop.
@@ -91,7 +91,7 @@ async fn follower_does_not_apply_on_accept() {
     cluster.shutdown().await;
 }
 
-/// R65-2: Follower applies on `ChosenNotice` when accepted ballot matches.
+/// Follower applies on `ChosenNotice` when accepted ballot matches.
 /// After a proposal, the follower receives `ChosenNotice` and applies the
 /// value to its engine.
 #[tokio::test]
@@ -131,7 +131,7 @@ async fn follower_applies_on_chosen_notice() {
     cluster.shutdown().await;
 }
 
-/// R65-3: Out-of-order apply — a follower can apply slot 5 before slot 3
+/// Out-of-order apply — a follower can apply slot 5 before slot 3
 /// is resolved (via the `advance_applied_frontier` mechanism).
 #[tokio::test]
 async fn out_of_order_apply_converges() {
@@ -171,7 +171,7 @@ async fn out_of_order_apply_converges() {
     cluster.shutdown().await;
 }
 
-/// R65-4: Delete operations converge across all nodes.
+/// Delete operations converge across all nodes.
 #[tokio::test]
 async fn delete_converges_across_nodes() {
     let cluster = start_cluster(&[0, 1, 2], 0).await;
@@ -216,8 +216,8 @@ async fn delete_converges_across_nodes() {
     cluster.shutdown().await;
 }
 
-/// R65-5: Heartbeat round is not delayed by a lagging follower.
-/// With the R65 change, the heartbeat round no longer does catch-up
+/// Heartbeat round is not delayed by a lagging follower.
+/// With the change, the heartbeat round no longer does catch-up
 /// (no accept replay), so even a severely lagging follower should not
 /// delay the heartbeat round.
 #[tokio::test]
@@ -258,7 +258,7 @@ async fn heartbeat_not_delayed_by_lagging_follower() {
     cluster.shutdown().await;
 }
 
-/// R65-6: Leader change — a new leader continues to serve writes and
+/// Leader change — a new leader continues to serve writes and
 /// followers converge after a leader change.
 #[tokio::test]
 async fn leader_change_continues_serving() {
@@ -309,7 +309,7 @@ async fn leader_change_continues_serving() {
     cluster.shutdown().await;
 }
 
-/// R65-7: Large value (1 MB) does not block convergence.
+/// Large value (1 MB) does not block convergence.
 #[tokio::test]
 async fn large_value_converges() {
     let cluster = start_cluster(&[0, 1, 2], 0).await;
@@ -343,7 +343,7 @@ async fn large_value_converges() {
     cluster.shutdown().await;
 }
 
-/// R65-8: Batch writes converge across all nodes.
+/// Batch writes converge across all nodes.
 #[tokio::test]
 async fn batch_writes_converge() {
     use crowdb_paxos_kv::rpc::{KvBatchItem, KvBatchWriteRequest};

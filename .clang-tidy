@@ -1,38 +1,61 @@
 ---
-# Suppressed checks — fix-its are unsafe or the warning source is
-# third-party macro noise.
-# These checks can change ownership, ABI, overload resolution, or hot-path
-# behavior through their fix-its; keep them visible only when reviewed locally.
-# Public member const-qualification changes C++ ABI and requires deliberate
-# interface review rather than a lint-driven conversion.
-# Fixed async completion tokens transfer heap ownership through opaque context
-# pointers. NewDeleteLeaks does not model the backend invoking their deleters;
-# completion ownership is covered by ASan and async lifetime tests instead.
-Checks: >-
-  -*,
-  clang-analyzer-*,
-  -clang-analyzer-cplusplus.NewDeleteLeaks,
-  bugprone-*,
-  modernize-*,
-  performance-*,
-  readability-*,
-  -modernize-use-trailing-return-type,
-  -readability-identifier-length,
-  -readability-magic-numbers,
-  -readability-function-cognitive-complexity,
-  -bugprone-easily-swappable-parameters,
-  -bugprone-signed-bitwise,
-  -bugprone-implicit-widening-of-multiplication-result,
-  -performance-unnecessary-value-param,
-  -performance-move-const-arg,
-  -readability-convert-member-functions-to-static,
-  -readability-make-member-function-const,
-  -modernize-use-ranges,
-  -modernize-avoid-c-arrays,
-  -readability-non-const-parameter,
-  -readability-trailing-comma
+# A check is left out here, or in a directory-level .clang-tidy, together with
+# its reason. Source files carry no per-line suppressions.
+Checks:
+  - -*
+  - clang-analyzer-*
+  - bugprone-*
+  - modernize-*
+  - performance-*
+  - readability-*
+
+  # Fix-its that change ownership, ABI, layout, overload resolution or
+  # hot-path behavior. Make such a change as a reviewed design decision, not
+  # from a lint.
+  #   Public member const or static qualification changes the C++ ABI.
+  - -readability-convert-member-functions-to-static
+  - -readability-make-member-function-const
+  - -readability-non-const-parameter
+  #   Value parameters and moves express deliberate ownership transfers.
+  - -performance-unnecessary-value-param
+  - -performance-move-const-arg
+  #   Replacing iterator-pair algorithms or C arrays changes overload
+  #   resolution and the layout of C ABI structures.
+  - -modernize-use-ranges
+  - -modernize-avoid-c-arrays
+  #   Enum underlying types are fixed by wire formats, the C ABI and atomic
+  #   word sizes; shrinking one changes layout.
+  - -performance-enum-size
+  #   std::cmp_* replacements change the result for negative operands and add
+  #   work to comparisons whose operands are range-checked beforehand.
+  - -modernize-use-integer-sign-comparison
+  #   Widening one multiplication operand changes the arithmetic performed.
+  - -bugprone-implicit-widening-of-multiplication-result
+
+  # Checks that contradict the build's own warnings.
+  #   GCC's -Wmissing-field-initializers needs the explicit `{}` default
+  #   member initializer when designated initializers omit that member.
+  - -readability-redundant-member-init
+
+  # Diagnostics caused by third-party interfaces, not by CROWDB code.
+  #   Fixed async completion tokens transfer heap ownership through opaque
+  #   context pointers. The analyzer does not model the backend invoking their
+  #   deleters; ASan and the async lifetime tests cover completion ownership.
+  - -clang-analyzer-cplusplus.NewDeleteLeaks
+  #   POSIX, epoll and io_uring flag constants are signed macros.
+  - -bugprone-signed-bitwise
+  #   libibverbs and io_uring carry pointers in 64-bit integer fields.
+  - -performance-no-int-to-ptr
+
+  # Style rules this repository does not adopt.
+  - -modernize-use-trailing-return-type
+  - -readability-identifier-length
+  - -readability-magic-numbers
+  - -readability-function-cognitive-complexity
+  - -readability-trailing-comma
+  - -bugprone-easily-swappable-parameters
 WarningsAsErrors: ''
-HeaderFilterRegex: '(^|.*/)(crowdb-tree/(include|src|tests)|crowdb-common/cpp|crowdb-rpc/(include|src|tests))/.*'
+HeaderFilterRegex: '(^|.*/)(crowdb-tree/(include|src|tests)|crowdb-common/cpp|crowdb-rpc/(include|src|tests)|crowdb-protocol/cpp|crowdb-diskio/(src|tests))/.*'
 ExcludeHeaderFilterRegex: '(^|.*/)(\.pixi|usr/include|usr/local/include|third-party)/.*'
 FormatStyle: file
 CheckOptions:
@@ -40,3 +63,11 @@ CheckOptions:
     value: '[[nodiscard]]'
   - key: readability-identifier-naming.FunctionCase
     value: lower_case
+  # An explicit (void) marks a deliberate discard, such as release() handing
+  # an owned object to the C ABI.
+  - key: bugprone-unused-return-value.AllowCastToVoid
+    value: true
+  # libibverbs and librdmacm structures are value-initialized before their
+  # fields are set; these enums have no zero enumerator.
+  - key: bugprone-invalid-enum-default-initialization.IgnoredEnums
+    value: '::ibv_qp_type;::ibv_mtu;::rdma_port_space'

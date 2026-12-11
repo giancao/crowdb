@@ -327,7 +327,7 @@ class DebugPageStore : public PageStore
     std::atomic<uint64_t> writes_{0};
 };
 
-// Fault-injection wrapper (plan-tree #14e) for crash-recovery tests: lets a
+// Fault-injection wrapper for crash-recovery tests: lets a
 // test declaratively arm a fault on some future write_at/sync() call instead
 // of hand-computing byte offsets to corrupt after the fact (the pattern
 // crash_recovery_test.cpp/persist_test.cpp otherwise use). Delegates

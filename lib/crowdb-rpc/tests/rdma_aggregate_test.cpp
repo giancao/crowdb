@@ -42,8 +42,9 @@ TEST(RdmaAggregateTest, FrameCountAndControlArithmeticAreBounded)
 {
     Header               header;
     std::vector<uint8_t> wire(HEADER_SIZE * RDMA_MAX_AGGREGATE_FRAMES);
-    for (size_t offset = 0; offset < wire.size(); offset += HEADER_SIZE)
+    for (size_t offset = 0; offset < wire.size(); offset += HEADER_SIZE) {
         serialize_header(wire.data() + offset, header);
+    }
     RdmaAggregate decoded;
     ASSERT_TRUE(parse_rdma_aggregate(wire, decoded));
     EXPECT_EQ(decoded.count, RDMA_MAX_AGGREGATE_FRAMES);

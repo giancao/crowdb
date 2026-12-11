@@ -42,8 +42,9 @@ crowdb_rpc_server_t crowdb_rpc_server_create_with_layout(crowdb_rpc_pool_t pool,
     try {
         const auto config =
             crowdb::rpc::RdmaConfig::for_layout(static_cast<crowdb::rpc::RdmaWireLayout>(wire_layout), data_capacity);
-        if (!config.valid() || io_engines == 0 || io_workers == 0 || io_workers % io_engines != 0)
+        if (!config.valid() || io_engines == 0 || io_workers == 0 || io_workers % io_engines != 0) {
             return nullptr;
+        }
         crowdb::rpc::BufferPool *bp = (pool != nullptr) ? pool->pool : nullptr;
         return new crowdb_rpc_server_s{new crowdb::rpc::RpcServer(bp, io_engines, io_workers, config)};
     }

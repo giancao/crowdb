@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! Per-disk hot-path counters (R74 §3). Lock-free atomic event counters
+//! Per-disk hot-path counters. Lock-free atomic event counters
 //! — period (swapped to 0 by the reporting loop each tick) + total
 //! (monotonic, never reset). The capacity/busy/free gauges are derived
 //! from the bitmap on the reporting tick (§11), so this struct holds

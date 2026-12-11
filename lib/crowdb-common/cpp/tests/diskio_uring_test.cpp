@@ -127,7 +127,7 @@ TEST(DiskIOUring, VectoredWriteAndDataSyncComplete)
     std::array<uint8_t, 3> left{1, 2, 3};
     std::array<uint8_t, 4> right{4, 5, 6, 7};
     std::array<iovec, 2>   iov{
-        {{left.data(), left.size()}, {right.data(), right.size()}}
+        {{.iov_base = left.data(), .iov_len = left.size()}, {.iov_base = right.data(), .iov_len = right.size()}}
     };
     std::atomic<bool> write_done{false};
     std::atomic<int>  write_result{-1};

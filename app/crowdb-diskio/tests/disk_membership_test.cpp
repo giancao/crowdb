@@ -34,7 +34,7 @@ TEST(DiskMembership, OfflineExcludesNewRequestsAndRetainsInflightHandles)
 TEST(DiskMembership, OtherHealthStatesPreserveHandlesForRecoveryAndUnknownStatesReject)
 {
     using namespace crowdb::diskio;
-    auto entries = folly::parseJson(R"([{"disk_id":{"high":"1","low":"2"},"value":{"status":0}}])");
+    auto entries = folly::parseJson(R"([{"disk_id":{"high":"1","low":"2"},"value":{"status":0,"device_path":""}}])");
     for (int status = 0; status < 6; ++status) {
         entries[0]["value"]["status"] = status;
         auto snapshot                 = DiskMembership::parse(entries, 9);
@@ -59,4 +59,32 @@ TEST(DiskMembership, InvalidOrConflictingSnapshotCannotPartiallyExcludeDisks)
     EXPECT_THROW(DiskMembership::parse(entries, 1), std::exception);
     EXPECT_THROW(DiskMembership::parse(folly::dynamic::object(), 1), std::exception);
     EXPECT_TRUE(DiskMembership::parse(folly::dynamic::array(), 1).active.empty());
+}
+
+TEST(DiskMembership, PhysicalDiskLosingItsReceiptLeavesTheActiveSetBeforeAnotherOpen)
+{
+    using namespace crowdb::diskio;
+    const DiskId id{.high = 1, .low = 2};
+    auto         entries =
+        folly::parseJson(R"([{"disk_id":{"high":"1","low":"2"},"value":{"status":0,"device_path":"/disks/a"}}])");
+    EXPECT_FALSE(DiskMembership::parse(entries, 9).active.contains(id));
+    entries[0]["storage"] = folly::dynamic::object();
+    EXPECT_TRUE(DiskMembership::parse(entries, 9).active.contains(id));
+
+    DiskSet      disks;
+    RetiredDisks retired;
+    auto         engine = std::make_shared<BlockingEngine>(1);
+    disks.add(std::make_shared<MemDisk>(id, engine,
+                                        std::vector<Zone>{
+                                            {.zone_index = 0, .base_offset = 0, .capacity = 4096}
+    }));
+    auto in_flight        = disks.find_disk(id);
+    entries[0]["storage"] = nullptr;
+    auto observed         = DiskMembership::parse(entries, 9);
+    EXPECT_TRUE(observed.groups.contains(9));
+    ASSERT_EQ(observed.exclude(disks, retired).size(), 1);
+    EXPECT_EQ(disks.find_disk(id), nullptr);
+    EXPECT_TRUE(retired.collect_quiescent().empty());
+    in_flight.reset();
+    EXPECT_EQ(retired.collect_quiescent().size(), 1);
 }

@@ -85,8 +85,9 @@ void check_submit(TestSubmit method, bool pooled)
             status = crowdb_rpc_client_send_control_chain(state.client, state.server, state.connection, 1, control,
                                                           data.data(), data.size(), 42, complete, &state);
             crowdb_rpc_buffer_release(control);
-            for (auto *view : data)
+            for (auto *view : data) {
                 crowdb_rpc_buffer_release(view);
+            }
         }
         else {
             status = crowdb_rpc_client_send_chain(state.client, state.server, state.connection, 1, control, data.data(),

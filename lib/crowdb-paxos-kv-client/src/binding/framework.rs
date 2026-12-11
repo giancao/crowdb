@@ -4,7 +4,7 @@
 //! Common binding framework — a trait for the "owner problem" (key →
 //! service-instance binding in group-0) with pluggable strategies.
 //!
-//! chunkdb uses a range-based strategy; diskdb (R102) uses a table-based
+//! chunkdb uses a range-based strategy; diskdb uses a table-based
 //! strategy. Both share the same monitor loop (read instances, compute
 //! assignment, write to group-0).
 //!

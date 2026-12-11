@@ -75,33 +75,38 @@ extern "C" void rdma_worker_completion(uint64_t request_id, crowdb_rpc_buffer_t 
     else {
         state->latencies[request_id] = monotonic_ns() - state->submitted[request_id];
     }
-    if (status != CROWDB_RPC_OK)
-        std::fprintf(stderr, "R239 worker completion failed status=%d request=%llu\n", status,
+    if (status != CROWDB_RPC_OK) {
+        std::fprintf(stderr, "RDMA worker completion failed status=%d request=%llu\n", status,
                      static_cast<unsigned long long>(request_id));
+    }
     if (status == CROWDB_RPC_OK) {
         const uint32_t length = data == nullptr ? 0 : crowdb_rpc_buffer_len(data);
         const auto    *bytes  = data == nullptr ? nullptr : crowdb_rpc_buffer_data(data);
         if (length != 128 || bytes == nullptr || !std::all_of(bytes, bytes + length, [request_id](uint8_t value) {
                 return value == static_cast<uint8_t>(request_id);
-            }))
+            })) {
             state->bad_payloads.fetch_add(1, std::memory_order_release);
+        }
     }
     (status == CROWDB_RPC_OK ? state->completed : state->failed).fetch_add(1, std::memory_order_release);
-    if (control != nullptr)
+    if (control != nullptr) {
         crowdb_rpc_buffer_release(control);
-    if (data != nullptr)
+    }
+    if (data != nullptr) {
         crowdb_rpc_buffer_release(data);
+    }
 }
 
 TEST(RdmaHardwareTest, RpcServerClientWorkerRoundTrip)
 {
-    if (std::getenv("CROWDB_RDMA_RPC_E2E") == nullptr)
+    if (std::getenv("CROWDB_RDMA_RPC_E2E") == nullptr) {
         GTEST_SKIP() << "set CROWDB_RDMA_RPC_E2E=1 to run the worker flow";
+    }
     const char *address = std::getenv("CROWDB_RDMA_E2E_LISTEN_ADDR");
     const char *role    = std::getenv("CROWDB_RDMA_E2E_ROLE");
     ASSERT_NE(address, nullptr);
-    const int port =
-        std::getenv("CROWDB_RDMA_E2E_PORT") == nullptr ? 19101 : std::atoi(std::getenv("CROWDB_RDMA_E2E_PORT"));
+    const char    *port_text    = std::getenv("CROWDB_RDMA_E2E_PORT");
+    const int      port         = port_text == nullptr ? 19101 : static_cast<int>(std::strtol(port_text, nullptr, 10));
     const uint32_t kRequests    = test_setting("CROWDB_RDMA_TEST_REQUESTS", 1000);
     const uint32_t kConnections = test_setting("CROWDB_RDMA_TEST_CONNECTIONS", 1);
     const uint32_t kWorkers     = test_setting("CROWDB_RDMA_TEST_WORKERS", 1);
@@ -134,18 +139,20 @@ TEST(RdmaHardwareTest, RpcServerClientWorkerRoundTrip)
             return handle_echo(frame, connection);
         });
         server.start();
-        for (int i = 0; i < 100 && !client_finished.load(std::memory_order_acquire); ++i)
+        for (int i = 0; i < 100 && !client_finished.load(std::memory_order_acquire); ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
         EXPECT_EQ(received.load(std::memory_order_relaxed), kRequests);
         EXPECT_TRUE(client_finished.load(std::memory_order_acquire));
 #    ifdef CROWDB_RPC_TEST_UTIL
-        if (const auto *stats = server.transport()->rdma_stats_for_tests(); stats != nullptr)
+        if (const auto *stats = server.transport()->rdma_stats_for_tests(); stats != nullptr) {
             std::fprintf(stderr, "server RDMA: send=%llu recv=%llu cq_errors=%llu polls=%llu posted=%llu\n",
                          static_cast<unsigned long long>(stats->sends.load()),
                          static_cast<unsigned long long>(stats->receives.load()),
                          static_cast<unsigned long long>(stats->cq_errors.load()),
                          static_cast<unsigned long long>(stats->cq_polls.load()),
                          static_cast<unsigned long long>(stats->posted_receives.load()));
+        }
 #    endif
         server.stop();
         return;
@@ -179,8 +186,9 @@ TEST(RdmaHardwareTest, RpcServerClientWorkerRoundTrip)
     const auto deadline = started + std::chrono::seconds(10);
     for (uint32_t i = 0; i < kRequests; ++i) {
         while (i - completion.completed.load(std::memory_order_acquire) >= kWindow &&
-               completion.failed.load(std::memory_order_acquire) == 0 && std::chrono::steady_clock::now() < deadline)
+               completion.failed.load(std::memory_order_acquire) == 0 && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::yield();
+        }
         ASSERT_EQ(completion.failed.load(std::memory_order_acquire), 0U);
         ASSERT_LT(std::chrono::steady_clock::now(), deadline);
         completion.submitted[i + 1] = monotonic_ns();
@@ -195,8 +203,9 @@ TEST(RdmaHardwareTest, RpcServerClientWorkerRoundTrip)
                                 rdma_worker_completion, &completion));
     }
     while (completion.completed.load(std::memory_order_acquire) < kRequests &&
-           completion.failed.load(std::memory_order_acquire) == 0 && std::chrono::steady_clock::now() < deadline)
+           completion.failed.load(std::memory_order_acquire) == 0 && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::yield();
+    }
     const auto finished_at = std::chrono::steady_clock::now();
     EXPECT_EQ(completion.completed.load(std::memory_order_relaxed), kRequests);
     EXPECT_EQ(completion.failed.load(std::memory_order_relaxed), 0U);
@@ -208,13 +217,14 @@ TEST(RdmaHardwareTest, RpcServerClientWorkerRoundTrip)
                                         kFinishedType));
     }
 #    ifdef CROWDB_RPC_TEST_UTIL
-    if (const auto *stats = transport.rdma_stats_for_tests(); stats != nullptr)
+    if (const auto *stats = transport.rdma_stats_for_tests(); stats != nullptr) {
         std::fprintf(stderr, "client RDMA: send=%llu recv=%llu cq_errors=%llu polls=%llu posted=%llu\n",
                      static_cast<unsigned long long>(stats->sends.load()),
                      static_cast<unsigned long long>(stats->receives.load()),
                      static_cast<unsigned long long>(stats->cq_errors.load()),
                      static_cast<unsigned long long>(stats->cq_polls.load()),
                      static_cast<unsigned long long>(stats->posted_receives.load()));
+    }
 #    endif
     transport.stop();
     const double seconds = std::chrono::duration<double>(finished_at - started).count();

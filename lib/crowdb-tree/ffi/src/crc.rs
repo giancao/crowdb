@@ -3,7 +3,7 @@
 
 // CRC32C (crowdb-common / ISA-L crc32_iscsi).
 // Exposes the same hardware-accelerated CRC32C the C++ engine uses
-// (R34) to the Rust WAL, replacing the software `crc32c` crate. Same
+// to the Rust WAL, replacing the software `crc32c` crate. Same
 // Castagnoli polynomial + reflected/seeded convention — byte-identical.
 
 extern "C" {

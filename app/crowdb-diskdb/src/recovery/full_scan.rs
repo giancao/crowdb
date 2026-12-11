@@ -5,7 +5,7 @@
 //! records.
 //!
 //! Always available, O(all live busy records per zone). On-demand via
-//! the `RebuildZoneBitmap` RPC and the §12 scanner (R75). Also used as
+//! the `RebuildZoneBitmap` RPC and the §12 scanner. Also used as
 //! the fallback when strategy 2 cannot run.
 
 use crowdb_protocol::common::DiskId;

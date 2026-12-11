@@ -11,8 +11,8 @@
 #![allow(clippy::too_many_arguments)]
 #![allow(clippy::cast_possible_truncation)]
 
-//! crowdb-rpc handler set for the KV client-facing service (R117
-//! migration). Each handler dispatches by `msg_type` to the existing
+//! crowdb-rpc handler set for the KV client-facing service.
+//! Each handler dispatches by `msg_type` to the existing
 //! `KvStore` trait methods — the same logic bodies as the former transport
 //! `KvStoreService` in `kv_service.rs`. The response is a flatbuffer
 //! frame built per `design-crowdb-rpc.md` §6 (build → finish → attach)
@@ -71,7 +71,7 @@ use crate::rpc::{FBKvDeleteRequest, FBKvGetRequest, FBKvGetRequestArgs, KvBatchI
 // ── PaxosKvRpcForwarder ─────────────────────────────────────────
 
 /// Minimal server-side forwarder for transparent leader-forwarding of
-/// linearizable reads (R117). Lives in `crowdb-paxos-kv` (not `crowdb-paxos-kv-client`)
+/// linearizable reads. Lives in `crowdb-paxos-kv` (not `crowdb-paxos-kv-client`)
 /// to avoid a crate cycle. Holds an `Arc<RpcServer>`, an `Arc<RpcClient>`,
 /// and a connection cache. Builds the request flatbuffer with
 /// `forwarded = true`, calls `rpc.call()`, and returns the raw response

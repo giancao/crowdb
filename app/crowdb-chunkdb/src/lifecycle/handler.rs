@@ -157,11 +157,11 @@ pub struct LifecycleHandler {
     allocator: Arc<ChunkAllocator>,
     topology: TopologyCache,
     /// Range guard — enforces chunkdb instance sharding. `None` for
-    /// v1 single-instance mode (no binding table); `Some` for R99
+    /// v1 single-instance mode (no binding table); `Some` for
     /// sharded mode.
     range_guard: Option<Arc<RangeGuard>>,
-    /// Per-chunk lock map + payload cache. `None` when R100 is not
-    /// configured (no lifecycle section in config).
+    /// Per-chunk lock map + payload cache. `None` when the lifecycle
+    /// section is not configured.
     locks: Option<Arc<ChunkLockMap>>,
     allow_unsafe_ec: bool,
     allow_degraded_failure_domains: bool,
@@ -286,14 +286,14 @@ impl LifecycleHandler {
         self
     }
 
-    /// Attach a range guard for R99 sharded mode.
+    /// Attach a range guard for sharded mode.
     #[must_use]
     pub fn with_range_guard(mut self, guard: Arc<RangeGuard>) -> Self {
         self.range_guard = Some(guard);
         self
     }
 
-    /// Attach a per-chunk lock map (R100).
+    /// Attach a per-chunk lock map.
     #[must_use]
     pub fn with_locks(mut self, locks: Arc<ChunkLockMap>) -> Self {
         self.locks = Some(locks);

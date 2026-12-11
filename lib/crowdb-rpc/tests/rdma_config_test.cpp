@@ -137,7 +137,7 @@ TEST(RdmaConfigTest, PostedReceiveTargetMustFitRqAndRegisteredBudget)
     config.posted_receive_target = config.rq_depth + 1;
     EXPECT_FALSE(config.valid());
     config.posted_receive_target = config.rq_depth;
-    config.receive_arena_bytes   = static_cast<uint64_t>(config.posted_receive_target) * config.wire_slot_capacity - 1;
+    config.receive_arena_bytes = (static_cast<uint64_t>(config.posted_receive_target) * config.wire_slot_capacity) - 1;
     EXPECT_FALSE(config.valid());
 }
 

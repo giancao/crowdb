@@ -533,9 +533,9 @@ impl DdbDiskGroup {
         }
     }
 
-    // ── R74 space-metrics accessors ───────────────────────────────
+    // ── Space-metrics accessors ───────────────────────────────
 
-    /// Aggregated usage across all disks (R74 §2). `disk_count` =
+    /// Aggregated usage across all disks. `disk_count` =
     /// total disks; `allocatable_disk_count` = RCU `allocating_disks`
     /// size (disks currently `Up` and allocatable). A `Bad` disk's
     /// capacity still counts in the total.
@@ -585,7 +585,7 @@ impl DdbDiskGroup {
         }
     }
 
-    /// Brief per-zone usage for `(disk_id, zone_index)` (R74 §2).
+    /// Brief per-zone usage for `(disk_id, zone_index)`.
     /// Returns `None` for an unknown disk or out-of-range zone.
     #[must_use]
     pub fn zone_usage(&self, disk_id: DiskId, zone_index: u32) -> Option<ZoneUsage> {
@@ -599,7 +599,7 @@ impl DdbDiskGroup {
         Some(ZoneUsage::from_zone(&zones[idx], unit_size_bytes))
     }
 
-    /// Per-disk hot-path metrics handle for `disk_id` (R74 §3).
+    /// Per-disk hot-path metrics handle for `disk_id`.
     /// Returns `None` for an unknown disk or a disk with no metrics
     /// attached (test disks).
     #[must_use]
@@ -621,7 +621,7 @@ impl DdbDiskGroup {
         Some(unit_size)
     }
 
-    /// Get a cloned `Arc<DdbDisk>` by `disk_id` (R74 query handler).
+    /// Get a cloned `Arc<DdbDisk>` by `disk_id` (query handler).
     /// Returns `None` for an unknown disk.
     #[must_use]
     pub fn get_disk(&self, disk_id: DiskId) -> Option<Arc<DdbDisk>> {
@@ -639,7 +639,7 @@ impl DdbDiskGroup {
     }
 }
 
-/// Per-disk-group usage (aggregated across disks, R74 §2).
+/// Per-disk-group usage (aggregated across disks).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskGroupUsage {
     pub disk_group_id: DiskGroupId,

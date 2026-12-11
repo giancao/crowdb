@@ -53,7 +53,7 @@ bool matches_backing_identity(int fd, const std::string &path, const folly::dyna
     }
     try {
         auto version = storage.at("version").asInt();
-        if ((version != 1 && version != 2) || storage.at("removed").asBool()) {
+        if (version != 2 || storage.at("removed").asBool()) {
             return false;
         }
         const auto &geometry  = storage.at("geometry");
@@ -63,25 +63,14 @@ bool matches_backing_identity(int fd, const std::string &path, const folly::dyna
             static_cast<uint64_t>(units) > std::numeric_limits<uint64_t>::max() / static_cast<uint64_t>(unit_size)) {
             return false;
         }
-        auto        capacity = static_cast<uint64_t>(units) * static_cast<uint64_t>(unit_size);
-        const auto *physical = storage.get_ptr("physical_backing");
-        if (version == 1) {
-            if (physical != nullptr && !physical->isNull()) {
-                return false;
-            }
-        }
-        else {
-            if (physical == nullptr || !physical->isObject()) {
-                return false;
-            }
-            auto  physical_capacity = physical->at("capacity_bytes").asInt();
-            auto *host              = std::getenv("CROWDB_PHYSICAL_HOST_ID");
-            if (physical_capacity <= 0 || std::cmp_less(physical_capacity, capacity) || host == nullptr ||
-                physical->at("physical_host_id").asString() != host ||
-                !matches_resource(fd, opened, physical->at("resource_identity").asString())) {
-                return false;
-            }
-            capacity = static_cast<uint64_t>(physical_capacity);
+        auto        logical  = static_cast<uint64_t>(units) * static_cast<uint64_t>(unit_size);
+        const auto &physical = storage.at("physical_backing");
+        auto        capacity = physical.at("capacity_bytes").asInt();
+        auto       *host     = std::getenv("CROWDB_PHYSICAL_HOST_ID");
+        if (capacity <= 0 || std::cmp_less(capacity, logical) || host == nullptr || *host == 0 ||
+            physical.at("physical_host_id").asString() != host ||
+            !matches_resource(fd, opened, physical.at("resource_identity").asString())) {
+            return false;
         }
         std::string identity;
         if (storage.at("backend").asString() == "file" && S_ISREG(opened.st_mode)) {
@@ -94,7 +83,7 @@ bool matches_backing_identity(int fd, const std::string &path, const folly::dyna
             identity = "device:" + std::to_string(opened.st_rdev);
 #ifdef __linux__
             uint64_t actual = 0;
-            if (ioctl(fd, BLKGETSIZE64, &actual) != 0 || actual != capacity) {
+            if (ioctl(fd, BLKGETSIZE64, &actual) != 0 || std::cmp_not_equal(actual, capacity)) {
                 return false;
             }
 #else

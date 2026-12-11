@@ -2,7 +2,7 @@
 // Licensed under the Apache License, Version 2.0.
 
 // C ABI wrappers for crowdb::common::crc32c so the Rust WAL can FFI to
-// the same ISA-L crc32_iscsi backend the C++ engine uses (R34). Same
+// the same ISA-L crc32_iscsi backend the C++ engine uses. Same
 // Castagnoli polynomial + reflected/seeded convention — byte-identical
 // to the crc32c crate the Rust WAL previously used.
 

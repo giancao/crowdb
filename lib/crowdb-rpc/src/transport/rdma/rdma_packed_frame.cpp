@@ -21,7 +21,7 @@ bool packable_type(uint16_t type)
     // I/O destination, even though its request has no incoming data payload.
     return type != RDMA_HANDSHAKE_MSG_TYPE && type != RDMA_PACKED_MSG_TYPE &&
            type != proto::FBMsgType_ERpcControlFragment &&
-           !(type >= proto::FBMsgType_EDiskWriteRequest && type <= proto::FBMsgType_EDiskFsyncResponse);
+           (type < proto::FBMsgType_EDiskWriteRequest || type > proto::FBMsgType_EDiskFsyncResponse);
 }
 } // namespace
 

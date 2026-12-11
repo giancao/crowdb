@@ -19,11 +19,13 @@ std::string Connection::status_json() const
     status.number("connection_id", id());
     status.string("path", path() == ConnectionPath::Rdma ? "rdma" : "tcp");
     status.boolean("open", is_open());
-    if (path() == ConnectionPath::Tcp)
+    if (path() == ConnectionPath::Tcp) {
         status.number("request_cache_bytes", request_cache_bytes_.load(std::memory_order_relaxed));
 #ifdef CROWDB_RPC_HAVE_RDMA
-    else
+    }
+    else {
         status.raw("request_cache", RdmaTransport::connection_cache_status_json(*this));
+    }
 #endif
     status.raw("info", transport_info_json_);
     return status.finish();
@@ -40,8 +42,9 @@ std::string SocketTransport::status_json() const
     std::string connections = "[";
     for (const auto &entry : live_conns_) {
         if (auto connection = entry.second.lock()) {
-            if (connections.size() > 1)
+            if (connections.size() > 1) {
                 connections += ',';
+            }
             connections += connection->status_json();
         }
     }
@@ -67,7 +70,8 @@ std::string SocketTransport::status_json() const
     rusage usage{};
     if (::getrusage(RUSAGE_SELF, &usage) == 0) {
         const auto nanos = [](const timeval &time) {
-            return static_cast<uint64_t>(time.tv_sec) * 1'000'000'000ULL + static_cast<uint64_t>(time.tv_usec) * 1000;
+            return (static_cast<uint64_t>(time.tv_sec) * 1'000'000'000ULL) +
+                   (static_cast<uint64_t>(time.tv_usec) * 1000);
         };
         status.number("cpu_user_ns", nanos(usage.ru_utime));
         status.number("cpu_system_ns", nanos(usage.ru_stime));
@@ -88,8 +92,9 @@ std::string SocketTransport::status_json() const
         std::string cpus;
         for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
             if (CPU_ISSET(cpu, &affinity)) {
-                if (!cpus.empty())
+                if (!cpus.empty()) {
                     cpus += ',';
+                }
                 cpus += std::to_string(cpu);
             }
         }
@@ -99,17 +104,19 @@ std::string SocketTransport::status_json() const
         status.null("cpu_affinity");
     }
 #else
-    status.null("cpu_affinity");
+        status.null("cpu_affinity");
 #endif
 #ifdef CROWDB_RPC_HAVE_RDMA
     status.boolean("rdma_compiled", true);
-    if (rdma_transport_ != nullptr)
+    if (rdma_transport_ != nullptr) {
         status.raw("rdma", rdma_transport_->status_json());
-    else
+    }
+    else {
         status.null("rdma");
+    }
 #else
-    status.boolean("rdma_compiled", false);
-    status.null("rdma");
+        status.boolean("rdma_compiled", false);
+        status.null("rdma");
 #endif
     return status.finish();
 }

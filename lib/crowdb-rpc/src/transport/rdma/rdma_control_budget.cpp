@@ -27,10 +27,12 @@ struct ControlStreamBudgetState
     void release(uint64_t bytes)
     {
         used.fetch_sub(bytes, std::memory_order_acq_rel);
-        if (totals)
+        if (totals) {
             totals->used.fetch_sub(bytes, std::memory_order_relaxed);
-        if (wake)
+        }
+        if (wake) {
             wake();
+        }
     }
 };
 
@@ -39,8 +41,9 @@ ControlStreamBudget::ControlStreamBudget(uint64_t limit, std::function<void()> w
 {
     state_->limit = limit;
     state_->wake  = std::move(wake);
-    if (totals != nullptr)
+    if (totals != nullptr) {
         state_->totals = totals->state_;
+    }
 }
 
 ControlStreamLease::ControlStreamLease(std::shared_ptr<ControlStreamBudgetState> state, uint64_t bytes)
@@ -60,8 +63,9 @@ std::shared_ptr<ControlStreamLease> ControlStreamBudget::try_reserve(uint64_t by
     do {
         if (bytes == 0 || bytes > state_->limit || used > state_->limit - bytes) {
             state_->stalls.fetch_add(1, std::memory_order_relaxed);
-            if (state_->totals)
+            if (state_->totals) {
                 state_->totals->stalls.fetch_add(1, std::memory_order_relaxed);
+            }
             return {};
         }
     } while (!state_->used.compare_exchange_weak(used, used + bytes, std::memory_order_acq_rel));

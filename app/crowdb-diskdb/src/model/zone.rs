@@ -15,7 +15,7 @@ use crowdb_protocol::{DiskGroupId, UsageBitmap, ZoneValueExt};
 
 /// Zone health — zones inherit the disk's `HwStatus`; no separate
 /// zone-level CAS state machine (§9). Updated by the sync loop and
-/// health probe (R76), not the hot path.
+/// health probe, not the hot path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DdbZoneHealth {
     Healthy,
@@ -48,7 +48,7 @@ pub struct CompactResult {
 /// The in-memory `usage_bits` bitmap is a performance cache; the
 /// durable state is the set of `BusyBlockKey`/`FreeBlockKey`/`ZoneValue`
 /// records on the bound data group (§4.8). Allocate/free preserve
-/// crash-safety invariants so R73 can recover from any crash point.
+/// crash-safety invariants so recovery can resume from any crash point.
 pub struct DdbZone {
     pub disk_id: DiskId,
     pub zone_index: u32,
@@ -61,7 +61,7 @@ pub struct DdbZone {
     pub last_pos_64: AtomicU64,
     /// Count of set bits (allocated units).
     pub used_count: AtomicU32,
-    /// Last compacted snapshot slot (R73).
+    /// Last compacted snapshot slot.
     pub snapshot_slot: AtomicU64,
     /// Diagnostic maximum free timestamp observed by compaction.
     pub compact_ts: AtomicU64,
@@ -147,7 +147,7 @@ impl DdbZone {
 
     /// Set the zone health. Test-only: production code no longer marks
     /// individual zones — the disk-level `HwStatus` is the sole
-    /// gatekeeper for the allocate path (R76). Retained for tests that
+    /// gatekeeper for the allocate path. Retained for tests that
     /// exercise the `allocatable()` health check directly.
     #[cfg(feature = "test-util")]
     pub fn set_health(&self, health: DdbZoneHealth) {
@@ -162,7 +162,7 @@ impl DdbZone {
         }
     }
 
-    // ── R74 space-metrics accessors ───────────────────────────────
+    // ── Space-metrics accessors ───────────────────────────────
     // CROWDB reuses freed space immediately via bitmap scan (no
     // append-only `allocate_pos`, §3.4/§8), so `free = capacity -
     // busy`. These read the live atomics; `UsageBitmap::count_set()`
@@ -242,7 +242,7 @@ impl DdbZone {
     /// The bitmap is a performance cache; the durable `BusyBlockValue`
     /// is persisted in Phase 2 (§4.5). If diskdb crashes between Phase
     /// 1 and Phase 2, the bit is set in memory but no record exists —
-    /// R73's full scan rebuilds the bitmap from records (the bit is
+    /// The full scan rebuilds the bitmap from records (the bit is
     /// clear, so the block is correctly free). This is a self-
     /// correcting ghost allocation (§4.8).
     pub fn allocate(&self, unit_count: u32, cas_retry_limit: u32) -> Option<AllocatedRange> {
@@ -534,22 +534,22 @@ impl DdbZone {
     }
 
     /// Scanner stub — replay journal and compare bitmap under the zone
-    /// lock. Full implementation is R75; this establishes the lock
-    /// discipline.
+    /// lock. This establishes the lock discipline; the scan itself is
+    /// not implemented here.
     pub fn scan_zone_inner(&self) {
         let _guard = self.zone_lock.read().unwrap();
-        // R75: compare in-memory bitmap with record-derived bitmap.
+        // Compare in-memory bitmap with record-derived bitmap.
     }
 
     /// Health-check stub — verify zone records and CRC under the zone
-    /// lock. Full implementation is R76.
+    /// lock. The check itself is not implemented here.
     pub fn health_check_zone_inner(&self) {
         let _guard = self.zone_lock.read().unwrap();
-        // R76: verify CRC + snapshot integrity.
+        // Verify CRC + snapshot integrity.
     }
 
     /// Snapshot current `usage_bits` + `snapshot_slot` + `crc32` into a
-    /// `ZoneValue` for compaction (R73 strategy 3). The bitmap is
+    /// `ZoneValue` for compaction (strategy 3). The bitmap is
     /// serialized via `UsageBitmap::snapshot`; the CRC is computed via
     /// `ZoneValueExt::compute_checksum`.
     #[must_use]
@@ -566,7 +566,7 @@ impl DdbZone {
         zv
     }
 
-    /// Rebuild a `Zone` from a `ZoneValue` snapshot (R73 recovery when
+    /// Rebuild a `Zone` from a `ZoneValue` snapshot (recovery when
     /// no records exist after the snapshot). Deserializes `usage_bitmap`
     /// into a `UsageBitmap`, computes `used_count` = popcount, sets
     /// `snapshot_slot`. Verifies CRC via `ZoneValueExt::verify_checksum`
@@ -607,11 +607,11 @@ impl DdbZone {
     }
 }
 
-// ── R74 usage structs ───────────────────────────────────────────
+// ── Usage structs ───────────────────────────────────────────
 
 /// Per-zone brief usage — counts only (no bitmap bytes). The full
 /// `usage_bitmap` is returned only by the specific-zone query path
-/// (R74 §4) via `UsageBitmap::snapshot`.
+/// via `UsageBitmap::snapshot`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZoneUsage {
     pub zone_index: u32,

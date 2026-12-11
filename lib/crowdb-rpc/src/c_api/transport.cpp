@@ -8,7 +8,8 @@ using namespace crowdb::rpc;
 
 extern "C" int crowdb_rpc_conn_is_rdma(crowdb_rpc_conn_t connection)
 {
-    return connection != nullptr && connection->conn != nullptr && connection->conn->path() == ConnectionPath::Rdma;
+    return static_cast<int>(connection != nullptr && connection->conn != nullptr &&
+                            connection->conn->path() == ConnectionPath::Rdma);
 }
 
 extern "C" uint32_t crowdb_rpc_conn_rdma_single_send_control_capacity(crowdb_rpc_conn_t connection)
@@ -33,15 +34,16 @@ extern "C" uint32_t crowdb_rpc_conn_rdma_single_send_control_capacity(crowdb_rpc
 
 extern "C" void crowdb_rpc_rdma_config_init(crowdb_rpc_rdma_config_t *config)
 {
-    if (config == nullptr)
+    if (config == nullptr) {
         return;
+    }
     *config                    = {};
     config->struct_size        = sizeof(*config);
     config->version            = 1;
     config->allow_tcp_fallback = 1;
     const RdmaConfig defaults;
     config->port                = defaults.port;
-    config->aggregation_enabled = defaults.aggregation_enabled;
+    config->aggregation_enabled = static_cast<uint32_t>(defaults.aggregation_enabled);
 #define COPY_DEFAULT(name) config->name = defaults.name;
     CONFIG_NUMBERS(COPY_DEFAULT)
 #undef COPY_DEFAULT
@@ -110,8 +112,9 @@ extern "C" crowdb_rpc_status crowdb_rpc_server_configure_rdma_v4(crowdb_rpc_serv
         config->enabled > 1 || config->allow_tcp_fallback > 1 || config->listen_enabled > 1 ||
         config->aggregation_enabled > 1 || config->port > UINT8_MAX || streams == nullptr ||
         streams->struct_size != sizeof(*streams) || streams->version != 1 || sends == nullptr ||
-        sends->struct_size != sizeof(*sends) || sends->version != 1)
+        sends->struct_size != sizeof(*sends) || sends->version != 1) {
         return CROWDB_RPC_ERR_INVALID_ARG;
+    }
     try {
         RdmaConfig native;
         native.wire_layout                  = static_cast<RdmaWireLayout>(wire_layout);
@@ -132,8 +135,9 @@ extern "C" crowdb_rpc_status crowdb_rpc_server_configure_rdma_v4(crowdb_rpc_serv
 #define COPY_VALUE(name) native.name = config->name;
         CONFIG_NUMBERS(COPY_VALUE)
 #undef COPY_VALUE
-        if (!native.valid())
+        if (!native.valid()) {
             return CROWDB_RPC_ERR_INVALID_ARG;
+        }
         return server->server->configure_rdma(std::move(native), config->enabled != 0, config->allow_tcp_fallback != 0,
                                               config->listen_enabled != 0)
                  ? CROWDB_RPC_OK
@@ -148,8 +152,9 @@ extern "C" crowdb_rpc_status crowdb_rpc_server_configure_rdma_v4(crowdb_rpc_serv
 
 extern "C" int crowdb_rpc_server_rdma_listening(crowdb_rpc_server_t server)
 {
-    if (server == nullptr)
+    if (server == nullptr) {
         return 0;
+    }
     try {
         const auto capability = server->server->transport()->local_rdma_capability();
         return capability.rdma_available && capability.port != 0 ? 1 : 0;
@@ -161,8 +166,9 @@ extern "C" int crowdb_rpc_server_rdma_listening(crowdb_rpc_server_t server)
 
 extern "C" crowdb_rpc_buffer_t crowdb_rpc_server_status_json(crowdb_rpc_server_t server)
 {
-    if (server == nullptr)
+    if (server == nullptr) {
         return nullptr;
+    }
     try {
         const auto json = server->server->transport()->status_json();
         return crowdb_rpc_buffer_create(reinterpret_cast<const uint8_t *>(json.data()), json.size());
@@ -174,8 +180,9 @@ extern "C" crowdb_rpc_buffer_t crowdb_rpc_server_status_json(crowdb_rpc_server_t
 
 extern "C" crowdb_rpc_buffer_t crowdb_rpc_conn_status_json(crowdb_rpc_conn_t connection)
 {
-    if (connection == nullptr || connection->conn == nullptr)
+    if (connection == nullptr || connection->conn == nullptr) {
         return nullptr;
+    }
     try {
         const auto json = connection->conn->status_json();
         return crowdb_rpc_buffer_create(reinterpret_cast<const uint8_t *>(json.data()), json.size());
@@ -214,8 +221,9 @@ OutFrame *status_reply(RpcServer *server, Frame *request, Connection *connection
 
 extern "C" void crowdb_rpc_server_register_status_handler(crowdb_rpc_server_t server, uint16_t msg_type)
 {
-    if (server == nullptr)
+    if (server == nullptr) {
         return;
+    }
     try {
         server->server->register_handler(msg_type, [native = server->server](Frame *request, Connection *connection) {
             return status_reply(native, request, connection);
@@ -229,7 +237,7 @@ extern "C" void crowdb_rpc_server_register_status_handler(crowdb_rpc_server_t se
 extern "C" int crowdb_rpc_server_limit_control_fragments_for_tests(crowdb_rpc_server_t server, uint64_t limit)
 {
 #    ifdef CROWDB_RPC_HAVE_RDMA
-    return server != nullptr && server->server->transport()->limit_control_fragments_for_tests(limit);
+    return static_cast<int>(server != nullptr && server->server->transport()->limit_control_fragments_for_tests(limit));
 #    else
     (void)server;
     (void)limit;

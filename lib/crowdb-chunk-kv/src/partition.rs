@@ -1606,7 +1606,7 @@ impl Partition {
         self.tree.approximate_split_key()
     }
 
-    /// Runs one bounded R140 ownership-materialization pass after a split
+    /// Runs one bounded ownership-materialization pass after a split
     /// child has been activated. Call again until `complete` is true.
     ///
     /// Foreground reads and mutations remain available. Maintenance work is

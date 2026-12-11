@@ -90,7 +90,7 @@ TEST(PageStore, FileRoundTripAcrossReopen)
     }
 }
 
-// plan-tree #22: PageDiskStore (O_DIRECT). Backed by a regular
+// PageDiskStore (O_DIRECT). Backed by a regular
 // pre-allocated file in these tests (no real block device available), which
 // exercises the exact same O_DIRECT alignment path a raw device would.
 TEST(PageStore, BlockDeviceAlignedRoundTripAcrossReopen)
@@ -174,7 +174,7 @@ TEST(PageStore, BlockDeviceReadPastEndFails)
     std::remove(path.c_str());
 }
 
-// plan-tree #14e: FaultyPageStore fault-injection wrapper.
+// FaultyPageStore fault-injection wrapper.
 TEST(FaultyPageStore, PassesThroughWithNoFaultArmed)
 {
     PageMemStore    inner(1);

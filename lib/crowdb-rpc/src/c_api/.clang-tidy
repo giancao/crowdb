@@ -1,0 +1,5 @@
+# Inherit every repository check. These functions are the C ABI: an exception
+# must not cross into the caller, so each one catches everything and returns
+# its default result.
+InheritParentConfig: true
+Checks: '-bugprone-empty-catch'

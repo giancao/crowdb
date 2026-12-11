@@ -58,7 +58,7 @@ fn count_io(disk: &LocalDiskRange) -> impl Fn(&str) {
     })));
     move |name| {
         let (writes, bytes, barriers) = std::mem::take(&mut *counts.lock().unwrap());
-        eprintln!("R273 {name}: {writes} writes, {bytes} bytes, {barriers} barriers");
+        eprintln!("{name}: {writes} writes, {bytes} bytes, {barriers} barriers");
     }
 }
 

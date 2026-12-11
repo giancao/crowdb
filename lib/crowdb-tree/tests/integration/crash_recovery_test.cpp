@@ -50,7 +50,7 @@ std::string big_val(size_t n, char c)
 constexpr uint64_t kSbBytes = 4096;
 } // namespace
 
-// plan-tree #14e: FaultyPageStore-driven crash injection (declarative, in
+// FaultyPageStore-driven crash injection (declarative, in
 // place of hand-computed byte offsets). A write failing mid-snapshot must
 // leave the previous generation fully recoverable -- snapshot() itself
 // reports the failure, and no anchor for the failed generation is ever

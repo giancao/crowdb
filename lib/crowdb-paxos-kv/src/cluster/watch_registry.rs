@@ -15,7 +15,7 @@ use parking_lot::RwLock;
 
 use crate::kv::{BatchOp, Op};
 
-/// crowdb-rpc push target for `WatchNotify` (R117). The server pushes
+/// crowdb-rpc push target for `WatchNotify`. The server pushes
 /// `FBWatchNotify` frames fire-and-forget via `RpcClient::send` on the
 /// captured connection. On `ConnectionClosed`/`ConnectionError` the
 /// watcher is lazily removed by `emit` (no connection-close callback

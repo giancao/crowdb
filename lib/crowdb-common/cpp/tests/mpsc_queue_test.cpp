@@ -88,11 +88,11 @@ TEST(MpscQueueTest, WrapAroundRepeated)
     // Push 2, drain 2, repeat — exercises ring wrap-around many times.
     for (int i = 0; i < 30; i++) {
         ASSERT_TRUE(q.try_push(i * 2));
-        ASSERT_TRUE(q.try_push(i * 2 + 1));
+        ASSERT_TRUE(q.try_push((i * 2) + 1));
         int out[2] = {};
         ASSERT_EQ(q.drain(out, 2), 2);
         EXPECT_EQ(out[0], i * 2);
-        EXPECT_EQ(out[1], i * 2 + 1);
+        EXPECT_EQ(out[1], (i * 2) + 1);
     }
     EXPECT_FALSE(q.has_pending());
 }

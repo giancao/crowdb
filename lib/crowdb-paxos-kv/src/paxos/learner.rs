@@ -132,7 +132,7 @@ pub struct PxLearner {
     out_of_order: SkipMap<SlotIndex, PxTerm>,
     chosen_drain_owner: AtomicBool,
     /// Out-of-order **applied** slots awaiting a gap-fill from a lower slot.
-    /// R17's `spawn_learn_chosen` defers the engine apply, and spawned
+    /// The `spawn_learn_chosen` defers the engine apply, and spawned
     /// applies can complete out of order, so `contiguous_applied` needs the
     /// same drain pattern `out_of_order` gives `contiguous_chosen`. Empty in
     /// steady state on the leader (propose slots are sequential); populated
@@ -168,17 +168,17 @@ pub struct PxLearner {
     /// exact-match lookup — an unrecorded `seq` is a miss, never a false
     /// positive against a higher committed seq's slot.
     request_results: SkipMap<u64, Arc<RequestResultWindow>>,
-    /// R35 apply fence: woken whenever `contiguous_applied` advances, so a
+    /// Apply fence: woken whenever `contiguous_applied` advances, so a
     /// Linearizable read awaiting `contiguous_applied >= read_slot` (after
-    /// the leadership barrier resolves) can block until the async R17
+    /// the leadership barrier resolves) can block until the async
     /// `spawn_learn_chosen` apply catches up instead of busy-spinning. The
     /// fast path (slot already applied) never awaits — `await_applied` does
     /// one `Acquire` load and returns.
     apply_notify: Notify,
     apply_tasks: Arc<ApplyTasks>,
     /// Test-only gate that holds `apply_entry` until the test releases it,
-    /// so the R35 apply-fence test can deterministically park the spawned
-    /// R17 apply and prove the Linearizable read's fence waits for it.
+    /// so the apply-fence test can deterministically park the spawned
+    /// apply and prove the Linearizable read's fence waits for it.
     /// `None` in production; set via `set_apply_gate_for_tests` under the
     /// `test-util` feature.
     #[cfg(feature = "test-util")]
@@ -398,13 +398,13 @@ impl PxLearner {
         self.contiguous_applied.load(Ordering::Acquire)
     }
 
-    /// R35 apply fence: wait until `contiguous_applied >= slot`, then return.
+    /// Apply fence: wait until `contiguous_applied >= slot`, then return.
     ///
     /// Used by the Linearizable read path after the leadership barrier
-    /// resolves `read_slot` — with R17 (`async_engine_apply`) on, a
+    /// resolves `read_slot` — with `async_engine_apply` on, a
     /// just-chosen slot may not yet be applied, so the read must wait for
     /// the spawned `learn_chosen` apply to land before serving the engine
-    /// get (read-your-writes). With R17 off, `contiguous_applied` already
+    /// get (read-your-writes). With it off, `contiguous_applied` already
     /// tracks `contiguous_chosen`, so the fast-path load returns immediately.
     ///
     /// Register-before-load: the `notified()` future is created **before**
@@ -423,8 +423,8 @@ impl PxLearner {
     }
 
     /// Test-only: hold `apply_entry` until the given [`Notify`] is signaled,
-    /// so the R35 apply-fence test can deterministically park the spawned
-    /// R17 apply and prove the Linearizable read's fence waits for it.
+    /// so the apply-fence test can deterministically park the spawned
+    /// apply and prove the Linearizable read's fence waits for it.
     #[cfg(feature = "test-util")]
     pub fn set_apply_gate_for_tests(&self, notify: Arc<Notify>) {
         *self.apply_gate.lock() = Some(notify);
@@ -436,7 +436,7 @@ impl PxLearner {
         self.last_chosen_pair().0
     }
 
-    /// R65: check whether a slot is chosen (safe to apply). A slot is
+    /// Check whether a slot is chosen (safe to apply). A slot is
     /// chosen if it is in the continuous prefix (`≤ contiguous_chosen`)
     /// or in the out-of-order chosen set (individually confirmed via
     /// `ChosenNotice` with ballot match).
@@ -509,7 +509,7 @@ impl PxLearner {
     /// Advance the **chosen** frontier for a newly learned `(slot, term)`:
     /// `last_chosen_slot`/`term` (max ever seen) and `contiguous_chosen`
     /// (with out-of-order drain). Does **not** touch `contiguous_applied` —
-    /// R17 splits the applied frontier into [`Self::advance_applied_frontier`]
+    /// Splits the applied frontier into [`Self::advance_applied_frontier`]
     /// so the chosen frontier can advance synchronously (before `propose`
     /// returns) while the engine apply is deferred.
     ///
@@ -558,7 +558,7 @@ impl PxLearner {
     }
 
     /// Advance the **applied** frontier for a slot whose engine apply just
-    /// completed. R17 defers the apply, so this runs in the spawned
+    /// completed. Async engine apply defers it, so this runs in the spawned
     /// `learn_chosen` task (and in the V1 sync `learn` path right after the
     /// sync apply). Spawned applies can complete out of order, so this
     /// mirrors `update_chosen_frontier`'s drain pattern with a separate

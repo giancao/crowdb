@@ -83,7 +83,7 @@ TEST(DurableEdgeCases, OversizedKeyRejectedNormalKeysDurable)
     PageMemStore store(1);
     Config       opt = edge_opts(&store);
 
-    // plan-tree #15: a key larger than max_key_size (default frame_bytes/2) is now
+    // A key larger than max_key_size (default frame_bytes/2) is now
     // rejected at apply() as a caller bug, rather than heap-fell-back into an
     // oversized leaf page. The rejection is all-or-nothing and the tree stays
     // usable + durable for normal keys through snapshot + reopen.

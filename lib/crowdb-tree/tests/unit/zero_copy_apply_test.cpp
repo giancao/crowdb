@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-// R30: zero-copy apply path tests — kExternal buffer mode, split-cell
+// zero-copy apply path tests — kExternal buffer mode, split-cell
 // MemTable, and Crowdbtree::apply_external round-trip + flush + read.
 #include "crowdb-tree/btree/cell.h"
 #include "crowdb-tree/buffer.h"
@@ -35,7 +35,7 @@ std::unique_ptr<Crowdbtree> open_tree(PageMemStore &store)
     return t;
 }
 
-// R50: materialize a CellVersion into a full [header][value] std::string,
+// Materialize a CellVersion into a full [header][value] std::string,
 // matching the old MemTable::get(key, &cell) contract.
 std::string materialize_cv(const CellVersion *cv)
 {

@@ -7,7 +7,7 @@
 //! `snapshot_slot`, and that WAL segment GC only fires once the group
 //! safe-slot (not just the engine snapshot) allows it.
 //!
-//! Also covers `PxLocalReplica::shutdown` flush + `persist_snapshot` (R20).
+//! Also covers `PxLocalReplica::shutdown` flush + `persist_snapshot`.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -480,7 +480,7 @@ async fn maintenance_pass_does_not_gc_wal_when_safe_slot_lags_snapshot() {
     );
 }
 
-/// R20: `PxLocalReplica::shutdown` must flush + persist the engine
+/// `PxLocalReplica::shutdown` must flush + persist the engine
 /// snapshot so data reaches the block file before the process exits.
 /// After shutdown, reopening the engine from the same directory should
 /// report a non-zero `resume_from_slot` (the snapshot covers all

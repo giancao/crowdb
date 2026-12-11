@@ -22,7 +22,7 @@ class KqueueEngine : public SocketEngine
     int  init() override;
     void set_oneshot(bool on) override;
 
-    bool oneshot() const override
+    [[nodiscard]] bool oneshot() const override
     {
         return oneshot_;
     }

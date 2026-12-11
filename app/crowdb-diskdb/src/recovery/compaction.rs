@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! Snapshot compaction engine (R73 strategy 3) + preparatory thread.
+//! Snapshot compaction engine (strategy 3) + preparatory thread.
 //!
 //! `CompactionEngine` runs as a background task, periodically
 //! compacting non-active zones when their free-record backlog reaches the

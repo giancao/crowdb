@@ -239,6 +239,24 @@ TEST(DioConfigTest, RejectsDiskWithoutPath)
     EXPECT_NE(error.find("disk.path"), std::string::npos);
 }
 
+TEST(DioConfigTest, ReadsExplicitZoneCapacitiesAndRejectsInvalidLayouts)
+{
+    const std::string disk = "[[disk]]\nid = \"1\"\npath = \"\"\n";
+    DioConfig         config;
+    std::string       error;
+    TempConfig        valid(disk + "zone_capacities = [4096, 8192]\n");
+    ASSERT_TRUE(DioConfig::load_file(valid.path().string(), config, error)) << error;
+    ASSERT_EQ(config.disks.at(0).zones.size(), 2U);
+    const auto &second = config.disks.at(0).zones[1];
+    EXPECT_EQ(second.zone_index, 1U);
+    EXPECT_EQ(second.base_offset, 4096);
+    EXPECT_EQ(second.capacity, 8192);
+    for (const auto *invalid : {"[]", "[0]", "[-1]", "[1.5]", "[9223372036854775807, 1]", "[1]\nzone_capacity = 1"}) {
+        TempConfig bad(disk + "zone_capacities = " + invalid + "\n");
+        EXPECT_FALSE(DioConfig::load_file(bad.path().string(), config, error)) << invalid;
+    }
+}
+
 TEST(DioConfigTest, LoadsTrackedTemplate)
 {
     const auto path =

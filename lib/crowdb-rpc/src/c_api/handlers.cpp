@@ -87,8 +87,9 @@ crowdb_rpc_status crowdb_rpc_server_submit_response(crowdb_rpc_server_t server, 
 
 static crowdb::rpc::Buffer *take_response_buffer(crowdb_rpc_buffer_t handle)
 {
-    if (handle == nullptr || handle->buf == nullptr)
+    if (handle == nullptr || handle->buf == nullptr) {
         return nullptr;
+    }
 
     auto *buffer = handle->buf;
     buffer->control_allocator.destroy(handle);
@@ -106,8 +107,9 @@ static crowdb_rpc_status submit_response_buffers(crowdb_rpc_server_t server, cro
                                                                                         release_buffer);
         std::unique_ptr<crowdb::rpc::Buffer, decltype(release_buffer)> response_data(take_response_buffer(data),
                                                                                      release_buffer);
-        if (server == nullptr || connection == nullptr)
+        if (server == nullptr || connection == nullptr) {
             return CROWDB_RPC_ERR_INVALID_ARG;
+        }
 
         std::unique_ptr<crowdb::rpc::OutFrame> response(
             crowdb::rpc::build_out_frame(request_id, msg_type, response_control.get(), response_data.get()));
@@ -115,10 +117,12 @@ static crowdb_rpc_status submit_response_buffers(crowdb_rpc_server_t server, cro
             response->request_cache           = std::move(request->control_owner);
             response->tcp_request_cache_bytes = request->tcp_request_cache_bytes;
         }
-        if (!server->server->transport()->submit(connection, response.get()))
+        if (!server->server->transport()->submit(connection, response.get())) {
             return CROWDB_RPC_ERR_SEND_QUEUE;
-        if (request != nullptr)
+        }
+        if (request != nullptr) {
             request->tcp_request_cache_bytes = 0;
+        }
         (void)response.release();
         (void)response_control.release();
         (void)response_data.release();

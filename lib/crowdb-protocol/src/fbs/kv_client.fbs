@@ -2,7 +2,7 @@ include "common_type.fbs";
 
 namespace crowdb.kv_client.proto;
 
-// KV client-facing service flatbuffer control messages (R117: legacy →
+// KV client-facing service flatbuffer control messages (legacy →
 // crowdb-rpc migration). Mirrors crow_kv.rpc.KvService (kv.proto).
 //
 // Conventions (design-crowdb-rpc.md §6, todo_fb.md "Rules to Follow"):
@@ -268,7 +268,7 @@ table FBKvJournalScanResponse {
     request_create_ms:uint64;
 }
 
-// ── Snapshot versioning API (R59) ───────────────────────────────
+// ── Snapshot versioning API ───────────────────────────────
 
 table FBCreateSnapshotRequest {
     id:uint64;

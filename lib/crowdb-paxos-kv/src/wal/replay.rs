@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! WAL replay (R5).
+//! WAL replay.
 //!
 //! Scans the group's segments (see `scan.rs`): each sealed segment up to its
 //! seal length, each segment without a seal entry up to where its valid

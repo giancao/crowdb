@@ -43,14 +43,16 @@ void complete_first_response(uint64_t id, crowdb_rpc_buffer_t control, crowdb_rp
 static void test_first_response(RdmaWireLayout layout)
 {
     const auto *address = std::getenv("CROWDB_RDMA_E2E_LISTEN_ADDR");
-    if (std::getenv("CROWDB_RDMA_E2E") == nullptr || address == nullptr)
+    if (std::getenv("CROWDB_RDMA_E2E") == nullptr || address == nullptr) {
         GTEST_SKIP() << "set CROWDB_RDMA_E2E and local HCA address";
+    }
     RdmaConfig config;
     config.use_environment = false;
     config.wire_layout     = layout;
     config.source_address  = address;
-    if (const auto *device = std::getenv("CROWDB_RDMA_DEVICE"))
+    if (const auto *device = std::getenv("CROWDB_RDMA_DEVICE")) {
         config.device = device;
+    }
     config.wire_slot_capacity = 1024;
     config.sq_depth = config.rq_depth = config.posted_receive_target = 1024;
     config.cq_depth                                                  = 2048;

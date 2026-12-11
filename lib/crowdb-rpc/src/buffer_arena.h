@@ -36,7 +36,7 @@ class BufferArena : public BufferPool, public std::enable_shared_from_this<Buffe
     std::atomic<uint64_t>               next_offset{0};
     std::atomic<uint64_t>               quarantined{0};
 
-    BufferArena(std::shared_ptr<BufferRegion> region, uint32_t count, uint32_t large_alignment = 64);
+    BufferArena(std::shared_ptr<BufferRegion> allocation, uint32_t count, uint32_t large_alignment = 64);
     ~BufferArena() override;
     Buffer *alloc(uint32_t requested) override;
     Buffer *borrow_range(const uint8_t *data, uint32_t size);

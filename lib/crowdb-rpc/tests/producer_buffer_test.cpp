@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <string_view>
 #include <vector>
 
 namespace
@@ -19,13 +20,14 @@ using TestConnection = std::unique_ptr<crowdb_rpc_conn_s, decltype(&crowdb_rpc_c
 
 TEST(ProducerBufferTest, CommitRequiresUniqueInitializedPrefixAndEndsMutableAccess)
 {
-    auto pool = crowdb_rpc_pool_create(1);
+    auto *pool = crowdb_rpc_pool_create(1);
     ASSERT_NE(pool, nullptr);
     TestBuffer buffer(crowdb_rpc_buffer_alloc(pool, 16), crowdb_rpc_buffer_release);
     ASSERT_NE(buffer, nullptr);
     auto *pointer = crowdb_rpc_buffer_mutable_data(buffer.get());
     ASSERT_NE(pointer, nullptr);
-    std::memcpy(pointer, "producer payload", 16);
+    constexpr std::string_view payload = "producer payload";
+    std::memcpy(pointer, payload.data(), payload.size());
     TestBuffer clone(crowdb_rpc_buffer_ref(buffer.get()), crowdb_rpc_buffer_release);
     ASSERT_NE(clone, nullptr);
     EXPECT_EQ(crowdb_rpc_buffer_mutable_data(buffer.get()), nullptr);
@@ -44,8 +46,9 @@ TEST(ProducerBufferTest, CommitRequiresUniqueInitializedPrefixAndEndsMutableAcce
 TEST(RdmaHardwareTest, ProducerArenaStaysBoundedAndLeaseOutlivesServer)
 {
     const auto *address = std::getenv("CROWDB_RDMA_E2E_LISTEN_ADDR");
-    if (std::getenv("CROWDB_RDMA_E2E") == nullptr || address == nullptr)
+    if (std::getenv("CROWDB_RDMA_E2E") == nullptr || address == nullptr) {
         GTEST_SKIP() << "set CROWDB_RDMA_E2E and local HCA address";
+    }
     crowdb_rpc_rdma_config_t config;
     crowdb_rpc_rdma_config_init(&config);
     config.enabled = config.listen_enabled = 1;
@@ -79,7 +82,8 @@ TEST(RdmaHardwareTest, ProducerArenaStaysBoundedAndLeaseOutlivesServer)
         EXPECT_NE(crowdb_rpc_buffer_registration_id(buffer.get()), 0U);
         auto *pointer = crowdb_rpc_buffer_mutable_data(buffer.get());
         ASSERT_NE(pointer, nullptr);
-        std::memcpy(pointer, "registered producer", 19);
+        constexpr std::string_view payload = "registered producer";
+        std::memcpy(pointer, payload.data(), payload.size());
         ASSERT_EQ(crowdb_rpc_buffer_commit(buffer.get(), 19), 1);
         held.push_back(std::move(buffer));
     }

@@ -56,7 +56,7 @@ impl KeepAlive {
 
     /// Reconcile the disk list for one disk-group: add new disks,
     /// update status on existing disks, detect removed disks. Drives
-    /// the `HwStateMachine` on status changes + the R76 Missing→Bad
+    /// the `HwStateMachine` on status changes + the Missing→Bad
     /// confirmation + recovery scan spawn + recovery-to-Up path.
     ///
     /// A.1: fetches `NodeValue` and `DiskGroupValue` from group 0 to
@@ -111,7 +111,7 @@ impl KeepAlive {
                 if disk_value.status == HwStatus::Init as i32 {
                     continue;
                 }
-                // New disk — disk-add init flow (R81: Init-state).
+                // New disk — disk-add init flow (Init-state).
                 self.disk_add_init(dg, *disk_id, disk_value);
                 outcome.disks_added += 1;
             }
@@ -170,7 +170,7 @@ impl KeepAlive {
             }
             return;
         }
-        // R81: an Init disk's status is owned by the background zone
+        // An Init disk's status is owned by the background zone
         // load task — it transitions Init → disk_value.status only
         // after all zones are loaded. Skipping reconciliation here
         // prevents a sync tick from flipping Init → Up with zero or
@@ -196,7 +196,7 @@ impl KeepAlive {
             return;
         }
         if old_status != new_effective {
-            // R76: unified recovery path for → Up transitions.
+            // Unified recovery path for → Up transitions.
             if new_effective == HwStatus::Up
                 && matches!(
                     old_status,
@@ -216,7 +216,7 @@ impl KeepAlive {
                 outcome.status_changes += 1;
             }
         } else if old_status == HwStatus::Bad {
-            // R76: on restart, a disk that is still Bad needs its
+            // On restart, a disk that is still Bad needs its
             // recovery scan resumed (if not already running).
             let scan_running = self.recovery_scans.read().unwrap().contains_key(&disk.disk_id);
             if !scan_running {
@@ -249,12 +249,12 @@ impl KeepAlive {
         let Some(disk) = disk else { return };
         let old_status = disk.effective_status();
 
-        // R81: Bad disks are kept in memory (recovery scan running).
+        // Bad disks are kept in memory (recovery scan running).
         if old_status == HwStatus::Bad {
             return;
         }
 
-        // R81: Offline, Maintenance, Init disks are removed from
+        // Offline, Maintenance, Init disks are removed from
         // memory directly. Their DiskKey was deleted from group 0
         // (moved or removed); absence means the disk is gone.
         if matches!(
@@ -433,7 +433,7 @@ impl KeepAlive {
         }
     }
 
-    /// Spawn a per-disk recovery scan task (R76). The task runs
+    /// Spawn a per-disk recovery scan task. The task runs
     /// independently (`tokio::spawn`) and is tracked in
     /// `recovery_scans` for cancellation on recovery.
     pub(super) fn spawn_recovery_scan(&self, dg: &Arc<DdbDiskGroup>, disk: &Arc<DdbDisk>) {
@@ -465,7 +465,7 @@ impl KeepAlive {
     }
 
     /// Unified recovery path for `Missing → Up`, `Bad → Up`, `Offline
-    /// → Up` (R76). Cancels the recovery scan (if running), drops the
+    /// → Up`. Cancels the recovery scan (if running), drops the
     /// disk's impacted-blocks contribution, routes the status
     /// transition through the state machine (single source of truth),
     /// then runs compaction + rebuild + re-include.

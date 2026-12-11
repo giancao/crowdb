@@ -52,6 +52,7 @@ void Group0Sync::start()
 {
     // Create FFI clients.
     std::vector<const char *> seeds;
+    seeds.reserve(cfg_.kv_seeds.size());
     for (const auto &s : cfg_.kv_seeds) {
         seeds.push_back(s.c_str());
     }
@@ -169,7 +170,7 @@ void Group0Sync::reconcile_disks(const std::string &json)
     // Exclude before opening other disks. Old readers and request callbacks
     // retain detached handles until descriptor unregistration is safe.
     for (const auto &id : membership.exclude(*disk_set_, retired_disks_)) {
-        std::printf("group-0: excluded disk {%llu,%llu} (Offline or absent)\n",
+        std::printf("group-0: excluded disk {%llu,%llu} from active membership\n",
                     static_cast<unsigned long long>(id.high), static_cast<unsigned long long>(id.low));
     }
 
@@ -201,10 +202,12 @@ void Group0Sync::reconcile_disks(const std::string &json)
         }
 
         // Check if this disk already exists in the DiskSet.
-        auto existing = disk_set_->find_disk(did);
+        const auto &device_path = val_obj.at("device_path").asString();
+        auto        existing    = disk_set_->find_disk(did);
         if (existing != nullptr) {
-            if (entry.contains("storage") && !entry.at("storage").isNull() &&
-                !matches_backing_identity(existing->fd(), val_obj.at("device_path").asString(), entry.at("storage"))) {
+            const bool physical = existing->type() == DiskType::Block || existing->type() == DiskType::File;
+            if ((device_path.empty() && physical) ||
+                (!device_path.empty() && !matches_backing_identity(existing->fd(), device_path, entry.at("storage")))) {
                 retired_disks_.retire(*disk_set_, did);
                 std::fprintf(stderr, "warning: group-0 disk backing changed; excluding opened disk\n");
             }
@@ -214,10 +217,9 @@ void Group0Sync::reconcile_disks(const std::string &json)
         }
 
         // Create a new disk from the DiskValue fields.
-        std::string device_path     = val_obj["device_path"].asString();
-        uint64_t    zone_size_units = val_obj["zone_size_units"].asInt();
-        uint32_t    unit_size       = static_cast<uint32_t>(val_obj["unit_size_bytes"].asInt());
-        uint32_t    zone_count      = static_cast<uint32_t>(val_obj["zone_count"].asInt());
+        uint64_t zone_size_units = val_obj["zone_size_units"].asInt();
+        auto     unit_size       = static_cast<uint32_t>(val_obj["unit_size_bytes"].asInt());
+        auto     zone_count      = static_cast<uint32_t>(val_obj["zone_count"].asInt());
 
         // Build zones: one zone covering the full capacity (simple layout).
         std::vector<Zone> zones;
@@ -242,9 +244,8 @@ void Group0Sync::reconcile_disks(const std::string &json)
         }
         else {
             // Real block device.
-            disk = std::make_shared<BlockDisk>(did, device_path, engine_, std::move(zones), true);
-            if (disk->fd() < 0 || (entry.contains("storage") && !entry.at("storage").isNull() &&
-                                   !matches_backing_identity(disk->fd(), device_path, entry.at("storage")))) {
+            disk = std::make_shared<BlockDisk>(did, device_path, engine_, std::move(zones), cfg_.o_direct);
+            if (disk->fd() < 0 || !matches_backing_identity(disk->fd(), device_path, entry.at("storage"))) {
                 std::fprintf(stderr, "warning: group-0 disk open or retained backing validation failed\n");
                 continue;
             }

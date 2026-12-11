@@ -4,8 +4,8 @@
 #![allow(clippy::missing_errors_doc)]
 #![allow(dead_code)] // Wired in Phase 7 (PaxosKvClient transport selection)
 
-//! crowdb-rpc client transport for the KV client-facing service (R117
-//! migration). Mirrors `px_rpc_transport.rs` (consensus side): builds
+//! crowdb-rpc client transport for the KV client-facing service.
+//! Mirrors `px_rpc_transport.rs` (consensus side): builds
 //! flatbuffer requests, sends via `RpcClient::call`, awaits
 //! `CallFuture`, parses flatbuffer responses via the zero-copy `Ref`
 //! wrappers, and maps them to the existing response types

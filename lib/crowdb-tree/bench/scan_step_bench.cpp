@@ -7,10 +7,9 @@
 // avg/max via Crowdbtree::scan_profile(). An L0 variant leaves entries
 // unflushed to measure the L0 cursor cost directly.
 //
-// R50 Gate 2: concurrent write+scan scenarios measure scan latency under a
+// Gate 2: concurrent write+scan scenarios measure scan latency under a
 // non-empty L0 at scan time — sustained writes with a periodic flush
-// (production-like) and a flush backlog (upper bound). See
-// doc/backlog/R50-epoch-protected-memtable.md Gate 2.
+// (production-like) and a flush backlog (upper bound).
 //
 // Build:
 //   pixi run -- cmake -S lib/crowdb-tree -B lib/crowdb-tree/build-bench -DCROWDB_TREE_BENCH=ON
@@ -129,7 +128,7 @@ void run_scenario(const char *label, int n, int value_size, bool flush, size_t l
     }
 }
 
-// R50 Gate 2: concurrent write+scan. Pre-populates L1 (flush+snapshot),
+// Gate 2: concurrent write+scan. Pre-populates L1 (flush+snapshot),
 // then runs a writer thread applying upserts at monotonically increasing
 // slots while the main thread scans for `duration_secs`. An optional flush
 // thread calls flush() every `flush_every_ms` (mimicking the production
@@ -276,11 +275,11 @@ int main()
     run_scenario("L1-only 64B limit=10000", N, 64, true, 10000, ITERS);
     run_scenario("L1-only 1KiB limit=10000", N, 1024, true, 10000, ITERS);
 
-    // R50 Gate 2: concurrent write+scan with a non-empty L0 at scan time.
+    // Gate 2: concurrent write+scan with a non-empty L0 at scan time.
     // Production-like: 1 writer at max rate + flush every 3s (mimics the
     // maintenance tick), default max_memtable_count=2. Measures the
     // steady-state scan latency averaged over ~3 flush cycles (10s).
-    std::printf("\n=== R50 Gate 2: concurrent write+scan ===\n");
+    std::printf("\n=== Gate 2: concurrent write+scan ===\n");
     std::printf("Measures scan latency under sustained writes with non-empty L0.\n");
     run_concurrent("concurrent_64B_flush3s", N, 64, 1000, 10, 3000, 2, 0);
     run_concurrent("concurrent_1KiB_flush3s", N, 1024, 1000, 10, 3000, 2, 0);

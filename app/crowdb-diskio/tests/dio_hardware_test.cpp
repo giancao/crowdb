@@ -87,8 +87,9 @@ TEST_F(TestDioHardware, DirectBlockRoundTripKeepsRegisteredPointersAndBoundsHeld
         ASSERT_EQ(crowdb_rpc_buffer_len(read->data), BLOCK);
         const auto          *bytes = crowdb_rpc_buffer_data(read->data);
         std::vector<uint8_t> expected(BLOCK);
-        for (uint32_t byte = 0; byte < BLOCK; ++byte)
-            expected[byte] = static_cast<uint8_t>(byte * 131U + index % 3);
+        for (uint32_t byte = 0; byte < BLOCK; ++byte) {
+            expected[byte] = static_cast<uint8_t>((byte * 131U) + (index % 3));
+        }
         ASSERT_EQ(std::memcmp(bytes, expected.data(), BLOCK), 0);
         read->release_data();
         released[index] = true;
@@ -145,8 +146,9 @@ TEST_F(TestDioFailure, PeerCloseAndServerDestructionRetainPendingDiskDataWithout
     const auto           bytes = ::pread(fd, stored.data(), stored.size(), 0);
     ::close(fd);
     ASSERT_EQ(bytes, BLOCK);
-    for (uint32_t index = 0; index < BLOCK; ++index)
+    for (uint32_t index = 0; index < BLOCK; ++index) {
         ASSERT_EQ(stored[index], static_cast<uint8_t>(index * 131U));
+    }
     service.reset();
     EXPECT_TRUE(retained.expired());
 }

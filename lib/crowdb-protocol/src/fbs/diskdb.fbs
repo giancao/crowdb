@@ -2,7 +2,7 @@ include "common_type.fbs";
 
 namespace crowdb.diskdb.proto;
 
-// diskdb service flatbuffer control messages (R115: legacy → crowdb-rpc
+// diskdb service flatbuffer control messages (legacy → crowdb-rpc
 // migration). Mirrors diskdb_op.proto + diskdb_type.proto + the
 // diskdb-relevant subset of common_type.proto / error_code.proto.
 //
@@ -165,7 +165,7 @@ table FBScanSummary {
     leak_status:string;
 }
 
-// Recalc results (R74 drift verification).
+// Recalc results (drift verification).
 table FBZoneRecalcResult {
     disk_id:crowdb.rpc.proto.FBInt128;
     zone_index:uint32;

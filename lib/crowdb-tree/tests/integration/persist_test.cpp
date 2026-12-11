@@ -52,7 +52,7 @@ std::string make_key(int i)
 // Superblock slot size from persist.cc (each A/B slot is 4 KiB).
 constexpr uint64_t kSbBytes = 4096;
 
-// plan-tree #8: blocks the *first* write_at() call until release() is
+// Blocks the *first* write_at() call until release() is
 // called, then passes every write through unblocked. Lets a test park
 // snapshot()'s I/O phase mid-flight and assert something else (apply()/
 // flush()) can still make progress concurrently -- which is only possible
@@ -489,7 +489,7 @@ TEST(Persist, FileBackendRoundTrip)
     }
 }
 
-// plan-tree #22: same round-trip as FileBackendRoundTrip, but against the
+// Same round-trip as FileBackendRoundTrip, but against the
 // O_DIRECT PageDiskStore -- proves a real Crowdbtree engine's actual
 // snapshot/recovery write/read pattern (superblocks, manifest, page
 // frames -- whatever offsets/lengths persist.cpp happens to use) round-trips
@@ -820,7 +820,7 @@ TEST(Persist, BlockCompactionGapFiltering)
             }
         }
         ASSERT_TRUE(t.flush().ok());
-        // Tombstone folding now happens during snapshot preparation (R129);
+        // Tombstone folding now happens during snapshot preparation;
         // no standalone GC sweep is needed.
         ASSERT_TRUE(t.flush_with_persistent().ok());
 
@@ -876,7 +876,7 @@ TEST(Persist, BlockCompactionSingleMediumUnaffected)
     EXPECT_EQ(v, "2");
 }
 
-// R129: tombstone folding via snapshot — deletes are folded during
+// Tombstone folding via snapshot — deletes are folded during
 // snapshot preparation, not by a standalone GC sweep. Verify that a
 // delete + snapshot + reopen produces the same result as the in-memory
 // state (sync deletion parity).
@@ -956,7 +956,7 @@ TEST(Persist, SnapshotFoldingSyncDeletionParity)
     }
 }
 
-// R129: compact_sparse_blocks restart safety — after compaction, the
+// compact_sparse_blocks restart safety — after compaction, the
 // store must reopen cleanly and all surviving data must be intact.
 TEST(Persist, CompactSparseBlocksRestartSafety)
 {

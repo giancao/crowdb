@@ -21,16 +21,18 @@ namespace crowdb::rpc
 int RdmaTransport::drain_cq(uint32_t max_completions)
 {
     int drained = 0;
-    for (uint32_t index = 0; index < completion_queues_.size(); ++index)
+    for (uint32_t index = 0; index < completion_queues_.size(); ++index) {
         drained += std::max(0, drain_queue(index, max_completions));
+    }
     return drained;
 }
 
 int RdmaTransport::drain_queue(uint32_t index, uint32_t max_completions)
 {
     auto &queue = *completion_queues_[index];
-    if (queue.cq == nullptr)
+    if (queue.cq == nullptr) {
         return 0;
+    }
     if (queue.polling.test_and_set(std::memory_order_acquire)) {
         return -EAGAIN;
     }
@@ -42,8 +44,9 @@ int RdmaTransport::drain_queue(uint32_t index, uint32_t max_completions)
         uint64_t value = 0;
         (void)::read(queue.continuation_fd, &value, sizeof(value));
     }
-    if (max_completions == 0)
+    if (max_completions == 0) {
         max_completions = std::max(1U, config_.poll_batch);
+    }
     queue.receive_frames_left      = CompletionQueue::RECEIVE_FRAMES_PER_ROUND;
     queue.receive_bytes_left       = queue.receive_byte_limit;
     queue.receive_budget_exhausted = false;
@@ -60,12 +63,14 @@ int RdmaTransport::drain_queue(uint32_t index, uint32_t max_completions)
             const int batch =
                 ibv_poll_cq(cq, static_cast<int>(std::min(config_.verbs_poll_batch, max_completions - drained)),
                             completions.data());
-            if (batch < 0)
+            if (batch < 0) {
                 break;
+            }
             if (batch == 0) {
                 queue.empty_polls.fetch_add(1, std::memory_order_relaxed);
-                if (++empty_polls >= kEmptyPollBudget)
+                if (++empty_polls >= kEmptyPollBudget) {
                     break;
+                }
                 continue;
             }
             empty_polls = 0;
@@ -105,33 +110,40 @@ int RdmaTransport::drain_queue(uint32_t index, uint32_t max_completions)
 
 void RdmaTransport::register_events(SocketEngine *engine)
 {
-    if (engine == nullptr)
+    if (engine == nullptr) {
         return;
-    if (event_engine_ != nullptr && event_engine_ != engine)
+    }
+    if (event_engine_ != nullptr && event_engine_ != engine) {
         return;
+    }
     event_engine_ = engine;
     if (cm_event_fd() >= 0 && !cm_event_registered_.exchange(true, std::memory_order_acq_rel)) {
         engine->add_external_fd(cm_event_fd(), CM_EVENT_TAG);
     }
     for (const auto &queue : completion_queues_) {
-        if (queue->managed.load(std::memory_order_acquire))
+        if (queue->managed.load(std::memory_order_acquire)) {
             continue;
-        const uint64_t tag = CQ_EVENT_BASE + 2 * queue->index;
-        if (queue->channel != nullptr)
+        }
+        const uint64_t tag = CQ_EVENT_BASE + (2 * queue->index);
+        if (queue->channel != nullptr) {
             engine->add_external_fd(queue->channel->fd, tag);
-        if (queue->continuation_fd >= 0)
+        }
+        if (queue->continuation_fd >= 0) {
             engine->add_external_fd(queue->continuation_fd, tag + 1);
+        }
     }
-    if (running_.load(std::memory_order_acquire))
+    if (running_.load(std::memory_order_acquire)) {
         start_pollers();
+    }
 }
 
 int RdmaTransport::handle_external_event(uint64_t tag, uint32_t max_completions)
 {
-    if (tag >= CQ_EVENT_BASE && tag < CQ_EVENT_BASE + 2 * config_.cq_count) {
+    if (tag >= CQ_EVENT_BASE && tag < CQ_EVENT_BASE + (2 * config_.cq_count)) {
         const auto index = static_cast<uint32_t>((tag - CQ_EVENT_BASE) / 2);
-        if (completion_queues_[index]->managed.load(std::memory_order_acquire))
+        if (completion_queues_[index]->managed.load(std::memory_order_acquire)) {
             return 0;
+        }
         return std::max(0, drain_queue(index, max_completions));
     }
     if (tag == CM_EVENT_TAG) {
@@ -192,12 +204,14 @@ bool RdmaTransport::prime_receive(const std::shared_ptr<Connection> &connection)
         return false;
     }
     auto *pools = pools_for(connection.get());
-    if (pools == nullptr || pools->recv == nullptr)
+    if (pools == nullptr || pools->recv == nullptr) {
         return false;
+    }
     const uint32_t depth = config_.posted_receive_target;
     if (depth == 0 || depth > config_.rq_depth ||
-        static_cast<uint64_t>(depth) * config_.wire_slot_capacity > config_.receive_arena_bytes)
+        static_cast<uint64_t>(depth) * config_.wire_slot_capacity > config_.receive_arena_bytes) {
         return false;
+    }
     BufferPool *pool = pools->recv.get();
     const auto  slot_capacity =
         config_.combined_control_data() ? config_.wire_slot_capacity : pools->effective_data_capacity;
@@ -258,30 +272,37 @@ void RdmaTransport::release_completed_frame(WorkRequest *work, const ibv_wc &wc)
         record_completion_error(wc, connection != nullptr && !connection->is_open());
         // A failed SEND makes the stream uncertain; do not allow a TCP
         // suffix to be appended to this RDMA connection.
-        if (work->slot != nullptr)
+        if (work->slot != nullptr) {
             (void)work->slot->quarantine();
-        if (prefix != nullptr)
+        }
+        if (prefix != nullptr) {
             (void)prefix->quarantine();
-        if (connection != nullptr)
+        }
+        if (connection != nullptr) {
             connection->close();
+        }
     }
     else if (work->slot != nullptr &&
              !work->slot->transition(BufferOwnership::SendInFlight, BufferOwnership::Available)) {
         (void)work->slot->quarantine();
-        if (connection != nullptr)
+        if (connection != nullptr) {
             connection->close();
+        }
     }
     if (wc.status == IBV_WC_SUCCESS && prefix != nullptr &&
         !prefix->transition(BufferOwnership::SendInFlight, BufferOwnership::Available)) {
         (void)prefix->quarantine();
-        if (connection != nullptr)
+        if (connection != nullptr) {
             connection->close();
+        }
     }
     release_work(work);
-    if (slot != nullptr)
+    if (slot != nullptr) {
         slot->release();
-    if (prefix != nullptr)
+    }
+    if (prefix != nullptr) {
         prefix->release();
+    }
     release_rdma_frames(frame, wc.status != IBV_WC_SUCCESS);
 }
 

@@ -17,7 +17,7 @@ struct DiskProperties
     uint32_t latency_max_ms = 0;
     double   error_rate     = 0.0; // 0.0 = no errors, 1.0 = all errors
 
-    bool has_fault_injection() const
+    [[nodiscard]] bool has_fault_injection() const
     {
         return latency_max_ms > 0 || error_rate > 0.0;
     }

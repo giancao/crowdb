@@ -397,7 +397,7 @@ pub(crate) async fn run_pass(group: &PxGroup, do_flush: bool) {
 
     // 4. GC: set watermark every tick; run cadence-driven block compaction
     //    when the configured interval has elapsed. Tombstone folding is now
-    //    part of snapshot preparation (R129), so there is no standalone
+    //    part of snapshot preparation, so there is no standalone
     //    resident-tree GC sweep.
     // `set_gc_watermark` is a cheap atomic store and stays inline;
     // Runtime compaction awaits native continuations; compatibility engines

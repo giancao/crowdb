@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! Startup zone loading + snapshot compaction (R73).
+//! Startup zone loading + snapshot compaction.
 //!
 //! `ZoneLoader` reconstructs in-memory `DdbDiskGroup`/`DdbDisk`/
 //! `DdbZone` state from the durable records on the bound data group
@@ -221,7 +221,7 @@ impl ZoneLoader {
 
             disk.rebuild_active_zones(zone_rotate_count);
             // Transition Init → Up after zones are loaded. `DdbDisk::new`
-            // defaults to `Init` (R81); the startup path loads zones
+            // defaults to `Init`; the startup path loads zones
             // then transitions to `Up` so the disk becomes allocatable.
             let sm = HwStateMachine::new(0);
             if let Err(e) = sm.transition_disk(&disk, HwStatus::Up) {
@@ -285,9 +285,6 @@ pub(crate) fn unit_capacity_for_zone(
         let rounded = (remaining / 64) * 64;
         u32::try_from(rounded).unwrap_or(u32::MAX)
     } else {
-        // zone_size_units is validated to fit u32 at disk-add time
-        // (http_add_disk rejects zone_size_bytes / unit_size_bytes
-        // > u32::MAX).
         u32::try_from(zone_size_units).unwrap_or(u32::MAX)
     }
 }

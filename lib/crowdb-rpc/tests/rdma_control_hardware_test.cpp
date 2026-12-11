@@ -42,7 +42,7 @@ TEST_F(RdmaControlHardwareTest, AsymmetricClassesRoundTripBeyondTheWholeReceiveW
         auto       pair          = TestControlPeers::create(client_config, server_config);
         ASSERT_NE(pair, nullptr);
         for (auto *transport : {pair->client.get(), pair->server.get()}) {
-            const auto          owner = transport == pair->client.get() ? pair->outgoing.get() : pair->incoming.get();
+            auto *const         owner = transport == pair->client.get() ? pair->outgoing.get() : pair->incoming.get();
             const auto          capacities = TestRdmaTransport::receive_capacities_for_tests(*transport, owner);
             BufferCapacityClass capacity_class;
             uint32_t            registered_capacity = 0;

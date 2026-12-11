@@ -125,7 +125,7 @@ TEST(SocketTimer, StopCancelsQueuedContextsAndRejectsNewTimers)
 
 TEST(SocketTimer, CAbiDeliversCancellationOnce)
 {
-    const auto server = crowdb_rpc_server_create(nullptr);
+    auto *const server = crowdb_rpc_server_create(nullptr);
     ASSERT_NE(server, nullptr);
     crowdb_rpc_server_start(server);
     std::promise<bool> complete;

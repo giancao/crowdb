@@ -27,7 +27,7 @@ BlockingEngine::~BlockingEngine()
 void BlockingEngine::stop()
 {
     {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::scoped_lock lk(mu_);
         if (stopped_) {
             return;
         }
@@ -52,8 +52,14 @@ void BlockingEngine::submit_write(Disk *disk, off_t phys_offset, const uint8_t *
         return;
     }
     {
-        std::lock_guard<std::mutex> lk(mu_);
-        queue_.push(Job{disk, phys_offset, data, nullptr, size, IoOp::Write, std::move(on_complete)});
+        std::scoped_lock lk(mu_);
+        queue_.push(Job{.disk        = disk,
+                        .phys_offset = phys_offset,
+                        .data        = data,
+                        .buf         = nullptr,
+                        .size        = size,
+                        .op          = IoOp::Write,
+                        .on_complete = std::move(on_complete)});
     }
     cv_.notify_one();
 }
@@ -68,8 +74,14 @@ void BlockingEngine::submit_read(Disk *disk, off_t phys_offset, uint8_t *buf, si
         return;
     }
     {
-        std::lock_guard<std::mutex> lk(mu_);
-        queue_.push(Job{disk, phys_offset, nullptr, buf, size, IoOp::Read, std::move(on_complete)});
+        std::scoped_lock lk(mu_);
+        queue_.push(Job{.disk        = disk,
+                        .phys_offset = phys_offset,
+                        .data        = nullptr,
+                        .buf         = buf,
+                        .size        = size,
+                        .op          = IoOp::Read,
+                        .on_complete = std::move(on_complete)});
     }
     cv_.notify_one();
 }
@@ -83,8 +95,14 @@ void BlockingEngine::submit_fsync(Disk *disk, std::function<void(int)> on_comple
         return;
     }
     {
-        std::lock_guard<std::mutex> lk(mu_);
-        queue_.push(Job{disk, 0, nullptr, nullptr, 0, IoOp::Fsync, std::move(on_complete)});
+        std::scoped_lock lk(mu_);
+        queue_.push(Job{.disk        = disk,
+                        .phys_offset = 0,
+                        .data        = nullptr,
+                        .buf         = nullptr,
+                        .size        = 0,
+                        .op          = IoOp::Fsync,
+                        .on_complete = std::move(on_complete)});
     }
     cv_.notify_one();
 }

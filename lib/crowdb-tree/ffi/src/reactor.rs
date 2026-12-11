@@ -163,16 +163,16 @@ pub(crate) fn try_poll_ct_future(
 }
 
 /// Zero-copy borrowed value from a `ct_get_async` completion. Holds the
-/// `ct_future` handle so the C++ page refcount (R6) keeping the frame
+/// `ct_future` handle so the C++ page refcount keeping the frame
 /// resident stays alive until this value is dropped. `Send` because the
-/// per-page refcount is thread-independent (R6: pin/unpin from any thread).
+/// per-page refcount is thread-independent (pin/unpin from any thread).
 pub struct PinnedValue {
     handle: *mut sys::ct_future,
     data: *const u8,
     len: usize,
 }
 
-// R6: PinnedValue is Send — the C++ page refcount (pin_state_ on PageBase)
+// PinnedValue is Send — the C++ page refcount (pin_state_ on PageBase)
 // is a thread-independent atomic. ct_future_free unpins from the dropping
 // thread. SAFETY: the handle is a unique pointer to a heap-allocated
 // ct_future_impl; no shared mutable state across threads except the
@@ -193,7 +193,7 @@ impl PinnedValue {
 
     /// Convert into a `Bytes` that borrows directly from the C++ frame —
     /// zero-copy. The `ct_future` handle (and its page refcount pins) is
-    /// kept alive until the `Bytes` is dropped, on any thread (R6: the
+    /// kept alive until the `Bytes` is dropped, on any thread (the
     /// per-page refcount is thread-independent, so `PinnedValue` is `Send`).
     /// When the last `Bytes` ref clone is dropped, the owner's `Drop` runs,
     /// which drops the `PinnedValue`, which calls `ct_future_free` to unpin.
@@ -221,7 +221,7 @@ impl PinnedValue {
 
 /// Owner page block a `Bytes` created from `PinnedValue::into_bytes`. Holds the
 /// `PinnedValue` so its `Drop` (calling `ct_future_free`) runs when the
-/// `Bytes`'s refcount hits zero. `Send` because `PinnedValue` is `Send` (R6).
+/// `Bytes`'s refcount hits zero. `Send` because `PinnedValue` is `Send`.
 struct PinnedBytesOwner {
     pv: PinnedValue,
 }

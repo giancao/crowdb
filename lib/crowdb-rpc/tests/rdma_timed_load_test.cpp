@@ -34,7 +34,7 @@ struct TestLoadSettings
     uint32_t duration_seconds       = test_setting("CROWDB_RDMA_TEST_SECONDS", 10);
     uint32_t warmup_seconds         = test_setting("CROWDB_RDMA_TEST_WARMUP_SECONDS", 1);
 
-    bool valid() const
+    [[nodiscard]] bool valid() const
     {
         return producer_count > 0 && producer_count <= 32 && io_workers > 0 && io_workers <= 32 &&
                connection_count > 0 && connection_count <= 32 && in_flight_per_producer > 0 &&
@@ -62,8 +62,9 @@ OutFrame *test_echo(RpcServer &server, Frame *frame)
     response->header.msg_size = response->control == nullptr ? 0 : response->control->len;
     if (frame->data_buf != nullptr) {
         response->data = server.pool()->alloc(frame->data_buf->len);
-        if (response->data != nullptr)
+        if (response->data != nullptr) {
             response->data->write(frame->data_buf->payload_data(), frame->data_buf->len);
+        }
     }
     delete frame;
     return response;
@@ -90,8 +91,9 @@ void test_timed_server(const char *address, int port, const TestLoadSettings &se
     server.start();
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::seconds(settings.warmup_seconds + settings.duration_seconds + 30);
-    while (!finished.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
+    while (!finished.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
     server.stop();
     EXPECT_TRUE(finished.load(std::memory_order_acquire));
     EXPECT_GT(received.load(), 0U);
@@ -101,7 +103,9 @@ void test_timed_server(const char *address, int port, const TestLoadSettings &se
 void test_report_load(const TestLoadSettings &settings, TestRdmaLoad &load)
 {
     crowdb::common::metrics::LatencyHistogram::Data histogram;
-    uint64_t                                        completed = 0, submitted = 0, drained = 0;
+    uint64_t                                        completed = 0;
+    uint64_t                                        submitted = 0;
+    uint64_t                                        drained   = 0;
     for (const auto &producer : load.producers) {
         completed += producer->window_completed.load();
         submitted += producer->measured_submitted;
@@ -163,23 +167,29 @@ void test_timed_client(const char *address, int port, const TestLoadSettings &se
     std::fprintf(stderr, "RDMA topology: physical_hosts=1 shared_hca=%s independent_client_qps=%zu active_cqs=%zu\n",
                  std::getenv("CROWDB_RDMA_DEVICE"), qp_numbers.size(), cq_pointers.size());
     std::vector<std::thread> threads;
-    for (uint32_t index = 0; index < settings.producer_count; ++index)
+    threads.reserve(settings.producer_count);
+    for (uint32_t index = 0; index < settings.producer_count; ++index) {
         threads.emplace_back([&, index] {
             load.producers[index]->run(client, transport, connections[index % connections.size()].get());
         });
-    while (load.ready_producers.load(std::memory_order_acquire) != settings.producer_count)
+    }
+    while (load.ready_producers.load(std::memory_order_acquire) != settings.producer_count) {
         std::this_thread::yield();
-    load.warmup_end_ns.store(test_rdma_clock_ns() + settings.warmup_seconds * 1'000'000'000ULL,
+    }
+    load.warmup_end_ns.store(test_rdma_clock_ns() + (settings.warmup_seconds * 1'000'000'000ULL),
                              std::memory_order_release);
-    while (load.warmed_producers.load(std::memory_order_acquire) != settings.producer_count)
+    while (load.warmed_producers.load(std::memory_order_acquire) != settings.producer_count) {
         std::this_thread::yield();
-    load.measure_end_ns.store(test_rdma_clock_ns() + settings.duration_seconds * 1'000'000'000ULL,
+    }
+    load.measure_end_ns.store(test_rdma_clock_ns() + (settings.duration_seconds * 1'000'000'000ULL),
                               std::memory_order_release);
-    for (auto &thread : threads)
+    for (auto &thread : threads) {
         thread.join();
+    }
     uint64_t total_submitted = 0;
-    for (const auto &producer : load.producers)
+    for (const auto &producer : load.producers) {
         total_submitted += producer->total_submitted;
+    }
     if (load.errors.load() == 0) {
         auto *finished = build_ping_request(transport.pool(), total_submitted, 0);
         ASSERT_NE(finished, nullptr);
@@ -193,8 +203,9 @@ void test_timed_client(const char *address, int port, const TestLoadSettings &se
 
 TEST(RdmaHardwareTest, RpcServerClientTimedLoad)
 {
-    if (std::getenv("CROWDB_RDMA_RPC_E2E") == nullptr)
+    if (std::getenv("CROWDB_RDMA_RPC_E2E") == nullptr) {
         GTEST_SKIP() << "set CROWDB_RDMA_RPC_E2E=1 to run the timed worker load";
+    }
     const char            *address = std::getenv("CROWDB_RDMA_E2E_LISTEN_ADDR");
     const char            *role    = std::getenv("CROWDB_RDMA_E2E_ROLE");
     const TestLoadSettings settings;
@@ -202,8 +213,11 @@ TEST(RdmaHardwareTest, RpcServerClientTimedLoad)
     ASSERT_NE(role, nullptr);
     ASSERT_TRUE(settings.valid());
     const int port = static_cast<int>(test_setting("CROWDB_RDMA_E2E_PORT", 19101));
-    if (std::strcmp(role, "server") == 0)
-        test_timed_server(address, port, settings);
+    if (std::strcmp(role, "server") == 0) {
+        {
+            test_timed_server(address, port, settings);
+        }
+    }
     else {
         ASSERT_STREQ(role, "client");
         test_timed_client(address, port, settings);

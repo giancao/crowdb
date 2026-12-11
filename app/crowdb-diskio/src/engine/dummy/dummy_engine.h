@@ -51,9 +51,9 @@ class DummyDiskEngine : public IoEngine
     static void fill_pattern(DiskId disk_id, uint64_t test_pattern_offset, uint8_t *buf, size_t size);
 
     // Draw a random latency from [props_.latency_min_ms, latency_max_ms].
-    uint32_t draw_latency() const;
+    [[nodiscard]] uint32_t draw_latency() const;
     // Draw a random double; if < error_rate, inject an error.
-    bool draw_error() const;
+    [[nodiscard]] bool draw_error() const;
 };
 
 } // namespace crowdb::diskio

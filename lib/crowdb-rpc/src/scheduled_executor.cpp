@@ -3,6 +3,8 @@
 
 #include "crowdb-rpc/scheduled_executor.h"
 
+#include "crowdb-common/log.h"
+
 #include <algorithm>
 #include <limits>
 #include <vector>
@@ -77,6 +79,7 @@ int ScheduledExecutor::run_due_tasks(const std::function<void(int)> &rearm)
         }
         catch (...) {
             // One receiver must not strand other accepted timers.
+            CRB_LOG_ERROR("scheduled task callback threw an exception");
         }
     }
     std::scoped_lock lock(mu_);
@@ -113,6 +116,8 @@ void ScheduledExecutor::close()
                 task.cancelled();
             }
             catch (...) {
+                // One receiver must not strand the remaining cancellations.
+                CRB_LOG_ERROR("scheduled task cancellation callback threw an exception");
             }
         }
     }

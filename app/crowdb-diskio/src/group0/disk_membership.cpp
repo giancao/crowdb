@@ -43,7 +43,12 @@ DiskMembership DiskMembership::parse(const folly::dynamic &entries, uint64_t con
             group = static_cast<uint64_t>(value.asInt());
         }
         result.groups.insert(group);
-        if (status.asInt() != crowdb::diskdb::proto::FBHwStatus_Offline) {
+        if (status.asInt() == crowdb::diskdb::proto::FBHwStatus_Offline) {
+            continue;
+        }
+        const auto &path    = entry.at("value").at("device_path").asString();
+        const auto *storage = entry.get_ptr("storage");
+        if (path.empty() || (storage != nullptr && storage->isObject())) {
             result.active.insert(id);
         }
     }

@@ -25,15 +25,17 @@ bool RdmaTransport::create_connection_pools(ConnectionPools &pools)
         auto slot_capacity = config_.wire_slot_capacity;
         if (!config_.combined_control_data()) {
             BufferCapacityClass capacity_class;
-            if (!classify_rdma_capacity(pools.effective_data_capacity, &capacity_class, &slot_capacity))
+            if (!classify_rdma_capacity(pools.effective_data_capacity, &capacity_class, &slot_capacity)) {
                 return false;
+            }
         }
         data_bytes = uint64_t{config_.posted_receive_target} * slot_capacity;
     }
     pools.send = make_pool(config_.connection_send_arena_bytes(), config_.sq_depth);
     pools.recv = make_pool(data_bytes, config_.rq_depth);
-    if (control_bytes != 0)
+    if (control_bytes != 0) {
         pools.recv_control = make_pool(control_bytes, config_.posted_receive_target);
+    }
     return pools.send != nullptr && pools.recv != nullptr && (control_bytes == 0 || pools.recv_control != nullptr);
 }
 
@@ -49,8 +51,9 @@ void RdmaTransport::configure_peer(ConnectionPools &pools, const RdmaCmOffer &pe
             pools.effective_data_capacity, rdma_data_slot_capacity(peer.receive_slot_capacity, config_.wire_layout));
         auto wake = [state = repost_state_, index = pools.cq_index] {
             Operation operation(state);
-            if (operation)
+            if (operation) {
                 state->transport->notify_queue(index);
+            }
         };
         ControlStreamBudget budget(config_.control_receive_budget_bytes, std::move(wake),
                                    control_receive_totals_.get());
@@ -160,10 +163,12 @@ void RdmaTransport::request_disconnect(ConnectionPools &pools)
     // The existing posting gate pins the CM ID through disconnect. A terminal
     // CM consumer stops this gate before destroying the QP and ID.
     Operation posting(pools.posting_state);
-    if (!posting || pools.cm_id == nullptr || pools.disconnect_requested.exchange(true, std::memory_order_acq_rel))
+    if (!posting || pools.cm_id == nullptr || pools.disconnect_requested.exchange(true, std::memory_order_acq_rel)) {
         return;
-    if (rdma_disconnect(pools.cm_id) != 0)
+    }
+    if (rdma_disconnect(pools.cm_id) != 0) {
         CRB_LOG_DEBUG("rdma disconnect request completed with errno={}", errno);
+    }
 }
 
 bool RdmaTransport::try_destroy_connection_qp(Connection *connection, rdma_cm_id *id)

@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! R74 §5 — recalculation verification. Replays the journal into a
+//! Recalculation verification. Replays the journal into a
 //! **separate** bitmap per zone (reusing `load_zone_inner`,
 //! strategy 2, with `rebuild_zone_bitmap_full_scan` strategy 1
 //! fallback) and compares against the live `DdbZone` to detect drift.

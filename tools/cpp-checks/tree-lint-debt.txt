@@ -1,0 +1,6 @@
+# Files whose clang-tidy diagnostics predate enforcement. tree-lint does not
+# fail on their warnings. Fix a file's diagnostics and delete its line; tree-lint
+# rejects a listed file that lints clean.
+lib/crowdb-common/cpp/src/log.cpp
+lib/crowdb-rpc/src/connection.cpp
+lib/crowdb-tree/bench/memtable_bench.cpp

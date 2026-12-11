@@ -13,34 +13,41 @@ namespace crowdb::rpc
 bool RdmaTransport::post_direct_receive(Connection *connection, Buffer *slot)
 {
     Operation operation(repost_state_);
-    if (!operation || connection == nullptr || slot == nullptr || slot->data == nullptr)
+    if (!operation || connection == nullptr || slot == nullptr || slot->data == nullptr) {
         return false;
+    }
     auto *pools = pools_for(connection);
-    if (pools == nullptr)
+    if (pools == nullptr) {
         return false;
+    }
     const bool combined    = pools->recv_control == nullptr;
     const auto data_offset = combined ? RDMA_CONTROL_CAPACITY : 0;
-    if (slot->capacity < data_offset + pools->effective_data_capacity)
+    if (slot->capacity < data_offset + pools->effective_data_capacity) {
         return false;
+    }
     Operation posting(pools->posting_state);
-    if (!posting || !connection->is_open() || connection->transport_handle == 0)
+    if (!posting || !connection->is_open() || connection->transport_handle == 0) {
         return false;
+    }
     auto                                       release = [](Buffer *buffer) { buffer->release(); };
     std::unique_ptr<Buffer, decltype(release)> prefix(
         combined ? nullptr : pools->recv_control->alloc(RDMA_CONTROL_CAPACITY), release);
     if (!combined &&
-        (prefix == nullptr || !prefix->transition(BufferOwnership::Available, BufferOwnership::PostedReceive)))
+        (prefix == nullptr || !prefix->transition(BufferOwnership::Available, BufferOwnership::PostedReceive))) {
         return false;
+    }
     if (!slot->transition(BufferOwnership::Available, BufferOwnership::PostedReceive) &&
         !slot->transition(BufferOwnership::CallerOwned, BufferOwnership::PostedReceive)) {
-        if (prefix)
+        if (prefix) {
             (void)prefix->transition(BufferOwnership::PostedReceive, BufferOwnership::Available);
+        }
         return false;
     }
     auto rollback = [&] {
         (void)slot->transition(BufferOwnership::PostedReceive, BufferOwnership::Available);
-        if (prefix)
+        if (prefix) {
             (void)prefix->transition(BufferOwnership::PostedReceive, BufferOwnership::Available);
+        }
     };
     if (slot->ref_clone() == nullptr) {
         rollback();
@@ -54,9 +61,12 @@ bool RdmaTransport::post_direct_receive(Connection *connection, Buffer *slot)
     }
     std::array<ibv_sge, 2> regions{};
     const auto            *control = combined ? slot : prefix.get();
-    regions[0] = {reinterpret_cast<uintptr_t>(control->data), RDMA_CONTROL_CAPACITY, control->registration_key};
-    regions[1] = {reinterpret_cast<uintptr_t>(slot->data + data_offset), pools->effective_data_capacity,
-                  slot->registration_key};
+    regions[0]                     = {.addr   = reinterpret_cast<uintptr_t>(control->data),
+                                      .length = RDMA_CONTROL_CAPACITY,
+                                      .lkey   = control->registration_key};
+    regions[1]                     = {.addr   = reinterpret_cast<uintptr_t>(slot->data + data_offset),
+                                      .length = pools->effective_data_capacity,
+                                      .lkey   = slot->registration_key};
     if (config_.receive_batch_size > 1) {
         (void)prefix.release();
         return stage_receive(work, regions);
@@ -127,28 +137,33 @@ bool RdmaTransport::release_completed_direct_receive(WorkRequest *work, const ib
             (prefix == nullptr || prefix->transition(BufferOwnership::PostedReceive, BufferOwnership::Available)) &&
             slot->transition(BufferOwnership::ReceiveInFlight, BufferOwnership::CallerOwned);
     if (!valid) {
-        if (completion.status != IBV_WC_SUCCESS)
+        if (completion.status != IBV_WC_SUCCESS) {
             record_completion_error(completion, !work->conn->is_open());
-        else if (work->conn->is_open())
+        }
+        else if (work->conn->is_open()) {
             stats_.protocol_errors.fetch_add(1, std::memory_order_relaxed);
+        }
         auto connection = work->conn;
         (void)slot->quarantine();
-        if (prefix != nullptr)
+        if (prefix != nullptr) {
             (void)prefix->quarantine();
+        }
         release_work(work);
         connection->close();
         slot->release();
-        if (prefix != nullptr)
+        if (prefix != nullptr) {
             prefix->release();
+        }
         return true;
     }
     queue.charge_receive(completion.byte_len);
-    slot->len              = data_offset + header.data_size;
-    auto       connection  = std::move(work->conn);
-    const auto capacity    = work->pools->effective_data_capacity;
-    auto       pools       = std::move(work->pools);
-    slot->last_release_cb  = &RdmaTransport::repost_frame_release;
-    slot->last_release_ctx = new RepostContext{repost_state_, connection, std::move(pools)};
+    slot->len             = data_offset + header.data_size;
+    auto       connection = std::move(work->conn);
+    const auto capacity   = work->pools->effective_data_capacity;
+    auto       pools      = std::move(work->pools);
+    slot->last_release_cb = &RdmaTransport::repost_frame_release;
+    slot->last_release_ctx =
+        new RepostContext{.state = repost_state_, .connection = connection, .pools = std::move(pools)};
     if (!fragment) {
         logical         = std::make_unique<Frame>();
         logical->header = header;
@@ -156,13 +171,15 @@ bool RdmaTransport::release_completed_direct_receive(WorkRequest *work, const ib
         extract_control_fields(logical->control.data(), header.msg_size, logical->request_id, logical->rpc_create_nano,
                                logical->response_create_nano);
         const auto layout = disk_write_layout(header.msg_type, logical->control, header.data_size, capacity);
-        if (layout.physical)
+        if (layout.physical != 0U) {
             layout.expand(slot->data + data_offset);
-        logical->data_buf = slot->slice(data_offset, layout.physical ? layout.physical : header.data_size);
+        }
+        logical->data_buf = slot->slice(data_offset, (layout.physical != 0U) ? layout.physical : header.data_size);
     }
     release_work(work);
-    if (prefix != nullptr)
+    if (prefix != nullptr) {
         prefix->release();
+    }
     stats_.receives.fetch_add(1, std::memory_order_relaxed);
     if (fragment) {
         stats_.control_fragments_received.fetch_add(1, std::memory_order_relaxed);

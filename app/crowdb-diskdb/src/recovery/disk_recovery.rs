@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! Per-disk recovery scan task (R76). Spawned when a disk transitions
+//! Per-disk recovery scan task. Spawned when a disk transitions
 //! to `HwStatus::Bad`; cancelled when the disk transitions back to
 //! `HwStatus::Up`. Iterates the bad disk's zones zone by zone, lists
 //! live `BusyBlockValue`s, calls a placeholder recovery function (no

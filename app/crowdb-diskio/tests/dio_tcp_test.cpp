@@ -38,8 +38,9 @@ TEST_F(TestDioTcp, DirectBlockCorpusMatchesRdmaBytesWithExplicitTcp)
         ASSERT_NE(read->data, nullptr);
         ASSERT_EQ(crowdb_rpc_buffer_len(read->data), BLOCK);
         std::vector<uint8_t> expected(BLOCK);
-        for (uint32_t byte = 0; byte < BLOCK; ++byte)
-            expected[byte] = static_cast<uint8_t>(byte * 131U + index);
+        for (uint32_t byte = 0; byte < BLOCK; ++byte) {
+            expected[byte] = static_cast<uint8_t>((byte * 131U) + index);
+        }
         ASSERT_EQ(std::memcmp(crowdb_rpc_buffer_data(read->data), expected.data(), BLOCK), 0);
     }
     EXPECT_NE(client->transport()->status_json().find("\"rdma\":null"), std::string::npos);

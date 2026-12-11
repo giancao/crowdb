@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! Operations layer for the console CLI (R126).
+//! Operations layer for the console CLI.
 //!
 //! Each submodule wraps a domain area (hardware, KV logical, KV data-plane,
 //! cluster, chunk/diskdb, bench) as free functions that

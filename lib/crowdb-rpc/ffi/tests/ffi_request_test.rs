@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>.
 // Licensed under the Apache License, Version 2.0.
 
-//! E2E tests for bidirectional request-response (R114):
+//! E2E tests for bidirectional request-response:
 //! - Server→client request-response via server handler + request_client
 //! - Client→server regression (existing path still works)
 //! - Client response routing precedence (response routed to pending, not handler)
@@ -527,8 +527,8 @@ async fn client_response_routing_precedence() {
 //
 // This tests the full server→client→server roundtrip: the server
 // initiates a request to the client, the client handles it and acks.
-// R32's Connection::from_handle unblocks the server→client send path
-// (R114 originally dropped the NOTIFY buffer here).
+// The Connection::from_handle unblocks the server→client send path
+// (the NOTIFY buffer was originally dropped here).
 #[tokio::test]
 async fn client_handler_dispatch_via_server_chain() {
     init_test_logging();
@@ -731,7 +731,7 @@ async fn client_handler_dispatch_via_server_chain() {
 // UnknownMessage response). The request_client's reaper scans the
 // pending slab and fails the entry with Timeout. This covers the
 // server_to_client_timeout_no_handler test that was dropped during
-// R114's dispatch-order fix. R117's WatchNotify uses fire-and-forget
+// the dispatch-order fix. The WatchNotify uses fire-and-forget
 // send() (no pending entry), so this gap does not affect it — but
 // any future server→client call() (request-response) needs this
 // timeout path to be correct.

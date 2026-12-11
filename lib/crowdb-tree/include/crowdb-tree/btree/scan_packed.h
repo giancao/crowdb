@@ -17,7 +17,7 @@ namespace crowdb::tree
 
 // Growing byte buffer for scan's packed wire format, using std::malloc /
 // std::realloc so the raw pointer can be transferred across the FFI and
-// freed by ct_free_buf's std::free (R57: zero-copy scan result staging).
+// freed by ct_free_buf's std::free (zero-copy scan result staging).
 // The wire format per entry is:
 //   [u32 klen][key][u64 slot][u8 tombstone][u32 vlen][value]
 class ScanPackedBuf

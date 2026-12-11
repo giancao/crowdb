@@ -58,7 +58,7 @@ pub mod kv_consensus {
     }
 }
 
-// ── Flatbuffer control-message schemas (crowdb-rpc, R104) ──
+// ── Flatbuffer control-message schemas (crowdb-rpc) ──
 // `common_msg_generated` is built with `flatc --gen-all` so it inlines
 // `ret_code.fbs` (FBRetCode) into one self-contained file. `msg_type` and
 // `common_type` are standalone. Each is a top-level private module; the
@@ -193,7 +193,7 @@ pub mod iceberg_fb {
     pub use crate::iceberg_generated::crowdb::access::iceberg::*;
 }
 
-/// Flatbuffer control-message types for the crowdb-rpc library (R104).
+/// Flatbuffer control-message types for the crowdb-rpc library.
 ///
 /// Re-exports the generated `crowdb::rpc::proto` namespace: `FBMsgType`,
 /// `FBRetCode`, the common messages (`ConnectionPingRequest`,
@@ -214,7 +214,7 @@ pub mod fb {
     pub use crate::msg_type_generated::crowdb::rpc::proto::FBMsgType;
 }
 
-/// Flatbuffer diskio control-message types (R105).
+/// Flatbuffer diskio control-message types.
 ///
 /// Re-exports the generated `crowdb::diskio::proto` namespace plus the
 /// `FBInt128` struct inlined from `common_type.fbs` via `--gen-all`. The
@@ -233,7 +233,7 @@ pub mod diskio_fb {
     pub use crate::diskio_generated::crowdb::rpc::proto::FBInt128;
 }
 
-/// Flatbuffer diskdb control-message types (R115).
+/// Flatbuffer diskdb control-message types.
 ///
 /// Re-exports the generated `crowdb::diskdb::proto` namespace plus the
 /// `FBInt128` struct inlined from `common_type.fbs` via `--gen-all`. The
@@ -248,7 +248,7 @@ pub mod diskdb_fb {
     pub use crate::diskdb_generated::crowdb::rpc::proto::FBInt128;
 }
 
-/// Flatbuffer KV consensus control-message types (R32).
+/// Flatbuffer KV consensus control-message types.
 ///
 /// Re-exports the generated `crowdb::kv_consensus::proto` namespace plus
 /// the `FBInt128` struct inlined from `common_type.fbs` via `--gen-all`.
@@ -257,7 +257,7 @@ pub mod kv_consensus_fb {
     pub use crate::kv_consensus_generated::crowdb::rpc::proto::FBInt128;
 }
 
-/// Flatbuffer KV client-facing control-message types (R117).
+/// Flatbuffer KV client-facing control-message types.
 ///
 /// Re-exports the generated `crowdb::kv_client::proto` namespace plus
 /// the `FBInt128` struct inlined from `common_type.fbs` via `--gen-all`.
@@ -266,7 +266,7 @@ pub mod kv_client_fb {
     pub use crate::kv_client_generated::crowdb::rpc::proto::FBInt128;
 }
 
-/// Flatbuffer chunkdb control-message types (R116).
+/// Flatbuffer chunkdb control-message types.
 ///
 /// Re-exports the generated `crowdb::chunkdb::proto` namespace plus
 /// `FBSegment` (inlined from `diskdb.fbs` via `--gen-all`) and

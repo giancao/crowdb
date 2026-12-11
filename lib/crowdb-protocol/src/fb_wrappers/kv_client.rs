@@ -4,7 +4,7 @@
 #![allow(clippy::must_use_candidate)]
 
 //! Zero-copy `FB<Type>Ref` wrappers for KV client-facing response
-//! types (design-crowdb-rpc.md §6, R117).
+//! types (design-crowdb-rpc.md §6).
 //!
 //! Each wrapper holds a `&[u8]` reference to the control buffer,
 //! parses the root on construction, and exposes typed accessor methods

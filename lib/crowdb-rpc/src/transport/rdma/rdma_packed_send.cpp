@@ -16,9 +16,10 @@ bool RdmaTransport::prepare_packed_send(Connection *connection, ConnectionPools 
     if (!config_.aggregation_enabled || config_.aggregation_max_frames < 2 || pools.peer_receive_frame_limit < 2) {
         return true;
     }
-    const auto bytes_limit = std::min({config_.aggregation_max_bytes, pools.effective_data_capacity, 65536U});
-    const auto small_limit = std::min(RDMA_SMALL_FRAME_BYTES, bytes_limit / 2);
-    uint32_t   first_bytes = 0, second_bytes = 0;
+    const auto bytes_limit  = std::min({config_.aggregation_max_bytes, pools.effective_data_capacity, 65536U});
+    const auto small_limit  = std::min(RDMA_SMALL_FRAME_BYTES, bytes_limit / 2);
+    uint32_t   first_bytes  = 0;
+    uint32_t   second_bytes = 0;
     if (!rdma_packable_frame(*pools.pending_frame, small_limit, first_bytes)) {
         return true;
     }

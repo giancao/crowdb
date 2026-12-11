@@ -28,12 +28,12 @@ struct DiskId
         return !(*this == o);
     }
 
-    bool is_zero() const
+    [[nodiscard]] bool is_zero() const
     {
         return high == 0 && low == 0;
     }
 
-    std::string to_hex() const
+    [[nodiscard]] std::string to_hex() const
     {
         char buf[33];
         std::snprintf(buf, sizeof(buf), "%016lx%016lx", static_cast<unsigned long>(high),

@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! R74 §7 — reporting loop. A `BackgroundTask` that bridges the
+//! Reporting loop. A `BackgroundTask` that bridges the
 //! per-disk hot-path atomic counters (`DiskMetrics`) + bitmap-derived
 //! gauges to the crowdb-common `Gauge`/`Counter` reporting layer on a
 //! cadence. Gauges are derived snapshots updated on the reporting

@@ -42,7 +42,10 @@ struct OutFrame
 
     [[nodiscard]] uint8_t data_views() const
     {
-        return data == nullptr ? 0 : (data_view_count == 0 ? 1 : data_view_count);
+        if (data == nullptr) {
+            return 0;
+        }
+        return data_view_count == 0 ? 1 : data_view_count;
     }
 
     [[nodiscard]] Buffer *data_view(uint8_t index) const
@@ -52,7 +55,10 @@ struct OutFrame
 
     [[nodiscard]] uint32_t control_size() const
     {
-        return views_are_control ? header.msg_size : (control == nullptr ? 0 : control->len);
+        if (views_are_control) {
+            return header.msg_size;
+        }
+        return control == nullptr ? 0 : control->len;
     }
 
     void release_data()

@@ -4,7 +4,7 @@
 //! Re-export of the generic metrics primitives now living in
 //! `crowdb-common`. The module path `crowdb_paxos_kv::metrics::*` is preserved so
 //! existing call sites compile unchanged; the implementation moved to
-//! `crowdb_common::metrics` (R12).
+//! `crowdb_common::metrics`.
 
 pub use crowdb_common::metrics::{
     flush_system, iso8601_now, Bandwidth, BandwidthSnapshot, Counter, CounterSnapshot, Gauge,

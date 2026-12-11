@@ -27,7 +27,6 @@ class DiskSet
     {
     }
 
-
     ~DiskSet();
 
     // Take ownership of a disk (added at startup or via group-0 sync).

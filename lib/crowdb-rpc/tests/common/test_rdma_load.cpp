@@ -19,8 +19,9 @@ TestRdmaLoad::TestRdmaLoad(uint32_t count, uint32_t in_flight, uint32_t seconds)
       duration_seconds(seconds),
       id_stride(std::bit_ceil(static_cast<uint64_t>(count) * in_flight))
 {
-    for (uint32_t index = 0; index < count; ++index)
+    for (uint32_t index = 0; index < count; ++index) {
         producers.push_back(std::make_unique<TestRdmaProducer>(*this, index));
+    }
 }
 
 TestRdmaLoad::~TestRdmaLoad() = default;
@@ -28,9 +29,10 @@ TestRdmaLoad::~TestRdmaLoad() = default;
 void TestRdmaLoad::fail(const char *reason, uint64_t request_id, crowdb_rpc_status status)
 {
     const auto previous = errors.fetch_add(1, std::memory_order_relaxed);
-    if (previous < 8)
+    if (previous < 8) {
         std::fprintf(stderr, "RDMA timed load failure: %s request_id=%llu status=%d\n", reason,
                      static_cast<unsigned long long>(request_id), status);
+    }
 }
 
 void TestRdmaLoad::complete(TestRdmaLoadSlot &slot, uint64_t request_id, crowdb_rpc_buffer_t data,
@@ -44,19 +46,28 @@ void TestRdmaLoad::complete(TestRdmaLoadSlot &slot, uint64_t request_id, crowdb_
     const uint64_t now    = test_rdma_clock_ns();
     const auto    *bytes  = data == nullptr ? nullptr : crowdb_rpc_buffer_data(data);
     const uint32_t length = data == nullptr ? 0 : crowdb_rpc_buffer_len(data);
-    if (status != CROWDB_RPC_OK)
-        fail("RPC completion failed", request_id, status);
+    if (status != CROWDB_RPC_OK) {
+        {
+            fail("RPC completion failed", request_id, status);
+        }
+    }
     else if (length != PAYLOAD_BYTES || bytes == nullptr ||
              !std::all_of(bytes, bytes + length,
-                          [request_id](uint8_t byte) { return byte == static_cast<uint8_t>(request_id); }))
-        fail("response payload mismatch", request_id, status);
+                          [request_id](uint8_t byte) { return byte == static_cast<uint8_t>(request_id); })) {
+        {
+            fail("response payload mismatch", request_id, status);
+        }
+    }
     else if (slot.measured) {
         if (now < measure_end_ns.load(std::memory_order_relaxed)) {
             slot.producer->latency.observe(now - slot.started_ns);
             slot.producer->window_completed.fetch_add(1, std::memory_order_relaxed);
         }
-        else
-            slot.producer->drain_completed.fetch_add(1, std::memory_order_relaxed);
+        else {
+            {
+                slot.producer->drain_completed.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
     }
     slot.producer->total_completed.fetch_add(1, std::memory_order_release);
 }
@@ -66,12 +77,15 @@ static void test_rdma_load_complete(uint64_t request_id, crowdb_rpc_buffer_t con
 {
     auto &slot = *static_cast<TestRdmaLoadSlot *>(opaque);
     slot.producer->load.complete(slot, request_id, data, status);
-    if (control != nullptr)
+    if (control != nullptr) {
         crowdb_rpc_buffer_release(control);
-    if (data != nullptr)
+    }
+    if (data != nullptr) {
         crowdb_rpc_buffer_release(data);
-    if (slot.expected_id.load(std::memory_order_relaxed) == UINT64_MAX)
+    }
+    if (slot.expected_id.load(std::memory_order_relaxed) == UINT64_MAX) {
         slot.expected_id.store(0, std::memory_order_release);
+    }
 }
 
 TestRdmaProducer::TestRdmaProducer(TestRdmaLoad &owner, uint32_t producer_index)
@@ -79,8 +93,9 @@ TestRdmaProducer::TestRdmaProducer(TestRdmaLoad &owner, uint32_t producer_index)
       index(producer_index),
       slots(std::make_unique<TestRdmaLoadSlot[]>(owner.in_flight_per_producer))
 {
-    for (uint32_t entry = 0; entry < load.in_flight_per_producer; ++entry)
+    for (uint32_t entry = 0; entry < load.in_flight_per_producer; ++entry) {
         slots[entry].producer = this;
+    }
 }
 
 void TestRdmaProducer::phase(RpcClient &client, SocketTransport &transport, Connection *connection,
@@ -90,19 +105,23 @@ void TestRdmaProducer::phase(RpcClient &client, SocketTransport &transport, Conn
         bool progress = false;
         for (uint32_t entry = 0; entry < load.in_flight_per_producer; ++entry) {
             auto &slot = slots[entry];
-            if (slot.expected_id.load(std::memory_order_acquire) != 0)
+            if (slot.expected_id.load(std::memory_order_acquire) != 0) {
                 continue;
+            }
             const uint64_t now = test_rdma_clock_ns();
-            if (now >= deadline_ns)
+            if (now >= deadline_ns) {
                 break;
-            const uint64_t id      = ++slot.generation * load.id_stride + index * load.in_flight_per_producer + entry;
+            }
+            const uint64_t id = (++slot.generation * load.id_stride) + (index * load.in_flight_per_producer) + entry;
             Buffer        *control = build_ping_request(transport.pool(), id, 0);
             Buffer        *data    = transport.pool()->alloc(TestRdmaLoad::PAYLOAD_BYTES);
             if (control == nullptr || data == nullptr) {
-                if (control != nullptr)
+                if (control != nullptr) {
                     control->release();
-                if (data != nullptr)
+                }
+                if (data != nullptr) {
                     data->release();
+                }
                 load.fail("request buffer admission failed", id, CROWDB_RPC_ERR_SEND_QUEUE);
                 return;
             }
@@ -119,12 +138,14 @@ void TestRdmaProducer::phase(RpcClient &client, SocketTransport &transport, Conn
                 return;
             }
             ++total_submitted;
-            if (measured)
+            if (measured) {
                 ++measured_submitted;
+            }
             progress = true;
         }
-        if (!progress)
+        if (!progress) {
             std::this_thread::yield();
+        }
     }
 }
 
@@ -144,13 +165,15 @@ void TestRdmaProducer::drain()
 void TestRdmaProducer::run(RpcClient &client, SocketTransport &transport, Connection *connection)
 {
     load.ready_producers.fetch_add(1, std::memory_order_release);
-    while (load.warmup_end_ns.load(std::memory_order_acquire) == 0)
+    while (load.warmup_end_ns.load(std::memory_order_acquire) == 0) {
         std::this_thread::yield();
+    }
     phase(client, transport, connection, load.warmup_end_ns.load(std::memory_order_relaxed), false);
     drain();
     load.warmed_producers.fetch_add(1, std::memory_order_release);
-    while (load.measure_end_ns.load(std::memory_order_acquire) == 0)
+    while (load.measure_end_ns.load(std::memory_order_acquire) == 0) {
         std::this_thread::yield();
+    }
     phase(client, transport, connection, load.measure_end_ns.load(std::memory_order_relaxed), true);
     drain();
 }

@@ -280,7 +280,7 @@ impl TestPxClient {
     }
 
     /// Test-only: send raw control bytes as an `EAcceptRequest` frame
-    /// and return the raw response control buffer. Used by R120 to
+    /// and return the raw response control buffer. Used to
     /// verify the server rejects malformed Accept frames.
     #[cfg(feature = "test-util")]
     pub async fn send_raw_accept(&self, request_id: u64, control: Vec<u8>) -> Result<Vec<u8>, TestRpcStatus> {

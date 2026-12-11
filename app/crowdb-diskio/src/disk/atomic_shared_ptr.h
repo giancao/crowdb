@@ -12,14 +12,13 @@
 #include <memory>
 
 #if defined(__cpp_lib_atomic_shared_ptr) && __cpp_lib_atomic_shared_ptr >= 201711L
-#define CROWDB_USE_ATOMIC_SHARED_PTR 1
+#    define CROWDB_USE_ATOMIC_SHARED_PTR 1
 #endif
 
 namespace crowdb::diskio
 {
 
-template <typename T>
-class AtomicSharedPtr
+template <typename T> class AtomicSharedPtr
 {
   public:
     explicit AtomicSharedPtr(std::shared_ptr<T> init = nullptr)
@@ -36,14 +35,14 @@ class AtomicSharedPtr
 #ifdef CROWDB_USE_ATOMIC_SHARED_PTR
         return ptr_.load(order);
 #else
-#  if defined(__clang__)
-#    pragma clang diagnostic push
-#    pragma clang diagnostic ignored "-Wdeprecated-declarations"
-#  endif
+#    if defined(__clang__)
+#        pragma clang diagnostic push
+#        pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#    endif
         return std::atomic_load_explicit(&ptr_, order);
-#  if defined(__clang__)
-#    pragma clang diagnostic pop
-#  endif
+#    if defined(__clang__)
+#        pragma clang diagnostic pop
+#    endif
 #endif
     }
 
@@ -52,14 +51,14 @@ class AtomicSharedPtr
 #ifdef CROWDB_USE_ATOMIC_SHARED_PTR
         ptr_.store(std::move(value), order);
 #else
-#  if defined(__clang__)
-#    pragma clang diagnostic push
-#    pragma clang diagnostic ignored "-Wdeprecated-declarations"
-#  endif
+#    if defined(__clang__)
+#        pragma clang diagnostic push
+#        pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#    endif
         std::atomic_store_explicit(&ptr_, std::move(value), order);
-#  if defined(__clang__)
-#    pragma clang diagnostic pop
-#  endif
+#    if defined(__clang__)
+#        pragma clang diagnostic pop
+#    endif
 #endif
     }
 

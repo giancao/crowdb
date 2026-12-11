@@ -55,7 +55,7 @@ class TestDisk : public crowdb::diskio::Disk
           fd_(::open(path.c_str(), O_RDWR)),
           engine_(engine)
     {
-        zones_.push_back({0, 0, 1 << 24});
+        zones_.push_back({.zone_index = 0, .base_offset = 0, .capacity = 1 << 24});
     }
 
     ~TestDisk() override
@@ -118,7 +118,7 @@ TEST(BlockingEngine, WriteReadRoundTrip)
     ASSERT_EQ(::truncate(path.c_str(), 1 << 16), 0);
 
     crowdb::diskio::BlockingEngine engine(4);
-    TestDisk                       disk({1, 1}, path, &engine);
+    TestDisk                       disk({.high = 1, .low = 1}, path, &engine);
 
     std::vector<uint8_t> in(4096);
     for (size_t i = 0; i < in.size(); ++i) {
@@ -153,7 +153,7 @@ TEST(BlockingEngine, FsyncAfterWrite)
     ASSERT_EQ(::truncate(path.c_str(), 4096), 0);
 
     crowdb::diskio::BlockingEngine engine(2);
-    TestDisk                       disk({2, 2}, path, &engine);
+    TestDisk                       disk({.high = 2, .low = 2}, path, &engine);
 
     std::vector<uint8_t> in(4096, 0xAB);
     std::atomic<bool>    write_done{false};
@@ -180,7 +180,7 @@ TEST(BlockingEngine, ConcurrentWritesAllComplete)
     ASSERT_EQ(::truncate(path.c_str(), 100 * 4096), 0);
 
     crowdb::diskio::BlockingEngine engine(4);
-    TestDisk                       disk({3, 3}, path, &engine);
+    TestDisk                       disk({.high = 3, .low = 3}, path, &engine);
 
     constexpr int        kOps = 50;
     std::atomic<int>     completed{0};
@@ -221,7 +221,7 @@ TEST(BlockingEngine, StopJoinsAllThreads)
 
     {
         crowdb::diskio::BlockingEngine engine(4);
-        TestDisk                       disk({4, 4}, path, &engine);
+        TestDisk                       disk({.high = 4, .low = 4}, path, &engine);
         std::vector<uint8_t>           in(4096, 0xCD);
         std::atomic<bool>              done{false};
         engine.submit_write(&disk, 0, in.data(), in.size(), [&](int) { done.store(true, std::memory_order_release); });

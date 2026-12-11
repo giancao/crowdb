@@ -1,14 +1,14 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! R35 apply-fence integration test: with R17 (`async_engine_apply`) on,
+//! Apply-fence integration test: with `async_engine_apply` on,
 //! a `put` followed by a linearizable `get` of the same key on the leader
 //! returns the written value — the apply fence waits for the spawned
 //! `learn_chosen` apply to land before serving the read, preserving
 //! read-your-writes.
 //!
 //! Determinism: a test-only apply gate (`PxLearner::set_apply_gate_for_tests`)
-//! parks the spawned R17 apply so the test can prove the fence actually
+//! parks the spawned apply so the test can prove the fence actually
 //! waits (rather than relying on scheduling to race the apply ahead of the
 //! read). Without the fence, the read would return `not_found` while the
 //! apply is parked; with the fence, the read blocks until the apply
@@ -25,12 +25,12 @@ use tokio::sync::Notify;
 fn leader_group(group_id: u64, my_id: u64) -> PxGroup {
     let local = PxLocalReplica::new(my_id, PxLocalReplicaRole::Leader);
     let mut group = PxGroup::new(group_id, local);
-    // R17 on: `learn_chosen` is spawned; the apply fence must gate the read.
+    // Async engine apply on: `learn_chosen` is spawned; the apply fence must gate the read.
     group.set_async_engine_apply(true);
     group
 }
 
-/// With R17 on and the spawned apply parked, a linearizable get of a
+/// With async engine apply on and the spawned apply parked, a linearizable get of a
 /// just-written key blocks at the apply fence until the apply completes,
 /// then returns the written value (read-your-writes holds).
 #[tokio::test]
@@ -38,7 +38,7 @@ async fn linearizable_read_waits_for_async_apply() {
     let store = Arc::new(PxKvStore::new(0, "127.0.0.1:0".parse().unwrap()));
     store.add_group(leader_group(1, 1));
 
-    // Park the spawned R17 apply so the fence's slow path is exercised
+    // Park the spawned apply so the fence's slow path is exercised
     // deterministically (rather than racing the apply ahead of the read).
     let apply_gate = Arc::new(Notify::new());
     let group = store.get_group(1).expect("group exists");
@@ -103,7 +103,7 @@ async fn linearizable_read_waits_for_async_apply() {
     );
 }
 
-/// With R17 on but the apply NOT parked, a linearizable get of a
+/// With async engine apply on but the apply NOT parked, a linearizable get of a
 /// just-written key returns the value via the fence fast path (the apply
 /// has already completed by the time the read lands).
 #[tokio::test]

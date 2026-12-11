@@ -32,7 +32,7 @@ TEST(TransportConfigTest, ExplicitTcpOverridesEnvironmentAndRejectsLateChanges)
 
 TEST(TransportConfigTest, VersionedCAbiRejectsMalformedBoundsBeforePublication)
 {
-    const auto server = crowdb_rpc_server_create(nullptr);
+    auto *const server = crowdb_rpc_server_create(nullptr);
     ASSERT_NE(server, nullptr);
     crowdb_rpc_rdma_config_t config;
     crowdb_rpc_rdma_config_init(&config);
@@ -59,7 +59,7 @@ TEST(TransportConfigTest, VersionedCAbiRejectsMalformedBoundsBeforePublication)
 
 TEST(TransportConfigTest, VersionedLogicalControlBoundsRejectBeforeConfiguration)
 {
-    const auto server = crowdb_rpc_server_create(nullptr);
+    auto *const server = crowdb_rpc_server_create(nullptr);
     ASSERT_NE(server, nullptr);
     crowdb_rpc_rdma_config_t config;
     crowdb_rpc_rdma_config_init(&config);
@@ -83,7 +83,7 @@ TEST(TransportConfigTest, VersionedLogicalControlBoundsRejectBeforeConfiguration
 
 TEST(TransportConfigTest, SendExtensionPreservesEarlierAbiAndRejectsMalformedBounds)
 {
-    const auto server = crowdb_rpc_server_create(nullptr);
+    auto *const server = crowdb_rpc_server_create(nullptr);
     ASSERT_NE(server, nullptr);
     crowdb_rpc_rdma_config_t config;
     crowdb_rpc_rdma_config_init(&config);
@@ -114,7 +114,9 @@ TEST(TransportConfigTest, SendExtensionPreservesEarlierAbiAndRejectsMalformedBou
 
 TEST(TransportConfigTest, ClientErrorCountersSurviveMetricWindowFlush)
 {
-    crowdb_rpc_client_counters_t before{}, pending{}, flushed{};
+    crowdb_rpc_client_counters_t before{};
+    crowdb_rpc_client_counters_t pending{};
+    crowdb_rpc_client_counters_t flushed{};
     crowdb_rpc_client_get_counters(nullptr, &before);
     rpc_submit_retry().inc_by(2);
     rpc_resp_missed().inc();

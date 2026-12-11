@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 
 //! Zero-copy wrapper round-trip tests for chunkdb response types
-//! (R116). Build each response flatbuffer → parse via the `Ref`
+//!. Build each response flatbuffer → parse via the `Ref`
 //! wrapper → verify every accessor. Malformed buffer → `valid() ==
 //! false`.
 

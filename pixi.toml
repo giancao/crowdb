@@ -20,8 +20,8 @@ make = "*"
 cxx-compiler = "*"
 gtest = "*"
 lz4 = "*"
-libabseil = "*"  # lib/crowdb-tree MemTable uses absl::btree_map (plan-tree #9)
-spdlog = ">=1.17.0,<2"  # lib/crowdb-tree async file logging (plan-tree #10)
+libabseil = "*"  # lib/crowdb-tree MemTable uses absl::btree_map
+spdlog = ">=1.17.0,<2"  # lib/crowdb-tree async file logging
 clang-format = ">=19.0.0"
 clang-tools = "*"
 # clang-tidy (from clang-tools) needs the clang builtin resource headers
@@ -36,7 +36,7 @@ clang-tools = "*"
 clang-23 = "==23.1.0"
 folly = "*"
 isa-l = "*"
-# Flatbuffer schema compiler + runtime headers for crowdb-rpc (R104) and
+# Flatbuffer schema compiler + runtime headers for crowdb-rpc and
 # crowdb-protocol's .fbs codegen. Provides `flatc` and flatbuffers/cpp headers.
 flatbuffers = "*"
 tomlplusplus = ">=3.3.0,<4"
@@ -59,12 +59,12 @@ snappy = ">=1.2.2,<2"
 
 # io_uring reactor (lib/crowdb-tree/include/lib/crowdb-tree/reactor.h).
 # Linux-only kernel interface -- no osx-arm64 conda-forge build exists, so this
-# must be a per-platform target dependency, not a top-level one (design doc
-# design/tree/design-crowdb-tree-engine.md §3.5: the reactor itself is excluded from macOS
-# builds; see lib/crowdb-tree/CMakeLists.txt's CROWDB_TREE_HAVE_LIBURING gate).
+# must be a per-platform target dependency, not a top-level one (the reactor
+# itself is excluded from macOS builds; see lib/crowdb-tree/CMakeLists.txt's
+# CROWDB_TREE_HAVE_LIBURING gate).
 [target.linux-64.dependencies]
 liburing = "*"
-# RDMA transport for crowdb-rpc (R104 Phase 5), gated behind
+# RDMA transport for crowdb-rpc, gated behind
 # CROWDB_RPC_HAVE_RDMA in lib/crowdb-rpc/CMakeLists.txt. No macOS RNICs, so
 # these stay Linux-only (mirrors the liburing per-platform pattern).
 # rdma-core provides both libibverbs and librdmacm.
@@ -134,12 +134,16 @@ install-console-ui-deps = { cmd = "npm ci", cwd = "app/crowdb-web/ui" }
 # Stop services and remove build products, runtime state and unused crowdb-* temporary paths.
 # --runtime-only stops ephemeral services; --e2e-artifacts [--dry-run] [DIR...] targets only E2E test disks.
 # --tmp-only [--dry-run] targets temporary paths, preserving Git repositories and active paths.
+# Full clean reports home cache and Codex worktree usage. --build-cache [--dry-run]
+# [--max-age-days DAYS] prunes old CrowDB build outputs (30 days by default).
 clean = { cmd = "bash tools/pixi-tasks/clean-build.sh" }
 # Build the native libraries used by the C++ and storage component gates.
 build-native = "bash tools/pixi-tasks/build-cpp.sh"
 # Build C++ libraries, Rust release binaries, frontend and workspace test targets.
 build = { cmd = "bash tools/pixi-tasks/build-release.sh", depends-on = ["install-deps"] }
 default = { depends-on = ["build"] }
+# Run a command in a memory-capped systemd scope: pixi run guarded pixi run test-storage
+guarded = "bash tools/pixi-tasks/guarded.sh"
 
 ################################################################################
 # Test — component, SDK and container acceptance suites
@@ -178,18 +182,27 @@ test-oci-image-acceptance = { cmd = "pixi run --manifest-path container/oci-imag
 # Tools — format, lint, architecture checks and source line counts
 ################################################################################
 tree-fmt = '''
-find lib/crowdb-tree/src lib/crowdb-tree/include lib/crowdb-tree/tests lib/crowdb-tree/bench lib/crowdb-common/cpp lib/crowdb-rpc/src lib/crowdb-rpc/include lib/crowdb-rpc/tests -type f \( -name '*.cpp' -o -name '*.h' \) -print0 | xargs -0 clang-format -i
+find lib/crowdb-tree/src lib/crowdb-tree/include lib/crowdb-tree/tests lib/crowdb-tree/bench lib/crowdb-common/cpp lib/crowdb-rpc/src lib/crowdb-rpc/include lib/crowdb-rpc/tests lib/crowdb-protocol/cpp app/crowdb-diskio/src app/crowdb-diskio/tests -type f \( -name '*.cpp' -o -name '*.h' \) -print0 | xargs -0 clang-format -i
+'''
+tree-fmt-check = '''
+find lib/crowdb-tree/src lib/crowdb-tree/include lib/crowdb-tree/tests lib/crowdb-tree/bench lib/crowdb-common/cpp lib/crowdb-rpc/src lib/crowdb-rpc/include lib/crowdb-rpc/tests lib/crowdb-protocol/cpp app/crowdb-diskio/src app/crowdb-diskio/tests -type f \( -name '*.cpp' -o -name '*.h' \) -print0 | xargs -0 clang-format --dry-run --Werror
 '''
 rs-fmt = '''cargo metadata --format-version 1 --no-deps | jq -r '.workspace_members as $members | .packages[] | select(.id as $package_id | $members | index($package_id)) | .name' | xargs sh -c 'cargo fmt --package "$@"' _'''
 rs-fmt-check = '''cargo metadata --format-version 1 --no-deps | jq -r '.workspace_members as $members | .packages[] | select(.id as $package_id | $members | index($package_id)) | .name' | xargs sh -c 'cargo fmt --package "$@" -- --check' _'''
 sdk-fmt-check = "cargo fmt --manifest-path sdk/Cargo.toml --all -- --check"
 # CPATH supplies conda headers omitted from GCC compile_commands.json.
+# Lints every tree, the listed files, the staged files (--staged) or the files changed since REV (--since REV).
+# CT_LINT_WARNINGS_AS_ERRORS=1 fails on warnings outside tools/cpp-checks/tree-lint-debt.txt.
 tree-lint = "CPATH=$CONDA_PREFIX/include python3 tools/cpp-checks/clang-tidy.py"
-rs-lint = { cmd = "cargo clippy --all-targets -- -D warnings", depends-on = ["check-production-dashmap", "check-version"] }
+rs-lint = { cmd = "cargo clippy --all-targets -- -D warnings", depends-on = ["check-production-dashmap", "check-version", "check-code-ratchets", "check-tracker-refs"] }
 sdk-lint = "cargo clippy --release --manifest-path sdk/Cargo.toml --workspace --all-targets --locked -- -D warnings"
 ts-lint = { cmd = "python tools/pixi-tasks/check-console-types.py", depends-on = ["install-deps"] }
 check-production-dashmap = "python3 tools/ci-checks/check-production-dashmap.py"
 check-version = "python3 tools/ci-checks/check-version.py"
+# Per-file counts of locks, blocking bridges, lint allowances and oversized files may fall, never rise.
+check-code-ratchets = "python3 tools/ci-checks/check-code-ratchets.py"
+# Tracker and planning identifiers stay out of the repository; --staged checks the lines being committed.
+check-tracker-refs = "python3 tools/ci-checks/check-tracker-refs.py"
 check-dataset-sdk-boundary = "python tools/ci-checks/check-dataset-sdk-boundary.py"
 check-ci-test-tasks = "python tools/ci-checks/check-ci-test-tasks.py"
 loc = "tokei . .github --exclude swagger-ui --exclude third-party --exclude 'lib/crowdb-tree/build-*' --exclude target --exclude dist --exclude node_modules --exclude package-lock.json"

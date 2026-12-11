@@ -34,7 +34,7 @@ std::shared_ptr<crowdb::diskio::BlockingEngine> make_engine()
 std::vector<crowdb::diskio::Zone> make_zones()
 {
     std::vector<crowdb::diskio::Zone> zones;
-    zones.push_back({0, 0, 1 << 24});
+    zones.push_back({.zone_index = 0, .base_offset = 0, .capacity = 1 << 24});
     return zones;
 }
 
@@ -54,8 +54,9 @@ template <typename Pred> bool wait_for(Pred pred, int max_iters = 200, int sleep
 
 TEST(NullDisk, BackingDoesNotUseTmpfs)
 {
-    auto        engine = make_engine();
-    auto        disk   = std::make_shared<crowdb::diskio::NullDisk>(crowdb::diskio::DiskId{1, 1}, engine, make_zones());
+    auto engine = make_engine();
+    auto disk =
+        std::make_shared<crowdb::diskio::NullDisk>(crowdb::diskio::DiskId{.high = 1, .low = 1}, engine, make_zones());
     struct stat status{};
     ASSERT_EQ(::fstat(disk->fd(), &status), 0);
     EXPECT_TRUE(S_ISCHR(status.st_mode));
@@ -64,7 +65,8 @@ TEST(NullDisk, BackingDoesNotUseTmpfs)
 TEST(NullDisk, WriteReturnsSuccess)
 {
     auto engine = make_engine();
-    auto disk   = std::make_shared<crowdb::diskio::NullDisk>(crowdb::diskio::DiskId{1, 1}, engine, make_zones());
+    auto disk =
+        std::make_shared<crowdb::diskio::NullDisk>(crowdb::diskio::DiskId{.high = 1, .low = 1}, engine, make_zones());
     std::vector<uint8_t> data(4096, 0xAB);
     std::atomic<int>     res{-1};
     disk->engine()->submit_write(disk.get(), 0, data.data(), data.size(),
@@ -76,7 +78,8 @@ TEST(NullDisk, WriteReturnsSuccess)
 TEST(NullDisk, ReadReturnsDeterministicContent)
 {
     auto engine = make_engine();
-    auto disk   = std::make_shared<crowdb::diskio::NullDisk>(crowdb::diskio::DiskId{2, 2}, engine, make_zones());
+    auto disk =
+        std::make_shared<crowdb::diskio::NullDisk>(crowdb::diskio::DiskId{.high = 2, .low = 2}, engine, make_zones());
     std::vector<uint8_t> out1(4096, 0);
     std::vector<uint8_t> out2(4096, 0);
     std::atomic<int>     res1{-1};
@@ -95,8 +98,10 @@ TEST(NullDisk, ReadReturnsDeterministicContent)
 TEST(NullDisk, DifferentDiskIdsProduceDifferentContent)
 {
     auto engine = make_engine();
-    auto disk1  = std::make_shared<crowdb::diskio::NullDisk>(crowdb::diskio::DiskId{3, 3}, engine, make_zones());
-    auto disk2  = std::make_shared<crowdb::diskio::NullDisk>(crowdb::diskio::DiskId{4, 4}, engine, make_zones());
+    auto disk1 =
+        std::make_shared<crowdb::diskio::NullDisk>(crowdb::diskio::DiskId{.high = 3, .low = 3}, engine, make_zones());
+    auto disk2 =
+        std::make_shared<crowdb::diskio::NullDisk>(crowdb::diskio::DiskId{.high = 4, .low = 4}, engine, make_zones());
     std::vector<uint8_t> out1(4096, 0);
     std::vector<uint8_t> out2(4096, 0);
     std::atomic<bool>    done1{false};
@@ -110,7 +115,8 @@ TEST(NullDisk, DifferentDiskIdsProduceDifferentContent)
 TEST(NullDisk, FsyncIsNoOp)
 {
     auto engine = make_engine();
-    auto disk   = std::make_shared<crowdb::diskio::NullDisk>(crowdb::diskio::DiskId{5, 5}, engine, make_zones());
+    auto disk =
+        std::make_shared<crowdb::diskio::NullDisk>(crowdb::diskio::DiskId{.high = 5, .low = 5}, engine, make_zones());
     std::atomic<int> res{-1};
     disk->engine()->submit_fsync(disk.get(), [&](int r) { res.store(r, std::memory_order_relaxed); });
     wait_for([&] { return res.load() != -1; });
@@ -122,7 +128,8 @@ TEST(NullDisk, FsyncIsNoOp)
 TEST(MemDisk, WriteAndReadBack)
 {
     auto engine = make_engine();
-    auto disk   = std::make_shared<crowdb::diskio::MemDisk>(crowdb::diskio::DiskId{6, 6}, engine, make_zones());
+    auto disk =
+        std::make_shared<crowdb::diskio::MemDisk>(crowdb::diskio::DiskId{.high = 6, .low = 6}, engine, make_zones());
     std::vector<uint8_t> data(4096);
     for (size_t i = 0; i < data.size(); ++i) {
         data[i] = static_cast<uint8_t>(i & 0xFF);
@@ -144,9 +151,13 @@ TEST(MemDisk, WriteAndReadBack)
 
 TEST(MemDisk, BackingFileCoversEveryZone)
 {
-    auto engine = make_engine();
-    std::vector<crowdb::diskio::Zone> zones{{0, 0, 4096}, {1, 16384, 4096}};
-    auto disk = std::make_shared<crowdb::diskio::MemDisk>(crowdb::diskio::DiskId{8, 8}, engine, std::move(zones));
+    auto                              engine = make_engine();
+    std::vector<crowdb::diskio::Zone> zones{
+        {.zone_index = 0, .base_offset = 0,     .capacity = 4096},
+        {.zone_index = 1, .base_offset = 16384, .capacity = 4096}
+    };
+    auto disk = std::make_shared<crowdb::diskio::MemDisk>(crowdb::diskio::DiskId{.high = 8, .low = 8}, engine,
+                                                          std::move(zones));
     std::vector<uint8_t> out(4096, 0xff);
     std::atomic<int>     read_res{-1};
     disk->engine()->submit_read(disk.get(), 16384, out.data(), out.size(), 0,
@@ -159,7 +170,8 @@ TEST(MemDisk, BackingFileCoversEveryZone)
 TEST(MemDisk, FsyncSucceeds)
 {
     auto engine = make_engine();
-    auto disk   = std::make_shared<crowdb::diskio::MemDisk>(crowdb::diskio::DiskId{7, 7}, engine, make_zones());
+    auto disk =
+        std::make_shared<crowdb::diskio::MemDisk>(crowdb::diskio::DiskId{.high = 7, .low = 7}, engine, make_zones());
     std::atomic<int> res{-1};
     disk->engine()->submit_fsync(disk.get(), [&](int r) { res.store(r, std::memory_order_relaxed); });
     wait_for([&] { return res.load() != -1; });
@@ -171,8 +183,9 @@ TEST(MemDisk, FsyncSucceeds)
 TEST(DummyDisk, ErrorRateOneAllErrors)
 {
     auto                           engine = make_engine();
-    crowdb::diskio::DiskProperties props{0, 0, 1.0};
-    auto disk = std::make_shared<crowdb::diskio::NullDisk>(crowdb::diskio::DiskId{8, 8}, engine, make_zones(), props);
+    crowdb::diskio::DiskProperties props{.latency_min_ms = 0, .latency_max_ms = 0, .error_rate = 1.0};
+    auto disk = std::make_shared<crowdb::diskio::NullDisk>(crowdb::diskio::DiskId{.high = 8, .low = 8}, engine,
+                                                           make_zones(), props);
     std::vector<uint8_t> data(4096, 0xAB);
     std::atomic<int>     res{0};
     disk->engine()->submit_write(disk.get(), 0, data.data(), data.size(),
@@ -184,8 +197,9 @@ TEST(DummyDisk, ErrorRateOneAllErrors)
 TEST(DummyDisk, ErrorRateZeroNoErrors)
 {
     auto                           engine = make_engine();
-    crowdb::diskio::DiskProperties props{0, 0, 0.0};
-    auto disk = std::make_shared<crowdb::diskio::NullDisk>(crowdb::diskio::DiskId{9, 9}, engine, make_zones(), props);
+    crowdb::diskio::DiskProperties props{.latency_min_ms = 0, .latency_max_ms = 0, .error_rate = 0.0};
+    auto disk = std::make_shared<crowdb::diskio::NullDisk>(crowdb::diskio::DiskId{.high = 9, .low = 9}, engine,
+                                                           make_zones(), props);
     std::vector<uint8_t> data(4096, 0xAB);
     std::atomic<int>     res{-1};
     disk->engine()->submit_write(disk.get(), 0, data.data(), data.size(),
@@ -197,8 +211,9 @@ TEST(DummyDisk, ErrorRateZeroNoErrors)
 TEST(DummyDisk, LatencyInjectionDelaysCompletion)
 {
     auto                           engine = make_engine();
-    crowdb::diskio::DiskProperties props{50, 50, 0.0};
-    auto disk = std::make_shared<crowdb::diskio::NullDisk>(crowdb::diskio::DiskId{10, 10}, engine, make_zones(), props);
+    crowdb::diskio::DiskProperties props{.latency_min_ms = 50, .latency_max_ms = 50, .error_rate = 0.0};
+    auto disk = std::make_shared<crowdb::diskio::NullDisk>(crowdb::diskio::DiskId{.high = 10, .low = 10}, engine,
+                                                           make_zones(), props);
     std::vector<uint8_t> data(4096, 0xAB);
     std::atomic<bool>    done{false};
     auto                 start = std::chrono::steady_clock::now();
@@ -213,8 +228,9 @@ TEST(DummyDisk, LatencyInjectionDelaysCompletion)
 TEST(DummyDisk, ErrorRateHalfApproximatelyHalfErrors)
 {
     auto                           engine = make_engine();
-    crowdb::diskio::DiskProperties props{0, 0, 0.5};
-    auto disk = std::make_shared<crowdb::diskio::NullDisk>(crowdb::diskio::DiskId{11, 11}, engine, make_zones(), props);
+    crowdb::diskio::DiskProperties props{.latency_min_ms = 0, .latency_max_ms = 0, .error_rate = 0.5};
+    auto disk = std::make_shared<crowdb::diskio::NullDisk>(crowdb::diskio::DiskId{.high = 11, .low = 11}, engine,
+                                                           make_zones(), props);
     constexpr int    kOps = 1000;
     std::atomic<int> errors{0};
     std::atomic<int> success{0};

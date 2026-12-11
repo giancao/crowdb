@@ -4,7 +4,7 @@
 #![allow(clippy::must_use_candidate)]
 
 //! Zero-copy `FB<Type>Ref` wrappers for KV consensus response types
-//! (design-crowdb-rpc.md §6, R32).
+//! (design-crowdb-rpc.md §6).
 //!
 //! Each wrapper holds a `&[u8]` reference to the control buffer,
 //! parses the root on construction, and exposes typed accessor methods
@@ -19,7 +19,7 @@ use crate::kv_consensus_fb::{
 use crate::types::kv_consensus::AcceptedValue;
 use bytes::Bytes;
 
-// `parse_root` is hoisted to the parent `fb_wrappers` module (R117)
+// `parse_root` is hoisted to the parent `fb_wrappers` module
 // so both `kv_consensus` and `kv_client` reuse it without duplication.
 use super::parse_root;
 

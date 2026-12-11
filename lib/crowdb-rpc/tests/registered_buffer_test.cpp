@@ -146,21 +146,25 @@ TEST(RegisteredBufferTest, ConcurrentRecyclingKeepsSlotOwnershipExclusive)
                     errors.fetch_add(1);
                     continue;
                 }
-                if (occupied[buffer->pool_index].exchange(true))
+                if (occupied[buffer->pool_index].exchange(true)) {
                     errors.fetch_add(1);
+                }
                 std::memset(buffer->data, producer, 32);
                 auto *clone = buffer->ref_clone();
-                for (uint32_t index = 0; index < 32; ++index)
-                    if (clone->data[index] != producer)
+                for (uint32_t index = 0; index < 32; ++index) {
+                    if (clone->data[index] != producer) {
                         errors.fetch_add(1);
+                    }
+                }
                 buffer->release();
                 occupied[clone->pool_index].store(false);
                 clone->release();
             }
         });
     }
-    for (auto &thread : threads)
+    for (auto &thread : threads) {
         thread.join();
+    }
     EXPECT_EQ(errors.load(), 0U);
     EXPECT_LE(pool.committed_bytes(), 32U * 1024);
 }
@@ -172,13 +176,15 @@ TEST(RegisteredBufferTest, SystemAdmissionNeverExceedsConcurrentCapacity)
     std::atomic<uint32_t>    live{0};
     std::atomic<uint32_t>    errors{0};
     std::vector<std::thread> threads;
+    threads.reserve(8);
     for (uint32_t producer = 0; producer < 8; ++producer) {
         threads.emplace_back([&] {
             start.arrive_and_wait();
             for (uint32_t iteration = 0; iteration < 20000; ++iteration) {
                 if (auto *buffer = pool.alloc(32); buffer != nullptr) {
-                    if (live.fetch_add(1) != 0)
+                    if (live.fetch_add(1) != 0) {
                         errors.fetch_add(1);
+                    }
                     std::this_thread::yield();
                     live.fetch_sub(1);
                     buffer->release();
@@ -186,8 +192,9 @@ TEST(RegisteredBufferTest, SystemAdmissionNeverExceedsConcurrentCapacity)
             }
         });
     }
-    for (auto &thread : threads)
+    for (auto &thread : threads) {
         thread.join();
+    }
     EXPECT_EQ(live.load(), 0U);
     EXPECT_EQ(errors.load(), 0U);
 }

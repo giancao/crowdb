@@ -51,13 +51,13 @@ std::string temp_file(int64_t size)
         }
         close(fd);
     }
-    return std::string(buf.data());
+    return {buf.data()};
 }
 
 std::shared_ptr<BlockDisk> make_block_disk(DiskId id, const std::string &path, int64_t zone_cap)
 {
     std::vector<Zone> zones;
-    zones.push_back({0, 0, zone_cap});
+    zones.push_back({.zone_index = 0, .base_offset = 0, .capacity = zone_cap});
     return std::make_shared<BlockDisk>(id, path, nullptr, std::move(zones), false);
 }
 
@@ -67,7 +67,7 @@ std::shared_ptr<BlockDisk> make_block_disk(DiskId id, const std::string &path, i
 TEST(SqFullBackpressureTest, BlockingEngineMoreJobsThanThreads)
 {
     std::string path = temp_file(1 << 20);
-    auto        disk = make_block_disk({0, 1}, path, 1 << 24);
+    auto        disk = make_block_disk({.high = 0, .low = 1}, path, 1 << 24);
 
     // Tiny thread pool (1 thread) — submit 100 concurrent writes.
     auto engine = std::make_shared<BlockingEngine>(1);
@@ -80,7 +80,7 @@ TEST(SqFullBackpressureTest, BlockingEngineMoreJobsThanThreads)
 
     for (int i = 0; i < NUM_IOS; i++) {
         // Each write goes to a different offset so they don't overlap.
-        off_t offset = static_cast<off_t>(i * DATA_SIZE);
+        auto offset = static_cast<off_t>(i) * DATA_SIZE;
         // The completion keeps the buffer alive until the asynchronous write finishes.
         engine->submit_write(disk.get(), offset, payload->data(), DATA_SIZE,
                              [payload, &completed, DATA_SIZE](int result) {
@@ -104,7 +104,7 @@ TEST(SqFullBackpressureTest, BlockingEngineMoreJobsThanThreads)
 TEST(SqFullBackpressureTest, BlockingEngineReadBackUnderLoad)
 {
     std::string path = temp_file(1 << 20);
-    auto        disk = make_block_disk({0, 2}, path, 1 << 24);
+    auto        disk = make_block_disk({.high = 0, .low = 2}, path, 1 << 24);
 
     auto engine = std::make_shared<BlockingEngine>(2);
 
@@ -117,8 +117,8 @@ TEST(SqFullBackpressureTest, BlockingEngineReadBackUnderLoad)
 
     // Write 50 blocks with distinct patterns.
     for (int i = 0; i < NUM_IOS; i++) {
-        auto  data   = std::make_shared<std::vector<uint8_t>>(DATA_SIZE, static_cast<uint8_t>(i % 256));
-        off_t offset = static_cast<off_t>(i * DATA_SIZE);
+        auto data   = std::make_shared<std::vector<uint8_t>>(DATA_SIZE, static_cast<uint8_t>(i % 256));
+        auto offset = static_cast<off_t>(i) * DATA_SIZE;
         engine->submit_write(disk.get(), offset, data->data(), DATA_SIZE,
                              [data, &write_completed, DATA_SIZE](int result) {
                                  EXPECT_EQ(result, DATA_SIZE);
@@ -134,9 +134,9 @@ TEST(SqFullBackpressureTest, BlockingEngineReadBackUnderLoad)
 
     // Read them back under load (50 concurrent reads).
     for (int i = 0; i < NUM_IOS; i++) {
-        auto    buf      = std::make_shared<std::vector<uint8_t>>(DATA_SIZE, 0);
-        off_t   offset   = static_cast<off_t>(i * DATA_SIZE);
-        uint8_t expected = static_cast<uint8_t>(i % 256);
+        auto buf      = std::make_shared<std::vector<uint8_t>>(DATA_SIZE, 0);
+        auto offset   = static_cast<off_t>(i) * DATA_SIZE;
+        auto expected = static_cast<uint8_t>(i % 256);
         engine->submit_read(disk.get(), offset, buf->data(), DATA_SIZE, 0,
                             [buf, expected, &read_completed, &read_ok](int result) {
                                 if (result == DATA_SIZE) {
@@ -171,7 +171,7 @@ TEST(SqFullBackpressureTest, BlockingEngineReadBackUnderLoad)
 TEST(SqFullBackpressureTest, BlockingEngineMixedWriteFsync)
 {
     std::string path = temp_file(1 << 20);
-    auto        disk = make_block_disk({0, 3}, path, 1 << 24);
+    auto        disk = make_block_disk({.high = 0, .low = 3}, path, 1 << 24);
 
     auto engine = std::make_shared<BlockingEngine>(4);
 
@@ -183,8 +183,8 @@ TEST(SqFullBackpressureTest, BlockingEngineMixedWriteFsync)
 
     // Interleave writes and fsyncs.
     for (int i = 0; i < NUM_IOS; i++) {
-        auto  data   = std::make_shared<std::vector<uint8_t>>(DATA_SIZE, 0xCD);
-        off_t offset = static_cast<off_t>(i * DATA_SIZE);
+        auto data   = std::make_shared<std::vector<uint8_t>>(DATA_SIZE, 0xCD);
+        auto offset = static_cast<off_t>(i) * DATA_SIZE;
         engine->submit_write(disk.get(), offset, data->data(), DATA_SIZE,
                              [data, &write_completed, DATA_SIZE](int result) {
                                  EXPECT_EQ(result, DATA_SIZE);
@@ -220,7 +220,7 @@ TEST(SqFullBackpressureTest, BlockingEngineMixedWriteFsync)
 TEST(SqFullBackpressureTest, UringEngineTinySqManyWrites)
 {
     std::string path = temp_file(1 << 20);
-    auto        disk = make_block_disk({0, 10}, path, 1 << 24);
+    auto        disk = make_block_disk({.high = 0, .low = 10}, path, 1 << 24);
 
     // Tiny SQ (8 entries) — submit 100 writes. The reactor should
     // handle backpressure: submissions that don't fit in the SQ ring
@@ -234,8 +234,8 @@ TEST(SqFullBackpressureTest, UringEngineTinySqManyWrites)
     std::atomic<int> completed{0};
 
     for (int i = 0; i < NUM_IOS; i++) {
-        auto  data   = std::make_shared<std::vector<uint8_t>>(DATA_SIZE, 0xAB);
-        off_t offset = static_cast<off_t>(i * DATA_SIZE);
+        auto data   = std::make_shared<std::vector<uint8_t>>(DATA_SIZE, 0xAB);
+        auto offset = static_cast<off_t>(i) * DATA_SIZE;
         engine->submit_write(disk.get(), offset, data->data(), DATA_SIZE, [data, &completed, DATA_SIZE](int result) {
             EXPECT_EQ(result, DATA_SIZE);
             completed.fetch_add(1, std::memory_order_release);
@@ -259,8 +259,8 @@ TEST(SqFullBackpressureTest, UringEngineGoodDiskIsolation)
 {
     std::string path1 = temp_file(1 << 20);
     std::string path2 = temp_file(1 << 20);
-    auto        disk1 = make_block_disk({0, 11}, path1, 1 << 24);
-    auto        disk2 = make_block_disk({0, 12}, path2, 1 << 24);
+    auto        disk1 = make_block_disk({.high = 0, .low = 11}, path1, 1 << 24);
+    auto        disk2 = make_block_disk({.high = 0, .low = 12}, path2, 1 << 24);
 
     auto engine = std::make_shared<UringEngine>(32);
     engine->uring().register_fd(disk1->fd());
@@ -274,8 +274,8 @@ TEST(SqFullBackpressureTest, UringEngineGoodDiskIsolation)
 
     // Flood disk1 with I/O.
     for (int i = 0; i < NUM_IOS; i++) {
-        auto  data   = std::make_shared<std::vector<uint8_t>>(DATA_SIZE, 0x11);
-        off_t offset = static_cast<off_t>(i * DATA_SIZE);
+        auto data   = std::make_shared<std::vector<uint8_t>>(DATA_SIZE, 0x11);
+        auto offset = static_cast<off_t>(i) * DATA_SIZE;
         engine->submit_write(disk1.get(), offset, data->data(), DATA_SIZE,
                              [data, &disk1_completed, DATA_SIZE](int result) {
                                  EXPECT_EQ(result, DATA_SIZE);
@@ -334,7 +334,7 @@ TEST(SqFullBackpressureTest, UringEngineGoodDiskIsolation)
 TEST(SqFullBackpressureTest, UringEngineCancellationFreesSlots)
 {
     std::string path = temp_file(1 << 20);
-    auto        disk = make_block_disk({0, 13}, path, 1 << 24);
+    auto        disk = make_block_disk({.high = 0, .low = 13}, path, 1 << 24);
 
     // Small SQ to make slot pressure more visible.
     auto engine = std::make_shared<UringEngine>(16);
@@ -345,8 +345,8 @@ TEST(SqFullBackpressureTest, UringEngineCancellationFreesSlots)
 
     // Submit some writes.
     for (int i = 0; i < 10; i++) {
-        auto  data   = std::make_shared<std::vector<uint8_t>>(DATA_SIZE, 0xAB);
-        off_t offset = static_cast<off_t>(i * DATA_SIZE);
+        auto data   = std::make_shared<std::vector<uint8_t>>(DATA_SIZE, 0xAB);
+        auto offset = static_cast<off_t>(i) * DATA_SIZE;
         engine->submit_write(disk.get(), offset, data->data(), DATA_SIZE, [data, &completed, DATA_SIZE](int result) {
             EXPECT_EQ(result, DATA_SIZE);
             completed.fetch_add(1, std::memory_order_release);
@@ -364,8 +364,8 @@ TEST(SqFullBackpressureTest, UringEngineCancellationFreesSlots)
     // completed before cancel took effect) — both are acceptable.
     std::atomic<int> batch2_completed{0};
     for (int i = 0; i < 10; i++) {
-        auto  data   = std::make_shared<std::vector<uint8_t>>(DATA_SIZE, 0xEF);
-        off_t offset = static_cast<off_t>((10 + i) * DATA_SIZE);
+        auto data   = std::make_shared<std::vector<uint8_t>>(DATA_SIZE, 0xEF);
+        auto offset = static_cast<off_t>(10 + i) * DATA_SIZE;
         engine->submit_write(disk.get(), offset, data->data(), DATA_SIZE,
                              [data, &batch2_completed, DATA_SIZE](int result) {
                                  EXPECT_TRUE(result == DATA_SIZE || result == -ECANCELED) << "result=" << result;

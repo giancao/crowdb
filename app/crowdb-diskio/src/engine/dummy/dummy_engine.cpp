@@ -90,7 +90,7 @@ void DummyDiskEngine::submit_write(Disk *disk, off_t phys_offset, const uint8_t 
 {
     if (draw_error()) {
         uint32_t latency_ms = draw_latency();
-        std::thread([latency_ms, cb = std::move(on_complete)]() {
+        std::thread([latency_ms, cb = std::move(on_complete)] {
             if (latency_ms > 0) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(latency_ms));
             }
@@ -117,7 +117,7 @@ void DummyDiskEngine::submit_read(Disk *disk, off_t phys_offset, uint8_t *buf, s
 {
     if (draw_error()) {
         uint32_t latency_ms = draw_latency();
-        std::thread([latency_ms, cb = std::move(on_complete)]() {
+        std::thread([latency_ms, cb = std::move(on_complete)] {
             if (latency_ms > 0) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(latency_ms));
             }
@@ -148,7 +148,7 @@ void DummyDiskEngine::submit_fsync(Disk *disk, std::function<void(int)> on_compl
 {
     if (draw_error()) {
         uint32_t latency_ms = draw_latency();
-        std::thread([latency_ms, cb = std::move(on_complete)]() {
+        std::thread([latency_ms, cb = std::move(on_complete)] {
             if (latency_ms > 0) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(latency_ms));
             }

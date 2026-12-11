@@ -61,7 +61,7 @@ TEST(WritePath, LogicalPagesRetainPaidOwnersWithoutEncodingFrames)
     }
 }
 
-// plan-tree #18 D5/D6: dirty ("anonymous", durable_addr == kNoAddr) frames
+// Dirty ("anonymous", durable_addr == kNoAddr) frames
 // are pinned-resident until a snapshot -- "a dirty frame is never evicted
 // until written". D5 (model
 // reconciliation) is a no-op: the live model (PageBase::durable_addr

@@ -19,19 +19,23 @@ TEST(RdmaMemoryTest, ConcurrentReservationsStayWithinBudget)
     device->memory = std::make_shared<RdmaMemoryStats>(4096);
     std::atomic<uint32_t>    errors{0};
     std::vector<std::thread> threads;
+    threads.reserve(8);
     for (uint32_t producer = 0; producer < 8; ++producer) {
         threads.emplace_back([&] {
             for (uint32_t iteration = 0; iteration < 20000; ++iteration) {
                 auto lease = device->reserve_bytes(1024);
-                if (device->memory->current.load() > 4096)
+                if (device->memory->current.load() > 4096) {
                     errors.fetch_add(1);
-                if (lease != nullptr)
+                }
+                if (lease != nullptr) {
                     std::this_thread::yield();
+                }
             }
         });
     }
-    for (auto &thread : threads)
+    for (auto &thread : threads) {
         thread.join();
+    }
     EXPECT_EQ(errors.load(), 0U);
     EXPECT_EQ(device->memory->current.load(), 0U);
     EXPECT_GT(device->memory->high_water.load(), 0U);
@@ -59,8 +63,9 @@ TEST(RdmaMemoryTest, MrFailureRollsBackBytesAndReportsFailure)
 TEST(RdmaMemoryTest, RetiredRealMrBlocksReplacementUntilFinalLeaseRelease)
 {
     auto real = TestRdmaDevice::open();
-    if (real == nullptr)
+    if (real == nullptr) {
         GTEST_SKIP() << "no accessible RDMA device";
+    }
     auto release_result = real->release_result;
     auto device         = std::make_shared<RdmaDevice>();
     device->memory      = std::make_shared<RdmaMemoryStats>(2048);
@@ -90,8 +95,9 @@ TEST(RdmaMemoryTest, RetiredRealMrBlocksReplacementUntilFinalLeaseRelease)
 TEST(RdmaHardwareTest, QpSetupRejectsRemainingRegistrationBudgetExhaustion)
 {
     const char *address = std::getenv("CROWDB_RDMA_E2E_LISTEN_ADDR");
-    if (std::getenv("CROWDB_RDMA_E2E") == nullptr || address == nullptr)
+    if (std::getenv("CROWDB_RDMA_E2E") == nullptr || address == nullptr) {
         GTEST_SKIP() << "set CROWDB_RDMA_E2E and local HCA address";
+    }
     RdmaConfig config;
     config.sq_depth = config.rq_depth = config.posted_receive_target = 8;
     config.wire_slot_capacity                                        = 1024;

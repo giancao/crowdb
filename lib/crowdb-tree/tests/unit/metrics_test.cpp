@@ -15,7 +15,7 @@
 
 namespace crowdb::tree
 {
-// Metrics core moved to crowdb-common::metrics (R12); bring the moved types
+// Metrics core moved to crowdb-common::metrics; bring the moved types
 // into `crowdb-tree` so the test's unqualified `Counter`/`Gauge`/... references
 // resolve. `Crowdbtree`/`Config`/`Batch`/`PageMemStore` stay in `crowdb-tree`.
 using namespace crowdb::common::metrics;

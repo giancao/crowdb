@@ -6,7 +6,7 @@
 //! `init_file_and_console_logging` wrappers preserve the original 4-arg
 //! signature and supply the `crowdb_paxos_kv` default `EnvFilter` so existing
 //! call sites compile unchanged; the implementation moved to
-//! `crowdb_common::logging` (R12).
+//! `crowdb_common::logging`.
 
 pub use crowdb_common::logging::{open_metrics_log, LogGuards, RotatingLogWriter};
 

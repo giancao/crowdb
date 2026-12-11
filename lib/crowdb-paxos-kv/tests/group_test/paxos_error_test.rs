@@ -80,7 +80,7 @@ async fn prepare_rejection_blocks_low_ballot_until_retry_uses_higher_ballot() {
     cluster.shutdown().await;
 }
 
-// R120: The server's `PxRpcService::handle_accept` rejects malformed
+// The server's `PxRpcService::handle_accept` rejects malformed
 // `EAcceptRequest` frames with `FBKvRetCode::InvalidArgument` via
 // `submit_error`. Two rejection paths exist: (1) the flatbuffer root
 // parse fails (`flatbuffers::root::<FBAcceptRequest>` returns Err), and

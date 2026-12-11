@@ -46,7 +46,7 @@ TEST(ReadPath, GetAfterPutAndDelete)
     EXPECT_FALSE(t.get(Slice("a"), &s, &v));
 }
 
-// plan-tree #5 B3 remaining: get_view() is the zero-copy primitive get()
+// get_view() is the zero-copy primitive get()
 // now wraps.
 TEST(ReadPath, GetViewNotFound)
 {

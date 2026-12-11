@@ -46,7 +46,8 @@ flatbuffers::DetachedBuffer padded_request(uint32_t physical, const std::vector<
 TEST_F(DiskioSynchronizedWrite, ReceivesCompactObjectsIntoTheFinalAlignedDiskBuffer)
 {
     for (uint32_t unit : {4096U, 32768U}) {
-        const uint32_t       first = unit - 100, second = unit / 2 + 3;
+        const uint32_t       first   = unit - 100;
+        const uint32_t       second  = (unit / 2) + 3;
         auto                 control = padded_request(2 * unit,
                                                       {
                                                           {first,         unit - first },
@@ -60,8 +61,9 @@ TEST_F(DiskioSynchronizedWrite, ReceivesCompactObjectsIntoTheFinalAlignedDiskBuf
         rpc::serialize_header(wire.data(), header);
         std::memcpy(wire.data() + rpc::HEADER_SIZE, control.data(), control.size());
         auto *body = wire.data() + rpc::HEADER_SIZE + control.size();
-        for (uint32_t i = 0; i < header.data_size; ++i)
-            body[i] = static_cast<uint8_t>(1 + i % 251);
+        for (uint32_t i = 0; i < header.data_size; ++i) {
+            body[i] = static_cast<uint8_t>(1 + (i % 251));
+        }
         std::vector<uint8_t> expected(2 * unit);
         std::copy_n(body, first, expected.begin());
         std::copy_n(body + first, second, expected.begin() + unit);
@@ -102,7 +104,7 @@ TEST_F(DiskioSynchronizedWrite, ReceivesCompactObjectsIntoTheFinalAlignedDiskBuf
         EXPECT_EQ(engine.reads, 0U);
         EXPECT_EQ(engine.writes.front().data, destination);
         EXPECT_EQ(engine.writes.front().size, 2 * unit);
-        engine.write_done(2 * unit);
+        engine.write_done(static_cast<int>(2 * unit));
         ASSERT_EQ(engine.flushes.size(), 1U);
         EXPECT_EQ(transport.replies.size(), replies);
         engine.flush_done(0);

@@ -50,7 +50,7 @@ finish_cases
 # ---- Native process history (no containers) ----
 # Reference results (2026-08-19, Apple M5 Pro, 18c, arm64, macOS 26.5):
 #   10s mem mode, 3-node cluster, 100k pre-populated keys, 64B values
-#   unless noted. Post-R67 (spawn_blocking maintenance).
+#   unless noted. Measured with spawn_blocking maintenance.
 #
 #   label            limit   T:C   scans/s  avg_us  p99_us   err  notes
 #   bounded_10       10      1:1   21320    46      73       0    O(limit) headline
@@ -60,7 +60,7 @@ finish_cases
 #   deep_pag_10      10      1:1   21003    46      66       0    O(limit) pushdown
 #   mixed_1k         1000    1:1   1043     957     1175     0    64B:70%,1KiB:20%,16KiB:10%
 #   minslot_1k       1000    1:1   4721     211     241      0    MinSlot routing
-#   largeval_16k     1000    1:1   101      9893    13496    0    R67: 16KiB values
+#   largeval_16k     1000    1:1   101      9893    13496    0    16KiB values
 #   lin_4t           1000    4:4   15504    257     409      0    max leader throughput
 #   minslot_4t       1000    4:4   16232    245     358      0    +4.7% vs lin
 #   lin_16t          1000    16:16 32384    492     781      0

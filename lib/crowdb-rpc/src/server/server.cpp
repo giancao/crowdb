@@ -91,7 +91,8 @@ bool RpcServer::listen(const std::string &addr, int port)
         bool acquired               = listener_lock_fd_ >= 0 && ::flock(listener_lock_fd_, LOCK_EX | LOCK_NB) == 0;
         if (acquired) {
             // A concurrent clean may have unlinked the file between open and flock.
-            struct stat locked_file{}, current_file{};
+            struct stat locked_file{};
+            struct stat current_file{};
             acquired = ::fstat(listener_lock_fd_, &locked_file) == 0 && ::lstat(lock_path.c_str(), &current_file) == 0;
             if (acquired && (locked_file.st_dev != current_file.st_dev || locked_file.st_ino != current_file.st_ino)) {
                 errno    = EAGAIN;
@@ -190,13 +191,15 @@ void RpcServer::start()
             transport_->attach_rdma_connection(
                 conn, [this](Frame *frame, Connection *c) { dispatch(frame, c); },
                 [this](Connection *c) {
-                    if (request_client_ != nullptr)
+                    if (request_client_ != nullptr) {
                         request_client_->fail_all(c, RpcError::ConnectionClosed);
+                    }
                 });
             transport_->send_rdma_handshake(conn);
         });
-        if (!transport_->listen_rdma_service(listen_addr_, listen_port_))
+        if (!transport_->listen_rdma_service(listen_addr_, listen_port_)) {
             CRB_LOG_WARN("rpc server: RDMA listener unavailable; TCP remains active");
+        }
     }
     // Register the listen fd with the I/O worker's epoll loop instead of
     // a dedicated acceptor thread. The worker's epoll loop is already
@@ -301,8 +304,9 @@ void RpcServer::handle_accept(int listen_fd)
 void RpcServer::route_connection(Connection &connection)
 {
     connection.set_on_rpc_close([this](Connection *conn) {
-        if (request_client_ != nullptr)
+        if (request_client_ != nullptr) {
             request_client_->fail_all(conn, RpcError::ConnectionClosed);
+        }
     });
     connection.set_on_frame([this](Frame *frame, Connection *conn) { dispatch(frame, conn); });
 }
@@ -338,8 +342,9 @@ void RpcServer::dispatch(Frame *frame, Connection *conn)
     // request_id is in the request client's pending map.
     if (!is_one_way && request_client_ != nullptr) {
         frame->release_admission_on_delivery = true;
-        if (request_client_->on_response(frame->request_id, frame))
+        if (request_client_->on_response(frame->request_id, frame)) {
             return;
+        }
     }
 
     // Unmatched replies can arrive after a timeout on a duplex connection.

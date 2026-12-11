@@ -34,7 +34,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .to_path_buf();
     let src = engine.join("src");
     let include = engine.join("include");
-    // crowdb-common shared utils (R12): crc32c, log, compressing_sink, gzip,
+    // crowdb-common shared utils: crc32c, log, compressing_sink, gzip,
     // metrics moved out of crowdb-tree into a sibling `crowdb-common/cpp` project.
     // The FFI build globs both source trees into one `cc::Build` so the moved
     // TUs compile with the same flags as the remaining crowdb-tree sources.

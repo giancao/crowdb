@@ -20,16 +20,18 @@ const uint8_t *contiguous_data(const OutFrame &frame, Buffer *&owner)
     uintptr_t      next  = 0;
     for (uint8_t index = 0; index < frame.data_views(); ++index) {
         const auto *view = frame.data_view(index);
-        if (view->len == 0)
+        if (view->len == 0) {
             continue;
+        }
         const auto address = reinterpret_cast<uintptr_t>(view->payload_data());
         if (first == nullptr) {
             first = view->payload_data();
             owner = frame.data_view(index);
             next  = address;
         }
-        if (address != next || view->len > UINTPTR_MAX - next)
+        if (address != next || view->len > UINTPTR_MAX - next) {
             return nullptr;
+        }
         next += view->len;
     }
     return first;
@@ -43,8 +45,9 @@ uint32_t RdmaTransport::flush_direct_connection(Connection *connection, Connecti
     auto      &queue = *completion_queues_[pools.cq_index];
     while (sent < budget && connection->is_open() && send_window_available(pools)) {
         if (pools.control_send == nullptr && pools.pending_frame == nullptr &&
-            pools.send_queue.drain(&pools.pending_frame, 1) == 0)
+            pools.send_queue.drain(&pools.pending_frame, 1) == 0) {
             break;
+        }
         if (pools.control_send != nullptr ||
             pools.pending_frame->control_size() > RDMA_CONTROL_CAPACITY - HEADER_SIZE) {
             if (!flush_control_fragment(connection, pools)) {
@@ -71,8 +74,9 @@ uint32_t RdmaTransport::flush_direct_connection(Connection *connection, Connecti
             break;
         }
         auto *prefix = pools.send->alloc(RDMA_CONTROL_CAPACITY);
-        if (prefix == nullptr)
+        if (prefix == nullptr) {
             break;
+        }
         write_rdma_direct_control(prefix->data, *frame);
         queue.copied_framing_control_bytes.fetch_add(frame->control->len, std::memory_order_relaxed);
         prefix->len         = RDMA_CONTROL_CAPACITY;
@@ -84,10 +88,12 @@ uint32_t RdmaTransport::flush_direct_connection(Connection *connection, Connecti
             const auto *source       = contiguous_data(*frame, source_owner);
             if (source != nullptr) {
                 data = send_pool_->borrow_owned_range(source_owner, source, length);
-                if (data == nullptr)
+                if (data == nullptr) {
                     data = source_pool_->borrow_owned_range(source_owner, source, length);
-                if (data == nullptr)
+                }
+                if (data == nullptr) {
                     data = pools.recv->borrow_owned_range(source_owner, source, length);
+                }
             }
             borrowed = data != nullptr;
             if (data == nullptr) {
@@ -98,8 +104,9 @@ uint32_t RdmaTransport::flush_direct_connection(Connection *connection, Connecti
                     uint32_t offset = 0;
                     for (uint8_t index = 0; index < frame->data_views(); ++index) {
                         const auto *view = frame->data_view(index);
-                        if (view->len != 0)
+                        if (view->len != 0) {
                             std::memcpy(data->data + offset, view->payload_data(), view->len);
+                        }
                         offset += view->len;
                     }
                     data->len = length;
@@ -111,19 +118,23 @@ uint32_t RdmaTransport::flush_direct_connection(Connection *connection, Connecti
                 prefix->release();
                 break;
             }
-            if (borrowed)
+            if (borrowed) {
                 (void)data->transition(BufferOwnership::CallerOwned, BufferOwnership::Available);
+            }
             data->request_id = frame->request_id;
         }
         pools.pending_frame = std::exchange(pools.lookahead_frame, nullptr);
         queue.charge_preparation(bytes);
         pools.queued_frames.fetch_sub(1, std::memory_order_release);
         frame->next_aggregate = nullptr;
-        if (!post_direct(connection, pools, data == nullptr ? prefix : data, data == nullptr ? nullptr : prefix, frame))
+        if (!post_direct(connection, pools, data == nullptr ? prefix : data, data == nullptr ? nullptr : prefix,
+                         frame)) {
             break;
+        }
         queue.direct_sends.fetch_add(1, std::memory_order_relaxed);
-        if (borrowed)
+        if (borrowed) {
             queue.direct_payload_bytes.fetch_add(length, std::memory_order_relaxed);
+        }
         ++sent;
     }
     return sent;

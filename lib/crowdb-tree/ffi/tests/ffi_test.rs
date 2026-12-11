@@ -1450,7 +1450,7 @@ fn apply_batch_external_intra_batch_last_key_wins() {
 #[test]
 fn apply_batch_external_large_value_round_trip() {
     let t = open_tree(&Config::default()).unwrap();
-    // 64 KiB values — the workload R30 targets (eliminate the apply-path copy).
+    // 64 KiB values — the targeted workload (eliminates the apply-path copy).
     let v1 = bytes::Bytes::from(vec![0x11; 65536]);
     let v2 = bytes::Bytes::from(vec![0x22; 65536]);
     let v3 = bytes::Bytes::from(vec![0x33; 65536]);

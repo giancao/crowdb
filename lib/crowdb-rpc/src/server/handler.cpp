@@ -54,15 +54,18 @@ OutFrame *handle_echo(Frame *request, Connection *conn)
     const auto length     = request->data_buf == nullptr ? 0 : request->data_buf->len;
     if (length != 0) {
         data = conn->pool()->alloc(length);
-        if (data != nullptr)
+        if (data != nullptr) {
             data->write(request->data_buf->payload_data(), length);
+        }
     }
     delete request;
     if (control == nullptr || (length != 0 && data == nullptr)) {
-        if (control != nullptr)
+        if (control != nullptr) {
             control->release();
-        if (data != nullptr)
+        }
+        if (data != nullptr) {
             data->release();
+        }
         conn->close();
         return nullptr;
     }

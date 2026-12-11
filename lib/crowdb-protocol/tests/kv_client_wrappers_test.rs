@@ -2,7 +2,7 @@
 // Licensed under the Apache License, Version 2.0.
 
 //! Zero-copy wrapper round-trip tests for KV client-facing response
-//! types (R117). Build each response flatbuffer → parse via the `Ref`
+//! types. Build each response flatbuffer → parse via the `Ref`
 //! wrapper → verify every accessor. Malformed buffer → `valid() ==
 //! false`.
 

@@ -7,7 +7,7 @@ use std::process::Command;
 #[allow(clippy::too_many_lines)]
 fn main() {
     // ── Flatbuffer schemas (.fbs) → Rust via flatc ──
-    // Common control-message schemas for the crowdb-rpc library (R104). The
+    // Common control-message schemas for the crowdb-rpc library. The
     // `.fbs` files live under `src/fbs/`. `common_msg.fbs` includes
     // `ret_code.fbs` and references FBRetCode in accessors, so it is
     // generated with `--gen-all` to inline ret_code into one self-contained
