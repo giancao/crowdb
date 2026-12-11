@@ -46,7 +46,8 @@ class FlushOperation
     // valid while the operation resumes and after the source Tree closes.
     [[nodiscard]] FrozenSourceView frozen_sources() const noexcept;
     // Host-only: wait for an existing connection, then run this finite operation.
-    [[nodiscard]] Status wait();
+    // The optional output is the terminal snapshot from this connection.
+    [[nodiscard]] Status wait(FlushResult *out = nullptr);
     // Host capture joins a current connection and preserves its finite source
     // identity; asynchronous sender connections still reject concurrent use.
     [[nodiscard]] Status wait_capture(FlushResult *out);

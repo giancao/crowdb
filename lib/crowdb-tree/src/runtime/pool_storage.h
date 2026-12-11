@@ -23,6 +23,7 @@ class PoolStorage final : public std::pmr::memory_resource
 
     [[nodiscard]] exec::pool_thread_factory thread_factory() noexcept;
     [[nodiscard]] static size_t             worker_bytes() noexcept;
+    [[nodiscard]] static uint32_t           current_worker_index() noexcept;
     // Set by the host before issuing the pool stop signal.
     void notify_on_exit(AsyncCompletion complete) noexcept;
 

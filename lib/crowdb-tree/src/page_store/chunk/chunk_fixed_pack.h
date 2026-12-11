@@ -33,12 +33,11 @@ struct ChunkFixedPackRef
 struct ChunkPackWindow
 {
     explicit ChunkPackWindow(const std::shared_ptr<AllocationBudget> &budget)
-        : bytes(std::vector<uint8_t, BudgetAllocator<uint8_t, AllocationBudget, AllocationKind::kIo>>::allocator_type(
-              budget))
+        : bytes(OverwriteByteVector<AllocationKind::kIo>::allocator_type(budget))
     {
     }
 
-    std::vector<uint8_t, BudgetAllocator<uint8_t, AllocationBudget, AllocationKind::kIo>> bytes;
+    OverwriteByteVector<AllocationKind::kIo> bytes;
 };
 
 // Fixed pack framing and its durable staging protocol. Async submissions retain

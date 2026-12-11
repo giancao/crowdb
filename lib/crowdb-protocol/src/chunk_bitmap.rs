@@ -6,13 +6,16 @@
 //! One bit covers `bitmap_unit_bytes` of a strip's logical data capacity.
 //! Bit `i` lives in byte `i / 8` at position `i % 8`.
 
-/// The only bitmap granularity currently accepted for new chunks.
+/// Default granularity for bitmap chunks, including Tree metadata.
 pub const BITMAP_UNIT_BYTES: u32 = 4096;
+
+/// Coarse granularity for Shared object chunks.
+pub const SHARED_COARSE_UNIT_BYTES: u32 = 32 * 1024;
 
 /// Returns whether `unit_bytes` is a granularity new bitmap chunks may select.
 #[must_use]
 pub const fn is_supported_unit(unit_bytes: u32) -> bool {
-    unit_bytes == BITMAP_UNIT_BYTES
+    matches!(unit_bytes, BITMAP_UNIT_BYTES | SHARED_COARSE_UNIT_BYTES)
 }
 
 /// Number of bits covering a strip of `capacity_kb`, or `None` when the

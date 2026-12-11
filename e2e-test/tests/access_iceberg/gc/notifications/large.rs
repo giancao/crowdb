@@ -48,6 +48,7 @@ fn large_policy() -> LargeWritePolicy {
             large_mirror_copies: Some(2),
             max_chunk_size: 64 * MIB as u64,
             prefetch_strips_per_chunk: 2,
+            large_known_member_bytes: None,
             large_prefetch_max_strips_per_batch: 32,
             large_parallel_strip_writes: 4,
             large_held_buffers: 4,

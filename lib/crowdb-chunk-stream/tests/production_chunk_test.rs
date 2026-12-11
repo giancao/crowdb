@@ -580,7 +580,7 @@ impl DiskWriter for Disks {
             .unwrap()
             .push((*segment, unit_bytes, offset, data.clone()));
         let mut disks = self.bytes.lock().unwrap();
-        let bytes = disks.entry(disk).or_default();
+        let bytes = disks.entry(disk).or_insert_with(|| vec![0xcc; 1024 * 1024]);
         let start = usize::try_from(offset).unwrap();
         bytes.resize(bytes.len().max(start + data.len()), 0);
         bytes[start..start + data.len()].copy_from_slice(&data);
@@ -608,10 +608,8 @@ impl DiskWriter for Disks {
         length: u32,
     ) -> crowdb_chunk_client::Result<Bytes> {
         let disk = segment.disk_id.unwrap().high;
-        let disks = self.bytes.lock().unwrap();
-        let bytes = disks
-            .get(&disk)
-            .ok_or_else(|| IoError::ReadFailed("missing disk".into()))?;
+        let mut disks = self.bytes.lock().unwrap();
+        let bytes = disks.entry(disk).or_insert_with(|| vec![0xcc; 1024 * 1024]);
         let start = usize::try_from(offset).unwrap();
         let end = start + usize::try_from(length).unwrap();
         Ok(Bytes::copy_from_slice(&bytes[start..end]))
@@ -634,7 +632,7 @@ async fn production_store_writes_reads_and_releases_one_mirror_chunk() {
         .unwrap();
     let mut strip = TestGroupedStrip::default();
     let end = strip.append(&store, name, 9, active.chunk_id, b"stream").await;
-    assert_eq!(disks.fsyncs.load(Ordering::Relaxed), 4);
+    assert_eq!(disks.fsyncs.load(Ordering::Relaxed), 2);
     // A chunk with data is released only once it is sealed: until then the
     // caller is told to come back, not that anything is corrupt.
     assert!(matches!(

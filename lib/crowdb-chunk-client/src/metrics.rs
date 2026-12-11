@@ -4,7 +4,10 @@
 //! Aggregate chunk-client write-path metrics.
 
 mod readiness;
+mod shared;
 pub use readiness::{ReadinessMetrics, ReadinessMetricsSnapshot};
+use shared::SharedClassMetrics;
+pub use shared::SharedClassMetricsSnapshot;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -444,6 +447,8 @@ impl LargeWriteRepairMetrics {
 /// Lock-free counters and gauges for the shared small-write pool.
 #[derive(Debug)]
 pub struct SmallWriteMetrics {
+    fine: SharedClassMetrics,
+    coarse: SharedClassMetrics,
     pub(crate) submitted: AtomicU64,
     pub(crate) completed: AtomicU64,
     pub(crate) failed: AtomicU64,
@@ -488,6 +493,8 @@ pub struct SmallWriteMetrics {
 impl Default for SmallWriteMetrics {
     fn default() -> Self {
         Self {
+            fine: SharedClassMetrics::new("4k", |name| Arc::new(Counter::new(name.into()))),
+            coarse: SharedClassMetrics::new("32k", |name| Arc::new(Counter::new(name.into()))),
             submitted: AtomicU64::new(0),
             completed: AtomicU64::new(0),
             failed: AtomicU64::new(0),
@@ -533,6 +540,8 @@ impl Default for SmallWriteMetrics {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct SmallWriteMetricsSnapshot {
+    pub bitmap_4k: SharedClassMetricsSnapshot,
+    pub bitmap_32k: SharedClassMetricsSnapshot,
     pub submitted: u64,
     pub completed: u64,
     pub failed: u64,
@@ -576,6 +585,15 @@ pub struct SmallWriteMetricsSnapshot {
 }
 
 impl SmallWriteMetrics {
+    pub(crate) fn record_shared_class(&self, unit: u32, objects: usize, encoded: u64, padding: u64) {
+        match unit {
+            crowdb_protocol::chunk_bitmap::BITMAP_UNIT_BYTES => &self.fine,
+            crowdb_protocol::chunk_bitmap::SHARED_COARSE_UNIT_BYTES => &self.coarse,
+            _ => return,
+        }
+        .record(objects as u64, encoded, padding);
+    }
+
     pub(crate) fn record_reservation_wait(&self, elapsed: std::time::Duration) {
         let elapsed_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
         self.reservation_requests.fetch_add(1, Ordering::Relaxed);
@@ -634,6 +652,8 @@ impl SmallWriteMetrics {
 
     fn register(registry: &mut MetricsRegistry) -> Self {
         Self {
+            fine: SharedClassMetrics::new("4k", |name| registry.register_counter(name)),
+            coarse: SharedClassMetrics::new("32k", |name| registry.register_counter(name)),
             active_pipelines: registry.register_gauge("chunkio.small_write.active_pipelines.g"),
             draining_pipelines: registry.register_gauge("chunkio.small_write.draining_pipelines.g"),
             ..Self::default()
@@ -645,6 +665,8 @@ impl SmallWriteMetrics {
         let batches = self.batches.load(Ordering::Relaxed);
         let batch_bytes = self.batch_bytes.load(Ordering::Relaxed);
         SmallWriteMetricsSnapshot {
+            bitmap_4k: self.fine.snapshot(),
+            bitmap_32k: self.coarse.snapshot(),
             submitted: self.submitted.load(Ordering::Relaxed),
             completed: self.completed.load(Ordering::Relaxed),
             failed: self.failed.load(Ordering::Relaxed),

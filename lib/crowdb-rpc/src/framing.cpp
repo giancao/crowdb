@@ -69,11 +69,14 @@ FrameParser::FrameParser(uint32_t max_data_size) : max_data_size_(max_data_size)
 
 void FrameParser::reset()
 {
-    state_          = ParseState::ReadingHeader;
-    error_          = FramingError::None;
-    header_offset_  = 0;
-    control_offset_ = 0;
-    data_offset_    = 0;
+    disk_layout_     = {};
+    physical_offset_ = 0;
+    next_hole_       = 0;
+    state_           = ParseState::ReadingHeader;
+    error_           = FramingError::None;
+    header_offset_   = 0;
+    control_offset_  = 0;
+    data_offset_     = 0;
     frame_.reset();
 }
 
@@ -101,6 +104,9 @@ Frame *FrameParser::yield_frame()
     Frame *out                   = frame_.release();
 
     // Reset for the next frame.
+    disk_layout_                 = {};
+    physical_offset_             = 0;
+    next_hole_                   = 0;
     state_                       = ParseState::ReadingHeader;
     header_offset_               = 0;
     control_offset_              = 0;
@@ -121,7 +127,10 @@ FrameParser::ReadTarget FrameParser::next_read_target()
         return {.ptr = frame_->control.data() + control_offset_, .len = header_.msg_size - control_offset_};
     case ParseState::ReadingData:
         if (auto *data = frame_->data_buf; data != nullptr) {
-            return {.ptr = data->data + data_offset_, .len = data->capacity - data_offset_};
+            const uint32_t end = next_hole_ < disk_layout_.count
+                                   ? disk_layout_.offset(next_hole_)
+                                   : (disk_layout_.physical ? disk_layout_.physical : header_.data_size);
+            return {.ptr = data->data + physical_offset_, .len = end - physical_offset_};
         }
         return {.ptr = nullptr, .len = 0};
     }
@@ -186,9 +195,10 @@ Frame *FrameParser::advance(uint32_t bytes_read)
             // Control-only frame.
             return yield_frame();
         }
-        // Allocate data buffer from pool.
+        disk_layout_ = disk_write_layout(header_.msg_type, frame_->control, header_.data_size, max_data_size_);
         if (pool_ != nullptr) {
-            frame_->data_buf = pool_->alloc(header_.data_size);
+            frame_->data_buf = disk_layout_.physical ? pool_->alloc_disk_write(disk_layout_.physical)
+                                                     : pool_->alloc(header_.data_size);
         }
         if (frame_->data_buf == nullptr) {
             error_ = FramingError::DataTooLarge;
@@ -204,11 +214,17 @@ Frame *FrameParser::advance(uint32_t bytes_read)
         if (data == nullptr) {
             return nullptr;
         }
-        if (data_offset_ < data->capacity) {
+        physical_offset_ += bytes_read;
+        if (next_hole_ < disk_layout_.count && physical_offset_ == disk_layout_.offset(next_hole_)) {
+            const auto length = disk_layout_.length(next_hole_++);
+            std::memset(data->data + physical_offset_, 0, length);
+            physical_offset_ += length;
+        }
+        if (data_offset_ < header_.data_size) {
             return nullptr; // need more data bytes
         }
         // Frame complete — set len so consumers know how much data is valid.
-        data->len = data_offset_;
+        data->len = physical_offset_;
         return yield_frame();
     }
     }

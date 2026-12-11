@@ -277,13 +277,13 @@ impl FrameReplay {
     ) -> Result<()> {
         self.pending.extend_from_slice(&bytes);
         loop {
-            let length = match parse_frame(&self.pending, old_id) {
-                Ok(frame) => frame.physical_length,
+            let (length, encoded) = match parse_frame(&self.pending, old_id) {
+                Ok(frame) => (frame.physical_length, frame.header.encoded_length()),
                 Err(FrameError::Incomplete { .. }) => break,
                 Err(error) => return Err(IoError::WriteFailed(format!("mirror replay frame: {error}"))),
             };
             let mut frame = self.pending.split_to(length);
-            set_frame_chunk_id(new_id, &mut frame[length - FRAME_FOOTER_BYTES..])
+            set_frame_chunk_id(new_id, &mut frame[encoded - FRAME_FOOTER_BYTES..encoded])
                 .map_err(|error| IoError::WriteFailed(format!("mirror replay footer: {error}")))?;
             if Box::pin(replacement.push(frame.freeze())).await? == FeedStatus::Pause {
                 return Err(IoError::WriteFailed(
@@ -302,7 +302,7 @@ pub(super) fn rewrite_frames(bytes: &Bytes, old_id: ChunkId, new_id: ChunkId) ->
         let frame = parse_frame(&rewritten[offset..], old_id)
             .map_err(|error| IoError::WriteFailed(format!("mirror input frame: {error}")))?;
         let length = frame.physical_length;
-        let footer = offset + length - FRAME_FOOTER_BYTES;
+        let footer = offset + frame.header.encoded_length() - FRAME_FOOTER_BYTES;
         set_frame_chunk_id(new_id, &mut rewritten[footer..footer + FRAME_FOOTER_BYTES])
             .map_err(|error| IoError::WriteFailed(format!("mirror input footer: {error}")))?;
         offset += length;

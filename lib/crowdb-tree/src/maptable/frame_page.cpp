@@ -16,7 +16,7 @@ namespace
 {
 
 // Compute + write the {logical_len, crc32c} trailer. CRC covers [0, body) where
-// body = page_bytes - trailer (free space is zeroed at build start).
+// body = page_bytes - trailer, including the initialized free space.
 void stamp_trailer(uint8_t *f, uint32_t page_bytes)
 {
     uint32_t body = page_bytes - static_cast<uint32_t>(kFrameTrailerSize);
@@ -401,15 +401,10 @@ bool inner_frame_build(uint8_t *f, uint32_t page_bytes, uint64_t self_page_id, c
 bool inner_frame_build_span(uint8_t *f, uint32_t page_bytes, uint64_t self_page_id, std::span<const uint64_t> children,
                             std::span<const Slice> separators)
 {
-    if (children.size() != separators.size() + 1) {
+    if (page_bytes < kFrameHeaderSize + kFrameTrailerSize || children.size() != separators.size() + 1) {
         return false;
     }
     auto nsep = static_cast<uint32_t>(separators.size());
-
-    std::memset(f, 0, page_bytes);
-    frame_put_u32(f, fh::kMagic, kFrameMagicInner);
-    f[fh::kType]          = static_cast<uint8_t>(page_type::kInnerBase);
-    f[fh::kFormatVersion] = static_cast<uint8_t>(kFrameVersion);
 
     // Child PID array directly after the header.
     uint32_t child_region =
@@ -426,6 +421,11 @@ bool inner_frame_build_span(uint8_t *f, uint32_t page_bytes, uint64_t self_page_
         return false;
     }
 
+    std::memset(f, 0, kFrameHeaderSize);
+    frame_put_u32(f, fh::kMagic, kFrameMagicInner);
+    f[fh::kType]          = static_cast<uint8_t>(page_type::kInnerBase);
+    f[fh::kFormatVersion] = static_cast<uint8_t>(kFrameVersion);
+
     for (size_t i = 0; i < children.size(); ++i) {
         frame_put_u64(f, kFrameHeaderSize + (i * sizeof(uint64_t)), children[i]);
     }
@@ -441,8 +441,10 @@ bool inner_frame_build_span(uint8_t *f, uint32_t page_bytes, uint64_t self_page_
         free_hi = rec_off;
     }
 
+    free_lo += nsep * kInnerSlotSize;
+    std::memset(f + free_lo, 0, free_hi - free_lo);
     frame_put_u32(f, fh::kSlotCount, nsep);
-    frame_put_u32(f, fh::kFreeLo, free_lo + (nsep * kInnerSlotSize));
+    frame_put_u32(f, fh::kFreeLo, free_lo);
     frame_put_u32(f, fh::kFreeHi, free_hi);
     frame_put_u64(f, fh::kSelfpage_id, self_page_id);
     stamp_trailer(f, page_bytes);

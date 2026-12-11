@@ -79,12 +79,22 @@ impl DiskWriter for LocalFileDiskWriter {
     }
 
     async fn write_views(&self, seg: &Segment, unit_bytes: u64, data: Vec<Bytes>) -> Result<()> {
+        self.write_views_at_byte_offset(seg, unit_bytes, 0, data).await
+    }
+
+    async fn write_views_at_byte_offset(
+        &self,
+        seg: &Segment,
+        unit_bytes: u64,
+        byte_offset: u64,
+        data: Vec<Bytes>,
+    ) -> Result<()> {
         let disk_id = seg
             .disk_id
             .as_ref()
             .ok_or_else(|| IoError::WriteFailed("segment missing disk_id".into()))?;
         let id = DiskId::new(disk_id.high, disk_id.low);
-        let zone_offset = seg.unit_offset * unit_bytes;
+        let zone_offset = seg.unit_offset * unit_bytes + byte_offset;
         let path = self.file_path(id);
         let mut file = std::fs::OpenOptions::new()
             .create(true)

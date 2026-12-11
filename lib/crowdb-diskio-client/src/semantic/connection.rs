@@ -14,8 +14,14 @@ use std::sync::{atomic::AtomicU64, Arc};
 impl DiskioClient {
     pub(super) fn create_rpc_server(config: &DiskioClientConfig) -> DiskioResult<Arc<RpcServer>> {
         let server = Arc::new(
-            RpcServer::with_rdma_layout(None, 1, config.rpc_workers, RdmaWireLayout::ControlData, 1 << 20)
-                .map_err(|error| DiskioError::TransportUnavailable(format!("create RPC client: {error}")))?,
+            RpcServer::with_rdma_layout(
+                None,
+                1,
+                config.rpc_workers,
+                RdmaWireLayout::ControlData,
+                crate::DISKIO_DATA_CAPACITY,
+            )
+            .map_err(|error| DiskioError::TransportUnavailable(format!("create RPC client: {error}")))?,
         );
         if let Some(rdma) = &config.rdma {
             server.configure_rdma(rdma).map_err(|error| {

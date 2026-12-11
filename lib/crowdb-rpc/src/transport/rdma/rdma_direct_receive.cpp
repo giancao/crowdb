@@ -144,8 +144,9 @@ bool RdmaTransport::release_completed_direct_receive(WorkRequest *work, const ib
     }
     queue.charge_receive(completion.byte_len);
     slot->len              = data_offset + header.data_size;
-    auto connection        = std::move(work->conn);
-    auto pools             = std::move(work->pools);
+    auto       connection  = std::move(work->conn);
+    const auto capacity    = work->pools->effective_data_capacity;
+    auto       pools       = std::move(work->pools);
     slot->last_release_cb  = &RdmaTransport::repost_frame_release;
     slot->last_release_ctx = new RepostContext{repost_state_, connection, std::move(pools)};
     if (!fragment) {
@@ -154,7 +155,10 @@ bool RdmaTransport::release_completed_direct_receive(WorkRequest *work, const ib
         logical->control.assign(control + HEADER_SIZE, control + HEADER_SIZE + header.msg_size);
         extract_control_fields(logical->control.data(), header.msg_size, logical->request_id, logical->rpc_create_nano,
                                logical->response_create_nano);
-        logical->data_buf = slot->slice(data_offset, header.data_size);
+        const auto layout = disk_write_layout(header.msg_type, logical->control, header.data_size, capacity);
+        if (layout.physical)
+            layout.expand(slot->data + data_offset);
+        logical->data_buf = slot->slice(data_offset, layout.physical ? layout.physical : header.data_size);
     }
     release_work(work);
     if (prefix != nullptr)

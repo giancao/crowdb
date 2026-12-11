@@ -159,6 +159,7 @@ impl PipelineRoute {
 }
 
 pub(crate) struct SmallPoolRuntime {
+    pub initial_unit: u32,
     pub policy: Arc<SmallWritePolicy>,
     pub allocator: Arc<dyn ChunkAllocator>,
     pub disk_writer: Arc<dyn DiskWriter>,
@@ -267,9 +268,9 @@ impl SmallWritePool {
         }))
     }
 
-    pub async fn runtime(self: &Arc<Self>) -> Result<Arc<SmallPoolRuntime>> {
+    async fn runtime(self: &Arc<Self>, unit: u32) -> Result<Arc<SmallPoolRuntime>> {
         self.runtime
-            .get_or_try_init(|| Box::pin(small_manager::start(Arc::clone(self))))
+            .get_or_try_init(|| Box::pin(small_manager::start(Arc::clone(self), unit)))
             .await
             .map(Arc::clone)
     }
@@ -281,7 +282,7 @@ impl SmallWritePool {
                 limit: self.policy.object_limit.min(self.policy.memory_budget),
             });
         }
-        self.runtime().await
+        self.runtime(self.policy.object_unit(bytes)).await
     }
 
     pub async fn shutdown(&self) -> Result<()> {
@@ -303,7 +304,7 @@ impl SmallWritePool {
 
     #[cfg(feature = "test-util")]
     pub async fn stop_manager_for_test(self: &Arc<Self>) -> Result<()> {
-        let runtime = self.runtime().await?;
+        let runtime = self.runtime(self.policy.object_unit(0)).await?;
         let (done_tx, done_rx) = oneshot::channel();
         runtime
             .manager_tx

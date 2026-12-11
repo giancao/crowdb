@@ -46,6 +46,7 @@ class TestWriteEngine final : public dio::IoEngine
     void submit_read(dio::Disk * /*disk*/, off_t /*offset*/, uint8_t *data, size_t size, uint64_t /*pattern*/,
                      std::function<void(int)> complete) override
     {
+        ++reads;
         std::memset(data, 0, size);
         complete(static_cast<int>(size));
     }
@@ -71,6 +72,7 @@ class TestWriteEngine final : public dio::IoEngine
         complete(result);
     }
 
+    size_t                               reads = 0;
     std::deque<PendingWrite>             writes;
     std::deque<std::function<void(int)>> flushes;
 };

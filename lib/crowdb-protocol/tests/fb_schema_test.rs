@@ -156,6 +156,7 @@ fn disk_write_request_round_trip() {
     let req = FBDiskWriteRequest::create(
         &mut fbb,
         &FBDiskWriteRequestArgs {
+            padding: None,
             id: 1001,
             rpc_create_nano: 0,
             disk_id: Some(&disk_id),

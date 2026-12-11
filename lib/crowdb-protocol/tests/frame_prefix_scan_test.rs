@@ -26,7 +26,7 @@ fn fragmented_input_preserves_complete_groups_offsets_and_exact_prefix_digest() 
         let mut scanner = FramePrefixScanner::new(Test::config(bytes.len())).unwrap();
         let extents = Test::feed(&mut scanner, &bytes, fragment, 1).unwrap();
         let summary = scanner.finish().unwrap();
-        assert_eq!(summary.stop, FrameScanStop::Unwritten);
+        assert_eq!(summary.stop, FrameScanStop::NotOfChunk);
         assert_eq!(summary.physical_end, prefix.len() as u64);
         assert_eq!(summary.logical_end, 102 + large_len as u64);
         assert_eq!(summary.complete_extents, 3);

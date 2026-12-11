@@ -220,6 +220,9 @@ TEST(ChunkFixedPack, MembersStartOnBitmapUnitsAndOwnWholeUnits)
                 ASSERT_TRUE(
                     transport->read_mirror(chunk, 0, output[at].offset + framed, padding.data(), padding.size()).ok());
                 EXPECT_TRUE(std::all_of(padding.begin(), padding.end(), [](uint8_t byte) { return byte == 0; })) << at;
+                for (uint32_t mirror : {0U, 1U}) {
+                    transport->memory.corrupt_mirror(chunk, mirror, output[at].offset + framed);
+                }
             }
             next += allocated;
             std::shared_ptr<const ChunkPackWindow> loaded;

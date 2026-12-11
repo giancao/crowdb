@@ -100,6 +100,28 @@ pub trait DiskWriter: Send + Sync {
         ))
     }
 
+    /// Synchronize a complete physical range whose padding may be reconstructed locally.
+    async fn write_synchronized_extents(
+        &self,
+        seg: &Segment,
+        unit_bytes: u64,
+        offset: u64,
+        data: Vec<crowdb_diskio_client::DiskWriteView>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<()> {
+        let views = data
+            .into_iter()
+            .map(crowdb_diskio_client::DiskWriteView::into_bytes)
+            .collect();
+        if let Some(deadline) = deadline {
+            self.write_synchronized_views_until(seg, unit_bytes, offset, views, deadline)
+                .await
+        } else {
+            self.write_synchronized_views_at_byte_offset(seg, unit_bytes, offset, views)
+                .await
+        }
+    }
+
     /// Synchronize ordered immutable views while retaining their owners.
     async fn write_synchronized_views_at_byte_offset(
         &self,

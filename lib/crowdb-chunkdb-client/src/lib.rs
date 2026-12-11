@@ -27,6 +27,8 @@ use thiserror::Error;
 /// Error type for chunkdb client operations.
 #[derive(Debug, Error)]
 pub enum ChunkdbClientError {
+    #[error("no space for chunk allocation: {0}")]
+    NoSpace(String),
     #[error("chunkdb connection failed before request submission: {0}")]
     ConnectFailed(String),
     #[error("chunkdb server unreachable: {0}")]

@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use crowdb_protocol::chunkdb::rpc::Location as ProtoLocation;
+use crowdb_protocol::frame::MAX_FRAME_PAYLOAD_BYTES;
 use tokio::sync::oneshot;
 
 use crate::io::{ChunkIoWriter, FeedStatus};
@@ -186,6 +187,20 @@ impl ChunkIoWriter for SharedObjectWriter {
             .map_err(|_| IoError::WriteFailed("framed object length exceeds usize".into()))?;
         if self.retained_size != 0 || self.framed.is_some() || actual != self.declared_size {
             return Err(self.fail_size(actual));
+        }
+        let slots = actual.div_ceil(MAX_FRAME_PAYLOAD_BYTES);
+        if actual != 0
+            && (buffer.frame_count() != slots
+                || (0..slots).any(|index| {
+                    let expected = (actual - index * MAX_FRAME_PAYLOAD_BYTES).min(MAX_FRAME_PAYLOAD_BYTES);
+                    buffer.frame_payload_len(index) != Some(expected)
+                }))
+        {
+            self.finished = true;
+            self.charge.take();
+            return Err(IoError::WriteFailed(
+                "invalid shared object frame geometry".into(),
+            ));
         }
         if !self.full_reservation {
             self.charge

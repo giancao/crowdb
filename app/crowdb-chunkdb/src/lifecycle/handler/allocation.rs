@@ -9,7 +9,7 @@ use super::{
     LifecycleHandler, LockPolicy, ProtoChunkState, ProtoStripType, StoreError, StripAllocType,
 };
 use crate::allocator::StripBatchSpec;
-use crowdb_protocol::{chunk_bitmap, chunk_stream::chunk_owner_key_matches_type, generate_chunk_id};
+use crowdb_protocol::{chunk_stream::chunk_owner_key_matches_type, generate_chunk_id};
 
 impl LifecycleHandler {
     /// Allocate a new chunk.
@@ -62,9 +62,7 @@ impl LifecycleHandler {
         bitmap_unit_bytes: u32,
     ) -> Result<Chunk, LifecycleError> {
         self.validate_strip_layout(strip_type, data_num, code_num, copy_count, write_granularity_kb)?;
-        if chunk_type.uses_bitmap() != (bitmap_unit_bytes != 0)
-            || (bitmap_unit_bytes != 0 && !chunk_bitmap::is_supported_unit(bitmap_unit_bytes))
-        {
+        if !chunk_type.supports_bitmap_unit(bitmap_unit_bytes) {
             return Err(LifecycleError::InvalidRequest(
                 "bitmap unit does not match chunk type".into(),
             ));
@@ -231,6 +229,7 @@ impl LifecycleHandler {
         let unit_size_kb = snap.unit_size_bytes() / 1024;
         let unit_count = write_granularity_kb.div_ceil(unit_size_kb.max(1)).max(1);
 
+        super::validate_batch_capacity(0, unit_size_kb, unit_count, strip_alloc_type, strip_count)?;
         let mut strips = self
             .allocator
             .allocate_strips(

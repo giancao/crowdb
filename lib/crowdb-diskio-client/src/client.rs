@@ -257,12 +257,32 @@ impl WireClient {
         target: WireWriteTarget,
         data: Vec<bytes::Bytes>,
     ) -> Result<CallFuture, WireError> {
+        let size = data
+            .iter()
+            .try_fold(0u32, |sum, view| {
+                u32::try_from(view.len())
+                    .ok()
+                    .and_then(|len| sum.checked_add(len))
+            })
+            .ok_or_else(|| WireError::Protocol("write views exceed u32".into()))?;
+        self.write_padded_views(server, conn, target, data, &[], size)
+    }
+
+    pub(crate) fn write_padded_views(
+        &self,
+        server: &RpcServer,
+        conn: &Connection,
+        target: WireWriteTarget,
+        data: Vec<bytes::Bytes>,
+        padding: &[crowdb_protocol::diskio_fb::FBWritePadding],
+        size: u32,
+    ) -> Result<CallFuture, WireError> {
         let data =
             BufferChain::from_owned_bytes(data).map_err(|error| WireError::Protocol(error.to_string()))?;
-        let size = data.len();
         let req_id = self.next_id();
         let mut fbb = FlatBufferBuilder::new();
         let fb_disk_id = target.disk_id.to_fb();
+        let padding = (!padding.is_empty()).then(|| fbb.create_vector(padding));
         let off = FBDiskWriteRequest::create(
             &mut fbb,
             &FBDiskWriteRequestArgs {
@@ -272,6 +292,7 @@ impl WireClient {
                 zone_index: target.zone_index,
                 zone_offset: target.zone_offset,
                 size,
+                padding,
                 ordering_zone_offset: target.ordering_zone_offset,
                 write_create_time_ms: target.write_create_time_ms,
                 sync: target.sync,
@@ -310,6 +331,7 @@ impl WireClient {
                 zone_index: target.zone_index,
                 zone_offset: target.zone_offset,
                 size: target.size,
+                padding: None,
                 ordering_zone_offset: target.ordering_zone_offset,
                 write_create_time_ms: target.write_create_time_ms,
                 sync: target.sync,

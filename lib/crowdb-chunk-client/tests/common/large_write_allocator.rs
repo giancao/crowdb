@@ -13,8 +13,8 @@ use crowdb_chunk_client::{ChunkAllocator, IoError, Result};
 use crowdb_protocol::chunkdb::rpc::Strip as StripOneof;
 use crowdb_protocol::chunkdb::rpc::{
     AllocateChunkRequest, AllocateChunkResponse, AppendChunkRequest, AppendChunkResponse, Chunk, ChunkStrip,
-    ChunkType, DeleteChunkRequest, DeleteChunkResponse, EcStrip, MirrorStrip, QueryChunkRequest,
-    QueryChunkResponse, SealChunkRequest, SealChunkResponse, StripType,
+    DeleteChunkRequest, DeleteChunkResponse, EcStrip, MirrorStrip, QueryChunkRequest, QueryChunkResponse,
+    SealChunkRequest, SealChunkResponse, StripType,
 };
 use crowdb_protocol::common::DiskId as ProtoDiskId;
 use crowdb_protocol::diskdb::rpc::Segment;
@@ -52,7 +52,9 @@ impl ChunkAllocator for TestChunkAllocator {
         let mut st = self.state.lock().unwrap();
         st.allocate_calls += 1;
         st.allocated_strip_counts.push(req.strip_count);
-        let chunk_id = req.chunk_id.unwrap_or_default();
+        let chunk_id = req.chunk_id.unwrap_or_else(|| {
+            crowdb_protocol::generate_chunk_id(u8::try_from(req.chunk_type).unwrap()).to_proto()
+        });
         let is_mirror = req.strip_type == StripType::Mirror as i32;
         let data_num = req.data_num as usize;
         let code_num = req.code_num as usize;
@@ -107,7 +109,8 @@ impl ChunkAllocator for TestChunkAllocator {
             sealed_length: 0,
             strip_type: req.strip_type,
             strip: Some(strip),
-            usage_bitmap: Vec::new(),
+            usage_bitmap: crowdb_protocol::chunk_bitmap::zeroed(capacity, req.bitmap_unit_bytes)
+                .unwrap_or_default(),
             unavailable_segments: Vec::new(),
             placement_priority: 0,
             placement_assessment: None,
@@ -123,7 +126,7 @@ impl ChunkAllocator for TestChunkAllocator {
             capacity,
             sealed_length: 0,
             strips: vec![strip.clone()],
-            chunk_type: ChunkType::S3Dedicated as i32,
+            chunk_type: req.chunk_type,
             writer_epoch: req.writer_epoch,
             acknowledged_cursor: 0,
             closed_strip_sequence: None,
@@ -132,7 +135,7 @@ impl ChunkAllocator for TestChunkAllocator {
             cleanup_intents: vec![],
             last_strip_replacement: None,
             owner_key: req.owner_key,
-            bitmap_unit_bytes: 0,
+            bitmap_unit_bytes: req.bitmap_unit_bytes,
         };
 
         st.chunks

@@ -536,6 +536,7 @@ fn stored_frames_require_a_consistent_header() {
         frame_type: FrameType::BtreePage,
         extension: FrameExtension::None,
         codec: FrameCodec::Lz4,
+        padding_length: 0,
         stored_bytes: 12,
         clear_bytes: 4,
         raw_bytes: 100,

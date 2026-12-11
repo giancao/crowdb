@@ -21,6 +21,9 @@ inline void write_frame_header(std::span<uint8_t> out, const FrameHeader &header
     if (header.extension.kind == FrameExtensionKind::Continuation) {
         flags = static_cast<uint8_t>(flags | kFrameFlagContinuation);
     }
+    if (header.padding_length != 0) {
+        flags |= kFrameFlagPadded;
+    }
     out[3]         = flags;
     out[4]         = static_cast<uint8_t>(header.codec);
     const auto put = [&](size_t offset, uint64_t value, size_t bytes) {
@@ -29,7 +32,7 @@ inline void write_frame_header(std::span<uint8_t> out, const FrameHeader &header
         }
     };
     put(5, header.stored_bytes, 2);
-    put(7, header.clear_bytes, 2);
+    put(7, header.padding_length == 0 ? header.clear_bytes : header.padding_length, 2);
     put(9, header.raw_bytes, 2);
     if (header.extension.kind != FrameExtensionKind::None) {
         put(11, header.extension.value, 8);
@@ -77,7 +80,7 @@ inline void write_frame_footer(std::span<uint8_t> out, uint32_t crc, FrameChunkI
         return FrameError::TypeMismatch;
     }
     const size_t prefix = header.header_bytes() + header.stored_bytes;
-    out->assign(prefix + kFrameFooterBytes, 0);
+    out->assign(prefix + kFrameFooterBytes + header.padding_length, 0);
     write_frame_header(std::span(*out).first(header.header_bytes()), header);
     std::copy(clear.begin(), clear.end(), out->begin() + static_cast<ptrdiff_t>(header.header_bytes()));
     std::copy(stored_body.begin(), stored_body.end(),

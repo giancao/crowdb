@@ -164,6 +164,27 @@ impl DiskWriter for MetricsDiskWriter {
         result
     }
 
+    async fn write_synchronized_extents(
+        &self,
+        seg: &Segment,
+        unit_bytes: u64,
+        offset: u64,
+        data: Vec<crowdb_diskio_client::DiskWriteView>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<()> {
+        let bytes = data.iter().map(|view| view.len() as u64).sum();
+        let mut operation = self.metrics.diskio_write.start();
+        let result = self
+            .inner
+            .write_synchronized_extents(seg, unit_bytes, offset, data, deadline)
+            .await;
+        if result.is_ok() {
+            self.metrics.diskio_write_bytes.observe(bytes);
+            operation.mark_success();
+        }
+        result
+    }
+
     async fn write_synchronized_views_until(
         &self,
         seg: &Segment,

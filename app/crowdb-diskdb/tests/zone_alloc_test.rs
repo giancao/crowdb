@@ -108,6 +108,23 @@ fn zone_largest_contiguous_free_run_reports_fragmentation() {
     assert_eq!(zone.largest_contiguous_free_run(), 96);
 }
 
+#[test]
+fn wide_allocation_requires_one_run_and_can_cross_bitmap_words() {
+    let zone = make_zone(128);
+    assert_eq!(zone.allocate(128, CAS_RETRY).unwrap().unit_offset, 0);
+    for start in [48, 60, 68] {
+        assert!(zone.rollback_allocate(start, 4));
+    }
+    assert_eq!(zone.largest_contiguous_free_run(), 4);
+    assert_eq!(zone.allocate(12, CAS_RETRY), None);
+    assert_eq!(zone.used_count.load(Ordering::Acquire), 116);
+    assert!(zone.rollback_allocate(64, 4));
+    let wide = zone.allocate(12, CAS_RETRY).unwrap();
+    assert_eq!((wide.unit_offset, wide.unit_count), (60, 12));
+    assert_eq!(zone.used_count.load(Ordering::Acquire), 124);
+    assert_eq!(zone.allocate(4, CAS_RETRY).unwrap().unit_offset, 48);
+}
+
 // ── Derived state ───────────────────────────────────────────────
 
 #[test]

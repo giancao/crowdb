@@ -81,6 +81,13 @@ impl LifecycleHandler {
             .checked_add(strip_count)
             .ok_or_else(|| LifecycleError::InvalidRequest("chunk strip sequence space exhausted".into()))?;
 
+        super::validate_batch_capacity(
+            chunk.capacity,
+            snap.unit_size_bytes() / 1024,
+            unit_count,
+            strip_alloc_type,
+            strip_count,
+        )?;
         drop(guard);
         let appended = self
             .allocator

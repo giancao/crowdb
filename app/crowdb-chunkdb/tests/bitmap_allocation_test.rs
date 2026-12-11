@@ -22,18 +22,20 @@ async fn bitmap_types_allocate_and_append_zeroed_bitmaps_and_reject_mismatched_u
     let _diskdb = DiskdbServer::start(&cluster).await;
     let harness = ChunkdbHarness::start(&cluster).await;
     let unit_kb = UNIT_SIZE_BYTES / 1024;
-    let expected_bytes = usize::try_from(UNIT_SIZE_BYTES / BITMAP_UNIT_BYTES / 8).unwrap();
-
-    for chunk_type in [
-        ChunkType::BtreePage,
-        ChunkType::PageIndex,
-        ChunkType::S3Shared,
-        ChunkType::IcebergTableShared,
-        ChunkType::DatasetShared,
+    for (chunk_type, unit) in [
+        (ChunkType::BtreePage, BITMAP_UNIT_BYTES),
+        (ChunkType::PageIndex, BITMAP_UNIT_BYTES),
+        (ChunkType::S3Shared, BITMAP_UNIT_BYTES),
+        (ChunkType::S3Shared, 32 * 1024),
+        (ChunkType::IcebergTableShared, BITMAP_UNIT_BYTES),
+        (ChunkType::IcebergTableShared, 32 * 1024),
+        (ChunkType::DatasetShared, BITMAP_UNIT_BYTES),
+        (ChunkType::DatasetShared, 32 * 1024),
     ] {
+        let expected_bytes = usize::try_from(UNIT_SIZE_BYTES / unit / 8).unwrap();
         let chunk = harness
             .handler
-            .allocate_chunk(
+            .allocate_chunk_owned(
                 None,
                 unit_kb,
                 2,
@@ -44,17 +46,15 @@ async fn bitmap_types_allocate_and_append_zeroed_bitmaps_and_reject_mismatched_u
                 chunk_type,
                 17,
                 30_000,
+                Vec::new(),
+                unit,
             )
             .await
             .unwrap();
-        assert_eq!(chunk.bitmap_unit_bytes, BITMAP_UNIT_BYTES);
+        assert_eq!(chunk.bitmap_unit_bytes, unit);
         for strip in &chunk.strips {
             assert_eq!(strip.usage_bitmap, vec![0; expected_bytes]);
-            assert!(is_well_formed(
-                &strip.usage_bitmap,
-                strip.capacity,
-                BITMAP_UNIT_BYTES
-            ));
+            assert!(is_well_formed(&strip.usage_bitmap, strip.capacity, unit));
         }
         let id = chunk.id.unwrap();
         assert_eq!(harness.store.get_chunk(&id).await.unwrap(), chunk);
@@ -66,7 +66,7 @@ async fn bitmap_types_allocate_and_append_zeroed_bitmaps_and_reject_mismatched_u
             .unwrap();
         assert_eq!(appended.strips.len(), 1);
         let persisted = harness.store.get_chunk(&id).await.unwrap();
-        assert_eq!(persisted.bitmap_unit_bytes, BITMAP_UNIT_BYTES);
+        assert_eq!(persisted.bitmap_unit_bytes, unit);
         assert_eq!(persisted.strips.len(), 3);
         assert!(persisted
             .strips
@@ -139,6 +139,8 @@ async fn types_without_a_bitmap_allocate_none_and_mismatched_units_are_rejected(
         (ChunkType::IcebergTableShared, 0),
         (ChunkType::DatasetShared, 0),
         (ChunkType::S3Shared, 16 * 1024),
+        (ChunkType::BtreePage, 32 * 1024),
+        (ChunkType::PageIndex, 32 * 1024),
         (ChunkType::S3Dedicated, BITMAP_UNIT_BYTES),
         (ChunkType::IcebergTableDedicated, BITMAP_UNIT_BYTES),
         (ChunkType::DatasetDedicated, BITMAP_UNIT_BYTES),

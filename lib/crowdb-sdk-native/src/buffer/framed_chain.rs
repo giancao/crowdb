@@ -40,17 +40,24 @@ impl FramedWriteBuffer for FramedChain {
         Ok(())
     }
 
-    fn finalize_frame(
+    fn finalize_frame_with_padding(
         &mut self,
         mut index: usize,
         magic: FrameType,
         chunk_id: ChunkId,
         write_time_debug_ms: u64,
+        padding_length: u16,
     ) -> Result<Range<usize>, FrameError> {
         let mut offset = 0;
         for owner in &mut self.0 {
             if index < owner.frame_count() {
-                let range = owner.finalize_frame(index, magic, chunk_id, write_time_debug_ms)?;
+                let range = owner.finalize_frame_with_padding(
+                    index,
+                    magic,
+                    chunk_id,
+                    write_time_debug_ms,
+                    padding_length,
+                )?;
                 return Ok(offset + range.start..offset + range.end);
             }
             index -= owner.frame_count();

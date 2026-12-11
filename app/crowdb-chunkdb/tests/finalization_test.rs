@@ -239,25 +239,18 @@ async fn finalizer_recovers_padded_shared_objects_written_after_the_persisted_cu
         .await
         .unwrap();
     let id = chunk.id.unwrap();
-    // Object one fits in one unit; object two needs two. Each is zero-padded to 4 KiB.
-    let mut image = Vec::new();
-    for (payload, fill) in [(1000, 0x31_u8), (5000, 0x32)] {
-        let frame = crowdb_protocol::frame::encode_frame(
-            crowdb_protocol::frame::FrameType::S3Shared,
-            id,
-            &vec![fill; payload],
-            1,
-        )
-        .unwrap();
-        image.extend_from_slice(&frame);
-        image.resize(image.len().next_multiple_of(4096), 0);
-    }
+    // Different residue in each mirror's padding must not hide the second object.
+    let mut image = padded_shared_objects(id, &[(1000, 0x31), (5000, 0x32)]);
     assert_eq!(image.len(), 3 * 4096);
     let strip = &chunk.strips[0];
     let Some(crowdb_protocol::chunkdb::rpc::Strip::MirrorStrip(mirrors)) = &strip.strip else {
         panic!("expected mirrors");
     };
-    for segment in &mirrors.segments {
+    for (index, segment) in mirrors.segments.iter().enumerate() {
+        let encoded = crowdb_protocol::frame::FrameLayout::Ordinary
+            .physical_length(1000)
+            .unwrap();
+        image[usize::try_from(encoded).unwrap()..4096].fill(u8::try_from(index + 1).unwrap());
         io.write_segment(
             segment,
             u64::from(strip.unit_kb) * 1024,
@@ -297,15 +290,11 @@ async fn finalizer_recovers_padded_shared_objects_written_after_the_persisted_cu
 fn padded_shared_objects(id: crowdb_protocol::common::ChunkId, objects: &[(usize, u8)]) -> Vec<u8> {
     let mut image = Vec::new();
     for (payload, fill) in objects {
-        let frame = crowdb_protocol::frame::encode_frame(
-            crowdb_protocol::frame::FrameType::S3Shared,
-            id,
-            &vec![*fill; *payload],
-            1,
-        )
-        .unwrap();
-        image.extend_from_slice(&frame);
-        image.resize(image.len().next_multiple_of(4096), 0);
+        use crowdb_protocol::frame::{encode_stored_frame, FrameExtension, FrameHeader, FrameType};
+        let mut header = FrameHeader::plain(FrameType::S3Shared, FrameExtension::None, *payload).unwrap();
+        let encoded = header.encoded_length();
+        header.padding_length = u16::try_from(encoded.next_multiple_of(4096) - encoded).unwrap();
+        image.extend(encode_stored_frame(header, id, &[], &vec![*fill; *payload], 1).unwrap());
     }
     image
 }

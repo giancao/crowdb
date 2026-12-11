@@ -49,6 +49,10 @@ fn map_error_with_policy(
         LifecycleError::ChunkNotFound => (FBChunkdbRetCode::NotFound, e.to_string(), 0, 0),
         LifecycleError::ChunkAlreadyExists => (FBChunkdbRetCode::AlreadyExists, e.to_string(), 0, 0),
         LifecycleError::StateConflict => (FBChunkdbRetCode::Aborted, e.to_string(), 0, 0),
+        LifecycleError::Allocation(
+            crate::allocator::AllocError::NoSpace(_)
+            | crate::allocator::AllocError::Placement(crate::selector::PlacementError::InsufficientCapacity),
+        ) => (FBChunkdbRetCode::NoSpace, e.to_string(), 0, 0),
         LifecycleError::Allocation(_) | LifecycleError::Commit(_) | LifecycleError::Cleanup(_) => {
             (FBChunkdbRetCode::Internal, e.to_string(), 0, 0)
         }

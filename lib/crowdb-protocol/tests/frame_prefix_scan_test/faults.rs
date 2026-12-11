@@ -102,14 +102,11 @@ fn grouped_checkpoints_must_be_covered_exact_append_boundaries() {
         Test::feed(&mut scanner, &bytes, 1024, 16),
         Err(FrameScanError::CheckpointBoundary { .. })
     ));
-    let mut bytes = Test::group(0, 1);
-    bytes.resize(100, 0);
-    config.physical_limit = bytes.len() as u64;
-    let mut scanner = FramePrefixScanner::new(config).unwrap();
-    assert!(matches!(
-        Test::feed(&mut scanner, &bytes, 1024, 16),
-        Err(FrameScanError::RequiredPrefix { .. })
-    ));
+    for tail_byte in [0, 0xff, 0x5a] {
+        let mut bytes = first.clone();
+        bytes.resize(100, tail_byte);
+        assert_not_of_chunk(Test::config(bytes.len()), &bytes, first.len(), 1, 16);
+    }
 }
 
 #[test]

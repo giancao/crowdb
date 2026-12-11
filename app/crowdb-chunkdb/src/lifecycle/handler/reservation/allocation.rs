@@ -76,7 +76,8 @@ impl LifecycleHandler {
     ) -> Result<ReservationMutation, LifecycleError> {
         let capacity_kb = spec
             .strip_size
-            .saturating_mul(self.topology.snapshot().unit_size_bytes() / 1024);
+            .checked_mul(self.topology.snapshot().unit_size_bytes() / 1024)
+            .ok_or_else(|| LifecycleError::InvalidRequest("reservation capacity overflows".into()))?;
         self.validate_strip_layout(
             super::super::ProtoStripType::Mirror,
             spec.conversion_data_num,

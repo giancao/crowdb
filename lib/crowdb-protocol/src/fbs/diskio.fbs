@@ -21,6 +21,12 @@ enum FBDiskIoRetCode : int16 {
 
 // Write request: disk_id + zone addressing + size. The data payload
 // follows the control message as raw bytes (data_size in the RPC header).
+// Exclusive padding inside one physical write, relative to its zone_offset.
+struct FBWritePadding {
+    offset:uint32;
+    length:uint32;
+}
+
 table FBDiskWriteRequest {
     id:uint64;
     rpc_create_nano:uint64;
@@ -32,6 +38,8 @@ table FBDiskWriteRequest {
     write_create_time_ms:uint64;
     // Success requires ordered write and flush when true.
     sync:bool;
+    // Sorted physical holes. The data payload concatenates the remaining bytes.
+    padding:[FBWritePadding];
 }
 
 table FBDiskWriteResponse {

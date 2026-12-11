@@ -75,9 +75,21 @@ struct FlushRuntime::State
         Operation                      operation;
     };
 
+    // One writer per cache line. Observers aggregate relaxed samples on demand.
+    struct alignas(64) WorkerStats
+    {
+        std::atomic<uint64_t> started, completed, queue_ns, execute_ns;
+
+        static void add(std::atomic<uint64_t> &counter, uint64_t delta) noexcept
+        {
+            counter.store(counter.load(std::memory_order_relaxed) + delta, std::memory_order_relaxed);
+        }
+    };
+
     State(size_t workers, size_t target, const std::shared_ptr<AllocationBudget> &budget)
         : pool_storage(budget),
           schedulers(MetadataAllocator<exec::static_thread_pool::scheduler>(budget)),
+          worker_stats(workers, MetadataAllocator<WorkerStats>(budget)),
           worker_count(workers),
           queue_target(target),
           lifecycle(std::allocate_shared<Activity>(MetadataAllocator<Activity>(budget))),
@@ -94,13 +106,14 @@ struct FlushRuntime::State
 
     [[nodiscard]] const exec::static_thread_pool::scheduler &scheduler() noexcept
     {
-        return schedulers[next_worker.fetch_add(1, std::memory_order_relaxed) % schedulers.size()];
+        // Every admitted job constructs one noexcept operation and starts it once.
+        const auto ordinal = submitted.fetch_add(1, std::memory_order_relaxed);
+        return schedulers[ordinal % schedulers.size()];
     }
 
-    static void release_job(Job *job) noexcept
+    static void release_job(Job *job, const Lane &lane, bool embedded) noexcept
     {
-        const bool             embedded = job->progress != nullptr;
-        MetadataAllocator<Job> allocator(embedded ? nullptr : job->lane->allocations_);
+        MetadataAllocator<Job> allocator(embedded ? nullptr : lane.allocations_);
         std::destroy_at(job);
         if (!embedded) {
             allocator.deallocate(job, 1);
@@ -110,8 +123,6 @@ struct FlushRuntime::State
     void submit(Job &job) noexcept
     {
         job.lane->queued_.fetch_add(1, std::memory_order_relaxed);
-        queued.fetch_add(1, std::memory_order_relaxed);
-        submitted.fetch_add(1, std::memory_order_relaxed);
         stdexec::start(job.operation);
     }
 
@@ -131,18 +142,13 @@ struct FlushRuntime::State
 
     PoolStorage pool_storage;
     std::vector<exec::static_thread_pool::scheduler, MetadataAllocator<exec::static_thread_pool::scheduler>> schedulers;
-    const size_t              worker_count;
-    const size_t              queue_target;
-    std::atomic<size_t>       next_worker{0};
-    std::shared_ptr<Activity> lifecycle;
-    std::atomic<size_t>       queued{0};
-    std::atomic<uint64_t>     inflight{0};
-    std::atomic<uint64_t>     submitted{0};
-    std::atomic<uint64_t>     completed{0};
-    std::atomic<uint64_t>     rejected{0};
-    std::atomic<uint64_t>     queue_ns{0};
-    std::atomic<uint64_t>     execute_ns{0};
-    exec::static_thread_pool  pool;
+    std::vector<WorkerStats, MetadataAllocator<WorkerStats>> worker_stats;
+    const size_t                                             worker_count;
+    const size_t                                             queue_target;
+    std::atomic<uint64_t>                                    submitted{0};
+    std::shared_ptr<Activity>                                lifecycle;
+    std::atomic<uint64_t>                                    rejected{0};
+    exec::static_thread_pool                                 pool;
 };
 
 struct FlushRuntime::ProgressState : std::enable_shared_from_this<ProgressState>

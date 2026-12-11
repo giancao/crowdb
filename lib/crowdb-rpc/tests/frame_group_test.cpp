@@ -37,7 +37,7 @@ FrameType vector_type(const std::string &name)
     if (name == "s3-dedicated") {
         return FrameType::S3Dedicated;
     }
-    if (name == "s3-shared") {
+    if (name == "s3-shared" || name == "s3-shared-padded") {
         return FrameType::S3Shared;
     }
     if (name == "iceberg-dedicated") {
@@ -94,6 +94,24 @@ TEST(FrameGroupTest, ReadsSharedVectorsAndEmitsTheSameBytes)
             EXPECT_EQ(parsed.header.extension.kind,
                       name == "first" ? FrameExtensionKind::First : FrameExtensionKind::Continuation);
         }
+        else if (name == "s3-shared-padded") {
+            auto header           = plain_frame_header(type, {}, payload.size());
+            header.padding_length = 1;
+            ASSERT_EQ(encode_stored_frame(header, id, {}, payload, 42, &encoded), FrameError::Ok);
+            ASSERT_EQ(parsed.header.padding_length, 1);
+            auto image   = bytes;
+            image.back() = 0xca;
+            image.insert(image.end(), bytes.begin(), bytes.end());
+            EXPECT_EQ(validate_frame_sequence(image), FrameError::Ok);
+            const auto content = std::span(bytes).first(bytes.size() - 1);
+            EXPECT_EQ(parse_frame_content(content, id, nullptr), FrameError::Ok);
+            std::vector<uint8_t> decoded;
+            EXPECT_EQ(parse_frames(content, id, type, payload.size(), &decoded), FrameError::Ok);
+            EXPECT_TRUE(std::ranges::equal(decoded, payload));
+            EXPECT_NE(parse_frame(content, id, nullptr), FrameError::Ok);
+            image[7] = 2;
+            EXPECT_EQ(parse_frame(image, id, nullptr), FrameError::ChecksumMismatch);
+        }
         else if (name == "clear") {
             const std::array<uint8_t, 2> clear{9, 8};
             auto                         header = plain_frame_header(type, {}, 5);
@@ -107,7 +125,7 @@ TEST(FrameGroupTest, ReadsSharedVectorsAndEmitsTheSameBytes)
         EXPECT_EQ(encoded, bytes) << name;
         ++count;
     }
-    EXPECT_EQ(count, 13);
+    EXPECT_EQ(count, 14);
 }
 
 TEST(FrameGroupTest, OrdinaryFramesAreBoundedAndCanonical)

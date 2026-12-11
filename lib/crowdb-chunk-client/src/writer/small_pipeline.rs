@@ -43,7 +43,7 @@ pub(crate) async fn spawn(runtime: Arc<SmallPoolRuntime>, _id: u64) -> Result<Ma
         Arc::clone(&runtime.conversion_active),
         runtime.policy.route_buffer_capacity(),
     ));
-    let owned = OwnedChunk::allocate(&runtime, Arc::clone(&route.conversion_active), true).await?;
+    let owned = OwnedChunk::allocate(&runtime, runtime.initial_unit, true).await?;
     let retire = Arc::new(AtomicBool::new(false));
     let wake = Arc::new(Notify::new());
     let worker = PipelineWorker {
@@ -52,9 +52,8 @@ pub(crate) async fn spawn(runtime: Arc<SmallPoolRuntime>, _id: u64) -> Result<Ma
         receiver,
         retire: Arc::clone(&retire),
         wake: Arc::clone(&wake),
-        chunk: owned,
-        replacement: None,
-        ready_replacement: None,
+        active: ChunkLane::new(owned),
+        other: None,
         carry: None,
     };
     let join = tokio::spawn(worker.run());
@@ -83,10 +82,25 @@ struct PipelineWorker {
     receiver: mpsc::Receiver<PendingObject>,
     retire: Arc<AtomicBool>,
     wake: Arc<Notify>,
+    active: ChunkLane,
+    other: Option<ChunkLane>,
+    carry: Option<PendingObject>,
+}
+
+struct ChunkLane {
     chunk: OwnedChunk,
     replacement: Option<tokio::task::JoinHandle<Result<OwnedChunk>>>,
     ready_replacement: Option<OwnedChunk>,
-    carry: Option<PendingObject>,
+}
+
+impl ChunkLane {
+    fn new(chunk: OwnedChunk) -> Self {
+        Self {
+            chunk,
+            replacement: None,
+            ready_replacement: None,
+        }
+    }
 }
 
 fn fail_one(object: PendingObject, message: &str, metrics: &SmallWriteMetrics) {
@@ -394,7 +408,7 @@ struct OwnedChunk {
     lease: liveness::WriterLease,
     mirror_flow: MirrorStripFlow,
     shadow: Option<BytesMut>,
-    retained_views: Vec<Bytes>,
+    retained_views: Vec<crowdb_diskio_client::DiskWriteView>,
     metrics: Arc<SmallWriteMetrics>,
     budget: Arc<tokio::sync::Semaphore>,
     conversion_active: Arc<AtomicBool>,
@@ -428,7 +442,7 @@ impl Drop for OwnedChunk {
 impl OwnedChunk {
     async fn allocate(
         runtime: &SmallPoolRuntime,
-        conversion_active: Arc<AtomicBool>,
+        bitmap_unit_bytes: u32,
         prepare_layout: bool,
     ) -> Result<Self> {
         let writer_epoch = next_writer_epoch();
@@ -449,12 +463,17 @@ impl OwnedChunk {
                 writer_epoch,
                 writer_lease_ms: lease_ms,
                 owner_key: Vec::new(),
-                bitmap_unit_bytes: runtime.policy.chunk_type.bitmap_unit_bytes(),
+                bitmap_unit_bytes,
             })
             .await?;
         let chunk = response
             .chunk
             .ok_or_else(|| IoError::AllocationFailed("shared chunk allocation returned no chunk".into()))?;
+        if chunk.bitmap_unit_bytes != bitmap_unit_bytes {
+            return Err(IoError::AllocationFailed(
+                "shared allocation returned a different bitmap unit".into(),
+            ));
+        }
         let lease =
             liveness::WriterLease::from_reply(sent, response.writer_lease_remaining_ms.min(lease_ms))?;
         let mirror_flow = MirrorStripFlow::new(
@@ -479,7 +498,7 @@ impl OwnedChunk {
             retained_views: Vec::new(),
             metrics: Arc::clone(&runtime.metrics),
             budget: Arc::clone(&runtime.conversion_budget),
-            conversion_active,
+            conversion_active: Arc::clone(&runtime.conversion_active),
             conversion_group: None,
             pending_conversion_update: None,
             pending_conversion: None,
@@ -701,7 +720,7 @@ impl OwnedChunk {
             ) {
             let prior = first.unwrap_err();
             match self.finish().await {
-                Ok(()) => match Self::allocate(runtime, Arc::clone(&self.conversion_active), true).await {
+                Ok(()) => match Self::allocate(runtime, self.unit_bytes(), true).await {
                     Ok(next) => {
                         *self = next;
                         self.try_write_batch(&mut batch, metrics).await.map_err(|error| {
@@ -758,7 +777,7 @@ impl OwnedChunk {
         if !self.retained_views.is_empty() {
             let mut image = BytesMut::with_capacity(strip_bytes);
             for view in self.retained_views.drain(..) {
-                image.extend_from_slice(&view);
+                image.extend_from_slice(&view.into_bytes());
             }
             self.metrics
                 .shadow_bytes

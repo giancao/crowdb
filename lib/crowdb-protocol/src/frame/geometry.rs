@@ -18,7 +18,7 @@ pub struct ChunkLocation {
 }
 
 impl ChunkLocation {
-    /// Return the total bytes occupied by this location's ordinary frames.
+    /// Return the encoded length through the last footer, excluding allocation padding.
     ///
     /// # Errors
     ///

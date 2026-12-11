@@ -44,26 +44,28 @@ async fn native_owner_rejects_wrong_purposes_before_touching_reserved_regions() 
             .is_err());
     }
     owner.prepare_frames(FrameType::S3Shared, 42).unwrap();
+    let chunk = ChunkId {
+        high: (6 << 56) + 7,
+        low: 11,
+    };
+    let padding = 4096 - (FRAME_HEADER_BYTES + 3 + FRAME_FOOTER_BYTES);
+    let padding = u16::try_from(padding).unwrap();
     let range = owner
-        .finalize_frame(
-            0,
-            FrameType::S3Shared,
-            ChunkId {
-                high: (6 << 56) + 7,
-                low: 11,
-            },
-            42,
-        )
+        .finalize_frame_with_padding(0, FrameType::S3Shared, chunk, 42, padding)
         .unwrap();
-    let bytes = owner.views(range).unwrap().concat();
-    let frame = parse_frame(
-        &bytes,
-        ChunkId {
-            high: (6 << 56) + 7,
-            low: 11,
-        },
-    )
-    .unwrap();
+    assert_eq!(
+        owner
+            .finalize_frame_with_padding(0, FrameType::S3Shared, chunk, 42, padding)
+            .unwrap(),
+        range
+    );
+    assert!(owner.finalize_frame(0, FrameType::S3Shared, chunk, 42).is_err());
+    let mut bytes = owner.views(range).unwrap().concat();
+    assert_eq!(bytes.len(), 4096 - usize::from(padding));
+    bytes.resize(4096, 0xa5);
+    let frame = parse_frame(&bytes, chunk).unwrap();
+    assert_eq!(frame.physical_length, 4096);
+    assert_eq!(frame.header.padding_length, padding);
     assert_eq!(frame.payload, b"abc");
 }
 

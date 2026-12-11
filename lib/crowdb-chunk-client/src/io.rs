@@ -15,7 +15,9 @@ use crowdb_protocol::common::ChunkId;
 use crowdb_protocol::frame::{FrameError, FrameType};
 
 /// One owner-backed logical payload whose physical frame regions can be
-/// finalized in place and sliced into immutable write views.
+/// finalized in place and sliced into immutable write views. For a shared object,
+/// every slot except the last holds [`crowdb_protocol::frame::MAX_FRAME_PAYLOAD_BYTES`]
+/// bytes of payload.
 pub trait FramedWriteBuffer: Send {
     /// Total logical payload bytes across every frame slot.
     fn logical_len(&self) -> u64;
@@ -39,6 +41,17 @@ pub trait FramedWriteBuffer: Send {
         magic: FrameType,
         chunk_id: ChunkId,
         write_time_debug_ms: u64,
+    ) -> std::result::Result<Range<usize>, FrameError> {
+        self.finalize_frame_with_padding(index, magic, chunk_id, write_time_debug_ms, 0)
+    }
+    /// Finalize a slot with its trailing allocation padding. The returned range ends at the footer.
+    fn finalize_frame_with_padding(
+        &mut self,
+        index: usize,
+        magic: FrameType,
+        chunk_id: ChunkId,
+        write_time_debug_ms: u64,
+        padding_length: u16,
     ) -> std::result::Result<Range<usize>, FrameError>;
     /// Map a finalized physical range to immutable zero-copy owner views.
     fn views(&self, range: Range<usize>) -> std::result::Result<Vec<Bytes>, FrameError>;

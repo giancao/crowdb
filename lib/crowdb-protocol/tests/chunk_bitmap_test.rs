@@ -30,6 +30,7 @@ fn only_shared_and_tree_types_select_a_bitmap_unit() {
         assert_eq!(kind.bitmap_unit_bytes(), 0);
     }
     assert!(is_supported_unit(4096));
+    assert!(is_supported_unit(32768));
     for unit in [0, 1024, 8192, 16384] {
         assert!(!is_supported_unit(unit));
     }

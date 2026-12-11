@@ -24,9 +24,6 @@ async fn fresh_colocated_mirrors_require_disjoint_allocations_before_initializat
             offset == 256,
             "replica unit offset {offset}: {result:?}"
         );
-        assert_eq!(
-            disks.fsyncs.load(Ordering::Relaxed),
-            if offset == 256 { 2 } else { 0 }
-        );
+        assert_eq!(disks.fsyncs.load(Ordering::Relaxed), 0);
     }
 }

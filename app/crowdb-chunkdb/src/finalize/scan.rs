@@ -6,9 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crowdb_chunk_client::{
-    select_frame_prefix, FrameReplicaSelection, FrameWindowReader, MAX_FRAME_OBSERVATION_REPLICAS,
-};
+use crowdb_chunk_client::{select_frame_prefix, FrameWindowReader, MAX_FRAME_OBSERVATION_REPLICAS};
 use crowdb_protocol::chunk_stream::chunk_owner_key_matches_type;
 use crowdb_protocol::chunkdb::rpc::{Chunk, ChunkType, Strip};
 use crowdb_protocol::diskdb::rpc::Segment;
@@ -17,6 +15,7 @@ use tokio::time::Instant;
 
 use crate::conversion::io::ConversionDiskIo;
 
+mod damage;
 mod drain;
 mod read;
 use read::FinalizerWindowReader;
@@ -30,7 +29,7 @@ pub(super) async fn complete_boundary(
     if chunk_id.high >> 56 != purpose as u64 || !chunk_owner_key_matches_type(purpose, &chunk.owner_key) {
         return Err("finalizer chunk identity or owner does not match purpose".into());
     }
-    if chunk.bitmap_unit_bytes != purpose.bitmap_unit_bytes() {
+    if !purpose.supports_bitmap_unit(chunk.bitmap_unit_bytes) {
         return Err("finalizer chunk bitmap geometry does not match its type".into());
     }
     let grouped = [ChunkType::Stream as i32, ChunkType::Wal as i32].contains(&chunk.chunk_type);
@@ -81,74 +80,8 @@ pub(super) async fn complete_boundary(
             )
         })?;
     let end = selected.observation().summary().physical_end;
-    let corrupt = damaged_segments(&chunk, &readers, &selected, window, deadline).await;
+    let corrupt = damage::damaged_segments(&chunk, &readers, &selected, config, window, deadline).await?;
     Ok((end, corrupt))
-}
-
-async fn damaged_segments(
-    chunk: &Chunk,
-    readers: &[Arc<dyn FrameWindowReader>],
-    selected: &FrameReplicaSelection,
-    window: u32,
-    deadline: Instant,
-) -> Vec<Segment> {
-    let end = selected.observation().summary().physical_end;
-    let mut corrupt = Vec::new();
-    for (replica, reader) in readers.iter().enumerate() {
-        // Successful observations already agreed through their common prefix.
-        // A read error alone cannot identify corrupt bytes on any particular disk.
-        let Some(start) = selected
-            .valid_ends()
-            .iter()
-            .find_map(|(index, end)| (*index == replica).then_some(*end))
-            .or_else(|| selected.invalid_prefixes().contains(&replica).then_some(0))
-        else {
-            continue;
-        };
-        if start >= end {
-            continue;
-        }
-        for strip in &chunk.strips {
-            let Some(Strip::MirrorStrip(mirror)) = &strip.strip else {
-                continue;
-            };
-            let Some(segment) = mirror.segments.get(replica) else {
-                continue;
-            };
-            if strip.unavailable_segments.contains(segment) {
-                continue;
-            }
-            let offset = u64::from(strip.chunk_offset) * 1024;
-            let mut pos = offset.max(start);
-            let limit = end.min(offset + u64::from(strip.capacity) * 1024);
-            while pos < limit {
-                let mut stop = limit.min(pos + u64::from(window));
-                if let Some(hole) = reader.retired_range(pos, stop) {
-                    if hole.start == pos {
-                        pos = hole.end;
-                        continue;
-                    }
-                    stop = hole.start;
-                }
-                let count = u32::try_from(stop - pos).expect("bounded window");
-                let reads = async {
-                    tokio::join!(
-                        readers[selected.selected_index()].read_window(pos, count),
-                        reader.read_window(pos, count)
-                    )
-                };
-                let Ok((Ok(good), Ok(other))) = tokio::time::timeout_at(deadline, reads).await else {
-                    break;
-                };
-                if good != other {
-                    corrupt.push(*segment);
-                    break;
-                }
-                pos += u64::from(count);
-            }
-        }
-    }
-    corrupt
 }
 
 fn layout_bounds(chunk: &Chunk) -> Result<(u64, usize), String> {

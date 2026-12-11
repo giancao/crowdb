@@ -6,6 +6,7 @@
 #include "crowdb-common/crc32c.h"
 #include "crowdb-common/log.h"
 
+#include <algorithm>
 #include <cassert>
 #include <exec/sequence.hpp>
 
@@ -108,7 +109,6 @@ Status ChunkFixedPackStore::AsyncWrite::prepare(ChunkStageId operation, ChunkId 
     }
     inputs.assign(supplied.begin(), supplied.end());
     framed = reserved_shared<ChunkPackWindow>(budget, budget);
-    // Zero filled: what follows a member up to its unit boundary is padding.
     framed->bytes.resize(bytes);
     auto &reservation      = prepared_record(reserved);
     reservation.tree_id    = writer.tree_;
@@ -135,6 +135,8 @@ Status ChunkFixedPackStore::AsyncWrite::prepare(ChunkStageId operation, ChunkId 
         if (!status.ok()) {
             return status;
         }
+        const auto allocated = chunk_allocated_length(item.input.size(), purpose);
+        std::ranges::fill(std::span(framed->bytes).subspan(offset + length, allocated - length), uint8_t{0});
         // Each member carries the id of the chunk it is written into. That
         // id is outside the frame's CRC, so it is filled in here, where the
         // chunk is known.
@@ -142,7 +144,7 @@ Status ChunkFixedPackStore::AsyncWrite::prepare(ChunkStageId operation, ChunkId 
             {.offset   = base + offset,
              .length   = static_cast<uint32_t>(item.input.size()),
              .checksum = fixed_pack_checksum(purpose, item.input, std::span(framed->bytes).subspan(offset, length))});
-        offset += chunk_allocated_length(item.input.size(), purpose);
+        offset += allocated;
     }
     final_record     = writing;
     auto &reloadable = prepared_record(final_record);

@@ -196,3 +196,56 @@ async fn failed_flush_or_write_never_produces_success_or_a_fallback_request() {
         assert_eq!(peer.counts.fsyncs.load(Ordering::Relaxed), 0);
     }
 }
+
+#[tokio::test]
+async fn compact_writes_bound_padding_descriptors_and_synchronize_the_last_extent() {
+    use crowdb_diskio_client::DiskWriteView::{Data, Padding};
+    let peer = TestDiskioPeer::start(true, false, FBDiskIoRetCode::Success).await;
+    let mut data = Vec::new();
+    for _ in 0..70 {
+        data.push(Data(Bytes::from_static(&[7; 2048])));
+        data.push(Padding(2048));
+    }
+    peer.client()
+        .write_extents(target(), 0, data, Durability::Fsync, options())
+        .await
+        .unwrap();
+    assert_eq!(peer.counts.bytes.load(Ordering::Relaxed), 70 * 2048);
+    assert_eq!(peer.counts.physical_bytes.load(Ordering::Relaxed), 70 * 4096);
+    assert_eq!(peer.counts.writes.load(Ordering::Relaxed), 2);
+    assert_eq!(peer.counts.sync_requests.load(Ordering::Relaxed), 1);
+    assert_eq!(peer.counts.requests.lock().unwrap()[1].0, 64 * 4096);
+}
+
+#[tokio::test]
+async fn coarse_bitmap_padding_uses_the_mirror_base_across_rpc_boundaries() {
+    use crowdb_diskio_client::DiskWriteView::{Data, Padding};
+    let peer = TestDiskioPeer::recording().await;
+    let target = SegmentTarget::new(DiskId::new(1, 2), 0, 1, 512, 4096).unwrap();
+    let extents = (0..33)
+        .flat_map(|_| [Data(Bytes::from_static(&[7; 8192])), Padding(24576)])
+        .collect();
+    peer.client()
+        .write_extents(target, 0, extents, Durability::Fsync, options())
+        .await
+        .unwrap();
+    assert_eq!(peer.counts.bytes.load(Ordering::Relaxed), 33 * 8192);
+    assert_eq!(peer.counts.physical_bytes.load(Ordering::Relaxed), 33 * 32768);
+    assert_eq!(peer.counts.writes.load(Ordering::Relaxed), 2);
+    assert_eq!(peer.counts.sync_requests.load(Ordering::Relaxed), 1);
+    assert_eq!(peer.counts.requests.lock().unwrap()[1].0, 4096 + (1 << 20));
+}
+
+#[tokio::test]
+async fn rejects_invalid_padding_before_sending_a_prefix() {
+    use crowdb_diskio_client::DiskWriteView::{Data, Padding};
+    let peer = TestDiskioPeer::recording().await;
+    let data = vec![Data(Bytes::from(vec![7; 1 << 20])), Padding(8192)];
+    assert!(matches!(
+        peer.client()
+            .write_extents(target(), 0, data, Durability::Fsync, options())
+            .await,
+        Err(DiskioError::InvalidInput(_))
+    ));
+    assert_eq!(peer.counts.writes.load(Ordering::Relaxed), 0);
+}

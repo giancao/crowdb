@@ -293,7 +293,7 @@ class DebugPageStore : public PageStore
 
     Status write_typed_at(PagePurpose purpose, uint64_t off, const uint8_t *buf, size_t len) override
     {
-        ++writes_;
+        writes_.fetch_add(1, std::memory_order_relaxed);
         return inner_->write_typed_at(purpose, off, buf, len);
     }
 
@@ -319,12 +319,12 @@ class DebugPageStore : public PageStore
 
     [[nodiscard]] uint64_t writes() const
     {
-        return writes_;
+        return writes_.load(std::memory_order_relaxed);
     }
 
   private:
-    PageStore *inner_;
-    uint64_t   writes_ = 0;
+    PageStore            *inner_;
+    std::atomic<uint64_t> writes_{0};
 };
 
 // Fault-injection wrapper (plan-tree #14e) for crash-recovery tests: lets a

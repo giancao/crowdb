@@ -18,11 +18,11 @@ async fn local_layout_allocates_one_or_two_distinct_physical_mirror_copies() {
     )
     .with_deployment_mode(DeploymentMode::Local)
     .with_placement_policy(crowdb_chunkdb::selector::FailureDomainPriority::RackFirst, true);
-    for copies in [1, 2] {
+    for (copies, units) in [(1, 1), (1, 4), (2, 12)] {
         let chunk = handler
             .allocate_chunk(
                 None,
-                1024,
+                1024 * units,
                 1,
                 StripType::Mirror,
                 0,
@@ -37,6 +37,8 @@ async fn local_layout_allocates_one_or_two_distinct_physical_mirror_copies() {
         let Some(Strip::MirrorStrip(mirror)) = &chunk.strips[0].strip else {
             panic!("local layout must use mirror strips");
         };
+        assert_eq!(chunk.strips[0].capacity, 1024 * units);
+        assert!(mirror.segments.iter().all(|segment| segment.unit_count == units));
         assert_eq!(mirror.segments.len(), copies as usize);
         let positions: HashSet<_> = mirror
             .segments
@@ -51,5 +53,13 @@ async fn local_layout_allocates_one_or_two_distinct_physical_mirror_copies() {
             })
             .collect();
         assert_eq!(positions.len(), mirror.segments.len());
+        let id = chunk.id.unwrap();
+        assert!(matches!(
+            handler
+                .append_chunk(&id, chunk.modify_ts, 1, StripType::Mirror, 0, 0, copies, 1 << 22)
+                .await,
+            Err(crowdb_chunkdb::lifecycle::LifecycleError::InvalidRequest(_))
+        ));
+        assert_eq!(handler.query_chunk(&id).await.unwrap(), chunk);
     }
 }

@@ -125,7 +125,7 @@ impl LifecycleHandler {
 fn validated_bitmap_unit(chunk: &Chunk) -> Result<u32, LifecycleError> {
     let unit = chunk.bitmap_unit_bytes;
     if unit == 0
-        || ChunkType::try_from(chunk.chunk_type).map(ChunkType::bitmap_unit_bytes) != Ok(unit)
+        || !ChunkType::try_from(chunk.chunk_type).is_ok_and(|kind| kind.supports_bitmap_unit(unit))
         || chunk.strips.iter().any(|strip| {
             u64::from(strip.chunk_offset) * 1024 % u64::from(unit) != 0
                 || !chunk_bitmap::is_well_formed(&strip.usage_bitmap, strip.capacity, unit)

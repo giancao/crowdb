@@ -37,6 +37,11 @@ struct SystemBufferPool::State final : BufferPool
 
     Buffer *alloc(uint32_t capacity) override
     {
+        return alloc_aligned(capacity, 64);
+    }
+
+    Buffer *alloc_aligned(uint32_t capacity, size_t alignment)
+    {
         uint64_t count = references.load(std::memory_order_relaxed);
         do {
             if ((count & FACADE_REFERENCE) == 0 || (count & ~FACADE_REFERENCE) >= maximum) {
@@ -47,7 +52,7 @@ struct SystemBufferPool::State final : BufferPool
             auto  buffer = std::make_unique<Buffer>();
             auto  ref    = std::make_unique<std::atomic<int32_t>>(1);
             void *memory = nullptr;
-            if (posix_memalign(&memory, 64, capacity) != 0) {
+            if (posix_memalign(&memory, alignment, capacity) != 0) {
                 release_allocation();
                 return nullptr;
             }
@@ -98,6 +103,11 @@ SystemBufferPool::~SystemBufferPool()
 Buffer *SystemBufferPool::alloc(uint32_t capacity)
 {
     return state_->alloc(capacity);
+}
+
+Buffer *SystemBufferPool::alloc_disk_write(uint32_t capacity)
+{
+    return state_->alloc_aligned(capacity, 4096);
 }
 
 void SystemBufferPool::recycle(Buffer *buffer)

@@ -5,14 +5,15 @@
 
 namespace crowdb::tree
 {
-Status FlushOperation::wait()
+Status FlushOperation::wait(FlushResult *out)
 {
-    FlushResult report;
+    FlushResult local;
+    auto       &report = out == nullptr ? local : *out;
     auto        status = wait_report(false, &report);
     if (!status.ok()) {
         return status;
     }
-    return report.handoff_status.ok() ? std::move(report.maintenance_status) : std::move(report.handoff_status);
+    return report.handoff_status.ok() ? report.maintenance_status : report.handoff_status;
 }
 
 Status FlushOperation::wait_capture(FlushResult *out)

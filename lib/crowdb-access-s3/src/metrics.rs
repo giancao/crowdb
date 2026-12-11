@@ -414,6 +414,18 @@ fn append_small_write_metrics(output: &mut String, small: &SmallWriteMetricsSnap
     ] {
         append_metric(output, name, "", value);
     }
+    for (labels, class) in [
+        ("bitmap_unit_bytes=\"4096\"", small.bitmap_4k),
+        ("bitmap_unit_bytes=\"32768\"", small.bitmap_32k),
+    ] {
+        for (name, value) in [
+            ("crowdb_s3_shared_objects_total", class.objects),
+            ("crowdb_s3_shared_encoded_bytes_total", class.encoded_bytes),
+            ("crowdb_s3_shared_padding_bytes_total", class.padding_bytes),
+        ] {
+            append_metric(output, name, labels, value);
+        }
+    }
     append_metric(
         output,
         "crowdb_s3_small_write_active_pipelines",

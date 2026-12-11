@@ -2,10 +2,10 @@
 // Licensed under the Apache License, Version 2.0.
 
 use super::{
-    frame_error, FramePrefixScanner, FrameScanBatch, FrameScanError, FrameScanMode, FrameScanStop,
-    MAX_FRAME_SCAN_EXTENTS, MAX_FRAME_SCAN_INPUT_BYTES,
+    frame_error, FramePrefixScanner, FrameScanBatch, FrameScanError, FrameScanStop, MAX_FRAME_SCAN_EXTENTS,
+    MAX_FRAME_SCAN_INPUT_BYTES,
 };
-use crate::frame::{frame_length_from_prefix, FrameError, FRAME_HEADER_PREFIX_BYTES};
+use crate::frame::{parsing::frame_lengths_from_prefix, FrameError, FRAME_HEADER_PREFIX_BYTES};
 
 impl FramePrefixScanner {
     /// Parses at most a 1 MiB input window and emits at most 1,024 complete
@@ -21,10 +21,26 @@ impl FramePrefixScanner {
         input: &[u8],
         max_extents: usize,
     ) -> Result<FrameScanBatch, FrameScanError> {
+        self.push_with_encoded_ranges(offset, input, max_extents, |_| {})
+    }
+
+    /// Reports the input ranges consumed as encoded frame bytes, including CRC.
+    /// Opaque allocation padding is skipped. Ranges can belong to a partial frame;
+    /// use them as evidence only after confirming the complete prefix.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::push`].
+    pub fn push_with_encoded_ranges(
+        &mut self,
+        offset: u64,
+        input: &[u8],
+        max_extents: usize,
+        mut encoded: impl FnMut(std::ops::Range<usize>),
+    ) -> Result<FrameScanBatch, FrameScanError> {
         if self.stop == FrameScanStop::Failed {
             return Err(FrameScanError::FailedObservation);
         }
-        let result = self.push_input(offset, input, max_extents);
+        let result = self.push_input(offset, input, max_extents, &mut encoded);
         if result.is_err() {
             self.stop = FrameScanStop::Failed;
         }
@@ -36,6 +52,7 @@ impl FramePrefixScanner {
         offset: u64,
         input: &[u8],
         max_extents: usize,
+        encoded_range: &mut impl FnMut(std::ops::Range<usize>),
     ) -> Result<FrameScanBatch, FrameScanError> {
         let input_len = u64::try_from(input.len()).map_err(|_| FrameScanError::InvalidBounds)?;
         if max_extents == 0
@@ -58,35 +75,43 @@ impl FramePrefixScanner {
             && result.extents.len() < max_extents
             && self.stop == FrameScanStop::Running
         {
-            if self.skip_alignment_padding(input, &mut result.consumed)? {
+            if self.skip_alignment_padding(input.len(), &mut result.consumed) {
                 continue;
             }
-            self.copy_scan_input(input, &mut result.consumed, FRAME_HEADER_PREFIX_BYTES);
+            if self.buffer.is_empty() {
+                self.buffer_start = self.input_end;
+            }
+            self.copy_scan_input(
+                input,
+                &mut result.consumed,
+                FRAME_HEADER_PREFIX_BYTES,
+                encoded_range,
+            );
             if self.buffer.len() < FRAME_HEADER_PREFIX_BYTES {
                 break;
             }
-            let frame_start = self.input_end - self.buffer.len() as u64;
-            if self.buffer.iter().all(|byte| *byte == 0) {
-                self.stop = FrameScanStop::Unwritten;
-                self.check_required()?;
-                break;
-            }
-            let length = match frame_length_from_prefix(&self.buffer) {
+            let frame_start = self.buffer_start;
+            let (encoded, physical) = match frame_lengths_from_prefix(&self.buffer) {
                 Ok(length) => length,
                 Err(error) => {
                     self.end_before_foreign_bytes(frame_start, error)?;
                     break;
                 }
             };
-            if frame_start
-                .checked_add(length as u64)
-                .map_or(true, |end| end > self.config.physical_limit)
-            {
+            if physical as u64 > self.config.physical_limit - frame_start {
                 self.end_before_foreign_bytes(frame_start, FrameError::InvalidRegionLength)?;
                 break;
             }
-            self.copy_scan_input(input, &mut result.consumed, length);
-            if self.buffer.len() < length {
+            self.copy_scan_input(input, &mut result.consumed, encoded, encoded_range);
+            if self.buffer.len() < encoded {
+                break;
+            }
+            // Observe the full allocation before publishing it, without copying opaque padding.
+            let end = frame_start + physical as u64;
+            let skipped = (end - self.input_end).min((input.len() - result.consumed) as u64);
+            self.input_end += skipped;
+            result.consumed += usize::try_from(skipped).expect("bounded input window");
+            if self.input_end < end {
                 break;
             }
             let mut bytes = std::mem::take(&mut self.buffer);
@@ -108,32 +133,20 @@ impl FramePrefixScanner {
         Ok(result)
     }
 
-    /// A frame never starts with a zero byte, so a zero byte at an unaligned
-    /// frame boundary is the padding that completes an object's last unit.
-    fn skip_alignment_padding(&mut self, input: &[u8], consumed: &mut usize) -> Result<bool, FrameScanError> {
-        let align = u64::from(self.config.align);
-        if align == 0
-            || self.config.mode != FrameScanMode::Ordinary
-            || !self.buffer.is_empty()
-            || self.input_end % align == 0
-            || input[*consumed] != 0
-        {
-            return Ok(false);
+    /// Tree pack members start at unit boundaries. Their external padding is opaque.
+    fn skip_alignment_padding(&mut self, available: usize, consumed: &mut usize) -> bool {
+        let align = self.external_alignment;
+        if align == 0 || self.frames_parsed == 0 || !self.buffer.is_empty() || self.input_end % align == 0 {
+            return false;
         }
         let to_boundary = align - self.input_end % align;
-        let count =
-            usize::try_from(to_boundary).map_or(usize::MAX, |bytes| bytes.min(input.len() - *consumed));
-        if input[*consumed..*consumed + count].iter().any(|byte| *byte != 0) {
-            // Neither padding nor, starting with a zero byte, a frame.
-            self.end_before_foreign_bytes(self.input_end, FrameError::InvalidRegionLength)?;
-            return Ok(true);
-        }
+        let count = (available - *consumed).min(usize::try_from(to_boundary).unwrap_or(usize::MAX));
         *consumed += count;
         self.input_end += count as u64;
         if self.input_end % align == 0 {
             self.physical_end = self.input_end;
         }
-        Ok(true)
+        true
     }
 
     /// What starts at `offset` is not a frame of this chunk: `source` says
@@ -142,29 +155,26 @@ impl FramePrefixScanner {
     /// required end this is where the chunk's data ends. Before the required
     /// end it means data the chunk confirmed is not on this replica.
     fn end_before_foreign_bytes(&mut self, offset: u64, source: FrameError) -> Result<(), FrameScanError> {
-        let align = u64::from(self.config.align);
-        let mut end = self.physical_end;
-        if align != 0 && self.config.mode == FrameScanMode::Ordinary && end % align != 0 {
-            // The rest of the unit a complete frame ends in belongs to it,
-            // whatever those bytes are.
-            end = (end / align + 1)
-                .saturating_mul(align)
-                .min(self.config.physical_limit);
-        }
-        if end < self.config.required_end {
+        if self.physical_end < self.config.required_end {
             return Err(frame_error(offset, source));
         }
-        self.physical_end = end;
         self.stop = FrameScanStop::NotOfChunk;
         Ok(())
     }
 
-    fn copy_scan_input(&mut self, input: &[u8], consumed: &mut usize, target: usize) {
+    fn copy_scan_input(
+        &mut self,
+        input: &[u8],
+        consumed: &mut usize,
+        target: usize,
+        encoded_range: &mut impl FnMut(std::ops::Range<usize>),
+    ) {
         let count = target
             .saturating_sub(self.buffer.len())
             .min(input.len() - *consumed);
-        self.buffer
-            .extend_from_slice(&input[*consumed..*consumed + count]);
+        let range = *consumed..*consumed + count;
+        self.buffer.extend_from_slice(&input[range.clone()]);
+        encoded_range(range);
         *consumed += count;
         self.input_end += count as u64;
     }

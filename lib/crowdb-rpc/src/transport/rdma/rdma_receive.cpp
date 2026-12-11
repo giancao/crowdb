@@ -69,7 +69,18 @@ bool RdmaTransport::release_completed_receive(WorkRequest *work, const ibv_wc &w
             extract_control_fields(control, view.header.msg_size, frame->request_id, frame->rpc_create_nano,
                                    frame->response_create_nano);
         }
-        frame->data_buf = slot->slice(view.data_offset, view.header.data_size);
+        const auto layout =
+            disk_write_layout(view.header.msg_type, frame->control, view.header.data_size, slot->capacity);
+        if (aggregate.count == 1 && layout.physical) {
+            // The control was copied above. The entire registered slot now
+            // belongs to this disk write until its completion releases the lease.
+            std::memmove(slot->data, slot->data + view.data_offset, view.header.data_size);
+            layout.expand(slot->data);
+            frame->data_buf = slot->slice(0, layout.physical);
+        }
+        else {
+            frame->data_buf = slot->slice(view.data_offset, view.header.data_size);
+        }
         if (connection->is_open())
             connection->on_frame(frame);
         else

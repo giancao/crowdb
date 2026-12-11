@@ -7,6 +7,8 @@
 #include "rdma_direct_frame.h"
 #include "rdma_packed_frame.h"
 
+#include <msg_type_generated.h>
+
 #ifdef CROWDB_RPC_HAVE_RDMA
 #    include <algorithm>
 
@@ -48,7 +50,7 @@ bool RdmaTransport::submit(Connection *connection, OutFrame *frame)
     if (!posting || !connection->is_open())
         return reject();
     const bool stream           = direct && frame->control_size() > RDMA_CONTROL_CAPACITY - HEADER_SIZE;
-    Buffer *original_control = frame->control;
+    Buffer    *original_control = frame->control;
     if (stream) {
         auto *charged = admit_control_frame(*frame, *pools);
         if (charged == nullptr) {
@@ -123,6 +125,13 @@ uint32_t RdmaTransport::flush_connection(Connection *connection, ConnectionPools
                 connection->close();
                 break;
             }
+            const bool disk_write =
+                frame->header.msg_type == proto::FBMsgType_EDiskWriteRequest && frame->control &&
+                disk_write_layout(frame->header.msg_type, {frame->control->payload_data(), frame->control->len},
+                                  bytes - HEADER_SIZE - frame->control->len, pools.peer_receive_slot_capacity)
+                        .physical != 0;
+            if (disk_write && count != 0)
+                break;
             if (bytes > byte_limit - slot->len || !send_window_available(pools, slot->len + bytes) ||
                 !queue.can_prepare(bytes))
                 break;
@@ -141,6 +150,8 @@ uint32_t RdmaTransport::flush_connection(Connection *connection, ConnectionPools
             pools.pending_frame   = nullptr;
             pools.queued_frames.fetch_sub(1, std::memory_order_release);
             ++count;
+            if (disk_write)
+                break;
             if (count < frame_limit)
                 (void)pools.send_queue.drain(&pools.pending_frame, 1);
         }

@@ -9,12 +9,13 @@ use crate::{ReadError, ReadResult};
 use bytes::Bytes;
 use crowdb_protocol::chunkdb::rpc::ChunkState;
 use crowdb_protocol::frame::{
-    parse_frame, FrameType, FRAME_FOOTER_BYTES, FRAME_HEADER_PREFIX_BYTES, MAX_FRAME_BYTES,
+    parse_frame_content, FrameType, FRAME_FOOTER_BYTES, FRAME_HEADER_PREFIX_BYTES, MAX_FRAME_BYTES,
 };
 use std::time::Instant;
 
 impl ChunkReader {
-    /// Read and verify a frame under the ordinary persisted chunk boundary.
+    /// Read and verify a frame under the persisted chunk boundary. The requested
+    /// range must contain the footer and may omit trailing allocation padding.
     /// # Errors
     /// Returns invalid geometry, unavailable IO or failed frame verification.
     pub async fn read_verified_frame(
@@ -98,7 +99,7 @@ impl ChunkReader {
                     }
                     let bytes = extract_physical_range(&physical.ranges, frame_offset..frame_end)?;
                     let started = Instant::now();
-                    let frame = parse_frame(&bytes, chunk_id);
+                    let frame = parse_frame_content(&bytes, chunk_id);
                     let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
                     self.flow_metrics.frame_decode_wait_ns.inc_by(elapsed);
                     self.flow_metrics.frame_parse_wait_ns.inc_by(elapsed);

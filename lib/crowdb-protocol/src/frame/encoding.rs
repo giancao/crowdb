@@ -5,8 +5,8 @@
 
 use super::{
     frame_id_type, frame_length, ChunkId, FrameCodec, FrameError, FrameExtension, FrameHeader, FrameType,
-    FRAME_FLAG_CONTINUATION, FRAME_FLAG_EXTENDED, FRAME_FOOTER_BYTES, FRAME_HEADER_BYTES, FRAME_MAGIC,
-    MAX_FRAME_PAYLOAD_BYTES,
+    FRAME_FLAG_CONTINUATION, FRAME_FLAG_EXTENDED, FRAME_FLAG_PADDED, FRAME_FOOTER_BYTES, FRAME_HEADER_BYTES,
+    FRAME_MAGIC, MAX_FRAME_PAYLOAD_BYTES,
 };
 
 /// Encode one untransformed frame without a clear part or frame extension.
@@ -83,6 +83,7 @@ pub fn encode_frame_parts(
         stored_bytes: u16::try_from(clear.len() + stored.len()).map_err(|_| FrameError::PayloadTooLarge)?,
         clear_bytes: u16::try_from(clear.len()).map_err(|_| FrameError::PayloadTooLarge)?,
         raw_bytes: u16::try_from(body.len()).map_err(|_| FrameError::PayloadTooLarge)?,
+        padding_length: 0,
     };
     encode_stored_frame(header, chunk_id, clear, stored, write_time_debug_ms)
 }
@@ -115,6 +116,7 @@ pub fn encode_stored_frame(
     let mut footer = [0; FRAME_FOOTER_BYTES];
     write_frame_footer(checksum, chunk_id, write_time_debug_ms, &mut footer)?;
     frame.extend_from_slice(&footer);
+    frame.resize(length, 0);
     Ok(frame)
 }
 
@@ -185,6 +187,20 @@ pub fn encode_frame_views(
     payload: Vec<bytes::Bytes>,
     write_time_debug_ms: u64,
 ) -> Result<Vec<bytes::Bytes>, FrameError> {
+    encode_frame_views_with_padding(frame_type, chunk_id, payload, write_time_debug_ms, 0)
+}
+
+/// Encode the header, payload views and footer. The caller supplies the declared trailing
+/// padding separately when submitting the allocation to disk.
+/// # Errors
+/// Rejects invalid frame geometry or identity.
+pub fn encode_frame_views_with_padding(
+    frame_type: FrameType,
+    chunk_id: ChunkId,
+    payload: Vec<bytes::Bytes>,
+    write_time_debug_ms: u64,
+    padding_length: u16,
+) -> Result<Vec<bytes::Bytes>, FrameError> {
     if frame_type == FrameType::Stream {
         return Err(FrameError::InvalidExtension);
     }
@@ -195,7 +211,9 @@ pub fn encode_frame_views(
     if length > MAX_FRAME_PAYLOAD_BYTES {
         return Err(FrameError::PayloadTooLarge);
     }
-    let header = FrameHeader::plain(frame_type, FrameExtension::None, length)?;
+    let mut header = FrameHeader::plain(frame_type, FrameExtension::None, length)?;
+    header.padding_length = padding_length;
+    super::validate_header(&header)?;
     let mut header_region = [0; FRAME_HEADER_BYTES];
     let mut footer_region = [0; FRAME_FOOTER_BYTES];
     write_header_region(&mut header_region, &header);
@@ -208,6 +226,33 @@ pub fn encode_frame_views(
     views.extend(payload);
     views.push(bytes::Bytes::copy_from_slice(&footer_region));
     Ok(views)
+}
+
+/// Add padding to a prepared ordinary Shared frame before its views are published.
+/// The change to the header CRC is shifted past the existing payload without rereading it.
+/// # Errors
+/// Rejects invalid frame regions or an out-of-range disk span.
+pub fn set_prepared_frame_padding(
+    header: &mut [u8],
+    footer: &mut [u8],
+    padding_length: u16,
+) -> Result<(), FrameError> {
+    if header.len() != FRAME_HEADER_BYTES || footer.len() != FRAME_FOOTER_BYTES {
+        return Err(FrameError::InvalidRegionLength);
+    }
+    let mut fields = super::parse_header(header)?;
+    if fields.padding_length == padding_length {
+        return Ok(());
+    }
+    fields.padding_length = padding_length;
+    super::validate_header(&fields)?;
+    let old_header_crc = crc32c_parts([&*header]);
+    write_header_region(header, &fields);
+    let delta = old_header_crc ^ crc32c_parts([&*header]);
+    let crc = u32::from_le_bytes([footer[0], footer[1], footer[2], footer[3]]);
+    let updated = crowdb_common::ec_isal::crc32c_combine(delta, 0, u64::from(fields.stored_bytes)) ^ crc;
+    footer[..4].copy_from_slice(&updated.to_le_bytes());
+    Ok(())
 }
 
 /// Set the destination id after the frame header and CRC are prepared.
@@ -308,9 +353,17 @@ pub(super) fn write_header_region(region: &mut [u8], header: &FrameHeader) {
         FrameExtension::First { .. } => FRAME_FLAG_EXTENDED,
         FrameExtension::Continuation { .. } => FRAME_FLAG_EXTENDED | FRAME_FLAG_CONTINUATION,
     };
+    if header.padding_length != 0 {
+        region[3] |= FRAME_FLAG_PADDED;
+    }
     region[4] = header.codec as u8;
     region[5..7].copy_from_slice(&header.stored_bytes.to_le_bytes());
-    region[7..9].copy_from_slice(&header.clear_bytes.to_le_bytes());
+    let clear_or_padding = if header.padding_length == 0 {
+        header.clear_bytes
+    } else {
+        header.padding_length
+    };
+    region[7..9].copy_from_slice(&clear_or_padding.to_le_bytes());
     region[9..11].copy_from_slice(&header.raw_bytes.to_le_bytes());
     let (value, number) = match header.extension {
         FrameExtension::None => return,

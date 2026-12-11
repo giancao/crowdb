@@ -128,7 +128,7 @@ TEST(SnapshotMetadataFrame, ContentBeyondOneFrameIsCutByRawBytesAcrossEveryWindo
                                        stored.begin() + static_cast<ptrdiff_t>(kMaxFrameBytes + kFrameHeaderBytes)));
             }
             auto padded = stored;
-            padded.resize(stored.size() + 100, 0);
+            padded.resize(stored.size() + 100, 0xa5);
             MetadataFrameReader  reader(bytes, id);
             std::vector<uint8_t> decoded;
             ASSERT_TRUE(read_in_windows(padded, window, &reader, &decoded).ok());

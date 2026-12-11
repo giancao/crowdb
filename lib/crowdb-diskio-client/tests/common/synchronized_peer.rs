@@ -24,6 +24,7 @@ pub struct TestCounts {
     pub sync_requests: AtomicUsize,
     pub fsyncs: AtomicUsize,
     pub bytes: AtomicUsize,
+    pub physical_bytes: AtomicUsize,
     pub requests: Mutex<Vec<(u64, u64)>>,
 }
 
@@ -36,6 +37,15 @@ pub struct TestDiskioPeer {
 
 impl TestDiskioPeer {
     pub async fn start(sync_proof: bool, delayed: bool, code: FBDiskIoRetCode) -> Self {
+        Self::listen(sync_proof, delayed, code, Some(7)).await
+    }
+
+    #[allow(dead_code)] // Also included by tests that exercise only ordinary writes.
+    pub async fn recording() -> Self {
+        Self::listen(true, false, FBDiskIoRetCode::Success, None).await
+    }
+
+    async fn listen(sync_proof: bool, delayed: bool, code: FBDiskIoRetCode, expected: Option<u8>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let counts = Arc::new(TestCounts::default());
@@ -50,7 +60,7 @@ impl TestDiskioPeer {
                         accepted = listener.accept() => {
                             let (stream, _) = accepted.unwrap();
                             connections.spawn(serve(stream, Arc::clone(&counts),
-                                Arc::clone(&gate), sync_proof, delayed, code));
+                                Arc::clone(&gate), sync_proof, delayed, code, expected));
                         }
                         done = connections.join_next(), if !connections.is_empty() => {
                             done.unwrap().unwrap();
@@ -118,6 +128,7 @@ async fn serve(
     sync_proof: bool,
     delayed: bool,
     code: FBDiskIoRetCode,
+    expected: Option<u8>,
 ) {
     loop {
         let mut header = [0; 14];
@@ -149,9 +160,14 @@ async fn serve(
         }
         let (id, sync) = if kind == FBMsgType::EDiskWriteRequest.0 as u16 {
             let request = flatbuffers::root::<FBDiskWriteRequest>(&control).unwrap();
-            assert_eq!(data.len(), request.size() as usize);
-            assert!(data.iter().all(|byte| *byte == 7));
-            assert_eq!(request.ordering_zone_offset(), 0);
+            check_wire_length(request, data.len());
+            if let Some(value) = expected {
+                assert!(data.iter().all(|byte| *byte == value));
+                assert_eq!(request.ordering_zone_offset(), 0);
+            }
+            counts
+                .physical_bytes
+                .fetch_add(request.size() as usize, Ordering::Relaxed);
             counts.bytes.fetch_add(data.len(), Ordering::AcqRel);
             counts
                 .requests
@@ -208,4 +224,20 @@ async fn serve(
             return;
         }
     }
+}
+
+fn check_wire_length(request: FBDiskWriteRequest<'_>, payload_len: usize) {
+    let mut removed = 0;
+    let mut end = 0;
+    if let Some(holes) = request.padding() {
+        assert!(holes.len() <= 64);
+        for hole in holes {
+            assert!(hole.offset() > end && hole.length() > 0);
+            end = hole.offset() + hole.length();
+            assert!(end <= request.size());
+            assert_eq!(end % 4096, 0);
+            removed += hole.length();
+        }
+    }
+    assert_eq!(payload_len, (request.size() - removed) as usize);
 }

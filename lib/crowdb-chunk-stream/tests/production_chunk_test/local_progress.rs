@@ -65,7 +65,7 @@ async fn configured_replica_count_cannot_silently_accept_a_two_copy_layout() {
             "configured {copies} copies: result={result:?}, synchronized copies={}",
             disks.fsyncs.load(Ordering::Relaxed)
         );
-        assert_eq!(disks.fsyncs.load(Ordering::Relaxed), copies as usize);
+        assert_eq!(disks.fsyncs.load(Ordering::Relaxed), 0);
         assert_eq!(store.durable_cursor(active.chunk_id, 9).await.unwrap().offset, 0);
         {
             let mut guard = allocator.chunk.lock().unwrap();
@@ -76,7 +76,7 @@ async fn configured_replica_count_cannot_silently_accept_a_two_copy_layout() {
         store.durable_cursor(active.chunk_id, 9).await.unwrap();
         let mut retry = TestGroupedStrip::default();
         retry.append(&store, name, 9, active.chunk_id, b"record").await;
-        assert_eq!(disks.fsyncs.load(Ordering::Relaxed), 2 * copies as usize);
+        assert_eq!(disks.fsyncs.load(Ordering::Relaxed), copies as usize);
     }
 }
 
@@ -184,7 +184,7 @@ async fn a_grouped_chunk_rejects_removed_magic_after_synchronized_progress() {
             .await,
         Err(crowdb_chunk_stream::StreamError::InvalidRequest(_))
     ));
-    assert_eq!(disks.fsyncs.load(Ordering::Acquire), 4);
+    assert_eq!(disks.fsyncs.load(Ordering::Acquire), 2);
     assert_eq!(store.durable_cursor(active.chunk_id, 9).await.unwrap().offset, 0);
 }
 
@@ -246,5 +246,5 @@ async fn a_cold_adapter_cannot_overwrite_the_previous_owners_uncheckpointed_grou
         Err(crowdb_chunk_stream::StreamError::InvalidRequest(_))
     ));
     assert_eq!(*disks.bytes.lock().unwrap(), retained);
-    assert_eq!(disks.fsyncs.load(Ordering::Acquire), 4);
+    assert_eq!(disks.fsyncs.load(Ordering::Acquire), 2);
 }

@@ -325,5 +325,6 @@ mod replica_repair;
 mod repair_exhaustion;
 
 mod reclamation;
+mod size_classes;
 
 mod interrupted_writer;

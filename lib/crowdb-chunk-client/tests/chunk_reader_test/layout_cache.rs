@@ -14,10 +14,13 @@ fn fixture(
     validity_ms: u64,
     corrupt_second: bool,
 ) -> (ChunkReader, Arc<SequenceAllocator>, Vec<Bytes>) {
-    let frames: Vec<_> = [b"first".as_slice(), b"second".as_slice()]
-        .into_iter()
-        .map(|bytes| Bytes::from(encode_frame(MAGIC, ID, bytes, 1).unwrap()))
-        .collect();
+    use crowdb_protocol::frame::{encode_stored_frame, FrameExtension, FrameHeader};
+    let mut tail = FrameHeader::plain(MAGIC, FrameExtension::None, 6).unwrap();
+    tail.padding_length = 1;
+    let frames = vec![
+        Bytes::from(encode_frame(MAGIC, ID, b"first", 1).unwrap()),
+        Bytes::from(encode_stored_frame(tail, ID, &[], b"second", 1).unwrap()),
+    ];
     let bytes = Bytes::from(frames.concat());
     let replicas = vec![segment(1), segment(2)];
     let current = Chunk {
@@ -79,6 +82,17 @@ async fn read(reader: &ChunkReader, frames: &[Bytes], index: usize) -> Bytes {
         .read_verified_frame(ID, offset, frames[index].len() as u64, MAGIC)
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn location_addressed_verification_can_end_at_the_footer() {
+    let (reader, _, frames) = fixture(None, 1_000, false);
+    let content = frames[1].slice(..frames[1].len() - 1);
+    let read = reader
+        .read_verified_frame(ID, frames[0].len() as u64, content.len() as u64, MAGIC)
+        .await
+        .unwrap();
+    assert_eq!(read, content);
 }
 
 #[tokio::test]

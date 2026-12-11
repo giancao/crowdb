@@ -25,9 +25,9 @@ async fn growth_respects_bounded_initialization_admission() {
         .unwrap();
     assert_eq!(grown.capacity, 8 * 1024 * 1024);
     assert_eq!(window.rejected(), 0);
-    assert_eq!(disks.fsyncs.load(Ordering::Acquire), 16);
+    assert_eq!(disks.fsyncs.load(Ordering::Acquire), 14);
     let media = disks.bytes.lock().unwrap();
-    assert_eq!(media.len(), 16);
+    assert_eq!(media.len(), 14);
     assert!(media
         .values()
         .all(|bytes| bytes.len() == 1024 * 1024 && bytes.iter().all(|byte| *byte == 0)));
@@ -80,7 +80,7 @@ async fn a_small_waiting_append_uses_a_smaller_growth_window() {
         .unwrap();
     assert_eq!(grown.capacity, 2 * 1024 * 1024);
     assert_eq!(grown.acknowledged_cursor, end);
-    assert_eq!(disks.fsyncs.load(Ordering::Acquire), 6);
+    assert_eq!(disks.fsyncs.load(Ordering::Acquire), 4);
     let grown = store
         .grow_mirrored(name, 9, active.chunk_id, end + 3 * 1024 * 1024)
         .await
@@ -88,7 +88,7 @@ async fn a_small_waiting_append_uses_a_smaller_growth_window() {
         .unwrap();
     assert_eq!(grown.capacity, 4 * 1024 * 1024);
     assert_eq!(grown.acknowledged_cursor, end);
-    assert_eq!(disks.fsyncs.load(Ordering::Acquire), 10);
+    assert_eq!(disks.fsyncs.load(Ordering::Acquire), 8);
 }
 
 #[tokio::test]
@@ -117,7 +117,7 @@ async fn growth_honors_requested_capacity_and_initializes_every_replica_within_t
         .unwrap()
         .unwrap();
     assert_eq!(grown.capacity, 8 * MIB);
-    assert_eq!(disks.fsyncs.load(Ordering::Acquire), 16);
+    assert_eq!(disks.fsyncs.load(Ordering::Acquire), 14);
     let revision = allocator.chunk.lock().unwrap().as_ref().unwrap().modify_ts;
     for required in [2 * MIB, 4 * MIB, 7 * MIB, 8 * MIB] {
         assert_eq!(
@@ -134,7 +134,7 @@ async fn growth_honors_requested_capacity_and_initializes_every_replica_within_t
         allocator.chunk.lock().unwrap().as_ref().unwrap().modify_ts,
         revision
     );
-    assert_eq!(disks.fsyncs.load(Ordering::Acquire), 16);
+    assert_eq!(disks.fsyncs.load(Ordering::Acquire), 14);
     assert_eq!(
         store
             .grow_mirrored(name, 9, active.chunk_id, 10 * MIB)
@@ -144,14 +144,14 @@ async fn growth_honors_requested_capacity_and_initializes_every_replica_within_t
             .capacity,
         10 * MIB
     );
-    assert_eq!(disks.fsyncs.load(Ordering::Acquire), 20);
+    assert_eq!(disks.fsyncs.load(Ordering::Acquire), 18);
     assert!(store
         .grow_mirrored(name, 9, active.chunk_id, 10 * MIB + 1)
         .await
         .unwrap()
         .is_none());
     let media = disks.bytes.lock().unwrap();
-    assert_eq!(media.len(), 20);
+    assert_eq!(media.len(), 18);
     assert!(media
         .values()
         .all(|bytes| bytes.len() == usize::try_from(MIB).unwrap() && bytes.iter().all(|byte| *byte == 0)));

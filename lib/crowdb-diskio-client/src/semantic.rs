@@ -232,6 +232,11 @@ enum OperationKind {
 enum WritePayload {
     Contiguous(Bytes),
     Views(Arc<[Bytes]>),
+    Padded {
+        views: Arc<[Bytes]>,
+        padding: Arc<[crowdb_protocol::diskio_fb::FBWritePadding]>,
+        physical: usize,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -243,6 +248,7 @@ enum WriteMode {
 impl WritePayload {
     fn len(&self) -> usize {
         match self {
+            Self::Padded { physical, .. } => *physical,
             Self::Contiguous(data) => data.len(),
             Self::Views(views) => views
                 .iter()
@@ -253,7 +259,9 @@ impl WritePayload {
     fn is_empty(&self) -> bool {
         match self {
             Self::Contiguous(data) => data.is_empty(),
-            Self::Views(views) => views.is_empty() || views.iter().any(Bytes::is_empty),
+            Self::Views(views) | Self::Padded { views, .. } => {
+                views.is_empty() || views.iter().any(Bytes::is_empty)
+            }
         }
     }
 }
@@ -551,6 +559,35 @@ impl DiskioClient {
         options: OperationOptions,
     ) -> DiskioResult<OwnedPayload> {
         self.check_open()?;
+        target.checked_range(offset, length as usize)?;
+        if length <= crate::DISKIO_DATA_CAPACITY {
+            return self.read_frame(target, offset, length, options).await;
+        }
+        // Each native receive credit can carry at most one frame. Release it
+        // before requesting the next part of the contiguous public result.
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(length as usize)
+            .map_err(|_| DiskioError::InvalidInput("wide read exceeds available memory".into()))?;
+        let mut position = 0u32;
+        while position < length {
+            let take = (length - position).min(crate::DISKIO_DATA_CAPACITY);
+            let part = self
+                .read_frame(target, offset + u64::from(position), take, options)
+                .await?;
+            bytes.extend_from_slice(&part);
+            position += take;
+        }
+        Ok(bytes.into())
+    }
+
+    async fn read_frame(
+        &self,
+        target: SegmentTarget,
+        offset: u64,
+        length: u32,
+        options: OperationOptions,
+    ) -> DiskioResult<OwnedPayload> {
         self.refresh_topology_if_due().await;
         let (zone_offset, _) = target.checked_range(offset, length as usize)?;
         if length == 0 {

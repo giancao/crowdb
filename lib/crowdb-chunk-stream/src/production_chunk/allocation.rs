@@ -50,7 +50,7 @@ impl ProductionStreamChunkStore {
             .chunk
             .ok_or_else(|| StreamError::Corruption("stream allocation returned no chunk".into()))?;
         validate_allocation(&chunk, stream_name, writer_epoch, purpose)?;
-        progress::ensure_mirror_copies(&chunk.strips[0], self.mirror_copies)?;
+        validate_mirror_segments(&chunk, &chunk.strips[0], self.mirror_copies)?;
         let chunk_id = chunk.id.expect("validated allocation identity");
         if self.chunks.get(&(chunk_id.high, chunk_id.low)).is_some() {
             return Err(StreamError::Corruption(
@@ -61,7 +61,7 @@ impl ProductionStreamChunkStore {
             context.check_io()?;
         }
         let state = self.install(chunk.clone())?;
-        self.initialize_strip(&chunk, &chunk.strips[0]).await?;
+        // ChunkDB minted this identity. Frames from prior owners fail the footer check.
         state
             .initialized_capacity
             .store(STREAM_STRIP_BYTES, Ordering::Release);
@@ -98,40 +98,8 @@ impl ProductionStreamChunkStore {
 
     pub(super) async fn initialize_strip(&self, chunk: &Chunk, strip: &ChunkStrip) -> Result<()> {
         let _timer = PhaseTimer::start(&perf().initialize);
-        progress::ensure_mirror_copies(strip, self.mirror_copies)?;
-        if u64::from(strip.capacity) * 1024 != STREAM_STRIP_BYTES {
-            return Err(StreamError::Corruption(
-                "stream strip has invalid initialization capacity".into(),
-            ));
-        }
-        let Some(Strip::MirrorStrip(mirror)) = &strip.strip else {
-            return Err(StreamError::Corruption(
-                "fresh stream allocation is not mirrored".into(),
-            ));
-        };
+        let mirror = validate_mirror_segments(chunk, strip, self.mirror_copies)?;
         let unit_bytes = u64::from(strip.unit_kb) * 1024;
-        for (index, segment) in mirror.segments.iter().enumerate() {
-            if segment.disk_id.is_none()
-                || segment.owner_chunk != chunk.id
-                || segment.allocation_ts == 0
-                || u64::from(segment.unit_count) * unit_bytes < STREAM_STRIP_BYTES
-                || segment
-                    .unit_offset
-                    .checked_add(u64::from(segment.unit_count))
-                    .and_then(|end| end.checked_mul(unit_bytes))
-                    .is_none()
-                || mirror.segments[..index].iter().any(|previous| {
-                    previous.disk_id == segment.disk_id
-                        && previous.zone_index == segment.zone_index
-                        && previous.unit_offset < segment.unit_offset + u64::from(segment.unit_count)
-                        && segment.unit_offset < previous.unit_offset + u64::from(previous.unit_count)
-                })
-            {
-                return Err(StreamError::Corruption(
-                    "fresh stream segment identity or geometry is invalid".into(),
-                ));
-            }
-        }
         let strip_bytes = usize::try_from(STREAM_STRIP_BYTES).expect("bounded stream strip");
         let zeroes = Bytes::from(vec![0; strip_bytes]);
         let name = StreamName::from_chunk_owner_key(&chunk.owner_key).ok_or(StreamError::StaleWriter)?;
@@ -145,6 +113,48 @@ impl ProductionStreamChunkStore {
         }
         Ok(())
     }
+}
+
+fn validate_mirror_segments<'a>(
+    chunk: &Chunk,
+    strip: &'a ChunkStrip,
+    required: u32,
+) -> Result<&'a crowdb_protocol::chunkdb::rpc::MirrorStrip> {
+    progress::ensure_mirror_copies(strip, required)?;
+    if u64::from(strip.capacity) * 1024 != STREAM_STRIP_BYTES {
+        return Err(StreamError::Corruption(
+            "stream strip has invalid initialization capacity".into(),
+        ));
+    }
+    let Some(Strip::MirrorStrip(mirror)) = &strip.strip else {
+        return Err(StreamError::Corruption(
+            "fresh stream allocation is not mirrored".into(),
+        ));
+    };
+    let unit_bytes = u64::from(strip.unit_kb) * 1024;
+    for (index, segment) in mirror.segments.iter().enumerate() {
+        if segment.disk_id.is_none()
+            || segment.owner_chunk != chunk.id
+            || segment.allocation_ts == 0
+            || u64::from(segment.unit_count) * unit_bytes < STREAM_STRIP_BYTES
+            || segment
+                .unit_offset
+                .checked_add(u64::from(segment.unit_count))
+                .and_then(|end| end.checked_mul(unit_bytes))
+                .is_none()
+            || mirror.segments[..index].iter().any(|previous| {
+                previous.disk_id == segment.disk_id
+                    && previous.zone_index == segment.zone_index
+                    && previous.unit_offset < segment.unit_offset + u64::from(segment.unit_count)
+                    && segment.unit_offset < previous.unit_offset + u64::from(previous.unit_count)
+            })
+        {
+            return Err(StreamError::Corruption(
+                "fresh stream segment identity or geometry is invalid".into(),
+            ));
+        }
+    }
+    Ok(mirror)
 }
 
 fn validate_allocation(chunk: &Chunk, name: StreamName, epoch: u64, purpose: StreamPurpose) -> Result<()> {

@@ -211,6 +211,9 @@ struct MockChunkState {
     allocate_calls: usize,
     append_calls: usize,
     append_strip_counts: Vec<u32>,
+    append_widths: Vec<u32>,
+    next_append_error: Option<IoError>,
+    refreshed_layout: Option<Chunk>,
     seal_calls: usize,
     delete_calls: usize,
 }
@@ -315,6 +318,16 @@ impl ChunkAllocator for MockChunkAllocator {
         let mut st = self.state.lock().unwrap();
         st.append_calls += 1;
         st.append_strip_counts.push(req.strip_count);
+        st.append_widths.push(req.strip_size);
+        if let Some(error) = st.next_append_error.take() {
+            return Err(error);
+        }
+        if let Some(chunk) = st.refreshed_layout.take() {
+            return Ok(AppendChunkResponse {
+                chunk: Some(chunk),
+                ..Default::default()
+            });
+        }
         let chunk_id = req.chunk_id.unwrap_or_default();
         let data_num = req.data_num as usize;
         let code_num = req.code_num as usize;
@@ -407,6 +420,7 @@ fn test_config(max_chunk_size: u64) -> Arc<ChunkClientConfig> {
         large_mirror_copies: None,
         max_chunk_size,
         prefetch_strips_per_chunk: 2,
+        large_known_member_bytes: None,
         large_prefetch_max_strips_per_batch: 32,
         large_parallel_strip_writes: 4,
         large_held_buffers: 4,
@@ -446,6 +460,99 @@ async fn large_chunk_prefetch_preserves_type_in_id_and_metadata() {
         assert_eq!(prepared_chunk.chunk_type, ChunkType::S3Dedicated as i32);
     }
     task.await.unwrap();
+}
+
+#[tokio::test]
+async fn fragmented_known_size_append_retries_one_unit_on_the_same_chunk() {
+    check_append_failure(IoError::NoSpace("fragmented".into()), true).await;
+}
+
+#[tokio::test]
+async fn uncertain_prefetch_error_is_returned_without_an_inline_append() {
+    check_append_failure(IoError::AllocationFailed("reply lost".into()), false).await;
+}
+
+async fn check_append_failure(failure: IoError, fallback: bool) {
+    let allocator = Arc::new(MockChunkAllocator::new());
+    let dir = test_dirs::tempdir_in_test_data("chunk-client");
+    let disk = Arc::new(LocalFileDiskWriter::new(dir.path()));
+    let mut cfg = (*test_config(32 * UNIT_BYTES)).clone();
+    cfg.large_known_member_bytes = Some(4 * UNIT_BYTES as usize);
+    let cfg = Arc::new(cfg);
+    let mut chunk = crowdb_chunk_client::ChunkPrefetch::new(
+        allocator.clone(),
+        ec_4_1(),
+        cfg.clone(),
+        crowdb_protocol::CHUNK_TYPE_S3_DEDICATED,
+    )
+    .on_demand()
+    .await
+    .unwrap();
+    for (index, strip) in chunk.strips.iter_mut().enumerate() {
+        strip.capacity = 16;
+        strip.chunk_offset = u32::try_from(index).unwrap() * 16;
+    }
+    chunk.capacity = chunk.strips.iter().map(|s| s.capacity).sum();
+    allocator.state.lock().unwrap().next_append_error = Some(failure);
+    let mut writer = ChunkWriter::new(allocator.clone(), disk, ec_4_1(), cfg);
+    writer.open(chunk, Some(24 * UNIT_BYTES)).unwrap();
+    // Have the background response waiting before opening the next strip.
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while allocator.snapshot().append_calls == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let result = writer
+        .push(Bytes::from(vec![0xa7; 9 * UNIT_BYTES as usize]))
+        .await;
+    if fallback {
+        result.unwrap();
+        assert_eq!(&allocator.snapshot().append_widths[..2], &[4, 1]);
+    } else {
+        assert!(matches!(result, Err(IoError::AllocationFailed(message)) if message == "reply lost"));
+        assert_eq!(allocator.snapshot().append_widths, [4]);
+    }
+    writer.abort().await.unwrap();
+}
+
+#[tokio::test]
+async fn stale_prefetch_reuses_the_strip_already_appended_by_another_writer() {
+    let allocator = Arc::new(MockChunkAllocator::new());
+    let temp = test_dirs::tempdir_in_test_data("chunk-client");
+    let disk = Arc::new(LocalFileDiskWriter::new(temp.path()));
+    let id = ChunkId { high: 1, low: 7 };
+    let mut offset = 0;
+    let mut strips: Vec<_> = (0..2)
+        .map(|sequence| {
+            let mut strip = make_strip(sequence, 1, 1, make_segments(id, 2, &mut offset));
+            strip.capacity = 4;
+            strip.chunk_offset = sequence * 4;
+            strip
+        })
+        .collect();
+    let mut chunk = Chunk {
+        id: Some(id),
+        modify_ts: 2,
+        capacity: 8,
+        strips: strips.clone(),
+        ..Default::default()
+    };
+    {
+        let mut state = allocator.state.lock().unwrap();
+        state.chunks.insert((id.high, id.low), (strips.clone(), 0, false));
+        state.refreshed_layout = Some(chunk.clone());
+    }
+    strips.pop();
+    chunk.strips = strips;
+    chunk.capacity = 4;
+    chunk.modify_ts = 1;
+    let mut writer = ChunkWriter::new(allocator.clone(), disk, EcScheme::new(1, 1), test_config(8192));
+    writer.open(chunk, Some(8192)).unwrap();
+    writer.push(Bytes::from(vec![0x51; 8192])).await.unwrap();
+    assert_eq!(writer.seal().await.unwrap().length, 8192);
+    assert_eq!(allocator.snapshot().append_calls, 1);
 }
 
 #[tokio::test]

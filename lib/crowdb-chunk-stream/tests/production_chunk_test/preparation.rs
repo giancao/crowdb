@@ -20,7 +20,7 @@ async fn a_small_cold_stream_does_not_initialize_megabytes_of_unused_spares() {
         .filter(|(_, _, _, bytes)| bytes.len() == 1024 * 1024)
         .map(|(_, _, _, bytes)| bytes.len())
         .sum();
-    assert_eq!(initialized, 2 * 1024 * 1024);
+    assert_eq!(initialized, 0);
     assert_eq!(
         stream.read_at(0, 8).await.unwrap(),
         Bytes::from_static(b"retained")

@@ -245,10 +245,13 @@ DISKIO_CASES = (
 )
 CHUNKDB_CASES = (
     Case("chunkdb.handoff", "chunkdb::handoff::relocation_journal_copies_publishes_then_frees_exact_source", chunkdb_storage=True),
+    Case("chunkdb.recovery", "chunkdb::wide_recovery::mixed_strips_survive_restart_and_a_lost_delete_reply", chunkdb_storage=True, storage_backend="file", restart=True),
+    Case("chunkdb.recovery", "chunkdb::range_reuse::fragmented_zone_reassigns_exact_ranges_and_preserves_old_bytes", chunkdb_storage=True, storage_backend="file"),
     Case("chunkdb.repair", "chunkdb::repair::topology::degraded_ec_recovers_protection_and_exact_bytes_after_node_returns", chunkdb_storage=True),
     Case("chunkdb.conversion", "chunkdb::conversion::foreground::expired_client_claim_preserves_dirty_destination_tail_and_completes_once", chunkdb_storage=True),
     Case("chunkdb.hash-slots", "chunkdb::hash_slots::three_service_owners_preserve_all_purposes_across_paxos_failover", chunkdb_multi=True),
     Case("chunkdb.repair", "chunkdb::repair::four_missing_shards_repair_partial_data_and_parity", chunkdb_storage=True),
+    Case("chunkdb.repair", "chunkdb::repair::wide_conversion_and_repair_preserve_the_adjacent_standard_mirror", chunkdb_storage=True),
     Case("chunkdb.conversion", "chunkdb::conversion::manual_partial_mirror_to_ec_preserves_exact_shards", chunkdb_storage=True),
     Case("chunkdb.io", "chunkdb::io::all_failure_domains_route_exact_segment_bytes", chunkdb_storage=True),
     Case("chunkdb.placement", "chunkdb::placement::mirror_and_ec_matrix_publish_protected_geometry", chunkdb_server=True),
@@ -294,6 +297,7 @@ CHUNK_CLIENT_CASES = (
     Case("chunk-client.small_flow", "chunk_client::small_flow::queue_pressure::small_write_scales_out_on_queued_object_count", chunkdb_storage=True, storage_backend="mem"),
     Case("chunk-client.small_flow", "chunk_client::small_flow::queue_pressure::small_write_carry_does_not_underflow_queue_pressure", chunkdb_storage=True, storage_backend="mem"),
     Case("chunk-client.small_flow", "chunk_client::small_flow::reclamation::reclaiming_a_small_object_retires_its_units_and_keeps_its_neighbours", chunkdb_storage=True, storage_backend="mem"),
+    Case("chunk-client.small_flow", "chunk_client::small_flow::size_classes::interleaved_classes_preserve_locations_and_retire_only_owned_units_after_restart", chunkdb_storage=True, storage_backend="file", restart=True),
     Case("chunk-client.small_flow", "chunk_client::small_flow::interrupted_writer::finalizer_seals_what_an_interrupted_small_writer_left_and_marks_its_units", chunkdb_storage=True, storage_backend="mem"),
     Case("chunk-client.benchmark", "chunk_client::benchmark::small_write_benchmark_uses_real_metadata_and_null_disk", chunkdb_storage=True, storage_backend="null"),
     Case("chunk-client.benchmark", "chunk_client::benchmark::mixed_read_benchmark_prepares_and_verifies_real_frames", chunkdb_storage=True, storage_backend="mem"),
@@ -302,6 +306,7 @@ CHUNK_CLIENT_CASES = (
     Case("chunk-client.small", "chunk_client::small::cancelled_shared_object_keeps_pipeline_available", chunkdb_storage=True),
     Case("chunk-client.small", "chunk_client::small::small_write_rotates_strips_and_chunks_without_splitting_objects", chunkdb_storage=True),
 
+    Case("chunk-client.large", "chunk_client::large::known_size_selects_wide_members_and_a_short_tail", chunkdb_storage=True),
     Case("chunk-client.large", "chunk_client::large::large_write_multi_strip_persists_data_metadata_and_parity", chunkdb_storage=True),
     Case("chunk-client.large", "chunk_client::large::large_two_copy_mirror_reads_across_strips", chunkdb_storage=True),
     Case("chunk-client.large", "chunk_client::large::large_raw_buffers_submit_complete_mirror_strips_concurrently", chunkdb_storage=True),

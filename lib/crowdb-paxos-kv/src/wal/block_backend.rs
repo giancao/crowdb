@@ -401,6 +401,11 @@ impl BlockSegment {
             WalBlockAlignment::Unaligned => self.write_full_at(data, offset),
             WalBlockAlignment::Aligned { io_unit_bytes } => {
                 let plan = self.device.alignment.plan_write(offset, data.len());
+                if !plan.requires_read_modify_write
+                    && (!self.device.use_direct_io || data.as_ptr().align_offset(io_unit_bytes) == 0)
+                {
+                    return self.write_full_at(data, offset);
+                }
                 let aligned_off = plan.aligned_offset;
                 let aligned_len = plan.aligned_len;
                 let mut raw = vec![0u8; aligned_len + io_unit_bytes];

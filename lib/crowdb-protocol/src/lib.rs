@@ -228,7 +228,7 @@ pub mod diskio_fb {
         FBDiskFsyncRequest, FBDiskFsyncRequestArgs, FBDiskFsyncResponse, FBDiskFsyncResponseArgs,
         FBDiskIoRetCode, FBDiskReadRequest, FBDiskReadRequestArgs, FBDiskReadResponse,
         FBDiskReadResponseArgs, FBDiskWriteRequest, FBDiskWriteRequestArgs, FBDiskWriteResponse,
-        FBDiskWriteResponseArgs,
+        FBDiskWriteResponseArgs, FBWritePadding,
     };
     pub use crate::diskio_generated::crowdb::rpc::proto::FBInt128;
 }

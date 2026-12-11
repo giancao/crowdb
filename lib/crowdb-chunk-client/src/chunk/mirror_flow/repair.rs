@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
-use bytes::{Bytes, BytesMut};
+use bytes::BytesMut;
 use crowdb_protocol::chunkdb::rpc::{
     AllocateReplacementSegmentRequest, Chunk, ChunkState, ChunkType, DiscardReplacementSegmentRequest,
     QueryChunkRequest, ReplaceChunkStripRangeRequest, Strip,
@@ -20,7 +20,7 @@ impl MirrorStripFlow {
         chunk: &mut Chunk,
         strip_sequence: u32,
         failed: Segment,
-        image: Bytes,
+        image: &[crowdb_diskio_client::DiskWriteView],
         unit_bytes: u64,
     ) -> Result<()> {
         let started = Instant::now();
@@ -47,7 +47,7 @@ impl MirrorStripFlow {
         chunk: &mut Chunk,
         strip_sequence: u32,
         failed: Segment,
-        image: Bytes,
+        image: &[crowdb_diskio_client::DiskWriteView],
         unit_bytes: u64,
     ) -> Result<()> {
         let failed_disk = failed
@@ -128,13 +128,19 @@ impl MirrorStripFlow {
             let write = if stream_initialization {
                 let capacity = usize::try_from(u64::from(old_strip.capacity) * 1024)
                     .map_err(|_| IoError::WriteFailed("replacement capacity overflows".into()))?;
-                if image.len() > capacity
+                let length: usize = image.iter().map(crowdb_diskio_client::DiskWriteView::len).sum();
+                if length > capacity
                     || capacity > usize::try_from(crate::STREAM_STRIP_BYTES).expect("bounded stream strip")
                 {
                     return Err(IoError::WriteFailed("invalid stream replacement image".into()));
                 }
                 let mut initialized = BytesMut::zeroed(capacity);
-                initialized[..image.len()].copy_from_slice(&image);
+                let mut pos = 0;
+                for view in image.iter().cloned() {
+                    let bytes = view.into_bytes();
+                    initialized[pos..pos + bytes.len()].copy_from_slice(&bytes);
+                    pos += bytes.len();
+                }
                 let image = initialized.freeze();
                 if let Some(deadline) = self.writer_deadline {
                     self.disk_writer
@@ -151,23 +157,28 @@ impl MirrorStripFlow {
                         .initialize_synchronized_at_byte_offset(&replacement, unit_bytes, 0, image)
                         .await
                 }
-            } else if let Some(deadline) = self.writer_deadline {
+            } else if self.sync || self.writer_deadline.is_some() {
                 self.disk_writer
-                    .write_synchronized_views_until(
+                    .write_synchronized_extents(
                         &replacement,
                         unit_bytes,
                         0,
-                        vec![image.clone()],
-                        deadline.into_std(),
+                        image.to_vec(),
+                        self.writer_deadline.map(tokio::time::Instant::into_std),
                     )
-                    .await
-            } else if self.sync {
-                self.disk_writer
-                    .write_synchronized_at_byte_offset(&replacement, unit_bytes, 0, image.clone())
                     .await
             } else {
                 self.disk_writer
-                    .write_at_byte_offset(&replacement, unit_bytes, 0, image.clone())
+                    .write_views_at_byte_offset(
+                        &replacement,
+                        unit_bytes,
+                        0,
+                        image
+                            .iter()
+                            .cloned()
+                            .map(crowdb_diskio_client::DiskWriteView::into_bytes)
+                            .collect(),
+                    )
                     .await
             };
             if let Err(error) = write {

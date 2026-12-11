@@ -19,6 +19,10 @@ namespace
 {
 struct TestPipelineStore : PageMemStore, AsyncPageStore
 {
+    using PageMemStore::submit_fsync;
+    using PageMemStore::submit_read;
+    using PageMemStore::submit_write;
+
     TestPipelineStore() : PageMemStore(4096)
     {
     }

@@ -1080,6 +1080,7 @@ fn check_ret_code(code: FBChunkdbRetCode, error_msg: Option<&str>) -> Result<()>
         FBChunkdbRetCode::AlreadyExists => Err(ChunkdbClientError::AlreadyExists(msg)),
         FBChunkdbRetCode::FailedPrecondition => Err(ChunkdbClientError::FailedPrecondition(msg)),
         FBChunkdbRetCode::Aborted => Err(ChunkdbClientError::Aborted(msg)),
+        FBChunkdbRetCode::NoSpace => Err(ChunkdbClientError::NoSpace(msg)),
         FBChunkdbRetCode::Internal => Err(ChunkdbClientError::Internal(msg)),
         FBChunkdbRetCode::Unavailable => Err(ChunkdbClientError::Unavailable(msg)),
         FBChunkdbRetCode::NotMyRange => Err(ChunkdbClientError::NotMyRange(msg)),

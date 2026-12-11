@@ -20,7 +20,7 @@ pub(crate) enum ManagerCommand {
     StopForTest(oneshot::Sender<()>),
 }
 
-pub(crate) async fn start(pool: Arc<SmallWritePool>) -> Result<Arc<SmallPoolRuntime>> {
+pub(crate) async fn start(pool: Arc<SmallWritePool>, initial_unit: u32) -> Result<Arc<SmallPoolRuntime>> {
     let conversion_budget = if pool.policy.conversion_enabled {
         pool.policy
             .conversion_data_num
@@ -31,6 +31,7 @@ pub(crate) async fn start(pool: Arc<SmallWritePool>) -> Result<Arc<SmallPoolRunt
     };
     let (manager_tx, manager_rx) = mpsc::unbounded_channel();
     let runtime = Arc::new(SmallPoolRuntime {
+        initial_unit,
         policy: Arc::clone(&pool.policy),
         allocator: Arc::clone(&pool.allocator),
         disk_writer: Arc::clone(&pool.disk_writer),

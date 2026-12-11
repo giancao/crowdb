@@ -52,6 +52,7 @@ pub struct S3LargeWriteSettings {
     pub max_chunk_size: Option<u64>,
     pub memory_budget_bytes: Option<usize>,
     pub prefetch_strips_per_chunk: Option<usize>,
+    pub known_member_bytes: Option<usize>,
     pub prefetch_max_strips_per_batch: Option<usize>,
     pub parallel_strip_writes: Option<usize>,
     pub held_buffers: Option<usize>,
@@ -84,6 +85,7 @@ impl S3WriteSettings {
         small.validate().map_err(|error| error.to_string())?;
         let mut client = ChunkClientConfig {
             chunk_type: ChunkType::S3Dedicated,
+            large_known_member_bytes: self.large.known_member_bytes,
             large_mirror_copies: self.large.mirror_copies,
             read_buffer_size: self.disk_block_bytes,
             ..ChunkClientConfig::new(crowdb_protocol::chunkdb::rpc::ChunkType::S3Dedicated)

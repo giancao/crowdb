@@ -31,11 +31,19 @@
 -          delete tmp;
 +          std::destroy_at(tmp);
 +          allocator_.deallocate(tmp, 1);
-@@ -207 +213,3 @@
+@@ -180 +186 @@
+-        remote_queue*                        head = head_.load(__std::memory_order_acquire);
++        remote_queue* head = head_.load(mode == remote_poll_mode::before_sleep ? __std::memory_order_seq_cst : __std::memory_order_acquire);
+@@ -185 +191 @@
+-          if (mode == remote_poll_mode::before_sleep || !queue.empty())
++          if (!queue.empty(mode == remote_poll_mode::before_sleep ? __std::memory_order_seq_cst : __std::memory_order_relaxed))
+@@ -207,2 +213,4 @@
 -        auto* new_head = new remote_queue{head, nthreads_};
+-        while (!head_.compare_exchange_weak(head, new_head, __std::memory_order_acq_rel))
 +        auto* new_head = allocator_.allocate(1);
 +        try { std::construct_at(new_head, head, nthreads_, this_remotes_.queues_.get_allocator().resource()); }
 +        catch (...) { allocator_.deallocate(new_head, 1); throw; }
++        while (!head_.compare_exchange_weak(head, new_head, __std::memory_order_seq_cst))
 @@ -339 +347,4 @@
 -                                   numa_policy   numa   = get_numa_policy());
 +                                   numa_policy   numa   = get_numa_policy(),
@@ -79,21 +87,31 @@
 -          rng_.seed(rd);
 +          if (pool->resource_) rng_ = xorshift(0xc1f651c67c62c6e0ull ^ (std::uint64_t(index) + 1));
 +          else { std::random_device rd; rng_.seed(rd); }
-@@ -618,2 +631,4 @@
+@@ -615,0 +629 @@
++        auto wake_if_sleeping() -> bool;
+@@ -618 +632 @@
 -        void victims(std::vector<workstealing_victim> const & victims)
--        {
 +        void victims(pool_vector<workstealing_victim> const & victims)
-+        {
+@@ -619,0 +634,2 @@
 +          near_victims_.reserve(victims.size() - 1);
 +          all_victims_.reserve(victims.size() - 1);
-@@ -673 +688 @@
+@@ -662 +678 @@
+-        auto try_remote(remote_poll_mode mode) -> pop_result;
++        auto try_remote(std::uint32_t target, remote_poll_mode mode) -> pop_result;
+@@ -673 +689 @@
 -        bwos::lifo_queue<task_base*, numa_allocator<task_base*>> local_queue_;
 +        bwos::lifo_queue<task_base*, pool_allocator<task_base*>> local_queue_;
-@@ -678,2 +693,2 @@
+@@ -675,5 +691,3 @@
+-        std::mutex                                               mut_{};
+-        std::condition_variable                                  cv_{};
+-        bool                                                     stop_requested_{false};
 -        std::vector<workstealing_victim>                         near_victims_{};
 -        std::vector<workstealing_victim>                         all_victims_{};
++        std::atomic<bool>                                        stop_requested_{false};
 +        pool_vector<workstealing_victim>                         near_victims_{};
 +        pool_vector<workstealing_victim>                         all_victims_{};
+@@ -684,0 +699 @@
++      void notify_remote(std::size_t index) noexcept;
 @@ -687,0 +703,2 @@
 +      std::pmr::memory_resource* resource_;
 +      pool_thread_factory factory_;
@@ -164,17 +182,131 @@
 +          threads_.emplace_back(factory_, [](void* context, std::uint32_t index) noexcept {
 +            static_cast<_static_thread_pool*>(context)->run(index);
 +          }, this, i);
-@@ -981 +1040 @@
+@@ -890,0 +950,12 @@
++    inline void _static_thread_pool::notify_remote(std::size_t index) noexcept
++    {
++      // The queue publication and the pre-sleep scan use the same SC order.
++      // A running target needs no notification if every worker is active.
++      auto active = num_active_.load(__std::memory_order_seq_cst);
++      if ((active >> 16u) + (active & 0xffffu) == thread_count_)
++        return;
++      for (std::size_t step = 0; step < thread_count_; ++step)
++        if (thread_states_[(index + step) % thread_count_]->wake_if_sleeping())
++          return;
++    }
++
+@@ -911 +982 @@
+-        thread_states_[thread_index]->notify();
++        notify_remote(thread_index);
+@@ -922 +993 @@
+-        thread_states_[thread_index]->notify();
++        notify_remote(thread_index);
+@@ -935 +1006 @@
+-          thread_states_[index]->notify();
++          notify_remote(index);
+@@ -975 +1046 @@
+-        thread_states_[i]->notify();
++        notify_remote(i);
+@@ -981 +1052 @@
 -                          bwos::lifo_queue<task_base*, numa_allocator<task_base*>>& local_queue)
 +                          bwos::lifo_queue<task_base*, pool_allocator<task_base*>>& local_queue)
-@@ -1835,2 +1894,4 @@
+@@ -989 +1060 @@
+-    inline auto _static_thread_pool::thread_state::try_remote(remote_poll_mode mode)
++    inline auto _static_thread_pool::thread_state::try_remote(std::uint32_t target, remote_poll_mode mode)
+@@ -993 +1064 @@
+-      __intrusive_queue<&task_base::next_> remotes = pool_->remotes_.pop_all_reversed(index_, mode);
++      __intrusive_queue<&task_base::next_> remotes = pool_->remotes_.pop_all_reversed(target, mode);
+@@ -997,2 +1068,5 @@
+-        move_pending_to_local(pending_queue_, local_queue_);
+-        result.task = local_queue_.pop_back();
++        // Claim one job here. Only the remaining batch needs publication
++        // into the stealable local queue.
++        result.task = pending_queue_.pop_front();
++        if (!pending_queue_.empty())
++          move_pending_to_local(pending_queue_, local_queue_);
+@@ -1013 +1087 @@
+-      return try_remote(remote_poll_mode::speculative);
++      return try_remote(index_, remote_poll_mode::speculative);
+@@ -1059 +1133 @@
+-      pool_->num_active_.fetch_sub(1u << 16u, __std::memory_order_relaxed);
++      pool_->num_active_.fetch_sub(1u << 16u, __std::memory_order_seq_cst);
+@@ -1087 +1161 @@
+-      if (num_thiefs == 1 && num_victims != 0)
++      if (num_thiefs == 1 && num_victims != 0 && num_thiefs + num_victims < pool_->thread_count_)
+@@ -1104 +1178 @@
+-        if (pool_->thread_states_[index]->notify())
++        if (pool_->thread_states_[index]->wake_if_sleeping())
+@@ -1140,2 +1214 @@
+-        std::unique_lock lock{mut_};
+-        if (stop_requested_)
++        if (stop_requested_.load(std::memory_order_acquire))
+@@ -1154 +1227,7 @@
+-          result = try_remote(remote_poll_mode::before_sleep);
++          set_sleeping();
++          result = try_remote(index_, remote_poll_mode::before_sleep);
++          for (auto const& victim : all_victims_)
++          {
++            if (result.task) break;
++            result = try_remote(victim.index(), remote_poll_mode::before_sleep);
++          }
+@@ -1161,0 +1241 @@
++            clear_sleeping();
+@@ -1164,3 +1244 @@
+-          set_sleeping();
+-          cv_.wait(lock);
+-          lock.unlock();
++          state_.wait(state::sleeping, __std::memory_order_acquire);
+@@ -1169,4 +1246,0 @@
+-        if (lock.owns_lock())
+-        {
+-          lock.unlock();
+-        }
+@@ -1178,0 +1253,13 @@
++    inline auto _static_thread_pool::thread_state::wake_if_sleeping() -> bool
++    {
++      if (state_.load(__std::memory_order_seq_cst) != state::sleeping)
++        return false;
++      state expected = state::sleeping;
++      if (!state_.compare_exchange_strong(expected, state::notified,
++                                          __std::memory_order_release,
++                                          __std::memory_order_relaxed))
++        return false;
++      state_.notify_one();
++      return true;
++    }
++
+@@ -1183,4 +1270 @@
+-        {
+-          std::lock_guard lock{mut_};
+-        }
+-        cv_.notify_one();
++        state_.notify_one();
+@@ -1194,5 +1278,2 @@
+-      {
+-        std::lock_guard lock{mut_};
+-        stop_requested_ = true;
+-      }
+-      cv_.notify_one();
++      stop_requested_.store(true, std::memory_order_release);
++      notify();
+@@ -1405 +1486 @@
+-        static void do_execute_(task_base* t, std::uint32_t const tid) noexcept
++        static void do_execute_(task_base* t, std::uint32_t) noexcept
+@@ -1407 +1488,5 @@
+-          auto& sh_state      = *static_cast<bulk_task*>(t)->sh_state_;
++          auto* task = static_cast<bulk_task*>(t);
++          auto& sh_state = *task->sh_state_;
++          // An idle worker can drain another worker's remote queue into its
++          // local queue. The bulk partition belongs to the task in either queue.
++          auto const tid = static_cast<std::uint32_t>(task - sh_state.tasks_.data());
+@@ -1835,2 +1920,4 @@
 -                                numa_policy   numa   = get_numa_policy())
 -      : _pool_::_static_thread_pool(thread_count, params, std::move(numa))
 +                                numa_policy   numa   = get_numa_policy(),
 +                                std::pmr::memory_resource* resource = nullptr,
 +                                pool_thread_factory factory = {})
 +      : _pool_::_static_thread_pool(thread_count, params, std::move(numa), resource, factory)
-@@ -1837,0 +1899,2 @@
+@@ -1837,0 +1925,2 @@
 +
 +    using _pool_::_static_thread_pool::allocation_bound;
 --- a/include/exec/detail/bwos_lifo_queue.hpp
@@ -256,3 +388,17 @@
 +};
 +}
 +}
+--- a/include/exec/detail/atomic_intrusive_queue.hpp
++++ b/include/exec/detail/atomic_intrusive_queue.hpp
+@@ -36 +36 @@
+-    auto empty() const noexcept -> bool
++    auto empty(STDEXEC::__std::memory_order order = STDEXEC::__std::memory_order_relaxed) const noexcept -> bool
+@@ -38 +38 @@
+-      return __head_.load(STDEXEC::__std::memory_order_relaxed) == nullptr;
++      return __head_.load(order) == nullptr;
+@@ -62 +62 @@
+-      while (!__head_.compare_exchange_weak(__old_head, t, STDEXEC::__std::memory_order_acq_rel));
++      while (!__head_.compare_exchange_weak(__old_head, t, STDEXEC::__std::memory_order_seq_cst));
+@@ -74 +74 @@
+-                                            STDEXEC::__std::memory_order_acq_rel))
++                                            STDEXEC::__std::memory_order_seq_cst))

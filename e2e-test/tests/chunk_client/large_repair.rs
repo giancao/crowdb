@@ -57,12 +57,13 @@ impl FramedWriteBuffer for FullFramedOwner {
         (index < self.frames).then_some(MAX_FRAME_PAYLOAD_BYTES)
     }
 
-    fn finalize_frame(
+    fn finalize_frame_with_padding(
         &mut self,
         index: usize,
         magic: FrameType,
         chunk_id: crowdb_protocol::common::ChunkId,
         write_time_debug_ms: u64,
+        padding_length: u16,
     ) -> std::result::Result<Range<usize>, FrameError> {
         let start = index * MAX_FRAME_BYTES;
         let end = start + MAX_FRAME_BYTES;
@@ -71,6 +72,7 @@ impl FramedWriteBuffer for FullFramedOwner {
         let (payload, footer) = remainder.split_at_mut(MAX_FRAME_PAYLOAD_BYTES);
         debug_assert_eq!(footer.len(), FRAME_FOOTER_BYTES);
         encode_frame_regions(magic, chunk_id, payload, write_time_debug_ms, header, footer)?;
+        crowdb_protocol::frame::set_prepared_frame_padding(header, footer, padding_length)?;
         Ok(start..end)
     }
 
@@ -243,6 +245,7 @@ fn policy(max_chunk_size: u64) -> LargeWritePolicy {
             large_mirror_copies: None,
             max_chunk_size,
             prefetch_strips_per_chunk: 2,
+            large_known_member_bytes: None,
             large_prefetch_max_strips_per_batch: 32,
             large_parallel_strip_writes: 4,
             large_held_buffers: 4,

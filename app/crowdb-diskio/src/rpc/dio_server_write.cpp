@@ -77,7 +77,12 @@ crowdb::rpc::OutFrame *DiskioServer::handle_write(crowdb::rpc::Frame *request, c
                             static_cast<int16_t>(dproto::FBDiskIoRetCode_ZoneNotExist));
         return nullptr;
     }
-    if (zone->base_offset < 0 || zone->capacity < 0 || ordering_zone_offset > zone_offset ||
+    const auto *holes  = fb_req->padding();
+    const bool  padded = holes && holes->size() != 0;
+    if ((padded &&
+         !crowdb::rpc::disk_write_layout(request->header.msg_type, request->control, request->header.data_size, size)
+              .physical) ||
+        zone->base_offset < 0 || zone->capacity < 0 || ordering_zone_offset > zone_offset ||
         std::cmp_greater(zone_offset, zone->capacity) || size > static_cast<uint64_t>(zone->capacity) - zone_offset ||
         std::cmp_greater(zone_offset, std::numeric_limits<off_t>::max() - zone->base_offset) ||
         (size > 0 && (request->data_buf == nullptr || request->data_buf->len != size))) {

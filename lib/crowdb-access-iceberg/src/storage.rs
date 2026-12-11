@@ -189,6 +189,7 @@ pub struct IcebergLargeWriteSettings {
     pub max_chunk_size: Option<u64>,
     pub memory_budget_bytes: Option<usize>,
     pub prefetch_strips_per_chunk: Option<usize>,
+    pub known_member_bytes: Option<usize>,
     pub prefetch_max_strips_per_batch: Option<usize>,
     pub parallel_strip_writes: Option<usize>,
     pub held_buffers: Option<usize>,
@@ -204,6 +205,7 @@ impl IcebergLargeWriteSettings {
         }
         let mut client = ChunkClientConfig {
             chunk_type: ChunkType::IcebergTableDedicated,
+            large_known_member_bytes: self.known_member_bytes,
             large_mirror_copies: self.mirror_copies,
             read_buffer_size: self.disk_block_bytes,
             ..ChunkClientConfig::new(crowdb_protocol::chunkdb::rpc::ChunkType::IcebergTableDedicated)

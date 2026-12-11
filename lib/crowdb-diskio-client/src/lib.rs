@@ -9,6 +9,11 @@ mod error;
 mod semantic;
 mod status;
 mod topology;
+mod write_view;
+pub use write_view::DiskWriteView;
+
+/// Data payload capacity shared by `DiskIO` connections on all supported transports.
+pub const DISKIO_DATA_CAPACITY: u32 = 1 << 20;
 
 pub use address::{DiskId, SegmentTarget};
 pub use error::{DiskioError, DiskioResult};

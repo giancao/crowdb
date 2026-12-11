@@ -329,14 +329,18 @@ impl LifecycleHandler {
         }
         match self.deployment_mode {
             Some(DeploymentMode::Local) => {
+                let unit_kb = self.topology.snapshot().unit_size_bytes() / 1024;
                 if strip_type != ProtoStripType::Mirror
                     || !matches!(copy_count, 1 | 2)
                     || data_num != 0
                     || code_num != 0
-                    || capacity_kb != 1024
+                    || capacity_kb == 0
+                    || unit_kb == 0
+                    || capacity_kb % unit_kb != 0
                 {
                     return Err(LifecycleError::InvalidRequest(
-                        "local requires 1 MiB mirror strips with one or two copies".into(),
+                        "local requires whole allocation units in mirror strips with one or two copies"
+                            .into(),
                     ));
                 }
             }
@@ -1538,6 +1542,30 @@ fn validate_replacement_sequences(
                     LifecycleError::InvalidRequest("replacement strip sequence space exhausted".into())
                 })
         })
+}
+
+fn validate_batch_capacity(
+    base_kb: u32,
+    unit_kb: u32,
+    units: u32,
+    shape: StripAllocType,
+    strips: u32,
+) -> Result<(), LifecycleError> {
+    if strips == 0 {
+        return Ok(());
+    }
+    let data = match shape {
+        StripAllocType::Mirror { .. } => Some(1),
+        StripAllocType::Ec { data_num, .. } => u32::try_from(data_num).ok(),
+    };
+    data.and_then(|n| n.checked_mul(units))
+        .and_then(|n| n.checked_mul(unit_kb))
+        .and_then(|n| n.checked_mul(strips))
+        .and_then(|n| n.checked_add(base_kb))
+        .ok_or_else(|| {
+            LifecycleError::InvalidRequest("chunk capacity exceeds the KiB address space".into())
+        })?;
+    Ok(())
 }
 
 fn assign_strip_offsets(strips: &mut [ChunkStrip], mut chunk_offset: u32) {

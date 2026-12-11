@@ -50,7 +50,7 @@ pub struct NativeFramedOwner {
     prepared_slots: usize,
     prepared: bool,
     magic: FrameType,
-    finalized_chunks: Box<[Option<ChunkId>]>,
+    finalized_chunks: Box<[Option<(ChunkId, u16)>]>,
 }
 
 // SAFETY: Hyper invokes one provider serially for one Incoming body. The
@@ -299,7 +299,7 @@ impl NativeBodyReceiver {
         if !crowdb_protocol::frame::is_repo_frame_type(magic) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "native receive requires ordinary object revision 2",
+                "native receive requires an S3, Iceberg, or Dataset object frame type",
             ));
         }
         let _guard = self.enter_state()?;

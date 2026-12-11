@@ -130,7 +130,17 @@ impl ChunkType {
         )
     }
 
-    /// Granularity a writer selects when creating a chunk of this type;
+    /// Legal persisted bitmap geometry for this chunk purpose.
+    #[must_use]
+    pub const fn supports_bitmap_unit(self, unit: u32) -> bool {
+        if self.is_shared_object() {
+            crate::chunk_bitmap::is_supported_unit(unit)
+        } else {
+            unit == self.bitmap_unit_bytes()
+        }
+    }
+
+    /// Default granularity when creating a chunk of this type;
     /// zero for types without a bitmap.
     #[must_use]
     pub const fn bitmap_unit_bytes(self) -> u32 {
