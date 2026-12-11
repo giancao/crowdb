@@ -38,7 +38,7 @@ crowdb-paxos-kv-client = { path = "../crowdb-paxos-kv-client" }
 bincode = "1"
 clap = { version = "4", features = ["derive"] }
 crowdb-paxos-kv-server = { path = "../../app/crowdb-paxos-kv-server" }
-crowdb-paxos-kv = { path = "../crowdb-paxos-kv" }
+crowdb-paxos-kv = { path = "../crowdb-paxos-kv", features = ["test-util"] }
 crowdb-console-shared = { path = ".", features = ["test-util"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net", "process", "signal", "test-util"] }
 axum = "0.7"

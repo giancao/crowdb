@@ -121,11 +121,21 @@ pub async fn set_journal_aside(
     }
     let store_root = super::startup::store_wal_root(wal_root, store_id);
     let journal = store_root.join(format!("group{group_id}"));
-    if !backend.exists(&journal).await {
-        return Ok(None);
-    }
     let aside = store_root.join(format!("{}{}", set_aside_prefix(group_id, replica_id), unix_ms()));
-    backend.rename_dir(&journal, &aside).await?;
+    match backend.rename_dir(&journal, &aside).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // A previous attempt can leave the rename visible without making
+            // it durable. Confirm it before the caller retires the identity.
+            if let Err(error) = backend.sync_dir(&store_root).await {
+                if error.kind() != io::ErrorKind::NotFound {
+                    return Err(error);
+                }
+            }
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    }
     backend.sync_dir(&store_root).await?;
     warn!(
         s = store_id,

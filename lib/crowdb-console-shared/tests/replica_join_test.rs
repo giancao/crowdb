@@ -12,6 +12,11 @@ mod default_preparation;
 #[path = "common/membership_nodes.rs"]
 mod membership_nodes;
 
+#[path = "replica_join/install_backoff.rs"]
+mod install_backoff;
+#[path = "replica_join/offline_learner.rs"]
+mod offline_learner;
+
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{delete, get, post};

@@ -78,7 +78,8 @@ impl TestSystemBootstrap {
             matches!(
                 status,
                 StatusCode::OK | StatusCode::CREATED | StatusCode::CONFLICT
-            ),
+            ) || (status == StatusCode::SERVICE_UNAVAILABLE
+                && String::from_utf8_lossy(&bytes).contains("a node directory operation is executing")),
             "{path}: {status}: {}",
             String::from_utf8_lossy(&bytes)
         );

@@ -7,6 +7,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+#[path = "damaged_group/archive_crash.rs"]
+mod archive_crash;
+#[cfg(unix)]
+#[path = "damaged_group/two_volumes.rs"]
+mod two_volumes;
+#[cfg(target_os = "linux")]
+#[path = "damaged_group/wipe_crash.rs"]
+mod wipe_crash;
+
 use bytes::Bytes;
 use crowdb_paxos_kv::cluster::group::{ProposeResult, PxGroup};
 use crowdb_paxos_kv::cluster::node_config::NodeConfigStore;
@@ -632,6 +642,17 @@ async fn uring_archive_survives_restart_without_affecting_a_sibling() {
         return;
     }
     archive_across_restart("uring").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unreadable_archive_parent_does_not_authorize_giving_up_the_replica() {
+    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("archive-parent");
+    std::fs::write(store_wal_root(root.path(), 0), b"not a directory").unwrap();
+    let error = set_journal_aside(&IoBackend::File, root.path(), 0, 1, 7)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotADirectory);
 }
 
 async fn archive_across_restart(wal_backend: &str) {

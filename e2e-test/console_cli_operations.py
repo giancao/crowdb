@@ -370,7 +370,7 @@ def group_deletion(cluster):
                            for g in store.get(field, [])), (origin, store)
 
 
-def recorded_install(cluster):
+def recorded_install(cluster, *, web_controls=False):
     """Resume ordinary Add/Remove through CLI from a durable Installing record with no operation."""
     group = ("--store", "9", "--group", "91")
     system = ("--store", "0", "--group", "0")
@@ -387,31 +387,108 @@ def recorded_install(cluster):
     remove = ("paxos-kv", "replica", "remove", *group, "--replica-id", str(joined["replica_id"]))
     target = cluster.origins[3]
 
-    def check_resume(before, members, wrong, matching):
+    def web_control(verb, conflict=None):
+        url = f"http://{cluster.addresses[0]}:6135/api/stores/9/groups/91/change/{verb}"
+        try:
+            with HTTP.open(urllib.request.Request(url, method="POST"), timeout=10) as reply:
+                assert conflict is None and reply.status == 204 and not reply.read()
+        except urllib.error.HTTPError as error:
+            detail = json.load(error)["error"]
+            assert conflict and error.code == 409 and conflict in detail, (error.code, detail)
+
+    def write_membership(record):
+        cluster.invoke("paxos-kv", "data", "put", *system, "--key", membership_key,
+                       "--value", json.dumps(record, separators=(",", ":")))
+
+    def check_resume(before, members, wrong, matching, *, refuse=False):
         # Recreate the coordinator's durable cut in this private fixture.
         # The Add has physically installed everywhere; Remove has not installed yet.
         cluster.invoke("paxos-kv", "data", "delete", *system, "--key", operation_key)
         installing = dict(before, epoch=before["epoch"] + 1, members=members,
                           installation={"state": "installing", "previous_members": before["members"]})
-        cluster.invoke("paxos-kv", "data", "put", *system, "--key", membership_key,
-                       "--value", json.dumps(installing, separators=(",", ":")))
+        write_membership(installing)
         cluster.invoke(*wrong, expected_exit=2)
         assert group_zero(cluster, membership_key) == [installing]
         assert not group_zero(cluster, operation_key)
-        cluster.invoke(*matching)
+        if refuse:
+            # The members already installed this epoch. A different explicit boundary
+            # gets a real 409 from the node and stops the original operation.
+            write_membership(dict(installing, boundary_slot=(installing.get("boundary_slot") or 0) + 1))
+            cluster.invoke(*matching, expected_exit=2)
+            [stopped] = group_zero(cluster, operation_key)
+            assert stopped["state"] == "stopped" and "409" in stopped["error"], stopped
+            if web_controls:
+                web_control("cancel", "recorded and can only be completed")
+            else:
+                cluster.invoke("paxos-kv", "replica", "cancel", *group, expected_exit=2)
+            assert group_zero(cluster, operation_key) == [stopped]
+            write_membership(installing)
+            if web_controls:
+                web_control("retry")
+                wait(lambda: group_zero(cluster, operation_key),
+                     lambda rows: rows and rows[0]["state"] == "succeeded", "retried Web operation")
+            else:
+                cluster.invoke("paxos-kv", "replica", "retry", *group)
+        else:
+            cluster.invoke(*matching)
         [ready] = group_zero(cluster, membership_key)
         assert ready["members"] == members and ready["epoch"] == installing["epoch"], ready
         assert ready["installation"]["state"] == "ready", ready
         [operation] = group_zero(cluster, operation_key)
         assert operation["state"] == "succeeded", operation
+        if refuse:
+            assert (operation["id"], operation["replica_id"]) == (stopped["id"], joined["replica_id"]), operation
         cluster.invoke(*matching, expected_exit=2)
         assert group_zero(cluster, membership_key) == [ready]
         return ready
 
     cluster.invoke("paxos-kv", "data", "delete", *system, "--key", f"/kv/replica/9/91/{joined['replica_id']}")
-    grown = check_resume(pair, trio["members"], ("paxos-kv", "replica", "add", *group, "--node", "3"), add)
+    grown = check_resume(pair, trio["members"], ("paxos-kv", "replica", "add", *group, "--node", "3"), add, refuse=True)
     request(target, "/stores/9/groups/91/step-down", {"reason": "resume removal at the Installing cut"})
-    check_resume(grown, pair["members"], ("paxos-kv", "replica", "remove", *group, "--replica-id", "910"), remove)
+    shrunk = check_resume(grown, pair["members"], ("paxos-kv", "replica", "remove", *group, "--replica-id", "910"), remove)
+    # Hold the target before the change can enter Installing. Release it only
+    # after Group 0 has accepted the cancellation, so rollback can reach it.
+    processes = []
+    def start_command(*arguments):
+        process = subprocess.Popen(cluster.arguments(*arguments), env=cluster.environment(),
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        processes.append(process)
+        return process
+
+    target_index = cluster.node_ids.index(4)
+    cluster.control({"action": "pause", "node": target_index})
+    try:
+        try:
+            addition = start_command(*add)
+            [pending] = wait(lambda: group_zero(cluster, operation_key),
+                             lambda rows: rows and rows[0]["state"] in ("submitted", "running"),
+                             "the CLI addition is in progress before Installing")
+            assert group_zero(cluster, membership_key) == [shrunk]
+            if web_controls:
+                web_control("retry", "the operation is not stopped")
+                web_control("cancel")
+            else:
+                cancellation = start_command("paxos-kv", "replica", "cancel", *group)
+            wait(lambda: group_zero(cluster, operation_key),
+                 lambda rows: rows and rows[0]["id"] == pending["id"]
+                 and (rows[0]["cancel_requested"] or rows[0]["state"] == "cancelled"),
+                 "Group 0 accepts the cancellation")
+        finally:
+            cluster.control({"action": "unpause", "node": target_index})
+        completed = [(addition, 2)] if web_controls else [(cancellation, 0), (addition, 2)]
+        for command, code in completed:
+            out, err = command.communicate(timeout=45)
+            assert command.returncode == code, (out, err)
+        [cancelled] = group_zero(cluster, operation_key)
+        assert (cancelled["id"], cancelled["state"]) == (pending["id"], "cancelled"), cancelled
+        assert group_zero(cluster, membership_key) == [shrunk]
+        if web_controls:
+            web_control("retry", "no operation is in progress")
+            web_control("cancel", "no operation is in progress")
+    finally:
+        for process in processes:
+            process.kill()
+            process.wait()
     local = [g for s in request(target, "/topology")["stores"] if s["store_id"] == 9
              for g in s.get("groups", []) if g["group_id"] == 91]
     assert not local, local

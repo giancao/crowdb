@@ -181,3 +181,6 @@ mod forward_correlation_test;
 
 #[path = "watch_registry_test.rs"]
 mod watch_registry;
+
+#[path = "group_test/resolve_gap_cost.rs"]
+mod resolve_gap_cost;

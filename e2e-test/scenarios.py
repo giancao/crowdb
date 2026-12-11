@@ -465,11 +465,13 @@ CONSOLE_OPERATION_CASES = (
     Case("console.cli.container", "console::cli_container::observation_round_trip", cli_replay="observation"),
     Case("console.cli.container", "console::cli_container::hardware_round_trip", cli_replay="hardware"),
     Case("console.cli.container", "console::cli_container::unreachable_member", cli_replay="unreachable"),
+    Case("console.cli.container", "console::cli_container::readable_group_zero_install", cli_replay="readable-install"),
     Case("console.cli.container", "console::cli_container::group_zero_survivor", cli_replay="group-zero-survivor"),
     Case("console.cli.container", "console::cli_container::healthy_migration", cli_replay="healthy-migration"),
     Case("console.cli.container", "console::cli_container::frozen_system_leader", cli_replay="frozen-leader"),
     Case("console.cli.container", "console::cli_container::stopped_system_follower", cli_replay="stopped-follower"),
     Case("console.cli.container", "console::cli_container::group_deletion", cli_replay="group-deletion"),
+    Case("console.cli.container", "console::cli_container::web_operation_controls", cli_replay="web-controls"),
     Case("console.cli.container", "console::cli_container::recorded_install", cli_replay="recorded-install"),
     Case("console.cli.container", "console::cli_container::logical_round_trip", cli_replay="logical"),
     Case("console.cli.container", "console::cli_container::data_round_trip", cli_replay="data"),
@@ -619,7 +621,7 @@ def case_nodes(case):
     if case.native_browser or case.native_client:
         return len(case.native_disk_gib)
     if case.cli_replay:
-        return 4 if case.cli_replay in ("unreachable", "recorded-install", "group-deletion", "healthy-migration", "frozen-leader", "stopped-follower", "group-zero-survivor") else 3
+        return 4 if case.cli_replay in ("unreachable", "readable-install", "web-controls", "recorded-install", "group-deletion", "healthy-migration", "frozen-leader", "stopped-follower", "group-zero-survivor") else 3
     if case.shell_browser:
         return len(case.stores) + case.spare_node
     if case.s3_node_fault:
@@ -661,7 +663,7 @@ def case_resources(case, node_cpus):
     # CPU shares allow nodes to borrow idle capacity; memory remains a hard bound.
     if case.scope == "console.browser.discovery":
         return 1.5, 3072
-    if case.cli_replay in ("unreachable", "recorded-install", "group-deletion", "healthy-migration", "frozen-leader", "stopped-follower", "group-zero-survivor"):
+    if case.cli_replay in ("unreachable", "readable-install", "web-controls", "recorded-install", "group-deletion", "healthy-migration", "frozen-leader", "stopped-follower", "group-zero-survivor"):
         return 1.5, case_nodes(case) * NODE_MEMORY_MIB + 512
     if case.cli_replay or case.native_browser or case.native_client:
         count = case_nodes(case)
@@ -704,7 +706,7 @@ def allocate_cluster(case, image, artifacts, bundle, data_root):
                                     service_overrides=case.service_overrides,
                                     data_root=data_root)
     if case.cli_replay:
-        if case.cli_replay in ("unreachable", "recorded-install", "group-deletion", "healthy-migration", "frozen-leader", "stopped-follower", "group-zero-survivor"):
+        if case.cli_replay in ("unreachable", "readable-install", "web-controls", "recorded-install", "group-deletion", "healthy-migration", "frozen-leader", "stopped-follower", "group-zero-survivor"):
             return CliMembershipCluster(image, artifacts, bundle, data_root=data_root)
         if case.cli_replay in ("attachment", "observation", "hardware", "logical", "data", "disk"):
             return CliAttachedCluster(image, artifacts, bundle, data_root=data_root)

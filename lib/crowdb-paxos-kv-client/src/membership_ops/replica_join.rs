@@ -645,3 +645,47 @@ pub(super) async fn finish_change(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::membership_ops::{no_progress, ChangeStep};
+    use std::cell::RefCell;
+    use tokio::time::Instant;
+
+    #[tokio::test(start_paused = true)]
+    async fn acknowledged_members_are_skipped_as_unanswered_installs_back_off() {
+        let first = ServerClient::new("http://127.0.0.1:1").unwrap();
+        let pending = ServerClient::new("http://127.0.0.1:2").unwrap();
+        let delays_ms = [
+            200u64, 400, 800, 1600, 3_200, 6_400, 12_800, 25_600, 51_200, 102_400, 204_800, 300_000, 300_000,
+        ];
+        let acknowledged = RefCell::new(Vec::new());
+        let retried = RefCell::new(Vec::new());
+        let report = Reporter::new(ChangeStep::Promoting, &no_progress);
+        install_on_each(7, &[(1, &first), (2, &pending)], report, |client| async {
+            if std::ptr::eq(client, &first) {
+                acknowledged.borrow_mut().push(Instant::now());
+                return Ok(());
+            }
+            let mut attempts = retried.borrow_mut();
+            attempts.push(Instant::now());
+            if attempts.len() <= delays_ms.len() {
+                return Err(Error::NodeUnreachable {
+                    node_id: "2".into(),
+                    reason: "offline".into(),
+                });
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let attempts = retried.into_inner();
+        assert_eq!(acknowledged.into_inner(), [attempts[0]]);
+        let intervals: Vec<_> = attempts
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).as_millis())
+            .collect();
+        assert_eq!(intervals, delays_ms.map(u128::from));
+    }
+}

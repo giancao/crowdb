@@ -1102,6 +1102,11 @@ async fn damaged_replica_is_replaced_while_the_group_is_written() {
     }
 
     let before = acknowledged.load(Ordering::Acquire);
+    let servers: Vec<_> = ips
+        .iter()
+        .map(|ip| ServerClient::new(format!("http://{ip}:7000")).unwrap())
+        .collect();
+    let watch = super::web_reconfiguration::Watch::start(&servers);
     let path = "/api/stores/7/groups/70/replicas/2/replace";
     let replaced = change_done(&http, &base, path, Value::Null).await;
     assert_eq!(replaced["replica_id"], 4);
@@ -1113,6 +1118,9 @@ async fn damaged_replica_is_replaced_while_the_group_is_written() {
     eprintln!("replace under writes: {before} writes before, {during} during the replacement");
 
     assert_started_from_the_local_tree(4, covered).await;
+    let (_, installed) = group_on(&servers[1]).await;
+    watch.assert_replacement(2, &installed, covered);
+    watch.end().await;
     group_until(&http, &base, "three running replicas", |group| {
         group["state"] == "healthy"
             && [1, 3, 4]

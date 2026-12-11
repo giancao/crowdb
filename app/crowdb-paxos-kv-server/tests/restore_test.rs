@@ -3,6 +3,19 @@
 
 //! Tests for restore mode (R104): local-disk scan + restart rebuild.
 
+#[cfg(target_os = "linux")]
+#[path = "restore/cold_history.rs"]
+mod cold_history;
+#[cfg(target_os = "linux")]
+#[path = "restore/proposal_identity.rs"]
+mod proposal_identity;
+#[cfg(target_os = "linux")]
+#[path = "restore/recovery_cost.rs"]
+mod recovery_cost;
+#[cfg(target_os = "linux")]
+#[path = "restore/voters.rs"]
+mod voters;
+
 use crowdb_paxos_kv_server::recovery::restore::{group0_exists, scan_local_groups};
 
 // ── Unit tests: scan_local_groups / group0_exists ───────────────

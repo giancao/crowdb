@@ -370,9 +370,8 @@ pub async fn execute(ctx: &MembershipContext, leads: &LeaderProbe, store_id: u64
     let Ok(snapshot) = ctx.operations().update(&found, taken).await else {
         return;
     };
-    // A write is a slot of Group 0 after the one it replaced. One that is
-    // not was answered without being written, and what is read next is the
-    // record as it was before.
+    // A new claim must occupy a later Group 0 slot. Leave an inconsistent
+    // acknowledgement for the next scan to resolve before contacting a node.
     if snapshot.revision() <= found.revision() {
         tracing::warn!(
             s = store_id,
@@ -382,6 +381,7 @@ pub async fn execute(ctx: &MembershipContext, leads: &LeaderProbe, store_id: u64
             revision = snapshot.revision(),
             "the write that took a membership operation is not after the record it replaced"
         );
+        return;
     }
     let mut held = Held { ctx, leads, snapshot };
     // An executor before this one may have ended anywhere, and may still

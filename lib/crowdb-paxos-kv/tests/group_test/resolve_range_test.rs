@@ -16,6 +16,7 @@ use crate::test_util::encode_put_payload;
 use crowdb_paxos_kv::cluster::group::PxGroup;
 use crowdb_paxos_kv::cluster::group_resolve::ResolveRound;
 use crowdb_paxos_kv::paxos::roles::{PxAcceptReply, PxBallot, PxLogEntry};
+use crowdb_paxos_kv::wal::{segment::WalSegment, IoBackend, WALRecord};
 
 fn entry(term: u64, leader_id: u64, value: &[u8]) -> PxLogEntry {
     PxLogEntry {
@@ -260,11 +261,18 @@ async fn a_recovering_leader_resolves_a_slot_a_member_has_applied() {
     cluster.shutdown().await;
 }
 
+/// Leave segment 1 as it would be after a crash between the durable write and its seal.
+async fn write_unsealed_promise(backend: &IoBackend, root: &std::path::Path, promise: &WALRecord) {
+    let mut segment = WalSegment::create(backend, &root.join("group1"), 1, 1)
+        .await
+        .unwrap();
+    segment.append(promise).await.unwrap();
+    segment.fdatasync().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn repairing_a_segment_fetches_chosen_bytes_without_replaying_a_minority_vote() {
-    use crowdb_paxos_kv::wal::{
-        record::WALRecord, replay::replay_group, IoBackend, SegmentRepairWal, WalConfig, WalEngine,
-    };
+    use crowdb_paxos_kv::wal::{replay::replay_group, SegmentRepairWal, WalConfig};
     let cluster = start_cluster_without_drivers(&[1, 2, 3]).await;
     let chosen = entry(7, 1, b"original");
     accept(&cluster, &[1, 2], &chosen).await;
@@ -285,12 +293,8 @@ async fn repairing_a_segment_fetches_chosen_bytes_without_replaying_a_minority_v
     let temp = crowdb_test_harness::test_dirs::tempdir_in_test_data("peer-segment-repair");
     let disks = [temp.path().to_path_buf()];
     let backend = Arc::new(IoBackend::block_device());
-    let wal = WalEngine::create(backend.clone(), WalConfig::with_root(disks[0].clone()), 1)
-        .await
-        .unwrap();
     let promise = WALRecord::from_promised(1, 1, 21, PxBallot::new(4, 3));
-    wal.append(&promise).await.unwrap();
-    drop(wal);
+    write_unsealed_promise(&backend, temp.path(), &promise).await;
     let reopen = || async {
         let replay = replay_group(&backend, &disks, 1).await.unwrap();
         assert!(replay
@@ -357,7 +361,7 @@ async fn sigkill_between_repair_windows_keeps_the_original_promise_and_each_chos
     use crowdb_paxos_kv::{
         cluster::{PxLocalReplica, PxLocalReplicaRole},
         paxos::roles::PxProposalNumber,
-        wal::{replay::replay_group, IoBackend, SegmentRepairWal, WALRecord, WalConfig, WalEngine},
+        wal::{replay::replay_group, SegmentRepairWal, WalConfig},
     };
     const ROOT: &str = "CROWDB_TEST_INTERRUPTED_SEGMENT_REPAIR";
     const PHASE: &str = "CROWDB_TEST_SEGMENT_REPAIR_WINDOW";
@@ -396,13 +400,9 @@ async fn sigkill_between_repair_windows_keeps_the_original_promise_and_each_chos
     let tmp = crowdb_test_harness::test_dirs::tempdir_in_test_data("killed-during-segment-repair");
     let root = tmp.path().to_path_buf();
     let backend = Arc::new(IoBackend::block_device());
-    let wal = WalEngine::create(backend.clone(), WalConfig::with_root(root.clone()), 1)
-        .await
-        .unwrap();
     let higher = PxProposalNumber::new(21, PxBallot::new(4, 3));
     let promise = WALRecord::from_promised(1, higher.term, 1, higher.ballot);
-    wal.append(&promise).await.unwrap();
-    drop(wal);
+    write_unsealed_promise(&backend, &root, &promise).await;
     for phase in 1..=2 {
         let mut child=tokio::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact","resolve_range::sigkill_between_repair_windows_keeps_the_original_promise_and_each_chosen_payload_once"])

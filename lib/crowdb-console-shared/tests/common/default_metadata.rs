@@ -34,6 +34,14 @@ impl TestDefaultMetadata {
     /// through `layer`, for a test that watches the requests a node gets.
     #[allow(dead_code)]
     pub async fn start_layered(members: &[u64], layer: impl Fn(axum::Router) -> axum::Router) -> Self {
+        Self::start_configured(members, |_, router| layer(router), |_| {}).await
+    }
+
+    pub async fn start_configured(
+        members: &[u64],
+        layer: impl Fn(u64, axum::Router) -> axum::Router,
+        configure: impl Fn(&mut PaxosKvConfig),
+    ) -> Self {
         let authority = TestPreparationAuthority::start(members).await;
         let accepted = preparation::reserve(&authority.ctx, &authority.bootstrap.identity)
             .await
@@ -44,7 +52,7 @@ impl TestDefaultMetadata {
         let mut endpoints = Vec::new();
         for (index, node) in members.iter().enumerate() {
             let path = root.path().join(format!("node-{node}"));
-            let config = PaxosKvConfig {
+            let mut config = PaxosKvConfig {
                 config_root: path.join("config"),
                 data_root: path.join("data"),
                 wal_root: path.join("wal"),
@@ -52,21 +60,26 @@ impl TestDefaultMetadata {
                 crowtree_store_kind: "mem-block".into(),
                 ..PaxosKvConfig::for_tests()
             };
+            configure(&mut config);
             let registry = Arc::new(PaxosKvStoreRegistry::with_config(config));
             let store = if index == 0 {
                 Arc::clone(&authority.store)
             } else {
-                let store = Arc::new(PxKvStore::new(0, "127.0.0.1:0".parse().unwrap()));
+                let mut store = PxKvStore::new(0, "127.0.0.1:0".parse().unwrap());
+                store.set_metrics_registry(Arc::new(std::sync::Mutex::new(
+                    crowdb_paxos_kv::metrics::MetricsRegistry::new(),
+                )));
+                let store = Arc::new(store);
                 store.start().await.unwrap();
                 store
             };
             registry.add_store(0, &store);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let origin = format!("http://{}", listener.local_addr().unwrap());
-            let router = layer(mgmt::router(AppState::with_authority(
-                registry,
-                authority.ctx.kv_arc().clone(),
-            )));
+            let router = layer(
+                *node,
+                mgmt::router(AppState::with_authority(registry, authority.ctx.kv_arc().clone())),
+            );
             servers.push(tokio::spawn(async move {
                 axum::serve(listener, router).await.unwrap();
             }));

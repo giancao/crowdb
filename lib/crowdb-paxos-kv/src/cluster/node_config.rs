@@ -141,13 +141,27 @@ impl NodeConfig {
     }
 }
 
+/// Points at which a storage test can interrupt a real group installation.
+#[cfg(feature = "test-util")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigWritePoint {
+    BeforeRename,
+    AfterRename,
+    AfterDirectorySync,
+}
+
+#[cfg(feature = "test-util")]
+type WriteObserver = fn(&Path, ConfigWritePoint);
+
 /// File-based store for the per-node config cache.
 ///
 /// The config file lives at `{config_root}/node-config.json`. All groups
-/// on this node share one file. Writes are atomic (tmp + fsync + rename).
+/// on this node share one file. Writes sync the temporary file, rename it, then sync its directory.
 #[derive(Clone, Debug)]
 pub struct NodeConfigStore {
     config_path: PathBuf,
+    #[cfg(feature = "test-util")]
+    observer: Arc<OnceLock<WriteObserver>>,
 }
 
 impl NodeConfigStore {
@@ -156,7 +170,27 @@ impl NodeConfigStore {
     #[must_use]
     pub fn new(config_root: impl AsRef<Path>) -> Self {
         let config_path = config_root.as_ref().join("node-config.json");
-        Self { config_path }
+        Self {
+            config_path,
+            #[cfg(feature = "test-util")]
+            observer: Arc::default(),
+        }
+    }
+
+    /// Attach a test observer to this store and its clones.
+    ///
+    /// # Errors
+    /// Returns the unused observer if one is already installed.
+    #[cfg(feature = "test-util")]
+    pub fn observe_writes_for_tests(&self, observer: WriteObserver) -> Result<(), WriteObserver> {
+        self.observer.set(observer)
+    }
+
+    #[cfg(feature = "test-util")]
+    fn observe(&self, point: ConfigWritePoint) {
+        if let Some(observer) = self.observer.get() {
+            observer(&self.config_path, point);
+        }
     }
 
     /// Path to the config file (for diagnostics / tests).
@@ -200,7 +234,13 @@ impl NodeConfigStore {
     /// Returns IO error if the file exists but cannot be read.
     pub async fn load_group(&self, store_id: u64, group_id: u64) -> io::Result<Option<PxGroupConfig>> {
         let config = self.load().await?;
-        Ok(config.group(store_id, group_id).map(|g| PxGroupConfig {
+        let Some(g) = config.group(store_id, group_id) else {
+            return Ok(None);
+        };
+        // A previous process may have exited after rename but before its directory sync.
+        // Make this version durable before the restored group can vote or confirm a retry.
+        self.sync_parent().await?;
+        Ok(Some(PxGroupConfig {
             group_id: g.group_id,
             term: g.term,
             members: g.members.clone(),
@@ -274,14 +314,24 @@ impl NodeConfigStore {
             file.sync_all().await?;
         }
 
+        #[cfg(feature = "test-util")]
+        self.observe(ConfigWritePoint::BeforeRename);
         fs::rename(&tmp_path, &self.config_path).await?;
-
-        if let Some(parent) = self.config_path.parent() {
-            if let Ok(dir) = fs::File::open(parent).await {
-                let _ = dir.sync_all().await;
-            }
-        }
-
+        #[cfg(feature = "test-util")]
+        self.observe(ConfigWritePoint::AfterRename);
+        self.sync_parent().await?;
+        #[cfg(feature = "test-util")]
+        self.observe(ConfigWritePoint::AfterDirectorySync);
         Ok(())
+    }
+
+    async fn sync_parent(&self) -> io::Result<()> {
+        let parent = self
+            .config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let directory = fs::File::open(parent).await?;
+        directory.sync_all().await
     }
 }

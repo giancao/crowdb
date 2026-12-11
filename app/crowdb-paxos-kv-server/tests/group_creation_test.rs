@@ -5,6 +5,9 @@
 mod common;
 #[path = "group_creation/damaged_system_quorum.rs"]
 mod damaged_system_quorum;
+#[cfg(target_os = "linux")]
+#[path = "group_creation/install_durability.rs"]
+mod install_durability;
 #[path = "common/system_bootstrap.rs"]
 mod system_bootstrap;
 #[path = "group_creation/system_install_requests.rs"]
@@ -344,6 +347,34 @@ async fn an_install_carries_the_membership_boundary() {
     );
 
     assert_eq!(install(9, 2, 6).await.unwrap().status(), StatusCode::CONFLICT);
+    let base = format!("{}/stores/0/groups/1/remotes", fixture.origin);
+    let mut topology = fixture.store.status();
+    topology.listen_addr = Some("127.0.0.1:8".into());
+    topology.groups[0].local_replica_id = 8;
+    let batch = json!({"stores": [topology]});
+    for (boundary, expected) in [
+        (7, StatusCode::OK),
+        (6, StatusCode::CONFLICT),
+        (8, StatusCode::CONFLICT),
+    ] {
+        assert_eq!(install(8, 1, boundary).await.unwrap().status(), expected);
+        for request in [
+            client.post(format!("{base}/batch")).json(&batch),
+            client.delete(format!("{base}/9")),
+        ] {
+            let reply = request
+                .header("x-crowdb-membership-epoch", 1)
+                .header("x-crowdb-membership-boundary-slot", boundary)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(reply.status(), expected, "{}", reply.text().await.unwrap());
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(fixture.registry.config.config_root.join("node-config.json")).unwrap(),
+        persisted
+    );
     let group = fixture.store.get_group(1).unwrap();
     assert_eq!(
         (group.membership_epoch(), group.membership_boundary_slot()),
@@ -361,6 +392,12 @@ async fn an_install_carries_the_membership_boundary() {
     let result: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(result["leader"], false);
     assert_eq!(result["done"], false);
+    assert_eq!(install(9, 2, 8).await.unwrap().status(), StatusCode::OK);
+    let group = fixture.store.get_group(1).unwrap();
+    assert_eq!(
+        (group.membership_epoch(), group.membership_boundary_slot()),
+        (2, 8)
+    );
 }
 
 fn encode_put_payload(key: &[u8], value: &[u8]) -> Vec<u8> {

@@ -180,9 +180,13 @@ async fn group_removal_waits_for_independent_block_reader_after_tree_close() {
     drop(tree);
     drop(fixture.group.take());
 
-    let (status, body) = fixture.request(Method::DELETE, "/stores/1/groups/1").await;
+    let path = "/stores/1/groups/1";
+    let (status, body) = fixture.request(Method::DELETE, path).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert!(body.contains("old Tree release"), "{body}");
+    let (status, body) = fixture.request(Method::DELETE, path).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(body.contains("a node directory operation is executing"), "{body}");
     tokio::time::timeout(DEADLINE, closed.wait())
         .await
         .unwrap()
@@ -199,6 +203,8 @@ async fn group_removal_waits_for_independent_block_reader_after_tree_close() {
         .unwrap();
     assert!(!fixture.engine_marker.exists());
     assert!(!fixture.wal_marker.exists());
+    let (status, body) = fixture.request(Method::DELETE, path).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 }
 
 #[tokio::test(flavor = "current_thread")]
