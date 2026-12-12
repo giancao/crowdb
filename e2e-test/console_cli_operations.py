@@ -292,6 +292,91 @@ def data(cluster):
                                              "--key", prefix + suffix, endpoint=cluster.endpoint(1))
 
 
+
+def chunks(cluster):
+    """The four read-only chunk queries agree with the Web console and report an owner that cannot answer."""
+    cluster.invoke("s3", "bucket", "put", "cli-chunks")
+    cluster.invoke("s3", "object", "put", "cli-chunks", "witness", "--text", "chunk-query-" + cluster.run_id)
+
+    listed, after = [], None
+    while True:
+        page = json.loads(cluster.invoke("chunk", "list", "--json", "--limit", "256",
+                                         *(("--after", after) if after else ())))
+        assert not page["failures"] and page["owners"] == 3, page
+        listed += page["chunks"]
+        after = page["next"]
+        if not after:
+            break
+    # Wal, BtreePage, PageIndex and Stream chunks belong to the services; 5 and 6 hold S3 objects.
+    s3 = [chunk["id_hex"] for chunk in listed if chunk["chunk_type"] in (5, 6)]
+    assert s3, [(chunk["id_hex"], chunk["chunk_type"]) for chunk in listed]
+    target = s3[0]
+    shown = cluster.invoke("chunk", "list", "--limit", "256")
+    assert "owners 3, next" in shown and target in shown or len(listed) > 256, shown
+
+    detail = json.loads(cluster.invoke("chunk", "get", target, "--json"))
+    web = request(cluster.endpoint(1), f"/api/chunks/{target}")
+    assert detail["chunk"]["id_hex"] == target and detail["chunk"]["strips"] == web["chunk"]["strips"], (detail, web)
+    shown = cluster.invoke("chunk", "get", target, endpoint=cluster.endpoint(2))
+    assert shown.startswith("chunk " + target) and "\nstrip " in shown and " disk " in shown, shown
+
+    owners = {}
+    for layer in ("service", "storage"):
+        owners[layer] = json.loads(cluster.invoke("chunk", "hash-slots", "--layer", layer, "--view", "bitmap",
+                                                  "--json"))["owners"]
+        assert len(owners[layer]) == 1024, (layer, len(owners[layer]))
+        assert ": 1024 hash slots" in cluster.invoke("chunk", "hash-slots", "--layer", layer, "--view", "bitmap")
+    instance = owners["service"][0]
+    window = json.loads(cluster.invoke("chunk", "hash-slots", "--layer", "service", "--instance-id", instance,
+                                       "--limit", "100", "--json"))
+    assert window["assigned"] and window["owned_count"] == owners["service"].count(instance), window
+    assert window["hash_slots"][0] == 0, window
+
+    # The chunk record lives in the storage group that owns its hash slot and decodes its CCHK v3 metadata.
+    matched, owner_group = None, None
+    for owner in sorted(set(owners["storage"])):
+        store, group = owner.split("/")
+        start = None
+        while matched is None:
+            page = json.loads(cluster.invoke("chunk", "list", "--store", store, "--group", group, "--json",
+                                             "--limit", "256", *(("--start-after", start) if start else ())))
+            matched = next((item for item in page["items"] if item["chunk_id"] == target), None)
+            if matched is not None:
+                owner_group = (store, group)
+                break
+            start = page["next_start_after"]
+            if not start:
+                break
+    assert matched is not None, ("no storage group lists the chunk record", target, sorted(set(owners["storage"])))
+    assert matched["chunk_type"] in (5, 6), matched
+    assert matched["state"] is not None and matched["capacity"] and matched["strip_count"] >= 1, matched
+    group_text = cluster.invoke("chunk", "list", "--store", owner_group[0], "--group", owner_group[1], "--limit", "256")
+    assert target in group_text and "(undecodable record" not in group_text, group_text
+
+    # A frozen ChunkDB keeps its registration but cannot answer within the owner deadline.
+    victim = cluster.servers[0]
+    node = json.loads(cluster.command("exec", victim, "cat", "/opt/crowdb/data/node-binding.json"))["node_id"]
+    service = next(item["id"] for item in request(cluster.endpoint(0), "/api/servers")
+                   if item["node_id"] == node and item["service_type"] == "chunkdb")
+    status = json.loads(cluster.command("exec", victim, "cat", "/opt/crowdb/run/status/monitor.json"))
+    pid = str(status["services"][service]["pid"])
+    cluster.command("exec", victim, "sh", "-c", 'kill -STOP "$1"', "freeze", pid)
+    try:
+        partial = json.loads(cluster.invoke("chunk", "list", "--json", "--limit", "1", expected_exit=2))
+    finally:
+        cluster.command("exec", victim, "sh", "-c", 'kill -CONT "$1"', "thaw", pid)
+    assert partial["next"] is None and len(partial["failures"]) == 1, partial
+    assert partial["failures"][0]["owner"] and partial["failures"][0]["error"], partial
+    assert "the list is partial" in cluster.last_stderr, cluster.last_stderr
+
+    def answered():
+        try:
+            return not json.loads(cluster.invoke("chunk", "list", "--json", "--limit", "1"))["failures"]
+        except AssertionError:
+            return False
+    wait(answered, bool, "the thawed ChunkDB answers the list again", seconds=60)
+
+
 def unreachable_member(cluster):
     """Freeze one voter, remove it by CLI, and observe cleanup when its node returns."""
     store, group = "9", "90"

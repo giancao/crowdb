@@ -294,8 +294,10 @@ pub mod chunk_task_fb {
     pub use crate::chunk_task_generated::crowdb::rpc::proto::FBInt128;
 }
 
+pub mod chunk_record_codec;
 pub mod chunk_task_value;
 pub mod timing;
+pub use chunk_record_codec::{decode_chunk_record, encode_chunk_record, ChunkRecordCodecError};
 pub use chunk_task_value::{decode_chunk_task_value, encode_chunk_task_value, ChunkTaskValueError};
 
 /// Zero-copy flatbuffer wrapper classes (design-crowdb-rpc.md §6).

@@ -59,6 +59,10 @@ name = "direct_cli_test"
 path = "tests/direct_cli_test.rs"
 
 [[test]]
+name = "chunk_cli_test"
+path = "tests/chunk_cli_test.rs"
+
+[[test]]
 name = "diskdb_bench_test"
 path = "tests/diskdb_bench_test.rs"
 

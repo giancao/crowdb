@@ -194,6 +194,13 @@ DISKDB_CASES = (
     Case("diskdb.allocation", "diskdb::allocation::allocate_commit_and_free_through_client"),
     Case("diskdb.ownership", "diskdb::ownership::wrong_owner_free_is_ignored_by_compaction"),
     Case("diskdb.reuse", "diskdb::space_reuse::exhaust_free_compact_and_reuse_exact_space"),
+    Case("diskdb.rebalance", "diskdb::rebalance::added_empty_disk_converges_through_service_timer",
+         native_client=True, native_disk_gib=(1, 1, 1), native_zone_gib=(1, 1, 1),
+         service_overrides=(
+             ("diskdb", "[rebalance]\nplan_interval_secs = 2\nhysteresis_secs = 2\nzone_delay_secs = 0\nmin_target_free_bytes = 0\nimbalance_threshold_pct = 20\n"),
+             ("chunkdb", "[lifecycle]\nlayout_validity_ms = 1000\n"),
+         ),
+         client_timeout=300),
 )
 
 DEPLOYMENT_CASES = (
@@ -490,6 +497,7 @@ CONSOLE_OPERATION_CASES = (
     Case("console.cli.container", "console::cli_container::logical_round_trip", cli_replay="logical"),
     Case("console.cli.container", "console::cli_container::data_round_trip", cli_replay="data"),
     Case("console.cli.container", "console::cli_container::disk_round_trip", cli_replay="disk"),
+    Case("console.cli.container", "console::cli_container::chunk_queries", cli_replay="chunk"),
     Case("console.managed", "console::managed::authority_outage", console_browser="Node authority outage rejects mutations and marks retained observations stale"),
     Case("console.managed", "console::managed::hardware_and_user_flows", console_browser="Managed native KV, Iceberg, S3, Dataset and Chunk operations retain hardware boundaries"),
     Case("console.browser.kv", "console::browser_kv::pagination", shell_browser="Group selection opens data directly; pages replace rows and expose complete values"),
@@ -725,7 +733,7 @@ def allocate_cluster(case, image, artifacts, bundle, data_root):
     if case.cli_replay:
         if case.cli_replay in ("unreachable", "readable-install", "web-controls", "recorded-install", "group-deletion", "healthy-migration", "frozen-leader", "stopped-follower", "group-zero-survivor"):
             return CliMembershipCluster(image, artifacts, bundle, data_root=data_root)
-        if case.cli_replay in ("attachment", "observation", "hardware", "logical", "data", "disk"):
+        if case.cli_replay in ("attachment", "observation", "hardware", "logical", "data", "disk", "chunk"):
             return CliAttachedCluster(image, artifacts, bundle, data_root=data_root)
         return CliContainerCluster(image, artifacts, bundle, checkpoint=case.cli_replay, data_root=data_root,
                                    service_overrides=case.service_overrides)

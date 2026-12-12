@@ -42,6 +42,9 @@ pub struct DiskdbClientPool {
     /// Populated from the topology cache's `DiskGroupEntry` list.
     /// Used for precise `free_blocks` routing.
     disk_id_to_dg: ArcSwap<HashMap<DiskId, u64>>,
+    /// Live topology cache consulted first so newly admitted disks resolve
+    /// before any allocation refreshes `disk_id_to_dg`.
+    topology: Option<crate::topology::TopologyCache>,
     /// Shared crowdb-rpc transport.
     transport: Arc<DiskdbRpcTransport>,
     /// Last successful (or in-flight) group-0 refresh. One caller refreshes
@@ -63,6 +66,7 @@ impl DiskdbClientPool {
             svc,
             endpoints: ArcSwap::from_pointee(HashMap::new()),
             disk_id_to_dg: ArcSwap::from_pointee(HashMap::new()),
+            topology: None,
             transport: Arc::new(DiskdbRpcTransport::with_pool_size(pool_size, workers)),
             registry_refresh_interval_ms: crowdb_common::config::default_route_refresh_interval_ms(),
             last_registry_refresh_ms: AtomicU64::new(0),
@@ -75,9 +79,18 @@ impl DiskdbClientPool {
         self
     }
 
+    #[must_use]
+    pub fn with_topology(mut self, topology: crate::topology::TopologyCache) -> Self {
+        self.topology = Some(topology);
+        self
+    }
+
     /// Update the `disk_id → disk_group_id` reverse lookup cache from
-    /// a topology snapshot. Called by the topology refresh loop.
+    /// a topology snapshot. No-op when live `TopologyCache` lookup is wired.
     pub fn update_disk_id_lookup(&self, entries: &[crowdb_protocol::sysdata::DiskGroupEntry]) {
+        if self.topology.is_some() {
+            return;
+        }
         let mut refreshed = HashMap::new();
         for entry in entries {
             for disk_id in &entry.value.disk_ids {
@@ -89,7 +102,10 @@ impl DiskdbClientPool {
 
     /// Look up the disk-group ID for a disk_id (reverse lookup).
     pub(crate) fn dg_for_disk(&self, disk_id: &DiskId) -> Option<u64> {
-        self.disk_id_to_dg.load().get(disk_id).copied()
+        self.topology
+            .as_ref()
+            .and_then(|topology| topology.disk_group_for_disk(disk_id))
+            .or_else(|| self.disk_id_to_dg.load().get(disk_id).copied())
     }
 
     /// Resolve the endpoint for the diskdb instance owning
@@ -368,5 +384,10 @@ impl DiskdbClientPool {
             .collect();
         entries.sort_unstable_by_key(|(disk_group_id, _)| *disk_group_id);
         entries
+    }
+
+    /// Expose reverse disk-to-group lookup for regression tests.
+    pub fn dg_for_disk_for_tests(&self, disk_id: &DiskId) -> Option<u64> {
+        self.dg_for_disk(disk_id)
     }
 }

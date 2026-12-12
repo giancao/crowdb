@@ -466,3 +466,100 @@ fn disk_snapshot_survives_membership_changes() {
     assert_eq!(dg.disk_snapshot().len(), 2);
     assert_eq!(retained.len(), 2);
 }
+
+fn selected(dg: &DdbDiskGroup, exclude: &[DiskId]) -> DiskId {
+    dg.allocate_block(1, exclude, CAS_RETRY, ZONE_ROTATE)
+        .unwrap()
+        .0
+        .disk_id
+}
+
+fn prefill(dg: &DdbDiskGroup, disk: u64, units: u32) {
+    let disk = dg
+        .disk_snapshot()
+        .iter()
+        .find(|candidate| candidate.disk_id == disk_id(disk))
+        .unwrap()
+        .clone();
+    disk.disk_allocate(units, CAS_RETRY, ZONE_ROTATE).unwrap();
+}
+
+#[test]
+fn load_aware_sequence_fills_the_colder_disk_until_utilization_catches_up() {
+    let dg = make_dg_with_disks(&[(1, 1, 100), (2, 1, 100)]);
+    prefill(&dg, 1, 90);
+    let picks: Vec<_> = (0..100).map(|_| selected(&dg, &[])).collect();
+    assert!(picks[..90].iter().all(|disk| *disk == disk_id(2)), "{picks:?}");
+    let used = |disk| picks.iter().filter(|pick| **pick == disk_id(disk)).count();
+    assert_eq!((90 + used(1), used(2)), (95, 95));
+}
+
+#[test]
+fn without_load_awareness_the_cursor_alternates_regardless_of_usage() {
+    let dg = make_dg_with_disks(&[(1, 1, 100), (2, 1, 100)]);
+    prefill(&dg, 1, 90);
+    dg.set_allocation_policy(false, LoadAwareWeight::FreeBytes);
+    let picks: Vec<_> = (0..10).map(|_| selected(&dg, &[])).collect();
+    assert!(picks.windows(2).all(|pair| pair[0] != pair[1]), "{picks:?}");
+    assert_eq!(picks.iter().filter(|pick| **pick == disk_id(1)).count(), 5);
+}
+
+#[test]
+fn equal_utilization_picks_are_deterministic_and_exclusions_are_strict() {
+    let sequence = || {
+        let dg = make_dg_with_disks(&[(1, 1, 100), (2, 1, 100), (3, 1, 100)]);
+        (0..12).map(|_| selected(&dg, &[])).collect::<Vec<_>>()
+    };
+    let first = sequence();
+    assert_eq!(first, sequence());
+    let dg = make_dg_with_disks(&[(1, 1, 100), (2, 1, 100), (3, 1, 100)]);
+    prefill(&dg, 1, 50);
+    prefill(&dg, 3, 50);
+    for _ in 0..60 {
+        assert_ne!(selected(&dg, &[disk_id(2)]), disk_id(2));
+    }
+}
+
+#[test]
+fn unequal_capacities_follow_free_bytes_or_used_fraction() {
+    // Disk 1: 100 of 200 units used (50%, 100 free). Disk 2: 20 of 100 (20%, 80 free).
+    for (weight, expected) in [
+        (LoadAwareWeight::FreeBytes, disk_id(1)),
+        (LoadAwareWeight::InverseUsedPct, disk_id(2)),
+    ] {
+        let dg = make_dg_with_disks(&[(1, 1, 200), (2, 1, 100)]);
+        prefill(&dg, 1, 100);
+        prefill(&dg, 2, 20);
+        dg.set_allocation_policy(true, weight);
+        assert_eq!(selected(&dg, &[]), expected, "{weight:?}");
+    }
+}
+
+#[test]
+fn zero_capacity_and_large_byte_counts_neither_divide_by_zero_nor_overflow() {
+    let large = DiskValue {
+        unit_size_bytes: u32::MAX,
+        ..make_disk_value()
+    };
+    let dg = Arc::new(DdbDiskGroup::new(DG, 1, 1));
+    dg.set_status(HwStatus::Up);
+    // A disk without zones reports zero capacity.
+    let empty = Arc::new(DdbDisk::new(disk_id(1), DG, 1, 1, make_disk_value()));
+    empty.set_effective_status(HwStatus::Up);
+    dg.add_disk(empty);
+    for (low, used) in [(2, 3_000_000), (3, 1_000_000)] {
+        let disk = Arc::new(DdbDisk::new(disk_id(low), DG, 1, 1, large.clone()));
+        disk.set_effective_status(HwStatus::Up);
+        let zone = Arc::new(DdbZone::new(disk_id(low), 0, DG, 4_000_000));
+        disk.add_zone(&zone);
+        disk.rebuild_active_zones(ZONE_ROTATE);
+        disk.disk_allocate(used, CAS_RETRY, ZONE_ROTATE).unwrap();
+        dg.add_disk(disk);
+    }
+    for weight in [LoadAwareWeight::FreeBytes, LoadAwareWeight::InverseUsedPct] {
+        dg.set_allocation_policy(true, weight);
+        for _ in 0..3 {
+            assert_eq!(selected(&dg, &[]), disk_id(3), "{weight:?}");
+        }
+    }
+}

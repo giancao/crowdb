@@ -110,7 +110,26 @@ fn config_defaults_match_design() {
     assert_eq!(config.rebalance.imbalance_threshold_pct, 20);
     assert_eq!(config.rebalance.max_jobs_per_cycle, 1);
     assert_eq!(config.rebalance.zone_delay_secs, 3);
+    assert_eq!(config.rebalance.hysteresis_secs, 600);
+    assert_eq!(config.rebalance.min_target_free_bytes, 1 << 30);
     assert!(config.allocator.load_aware);
+}
+
+#[test]
+fn rebalance_convergence_keys_parse_and_keep_their_defaults_when_absent() {
+    let parse = |rebalance: &str| toml::from_str::<DdbConfig>(&format!("[server]\n[rebalance]\n{rebalance}"));
+    let config = parse("hysteresis_secs = 0\nmin_target_free_bytes = 0\n").unwrap();
+    assert_eq!(config.rebalance.hysteresis_secs, 0);
+    assert_eq!(config.rebalance.min_target_free_bytes, 0);
+    assert_eq!(config.rebalance.imbalance_threshold_pct, 20);
+    assert!(validate(&config).is_ok());
+    let partial = parse("imbalance_threshold_pct = 10\n").unwrap();
+    assert_eq!(partial.rebalance.hysteresis_secs, 600);
+    assert_eq!(partial.rebalance.min_target_free_bytes, 1 << 30);
+    assert!(parse("min_target_free_bytes = -1\n").is_err());
+    let example: DdbConfig = toml::from_str(include_str!("../conf/crowdb_diskdb_config.toml")).unwrap();
+    assert_eq!(example.rebalance.hysteresis_secs, 600);
+    assert_eq!(example.rebalance.min_target_free_bytes, 1 << 30);
 }
 
 #[test]

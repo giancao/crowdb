@@ -33,6 +33,7 @@ russh = "0.45"
 async-trait = "0.1"
 crowdb-protocol = { path = "../crowdb-protocol" }
 crowdb-paxos-kv-client = { path = "../crowdb-paxos-kv-client" }
+crowdb-chunkdb-client = { path = "../crowdb-chunkdb-client" }
 
 [dev-dependencies]
 bincode = "1"
@@ -46,7 +47,6 @@ axum = "0.7"
 # `KvClient` wrapper is gone; that test now exercises the real
 # `crowdb-paxos-kv-client` crate end-to-end instead).
 crowdb-paxos-kv-client = { path = "../crowdb-paxos-kv-client", features = ["test-util"] }
-crowdb-chunkdb-client = { path = "../crowdb-chunkdb-client" }
 crowdb-rpc-ffi = { path = "../crowdb-rpc/ffi", features = ["test-util"] }
 crowdb-test-harness = { path = "../crowdb-test-harness" }
 

@@ -519,6 +519,52 @@ async fn check_append_failure(failure: IoError, fallback: bool) {
 }
 
 #[tokio::test]
+async fn known_size_append_sizes_members_from_a_half_mebibyte_unit() {
+    const UNIT_KB: u32 = 512;
+    let allocator = Arc::new(MockChunkAllocator::new());
+    let dir = test_dirs::tempdir_in_test_data("chunk-client");
+    let disk = Arc::new(LocalFileDiskWriter::new(dir.path()));
+    let mut cfg = (*test_config(64 * 1024 * 1024)).clone();
+    cfg.large_known_member_bytes = Some(2 * 1024 * 1024);
+    let cfg = Arc::new(cfg);
+    let mut chunk = crowdb_chunk_client::ChunkPrefetch::new(
+        allocator.clone(),
+        ec_4_1(),
+        cfg.clone(),
+        crowdb_protocol::CHUNK_TYPE_S3_DEDICATED,
+    )
+    .on_demand()
+    .await
+    .unwrap();
+    for (index, strip) in chunk.strips.iter_mut().enumerate() {
+        strip.unit_kb = UNIT_KB;
+        strip.capacity = 4 * UNIT_KB;
+        strip.chunk_offset = u32::try_from(index).unwrap() * 4 * UNIT_KB;
+    }
+    chunk.capacity = chunk.strips.iter().map(|s| s.capacity).sum();
+    let allocated = u64::from(chunk.capacity) * 1024;
+    let mut writer = ChunkWriter::new(allocator.clone(), disk, ec_4_1(), cfg);
+    // Five more 2 MiB stripe rows are needed; a 2 MiB member cap allows four
+    // 512 KiB units per member, where a 1 MiB assumption would allow two.
+    writer
+        .open(chunk, Some(allocated + 8 * 1024 * 1024 + 1024))
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while allocator.snapshot().append_calls == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    {
+        let state = allocator.snapshot();
+        assert_eq!(state.append_widths[0], 4);
+        assert_eq!(state.append_strip_counts[0], 1);
+    }
+    writer.abort().await.unwrap();
+}
+
+#[tokio::test]
 async fn stale_prefetch_reuses_the_strip_already_appended_by_another_writer() {
     let allocator = Arc::new(MockChunkAllocator::new());
     let temp = test_dirs::tempdir_in_test_data("chunk-client");

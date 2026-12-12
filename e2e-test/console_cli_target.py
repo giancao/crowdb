@@ -138,6 +138,7 @@ class CliAttachedCluster(CliClient, Cluster):
                          "hardware": console_cli_operations.hardware,
                          "logical": console_cli_operations.logical,
                          "disk": console_cli_operations.disks,
+                         "chunk": console_cli_operations.chunks,
                          "data": console_cli_operations.data}[checkpoint]
             operation(self)
             self.check_ready()

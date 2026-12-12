@@ -46,7 +46,7 @@ mod native_binding;
 mod native_browser;
 mod native_capacity;
 mod native_chunks;
-mod native_context;
+pub(crate) mod native_context;
 mod native_disk_lifecycle;
 mod native_disk_usage;
 mod native_load;

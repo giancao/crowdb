@@ -6,7 +6,10 @@
 pub mod planner;
 pub mod relocation;
 
-pub use planner::{RebalancePlannerTask, RebalanceZonePacer};
+pub use planner::{
+    improves_spread, select_pair, threshold_spread, utilization_spread, DiskLoad, RebalanceClock,
+    RebalanceGroupState, RebalancePlannerTask, RebalanceZonePacer, UTILIZATION_SCALE,
+};
 pub use relocation::{
     DiskioRelocationIo, RelocationIo, RelocationOwner, RelocationSourceFree, RelocationWorker,
     RelocationWorkerError,

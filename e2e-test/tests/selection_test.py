@@ -50,7 +50,7 @@ class SelectionTest(unittest.TestCase):
 
     def test_console_operations_combines_host_client_scopes(self):
         cases = json.loads(self.invoke("--list", "--scope", "console.operations"))
-        self.assertEqual(len(cases), 166)
+        self.assertEqual(len(cases), 169)
         self.assertEqual(sum(case["scope"] == "console.managed" for case in cases), 2)
         exact = json.loads(self.invoke("--list", "--scope", "console.operations", "--case", cases[0]["case"]))
         self.assertEqual(exact, [cases[0]])
@@ -76,7 +76,7 @@ class SelectionTest(unittest.TestCase):
     def test_cli_container_replay_reserves_its_nodes_and_host_client(self):
         from scenarios import CONSOLE_OPERATION_CASES, case_nodes, case_resources
         cases = [case for case in CONSOLE_OPERATION_CASES if case.cli_replay]
-        self.assertEqual({case.cli_replay for case in cases}, {"bound", "storage", "terminal-writer", "attachment", "observation", "hardware", "logical", "data", "disk", "unreachable", "readable-install", "web-controls", "recorded-install", "group-deletion", "healthy-migration", "frozen-leader", "stopped-follower", "group-zero-survivor"})
+        self.assertEqual({case.cli_replay for case in cases}, {"bound", "storage", "terminal-writer", "attachment", "observation", "hardware", "logical", "data", "disk", "chunk", "unreachable", "readable-install", "web-controls", "recorded-install", "group-deletion", "healthy-migration", "frozen-leader", "stopped-follower", "group-zero-survivor"})
         for case in cases:
             count, memory = (4, 3584) if case.cli_replay in ("unreachable", "readable-install", "web-controls", "recorded-install", "group-deletion", "healthy-migration", "frozen-leader", "stopped-follower", "group-zero-survivor") else (3, 6656)
             self.assertEqual(case_nodes(case), count)
@@ -104,17 +104,18 @@ class SelectionTest(unittest.TestCase):
 
     def test_layers_select_only_their_domains_and_count_dependencies(self):
         diskdb = json.loads(self.invoke("--list", "--layer", "diskdb"))
-        self.assertEqual(len(diskdb), 5)
-        self.assertTrue(all(case["scope"].startswith("diskdb.") and case["nodes"] == 2
+        self.assertEqual(len(diskdb), 6)
+        self.assertTrue(all(case["scope"].startswith("diskdb.") and case["nodes"] == (3 if case["scope"] == "diskdb.rebalance" else 2)
                             for case in diskdb))
         dataset = json.loads(self.invoke("--list", "--layer", "dataset"))
         self.assertCountEqual([case["scope"] for case in dataset],
                               ["dataset.http"] * 6 + ["dataset.sdk"] * 2)
         self.assertTrue(all(case["nodes"] == 13 for case in dataset))
         console = json.loads(self.invoke("--list", "--layer", "console"))
-        self.assertEqual(len(console), 166)
+        self.assertEqual(len(console), 169)
         wal_nodes = {"the_isolated_leader_loses_its_lease_and_is_removed": 4, "remove_leader_from_five_node_group_elects_new_leader": 6,
                      "quorum_grows_and_shrinks_while_the_group_is_written": 6,
+                     "group_zero_recovers_and_expires_the_frozen_leader": 4,
                      "group_zero_loses_and_gains_a_member": 5,
                      "the_leader_of_group_zero_is_removed": 5,
                      "an_operation_goes_on_without_the_console_that_submitted_it": 4,

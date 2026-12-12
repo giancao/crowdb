@@ -363,6 +363,10 @@ pub struct RebalanceConfig {
     pub imbalance_threshold_pct: u32,
     pub max_jobs_per_cycle: u32,
     pub zone_delay_secs: u32,
+    /// Skew must persist this long before new relocation work starts.
+    pub hysteresis_secs: u32,
+    /// Free bytes a target disk must keep after receiving a block.
+    pub min_target_free_bytes: u64,
 }
 
 impl Default for RebalanceConfig {
@@ -373,6 +377,8 @@ impl Default for RebalanceConfig {
             imbalance_threshold_pct: 20,
             max_jobs_per_cycle: 1,
             zone_delay_secs: 3,
+            hysteresis_secs: 600,
+            min_target_free_bytes: 1 << 30,
         }
     }
 }

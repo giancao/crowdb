@@ -8,8 +8,10 @@ use crowdb_protocol::chunk_task::relocation_operation_id;
 use crowdb_protocol::chunkdb::rpc::{
     AllocateChunkRequest, AllocateReplacementSegmentRequest, ChunkType, QueryChunkRequest, Strip, StripType,
 };
-use crowdb_protocol::diskdb::rpc::{ExecuteRelocationRequest, RelocationJournalPhase, Segment};
-use crowdb_protocol::key::{BinaryKey, FreeBlockKey, RelocationJournalKey};
+use crowdb_protocol::diskdb::rpc::{
+    BusyBlockValue, ExecuteRelocationRequest, RelocationJournalPhase, Segment,
+};
+use crowdb_protocol::key::{BinaryKey, BusyBlockKey, FreeBlockKey, RelocationJournalKey};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -104,17 +106,38 @@ async fn relocation_journal_copies_publishes_then_frees_exact_source() {
 }
 
 async fn source_freed(kv: &PaxosKvClient, source: Segment) -> bool {
-    let key = FreeBlockKey {
+    let free_key = FreeBlockKey {
         disk_id: source.disk_id.unwrap(),
         zone_index: source.zone_index,
         unit_offset: source.unit_offset,
         allocation_ts: source.allocation_ts,
     }
     .to_bytes();
-    matches!(
-        kv.get(0, 1, &key, ReadMode::Linearizable, None).await.unwrap(),
+    if matches!(
+        kv.get(0, 1, &free_key, ReadMode::Linearizable, None)
+            .await
+            .unwrap(),
         GetOutcome::Found { .. }
-    )
+    ) {
+        return true;
+    }
+    let busy_key = BusyBlockKey {
+        disk_id: source.disk_id.unwrap(),
+        zone_index: source.zone_index,
+        unit_offset: source.unit_offset,
+    }
+    .to_bytes();
+    match kv
+        .get(0, 1, &busy_key, ReadMode::Linearizable, None)
+        .await
+        .unwrap()
+    {
+        GetOutcome::Found { value, .. } => {
+            let busy: BusyBlockValue = bincode::deserialize(&value).unwrap();
+            busy.allocation_ts != source.allocation_ts
+        }
+        GetOutcome::NotFound => true,
+    }
 }
 
 async fn retired(

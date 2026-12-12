@@ -151,6 +151,10 @@ name = "relocation_journal_test"
 path = "tests/relocation_journal_test.rs"
 
 [[test]]
+name = "rebalance_planner_test"
+path = "tests/rebalance_planner_test.rs"
+
+[[test]]
 name = "ownership_fence_test"
 path = "tests/ownership_fence_test.rs"
 

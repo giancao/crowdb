@@ -33,8 +33,12 @@ const kinds = [
   { value: '2', label: 'Btree page' },
   { value: '3', label: 'Page index' },
   { value: '4', label: 'Stream' },
-  { value: '5', label: 'S3' },
-  { value: '6', label: 'Iceberg table' },
+  { value: '5', label: 'S3 dedicated' },
+  { value: '6', label: 'S3 shared' },
+  { value: '7', label: 'Iceberg dedicated' },
+  { value: '8', label: 'Iceberg shared' },
+  { value: '9', label: 'Dataset dedicated' },
+  { value: '10', label: 'Dataset shared' },
 ];
 const kindName = (value: number) => kinds.find(kind => Number(kind.value) === value)?.label ?? `Unknown (${value})`;
 const states = ['Init', 'Active', 'Sealed', 'Deleted'];

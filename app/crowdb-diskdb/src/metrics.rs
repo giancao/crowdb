@@ -224,6 +224,11 @@ pub struct DiskdbMetrics {
     pub rebalance_planned_blocks: Arc<Gauge>,
     pub rebalance_moves_total: Arc<Counter>,
     pub rebalance_errors_total: Arc<Counter>,
+    /// Owned disk-groups by planner state, recounted every cycle.
+    pub rebalance_groups_observing: Arc<Gauge>,
+    pub rebalance_groups_moving: Arc<Gauge>,
+    pub rebalance_groups_balanced: Arc<Gauge>,
+    pub rebalance_groups_stalled: Arc<Gauge>,
 }
 
 impl DiskdbMetrics {
@@ -303,6 +308,10 @@ impl DiskdbMetrics {
             rebalance_planned_blocks: registry.register_gauge("rebalance.planned_blocks"),
             rebalance_moves_total: registry.register_counter("rebalance.moves.total"),
             rebalance_errors_total: registry.register_counter("rebalance.errors.total"),
+            rebalance_groups_observing: registry.register_gauge("rebalance.groups.observing"),
+            rebalance_groups_moving: registry.register_gauge("rebalance.groups.moving"),
+            rebalance_groups_balanced: registry.register_gauge("rebalance.groups.balanced"),
+            rebalance_groups_stalled: registry.register_gauge("rebalance.groups.stalled"),
         }
     }
 

@@ -69,3 +69,40 @@ it('finishes Node pagination through an unchanged topology refresh and skips exh
   await rows.findByRole('button', { name: 'first-page' });
   expect(rows.getByRole('button', { name: 'other-group' })).toBeVisible();
 });
+
+it('lists and filters every protocol chunk type (1–10)', async () => {
+  const chunk = (id: string, chunk_type: number) => ({
+    id_hex: id, chunk_type, state: 2, modify_ts: 1, capacity: 1024, sealed_length: 1024,
+    strips: [], acknowledged_cursor: 0, writer_epoch: 0,
+  });
+  const fetchMock = vi.fn(async (url: string) => {
+    const request = new URL(url, 'http://localhost');
+    if (request.pathname === '/api/chunks') {
+      const kind = Number(request.searchParams.get('chunk_type') ?? '0');
+      const chunks = kind === 10
+        ? [chunk('0a'.repeat(16), 10)]
+        : [chunk('07'.repeat(16), 7), chunk('0a'.repeat(16), 10)];
+      return json({ chunks, scanned: chunks.length, next: null, owners: 1, failures: [], observed_at_ms: 0 });
+    }
+    if (request.pathname.includes('/groups/2/')) return json({ items: [] });
+    return json({ items: [{ chunk_id: '08'.repeat(16), key_hex: '08'.repeat(16), chunk_type: 8, state: 2, strip_count: 1 }] });
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  render(browser());
+  const selector = screen.getByRole('combobox', { name: 'Chunk type' });
+  const options = within(selector).getAllByRole('option').map(option => (option as HTMLOptionElement).value);
+  expect(options).toEqual(['', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10']);
+  const table = within(screen.getByRole('table', { name: 'Chunks' }));
+  await table.findByText('Iceberg dedicated');
+  expect(table.getByText('Dataset shared')).toBeVisible();
+
+  fireEvent.change(selector, { target: { value: '10' } });
+  await table.findByRole('button', { name: '0a'.repeat(16) });
+  expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/api/chunks?') && String(url).includes('chunk_type=10'))).toBe(true);
+
+  fireEvent.click(screen.getByRole('button', { name: 'N-1' }));
+  fireEvent.change(selector, { target: { value: '8' } });
+  const pxTable = within(screen.getByRole('table', { name: 'Pxgroup chunks' }));
+  await pxTable.findByText('Iceberg shared');
+  expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/groups/1/chunks?') && String(url).includes('chunk_type=8'))).toBe(true);
+});

@@ -385,6 +385,11 @@ impl DdbDiskGroup {
                 continue;
             }
             let usage = disk.usage();
+            // A disk without capacity cannot take the block and must not hide
+            // a better preference behind a zero ratio.
+            if usage.capacity_bytes == 0 {
+                continue;
+            }
             let replace = best.as_ref().map_or(true, |(_, current)| {
                 if weight == LoadAwareWeight::InverseUsedPct as u8 {
                     u128::from(usage.busy_bytes) * u128::from(current.capacity_bytes)

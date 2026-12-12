@@ -276,7 +276,8 @@ async fn main() {
             config.server.diskdb_pool_size,
             config.server.diskdb_rpc_workers,
         )
-        .with_registry_refresh_interval(config.server.route_refresh_interval_ms),
+        .with_registry_refresh_interval(config.server.route_refresh_interval_ms)
+        .with_topology(cache.clone()),
     );
     if let Err(error) = pool.refresh_endpoints().await {
         error!(%error, "initial diskdb discovery failed; refusing readiness");

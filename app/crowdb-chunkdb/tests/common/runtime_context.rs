@@ -19,9 +19,11 @@ pub fn runtime_context(
     bindings: BindingCache,
     guard: Arc<RangeGuard>,
 ) -> (RuntimeContext, tokio::sync::watch::Sender<bool>) {
-    let pool = Arc::new(DiskdbClientPool::new(ServiceRegistryClient::from_shared(
-        Arc::clone(&kv),
-    )));
+    let cache = TopologyCache::new();
+    let pool = Arc::new(
+        DiskdbClientPool::new(ServiceRegistryClient::from_shared(Arc::clone(&kv)))
+            .with_topology(cache.clone()),
+    );
     let mut config = ChunkdbConfig::default();
     config.server.instance_id = Some("1".into());
     config.conversion.enabled = false;
@@ -35,7 +37,7 @@ pub fn runtime_context(
         bindings,
         range_guard: guard,
         allocator: Arc::new(ChunkAllocator::new(Arc::clone(&pool))),
-        cache: TopologyCache::new(),
+        cache,
         pool,
         lock_map: Arc::new(ChunkLockMap::new(
             100,

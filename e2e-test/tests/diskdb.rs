@@ -5,6 +5,7 @@ mod allocation;
 mod concurrency;
 mod hardware;
 mod ownership;
+mod rebalance;
 mod recovery;
 mod space_reuse;
 

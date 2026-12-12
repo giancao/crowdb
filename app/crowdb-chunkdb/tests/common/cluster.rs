@@ -136,12 +136,28 @@ pub async fn seed_hardware_layout_with_zones(
     seed_hardware_layout_from_disk_group(hw, layout, zone_count, 1000).await
 }
 
+/// Seed the `seed_hardware` layout with a non-default allocation unit.
+pub async fn seed_hardware_with_unit_size(hw: &HardwareClient, unit_size_bytes: u32) -> Vec<u64> {
+    let layout = [(100, vec![10]), (101, vec![11]), (102, vec![12]), (103, vec![13])];
+    seed_hardware_layout_with_geometry(hw, &layout, ZONE_COUNT, 1000, unit_size_bytes).await
+}
+
 /// Seed an additional layout using disk-group IDs beginning at `first_dg_id`.
 pub async fn seed_hardware_layout_from_disk_group(
     hw: &HardwareClient,
     layout: &[(u64, Vec<u64>)],
     zone_count: u32,
     first_dg_id: u64,
+) -> Vec<u64> {
+    seed_hardware_layout_with_geometry(hw, layout, zone_count, first_dg_id, UNIT_SIZE_BYTES).await
+}
+
+async fn seed_hardware_layout_with_geometry(
+    hw: &HardwareClient,
+    layout: &[(u64, Vec<u64>)],
+    zone_count: u32,
+    first_dg_id: u64,
+    unit_size_bytes: u32,
 ) -> Vec<u64> {
     let capacity_units = ZONE_SIZE_UNITS.saturating_mul(u64::from(zone_count));
     let lease_ms = std::time::SystemTime::now()
@@ -215,7 +231,7 @@ pub async fn seed_hardware_layout_from_disk_group(
                     disk_type: DiskType::BlockSsd as i32,
                     capacity_units,
                     zone_size_units: ZONE_SIZE_UNITS,
-                    unit_size_bytes: UNIT_SIZE_BYTES,
+                    unit_size_bytes,
                     zone_count,
                     status: HwStatus::Up as i32,
                     device_path: String::new(),
@@ -596,7 +612,7 @@ impl ChunkdbHarness {
 
         // Diskdb client pool.
         let svc = cluster.make_service_registry_client();
-        let pool = Arc::new(DiskdbClientPool::new(svc));
+        let pool = Arc::new(DiskdbClientPool::new(svc).with_topology(topology.clone()));
         pool.refresh_endpoints().await.expect("refresh endpoints");
         let allocator = Arc::new(ChunkAllocator::new(Arc::clone(&pool)));
 
