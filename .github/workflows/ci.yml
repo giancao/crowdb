@@ -19,6 +19,7 @@ env:
 # Container domains consume one image and one set of host clients.
 jobs:
   Lint:
+    timeout-minutes: 30
     runs-on: ubuntu-24.04
     steps:
     - uses: actions/checkout@v4
@@ -43,6 +44,7 @@ jobs:
       run: pixi run rs-lint
 
   CppTreeTests:
+    timeout-minutes: 45
     runs-on: ubuntu-24.04
     steps:
     - uses: actions/checkout@v4
@@ -97,6 +99,7 @@ jobs:
         retention-days: 7
 
   CppTests:
+    timeout-minutes: 45
     runs-on: ubuntu-24.04
     steps:
     - uses: actions/checkout@v4
@@ -157,6 +160,7 @@ jobs:
 
   CppLint:
     if: github.event_name == 'pull_request'
+    timeout-minutes: 30
     runs-on: ubuntu-24.04
     steps:
     - uses: actions/checkout@v4
@@ -191,6 +195,7 @@ jobs:
       run: pixi run tree-lint --since HEAD^1
 
   UnitTests:
+    timeout-minutes: 45
     runs-on: ubuntu-24.04
     steps:
     - uses: actions/checkout@v4
@@ -243,6 +248,7 @@ jobs:
         retention-days: 7
 
   StorageTests:
+    timeout-minutes: 45
     runs-on: ubuntu-24.04
     steps:
     - uses: actions/checkout@v4
@@ -298,7 +304,7 @@ jobs:
       run: pixi run clean --runtime-only
 
   AccessTests:
-    timeout-minutes: 90
+    timeout-minutes: 45
     runs-on: ubuntu-24.04
     env:
       # Keep function symbols and panic locations without duplicating native
@@ -510,6 +516,7 @@ jobs:
       run: pixi run clean --runtime-only
 
   ConsoleTests:
+    timeout-minutes: 45
     runs-on: ubuntu-24.04
     steps:
     - uses: actions/checkout@v4
@@ -565,6 +572,7 @@ jobs:
       run: pixi run clean --runtime-only
 
   UITests:
+    timeout-minutes: 15
     runs-on: ubuntu-24.04
     steps:
     - uses: actions/checkout@v4
@@ -610,6 +618,7 @@ jobs:
       run: pixi run clean --runtime-only
 
   BuildClients:
+    timeout-minutes: 45
     env:
       CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
     runs-on: ubuntu-24.04
@@ -645,6 +654,7 @@ jobs:
         retention-days: 7
 
   ContainerImage:
+    timeout-minutes: 45
     env:
       CROWDB_KEEP_DEBUG_INFO: ${{ vars.CROWDB_KEEP_DEBUG_INFO || '0' }}
       CARGO_PROFILE_RELEASE_OPT_LEVEL: ${{ github.event_name == 'pull_request' && '2' || '3' }}

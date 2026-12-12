@@ -202,6 +202,22 @@ async fn multipart_field_streams_a_short_last_part_and_preserves_held_buffers() 
     );
 }
 
+pub(crate) async fn wait_gate_or_exit<T: std::fmt::Debug>(
+    gate: &metadata::TestMutationGate,
+    task: &mut tokio::task::JoinHandle<T>,
+    timeout: Duration,
+    label: &str,
+) {
+    tokio::time::timeout(timeout, async {
+        tokio::select! {
+            permit = gate.entered.acquire() => permit.expect("gate semaphore closed").forget(),
+            result = task => panic!("{label}: background task exited before reaching gate: {result:?}"),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{label}: timed out waiting for mutation gate"));
+}
+
 #[tokio::test]
 async fn retry_of_expired_part_intent_accepts_one_verified_live_mirror() {
     use bytes::Bytes;
@@ -237,16 +253,22 @@ async fn retry_of_expired_part_intent_accepts_one_verified_live_mirror() {
         .await
         .unwrap();
     gate.hold.store(true, Ordering::Release);
-    let pending = tokio::spawn({
+    let mut pending = tokio::spawn({
         let (uploads, location, bytes) = (uploads.clone(), location.clone(), bytes.clone());
         async move { uploads.put_part(&location, 0, bytes, 1).await }
     });
     // Admit Reserved and Intent. Halt the original request before Accepted is submitted.
-    for _ in 0..2 {
-        gate.entered.acquire().await.unwrap().forget();
+    for step in 0..2 {
+        wait_gate_or_exit(
+            &gate,
+            &mut pending,
+            Duration::from_secs(10),
+            &format!("admit step {step}"),
+        )
+        .await;
         gate.permits.add_permits(1);
     }
-    gate.entered.acquire().await.unwrap().forget();
+    wait_gate_or_exit(&gate, &mut pending, Duration::from_secs(10), "hold Accepted").await;
     pending.abort();
     let _ = pending.await;
     gate.hold.store(false, Ordering::Release);

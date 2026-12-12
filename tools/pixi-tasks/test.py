@@ -7,6 +7,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -53,24 +54,46 @@ class Measurement:
     def run(self, domain, command, cwd=ROOT, env=None):
         log = self.directory / f"{len(self.records):02d}-{domain}.log"
         started = time.monotonic()
+        timeout_secs = int(os.environ.get("CROWDB_UNIT_STEP_TIMEOUT_SECS", "1800"))
+        timed_out = threading.Event()
         print("+ " + " ".join(map(str, command)), flush=True)
         with log.open("w") as stream:
             with subprocess.Popen(command, cwd=cwd, env=env, text=True,
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
-                for line in process.stdout:
-                    stream.write(line)
-                    print(line, end="", flush=True)
-                code = process.wait()
+                def abort_on_timeout():
+                    timed_out.set()
+                    message = f"\n[test.py] command timed out after {timeout_secs}s: {' '.join(map(str, command))}\n"
+                    print(message, end="", flush=True)
+                    stream.write(message)
+                    stream.flush()
+                    process.kill()
+
+                timer = threading.Timer(timeout_secs, abort_on_timeout) if timeout_secs > 0 else None
+                if timer is not None:
+                    timer.daemon = True
+                    timer.start()
+                try:
+                    for line in process.stdout:
+                        stream.write(line)
+                        print(line, end="", flush=True)
+                    code = process.wait()
+                finally:
+                    if timer is not None:
+                        timer.cancel()
+        if timed_out.is_set() and code == 0:
+            code = 124
         self.records.append(dict(domain=domain, command=command, exit_code=code,
                                  seconds=round(time.monotonic() - started, 3), log=str(log)))
         (self.directory / "results.json").write_text(json.dumps(self.records, indent=2) + "\n")
         print(f"Measurement: {self.directory / 'results.json'}", flush=True)
+        if timed_out.is_set():
+            raise subprocess.TimeoutExpired(command, timeout_secs)
         if code:
             raise subprocess.CalledProcessError(code, command)
 
 
 def ctest_command(directory):
-    command = ["ctest", "--test-dir", directory, "--output-on-failure"]
+    command = ["ctest", "--test-dir", directory, "--output-on-failure", "--timeout", "120"]
     listing = json.loads(subprocess.check_output(
         ["ctest", "--test-dir", directory, "--show-only=json-v1"], cwd=ROOT, text=True))
     own, nested = set(), set()
@@ -199,3 +222,5 @@ if __name__ == "__main__":
         main()
     except subprocess.CalledProcessError as error:
         raise SystemExit(error.returncode)
+    except subprocess.TimeoutExpired:
+        raise SystemExit(124)

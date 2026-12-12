@@ -226,7 +226,9 @@ async fn dropping_a_pending_input_terminates_the_writer_and_releases_request_adm
         .initialize_framed(16 * MAX_FRAME_PAYLOAD_BYTES, 0x61, |_, _| {})
         .unwrap();
     put.write_framed(first).await.unwrap();
-    backend.write_started.notified().await;
+    tokio::time::timeout(Duration::from_secs(10), backend.write_started.notified())
+        .await
+        .expect("timed out waiting for disk write to start");
     let second = runtime
         .allocate_producer(1 << 20)
         .unwrap()
