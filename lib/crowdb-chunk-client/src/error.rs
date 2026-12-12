@@ -30,6 +30,8 @@ pub enum IoError {
     ChunkNotFound(String),
     #[error("chunk metadata conflict: {0}")]
     MetadataConflict(String),
+    #[error("invalid chunk request argument: {0}")]
+    InvalidArgument(String),
     #[error("chunk operation is not supported: {0}")]
     Unsupported(String),
     #[error("source read failed: {0}")]
@@ -93,6 +95,9 @@ impl From<crowdb_chunkdb_client::ChunkdbClientError> for IoError {
             crowdb_chunkdb_client::ChunkdbClientError::NoSpace(message) => Self::NoSpace(message),
             crowdb_chunkdb_client::ChunkdbClientError::NotFound(message) => Self::ChunkNotFound(message),
             crowdb_chunkdb_client::ChunkdbClientError::Aborted(message) => Self::MetadataConflict(message),
+            crowdb_chunkdb_client::ChunkdbClientError::InvalidArgument(message) => {
+                Self::InvalidArgument(message)
+            }
             crowdb_chunkdb_client::ChunkdbClientError::Unimplemented(message) => Self::Unsupported(message),
             other => Self::AllocationFailed(other.to_string()),
         }

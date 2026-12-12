@@ -5,6 +5,7 @@
 
 pub mod auth;
 pub mod bucket;
+pub mod cleanup;
 pub mod condition;
 pub mod continuation;
 pub mod copy;
@@ -14,6 +15,7 @@ pub mod execution;
 pub mod inspection;
 pub mod integrity;
 pub mod metadata;
+pub mod metadata_gc;
 pub mod metrics;
 pub mod native_buffer;
 pub mod object;

@@ -110,10 +110,19 @@ impl LifecycleHandler {
             return Err(LifecycleError::StateConflict);
         }
         let offset = spec.reservation_offset_kb.unwrap_or(chunk.capacity);
-        capacity_kb
+        let new_end_kb = capacity_kb
             .checked_mul(spec.strip_count)
             .and_then(|size| offset.checked_add(size))
             .ok_or_else(|| LifecycleError::InvalidRequest("reservation capacity overflows".into()))?;
+        if crowdb_protocol::chunkdb::rpc::ChunkType::try_from(chunk.chunk_type)
+            .is_ok_and(crowdb_protocol::chunkdb::rpc::ChunkType::is_shared_object)
+            && chunk.bitmap_unit_bytes != 0
+            && new_end_kb > crowdb_protocol::chunk_bitmap::max_shared_chunk_kb(chunk.bitmap_unit_bytes)
+        {
+            return Err(LifecycleError::InvalidRequest(
+                "shared chunk reservation exceeds bitmap unit limit".into(),
+            ));
+        }
         if offset < chunk.capacity {
             return Err(LifecycleError::InvalidRequest(
                 "reservation append offset precedes readable capacity".into(),

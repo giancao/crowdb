@@ -293,5 +293,6 @@ fn make_strip(chunk_id: ChunkId, sequence: u16, copies: u32) -> ChunkStrip {
         placement_priority: 0,
         placement_assessment: None,
         placement_repair_required: false,
+        ..ChunkStrip::default()
     }
 }

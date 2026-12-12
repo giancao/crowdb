@@ -164,6 +164,9 @@ class DiskIOUring
     // Number of in-flight ops for a fd (for monitoring / testing).
     [[nodiscard]] uint32_t in_flight_count(int fd) const;
 
+    // Number of in-flight ops currently tracked on one pipeline.
+    [[nodiscard]] uint64_t pipeline_in_flight_count(size_t pipeline_index) const;
+
     // Total operations submitted through this instance that have not yet
     // completed. Includes requests retrying an exhausted SQ.
     [[nodiscard]] uint64_t total_in_flight_count() const
@@ -277,8 +280,9 @@ class DiskIOUring
         // Deferred-delete list (poll-thread-only).
         CallbackEntry *free_list{nullptr};
 
-        // Per-fd in-flight counts for this pipeline (indexed by fd_table slot).
-        // Not needed — in_flight is tracked in fd_table_ globally.
+        // Per-pipeline load counters used by auto-assigned register_fd(fd).
+        std::atomic<uint64_t> in_flight{0};
+        std::atomic<uint32_t> registered_fds{0};
     };
 
     // PollThread: one thread that drains CQs for a subset of pipelines.
@@ -316,7 +320,7 @@ class DiskIOUring
                              IOCompletion complete);
     void        submit_owned_command(int fd, const struct io_uring_sqe &command, IOCompletion complete);
     int         try_submit_owned_command(int fd, const struct io_uring_sqe &command, IOCompletion &complete);
-    void        track_submission(int fd);
+    void        track_submission(Pipeline &pipeline, int fd);
     void        queue_submission(Pipeline &pipeline, CallbackEntry *entry);
     void        submit_pending_owned(Pipeline &pipeline);
     static void complete_entry(CallbackEntry *entry, int result);

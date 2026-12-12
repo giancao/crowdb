@@ -115,10 +115,38 @@ impl LifecycleHandler {
         if let Some(ref mut guard) = guard {
             guard.refresh(chunk.clone());
         }
+        drop(guard);
+        self.maybe_admit_compaction(&id, &chunk).await;
         Ok(DeleteChunkRangeResponse {
             reclaimed: false,
             chunk: Some(chunk),
         })
+    }
+
+    async fn maybe_admit_compaction(&self, id: &crowdb_protocol::common::ChunkId, chunk: &Chunk) {
+        if chunk.state != ChunkState::Sealed as i32
+            || !ChunkType::try_from(chunk.chunk_type).is_ok_and(ChunkType::is_shared_object)
+        {
+            return;
+        }
+        let (Some(tasks), Some(config)) = (&self.placement_tasks, &self.compaction_config) else {
+            return;
+        };
+        if let Err(error) = crate::compaction::admit_chunk_if_eligible(
+            self,
+            tasks,
+            chunk,
+            self.compaction_ec_scheme.0,
+            self.compaction_ec_scheme.1,
+            config,
+            self.metrics.as_ref().map(|m| m.compaction.as_ref()),
+            self.compaction_wake.as_deref(),
+            super::unix_time_ms(),
+        )
+        .await
+        {
+            tracing::warn!(chunk_id = ?id, %error, "compaction admission after range delete failed");
+        }
     }
 }
 
@@ -129,6 +157,7 @@ fn validated_bitmap_unit(chunk: &Chunk) -> Result<u32, LifecycleError> {
         || chunk.strips.iter().any(|strip| {
             u64::from(strip.chunk_offset) * 1024 % u64::from(unit) != 0
                 || !chunk_bitmap::is_well_formed(&strip.usage_bitmap, strip.capacity, unit)
+                || !chunk_bitmap::is_compacted_strip_well_formed(strip, unit)
         })
     {
         return Err(LifecycleError::InvalidRequest(

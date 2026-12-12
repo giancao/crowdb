@@ -232,6 +232,32 @@ impl ChunkAllocator {
         &self.pool
     }
 
+    /// Check whether `strip_type` can be placed on `snap` under `constraints`
+    /// using the authoritative placement strategy without allocating blocks.
+    #[must_use]
+    pub fn can_place(
+        &self,
+        snap: &TopologySnapshot,
+        strip_type: StripAllocType,
+        unit_count: u32,
+        constraints: &PlacementConstraints,
+    ) -> bool {
+        if unit_count == 0 || snap.validate_allocation_geometry().is_err() {
+            return false;
+        }
+        let bytes_per_block = u64::from(unit_count).saturating_mul(u64::from(snap.unit_size_bytes()));
+        let planned = constraints.clone().with_planned_bytes_per_block(bytes_per_block);
+        match strip_type {
+            StripAllocType::Mirror { copy_count } => {
+                self.placement.select_mirror(snap, copy_count, &planned).is_ok()
+            }
+            StripAllocType::Ec { data_num, code_num } => self
+                .placement
+                .select_ec(snap, data_num, code_num, &planned)
+                .is_ok(),
+        }
+    }
+
     /// Allocate a single strip.
     ///
     /// # Errors
@@ -824,6 +850,8 @@ fn assemble_strip(
             placement_priority: placement_priority as i32,
             placement_repair_required: false,
             placement_assessment: Some(placement_assessment),
+            logical_unit_count: 0,
+            stored_bitmap: Vec::new(),
         },
         StripAllocType::Ec { data_num, code_num } => ChunkStrip {
             chunk_offset: 0,
@@ -848,6 +876,8 @@ fn assemble_strip(
             placement_repair_required: !placement_assessment.node_protected
                 || !placement_assessment.disk_protected,
             placement_assessment: Some(placement_assessment),
+            logical_unit_count: 0,
+            stored_bitmap: Vec::new(),
         },
     }
 }

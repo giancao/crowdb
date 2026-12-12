@@ -6,13 +6,14 @@
 use std::sync::Arc;
 
 use crowdb_protocol::chunk_task::{
-    ChunkTaskState, TASK_KIND_MIRROR_TO_EC, TASK_KIND_RELOCATE_SEGMENT, TASK_KIND_REPAIR_PLACEMENT,
-    TASK_KIND_REPAIR_STRIP,
+    ChunkTaskState, TASK_KIND_COMPACT_CHUNK, TASK_KIND_MIRROR_TO_EC, TASK_KIND_RELOCATE_SEGMENT,
+    TASK_KIND_REPAIR_PLACEMENT, TASK_KIND_REPAIR_STRIP,
 };
 use crowdb_protocol::chunkdb::rpc::{Chunk, SegmentOwnerDisposition, Strip};
 use crowdb_protocol::common::ChunkId;
 use crowdb_protocol::diskdb::rpc::Segment;
 
+use crate::compaction;
 use crate::conversion;
 use crate::lifecycle::{LifecycleError, LifecycleHandler};
 use crate::placement_repair;
@@ -122,6 +123,14 @@ fn task_owns_segment(kind: u16, payload: &[u8], segment: &Segment) -> Result<boo
                     .replacement_strip
                     .as_ref()
                     .is_some_and(|strip| strip_segments(strip).contains(segment))
+            })
+            .map_err(|error| SegmentOwnerError::Checkpoint(error.to_string())),
+        TASK_KIND_COMPACT_CHUNK => compaction::decode_payload(payload)
+            .map(|checkpoint| {
+                checkpoint
+                    .replacement_strips
+                    .iter()
+                    .any(|strip| strip_segments(strip).contains(segment))
             })
             .map_err(|error| SegmentOwnerError::Checkpoint(error.to_string())),
         TASK_KIND_REPAIR_STRIP => repair::decode_payload(payload)

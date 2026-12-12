@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::allocator::{ChunkAllocator, DiskdbClientPool};
 use crate::chunkdb_config::{ChunkdbConfig, DeploymentMode};
+use crate::compaction::CompactionCoordinator;
 use crate::conversion::ConversionCoordinator;
 use crate::lifecycle::{ChunkLockMap, LifecycleError, LifecycleHandler};
 use crate::metrics::ChunkdbMetrics;
@@ -26,6 +27,7 @@ use crowdb_protocol::chunk_domain::ChunkDomain;
 mod background;
 mod executor;
 mod recovery;
+pub mod scanner;
 
 #[derive(Clone)]
 pub struct RuntimeContext {
@@ -87,39 +89,48 @@ impl RuntimeContext {
         let task_store =
             Arc::new(TaskStore::new(Arc::clone(&kv), bindings).with_scope(Arc::clone(&range_guard), domain));
 
-        // Lifecycle handler.
-        let handler = Arc::new(
-            LifecycleHandler::new(Arc::clone(&store), allocator, cache)
-                .with_deployment_mode(config.deployment.mode)
-                .with_placement_tasks(Arc::clone(&task_store))
-                .with_range_guard(Arc::clone(&range_guard))
-                .with_locks(Arc::clone(&lock_map))
-                .with_metrics(Arc::clone(&workflow_metrics))
-                .with_reservation_limits(reservation_blocks, reservation_bytes)
-                .with_allow_unsafe_ec(allow_unsafe_ec)
-                .with_placement_policy(
-                    config.placement.failure_domain_priority,
-                    allow_degraded_failure_domains,
-                )
-                .with_layout_validity(Duration::from_millis(config.lifecycle.layout_validity_ms))
-                .with_stale_write_window(Duration::from_millis(
-                    config
-                        .lifecycle
-                        .max_write_request_age_ms
-                        .saturating_add(crowdb_protocol::timing::MAX_WRITE_CLOCK_SKEW_MS),
-                ))
-                .with_writer_liveness(Duration::from_millis(config.lifecycle.writer_liveness_ms)),
-        );
-        handler.rebuild_reservation_admission().await?;
-        recovery::recover(&handler, self.stop_rx.clone()).await?;
-        // Build the crowdb-rpc server. The RpcServer listens on the RPC
-        // port and dispatches to ChunkdbRpcService handlers.
-        let rpc_rt_handle = tokio::runtime::Handle::current();
         let task_manager = Arc::new(TaskManager::new(
             Arc::clone(&task_store),
             instance_id,
             config.conversion.task_lease_secs.saturating_mul(1_000),
         ));
+
+        // Lifecycle handler.
+        let mut handler_builder = LifecycleHandler::new(Arc::clone(&store), allocator, cache)
+            .with_deployment_mode(config.deployment.mode)
+            .with_max_node_failures(config.deployment.max_node_failures)
+            .with_placement_tasks(Arc::clone(&task_store))
+            .with_range_guard(Arc::clone(&range_guard))
+            .with_locks(Arc::clone(&lock_map))
+            .with_metrics(Arc::clone(&workflow_metrics))
+            .with_reservation_limits(reservation_blocks, reservation_bytes)
+            .with_allow_unsafe_ec(allow_unsafe_ec)
+            .with_placement_policy(
+                config.placement.failure_domain_priority,
+                allow_degraded_failure_domains,
+            )
+            .with_layout_validity(Duration::from_millis(config.lifecycle.layout_validity_ms))
+            .with_stale_write_window(Duration::from_millis(
+                config
+                    .lifecycle
+                    .max_write_request_age_ms
+                    .saturating_add(crowdb_protocol::timing::MAX_WRITE_CLOCK_SKEW_MS),
+            ))
+            .with_writer_liveness(Duration::from_millis(config.lifecycle.writer_liveness_ms));
+        if domain == ChunkDomain::UserData {
+            handler_builder = handler_builder.with_compaction(
+                config.compaction.clone(),
+                config.conversion.data_num,
+                config.conversion.code_num,
+                Some(task_manager.wake_handle()),
+            );
+        }
+        let handler = Arc::new(handler_builder);
+        handler.rebuild_reservation_admission().await?;
+        recovery::recover(&handler, self.stop_rx.clone()).await?;
+        // Build the crowdb-rpc server. The RpcServer listens on the RPC
+        // port and dispatches to ChunkdbRpcService handlers.
+        let rpc_rt_handle = tokio::runtime::Handle::current();
         let relocation = Arc::new(RelocationCoordinator::new(Arc::clone(&task_manager)));
         let conversion = Arc::new(
             ConversionCoordinator::new(Arc::clone(&handler), Arc::clone(&task_store))
@@ -132,6 +143,19 @@ impl RuntimeContext {
                     config.conversion.min_seal_age_secs.saturating_mul(1_000),
                 ),
         );
+        let compaction = (domain == ChunkDomain::UserData).then(|| {
+            Arc::new(
+                CompactionCoordinator::new(
+                    Arc::clone(&handler),
+                    Arc::clone(&task_store),
+                    config.compaction.clone(),
+                    config.conversion.data_num,
+                    config.conversion.code_num,
+                )
+                .with_metrics(Arc::clone(&workflow_metrics.compaction))
+                .with_wake(task_manager.wake_handle()),
+            )
+        });
         let mut workers = self.start_reservation_workers(&handler, &conversion);
         let repair = Arc::new(
             RepairCoordinator::new(Arc::clone(&handler), Arc::clone(&task_store))
@@ -143,9 +167,19 @@ impl RuntimeContext {
                 .with_wake(task_manager.wake_handle())
                 .with_metrics(Arc::clone(&workflow_metrics.placement)),
         );
-        workers.extend(self.start_repair_workers(&handler, &repair, &placement_repair));
+        if let Some(scanner_handle) = self.start_maintenance_scanner(
+            domain,
+            &handler,
+            &conversion,
+            compaction.as_ref(),
+            &repair,
+            &placement_repair,
+        ) {
+            workers.push(scanner_handle);
+        }
         let executor = self
             .start_executor(
+                domain,
                 Arc::clone(&handler),
                 Arc::clone(&task_store),
                 Arc::clone(&task_manager),

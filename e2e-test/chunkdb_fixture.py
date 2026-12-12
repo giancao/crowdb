@@ -94,10 +94,11 @@ class ChunkdbStorageCluster(ChunkdbCluster):
 
     def __init__(self, image, artifacts, bundle, storage_backend="mem", fault_rate=0,
                  diskio_process_exit=False, large_part_disks=False, **kwargs):
-        self.options = dict(conversion_enabled=False, conversion_min_seal_age_secs=0,
-                            conversion_scan_interval_secs=1, conversion_max_bandwidth_mbps=50,
+        self.options = dict(maintenance_scan_interval_secs=1,
+                            conversion_enabled=False, conversion_min_seal_age_secs=0,
+                            conversion_max_bandwidth_mbps=50,
                             conversion_task_lease_secs=30, repair_enabled=True,
-                            repair_scan_interval_secs=1, repair_max_concurrency=4,
+                            repair_max_concurrency=4,
                             repair_memory_bytes=67108864, writer_liveness_ms=900000)
         self.storage_backend = storage_backend
         self.fault_rate = fault_rate
@@ -123,6 +124,8 @@ lock_hold_warn_threshold_ms = 1000
 layout_validity_ms = 1000
 writer_liveness_ms = {o["writer_liveness_ms"]}
 max_write_request_age_ms = {WRITE_REQUEST_AGE_MS}
+[maintenance_scan]
+interval_secs = {o["maintenance_scan_interval_secs"]}
 [conversion]
 enabled = {str(o["conversion_enabled"]).lower()}
 data_num = 8
@@ -131,12 +134,10 @@ min_seal_age_secs = {o["conversion_min_seal_age_secs"]}
 min_mirror_strips = 8
 max_concurrency = 4
 max_bandwidth_mbps = {o["conversion_max_bandwidth_mbps"]}
-scan_interval_secs = {o["conversion_scan_interval_secs"]}
 task_lease_secs = {o["conversion_task_lease_secs"]}
 [repair]
 enabled = {str(o["repair_enabled"]).lower()}
 allow_unsafe_placement = false
-scan_interval_secs = {o["repair_scan_interval_secs"]}
 max_concurrency = {o["repair_max_concurrency"]}
 memory_bytes = {o["repair_memory_bytes"]}
 '''

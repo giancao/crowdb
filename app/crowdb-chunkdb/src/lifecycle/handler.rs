@@ -138,6 +138,7 @@ pub enum CacheHint {
 
 mod admission;
 mod append;
+mod compaction;
 #[path = "lock_map.rs"]
 mod lock_map;
 mod range_retirement;
@@ -145,6 +146,7 @@ mod recovery;
 mod reservation;
 mod seal;
 
+pub(crate) use compaction::segments_referenced_in_chunk;
 pub use lock_map::{ChunkGuard, ChunkLockMap};
 pub use reservation::{
     ReservationFence, ReservationMutation, ReservationRecovery, ReservationUpdate, ReserveGroupSpec,
@@ -163,6 +165,7 @@ pub struct LifecycleHandler {
     /// Per-chunk lock map + payload cache. `None` when the lifecycle
     /// section is not configured.
     locks: Option<Arc<ChunkLockMap>>,
+    max_node_failures: u32,
     allow_unsafe_ec: bool,
     allow_degraded_failure_domains: bool,
     failure_domain_priority: crate::selector::FailureDomainPriority,
@@ -172,6 +175,9 @@ pub struct LifecycleHandler {
     writer_liveness_ms: u64,
     reservation_admission: Arc<admission::ReservationAdmission>,
     placement_tasks: Option<Arc<TaskStore>>,
+    compaction_config: Option<crate::chunkdb_config::CompactionConfig>,
+    compaction_ec_scheme: (u32, u32),
+    compaction_wake: Option<Arc<tokio::sync::Notify>>,
     liveness_windows: Cache<ChunkId, (u64, u64)>,
 }
 
@@ -241,6 +247,7 @@ impl LifecycleHandler {
             topology,
             range_guard: None,
             locks: None,
+            max_node_failures: 1,
             allow_unsafe_ec: false,
             allow_degraded_failure_domains: false,
             failure_domain_priority: crate::selector::FailureDomainPriority::default(),
@@ -250,6 +257,9 @@ impl LifecycleHandler {
             writer_liveness_ms: DEFAULT_WRITER_LIVENESS_MS,
             reservation_admission: Arc::new(admission::ReservationAdmission::new(u64::MAX, u64::MAX, None)),
             placement_tasks: None,
+            compaction_config: None,
+            compaction_ec_scheme: (8, 4),
+            compaction_wake: None,
             liveness_windows: Cache::new(4_096),
         }
     }
@@ -310,6 +320,15 @@ impl LifecycleHandler {
     #[must_use]
     pub fn with_deployment_mode(mut self, mode: crate::chunkdb_config::DeploymentMode) -> Self {
         self.deployment_mode = Some(mode);
+        if mode == crate::chunkdb_config::DeploymentMode::Local {
+            self.max_node_failures = 0;
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn with_max_node_failures(mut self, max_node_failures: u32) -> Self {
+        self.max_node_failures = max_node_failures;
         self
     }
 
@@ -408,6 +427,21 @@ impl LifecycleHandler {
     #[must_use]
     pub fn with_placement_tasks(mut self, tasks: Arc<TaskStore>) -> Self {
         self.placement_tasks = Some(tasks);
+        self
+    }
+
+    /// Attach background sealed shared-chunk compaction admission policy.
+    #[must_use]
+    pub fn with_compaction(
+        mut self,
+        config: crate::chunkdb_config::CompactionConfig,
+        default_ec_data: u32,
+        default_ec_code: u32,
+        wake: Option<Arc<tokio::sync::Notify>>,
+    ) -> Self {
+        self.compaction_config = Some(config);
+        self.compaction_ec_scheme = (default_ec_data.max(1), default_ec_code.max(1));
+        self.compaction_wake = wake;
         self
     }
 

@@ -17,8 +17,12 @@ pub const TASK_KIND_FINALIZE_CHUNK: u16 = 5;
 /// Frees what the due cleanup intents of a chunk retired. A chunk has at
 /// most one, under its own id.
 pub const TASK_KIND_CLEANUP_CHUNK: u16 = 6;
+/// Compacts sparse strips of a sealed shared data chunk in place while
+/// preserving logical locations. A chunk has at most one, under its own id.
+pub const TASK_KIND_COMPACT_CHUNK: u16 = 7;
 pub const FINALIZE_CHUNK_KIND_VERSION: u16 = 1;
 pub const CLEANUP_CHUNK_KIND_VERSION: u16 = 1;
+pub const COMPACT_CHUNK_KIND_VERSION: u16 = 1;
 pub const PLACEMENT_REPAIR_KIND_VERSION: u16 = 1;
 pub const RELOCATE_SEGMENT_KIND_VERSION: u16 = 1;
 

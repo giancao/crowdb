@@ -65,11 +65,13 @@ impl LifecycleHandler {
         let cursor = chunk.acknowledged_cursor;
         let unit = chunk.bitmap_unit_bytes;
         let eligible = |strip: &ChunkStrip| {
-            (sealed
-                || (closed.is_some_and(|seq| strip.strip_sequence <= seq)
-                    && (u64::from(strip.chunk_offset) + u64::from(strip.capacity)) * 1024 <= cursor))
+            let closed_and_within_cursor = closed.is_some_and(|seq| strip.strip_sequence <= seq)
+                && crowdb_protocol::chunk_bitmap::strip_logical_bytes(strip, unit)
+                    .is_some_and(|(_, end)| end <= cursor);
+            (sealed || closed_and_within_cursor)
                 && strip_is_empty(strip)
                 && crowdb_protocol::chunk_bitmap::is_well_formed(&strip.usage_bitmap, strip.capacity, unit)
+                && crowdb_protocol::chunk_bitmap::is_compacted_strip_well_formed(strip, unit)
         };
         if chunk.strips.is_empty() && sealed && cursor > 0 && closed.is_some() {
             chunk.state = ProtoChunkState::Deleted as i32;

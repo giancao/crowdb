@@ -67,6 +67,8 @@ pub struct S3ServiceConfig {
     pub list_scan_items: usize,
     pub list_scan_bytes: usize,
     pub continuation_ttl_seconds: u64,
+    pub cleanup_grace_ms: u64,
+    pub cleanup_max_items_per_step: usize,
 }
 
 impl S3ServiceConfig {
@@ -79,6 +81,8 @@ impl S3ServiceConfig {
             list_scan_items: DEFAULT_LIST_LIMIT + 1,
             list_scan_bytes: DEFAULT_LIST_SCAN_BYTES,
             continuation_ttl_seconds: 900,
+            cleanup_grace_ms: crowdb_access_s3::cleanup::DEFAULT_CLEANUP_GRACE_MS,
+            cleanup_max_items_per_step: crowdb_access_s3::cleanup::DEFAULT_CLEANUP_MAX_ITEMS_PER_STEP,
         }
     }
 }
@@ -104,7 +108,8 @@ impl ProductionS3Operations {
         let bucket_signer = BucketListSigner::new(config.continuation_key.clone())
             .map_err(|_| S3ErrorCode::InvalidRequest)?;
         Ok(Self {
-            execution: S3Executor::new(storage.clone(), config.tenant.clone()),
+            execution: S3Executor::new(storage.clone(), config.tenant.clone())
+                .with_cleanup_grace_ms(config.cleanup_grace_ms),
             storage,
             config,
             signer,
@@ -115,8 +120,70 @@ impl ProductionS3Operations {
 
     #[must_use]
     pub fn with_metrics(mut self, metrics: Arc<crowdb_access_s3::metrics::S3Metrics>) -> Self {
+        self.execution = self.execution.with_metrics(Arc::clone(&metrics));
         self.metrics = Some(metrics);
         self
+    }
+
+    /// Starts discardable deleted-object cleanup cursor state for the configured tenant.
+    #[must_use]
+    pub fn cleanup_sweep(&self) -> crowdb_access_s3::cleanup::S3CleanupSweep {
+        let (allocator, _) = self.storage.chunks.storage_parts();
+        let reclaimer = Arc::new(crowdb_access_s3::cleanup::ChunkClientReclaimer::new(allocator));
+        let mut sweep = crowdb_access_s3::cleanup::S3CleanupSweep::new(
+            self.storage.metadata.clone(),
+            self.config.tenant.clone(),
+            reclaimer,
+            crowdb_access_s3::cleanup::S3CleanupConfig {
+                max_items_per_step: self.config.cleanup_max_items_per_step,
+                ..crowdb_access_s3::cleanup::S3CleanupConfig::default()
+            },
+        );
+        if let Some(metrics) = &self.metrics {
+            sweep = sweep.with_metrics(Arc::clone(metrics));
+        }
+        sweep
+    }
+
+    /// Advances deleted-object cleanup within one bounded background window.
+    ///
+    /// # Errors
+    /// Defers the sweep when metadata scanning is temporarily unavailable.
+    pub async fn reclaim_deleted_objects(
+        &self,
+        sweep: &mut crowdb_access_s3::cleanup::S3CleanupSweep,
+    ) -> Result<crowdb_access_s3::cleanup::CleanupSweepStep, crowdb_access_s3::cleanup::CleanupSweepError>
+    {
+        sweep.step(unix_millis()).await
+    }
+
+    /// Starts discardable metadata-GC cursor state for the configured tenant.
+    #[must_use]
+    pub fn metadata_gc_sweep(&self) -> crowdb_access_s3::metadata_gc::S3MetadataGcSweep {
+        let (allocator, _) = self.storage.chunks.storage_parts();
+        let reclaimer = Arc::new(crowdb_access_s3::cleanup::ChunkClientReclaimer::new(allocator));
+        let mut sweep = crowdb_access_s3::metadata_gc::S3MetadataGcSweep::new(
+            self.storage.metadata.clone(),
+            self.config.tenant.clone(),
+            reclaimer,
+            crowdb_access_s3::metadata_gc::S3MetadataGcConfig::default(),
+        );
+        if let Some(metrics) = &self.metrics {
+            sweep = sweep.with_metrics(Arc::clone(metrics));
+        }
+        sweep
+    }
+
+    /// Advances S3 metadata GC within one bounded background window.
+    ///
+    /// # Errors
+    /// Defers the sweep when metadata scanning is temporarily unavailable.
+    pub async fn reclaim_obsolete_metadata(
+        &self,
+        sweep: &mut crowdb_access_s3::metadata_gc::S3MetadataGcSweep,
+    ) -> Result<crowdb_access_s3::metadata_gc::MetadataGcStep, crowdb_access_s3::metadata_gc::MetadataGcError>
+    {
+        sweep.step(unix_millis()).await
     }
 
     async fn dispatch(

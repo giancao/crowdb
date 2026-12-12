@@ -1259,6 +1259,11 @@ fn parse_fb_chunk_strip(fb: &FBChunkStrip<'_>) -> ChunkStrip {
             usage_fresh: assessment.usage_fresh(),
         }),
         placement_repair_required: fb.placement_repair_required(),
+        logical_unit_count: fb.logical_unit_count(),
+        stored_bitmap: fb
+            .stored_bitmap()
+            .map(|v| v.iter().collect::<Vec<u8>>())
+            .unwrap_or_default(),
     }
 }
 
@@ -1354,6 +1359,11 @@ fn build_chunk_strip_offset<'a>(
             },
         )
     });
+    let stored_bitmap_off = if strip.stored_bitmap.is_empty() {
+        None
+    } else {
+        Some(fbb.create_vector(&strip.stored_bitmap))
+    };
     FBChunkStrip::create(
         fbb,
         &FBChunkStripArgs {
@@ -1376,6 +1386,8 @@ fn build_chunk_strip_offset<'a>(
             },
             placement_assessment,
             placement_repair_required: strip.placement_repair_required,
+            logical_unit_count: strip.logical_unit_count,
+            stored_bitmap: stored_bitmap_off,
         },
     )
 }

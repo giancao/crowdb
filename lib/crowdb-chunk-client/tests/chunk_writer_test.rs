@@ -268,6 +268,7 @@ fn make_strip(strip_seq: u16, data_num: u32, code_num: u32, segments: Vec<Segmen
         placement_priority: 0,
         placement_assessment: None,
         placement_repair_required: false,
+        ..ChunkStrip::default()
     }
 }
 

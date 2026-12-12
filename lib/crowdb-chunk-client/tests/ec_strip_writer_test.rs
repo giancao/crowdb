@@ -75,6 +75,7 @@ fn make_chunk(unit_kb: u32, num_segments: usize) -> Arc<Chunk> {
         placement_priority: 0,
         placement_assessment: None,
         placement_repair_required: false,
+        ..ChunkStrip::default()
     };
     Arc::new(Chunk {
         id: Some(ChunkId { high: 1, low: 1 }),

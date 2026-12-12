@@ -6,6 +6,7 @@
 use super::RuntimeContext;
 use crate::ad_hoc::{AdHocRecoveryManager, AdHocRecoveryShared};
 use crate::chunkdb_config::DeploymentMode;
+use crate::compaction::CompactChunkTaskHandler;
 use crate::conversion::{io::ConversionDiskIo, MirrorToEcTaskHandler};
 use crate::finalize::FinalizeChunkTaskHandler;
 use crate::lifecycle::LifecycleHandler;
@@ -15,6 +16,7 @@ use crate::task::{
     RelocateSegmentTaskHandler, TaskExecutor, TaskHandler, TaskManager, TaskScanner, TaskStore,
 };
 use crowdb_paxos_kv_client::{HardwareClient, ServiceRegistryClient};
+use crowdb_protocol::chunk_domain::ChunkDomain;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::warn;
@@ -28,6 +30,7 @@ impl RuntimeContext {
     #[allow(clippy::too_many_lines)]
     pub(super) async fn start_executor(
         &self,
+        domain: ChunkDomain,
         handler: Arc<LifecycleHandler>,
         task_store: Arc<TaskStore>,
         task_manager: Arc<TaskManager>,
@@ -95,12 +98,27 @@ impl RuntimeContext {
             if config.deployment.mode != DeploymentMode::Local {
                 task_handlers.push(conversion_task_handler);
             }
+            if domain == ChunkDomain::UserData {
+                task_handlers.push(Arc::new(
+                    CompactChunkTaskHandler::new(
+                        Arc::clone(&handler),
+                        Arc::clone(&task_store),
+                        Arc::clone(&io) as Arc<dyn crate::compaction::CompactionIo>,
+                        Arc::clone(&workflow_metrics.compaction),
+                        config.compaction.clone(),
+                        config.conversion.data_num,
+                        config.conversion.code_num,
+                    )
+                    .with_repair(Arc::clone(&repair)),
+                ));
+            }
             let executor = Arc::new(
                 TaskExecutor::new(
                     Arc::clone(&task_manager),
                     config
                         .conversion
                         .max_concurrency
+                        .saturating_add(config.compaction.max_concurrency)
                         .saturating_add(config.repair.max_concurrency)
                         .saturating_add(config.placement_repair.max_concurrency),
                     task_handlers,

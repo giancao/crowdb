@@ -193,6 +193,8 @@ pub struct S3Config {
     pub continuation_ttl_seconds: Option<u64>,
     pub native_budget_bytes: Option<usize>,
     pub cleanup_backlog_limit: Option<u64>,
+    pub cleanup_grace_ms: Option<u64>,
+    pub cleanup_max_items_per_step: Option<usize>,
     pub ec_data: Option<usize>,
     pub ec_code: Option<usize>,
     pub max_chunk_size: Option<u64>,
@@ -477,8 +479,9 @@ impl BaseConfig for AccessConfig {
         if self.s3.list_scan_items == Some(0)
             || self.s3.list_scan_bytes == Some(0)
             || self.s3.continuation_ttl_seconds == Some(0)
+            || self.s3.cleanup_max_items_per_step == Some(0)
         {
-            return Err("S3 object and listing limits must be nonzero".into());
+            return Err("S3 object, listing, and cleanup limits must be nonzero".into());
         }
         let listeners = [
             self.s3.listen.as_deref(),

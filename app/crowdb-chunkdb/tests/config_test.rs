@@ -26,22 +26,26 @@ fn rpc_workers_defaults_and_validates() {
 fn a_table_that_names_one_key_keeps_the_other_defaults() {
     let defaults = ChunkdbConfig::default();
     let config: ChunkdbConfig = toml::from_str(
-        "[repair]\nscan_interval_secs = 1\n\
-         [placement_repair]\nscan_interval_secs = 2\n\
+        "[maintenance_scan]\ninterval_secs = 5\n\
+         [repair]\nmax_concurrency = 8\n\
+         [placement_repair]\nmax_concurrency = 4\n\
          [placement_rebalance]\nscan_interval_secs = 3\n\
          [reservation]\nscan_interval_secs = 4\n\
          [lifecycle]\nsweep_chunk_lock_interval_secs = 5\n\
          [topology]\n[metrics]\n",
     )
     .expect("tables that name one key parse");
-    assert_eq!(config.repair.scan_interval_secs, 1);
-    assert_eq!(config.repair.max_concurrency, defaults.repair.max_concurrency);
-    assert_eq!(config.repair.enabled, defaults.repair.enabled);
-    assert_eq!(config.placement_repair.scan_interval_secs, 2);
+    assert_eq!(config.maintenance_scan.interval_secs, 5);
     assert_eq!(
-        config.placement_repair.max_concurrency,
-        defaults.placement_repair.max_concurrency
+        config.maintenance_scan.batch_size,
+        defaults.maintenance_scan.batch_size
     );
+    assert_eq!(defaults.maintenance_scan.interval_secs, 20);
+    assert_eq!(defaults.maintenance_scan.batch_size, 256);
+    assert_eq!(config.repair.max_concurrency, 8);
+    assert_eq!(config.repair.enabled, defaults.repair.enabled);
+    assert_eq!(config.placement_repair.max_concurrency, 4);
+    assert_eq!(config.placement_repair.enabled, defaults.placement_repair.enabled);
     assert_eq!(config.placement_rebalance.scan_interval_secs, 3);
     assert_eq!(
         config.placement_rebalance.imbalance_threshold_pct,

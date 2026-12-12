@@ -203,6 +203,8 @@ async fn run_s3(
         let (operations, object_inspector) =
             configured_s3_operations(storage, service_config, Arc::clone(&metrics), &secrets)?;
         let expiry_task = start_multipart_expiry(Arc::clone(&operations));
+        let cleanup_task = start_s3_cleanup(Arc::clone(&operations));
+        let metadata_gc_task = start_s3_metadata_gc(Arc::clone(&operations));
         let native_budget = configured_usize(
             access_config.s3.native_budget_bytes,
             "CROWDB_S3_NATIVE_BUDGET_BYTES",
@@ -240,6 +242,8 @@ async fn run_s3(
         health.stop();
         drop(health_observer);
         expiry_task.abort();
+        cleanup_task.abort();
+        metadata_gc_task.abort();
         let shutdown_result = chunks.shutdown_small_writes().await;
         if let Some(task) = credential_refresh {
             task.abort();
@@ -314,6 +318,70 @@ fn start_multipart_expiry(operations: Arc<ProductionS3Operations>) -> tokio::tas
 }
 
 #[cfg(feature = "s3")]
+fn start_s3_cleanup(operations: Arc<ProductionS3Operations>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut sweep = operations.cleanup_sweep();
+        loop {
+            let delay = match operations.reclaim_deleted_objects(&mut sweep).await {
+                Ok(step) => {
+                    if step.completed > 0 || step.quarantined > 0 {
+                        tracing::debug!(
+                            completed = step.completed,
+                            quarantined = step.quarantined,
+                            completed_bytes = step.completed_bytes,
+                            "S3 deleted-object cleanup step finished"
+                        );
+                    }
+                    if step.more {
+                        Duration::from_millis(50)
+                    } else {
+                        Duration::from_secs(15)
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "S3 deleted-object cleanup deferred; durable records retained");
+                    Duration::from_millis(500)
+                }
+            };
+            tokio::time::sleep(delay).await;
+        }
+    })
+}
+
+#[cfg(feature = "s3")]
+fn start_s3_metadata_gc(operations: Arc<ProductionS3Operations>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut sweep = operations.metadata_gc_sweep();
+        loop {
+            let delay = match operations.reclaim_obsolete_metadata(&mut sweep).await {
+                Ok(step) => {
+                    if step.freed > 0 || step.quarantined > 0 {
+                        tracing::debug!(
+                            freed = step.freed,
+                            pinned = step.pinned,
+                            quarantined = step.quarantined,
+                            "S3 metadata GC step finished"
+                        );
+                    }
+                    if step.throttled {
+                        Duration::from_secs(2)
+                    } else if step.more {
+                        Duration::from_millis(100)
+                    } else {
+                        Duration::from_secs(60)
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "S3 metadata GC deferred; durable metadata retained");
+                    Duration::from_secs(1)
+                }
+            };
+            tokio::time::sleep(delay).await;
+        }
+    })
+}
+
+#[cfg(feature = "s3")]
 async fn authenticate_s3(
     access: &AccessConfig,
     address: &str,
@@ -374,6 +442,12 @@ fn s3_service_config(
     }
     if let Some(ttl) = access.s3.continuation_ttl_seconds {
         config.continuation_ttl_seconds = ttl;
+    }
+    if let Some(grace_ms) = access.s3.cleanup_grace_ms {
+        config.cleanup_grace_ms = grace_ms;
+    }
+    if let Some(items) = access.s3.cleanup_max_items_per_step {
+        config.cleanup_max_items_per_step = items.max(1);
     }
     config
 }

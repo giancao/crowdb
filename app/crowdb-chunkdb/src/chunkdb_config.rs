@@ -62,7 +62,11 @@ pub struct ChunkdbConfig {
     #[serde(default)]
     pub placement: PlacementConfig,
     #[serde(default)]
+    pub maintenance_scan: MaintenanceScanConfig,
+    #[serde(default)]
     pub conversion: ConversionConfig,
+    #[serde(default)]
+    pub compaction: CompactionConfig,
     #[serde(default)]
     pub repair: RepairConfig,
     #[serde(default)]
@@ -199,7 +203,9 @@ impl BaseConfig for ChunkdbConfig {
             return Err("server client pool sizes and RPC workers must be > 0".into());
         }
         self.lifecycle.validate()?;
+        self.maintenance_scan.validate()?;
         self.conversion.validate()?;
+        self.compaction.validate()?;
         self.repair.validate()?;
         self.placement_repair.validate()?;
         self.placement_rebalance.validate()?;
@@ -214,11 +220,44 @@ impl BaseConfig for ChunkdbConfig {
     }
 }
 
+/// Unified periodic slow scan configuration shared across repair,
+/// placement-repair, conversion, compaction, and placement-rebalance checkers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MaintenanceScanConfig {
+    /// Sleep duration between consecutive `list_chunks` batches.
+    pub interval_secs: u64,
+    /// Number of chunks fetched per scan batch.
+    pub batch_size: u32,
+}
+
+impl Default for MaintenanceScanConfig {
+    fn default() -> Self {
+        Self {
+            interval_secs: 20,
+            batch_size: 256,
+        }
+    }
+}
+
+impl MaintenanceScanConfig {
+    fn validate(&self) -> Result<(), String> {
+        if self.interval_secs == 0 {
+            return Err("maintenance_scan.interval_secs must be > 0".into());
+        }
+        if self.batch_size == 0 {
+            return Err("maintenance_scan.batch_size must be > 0".into());
+        }
+        Ok(())
+    }
+}
+
 /// Low-rate cross-disk-group placement rebalance policy.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlacementRebalanceConfig {
     pub enabled: bool,
+    /// Minimum cooldown seconds between initiated cross-disk-group moves.
     pub scan_interval_secs: u64,
     pub imbalance_threshold_pct: u32,
     pub hysteresis_secs: u64,
@@ -260,7 +299,6 @@ impl PlacementRebalanceConfig {
 pub struct PlacementRepairConfig {
     pub enabled: bool,
     pub max_concurrency: usize,
-    pub scan_interval_secs: u64,
 }
 
 impl Default for PlacementRepairConfig {
@@ -268,15 +306,14 @@ impl Default for PlacementRepairConfig {
         Self {
             enabled: true,
             max_concurrency: 2,
-            scan_interval_secs: 1,
         }
     }
 }
 
 impl PlacementRepairConfig {
     fn validate(&self) -> Result<(), String> {
-        if self.max_concurrency == 0 || self.scan_interval_secs == 0 {
-            return Err("placement_repair concurrency and scan_interval_secs must be > 0".into());
+        if self.max_concurrency == 0 {
+            return Err("placement_repair.max_concurrency must be > 0".into());
         }
         Ok(())
     }
@@ -323,7 +360,6 @@ pub struct RepairConfig {
     pub allow_unsafe_placement: bool,
     pub max_concurrency: usize,
     pub memory_bytes: usize,
-    pub scan_interval_secs: u64,
     #[serde(default = "default_ad_hoc_jobs")]
     pub ad_hoc_max_concurrency: usize,
 }
@@ -339,7 +375,6 @@ impl Default for RepairConfig {
             allow_unsafe_placement: false,
             max_concurrency: 32,
             memory_bytes: 512 * 1024 * 1024,
-            scan_interval_secs: 1,
             ad_hoc_max_concurrency: default_ad_hoc_jobs(),
         }
     }
@@ -352,9 +387,6 @@ impl RepairConfig {
         }
         if self.memory_bytes == 0 || self.memory_bytes > u32::MAX as usize {
             return Err("repair.memory_bytes must be in 1..=u32::MAX".into());
-        }
-        if self.scan_interval_secs == 0 {
-            return Err("repair.scan_interval_secs must be > 0".into());
         }
         if self.ad_hoc_max_concurrency == 0 {
             return Err("repair.ad_hoc_max_concurrency must be positive".into());
@@ -375,7 +407,6 @@ pub struct ConversionConfig {
     pub min_mirror_strips: u32,
     pub max_concurrency: usize,
     pub max_bandwidth_mbps: u64,
-    pub scan_interval_secs: u64,
     #[serde(default = "default_conversion_task_lease_secs")]
     pub task_lease_secs: u64,
 }
@@ -394,7 +425,6 @@ impl Default for ConversionConfig {
             min_mirror_strips: 8,
             max_concurrency: 4,
             max_bandwidth_mbps: 50,
-            scan_interval_secs: 30,
             task_lease_secs: 30,
         }
     }
@@ -414,11 +444,54 @@ impl ConversionConfig {
         if self.max_bandwidth_mbps == 0 {
             return Err("conversion.max_bandwidth_mbps must be > 0".into());
         }
-        if self.scan_interval_secs == 0 {
-            return Err("conversion.scan_interval_secs must be > 0".into());
-        }
         if self.task_lease_secs == 0 {
             return Err("conversion.task_lease_secs must be > 0".into());
+        }
+        Ok(())
+    }
+}
+
+/// Background sealed shared-chunk compaction policy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CompactionConfig {
+    pub enabled: bool,
+    /// Maximum strip live ratio (1..=99) eligible for compaction.
+    pub max_live_ratio_percent: u32,
+    /// Minimum net 1-unit blocks reclaimed to trigger EC strip collapse or merge.
+    pub min_ec_reclaim_blocks: u32,
+    /// Minimum net 1-unit blocks reclaimed to trigger mirror strip merge.
+    pub min_mirror_reclaim_blocks: u32,
+    pub max_concurrency: usize,
+    pub max_bandwidth_mbps: u64,
+}
+
+impl Default for CompactionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_live_ratio_percent: 50,
+            min_ec_reclaim_blocks: 3,
+            min_mirror_reclaim_blocks: 1,
+            max_concurrency: 2,
+            max_bandwidth_mbps: 100,
+        }
+    }
+}
+
+impl CompactionConfig {
+    fn validate(&self) -> Result<(), String> {
+        if self.max_live_ratio_percent == 0 || self.max_live_ratio_percent >= 100 {
+            return Err("compaction.max_live_ratio_percent must be in 1..=99".into());
+        }
+        if self.min_ec_reclaim_blocks == 0 || self.min_mirror_reclaim_blocks == 0 {
+            return Err("compaction reclaim thresholds must be > 0".into());
+        }
+        if self.max_concurrency == 0 {
+            return Err("compaction.max_concurrency must be > 0".into());
+        }
+        if self.max_bandwidth_mbps == 0 {
+            return Err("compaction.max_bandwidth_mbps must be > 0".into());
         }
         Ok(())
     }

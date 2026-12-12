@@ -7,6 +7,7 @@ mod handler;
 mod replacement;
 pub mod state;
 
+pub(crate) use handler::segments_referenced_in_chunk;
 pub use handler::{
     AppendChunkOutcome, CacheHint, ChunkGuard, ChunkLockMap, LifecycleError, LifecycleHandler, LockPolicy,
     ReservationFence, ReservationMutation, ReservationRecovery, ReservationUpdate, ReserveGroupSpec,

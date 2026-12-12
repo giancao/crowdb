@@ -13,9 +13,9 @@ async fn automatic_chunkdb_scan_converts_three_groups_and_preserves_tail() {
     let stack = E2eStack::start_with_chunkdb_options(
         configured,
         ChunkdbStartOptions {
+            maintenance_scan_interval_secs: 1,
             conversion_enabled: true,
             conversion_min_seal_age_secs: 10,
-            conversion_scan_interval_secs: 1,
             ..ChunkdbStartOptions::default()
         },
     )
@@ -121,9 +121,9 @@ async fn chunkdb_restart_recovers_an_inflight_conversion_claim() {
     configured.chunk_capacity = 32 * MIB as u64;
     configured.conversion_enabled = false;
     let options = ChunkdbStartOptions {
+        maintenance_scan_interval_secs: 1,
         conversion_enabled: true,
         conversion_min_seal_age_secs: 5,
-        conversion_scan_interval_secs: 1,
         conversion_max_bandwidth_mbps: 1,
         conversion_task_lease_secs: 1,
         ..ChunkdbStartOptions::default()

@@ -767,6 +767,37 @@ impl ConversionCoordinator {
             .await
     }
 
+    /// Evaluate one already-fetched chunk under the configured automatic
+    /// conversion policy; used by the unified chunk maintenance scanner.
+    pub async fn admit_configured_chunk(
+        &self,
+        chunk: &Chunk,
+        sealed_only: bool,
+        now_ms: u64,
+    ) -> Result<bool, ConversionError> {
+        if !self.enabled {
+            return Ok(false);
+        }
+        if sealed_only && chunk.state != ChunkState::Sealed as i32 {
+            return Ok(false);
+        }
+        let uncompacted_mirrors = chunk
+            .strips
+            .iter()
+            .filter(|strip| {
+                !crowdb_protocol::chunk_bitmap::is_compacted(strip)
+                    && matches!(&strip.strip, Some(Strip::MirrorStrip(_)))
+            })
+            .count();
+        if uncompacted_mirrors < usize::try_from(self.min_mirror_strips).unwrap_or(usize::MAX) {
+            return Ok(false);
+        }
+        let accepted = self
+            .admit_groups(chunk, self.data_num, self.code_num, now_ms, true, self.min_age_ms)
+            .await?;
+        Ok(accepted > 0)
+    }
+
     pub async fn trigger_configured_batch(
         &self,
         sealed_only: bool,
@@ -995,7 +1026,8 @@ fn candidate_group(
     let mut expected_offset = first.chunk_offset;
     let geometry_matches =
         first.unit_kb > 0 && first.capacity > 0 && strips.iter().all(|strip| {
-            let matches = strip.unit_kb == first.unit_kb
+            let matches = !crowdb_protocol::chunk_bitmap::is_compacted(strip)
+                && strip.unit_kb == first.unit_kb
                 && strip.capacity == first.capacity
                 && strip.chunk_offset == expected_offset
                 && matches!(&strip.strip, Some(Strip::MirrorStrip(mirror)) if !mirror.segments.is_empty());

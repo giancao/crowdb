@@ -4,8 +4,8 @@
 //! Logical location resolution and protected physical reads.
 
 use super::layout::{
-    failure_operation_id, segment_identity, strip_end, strip_read_parts, validate_strip_layout,
-    StripFailureObservation,
+    failure_operation_id, segment_identity, strip_end, strip_logical_bounds, strip_read_parts,
+    validate_strip_layout, StripFailureObservation,
 };
 use super::{ChunkReader, FailedReadRange, LayoutSnapshot, PartialReadResult, ReadRangeData, KIB};
 use crate::{ChunkAllocator, ReadError, ReadResult};
@@ -119,14 +119,15 @@ impl ChunkReader {
         let end = start
             .checked_add(length)
             .ok_or_else(|| ReadError::InvalidLocations("chunk read end overflows".into()))?;
+        let unit_bytes = chunk.bitmap_unit_bytes;
         let first = chunk
             .strips
-            .partition_point(|strip| strip_end(strip).is_ok_and(|strip_end| strip_end <= start));
+            .partition_point(|strip| strip_end(strip, unit_bytes).is_ok_and(|strip_end| strip_end <= start));
         let mut cursor = start;
         let mut partial = PartialReadResult::default();
         let mut observations = Vec::new();
         for strip in &chunk.strips[first..] {
-            let strip_start = u64::from(strip.chunk_offset) * KIB;
+            let (strip_start, strip_logical_end) = strip_logical_bounds(strip, unit_bytes)?;
             if strip_start >= end {
                 break;
             }
@@ -135,15 +136,32 @@ impl ChunkReader {
                     "chunk layout has a gap at byte {cursor}"
                 )));
             }
-            let overlap_end = end.min(strip_end(strip)?);
+            let overlap_end = end.min(strip_logical_end);
             if overlap_end <= cursor {
                 continue;
             }
-            let acknowledged = valid_end.saturating_sub(strip_start);
-            let durable_bytes = acknowledged.min(u64::from(strip.capacity) * KIB);
-            for (part_start, part_end) in strip_read_parts(strip, cursor, overlap_end)? {
-                let range_start = logical_start + (part_start - start);
-                let range_end = range_start + (part_end - part_start);
+            let (phys_start, phys_end) = crowdb_protocol::chunk_bitmap::logical_range_to_physical(
+                strip,
+                unit_bytes,
+                cursor,
+                overlap_end,
+            )
+            .ok_or_else(|| {
+                ReadError::InvalidLocations(format!(
+                    "chunk range [{cursor}, {overlap_end}) hits a retired hole in compacted strip {}",
+                    strip.strip_sequence
+                ))
+            })?;
+            let durable_bytes = if crowdb_protocol::chunk_bitmap::is_compacted(strip) {
+                u64::from(strip.sealed_length) * KIB
+            } else {
+                let acknowledged = valid_end.saturating_sub(strip_start);
+                acknowledged.min(u64::from(strip.capacity) * KIB)
+            };
+            for (part_phys_start, part_phys_end) in strip_read_parts(strip, phys_start, phys_end)? {
+                let part_logical_start = cursor + (part_phys_start - phys_start);
+                let range_start = logical_start + (part_logical_start - start);
+                let range_end = range_start + (part_phys_end - part_phys_start);
                 let read_started = Instant::now();
                 let observed = self
                     .strip_reader
@@ -151,8 +169,8 @@ impl ChunkReader {
                         strip,
                         chunk.modify_ts,
                         durable_bytes,
-                        part_start - strip_start,
-                        part_end - part_start,
+                        part_phys_start,
+                        part_phys_end - part_phys_start,
                     )
                     .await;
                 self.flow_metrics
@@ -162,6 +180,7 @@ impl ChunkReader {
                     observations.push(StripFailureObservation {
                         strip_sequence: strip.strip_sequence,
                         range_start,
+                        phys_offset: part_phys_start,
                         failed_segments: observed.failed_segments,
                         served_segments: observed.served_segments,
                     });

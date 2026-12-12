@@ -41,10 +41,8 @@ impl FileBackendFile {
     /// on partial writes until all bytes are written or an error occurs.
     /// For regular files on Linux/macOS `writev` writes the full buffer in
     /// one call, so the loop almost always executes a single iteration.
-    //
-    // TODO: switch to `FileExt::write_vectored_at` (`pwritev`) inside
-    // `block_in_place` once it stabilizes (tracking issue #89517). This would
-    // halve the syscall count (no `lseek`) and provide positional atomicity.
+    /// Positional `FileExt::write_vectored_at` (`pwritev`) is not yet stable
+    /// in std and this crate forbids `unsafe`.
     pub async fn write_vectored_at(
         &mut self,
         bufs: &[std::io::IoSlice<'_>],

@@ -234,6 +234,15 @@ impl RepairStripTaskHandler {
             .filter(|segment| segments.contains(segment))
             .collect();
         if unavailable.is_empty() {
+            if self
+                .lifecycle
+                .has_fenced_failed_compaction(&payload.chunk_id, chunk.modify_ts)
+                .await
+            {
+                self.lifecycle
+                    .touch_chunk_modify_ts(&payload.chunk_id, chunk.modify_ts)
+                    .await?;
+            }
             return Ok(RepairStats::default());
         }
         let unit_bytes = u64::from(strip.unit_kb)
@@ -350,14 +359,15 @@ impl RepairStripTaskHandler {
         match strip.strip.as_ref() {
             Some(Strip::MirrorStrip(_)) => self.recover_mirror(strip, segments).await,
             Some(Strip::EcStrip(ec)) => {
-                let sealed_bytes = if chunk.acknowledged_cursor == 0 {
-                    u64::from(strip.sealed_length) * 1024
-                } else {
-                    chunk
-                        .acknowledged_cursor
-                        .saturating_sub(u64::from(strip.chunk_offset) * 1024)
-                        .min(u64::from(strip.capacity) * 1024)
-                };
+                let sealed_bytes =
+                    if crowdb_protocol::chunk_bitmap::is_compacted(strip) || chunk.acknowledged_cursor == 0 {
+                        u64::from(strip.sealed_length) * 1024
+                    } else {
+                        chunk
+                            .acknowledged_cursor
+                            .saturating_sub(u64::from(strip.chunk_offset) * 1024)
+                            .min(u64::from(strip.capacity) * 1024)
+                    };
                 self.recover_ec(strip, ec, segments, sealed_bytes).await
             }
             None => Err(RepairRunError::Permanent("strip has no body".into())),
@@ -372,11 +382,20 @@ impl RepairStripTaskHandler {
         let unit_bytes = u64::from(strip.unit_kb) * 1024;
         let mut source = None;
         let mut new_failures = Vec::new();
+        let read_len = if crowdb_protocol::chunk_bitmap::is_compacted(strip) && strip.sealed_length != 0 {
+            u32::try_from(u64::from(strip.sealed_length) * 1024).ok()
+        } else {
+            None
+        };
         for segment in segments {
             if strip.unavailable_segments.contains(segment) {
                 continue;
             }
-            match self.io.read_segment(segment, unit_bytes).await {
+            let read = match read_len {
+                Some(len) => self.io.read_segment_range(segment, unit_bytes, 0, len).await,
+                None => self.io.read_segment(segment, unit_bytes).await,
+            };
+            match read {
                 Ok(data) => {
                     source = Some(data);
                     break;

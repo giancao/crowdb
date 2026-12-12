@@ -169,7 +169,7 @@ fn shard_data(chunk: &Chunk, strip: &ChunkStrip, index: usize, shard_bytes: u64,
     let Some(Strip::EcStrip(ec)) = &strip.strip else {
         return data;
     };
-    let sealed = if chunk.acknowledged_cursor == 0 {
+    let sealed = if crowdb_protocol::chunk_bitmap::is_compacted(strip) || chunk.acknowledged_cursor == 0 {
         u64::from(strip.sealed_length) * 1024
     } else {
         chunk

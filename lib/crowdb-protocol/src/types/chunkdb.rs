@@ -245,6 +245,10 @@ pub struct ChunkStrip {
     pub placement_assessment: Option<PlacementAssessment>,
     /// A durable placement task must improve this temporary EC layout.
     pub placement_repair_required: bool,
+    /// Logical unit span covered by a compacted strip; zero means uncompacted.
+    pub logical_unit_count: u32,
+    /// Presence mask over the compacted strip's logical units; empty when uncompacted.
+    pub stored_bitmap: Vec<u8>,
 }
 
 // ── Chunk ───────────────────────────────────────────────────────

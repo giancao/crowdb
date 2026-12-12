@@ -3,6 +3,7 @@
 
 //! Durable S3 namespace metadata.
 
+mod cleanup;
 mod key;
 mod multipart;
 mod multipart_repository;
@@ -11,6 +12,10 @@ mod record;
 mod store;
 mod user;
 
+pub use cleanup::{
+    deterministic_cleanup_id, locations_overlap, normalize_quarantine_reason, CleanupRecord,
+    CleanupRecordError, CleanupState,
+};
 pub use user::UserMetadata;
 
 mod generated {

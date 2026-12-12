@@ -971,23 +971,33 @@ async fn write_stream_bounded_prealloc() {
 
 #[tokio::test]
 async fn push_mode_drop_mid_write_deletes_partial() {
-    // The new LargeObjectWriter doesn't have a Drop impl that deletes
-    // partial chunks (the old pipeline task handled this). This test
-    // verifies the API is sound — drop doesn't panic. Full drop-cleanup
-    // is a future task.
     let chunkdb = MockChunkAllocator::new();
     let tmp = test_dirs::tempdir_in_test_data("chunk-client");
     let diskio = LocalFileDiskWriter::new(tmp.path());
     let ec = ec_4_1();
-    let mut writer = make_push_writer(chunkdb, diskio, ec, test_config(1024 * 1024));
+    let mut writer = make_push_writer(chunkdb.clone(), diskio, ec, test_config(1024 * 1024));
 
-    for i in 0..6u8 {
+    for i in 0..20u8 {
         writer.on_data(block(i, 4096)).await.unwrap();
     }
 
     drop(writer);
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    // No assertion on delete_calls — drop cleanup is not yet implemented.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        let done = {
+            let snap = chunkdb.snapshot();
+            snap.allocate_calls >= 1 && snap.delete_calls >= snap.allocate_calls
+        };
+        if done {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let snap = chunkdb.snapshot();
+    assert!(
+        snap.allocate_calls >= 1 && snap.delete_calls >= snap.allocate_calls,
+        "dropping LargeObjectWriter mid-write must delete every allocated chunk: {snap:?}"
+    );
 }
 
 // ── WriterPool budget tests ──────────────────────────────────────

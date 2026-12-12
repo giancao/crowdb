@@ -115,6 +115,7 @@ impl ChunkAllocator for TestChunkAllocator {
             placement_priority: 0,
             placement_assessment: None,
             placement_repair_required: false,
+            ..ChunkStrip::default()
         };
 
         let chunk = Chunk {
@@ -214,6 +215,7 @@ impl ChunkAllocator for TestChunkAllocator {
             placement_priority: 0,
             placement_assessment: None,
             placement_repair_required: false,
+            ..ChunkStrip::default()
         };
 
         let entry = st

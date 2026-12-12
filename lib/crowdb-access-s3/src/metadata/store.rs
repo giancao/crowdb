@@ -103,6 +103,26 @@ impl ChunkKvMetadataStore {
         Ok(())
     }
 
+    /// Conditionally deletes `key` only if its current Chunk-KV revision equals
+    /// `expected_revision`, returning whether the delete applied and any
+    /// conflicting observation.
+    ///
+    /// # Errors
+    ///
+    /// Returns transport, server, or unexpected response-shape failures.
+    pub async fn conditional_delete_revision(
+        &self,
+        key: Vec<u8>,
+        expected_revision: u64,
+    ) -> Result<(bool, Option<RpcValue>), MetadataStoreError> {
+        let (applied, _, observed) = mutation_result(
+            self.client
+                .conditional_delete(key, RpcCompareCondition::Revision(expected_revision))
+                .await?,
+        )?;
+        Ok((applied, observed))
+    }
+
     /// Creates a bucket mapping while preserving the existing mapping on retry.
     ///
     /// # Errors

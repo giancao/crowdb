@@ -655,6 +655,8 @@ impl LifecycleHandler {
             placement_priority: first.placement_priority,
             placement_assessment: Some(assessment),
             placement_repair_required,
+            logical_unit_count: 0,
+            stored_bitmap: Vec::new(),
         };
         let selected_set: HashSet<_> = selected.into_iter().collect();
         let retired_segments = group

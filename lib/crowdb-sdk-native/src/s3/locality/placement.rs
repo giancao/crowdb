@@ -84,9 +84,14 @@ pub(super) fn strips(
 ) -> Result<Vec<StripPlacement>> {
     let mut result = Vec::new();
     let mut cursor = physical.start;
+    let unit_bytes = chunk.bitmap_unit_bytes;
     for strip in &chunk.strips {
-        let start = u64::from(strip.chunk_offset) * 1024;
-        let end = start + u64::from(strip.capacity) * 1024;
+        let Some((start, end)) = crowdb_protocol::chunk_bitmap::strip_logical_bytes(strip, unit_bytes) else {
+            return Err(failure(
+                TopologyFailureKind::Invalid,
+                "strip logical geometry is invalid",
+            ));
+        };
         if end <= cursor || start >= physical.end {
             continue;
         }
@@ -100,6 +105,19 @@ pub(super) fn strips(
             start: cursor,
             end: end.min(physical.end),
         };
+        if crowdb_protocol::chunk_bitmap::logical_range_to_physical(
+            strip,
+            unit_bytes,
+            selected.start,
+            selected.end,
+        )
+        .is_none()
+        {
+            return Err(failure(
+                TopologyFailureKind::Invalid,
+                "extent intersects a retired compacted hole",
+            ));
+        }
         let fragments = fragments(strip, disks)?;
         result.push(StripPlacement {
             sequence: strip.strip_sequence,

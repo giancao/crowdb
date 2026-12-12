@@ -520,8 +520,21 @@ impl OwnedChunk {
         self.chunk.bitmap_unit_bytes
     }
 
+    /// Effective logical byte limit for this chunk, respecting the per-granularity
+    /// shared bitmap unit ceiling.
+    fn effective_chunk_capacity(&self) -> u64 {
+        let limit = self.policy.chunk_capacity;
+        if self.policy.chunk_type.is_shared_object() && self.chunk.bitmap_unit_bytes != 0 {
+            limit.min(crowdb_protocol::chunk_bitmap::max_shared_chunk_bytes(
+                self.chunk.bitmap_unit_bytes,
+            ))
+        } else {
+            limit
+        }
+    }
+
     fn remaining_in_chunk(&self) -> u64 {
-        self.policy.chunk_capacity.saturating_sub(self.cursor)
+        self.effective_chunk_capacity().saturating_sub(self.cursor)
     }
 
     fn current_strip(&self) -> Result<&crowdb_protocol::chunkdb::rpc::ChunkStrip> {
@@ -572,8 +585,7 @@ impl OwnedChunk {
             ));
         }
         let remaining_kb = self
-            .policy
-            .chunk_capacity
+            .effective_chunk_capacity()
             .saturating_sub(u64::from(self.chunk.capacity) * 1024)
             / 1024;
         let ordinary_count = self

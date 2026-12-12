@@ -7,8 +7,8 @@ use super::{object_error, S3Executor};
 use crate::continuation::ContinuationTokenSigner;
 use crate::delete::DeleteSelection;
 use crate::error::S3ErrorCode;
-use crate::metadata::{BucketId, MetadataStoreError};
-use crate::object::{self, ListObjectsV2Page, ListObjectsV2Request, ObjectMetadataError};
+use crate::metadata::BucketId;
+use crate::object::{self, ListObjectsV2Page, ListObjectsV2Request};
 
 pub struct ObjectListRequest<'a> {
     pub bucket: BucketId,
@@ -41,19 +41,6 @@ impl DeleteObjectFailure {
 
 pub type DeleteObjectResult = (Vec<u8>, Result<(), DeleteObjectFailure>);
 pub type DeleteObjectStream = Pin<Box<dyn futures::Stream<Item = DeleteObjectResult> + Send>>;
-
-pub(super) fn delete_failure(error: &ObjectMetadataError) -> DeleteObjectFailure {
-    if matches!(
-        error,
-        ObjectMetadataError::Store(MetadataStoreError::Client(
-            crowdb_chunk_kv_client::ClientError::Deadline | crowdb_chunk_kv_client::ClientError::Transport(_)
-        ))
-    ) {
-        DeleteObjectFailure::Uncertain
-    } else {
-        DeleteObjectFailure::Error(object_error(error))
-    }
-}
 
 impl S3Executor {
     /// # Errors
@@ -95,13 +82,22 @@ impl S3Executor {
     ) -> Result<DeleteObjectStream, S3ErrorCode> {
         let metadata = self.storage.metadata.clone();
         let tenant = self.tenant.clone();
+        let grace_ms = self.cleanup_grace_ms;
+        let metrics = self.metrics.clone();
         let stream = selection.stream_typed(move |key| {
             let metadata = metadata.clone();
             let tenant = tenant.clone();
+            let metrics = metrics.clone();
             async move {
-                object::delete(&metadata, &tenant, bucket, &key)
-                    .await
-                    .map_err(|error| delete_failure(&error))
+                crate::cleanup::delete_object_with_cleanup(
+                    &metadata,
+                    &tenant,
+                    bucket,
+                    &key,
+                    grace_ms,
+                    metrics.as_deref(),
+                )
+                .await
             }
         })?;
         Ok(Box::pin(stream))

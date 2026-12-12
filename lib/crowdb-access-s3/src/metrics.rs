@@ -72,6 +72,18 @@ pub struct S3Metrics {
     cleanup_enqueued: AtomicU64,
     cleanup_completed: AtomicU64,
     cleanup_failed: AtomicU64,
+    cleanup_durable_enqueued: AtomicU64,
+    cleanup_durable_completed: AtomicU64,
+    cleanup_durable_cancelled: AtomicU64,
+    cleanup_quarantined: AtomicU64,
+    cleanup_logical_garbage_bytes: AtomicU64,
+    cleanup_eligible_bytes: AtomicU64,
+    cleanup_completed_bytes: AtomicU64,
+    cleanup_max_retry_age_ms: AtomicU64,
+    metadata_gc_reclaimable: AtomicU64,
+    metadata_gc_freed: AtomicU64,
+    metadata_gc_pinned: AtomicU64,
+    metadata_gc_quarantined: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -103,6 +115,18 @@ impl Default for S3Metrics {
             cleanup_enqueued: AtomicU64::new(0),
             cleanup_completed: AtomicU64::new(0),
             cleanup_failed: AtomicU64::new(0),
+            cleanup_durable_enqueued: AtomicU64::new(0),
+            cleanup_durable_completed: AtomicU64::new(0),
+            cleanup_durable_cancelled: AtomicU64::new(0),
+            cleanup_quarantined: AtomicU64::new(0),
+            cleanup_logical_garbage_bytes: AtomicU64::new(0),
+            cleanup_eligible_bytes: AtomicU64::new(0),
+            cleanup_completed_bytes: AtomicU64::new(0),
+            cleanup_max_retry_age_ms: AtomicU64::new(0),
+            metadata_gc_reclaimable: AtomicU64::new(0),
+            metadata_gc_freed: AtomicU64::new(0),
+            metadata_gc_pinned: AtomicU64::new(0),
+            metadata_gc_quarantined: AtomicU64::new(0),
         }
     }
 }
@@ -134,6 +158,11 @@ impl S3Metrics {
     pub fn finish_predispatch(&self, outcome: OutcomeClass, latency_ns: u64) {
         self.predispatch_requests[outcome as usize].fetch_add(1, Ordering::Relaxed);
         self.predispatch_latency_ns[outcome as usize].fetch_add(latency_ns, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn in_flight(&self) -> u64 {
+        self.in_flight.load(Ordering::Relaxed)
     }
 
     #[must_use]
@@ -174,6 +203,61 @@ impl S3Metrics {
         self.cleanup_failed.fetch_add(targets as u64, Ordering::Relaxed);
     }
 
+    pub fn enqueue_durable_cleanup(&self, targets: usize) {
+        self.cleanup_durable_enqueued
+            .fetch_add(targets as u64, Ordering::Relaxed);
+    }
+
+    pub fn complete_durable_cleanup(&self, targets: usize) {
+        self.cleanup_durable_completed
+            .fetch_add(targets as u64, Ordering::Relaxed);
+    }
+
+    pub fn cancel_durable_cleanup(&self, targets: usize) {
+        self.cleanup_durable_cancelled
+            .fetch_add(targets as u64, Ordering::Relaxed);
+    }
+
+    pub fn quarantine_cleanup(&self, targets: usize) {
+        self.cleanup_quarantined
+            .fetch_add(targets as u64, Ordering::Relaxed);
+    }
+
+    pub fn record_cleanup_logical_garbage_bytes(&self, bytes: u64) {
+        self.cleanup_logical_garbage_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub fn record_cleanup_eligible_bytes(&self, bytes: u64) {
+        self.cleanup_eligible_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub fn record_cleanup_completed_bytes(&self, bytes: u64) {
+        self.cleanup_completed_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub fn observe_cleanup_retry_age_ms(&self, age_ms: u64) {
+        self.cleanup_max_retry_age_ms.fetch_max(age_ms, Ordering::Relaxed);
+    }
+
+    pub fn record_metadata_gc_reclaimable(&self, count: usize) {
+        self.metadata_gc_reclaimable
+            .fetch_add(count as u64, Ordering::Relaxed);
+    }
+
+    pub fn record_metadata_gc_freed(&self, count: usize) {
+        self.metadata_gc_freed.fetch_add(count as u64, Ordering::Relaxed);
+    }
+
+    pub fn record_metadata_gc_pinned(&self, count: usize) {
+        self.metadata_gc_pinned.fetch_add(count as u64, Ordering::Relaxed);
+    }
+
+    pub fn record_metadata_gc_quarantined(&self, count: usize) {
+        self.metadata_gc_quarantined
+            .fetch_add(count as u64, Ordering::Relaxed);
+    }
+
     #[must_use]
     pub fn snapshot(&self) -> S3MetricsSnapshot {
         S3MetricsSnapshot {
@@ -204,6 +288,18 @@ impl S3Metrics {
             cleanup_enqueued: self.cleanup_enqueued.load(Ordering::Relaxed),
             cleanup_completed: self.cleanup_completed.load(Ordering::Relaxed),
             cleanup_failed: self.cleanup_failed.load(Ordering::Relaxed),
+            cleanup_durable_enqueued: self.cleanup_durable_enqueued.load(Ordering::Relaxed),
+            cleanup_durable_completed: self.cleanup_durable_completed.load(Ordering::Relaxed),
+            cleanup_durable_cancelled: self.cleanup_durable_cancelled.load(Ordering::Relaxed),
+            cleanup_quarantined: self.cleanup_quarantined.load(Ordering::Relaxed),
+            cleanup_logical_garbage_bytes: self.cleanup_logical_garbage_bytes.load(Ordering::Relaxed),
+            cleanup_eligible_bytes: self.cleanup_eligible_bytes.load(Ordering::Relaxed),
+            cleanup_completed_bytes: self.cleanup_completed_bytes.load(Ordering::Relaxed),
+            cleanup_max_retry_age_ms: self.cleanup_max_retry_age_ms.load(Ordering::Relaxed),
+            metadata_gc_reclaimable: self.metadata_gc_reclaimable.load(Ordering::Relaxed),
+            metadata_gc_freed: self.metadata_gc_freed.load(Ordering::Relaxed),
+            metadata_gc_pinned: self.metadata_gc_pinned.load(Ordering::Relaxed),
+            metadata_gc_quarantined: self.metadata_gc_quarantined.load(Ordering::Relaxed),
         }
     }
 
@@ -268,14 +364,7 @@ impl S3Metrics {
             "",
             snapshot.metadata_retries,
         );
-        append_metric(
-            &mut output,
-            "crowdb_s3_cleanup_backlog",
-            "",
-            snapshot
-                .cleanup_enqueued
-                .saturating_sub(snapshot.cleanup_completed),
-        );
+        append_cleanup_and_gc_metrics(&mut output, &snapshot);
         if let Some(native) = native {
             append_native_metrics(&mut output, native.metrics_snapshot());
         }
@@ -286,6 +375,61 @@ impl S3Metrics {
             append_readiness_metrics(&mut output, chunks.readiness_metrics());
         }
         output
+    }
+}
+
+fn append_cleanup_and_gc_metrics(output: &mut String, snapshot: &S3MetricsSnapshot) {
+    for (name, value) in [
+        (
+            "crowdb_s3_cleanup_backlog",
+            snapshot
+                .cleanup_enqueued
+                .saturating_sub(snapshot.cleanup_completed),
+        ),
+        (
+            "crowdb_s3_cleanup_durable_enqueued_total",
+            snapshot.cleanup_durable_enqueued,
+        ),
+        (
+            "crowdb_s3_cleanup_durable_completed_total",
+            snapshot.cleanup_durable_completed,
+        ),
+        (
+            "crowdb_s3_cleanup_durable_cancelled_total",
+            snapshot.cleanup_durable_cancelled,
+        ),
+        (
+            "crowdb_s3_cleanup_quarantined_total",
+            snapshot.cleanup_quarantined,
+        ),
+        (
+            "crowdb_s3_cleanup_logical_garbage_bytes_total",
+            snapshot.cleanup_logical_garbage_bytes,
+        ),
+        (
+            "crowdb_s3_cleanup_eligible_bytes_total",
+            snapshot.cleanup_eligible_bytes,
+        ),
+        (
+            "crowdb_s3_cleanup_completed_bytes_total",
+            snapshot.cleanup_completed_bytes,
+        ),
+        (
+            "crowdb_s3_cleanup_max_retry_age_ms",
+            snapshot.cleanup_max_retry_age_ms,
+        ),
+        (
+            "crowdb_s3_metadata_gc_reclaimable_total",
+            snapshot.metadata_gc_reclaimable,
+        ),
+        ("crowdb_s3_metadata_gc_freed_total", snapshot.metadata_gc_freed),
+        ("crowdb_s3_metadata_gc_pinned_total", snapshot.metadata_gc_pinned),
+        (
+            "crowdb_s3_metadata_gc_quarantined_total",
+            snapshot.metadata_gc_quarantined,
+        ),
+    ] {
+        append_metric(output, name, "", value);
     }
 }
 
@@ -533,6 +677,18 @@ pub struct S3MetricsSnapshot {
     pub cleanup_enqueued: u64,
     pub cleanup_completed: u64,
     pub cleanup_failed: u64,
+    pub cleanup_durable_enqueued: u64,
+    pub cleanup_durable_completed: u64,
+    pub cleanup_durable_cancelled: u64,
+    pub cleanup_quarantined: u64,
+    pub cleanup_logical_garbage_bytes: u64,
+    pub cleanup_eligible_bytes: u64,
+    pub cleanup_completed_bytes: u64,
+    pub cleanup_max_retry_age_ms: u64,
+    pub metadata_gc_reclaimable: u64,
+    pub metadata_gc_freed: u64,
+    pub metadata_gc_pinned: u64,
+    pub metadata_gc_quarantined: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
