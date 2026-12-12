@@ -57,14 +57,7 @@ impl GcWorker {
                 .await
                 .map_err(CatalogError::from)?;
             parts.validate_page(&page).map_err(CatalogError::from)?;
-            if page.items.is_empty()
-                && (session
-                    .completion
-                    .as_ref()
-                    .and_then(|completion| completion.progress.writer.as_ref())
-                    .is_none()
-                    || self.assembly_reclaimed(&session).await?)
-            {
+            if page.items.is_empty() {
                 if let Some(completion) = &session.completion {
                     for reference in [Some(&completion.selection), completion.publication.as_ref()]
                         .into_iter()

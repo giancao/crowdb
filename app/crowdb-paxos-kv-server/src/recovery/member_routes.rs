@@ -32,6 +32,7 @@ struct Source {
 struct Accepted {
     node_id: u64,
     bootstrap: SystemBootstrapIdentity,
+    admission: Option<crowdb_protocol::mgmt::node::NodeAdmissionGrant>,
 }
 
 #[derive(Deserialize)]
@@ -87,6 +88,25 @@ pub fn apply(group: &PxGroup, config_root: &Path, store_id: u64) -> io::Result<(
     }
 }
 
+/// Whether the node's acceptance was withdrawn: its bootstrap is retired or
+/// its admission cancelled.
+fn withdrawn(source: &Source, accepted: &Accepted) -> io::Result<bool> {
+    let retired = source
+        .root
+        .join(format!(
+            "retired-bootstrap-{}.json",
+            accepted.bootstrap.operation_id
+        ))
+        .try_exists()?;
+    Ok(retired
+        || accepted.admission.as_ref().is_some_and(|grant| {
+            source
+                .root
+                .join(format!("ssh/cancelled-{}.json", grant.operation_id))
+                .exists()
+        }))
+}
+
 fn resolve(
     group: &PxGroup,
     config_root: &Path,
@@ -94,6 +114,9 @@ fn resolve(
     source: &Source,
 ) -> io::Result<BTreeMap<u64, SocketAddr>> {
     let accepted: Accepted = read(&source.root.join("accepted-node.json"))?;
+    if withdrawn(source, &accepted)? {
+        return Ok(BTreeMap::new());
+    }
     let groups: RecoveryGroups = read(&source.root.join("recovery-groups.json"))?;
     if groups.bootstrap != accepted.bootstrap {
         return Err(invalid("recovery ownership differs"));
@@ -135,16 +158,17 @@ fn resolve(
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(io::Error::other)?
-        .as_millis();
-    if endpoints.version != 1
+        .as_millis()
+        .try_into()
+        .map_err(io::Error::other)?;
+    if endpoints.version != 2
         || endpoints.bootstrap != accepted.bootstrap
-        || endpoints.observer_boot_id != source.boot_id
-        || now.saturating_sub(u128::from(endpoints.observed_at_unix_ms)) > 15000
-        || u128::from(endpoints.observed_at_unix_ms) > now + 1000
-        || !endpoints
-            .members
-            .iter()
-            .any(|member| member.node_id == accepted.node_id && member.boot_id == source.boot_id)
+        || endpoints.observer.endpoint.boot_id != source.boot_id
+        || endpoints.observer.endpoint.node_id != accepted.node_id
+        || !endpoints.observer.is_fresh(now)
+        || endpoints
+            .conflicts
+            .contains(&endpoints.observer.endpoint.discovery_id)
     {
         return Ok(BTreeMap::new());
     }
@@ -153,9 +177,15 @@ fn resolve(
         let Some(owner) = mapping.members.iter().find(|member| member.replica_id == replica) else {
             continue;
         };
-        let Some(member) = endpoints.members.iter().find(|member| {
-            member.node_id == owner.node_id && !endpoints.conflicts.contains(&member.discovery_id)
-        }) else {
+        let Some(member) = endpoints
+            .members
+            .iter()
+            .filter(|proof| proof.is_fresh(now))
+            .map(|proof| &proof.endpoint)
+            .find(|member| {
+                member.node_id == owner.node_id && !endpoints.conflicts.contains(&member.discovery_id)
+            })
+        else {
             continue;
         };
         let port = endpoint

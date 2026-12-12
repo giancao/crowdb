@@ -9,9 +9,9 @@ mod creation;
 mod dropping;
 mod fault;
 use super::frontend;
-mod journal;
 mod namespace;
 mod property;
+mod restart;
 mod scan;
 use super::{
     native::{self, TestNativeStorage},
@@ -83,19 +83,11 @@ async fn catalog_recovery_survives_real_chunk_kv_restart() {
     let second_frontend = frontend::TestFrontend::start(13).await;
     frontend.check_official_reads();
     second_frontend.check_official_reads();
-    let denied = frontend::command(&stack.seeds)
-        .env("CROWDB_ICEBERG_TOKEN", "r".repeat(32))
-        .arg("status")
-        .output()
-        .unwrap();
+    let denied = frontend::command('r').arg("status").output().unwrap();
     assert!(!denied.status.success());
     assert!(String::from_utf8_lossy(&denied.stderr).contains("management privilege"));
     for action in ["status", "initialize", "rename", "clear"] {
-        let denied = frontend::command(&stack.seeds)
-            .env("CROWDB_ICEBERG_TOKEN", "w".repeat(32))
-            .arg(action)
-            .output()
-            .unwrap();
+        let denied = frontend::command('w').arg(action).output().unwrap();
         assert!(!denied.status.success());
         assert!(String::from_utf8_lossy(&denied.stderr).contains("management privilege"));
     }
@@ -127,7 +119,7 @@ async fn catalog_recovery_survives_real_chunk_kv_restart() {
     assert_eq!(execute(&repository, initialize).await, original);
     assert_eq!(repository.status().await.unwrap().0.context.activation_epoch, 3);
     native::activate(&repository).await;
-    scan::verify_legacy_records(&stack, &repository).await;
+    scan::verify_catalog_scan(&stack, &repository).await;
     frontend.stop().await;
     second_frontend.stop().await;
     namespace::verify_name_index(&stack, latest.catalog).await;
@@ -138,7 +130,7 @@ async fn catalog_recovery_survives_real_chunk_kv_restart() {
     second_frontend.check_official_reads();
     frontend.stop().await;
     second_frontend.stop().await;
-    journal::verify_recovery(&mut stack, repository.status().await.unwrap().0.context).await;
+    restart::verify_recovery(&mut stack, repository.status().await.unwrap().0.context).await;
     verify_interrupted_clear(&stack, &repository).await;
     native::activate(&repository).await;
     let frontend = frontend::TestFrontend::start(12).await;

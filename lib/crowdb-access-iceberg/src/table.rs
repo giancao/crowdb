@@ -11,10 +11,9 @@ pub(crate) use retirement::{retire_absent_table, TableSlot};
 mod rename;
 mod repository;
 
-pub use key::{head_key, name_key, storage_head_key};
+pub use key::{name_key, storage_head_key};
 pub use lifecycle::{
-    TableLifecycleAction, TableLifecycleOperation, TableLifecycleOutcome, TableLifecyclePhase,
-    TableLifecycleRequest, TableLifecycles, TablePurgeTask,
+    TableLifecycleAction, TableLifecycleOutcome, TableLifecycleRequest, TableLifecycles, TablePurgeTask,
 };
 pub use list::{TableListLimits, TableListPage, TableLister};
 pub use load::{SnapshotLoadingMode, TableLoad, TableLoadError, TableLoader};

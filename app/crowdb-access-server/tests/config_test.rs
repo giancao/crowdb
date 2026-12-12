@@ -290,3 +290,46 @@ fn iceberg_file_grant_lifetime_is_thirty_minutes_unless_configured_within_bounds
     std::fs::write(&path, "[iceberg]\nfile_grant_ttl_ms = 999\n").unwrap();
     assert!(load_from_file::<AccessConfig>(&path).is_err());
 }
+
+#[test]
+fn credentials_require_a_bounded_private_regular_file_and_exact_keys() {
+    use crowdb_access_server::config::AccessSecrets;
+    use std::fs;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("credentials");
+    let master = "a".repeat(64);
+    fs::write(&path, format!("CROWDB_S3_MASTER_KEY={master}\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let secrets = AccessSecrets::load(Some(&path)).unwrap();
+    assert_eq!(
+        secrets.dataset().unwrap(),
+        crowdb_protocol::dataset_auth::deployment_bearer(&master)
+    );
+    assert!(!secrets.has_iceberg_credentials());
+    let alias = dir.path().join("link");
+    symlink(&path, &alias).unwrap();
+    assert!(AccessSecrets::load(Some(&alias)).is_err());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(AccessSecrets::load(Some(&path)).is_err());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    for invalid in [
+        "UNKNOWN=x\n",
+        "CROWDB_DATASET_READ_TOKEN=\n",
+        "CROWDB_DATASET_READ_TOKEN=x\nCROWDB_DATASET_READ_TOKEN=y\n",
+        &"a".repeat(4097),
+    ] {
+        fs::write(&path, invalid).unwrap();
+        assert!(AccessSecrets::load(Some(&path)).is_err());
+    }
+    fs::write(
+        &path,
+        "CROWDB_DATASET_READ_TOKEN=dataset-only\nCROWDB_ICEBERG_READ_TOKEN=reader\n",
+    )
+    .unwrap();
+    let incomplete = AccessSecrets::load(Some(&path)).unwrap();
+    assert_eq!(incomplete.dataset().unwrap(), "dataset-only");
+    assert!(incomplete.has_iceberg_credentials());
+    assert!(incomplete.iceberg().is_err());
+}

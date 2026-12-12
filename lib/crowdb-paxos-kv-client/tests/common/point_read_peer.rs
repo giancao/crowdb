@@ -26,6 +26,7 @@ pub enum TestPointReply {
     Rejected,
     Held,
     ClosedOnce,
+    ScanPageThenUnavailable,
 }
 
 #[derive(Default)]
@@ -118,8 +119,29 @@ async fn read_requests(
             frame(kind, &capabilities, false)
         } else if kind == FBMsgType::EKvScanRequest.0 as u16 {
             let id = flatbuffers::root::<FBKvScanRequest>(&control).unwrap().id();
-            let hold = state.scans.fetch_add(1, Ordering::AcqRel) == 0;
-            scan_reply(id, hold)
+            let first = state.scans.fetch_add(1, Ordering::AcqRel) == 0;
+            if matches!(reply, TestPointReply::ScanPageThenUnavailable) && !first {
+                let mut builder = FlatBufferBuilder::new();
+                let response = FBKvScanResponse::create(
+                    &mut builder,
+                    &FBKvScanResponseArgs {
+                        id,
+                        version: 1,
+                        ok: false,
+                        ret_code: FBKvClientRetCode::Unavailable,
+                        ..Default::default()
+                    },
+                );
+                builder.finish(response, None);
+                frame(
+                    FBMsgType::EKvScanResponse.0 as u16,
+                    builder.finished_data(),
+                    false,
+                )
+            } else {
+                let truncated = matches!(reply, TestPointReply::ScanPageThenUnavailable);
+                scan_reply(id, first && !truncated, truncated)
+            }
         } else {
             assert_eq!(kind, FBMsgType::EKvGetRequest.0 as u16);
             let id = flatbuffers::root::<FBKvGetRequest>(&control).unwrap().id();
@@ -170,7 +192,7 @@ fn frame(kind: u16, control: &[u8], hold: bool) -> Reply {
     Reply { bytes, hold }
 }
 
-fn scan_reply(id: u64, hold: bool) -> Reply {
+fn scan_reply(id: u64, hold: bool, truncated: bool) -> Reply {
     let mut builder = FlatBufferBuilder::new();
     let key = builder.create_vector(b"/bulk/value");
     let value = builder.create_vector(&vec![7_u8; 65536]);
@@ -190,6 +212,8 @@ fn scan_reply(id: u64, hold: bool) -> Reply {
             version: 1,
             ok: true,
             items: Some(items),
+            truncated,
+            read_slot: 17,
             ..Default::default()
         },
     );

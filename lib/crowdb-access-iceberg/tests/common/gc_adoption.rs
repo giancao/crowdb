@@ -8,7 +8,8 @@ async fn retirement_adopts_a_purge_cursor_after_a_child_was_physically_deleted()
     };
     let (fixture, blocks, mut task, limits, file_id) = fixture(true).await;
     let repository = GcRepository::new(fixture.store.clone());
-    let key = crowdb_access_iceberg::file::location_key(&fixture.table.file("data/object.parquet").unwrap());
+    let key =
+        crowdb_access_iceberg::file::canonical_file_key(&fixture.table.file("data/object.parquet").unwrap());
     let stored = fixture.store.get(&key.encode().unwrap()).await.unwrap().unwrap();
     let StorageRecord::File(file) = StorageRecord::decode(&key, &stored.bytes).unwrap() else {
         panic!()
@@ -19,8 +20,6 @@ async fn retirement_adopts_a_purge_cursor_after_a_child_was_physically_deleted()
     old.paused = true;
     repository.create(&old).await.unwrap();
     let initial = GcCandidate {
-        assembly: None,
-        next_root: 0,
         task: old.identity,
         generation: 7,
         first_seen_ms: 500,

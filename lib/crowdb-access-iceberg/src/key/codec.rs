@@ -14,10 +14,8 @@ pub enum SystemScope {
     ActiveRoot = 0,
     ManagementOperation = 1,
     Audit = 2,
-    RetryBinding = 3,
     ManagementOverflow = 4,
     AuditOverflow = 5,
-    RetryOverflow = 6,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -27,20 +25,10 @@ pub enum CatalogScope {
     NamespaceName = 1,
     NamespaceAuthority = 2,
     TableName = 3,
-    TableHead = 4,
-    File = 5,
-    Operation = 6,
     Reclamation = 7,
     OperationPayload = 8,
-    NamespaceOperation = 9,
-    FileLocation = 10,
     MultipartSession = 11,
     MultipartPart = 12,
-    MultipartAdmission = 13,
-    MetadataProjection = 14,
-    TableCommitOperation = 15,
-    TableCreateOperation = 16,
-    TableLifecycleOperation = 17,
     GcTask = 18,
     GcCandidate = 19,
     GcPage = 20,
@@ -49,7 +37,6 @@ pub enum CatalogScope {
     GcClaim = 24,
     FileWriteIntent = 25,
     FileWriteFence = 26,
-    GcAssemblyClaim = 27,
     GcRetirement = 28,
 }
 
@@ -162,10 +149,8 @@ fn system_scope(value: u8) -> Result<SystemScope, ValidationError> {
         0 => Ok(SystemScope::ActiveRoot),
         1 => Ok(SystemScope::ManagementOperation),
         2 => Ok(SystemScope::Audit),
-        3 => Ok(SystemScope::RetryBinding),
         4 => Ok(SystemScope::ManagementOverflow),
         5 => Ok(SystemScope::AuditOverflow),
-        6 => Ok(SystemScope::RetryOverflow),
         _ => Err(ValidationError::Key),
     }
 }
@@ -176,20 +161,10 @@ fn catalog_scope(value: u8) -> Result<CatalogScope, ValidationError> {
         1 => Ok(CatalogScope::NamespaceName),
         2 => Ok(CatalogScope::NamespaceAuthority),
         3 => Ok(CatalogScope::TableName),
-        4 => Ok(CatalogScope::TableHead),
-        5 => Ok(CatalogScope::File),
-        6 => Ok(CatalogScope::Operation),
         7 => Ok(CatalogScope::Reclamation),
         8 => Ok(CatalogScope::OperationPayload),
-        9 => Ok(CatalogScope::NamespaceOperation),
-        10 => Ok(CatalogScope::FileLocation),
         11 => Ok(CatalogScope::MultipartSession),
         12 => Ok(CatalogScope::MultipartPart),
-        13 => Ok(CatalogScope::MultipartAdmission),
-        14 => Ok(CatalogScope::MetadataProjection),
-        15 => Ok(CatalogScope::TableCommitOperation),
-        16 => Ok(CatalogScope::TableCreateOperation),
-        17 => Ok(CatalogScope::TableLifecycleOperation),
         18 => Ok(CatalogScope::GcTask),
         19 => Ok(CatalogScope::GcCandidate),
         20 => Ok(CatalogScope::GcPage),
@@ -198,7 +173,6 @@ fn catalog_scope(value: u8) -> Result<CatalogScope, ValidationError> {
         24 => Ok(CatalogScope::GcClaim),
         25 => Ok(CatalogScope::FileWriteIntent),
         26 => Ok(CatalogScope::FileWriteFence),
-        27 => Ok(CatalogScope::GcAssemblyClaim),
         28 => Ok(CatalogScope::GcRetirement),
         _ => Err(ValidationError::Key),
     }
@@ -216,25 +190,11 @@ fn validate_system(scope: SystemScope, suffix: &[u8]) -> Result<(), ValidationEr
 
 fn validate_catalog(scope: CatalogScope, suffix: &[u8]) -> Result<(), ValidationError> {
     match scope {
-        CatalogScope::MetadataProjection => validate_projection(suffix),
-        CatalogScope::Authority | CatalogScope::MultipartAdmission | CatalogScope::GcRetirement
-            if suffix.is_empty() =>
-        {
-            Ok(())
+        CatalogScope::Authority | CatalogScope::GcRetirement if suffix.is_empty() => Ok(()),
+        CatalogScope::Authority | CatalogScope::GcRetirement => Err(ValidationError::Key),
+        CatalogScope::NamespaceAuthority | CatalogScope::GcTask | CatalogScope::MultipartSession => {
+            super::OperationId::from_bytes(suffix).map(|_| ())
         }
-        CatalogScope::Authority | CatalogScope::MultipartAdmission | CatalogScope::GcRetirement => {
-            Err(ValidationError::Key)
-        }
-        CatalogScope::NamespaceAuthority
-        | CatalogScope::TableHead
-        | CatalogScope::File
-        | CatalogScope::Operation
-        | CatalogScope::NamespaceOperation
-        | CatalogScope::TableCommitOperation
-        | CatalogScope::TableCreateOperation
-        | CatalogScope::TableLifecycleOperation
-        | CatalogScope::GcTask
-        | CatalogScope::MultipartSession => super::OperationId::from_bytes(suffix).map(|_| ()),
         CatalogScope::MultipartPart => {
             if suffix.len() != 18 || !(1..=10_000).contains(&u16::from_be_bytes([suffix[16], suffix[17]])) {
                 return Err(ValidationError::Key);
@@ -257,7 +217,7 @@ fn validate_catalog(scope: CatalogScope, suffix: &[u8]) -> Result<(), Validation
             super::OperationId::from_bytes(&suffix[32..])?;
             Ok(())
         }
-        CatalogScope::GcClaim | CatalogScope::FileWriteFence | CatalogScope::GcAssemblyClaim => {
+        CatalogScope::GcClaim | CatalogScope::FileWriteFence => {
             if suffix.len() != 32 {
                 return Err(ValidationError::Key);
             }
@@ -292,23 +252,5 @@ fn validate_catalog(scope: CatalogScope, suffix: &[u8]) -> Result<(), Validation
             }
             super::OperationId::from_bytes(&suffix[..16]).map(|_| ())
         }
-        CatalogScope::FileLocation => {
-            super::TableId::from_bytes(suffix.get(..16).ok_or(ValidationError::Key)?)?;
-            let relative = std::str::from_utf8(&suffix[16..]).map_err(|_| ValidationError::Key)?;
-            crate::file::validate_relative_key(relative)
-        }
     }
-}
-
-fn validate_projection(suffix: &[u8]) -> Result<(), ValidationError> {
-    if suffix.len() != 62 {
-        return Err(ValidationError::Key);
-    }
-    let version = u16::from_be_bytes([suffix[56], suffix[57]]);
-    let child = u16::from_be_bytes([suffix[58], suffix[59]]);
-    let page = u16::from_be_bytes([suffix[60], suffix[61]]);
-    if version == 0 || child > 64 || page >= 64 || (child == 0 && page != 0 && !(version == 2 && page == 1)) {
-        return Err(ValidationError::Key);
-    }
-    super::TableId::from_bytes(&suffix[..16]).map(|_| ())
 }

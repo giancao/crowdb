@@ -202,3 +202,18 @@ fn workspace_process_records_are_isolated_and_never_enroll_persistent_namespaces
     record_workspace_process(&workspace, pid).unwrap();
     assert!(!namespace.root().join("processes").exists());
 }
+
+#[test]
+fn persistent_namespace_rejects_missing_process_ownership() {
+    let parent = RuntimeNamespace::ephemeral("manifest-process-owner").unwrap();
+    let root = parent.root().join("durable");
+    drop(RuntimeNamespace::persistent(&root, "owner").unwrap());
+    let manifest = root.join("namespace.json");
+    let mut data: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    assert_eq!(
+        data.as_object_mut().unwrap().remove("processes"),
+        Some(serde_json::json!([]))
+    );
+    std::fs::write(manifest, serde_json::to_vec(&data).unwrap()).unwrap();
+    assert!(RuntimeNamespace::persistent(&root, "owner").is_err());
+}

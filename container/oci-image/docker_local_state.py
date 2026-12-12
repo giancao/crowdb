@@ -73,7 +73,7 @@ def load(cluster, directory=RECORDS):
     if not stat.S_ISREG(metadata.st_mode) or metadata.st_mode & 0o077 or metadata.st_size > 1024 * 1024:
         raise ValueError("cluster receipt must be a bounded private regular file")
     record = json.loads(path.read_text())
-    if record.get("version") not in (1, 2, 3) or record.get("cluster") != cluster:
+    if record.get("version") != 3 or record.get("cluster") != cluster:
         raise ValueError("invalid cluster receipt")
     required = {"version", "cluster", "owner", "runtime", "nodes", "port_base", "image", "image_id", "cpus", "memory_mib"}
     # `crowdb-cli cluster start --overrides` also records the host directory its nodes mount.
@@ -82,7 +82,7 @@ def load(cluster, directory=RECORDS):
     owner = uuid.UUID(record["owner"])
     if owner.int == 0 or str(owner) != record["owner"]:
         raise ValueError("invalid cluster receipt owner")
-    spread = (ACCESS_SERVER_DATASET_HTTP_BASE - WEB_BASE) + 2 if record["version"] == 3 else 23
+    spread = (ACCESS_SERVER_DATASET_HTTP_BASE - WEB_BASE) + 2
     if (set(record["runtime"]) != {"daemon", "context", "endpoint"}
             or not all(isinstance(value, str) and value for value in record["runtime"].values())
             or record["nodes"] not in (1, 3) or not isinstance(record["port_base"], int)

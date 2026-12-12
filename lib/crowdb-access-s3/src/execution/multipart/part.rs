@@ -123,9 +123,7 @@ impl S3Executor {
             .await;
         if result
             .as_ref()
-            .ok()
-            .and_then(Option::as_ref)
-            .is_some_and(|winner| winner.locations == part.locations)
+            .is_ok_and(|winner| winner.locations == part.locations)
         {
             candidate.locations.submitted();
         } else if let Some(revision) = candidate.retained_revision {
@@ -139,9 +137,7 @@ impl S3Executor {
         if candidate.retained_revision.is_none() {
             candidate.locations.discard().await;
         }
-        result
-            .map_err(mutation_error)?
-            .ok_or(MultipartFailure::S3(S3ErrorCode::SlowDown))
+        result.map_err(mutation_error)
     }
 }
 

@@ -3,7 +3,7 @@ use crowdb_access_iceberg::key::{CatalogId, TableId};
 
 fn table() -> TableLocation {
     TableLocation {
-        storage_namespace: None,
+        storage_namespace: crowdb_access_iceberg::key::NamespaceId::from_bytes(&[3; 16]).unwrap(),
         catalog: CatalogId::from_bytes(&[0xff; 16]).unwrap(),
         table: TableId::from_bytes(&[0xab; 16]).unwrap(),
     }
@@ -12,7 +12,7 @@ fn table() -> TableLocation {
 #[test]
 fn canonical_locations_round_trip_without_names_or_key_normalization() {
     let table = table();
-    assert_eq!(table.bucket(), "iceberg-77777777777777777777777774");
+    assert_eq!(table.bucket(), "iceberg");
     assert_eq!(table.to_string().parse::<TableLocation>().unwrap(), table);
     for key in [
         "metadata/v1.json",
@@ -49,12 +49,15 @@ fn location_aliases_and_path_escapes_fail_closed() {
     for invalid in [
         file.replacen("s3:", "s3a:", 1),
         file.replacen("s3:", "S3:", 1),
-        file.replacen("iceberg-", "ICEBERG-", 1),
-        file.replacen("/t/", "/T/", 1),
+        file.replacen("iceberg/", "ICEBERG/", 1),
+        format!(
+            "s3://iceberg-77777777777777777777777774/t/{}/data/file",
+            table.table
+        ),
         file.replacen("abab", "ABAB", 1),
-        file.replacen("7774/", "7775/", 1),
-        file.replacen("/t/", ":9000/t/", 1),
-        file.replacen("iceberg-", "user@iceberg-", 1),
+        file.replacen("ffff/", "fff/", 1),
+        file.replacen("iceberg/", "iceberg:9000/", 1),
+        file.replacen("iceberg/", "user@iceberg/", 1),
         format!("{file}?versionId=1"),
     ] {
         assert!(invalid.parse::<FileLocation>().is_err(), "{invalid}");

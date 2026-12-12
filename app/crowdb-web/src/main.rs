@@ -14,7 +14,7 @@ use tracing::info;
 #[derive(Parser, Debug)]
 #[command(name = "crowdb-web")]
 struct Args {
-    /// Path to the TOML configuration file; `[server]` holds its keys.
+    /// Path to the TOML configuration file.
     #[arg(long)]
     config: std::path::PathBuf,
 
@@ -51,6 +51,8 @@ struct Args {
 #[serde(default, deny_unknown_fields)]
 struct WebConfig {
     server: ServerConfig,
+    browser: crowdb_web::state::BrowserConfig,
+    observation: crowdb_web::state::ObservationConfig,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -62,6 +64,12 @@ struct ServerConfig {
     port: u16,
     /// Directory of the console's `config.json` and of what it keeps for the node's admission and recovery.
     runtime_dir: Option<std::path::PathBuf>,
+    /// Address-based SSH trust store used during node admission.
+    ssh_known_hosts: Option<std::path::PathBuf>,
+    /// Directory containing this console's private secrets directory. Defaults to `runtime_dir`.
+    credential_root: Option<std::path::PathBuf>,
+    /// Optional standalone Iceberg reader bearer in a mode-0600 file.
+    iceberg_reader_file: Option<std::path::PathBuf>,
     /// Directory containing the built console UI.
     ui_root: Option<std::path::PathBuf>,
     /// Local monitor discovery/handshake endpoint. Required.
@@ -75,12 +83,15 @@ impl Default for ServerConfig {
             port: crowdb_protocol::WEB_BASE,
             runtime_dir: None,
             ui_root: None,
+            ssh_known_hosts: None,
+            credential_root: None,
+            iceberg_reader_file: None,
             node_monitor: String::new(),
         }
     }
 }
 
-fn load_config(path: &std::path::Path) -> Result<ServerConfig, String> {
+fn load_config(path: &std::path::Path) -> Result<WebConfig, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| format!("failed to load configuration {}: {error}", path.display()))?;
     let config: WebConfig = toml::from_str(&text)
@@ -91,13 +102,23 @@ fn load_config(path: &std::path::Path) -> Result<ServerConfig, String> {
     if config.server.node_monitor.is_empty() {
         return Err(format!("{}: server.node_monitor is required", path.display()));
     }
-    Ok(config.server)
+    if !config.browser.valid() {
+        return Err(format!(
+            "{}: browser polling intervals must be 1..=2147483647 ms",
+            path.display()
+        ));
+    }
+    Ok(config)
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let args = Args::parse();
-    let config = load_config(&args.config)?;
+    let WebConfig {
+        server: config,
+        observation,
+        browser,
+    } = load_config(&args.config)?;
     let _log_guards = init_logging(&args)?;
 
     let addr: SocketAddr = format!("{}:{}", config.bind, config.port).parse()?;
@@ -110,12 +131,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .join("default")
     });
     let mut state = crowdb_web::AppState::open(directory)?;
+    state.observation = observation;
+    state.browser = browser;
+    if let Some(path) = config.ssh_known_hosts {
+        crowdb_console_shared::ssh::configure_known_hosts(path)?;
+    }
     if let Some(root) = config.ui_root {
         state.ui_root = std::sync::Arc::new(root);
     }
     state = state.with_node_monitor(&config.node_monitor)?;
-    if let Ok(token) = std::env::var("CROWDB_ICEBERG_READ_TOKEN") {
-        state = state.with_iceberg_reader(token)?;
+    if let Some(path) = config.credential_root {
+        state.credential_root = std::sync::Arc::new(path);
+    }
+    if let Some(path) = config.iceberg_reader_file {
+        let reader = crowdb_common::private_file::read_private_text(&path, 4096)?;
+        state = state.with_iceberg_reader(reader.trim_end().into())?;
     }
     tracing::info!(
         servers = state

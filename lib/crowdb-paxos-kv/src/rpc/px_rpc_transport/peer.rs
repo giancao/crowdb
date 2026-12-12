@@ -23,17 +23,17 @@ const LISTENER_RESPONSE: u16 = FBMsgType::EPeerListenerResponse.0 as u16;
 impl PxRpcTransport {
     /// Connect an unpublished replica to the peer listener advertised by a store.
     #[must_use]
-    pub fn for_recovery() -> Self {
+    pub fn for_recovery(cluster_id: Option<&str>) -> Self {
         Self {
             discover_peer_listener: true,
-            ..Self::new()
+            ..Self::standalone(1, false, false, false, 4096, 2, cluster_id)
         }
     }
 
     #[cfg(feature = "test-util")]
     #[must_use]
     pub fn with_peer_discovery_for_tests() -> Self {
-        Self::for_recovery()
+        Self::for_recovery(None)
     }
 
     pub(crate) fn register_listener_discovery(server: &Arc<RpcServer>, port: u16) {
@@ -64,6 +64,7 @@ impl PxRpcTransport {
             server,
             store.peer_pool_size,
             Some(Arc::downgrade(store)),
+            store.cluster_id.as_deref(),
         ));
         transport.server.set_request_client(&transport.rpc);
         let weak = Arc::downgrade(&transport);

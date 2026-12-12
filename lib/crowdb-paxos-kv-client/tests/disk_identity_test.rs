@@ -4,10 +4,9 @@
 #[path = "common/storage.rs"]
 mod storage;
 use crowdb_protocol::{
-    common::{DiskId, NodeValue, RackValue},
+    common::{NodeValue, RackValue},
     disk_storage::DiskIdReservation,
     diskdb::rpc::DiskGroupValue,
-    key::TextKey,
 };
 use storage::{key, record, TestStorage};
 
@@ -80,61 +79,7 @@ async fn an_interrupted_reservation_keeps_identity_without_fabricating_membershi
         .unwrap()
         .is_none());
     assert!(hw.admit_disk_storage(&other).await.is_err());
-    assert!(hw
-        .add_disk(4, 5, 6, &other.disk_id, &other.geometry)
-        .await
-        .is_err());
     hw.admit_disk_storage(&original).await.unwrap();
-}
-
-#[tokio::test]
-async fn legacy_identity_verification_advances_pages_and_includes_removed_records() {
-    let test = TestStorage::start().await;
-    let original = record(5);
-    let mut other = other_location(&test).await;
-    let hw = &test.hardware;
-    for low in 0..140 {
-        let mut legacy = original.clone();
-        legacy.disk_id = DiskId { high: 9, low };
-        hw.kv()
-            .put(
-                0,
-                0,
-                key(&legacy).to_path().as_bytes(),
-                &serde_json::to_vec(&legacy.geometry).unwrap(),
-                None,
-            )
-            .await
-            .unwrap();
-    }
-    let path = key(&other).to_path();
-    hw.kv()
-        .put(
-            0,
-            0,
-            path.as_bytes(),
-            &serde_json::to_vec(&other.geometry).unwrap(),
-            None,
-        )
-        .await
-        .unwrap();
-    assert!(hw.reserve_disk_id(&key(&original)).await.is_err());
-    hw.kv().delete(0, 0, path.as_bytes(), None).await.unwrap();
-    other.removed = true;
-    hw.kv()
-        .put(
-            0,
-            0,
-            other.key().as_bytes(),
-            &serde_json::to_vec(&other).unwrap(),
-            None,
-        )
-        .await
-        .unwrap();
-    assert!(
-        hw.reserve_disk_id(&key(&original)).await.is_err(),
-        "removed media still owns its global ID"
-    );
 }
 
 #[tokio::test]
@@ -161,27 +106,4 @@ async fn unsupported_identity_reservations_are_not_reinterpreted_as_unclaimed_id
         .await
         .unwrap()
         .is_none());
-}
-
-#[tokio::test]
-async fn legacy_physical_media_cannot_disappear_through_direct_or_parent_cleanup() {
-    let test = TestStorage::start().await;
-    let original = record(5);
-    let hw = &test.hardware;
-    hw.add_disk(1, 2, 3, &original.disk_id, &original.geometry)
-        .await
-        .unwrap();
-    assert!(hw.remove_disk(1, 2, 3, &original.disk_id).await.is_err());
-    assert!(hw.remove_disk_group(1, 2, 3).await.is_err());
-    assert!(hw.remove_node(1, 2).await.is_err());
-    assert!(hw.remove_rack(1).await.is_err());
-    assert!(hw.remove_disk_group_cascade(1, 2, 3).await.is_err());
-    assert!(hw.remove_node_cascade(1, 2).await.is_err());
-    assert!(hw.remove_rack_cascade(1).await.is_err());
-    assert_eq!(
-        hw.get_disk(1, 2, 3, &original.disk_id).await.unwrap(),
-        Some(original.geometry)
-    );
-    assert!(hw.get_node(1, 2).await.unwrap().is_some());
-    assert!(hw.get_disk_group(1, 2, 3).await.unwrap().is_some());
 }

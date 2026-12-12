@@ -11,8 +11,7 @@ import { hwStatusLabel } from '../utils/entityDisplay';
 import { knownDiskUsage } from '../panels/capacity/observation';
 import { createNodeDiskFile, joinNodeCandidate } from '../api';
 import { useSuppliedOperations } from './useSuppliedOperations';
-import { JoinCandidatesDialog } from './JoinCandidatesDialog';
-import { CreateFileDiskDialog } from './CreateFileDiskDialog';
+import { AddDiskDialog, type DiskSource } from './AddDiskDialog';
 import { useNodeStorage } from './useNodeStorage';
 import { useRemovedDisks } from './useRemovedDisks';
 import { DiskLifecycleDialog } from './DiskLifecycleDialog';
@@ -24,25 +23,25 @@ interface Props {
   nodeId: number; rackId: number; active: boolean; readonly: boolean; ready: boolean;
   inventory?: NodeDiskGroups; hardware: HardwareCapacitySummary | null; usage: CapacityUsageResponse | null;
   candidatesOnly?: boolean;
+  addToGroup?: { id: number; close: () => void };
   loadGroup: (node: number, group: number, fresh?: boolean) => Promise<void>;
   onAddGroup: () => void;
   onCandidates: (nodeId: number, summary: CandidateSummary) => void;
 }
 
-export function NodeStorage({ nodeId, rackId, active, readonly, ready, inventory, hardware, usage, candidatesOnly, loadGroup, onAddGroup, onCandidates }: Props) {
+export function NodeStorage({ nodeId, rackId, active, readonly, ready, inventory, hardware, usage, candidatesOnly, addToGroup, loadGroup, onAddGroup, onCandidates }: Props) {
   const candidateSection = useRef<HTMLElement>(null);
   const diskElements = useRef(new Map<string, HTMLElement>());
   const [focusTarget, setFocusTarget] = useState<string>();
   const model = useNodeStorage(nodeId, active);
   const supplied = useSuppliedOperations(nodeId, active && ready);
-  const [joining, setJoining] = useState(false);
+  const [source, setSource] = useState<DiskSource>();
   const removed = useRemovedDisks(nodeId, active && ready);
   const [managing, setManaging] = useState<{ disk: string; group: number }>();
   const confirmed = useConfirmedDiskLifecycle(nodeId, active && ready, group => {
     void loadGroup(nodeId, group, true); void removed.refresh(undefined, true); void model.refresh();
   });
   const { inspectEntity, selectEntity, selectedEntity } = useSelection();
-  const [creating, setCreating] = useState(false);
   const [retryError, setRetryError] = useState('');
   const groupIds = inventory?.diskGroups.map(group => group.id).join(',') ?? '';
   const completed = Object.values(model.operations).filter(operation => operation.phase === 'registered').map(operation => operation.request.operation_id).sort().join(',') + Object.values(supplied.operations).filter(row => row.phase === 'registered').map(row => row.operation_id).sort().join(',');
@@ -62,6 +61,8 @@ export function NodeStorage({ nodeId, rackId, active, readonly, ready, inventory
   const candidates = model.inventory?.disks.filter(disk => !paths.has(disk.path) && !pendingPaths.has(disk.path) && !removedPaths.has(disk.path)) ?? [];
   const operationRows = Object.values(model.operations).filter(operation => operation.request.admission);
   const membershipKnown = inventory && inventory.diskGroups.every(group => inventory.disksByDg[group.id] !== undefined);
+  const deviceReady = !!membershipKnown && candidates.length > 0
+    && Object.values(supplied.operations).filter(row => !['registered', 'failed'].includes(row.phase)).length <= 48;
   const observedAt = model.inventory?.observed_at_ms;
   const stale = !!model.errors.inventory || !!removed.error;
   const candidateCount = candidates.length + removed.items.length;
@@ -87,7 +88,7 @@ export function NodeStorage({ nodeId, rackId, active, readonly, ready, inventory
       <div className="tw-flex tw-gap-2">
         <Button size="sm" variant="secondary" disabled={model.loading} onClick={() => { void model.refresh(); void removed.refresh(); for (const group of inventory?.diskGroups ?? []) void loadGroup(nodeId, group.id); }}>Refresh Discovery</Button>
         <Button size="sm" variant="secondary" disabled={readonly || !ready} onClick={onAddGroup}>Add Disk Group</Button>
-        <Button size="sm" disabled={readonly || !ready || !membershipKnown} onClick={() => setCreating(true)}>Create File Disk</Button>
+        <Button size="sm" disabled={readonly || !ready || !membershipKnown} onClick={() => setSource('File')}>Add Disk</Button>
       </div>
     </header>
     {!ready && <p role="status" className="tw-rounded tw-border tw-border-border tw-p-3">Waiting for Group 0 · inventory is provisional; disk membership cannot change.</p>}
@@ -134,8 +135,8 @@ export function NodeStorage({ nodeId, rackId, active, readonly, ready, inventory
       </article>)}
       {model.next && <Button size="sm" variant="secondary" disabled={model.loading} onClick={() => { void model.refresh(model.next!); }}>More operations</Button>}
     </section>
-    <section aria-label="Supplied disk operations" className="tw-space-y-2">
-      <h3 className="tw-text-sm tw-font-semibold">Supplied disk operations</h3>
+    <section aria-label="Device operations" className="tw-space-y-2">
+      <h3 className="tw-text-sm tw-font-semibold">Device operations</h3>
       {supplied.error && <p role="alert">{supplied.error} · Last observed operations retained.</p>}
       {Object.values(supplied.operations).map(operation => <article key={operation.operation_id} aria-label={`Supplied operation ${operation.operation_id}`} className="tw-border tw-border-border tw-rounded tw-p-3 tw-text-sm tw-space-y-1">
         <p className="tw-break-all">{operation.medium.path} · DG-{operation.disk_group_id}</p>
@@ -151,7 +152,7 @@ export function NodeStorage({ nodeId, rackId, active, readonly, ready, inventory
     </section>
     <section ref={candidateSection} tabIndex={-1} aria-label="Candidate disks" className="tw-space-y-2">
       <div className="tw-flex tw-items-center tw-justify-between tw-gap-2"><h3 className="tw-text-sm tw-font-semibold">Candidates ({candidateCount}{partial ? '+' : ''})</h3>
-        <Button size="sm" disabled={readonly || !ready || !membershipKnown || candidates.length === 0 || Object.values(supplied.operations).filter(row => !['registered', 'failed'].includes(row.phase)).length > 48} onClick={() => setJoining(true)}>Join Candidates</Button>
+        <Button size="sm" disabled={readonly || !ready || !deviceReady} onClick={() => setSource('Device')}>Add Disk</Button>
       </div>
       {candidateCount === 0 && model.inventory && removed.observed && <p className="tw-text-sm tw-text-muted">No discovered unregistered media.</p>}
       {removed.items.map(disk => <RemovedDiskRow key={disk.disk_id} disk={disk} inventory={model.inventory} ready={ready} readonly={readonly}
@@ -174,7 +175,10 @@ export function NodeStorage({ nodeId, rackId, active, readonly, ready, inventory
         else void removed.refresh(undefined, true);
         void model.refresh();
       }} />}
-    {joining && <JoinCandidatesDialog nodeId={nodeId} disks={candidates} groups={inventory?.diskGroups ?? []} onClose={() => setJoining(false)} onAccepted={supplied.accept} />}
-    {creating && <CreateFileDiskDialog nodeId={nodeId} groups={inventory?.diskGroups ?? []} groupId={recommendedGroup} available={available} onClose={() => setCreating(false)} onAccepted={model.accept} />}
+    {(source || addToGroup) && <AddDiskDialog nodeId={nodeId} initialSource={source ?? 'File'}
+      groups={inventory?.diskGroups ?? []} groupId={addToGroup?.id ?? recommendedGroup}
+      disks={candidates} available={available} deviceReady={deviceReady}
+      onClose={() => { setSource(undefined); addToGroup?.close(); }}
+      onFileAccepted={model.accept} onDeviceAccepted={supplied.accept} />}
   </section>;
 }

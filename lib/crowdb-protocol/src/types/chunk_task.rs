@@ -30,7 +30,7 @@ pub struct PlacementRepairTaskPayload {
     pub repair_rack: bool,
     pub repair_node: bool,
     pub repair_disk: bool,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub target: Option<RepairTargetCheckpoint>,
 }
 
@@ -67,11 +67,10 @@ pub struct RelocateSegmentTaskPayload {
     pub source: crate::diskdb::rpc::Segment,
     pub target: crate::diskdb::rpc::Segment,
     pub disposition: RelocateSegmentTaskDisposition,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub expected_modify_ts: Option<u64>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub strip_index: Option<u32>,
-    #[serde(default)]
     pub source_free_not_before_ms: u64,
 }
 

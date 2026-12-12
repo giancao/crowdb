@@ -6,6 +6,7 @@
 # time Group 0 takes to elect a leader, about a second with the election
 # preset of overrides/kv.toml.
 [server]
+route_refresh_interval_ms = 1000
 keepalive_interval_secs = 1
 keepalive_ttl_secs = 10
 ownership_suspect_after_secs = 10
@@ -17,3 +18,6 @@ ownership_dead_after_secs = 15
 # it after the layout validity.
 [lifecycle]
 max_write_request_age_ms = 5000
+
+[conversion_io]
+route_refresh_interval_ms = 1000

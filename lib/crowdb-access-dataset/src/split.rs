@@ -13,7 +13,7 @@ pub use definition::{
     CoveragePolicy, MembershipOrigin, OverlapPolicy, PartitionWeight, SplitDefinition, SplitName,
     SplitPolicy, SplitSource,
 };
-pub use draft::{DraftSplit, SplitDraftRecord};
+pub use draft::DraftSplit;
 pub use record::{
     MembershipPage, MembershipPageBinding, NamedSplitRecord, SplitHead, SplitRevisionRecord,
     MAX_MEMBERSHIP_PAGE_ITEMS, MAX_SPLIT_RECORD_BYTES,
@@ -40,16 +40,7 @@ mod lifecycle;
 mod state;
 pub use lifecycle::SplitLifecycleError;
 
-mod cleanup;
-mod reclamation;
-pub use reclamation::SplitReclaimSweep;
-mod snapshot_cleanup;
-pub use snapshot_cleanup::SnapshotSplitCleanup;
-mod evaluation;
-mod work;
-pub(crate) use cleanup::SEALED as RETIRED_RECORD;
-pub use cleanup::{SplitReclaimCursor, SplitScratchCleanup};
-pub use evaluation::SplitPreview;
+pub(crate) const RETIRED_RECORD: &[u8] = b"split-retired-v1";
 
 mod preparation;
 pub use preparation::SplitPreparation;

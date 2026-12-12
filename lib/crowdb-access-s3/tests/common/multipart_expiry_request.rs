@@ -6,13 +6,11 @@ use std::sync::{atomic::Ordering, Arc};
 use crowdb_access_s3::{
     execution::{MultipartFailure, S3Executor},
     metadata::{
-        BucketId, BucketNameRecord, ChunkKvMetadataStore, CompletionPart, MetadataKey, MetadataStoreError,
-        MultipartPartRecord, MultipartPhase, MultipartRepository, MultipartRepositoryError,
-        MultipartSessionRecord, TenantId, UserMetadata,
+        BucketId, BucketNameRecord, ChunkKvMetadataStore, CompletionPart, MetadataKey, MultipartPartRecord,
+        MultipartPhase, MultipartRepository, MultipartSessionRecord, TenantId, UserMetadata,
     },
     storage::S3StorageClients,
 };
-use crowdb_chunk_kv_client::ClientError;
 use crowdb_paxos_kv_client::{ClientConfig, PaxosKvClient};
 use crowdb_protocol::{chunkdb::rpc::Location, common::ChunkId};
 
@@ -28,7 +26,7 @@ pub struct TestExpiry {
 }
 
 impl TestExpiry {
-    pub async fn new(pending: bool) -> Self {
+    pub async fn new() -> Self {
         let (repository, probe, store) = super::actor::repository_with_probe().await;
         let chunks = Arc::new(TestReadStorage { queries: 0.into() });
         let executor = executor(store.clone(), &chunks);
@@ -47,16 +45,7 @@ impl TestExpiry {
             .await
             .unwrap();
         repository.begin(&session).await.unwrap();
-        if pending {
-            probe.lose_after(2);
-            assert_unknown(&repository.put_stream_part(&session, &part(), 110).await);
-        } else {
-            repository
-                .put_stream_part(&session, &part(), 110)
-                .await
-                .unwrap()
-                .unwrap();
-        }
+        repository.put_stream_part(&session, &part(), 110).await.unwrap();
         Self {
             repository,
             store,
@@ -83,7 +72,6 @@ impl TestExpiry {
     pub async fn retained(&self, phase: MultipartPhase) {
         let current = self.repository.load(&self.session).await.unwrap().unwrap();
         assert_eq!(current.phase, phase);
-        assert!(current.pending.is_none());
         self.retained_parts().await;
     }
 
@@ -130,18 +118,6 @@ fn executor(store: Arc<ChunkKvMetadataStore>, chunks: &Arc<TestReadStorage>) -> 
     )
 }
 
-pub fn assert_unknown<T: std::fmt::Debug>(result: &Result<T, MultipartRepositoryError>) {
-    assert!(
-        matches!(
-            result,
-            Err(MultipartRepositoryError::Store(MetadataStoreError::Client(
-                ClientError::Transport(_)
-            )))
-        ),
-        "lost mutation reply must remain unknown: {result:?}"
-    );
-}
-
 pub fn assert_uncertain<T: std::fmt::Debug>(result: &Result<T, MultipartFailure>) {
     assert!(
         matches!(result, Err(MultipartFailure::Uncertain)),
@@ -161,7 +137,7 @@ fn selection() -> [CompletionPart; 1] {
 }
 
 fn session() -> MultipartSessionRecord {
-    let record = MultipartSessionRecord {
+    MultipartSessionRecord {
         bucket_id: BucketId::new([3; 16]),
         object_key: b"object".to_vec(),
         upload_id: [7; 16],
@@ -180,14 +156,9 @@ fn session() -> MultipartSessionRecord {
         max_staged_bytes: 1_000,
         part_count: 0,
         staged_bytes: 0,
-        pending: None,
+
         selection: None,
-        legacy_observation: None,
-    };
-    // Pending recovery and its exact mutation cut points retain the historical v4 resource.
-    let mut bytes = record.encode().unwrap();
-    bytes[4] = 4;
-    MultipartSessionRecord::decode(&bytes, record.bucket_id, &record.object_key, &record.upload_id).unwrap()
+    }
 }
 
 fn part() -> MultipartPartRecord {

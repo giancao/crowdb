@@ -34,7 +34,7 @@ impl DatasetAuthority {
         if resolved.retired {
             return Err(crate::DatasetError::InvalidPublicationState.into());
         }
-        if !resolved.legacy && self.current_latest(identity).await? != parent {
+        if self.current_latest(identity).await? != parent {
             return Err(AuthorityError::ParentConflict);
         }
         let publication = SnapshotPublication {
@@ -47,7 +47,7 @@ impl DatasetAuthority {
         publication.validate()?;
         let bytes = encode_snapshot(
             &publication,
-            Some(self.reclaim_time().saturating_add(CANDIDATE_LIFETIME_SECONDS)),
+            self.reclaim_time().saturating_add(CANDIDATE_LIFETIME_SECONDS),
         )?;
         self.reserve_dataset_resource(identity, key::snapshot(identity, snapshot)?)
             .await?;

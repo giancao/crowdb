@@ -18,7 +18,7 @@ fn credentials() -> (FileGrantIssuer, FileCredentials) {
     let issuer = FileGrantIssuer::new([42; 32], 60_000).unwrap();
     let credentials = issuer
         .issue(FileGrant {
-            storage_namespace: None,
+            storage_namespace: crowdb_access_iceberg::key::NamespaceId::random(),
             context: CatalogContext {
                 catalog: CatalogId::random(),
                 activation_epoch: 1,

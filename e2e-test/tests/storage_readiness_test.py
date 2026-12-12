@@ -2,6 +2,7 @@
 # Licensed under the Apache License, Version 2.0.
 """Readiness must distinguish retained registrations from the current boot."""
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -107,6 +108,12 @@ class StorageReadinessTest(unittest.TestCase):
                 cluster.start()
             self.assertEqual(cluster.servers, [f"{cluster.run_id}-node{i}" for i in range(14)])
             self.assertEqual([path.parent.name for path in cluster.data_paths], [f"node{i}" for i in range(14)])
+            for logical in range(3):
+                receipt = json.loads((cluster.artifacts / f"medium-0-{logical + 1}.json").read_text())
+                disk = (cluster.data_paths[9 + logical] / "media" / "disk.dat").stat()
+                self.assertEqual(receipt["path"], "/opt/crowdb/data/media/disk.dat")
+                self.assertEqual(receipt["backing"]["resource_identity"], f"file:{disk.st_dev}:{disk.st_ino}")
+                self.assertEqual(receipt["backing"]["capacity_bytes"], disk.st_size)
             mounts = __import__("json").loads((cluster.artifacts / "mounts.json").read_text())
             self.assertEqual(mounts["host_data"], [str(path) for path in cluster.data_paths])
 

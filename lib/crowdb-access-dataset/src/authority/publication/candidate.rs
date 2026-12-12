@@ -20,8 +20,7 @@ pub(crate) struct CandidateBinding {
     pub operation: OperationId,
     pub manifest_sha256: [u8; 32],
     pub initial_split: Option<SplitRevisionId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<u64>,
+    pub expires_at: u64,
 }
 
 impl CandidateBinding {
@@ -31,6 +30,7 @@ impl CandidateBinding {
             && self.operation == other.operation
             && self.manifest_sha256 == other.manifest_sha256
             && self.initial_split == other.initial_split
+            && self.expires_at == other.expires_at
     }
 }
 
@@ -47,7 +47,7 @@ impl DatasetAuthority {
         manifest: Vec<u8>,
         operation: OperationId,
     ) -> Result<SnapshotId, AuthorityError> {
-        if manifest.len() > 8 * 1024 * 1024 {
+        if manifest.len() > crate::authority::MAX_MANIFEST_BYTES {
             return Err(DatasetError::ReadLimitExceeded.into());
         }
         decode_manifest(&manifest)?.validate()?;
@@ -91,18 +91,15 @@ impl DatasetAuthority {
         &self,
         identity: &DatasetIdentity,
         binding: &CandidateBinding,
-        gc_after: Option<u64>,
     ) -> Result<(), AuthorityError> {
-        let mut binding = binding.clone();
-        binding.expires_at = gc_after;
-        let bytes = serde_json::to_vec(&binding).map_err(|_| AuthorityError::Corrupt)?;
+        let bytes = serde_json::to_vec(binding).map_err(|_| AuthorityError::Corrupt)?;
         let key = candidate_key(identity, binding.snapshot)?;
         match self.store.compare_exchange(&key, None, &bytes).await? {
             CasOutcome::Applied(_) => Ok(()),
             CasOutcome::Conflict(Some(value)) if value.bytes == bytes => Ok(()),
             CasOutcome::Conflict(Some(value)) => {
                 let existing = decode_candidate(&value.bytes, binding.snapshot)?;
-                if existing.same_content(&binding) {
+                if existing.same_content(binding) {
                     Ok(())
                 } else {
                     Err(AuthorityError::AlreadyExists)
@@ -135,7 +132,11 @@ pub(crate) fn decode_candidate(
         return Err(AuthorityError::Corrupt);
     }
     let binding: CandidateBinding = serde_json::from_slice(bytes).map_err(|_| AuthorityError::Corrupt)?;
-    if !matches!(binding.version, 1..=3) || binding.snapshot != snapshot || binding.parent == Some(snapshot) {
+    if !matches!(binding.version, 2 | 3)
+        || binding.expires_at == 0
+        || binding.snapshot != snapshot
+        || binding.parent == Some(snapshot)
+    {
         return Err(AuthorityError::Corrupt);
     }
     SnapshotId::from_bytes(binding.snapshot.as_bytes())?;
@@ -155,6 +156,7 @@ pub(in crate::authority) fn binding(
     operation: OperationId,
     manifest: &[u8],
     initial_split: Option<SplitRevisionId>,
+    expires_at: u64,
 ) -> CandidateBinding {
     CandidateBinding {
         version: 3,
@@ -163,7 +165,7 @@ pub(in crate::authority) fn binding(
         operation,
         manifest_sha256: Sha256::digest(manifest).into(),
         initial_split,
-        expires_at: None,
+        expires_at,
     }
 }
 pub(crate) fn candidate_key(
@@ -184,12 +186,9 @@ impl DatasetAuthority {
         manifest: &crate::ManifestRecord,
     ) -> Result<(), AuthorityError> {
         use super::super::encode;
-        use crate::{key, PublicationState};
+        use crate::PublicationState;
         let snapshot_record = &resource.record;
         let snapshot = snapshot_record.publication.snapshot;
-        if let Some(head) = self.store.get(&key::head(identity)?).await? {
-            self.preserve_legacy_head(identity, &head).await?;
-        }
         if snapshot_record.publication.state == PublicationState::Published
             && self.snapshot_candidate(identity, snapshot).await?.is_none()
         {
@@ -211,8 +210,8 @@ impl DatasetAuthority {
                 snapshot_record.publication.operation,
                 &candidate_manifest,
                 None,
+                resource.gc_after,
             ),
-            resource.gc_after,
         )
         .await?;
         Ok(())

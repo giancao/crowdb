@@ -114,6 +114,26 @@ impl PxRpcTransport {
         send_queue_capacity: u32,
         workers: u32,
     ) -> Self {
+        Self::standalone(
+            pool_size,
+            enable_nagle,
+            quickack,
+            event_write,
+            send_queue_capacity,
+            workers,
+            None,
+        )
+    }
+
+    fn standalone(
+        pool_size: usize,
+        enable_nagle: bool,
+        quickack: bool,
+        event_write: bool,
+        send_queue_capacity: u32,
+        workers: u32,
+        cluster_id: Option<&str>,
+    ) -> Self {
         let server = Arc::new(RpcServer::with_engines(None, 1, workers));
         server.set_tcp_nodelay(!enable_nagle);
         server.set_quickack(quickack);
@@ -121,21 +141,21 @@ impl PxRpcTransport {
         server.set_send_queue_capacity(send_queue_capacity);
         server.start();
         server.register_conn_count_gauge("rpc.consensus.connections");
-        Self::with_server(server, pool_size, None)
+        Self::with_server(server, pool_size, None, cluster_id)
     }
 
-    fn with_server(server: Arc<RpcServer>, pool_size: usize, peer_store: Option<Weak<PxKvStore>>) -> Self {
+    fn with_server(
+        server: Arc<RpcServer>,
+        pool_size: usize,
+        peer_store: Option<Weak<PxKvStore>>,
+        cluster_id: Option<&str>,
+    ) -> Self {
         let rpc = Arc::new(RpcClient::new());
         rpc.set_completion_pool_size(1024);
         rpc.start_reaper(3_000_000_000, 500_000_000);
-        let cluster_id = std::env::var("CROWDB_PAXOS_KV_CLUSTER_ID").ok();
         let mut builder = FlatBufferBuilder::new();
         builder.force_defaults(true);
-        finish_accept_prefix(
-            &mut builder,
-            cluster_id.as_deref(),
-            FBAcceptRequestArgs::default(),
-        );
+        finish_accept_prefix(&mut builder, cluster_id, FBAcceptRequestArgs::default());
         let rdma_accept_prefix_bytes = builder.finished_data().len();
         Self {
             server,
@@ -145,7 +165,7 @@ impl PxRpcTransport {
             peer_store,
             discover_peer_listener: false,
             next_req_id: AtomicU64::new(1),
-            cluster_id,
+            cluster_id: cluster_id.map(str::to_owned),
             rdma_accept_prefix_bytes,
         }
     }
@@ -977,7 +997,7 @@ impl PxRpcTransport {
     /// Test-only: send a frame with arbitrary control bytes and a
     /// caller-chosen `msg_type`, bypassing the flatbuffer build step.
     /// Returns the raw `Response` so the test can inspect the control
-    /// buffer. Used by R120 to verify the server's deserialization
+    /// buffer. Used to verify the server's deserialization
     /// guard rejects malformed `EAcceptRequest` frames.
     #[cfg(feature = "test-util")]
     pub async fn send_raw_request(

@@ -18,23 +18,15 @@ fn completion() -> [CompletionPart; 1] {
 }
 
 #[tokio::test]
-async fn normal_part_and_completion_have_no_post_write_metadata_reload() {
+async fn part_publication_replay_and_completion_have_bounded_metadata_cost() {
     let (repository, probe, _) = repository_with_probe().await;
     let session = session();
     repository.begin(&session).await.unwrap();
     let before = probe.counts();
-    repository
-        .put_stream_part(&session, &part(), 110)
-        .await
-        .unwrap()
-        .unwrap();
+    repository.put_stream_part(&session, &part(), 110).await.unwrap();
     let after = probe.counts();
-    assert_eq!((after.0 - before.0, after.1 - before.1), (2, 4));
-    repository
-        .put_stream_part(&session, &part(), 111)
-        .await
-        .unwrap()
-        .unwrap();
+    assert_eq!((after.0 - before.0, after.1 - before.1), (3, 2));
+    repository.put_stream_part(&session, &part(), 111).await.unwrap();
     let replay = probe.counts();
     assert_eq!((replay.0 - after.0, replay.1 - after.1), (2, 0));
     let frozen = repository
@@ -53,7 +45,7 @@ async fn normal_part_and_completion_have_no_post_write_metadata_reload() {
         part().length
     );
     let published = probe.counts();
-    assert_eq!((published.0 - freeze.0, published.1 - freeze.1), (3, 1));
+    assert_eq!((published.0 - freeze.0, published.1 - freeze.1), (2, 1));
 }
 
 #[tokio::test]
@@ -179,7 +171,7 @@ async fn object_publication_never_writes_a_success_receipt() {
     let before = probe.counts();
     repository.publish_completion(&frozen).await.unwrap();
     let after = probe.counts();
-    assert_eq!((after.0 - before.0, after.1 - before.1), (3, 1));
+    assert_eq!((after.0 - before.0, after.1 - before.1), (2, 1));
     assert_eq!(repository.load(&session).await.unwrap(), Some(frozen));
 }
 
@@ -206,33 +198,8 @@ async fn object_publication_overwrites_any_previous_value_without_loading_it() {
         let before = probe.counts();
         let result = repository.publish_completion(&frozen).await.unwrap();
         let after = probe.counts();
-        assert_eq!((after.0 - before.0, after.1 - before.1), (3, 1));
+        assert_eq!((after.0 - before.0, after.1 - before.1), (2, 1));
         let object = super::ObjectRecord::decode(&store.get(key).await.unwrap().unwrap().value).unwrap();
         assert_eq!(object.etag, result.etag);
     }
-}
-
-#[tokio::test]
-async fn clearing_reservation_reuses_the_returned_upload_without_get() {
-    let (repository, probe, _) = repository_with_probe().await;
-    let session = session();
-    repository.begin(&session).await.unwrap();
-    let mut settled = session.clone();
-    settled.revision = 3;
-    settled.part_count = 1;
-    settled.staged_bytes = part().length;
-    probe.conflict(
-        MetadataKey::multipart_session(&tenant(), session.bucket_id, &session.upload_id),
-        settled.encode().unwrap(),
-        1,
-    );
-    let before = probe.counts();
-    let saved = repository
-        .put_stream_part(&session, &part(), 110)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(saved.number, 1);
-    let after = probe.counts();
-    assert_eq!((after.0 - before.0, after.1 - before.1), (2, 4));
 }

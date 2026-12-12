@@ -37,7 +37,7 @@ impl DatasetHttpService {
         let authority = self.reads.authority();
         match (request.method().clone(), tail) {
             (Method::POST, ["snapshots", _, "split-drafts"]) => Err(ApiError::unsupported()),
-            (_, ["split-drafts", ..]) => self.v2_split_draft(identity, tail, request).await,
+            (_, ["split-drafts", ..]) => self.v2_split_draft(tail, request).await,
             (Method::GET, ["snapshots", owner, "split-head"]) => {
                 read_body(request, false).await?;
                 let snapshot = snapshot(owner)?;
@@ -140,31 +140,20 @@ impl DatasetHttpService {
         json(&output::head(snapshot, &head))
     }
 
-    async fn v2_split_draft(
-        &self,
-        identity: &DatasetIdentity,
-        tail: &[&str],
-        request: Request<Incoming>,
-    ) -> ApiResult {
+    async fn v2_split_draft(&self, tail: &[&str], request: Request<Incoming>) -> ApiResult {
         let ["split-drafts", id, rest @ ..] = tail else {
             return Err(ApiError::not_found());
         };
-        let operation = operation(id)?;
-        let authority = self.reads.authority();
+        operation(id)?;
         match (request.method().clone(), rest) {
             (Method::GET, []) => {
                 read_body(request, false).await?;
-                json(&output::draft(
-                    authority.split_draft_status(identity, operation).await?,
-                ))
+                Err(ApiError::not_found())
             }
             (Method::DELETE, []) => {
                 let input: input::Prepare = read_json(request).await?;
-                json(&output::draft(
-                    authority
-                        .abandon_split_draft(identity, operation, decimal(&input.expected_revision)?)
-                        .await?,
-                ))
+                decimal(&input.expected_revision)?;
+                Err(ApiError::not_found())
             }
             (Method::PUT | Method::POST, _) => Err(ApiError::unsupported()),
             _ => Err(ApiError::not_found()),

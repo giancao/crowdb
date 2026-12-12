@@ -44,7 +44,7 @@ impl TestProjection {
         let blocks = Arc::new(TestBlocks::default());
         let owner = FileIdentity {
             table: TableLocation {
-                storage_namespace: None,
+                storage_namespace: crowdb_access_iceberg::key::NamespaceId::random(),
                 catalog: CatalogId::random(),
                 table: TableId::random(),
             },

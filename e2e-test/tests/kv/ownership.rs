@@ -65,11 +65,36 @@ async fn competing_prepares() {
         http.post(&url).json(&first).send(),
         http.post(&url).json(&second).send()
     );
+    // Both first attempts have returned. If the directory guard was busy,
+    // replay that exact intent and observe the committed owner's decision.
+    let settle = |reply: reqwest::Response, request: &serde_json::Value| {
+        let request = request.clone();
+        let url = &url;
+        let http = &http;
+        async move {
+            let status = reply.status().as_u16();
+            if status != 503 {
+                return status;
+            }
+            let diagnostic = reply.text().await.unwrap();
+            assert!(
+                diagnostic.contains("a node directory operation is executing"),
+                "{diagnostic}"
+            );
+            http.post(url)
+                .json(&request)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }
+    };
     let statuses = [
-        first_reply.unwrap().status().as_u16(),
-        second_reply.unwrap().status().as_u16(),
+        settle(first_reply.unwrap(), &first).await,
+        settle(second_reply.unwrap(), &second).await,
     ];
-    assert!(statuses == [200, 409] || statuses == [409, 200]);
+    assert!(statuses == [200, 409] || statuses == [409, 200], "{statuses:?}");
     let winner = if statuses[0] == 200 { first } else { second };
     post(&http, &base, "/system/prepare", winner, 200).await;
 }

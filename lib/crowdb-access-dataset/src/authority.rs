@@ -273,9 +273,6 @@ impl DatasetAuthority {
             return Ok(());
         }
         self.ensure_snapshot_live(identity, snapshot).await?;
-        if let Some(current) = &current {
-            self.preserve_legacy_head(identity, current).await?;
-        }
         head.stable = Some(snapshot);
         let bytes = encode_head(head)?;
         let expected = current.as_ref().map(|value| value.bytes.as_slice());
@@ -811,7 +808,7 @@ impl DatasetAuthority {
             return Err(DatasetError::InvalidManifest.into());
         }
         let mut batch = self
-            .legacy_batch_locators(identity, snapshot, sample_ids, fields)
+            .ordered_batch_locators(identity, snapshot, sample_ids, fields)
             .await?;
         self.materialize_batch(identity, snapshot, &mut batch).await?;
         Ok(batch)
@@ -857,7 +854,7 @@ impl DatasetAuthority {
             return Err(DatasetError::ReadCancelled.into());
         }
         let mut batch = self
-            .legacy_batch_locators(identity, snapshot, sample_ids, fields)
+            .ordered_batch_locators(identity, snapshot, sample_ids, fields)
             .await?;
         for sample in &mut batch {
             for (name, locator) in &sample.fields {
@@ -924,10 +921,28 @@ impl DatasetAuthority {
     }
 }
 
-fn decode_manifest(bytes: &[u8]) -> Result<ManifestRecord, AuthorityError> {
-    bincode::deserialize(bytes)
-        .or_else(|_| decode(bytes))
-        .map_err(|_| AuthorityError::Invalid(DatasetError::InvalidManifest))
+pub(crate) const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
+
+pub(crate) fn decode_manifest(bytes: &[u8]) -> Result<ManifestRecord, AuthorityError> {
+    use bincode::Options;
+    let invalid = AuthorityError::Invalid(DatasetError::InvalidManifest);
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(invalid);
+    }
+    let codec = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(MAX_MANIFEST_BYTES as u64)
+        .reject_trailing_bytes();
+    if let Ok(manifest) = codec.deserialize(bytes) {
+        return Ok(manifest);
+    }
+    let wrapped: VersionedRecord<ManifestRecord> = codec
+        .deserialize(bytes)
+        .map_err(|_| AuthorityError::Invalid(DatasetError::InvalidManifest))?;
+    if wrapped.version != RECORD_VERSION {
+        return Err(invalid);
+    }
+    Ok(wrapped.payload)
 }
 
 fn locator_size(locator: &crate::FieldLocator) -> usize {

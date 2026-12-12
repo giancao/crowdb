@@ -5,7 +5,7 @@ use crowdb_access_iceberg::{
         CatalogContext, CatalogRepository, CatalogStore, ManagementPrivilege, RootState, RoutedCatalogStore,
     },
     gc::{GcLimits, GcRepository, GcTask},
-    key::{CatalogId, OperationId, StorageTablePath, TableId},
+    key::{CatalogId, OperationId, StorageTablePath},
     operation::{ManagementAction, ManagementPhase},
     record::StorageRecord,
     table::{storage_head_key, TableHead, TableLifecycle},
@@ -23,8 +23,8 @@ pub(super) async fn manage(
     authentication: &BearerAuthenticator,
     arguments: &[String],
     gc_settings: &IcebergGcConfig,
+    token: &str,
 ) -> Result<(), BoxError> {
-    let token = std::env::var("CROWDB_ICEBERG_TOKEN")?;
     let principal = authentication
         .authenticate(&format!("Bearer {token}"))
         .ok_or("invalid management bearer token")?;
@@ -88,26 +88,15 @@ async fn start_table(
     table: &str,
     limits: GcLimits,
 ) -> Result<(), BoxError> {
-    let (root, authority) = catalog.status().await?;
+    let (root, _) = catalog.status().await?;
     if root.state != RootState::Ready {
         return Err("catalog is not ready".into());
     }
-    let table = match authority.storage_layout {
-        crowdb_access_iceberg::catalog::CatalogStorageLayout::Native => {
-            let path = StorageTablePath::from_prefix(&format!("{}/", table.trim_end_matches('/')))?;
-            if path.catalog != root.context.catalog {
-                return Err("table storage path belongs to another catalog".into());
-            }
-            path.into()
-        }
-        crowdb_access_iceberg::catalog::CatalogStorageLayout::Legacy => {
-            crowdb_access_iceberg::file::TableLocation {
-                catalog: root.context.catalog,
-                table: table.parse::<TableId>()?,
-                storage_namespace: None,
-            }
-        }
-    };
+    let path = StorageTablePath::from_prefix(&format!("{}/", table.trim_end_matches('/')))?;
+    if path.catalog != root.context.catalog {
+        return Err("table storage path belongs to another catalog".into());
+    }
+    let table = path.into();
     let identity: OperationId = identity.parse()?;
     let head = load_head(store, table).await?;
     if head.lifecycle != TableLifecycle::Tombstone {

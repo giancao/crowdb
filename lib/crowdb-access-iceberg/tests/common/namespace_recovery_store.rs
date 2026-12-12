@@ -14,12 +14,6 @@ impl NamespaceRecoveryStore for TestStore {
     ) -> Result<MultiScanPage, StoreError> {
         Ok(self.namespace_scan_page(scan.mappings_request()?))
     }
-    async fn scan_namespace_operations(
-        &self,
-        scan: NamespaceRecoveryScan,
-    ) -> Result<MultiScanPage, StoreError> {
-        Ok(self.namespace_scan_page(scan.request()?))
-    }
 }
 
 impl TestStore {

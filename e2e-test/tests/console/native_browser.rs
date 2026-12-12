@@ -112,8 +112,10 @@ async fn hardware_capacity_and_dashed_status() {
 
 #[tokio::test]
 #[ignore = "requires actual DiskDB owners and host maintenance menus"]
-async fn disk_maintenance_and_status_badges() {
-    browse_diskdb().await;
+async fn disk_maintenance_routes_to_owners() {
+    let context = TestNativeContext::connect().await;
+    super::native_storage::start_diskdb(&context, [128 * 1024; 3]).await;
+    assert_eq!(crate::common::control::native_browser().await["passed"], true);
 }
 
 #[tokio::test]
@@ -125,11 +127,13 @@ async fn disk_inspector_and_selection() {
     assert_eq!(result["passed"], true);
 }
 
-async fn browse_diskdb() {
+#[tokio::test]
+#[ignore = "requires monitored file admission and an installed host browser"]
+async fn reported_disk_health_badges() {
     let context = TestNativeContext::connect().await;
     super::native_storage::start_diskdb(&context, [128 * 1024; 3]).await;
-    let result = crate::common::control::native_browser().await;
-    assert_eq!(result["passed"], true);
+    super::native_storage::prepare_health_badges(&context).await;
+    assert_eq!(crate::common::control::native_browser().await["passed"], true);
 }
 
 #[tokio::test]

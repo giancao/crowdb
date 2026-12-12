@@ -16,12 +16,11 @@ const DISCOVERY_ITEMS: usize = 20;
 pub struct SnapshotReclaimSweep {
     after: Option<Vec<u8>>,
     pending: crate::retirement_queue::RetirementQueue<SnapshotReclaimCursor, QUEUE_LIMIT, DISCOVERY_ITEMS>,
-    legacy: super::legacy_progress::LegacyProgressSweep,
 }
 impl SnapshotReclaimSweep {
     #[must_use]
     pub fn has_more(&self) -> bool {
-        self.after.is_some() || !self.pending.is_empty() || self.legacy.has_more()
+        self.after.is_some() || !self.pending.is_empty()
     }
     #[must_use]
     pub fn pending_snapshots(&self) -> usize {
@@ -70,7 +69,7 @@ impl DatasetAuthority {
             );
             result?;
         }
-        self.sweep_legacy_progress(&mut cursor.legacy, cancel).await
+        Ok(())
     }
 
     async fn discover_reclaims(

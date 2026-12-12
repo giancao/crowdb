@@ -147,7 +147,7 @@ async fn healthy_diskdb_listener_must_publish_the_registered_disks_ownership_bef
     let kv = std::sync::Arc::new(crowdb_paxos_kv_client::PaxosKvClient::new(
         crowdb_paxos_kv_client::ClientConfig::new(authority.binding.management_seeds.clone()),
     ));
-    service_dependency::publish_online_disk(kv.clone()).await;
+    service_dependency::publish_online_disk(kv.clone(), &authority.registry.nodes[0].physical_host_id).await;
     let (address, server) = service_dependency::ready_listener().await;
     let mut profile =
         DeploymentProfile::load(Path::new(env!("CARGO_MANIFEST_DIR")).join("../oci-image/node-profile.toml"))

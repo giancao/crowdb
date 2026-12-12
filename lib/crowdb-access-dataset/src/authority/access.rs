@@ -1,9 +1,8 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-use super::{decode, DatasetAuthority, VersionedRecord};
+use super::{DatasetAuthority, VersionedRecord};
 mod cleanup;
-mod legacy_progress;
 mod lifecycle;
 mod observation;
 pub use lifecycle::{
@@ -13,6 +12,7 @@ pub use observation::SnapshotLifecycle;
 mod reclaim;
 mod sweep;
 use crate::{key, AuthorityError, CasOutcome, DatasetIdentity, OperationId, SnapshotId};
+use bincode::Options;
 pub use cleanup::MetadataCleanupProgress;
 use serde::{Deserialize, Serialize};
 pub use sweep::SnapshotReclaimSweep;
@@ -29,54 +29,17 @@ struct Access {
     target: Option<(DatasetIdentity, SnapshotId)>,
     cleanup_complete: bool,
 }
-#[derive(Deserialize)]
-struct AccessV2 {
-    reclaiming: bool,
-    _legacy: u64,
-    _deadline: u64,
-    _leases: Vec<(OperationId, u64)>,
-}
-#[derive(Deserialize)]
-struct AccessV3 {
-    reclaiming: bool,
-    _legacy: u64,
-    _deadline: u64,
-    _leases: Vec<(OperationId, u64)>,
-    reclaim_owner: Option<OperationId>,
-    retiring: bool,
-}
 fn decode_access(bytes: &[u8]) -> Result<Access, AuthorityError> {
-    let version = bytes.get(..2).ok_or(AuthorityError::Corrupt)?;
-    let access = match u16::from_le_bytes([version[0], version[1]]) {
-        1 => {
-            let _: crate::ActiveReadLease = decode(bytes)?;
-            Access::default()
-        }
-        2 => {
-            let old: VersionedRecord<AccessV2> =
-                bincode::deserialize(bytes).map_err(|_| AuthorityError::Corrupt)?;
-            Access {
-                reclaiming: old.payload.reclaiming,
-                ..Access::default()
-            }
-        }
-        3 => {
-            let old: VersionedRecord<AccessV3> =
-                bincode::deserialize(bytes).map_err(|_| AuthorityError::Corrupt)?;
-            Access {
-                reclaiming: old.payload.reclaiming,
-                reclaim_owner: old.payload.reclaim_owner,
-                retiring: old.payload.retiring,
-                ..Access::default()
-            }
-        }
-        4 => {
-            let record: VersionedRecord<Access> =
-                bincode::deserialize(bytes).map_err(|_| AuthorityError::Corrupt)?;
-            record.payload
-        }
-        _ => return Err(AuthorityError::Corrupt),
-    };
+    if bytes.get(..2) != Some(4_u16.to_le_bytes().as_slice()) {
+        return Err(AuthorityError::Corrupt);
+    }
+    let record: VersionedRecord<Access> = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(bytes.len() as u64)
+        .reject_trailing_bytes()
+        .deserialize(bytes)
+        .map_err(|_| AuthorityError::Corrupt)?;
+    let access = record.payload;
     if access.retiring && !access.reclaiming {
         return Err(AuthorityError::Corrupt);
     }
@@ -202,44 +165,6 @@ impl DatasetAuthority {
             return Err(AuthorityError::ReclaimPending { reclaim_after });
         }
         Ok(())
-    }
-
-    /// Already-readable resources wait for deletion grace; sealed incomplete roots have no readers.
-    pub(crate) async fn require_legacy_scratch_reclaim_ready(
-        &self,
-        identity: &DatasetIdentity,
-        snapshot: SnapshotId,
-        cancel: &crate::ReadCancellation,
-    ) -> Result<(), AuthorityError> {
-        let stored = self
-            .store
-            .get_bounded(
-                &key::read_lease(identity, snapshot)?,
-                crate::MetadataScanBudget {
-                    items: 1,
-                    bytes: 256 * 1024,
-                    timeout: std::time::Duration::from_secs(2),
-                },
-                cancel,
-            )
-            .await?;
-        if let Some(value) = stored {
-            let access = decode_access(&value.bytes)?;
-            if access.retiring {
-                return if self.reclaim_time() < access.reclaim_after {
-                    Err(AuthorityError::ReclaimPending {
-                        reclaim_after: access.reclaim_after,
-                    })
-                } else {
-                    Ok(())
-                };
-            }
-        }
-        if self.seal_incomplete_snapshot(identity, snapshot).await? {
-            Err(AuthorityError::SnapshotProtected)
-        } else {
-            Ok(())
-        }
     }
 
     // The per-authority clock override exists only in test builds.

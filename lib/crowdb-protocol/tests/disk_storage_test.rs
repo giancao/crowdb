@@ -10,8 +10,12 @@ use crowdb_protocol::{
 
 fn record() -> DiskStorageRecord {
     DiskStorageRecord {
-        version: 1,
-        physical_backing: None,
+        version: 2,
+        physical_backing: crowdb_protocol::disk_storage::PhysicalBacking {
+            physical_host_id: "owned-host".into(),
+            resource_identity: "file:10:20".into(),
+            capacity_bytes: 4096 * 4096,
+        },
         operation_id: "operation".into(),
         rack_id: 1,
         node_id: 2,
@@ -54,7 +58,7 @@ fn retained_identity_round_trip_keeps_unknown_media_distinct_from_legacy_type() 
 fn invalid_backing_or_schema_never_becomes_a_usable_record() {
     let original = record();
     let mut changed = original.clone();
-    changed.version = 2;
+    changed.version = 1;
     assert!(changed.validate().is_err());
     changed = original.clone();
     changed.backing_identity.clear();
@@ -183,21 +187,17 @@ fn online_authorization_fixes_offline_revision_and_validates_outcome() {
 }
 
 #[test]
-fn physical_backing_preserves_tail_and_legacy_capacity_contract() {
-    use crowdb_protocol::disk_storage::PhysicalBacking;
+fn physical_backing_requires_physical_identity_and_preserves_tail() {
     let mut disk = record();
-    let logical = disk.physical_capacity_bytes().unwrap();
-    let legacy = serde_json::to_value(&disk).unwrap();
-    assert!(legacy.get("physical_backing").is_none());
-    disk.version = 2;
-    assert!(disk.validate().is_err());
-    disk.physical_backing = Some(PhysicalBacking {
-        physical_host_id: "owned-host".into(),
-        resource_identity: "file:10:20".into(),
-        capacity_bytes: logical + 512,
-    });
+    let logical = disk.physical_backing.capacity_bytes;
+    let mut incomplete = serde_json::to_value(&disk).unwrap();
+    incomplete.as_object_mut().unwrap().remove("physical_backing");
+    assert!(serde_json::from_value::<DiskStorageRecord>(incomplete.clone()).is_err());
+    incomplete["physical_backing"] = serde_json::Value::Null;
+    assert!(serde_json::from_value::<DiskStorageRecord>(incomplete).is_err());
+    disk.physical_backing.capacity_bytes += 512;
     disk.validate().unwrap();
-    assert_eq!(disk.physical_capacity_bytes(), Some(logical + 512));
+    assert_eq!(disk.physical_backing.capacity_bytes, logical + 512);
     assert_eq!(
         disk.geometry.capacity_units * u64::from(disk.geometry.unit_size_bytes),
         logical
@@ -212,12 +212,12 @@ fn physical_backing_preserves_tail_and_legacy_capacity_contract() {
         "legacy version cannot acquire a new capacity interpretation"
     );
     disk.version = 2;
-    disk.physical_backing.as_mut().unwrap().capacity_bytes = logical - 1;
+    disk.physical_backing.capacity_bytes = logical - 1;
     assert!(disk.validate().is_err());
-    disk.physical_backing.as_mut().unwrap().capacity_bytes = logical;
-    disk.physical_backing.as_mut().unwrap().resource_identity = "file:010:20".into();
+    disk.physical_backing.capacity_bytes = logical;
+    disk.physical_backing.resource_identity = "file:010:20".into();
     assert!(disk.validate().is_err());
-    disk.physical_backing.as_mut().unwrap().resource_identity = "device:20".into();
-    disk.physical_backing.as_mut().unwrap().physical_host_id.clear();
+    disk.physical_backing.resource_identity = "device:20".into();
+    disk.physical_backing.physical_host_id.clear();
     assert!(disk.validate().is_err());
 }

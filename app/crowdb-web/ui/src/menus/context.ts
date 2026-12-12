@@ -14,6 +14,7 @@ export interface ConsoleDialogState {
     assignDiskGroup?: { rackId: number; nodeId: number; dgId: number; dgName?: string };
     deployDiskdb?: { nodeId: number } | null;
     deployAuxiliary?: { nodeId: number; kind: import('../services/client').AuxiliaryKind };
+    deleteKv?: { nodeId: number; label: string };
     delete?: { type: string; id: string | number; onDelete: () => Promise<void>; cascadeWarning?: string };
     initCluster?: boolean;
     compactZones?: { diskId: string; zoneCount?: number };

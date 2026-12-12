@@ -9,8 +9,8 @@ use crowdb_paxos_kv::cluster::{
 };
 use crowdb_paxos_kv_client::{ClientConfig, HardwareClient, PaxosKvClient, ServiceRegistryClient};
 use crowdb_protocol::{
-    common::{DiskId, HwStatus},
-    diskdb::rpc::DiskValue,
+    common::{DiskId, HwStatus, NodeValue, RackValue},
+    diskdb::rpc::{DiskGroupValue, DiskValue},
     key::DiskKey,
 };
 
@@ -28,7 +28,28 @@ impl TestDiscovery {
         store.start().await.unwrap();
         let kv = Arc::new(PaxosKvClient::new(ClientConfig::new(vec![])));
         kv.seed_leader(0, 0, store.listen_addr().unwrap().to_string());
-        Self { store, kv }
+        let fixture = Self { store, kv };
+        let hw = fixture.hardware();
+        hw.add_rack(
+            1,
+            &RackValue {
+                node_ids: vec![2],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        hw.add_node(
+            1,
+            2,
+            &NodeValue {
+                disk_group_ids: vec![10, 20, 30],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        fixture
     }
     fn hardware(&self) -> HardwareClient {
         HardwareClient::from_shared(Arc::clone(&self.kv))
@@ -43,19 +64,36 @@ impl TestDiscovery {
             disk_group_id: group,
             disk_id: DiskId { high: 0, low: group },
         };
-        self.hardware()
-            .add_disk(
-                1,
-                2,
-                group,
-                &key.disk_id,
-                &DiskValue {
-                    status: status as i32,
-                    ..Default::default()
-                },
-            )
+        let hardware = self.hardware();
+        hardware
+            .add_disk_group(1, 2, group, &DiskGroupValue::default())
             .await
             .unwrap();
+        let initial = if status == HwStatus::Init {
+            HwStatus::Init
+        } else {
+            HwStatus::Up
+        };
+        crowdb_paxos_kv_client::test_storage::admit_metadata_disk(
+            &hardware,
+            &key,
+            DiskValue {
+                status: initial as i32,
+                capacity_units: 64,
+                zone_size_units: 64,
+                zone_count: 1,
+                unit_size_bytes: 4096,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        if status != initial {
+            hardware
+                .set_disk_status(1, 2, group, &key.disk_id, status)
+                .await
+                .unwrap();
+        }
         key
     }
     async fn owner(&self, group: u64) {

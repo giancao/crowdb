@@ -64,26 +64,6 @@ fn scoped(prefix: &[u8], identity: &DatasetIdentity, snapshot: SnapshotId) -> Ve
     key
 }
 
-async fn finish(
-    authority: &DatasetAuthority,
-    uploads: &DatasetUploads,
-    identity: &DatasetIdentity,
-    snapshot: SnapshotId,
-) {
-    let mut cursor = SnapshotReclaimCursor::new(identity.clone(), snapshot);
-    for _ in 0..32 {
-        if authority
-            .advance_snapshot_reclaim(uploads, &mut cursor, &ReadCancellation::new())
-            .await
-            .unwrap()
-            .complete
-        {
-            return;
-        }
-    }
-    panic!("local metadata cleanup did not complete");
-}
-
 #[tokio::test]
 async fn failed_index_fence_retries_the_same_row_without_a_checkpoint_write() {
     let store = Arc::new(upload::TestStore::default());
@@ -164,125 +144,64 @@ async fn failed_index_fence_retries_the_same_row_without_a_checkpoint_write() {
     panic!("index fence failure did not recover");
 }
 
-async fn completed_snapshots(
-    authority: &DatasetAuthority,
-    uploads: &DatasetUploads,
-    identity: &DatasetIdentity,
-    clock: &AtomicU64,
-) -> Vec<SnapshotId> {
-    let mut completed = Vec::new();
-    for marker in 1..=21 {
-        let snapshot = authority
-            .prepare_snapshot_candidate(
-                identity,
-                None,
-                publication::publication_manifest(marker),
-                OperationId::random(),
-            )
-            .await
-            .unwrap();
-        authority.mark_snapshot_reclaim(identity, snapshot).await.unwrap();
-        completed.push(snapshot);
-    }
-    clock.store(2200, Ordering::Release);
-    for snapshot in &completed {
-        finish(authority, uploads, identity, *snapshot).await;
-    }
-    completed
-}
-
-#[tokio::test(start_paused = true)]
-async fn obsolete_checkpoint_sweep_is_bounded_restartable_and_requires_completion() {
+#[tokio::test]
+async fn retirement_worker_discovers_only_current_admission_markers() {
     let store = Arc::new(upload::TestStore::default());
-    let clock = Arc::new(AtomicU64::new(1000));
-    let authority = DatasetAuthority::new(store.clone()).with_reclaim_clock_for_tests(clock.clone());
+    let authority = DatasetAuthority::new(store.clone());
     let uploads = DatasetUploads::new(store.clone(), Arc::new(upload::TestPayload::default()));
     let identity = DatasetIdentity::new(NamespacePath::root(), "obsolete-progress").unwrap();
-    authority.create_dataset(identity.clone()).await.unwrap();
-    let completed = completed_snapshots(&authority, &uploads, &identity, &clock).await;
-    let pending = authority
-        .prepare_snapshot_candidate(
-            &identity,
-            None,
-            publication::publication_manifest(22),
-            OperationId::random(),
-        )
-        .await
-        .unwrap();
-    authority.mark_snapshot_reclaim(&identity, pending).await.unwrap();
-    let missing = SnapshotId::random();
-    for snapshot in completed.iter().copied().chain([pending, missing]) {
-        for prefix in CHECKPOINTS {
-            store
-                .compare_exchange(
-                    &scoped(prefix, &identity, snapshot),
-                    None,
-                    b"obsolete corrupt progress",
-                )
-                .await
-                .unwrap();
-        }
-    }
-    let mut cursor = SnapshotReclaimSweep::default();
-    let writes = store.mutations.load(Ordering::Relaxed);
-    authority
-        .reclaim_due_page(&uploads, &mut cursor, &ReadCancellation::new())
-        .await
-        .unwrap();
-    let deleted = store.mutations.load(Ordering::Relaxed) - writes;
-    assert!(
-        (1..=20).contains(&deleted),
-        "one bounded legacy page deleted {deleted} records"
-    );
-    assert!(cursor.has_more());
-    // Discarding a continuation repeats only idempotent deletes and permanent fences.
-    cursor = SnapshotReclaimSweep::default();
-    for _ in 0..16 {
-        authority
-            .reclaim_due_page(&uploads, &mut cursor, &ReadCancellation::new())
+    let snapshot = SnapshotId::random();
+    for prefix in CHECKPOINTS {
+        store
+            .compare_exchange(&scoped(prefix, &identity, snapshot), None, b"obsolete")
             .await
             .unwrap();
-        if !cursor.has_more() {
-            break;
-        }
     }
-    assert!(!cursor.has_more());
-    for prefix in CHECKPOINTS {
-        for snapshot in &completed {
-            assert!(store
-                .get(&scoped(prefix, &identity, *snapshot))
-                .await
-                .unwrap()
-                .is_none());
-        }
-        for snapshot in [pending, missing] {
-            assert!(store
-                .get(&scoped(prefix, &identity, snapshot))
-                .await
-                .unwrap()
-                .is_some());
-        }
-    }
-    let mut manifest = scoped(b"DS\0M\0", &identity, completed[0]);
-    manifest.extend(0u32.to_be_bytes());
-    assert_eq!(
-        store.get(&manifest).await.unwrap().unwrap().bytes,
-        b"snapshot-metadata-retired-v1"
-    );
     let scans = store.scans.load(Ordering::Relaxed);
+    let writes = store.mutations.load(Ordering::Relaxed);
+    let mut cursor = SnapshotReclaimSweep::default();
     authority
         .reclaim_due_page(&uploads, &mut cursor, &ReadCancellation::new())
         .await
         .unwrap();
-    assert_eq!(
-        store.scans.load(Ordering::Relaxed) - scans,
-        1,
-        "empty legacy scans must wait for the idle interval"
-    );
-    tokio::time::advance(std::time::Duration::from_secs(15)).await;
-    authority
-        .reclaim_due_page(&uploads, &mut cursor, &ReadCancellation::new())
-        .await
-        .unwrap();
-    assert_eq!(store.scans.load(Ordering::Relaxed) - scans, 3);
+    assert!(!cursor.has_more());
+    assert_eq!(store.scans.load(Ordering::Relaxed) - scans, 1);
+    assert_eq!(store.mutations.load(Ordering::Relaxed), writes);
+}
+
+#[tokio::test]
+async fn obsolete_read_admission_versions_cannot_authorize_reads_or_reclamation() {
+    let store = Arc::new(upload::TestStore::default());
+    let authority = DatasetAuthority::new(store.clone());
+    let identity = DatasetIdentity::new(NamespacePath::root(), "admission-version").unwrap();
+    let snapshot = SnapshotId::random();
+    let operation = OperationId::random();
+    let formats = [
+        bincode::serialize(&(1_u16, snapshot, 1_u64, 900_u64)).unwrap(),
+        bincode::serialize(&(2_u16, false, 0_u64, 900_u64, vec![(operation, 900_u64)])).unwrap(),
+        bincode::serialize(&(
+            3_u16,
+            true,
+            0_u64,
+            900_u64,
+            vec![(operation, 900_u64)],
+            Some(operation),
+            true,
+        ))
+        .unwrap(),
+    ];
+    let key = scoped(b"DS\0L\0", &identity, snapshot);
+    for bytes in formats {
+        store.compare_exchange(&key, None, &bytes).await.unwrap();
+        assert!(matches!(
+            authority.check_snapshot_readable(&identity, snapshot).await,
+            Err(AuthorityError::Corrupt)
+        ));
+        assert!(matches!(
+            authority.snapshot_reclaim_after(&identity, snapshot).await,
+            Err(AuthorityError::Corrupt)
+        ));
+        assert_eq!(store.get(&key).await.unwrap().unwrap().bytes, bytes);
+        store.delete(&key).await.unwrap();
+    }
 }

@@ -403,12 +403,6 @@ pub(super) async fn ready_for_next_change(
     }
 }
 
-/// How long a write to Group 0 waits for Group 0 to elect a leader after one
-/// of its members stepped down to be removed. It must exceed a leader lease
-/// plus an election timeout of the production election profile (3 s and up
-/// to 2 s): the members that stay only campaign once the lease has run out.
-const STEP_DOWN_ELECTION: Duration = Duration::from_secs(15);
-
 /// Whether a failed write to Group 0 says no more than that Group 0 has no
 /// leader the client can reach.
 fn group_zero_has_no_leader(error: &Error) -> bool {
@@ -425,17 +419,21 @@ fn group_zero_has_no_leader(error: &Error) -> bool {
 /// being removed. When that member led Group 0, Group 0 has no leader until
 /// the members that stay elect one, which takes longer than a client retries
 /// a write. Nothing of the change is recorded yet, so the wait is bounded:
-/// after [`STEP_DOWN_ELECTION`] the failure is returned and the membership
+/// after the configured election wait the failure is returned and the membership
 /// is as it was. `write` must be repeatable.
-pub(super) async fn after_step_down<T, F, Fut>(report: Reporter<'_>, mut write: F) -> Result<T>
+pub(super) async fn after_step_down<T, F, Fut>(
+    report: Reporter<'_>,
+    election_wait: Duration,
+    mut write: F,
+) -> Result<T>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T>>,
 {
-    let given_up = tokio::time::Instant::now() + STEP_DOWN_ELECTION;
+    let started = tokio::time::Instant::now();
     loop {
         match write().await {
-            Err(error) if group_zero_has_no_leader(&error) && tokio::time::Instant::now() < given_up => {
+            Err(error) if group_zero_has_no_leader(&error) && started.elapsed() < election_wait => {
                 tracing::info!(%error, "a write to Group 0 waits for Group 0 to elect a leader");
                 report.say("waiting for Group 0 to elect a leader");
                 tokio::time::sleep(POST_INSTALL_RETRY_FIRST).await;

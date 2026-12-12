@@ -26,30 +26,19 @@ fn native_catalog_authority_uses_a_version_legacy_servers_cannot_silently_relabe
         scope: CatalogScope::Authority,
         suffix: Vec::new(),
     };
-    for (authority, version) in [
-        (CatalogAuthority::new(catalog, "legacy".into()).unwrap(), 1),
-        (CatalogAuthority::new_native(catalog, "native".into()).unwrap(), 2),
-    ] {
-        let record = StorageRecord::Authority(authority.clone());
-        let bytes = record.encode().unwrap();
-        assert_eq!(
-            fb::root_as_fbiceberg_record(&bytes).unwrap().schema_version(),
-            version
-        );
-        assert_eq!(StorageRecord::decode(&key, &bytes).unwrap(), record);
-        let activated = authority
-            .activated(Capabilities::from_bits(0x3fff).unwrap())
-            .unwrap();
-        assert_eq!(activated.storage_layout, authority.storage_layout);
-        assert_eq!(
-            activated.renamed("renamed".into()).unwrap().storage_layout,
-            authority.storage_layout
-        );
-        assert_eq!(
-            authority.storage_layout == CatalogStorageLayout::Native,
-            version == 2
-        );
-    }
+    let authority = CatalogAuthority::new_native(catalog, "native".into()).unwrap();
+    let record = StorageRecord::Authority(authority.clone());
+    let bytes = record.encode().unwrap();
+    assert_eq!(fb::root_as_fbiceberg_record(&bytes).unwrap().schema_version(), 2);
+    assert_eq!(StorageRecord::decode(&key, &bytes).unwrap(), record);
+    let activated = authority
+        .activated(Capabilities::from_bits(0x3fff).unwrap())
+        .unwrap();
+    assert_eq!(activated.storage_layout, CatalogStorageLayout::Native);
+    assert_eq!(
+        activated.renamed("renamed".into()).unwrap().storage_layout,
+        CatalogStorageLayout::Native
+    );
 }
 
 #[test]
@@ -98,7 +87,8 @@ fn every_root_phase_round_trips_with_its_exact_catalog_and_deadline() {
 #[test]
 fn authority_round_trip_binds_identity_to_its_key() {
     let catalog = CatalogId::random();
-    let record = StorageRecord::Authority(CatalogAuthority::new(catalog, "\u{76ee}\u{5f55}".into()).unwrap());
+    let record =
+        StorageRecord::Authority(CatalogAuthority::new_native(catalog, "\u{76ee}\u{5f55}".into()).unwrap());
     let encoded = record.encode().unwrap();
     let key = IcebergKey::Catalog {
         catalog,
@@ -153,11 +143,14 @@ fn authority_codec_rejects_unknown_lifecycle_capabilities_and_invalid_generation
         scope: CatalogScope::Authority,
         suffix: Vec::new(),
     };
-    for (lifecycle, capabilities, generation) in [
-        (FBCatalogLifecycle(99), 0, 1),
-        (FBCatalogLifecycle::Ready, 0x8000, 1),
-        (FBCatalogLifecycle::Ready, 8, 1),
-        (FBCatalogLifecycle::Ready, 0, 0),
+    for (layout, envelope, lifecycle, capabilities, generation) in [
+        (1, 1, FBCatalogLifecycle::Ready, 0, 1),
+        (1, 2, FBCatalogLifecycle::Ready, 0, 1),
+        (2, 1, FBCatalogLifecycle::Ready, 0, 1),
+        (2, 2, FBCatalogLifecycle(99), 0, 1),
+        (2, 2, FBCatalogLifecycle::Ready, 0x8000, 1),
+        (2, 2, FBCatalogLifecycle::Ready, 8, 1),
+        (2, 2, FBCatalogLifecycle::Ready, 0, 0),
     ] {
         let mut builder = FlatBufferBuilder::new();
         let identity = builder.create_vector(catalog.as_bytes());
@@ -165,7 +158,7 @@ fn authority_codec_rejects_unknown_lifecycle_capabilities_and_invalid_generation
         let authority = FBCatalogAuthority::create(
             &mut builder,
             &FBCatalogAuthorityArgs {
-                storage_layout: 1,
+                storage_layout: layout,
                 catalog: Some(identity),
                 display_name: Some(name),
                 lifecycle,
@@ -181,7 +174,7 @@ fn authority_codec_rejects_unknown_lifecycle_capabilities_and_invalid_generation
         let record = FBIcebergRecord::create(
             &mut builder,
             &FBIcebergRecordArgs {
-                schema_version: 1,
+                schema_version: envelope,
                 value_type: FBRecordValue::FBCatalogAuthority,
                 value: Some(authority.as_union_value()),
             },
@@ -252,4 +245,34 @@ fn raw_root(version: u16, phase: FBRootPhase, catalog: &[u8]) -> Vec<u8> {
     );
     fb::finish_fbiceberg_record_buffer(&mut builder, record);
     builder.finished_data().to_vec()
+}
+
+#[test]
+fn retired_catalog_journals_reject_the_original_keys_and_wire_tags() {
+    use crowdb_access_iceberg::{
+        error::ValidationError,
+        key::{IcebergKey, NamespaceId},
+        namespace::authority_key,
+    };
+    for (scope, fixture) in [
+        (9, include_bytes!("fixtures/namespace-operation.bin").as_slice()),
+        (
+            15,
+            include_bytes!("fixtures/table-commit-operation.bin").as_slice(),
+        ),
+        (
+            17,
+            include_bytes!("fixtures/table-lifecycle-operation.bin").as_slice(),
+        ),
+    ] {
+        let key_len = usize::from(u16::from_be_bytes(fixture[..2].try_into().unwrap()));
+        let (old_key, old_record) = fixture[2..].split_at(key_len);
+        assert_eq!(old_key[22], scope);
+        assert!(matches!(IcebergKey::decode(old_key), Err(ValidationError::Key)));
+        let current = authority_key(CatalogId::random(), NamespaceId::random());
+        assert!(matches!(
+            StorageRecord::decode(&current, old_record),
+            Err(ValidationError::Record)
+        ));
+    }
 }

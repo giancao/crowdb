@@ -1,14 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-use std::path::PathBuf;
-
 use crate::state::AppState;
-
-fn root(state: &AppState) -> PathBuf {
-    std::env::var_os("CROWDB_CONSOLE_CREDENTIAL_ROOT")
-        .map_or_else(|| state.runtime_root.as_ref().clone(), PathBuf::from)
-}
 
 fn value(body: &str, name: &str) -> Option<String> {
     body.lines().find_map(|line| {
@@ -18,24 +11,14 @@ fn value(body: &str, name: &str) -> Option<String> {
 }
 
 pub(super) fn writer(state: &AppState) -> Result<String, String> {
-    if let Ok(token) = std::env::var("CROWDB_ICEBERG_WRITE_TOKEN") {
-        return Ok(token);
-    }
-    let credentials = crowdb_monitor::ServerCredentials::load_existing(&root(state))
+    let credentials = crowdb_monitor::ServerCredentials::load_existing(&state.credential_root)
         .map_err(|_| "Cluster Catalog writer is not configured on the Console server")?;
     value(&credentials.server_env(), "CROWDB_ICEBERG_WRITE_TOKEN")
         .ok_or_else(|| "Cluster Catalog writer is missing".into())
 }
 
 pub(super) fn dataset(state: &AppState) -> Result<String, String> {
-    if let Ok(token) = std::env::var("CROWDB_DATASET_READ_TOKEN") {
-        return if token.is_empty() {
-            Err("Dataset credential is empty".into())
-        } else {
-            Ok(token)
-        };
-    }
-    crowdb_monitor::ServerCredentials::load_existing(&root(state))
+    crowdb_monitor::ServerCredentials::load_existing(&state.credential_root)
         .map(|credentials| credentials.dataset_token())
         .map_err(|_| "Dataset credential is not configured on the Console server".into())
 }
@@ -54,7 +37,7 @@ pub(super) fn s3(state: &AppState, target: &str) -> Result<S3Credentials, String
             session: std::env::var("AWS_SESSION_TOKEN").ok(),
         });
     }
-    let body = crowdb_monitor::show_client_credentials(&root(state))
+    let body = crowdb_monitor::show_client_credentials(&state.credential_root)
         .map_err(|_| "Cluster S3 credentials are not configured on the Console server")?;
     let get = |name| value(&body, name).ok_or_else(|| "Cluster S3 credentials are incomplete".to_owned());
     if get("AWS_ENDPOINT_URL")?.trim_end_matches('/') != target
@@ -76,16 +59,13 @@ fn from_client_env(body: &str) -> Result<S3Credentials, String> {
 }
 
 pub(super) fn local_s3(state: &AppState) -> Result<S3Credentials, String> {
-    let body = crowdb_monitor::show_client_credentials(&root(state))
+    let body = crowdb_monitor::show_client_credentials(&state.credential_root)
         .map_err(|_| "Retained local S3 credentials are unavailable")?;
     from_client_env(&body)
 }
 
 pub(super) fn manager(state: &AppState) -> Result<String, String> {
-    if let Ok(token) = std::env::var("CROWDB_ICEBERG_MANAGE_TOKEN") {
-        return Ok(token);
-    }
-    let credentials = crowdb_monitor::ServerCredentials::load_existing(&root(state))
+    let credentials = crowdb_monitor::ServerCredentials::load_existing(&state.credential_root)
         .map_err(|_| "Cluster management credentials are not configured on the Console server")?;
     value(&credentials.server_env(), "CROWDB_ICEBERG_MANAGE_TOKEN")
         .ok_or_else(|| "Cluster management credential is missing".into())

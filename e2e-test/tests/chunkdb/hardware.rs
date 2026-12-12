@@ -1,9 +1,11 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
+use crate::common::hardware::FixtureMedia;
 use crowdb_paxos_kv_client::HardwareClient;
 use crowdb_protocol::common::{DiskId, HwStatus, NodeValue, RackValue};
 use crowdb_protocol::diskdb::rpc::{DiskGroupValue, DiskType, DiskValue};
+use crowdb_protocol::key::DiskKey;
 const ZONE_SIZE_UNITS: u64 = 128;
 const UNIT_SIZE_BYTES: u32 = 1024 * 1024;
 const INSTANCE_ID: u64 = 999;
@@ -23,6 +25,7 @@ async fn seed() {
         4,
         ZONE_SIZE_UNITS,
         1000,
+        FixtureMedia::Metadata,
     )
     .await;
 }
@@ -39,6 +42,7 @@ async fn seed_storage() {
         4,
         ZONE_SIZE_UNITS,
         1000,
+        FixtureMedia::Metadata,
     )
     .await;
 }
@@ -65,6 +69,7 @@ async fn seed_file_disks(zone_size_units: u64) {
         1,
         zone_size_units,
         1000,
+        FixtureMedia::File,
     )
     .await;
 }
@@ -75,6 +80,7 @@ async fn seed_hardware_layout_from_disk_group(
     zone_count: u32,
     zone_size_units: u64,
     first_dg_id: u64,
+    media: FixtureMedia,
 ) -> Vec<u64> {
     let capacity_units = zone_size_units.saturating_mul(u64::from(zone_count));
     let lease_ms = std::time::SystemTime::now()
@@ -129,7 +135,7 @@ async fn seed_hardware_layout_from_disk_group(
                 dg_id,
                 &DiskGroupValue {
                     status: HwStatus::Up as i32,
-                    disk_ids: disk_ids.clone(),
+                    disk_ids: Vec::new(),
                     name: String::new(),
                 },
             )
@@ -137,23 +143,26 @@ async fn seed_hardware_layout_from_disk_group(
             .expect("add disk-group");
 
             for did in &disk_ids {
-                hw.add_disk(
-                    *rack_id,
-                    *node_id,
-                    dg_id,
-                    did,
-                    &DiskValue {
-                        disk_type: DiskType::BlockSsd as i32,
-                        capacity_units,
-                        zone_size_units,
-                        unit_size_bytes: UNIT_SIZE_BYTES,
-                        zone_count,
-                        status: HwStatus::Up as i32,
-                        device_path: String::new(),
-                    },
-                )
-                .await
-                .expect("add disk");
+                media
+                    .install(
+                        hw,
+                        DiskKey {
+                            rack_id: *rack_id,
+                            node_id: *node_id,
+                            disk_group_id: dg_id,
+                            disk_id: *did,
+                        },
+                        DiskValue {
+                            disk_type: DiskType::BlockSsd as i32,
+                            capacity_units,
+                            zone_size_units,
+                            unit_size_bytes: UNIT_SIZE_BYTES,
+                            zone_count,
+                            status: HwStatus::Up as i32,
+                            device_path: String::new(),
+                        },
+                    )
+                    .await;
             }
 
             hw.set_owner(*rack_id, *node_id, dg_id, INSTANCE_ID, lease_ms)

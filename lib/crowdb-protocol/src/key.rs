@@ -20,7 +20,6 @@
 pub mod chunk_kv;
 pub mod chunk_stream;
 pub mod chunk_task;
-pub mod chunkdb;
 pub mod common;
 pub mod diskdb;
 pub mod encoding;
@@ -38,7 +37,6 @@ pub use chunk_stream::{
     StreamWriterOwnerKey,
 };
 pub use chunk_task::{ChunkTaskKey, FinalizeChunkTaskKey, LeasedChunkTaskKey, ReadyChunkTaskKey};
-pub use chunkdb::{ChunkdbRangeBindingKey, ChunkdbRangeMigrationKey};
 mod chunk_hash_slot;
 pub use chunk_hash_slot::{
     ChunkHashSlotFenceKey, ChunkHashSlotMapHeadKey, ChunkServiceAuthorityKey, ChunkServiceHandoffKey,

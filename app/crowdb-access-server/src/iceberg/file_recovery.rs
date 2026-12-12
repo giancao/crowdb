@@ -58,7 +58,6 @@ pub(super) async fn run(catalog: Arc<CatalogRepository>, store: Arc<RoutedCatalo
                     progressed = page.progressed,
                     deferred = page.deferred,
                     retained = page.retained,
-                    awaiting_seal = page.awaiting_seal.len(),
                     "multipart recovery page processed"
                 );
             }

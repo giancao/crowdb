@@ -224,6 +224,33 @@ async fn redirect_refreshes_route_without_changing_logical_identity() {
 }
 
 #[tokio::test]
+async fn configured_catalog_age_refreshes_before_sending_a_point_request() {
+    let source = Arc::new(ScriptedCatalog {
+        generations: Mutex::new(vec![catalog(1, 1, 3), catalog(2, 2, 4)]),
+    });
+    let transport = Arc::new(ScriptedTransport::default());
+    let client = ChunkKvClient::new(
+        ClientConfig {
+            catalog_refresh_interval_ms: std::num::NonZeroU64::new(1).unwrap(),
+            ..config()
+        },
+        source,
+        transport.clone(),
+    )
+    .unwrap();
+    client.refresh_catalog().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    client
+        .put(b"object".to_vec(), b"metadata".to_vec())
+        .await
+        .unwrap();
+    let requests = transport.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].0, "owner-2");
+    assert_eq!(requests[0].1.routing.owner_epoch, 4);
+}
+
+#[tokio::test]
 async fn cold_client_needs_group_zero_but_warm_client_routes_from_cache() {
     let source = Arc::new(ScriptedCatalog {
         generations: Mutex::new(vec![catalog(2, 2, 4)]),

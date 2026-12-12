@@ -58,7 +58,7 @@ async fn fixed_resource_deadline_survives_retries_restart_and_deletion_grace() {
 }
 
 #[tokio::test]
-async fn heads_pins_children_and_legacy_resources_need_no_mutations_when_expiry_scans() {
+async fn expiry_preserves_heads_pins_and_children_and_rejects_incomplete_reads() {
     let f = TestExpiryFixture::new().await;
     let pinned = f.candidate(None, 2).await;
     f.authority.retain_snapshot(&f.identity, pinned).await.unwrap();
@@ -83,9 +83,13 @@ async fn heads_pins_children_and_legacy_resources_need_no_mutations_when_expiry_
         writes,
         "protected resources cannot churn the shared head"
     );
-    for snapshot in [f.root, pinned, parent, child, legacy] {
+    for snapshot in [f.root, pinned, parent, child] {
         assert!(f.authority.get_snapshot(&f.identity, snapshot).await.is_ok());
     }
+    assert!(matches!(
+        f.authority.get_snapshot(&f.identity, legacy).await,
+        Err(AuthorityError::Corrupt)
+    ));
     f.authority.release_snapshot(&f.identity, pinned).await.unwrap();
     f.expire().await.unwrap();
     assert!(f.authority.get_snapshot(&f.identity, pinned).await.is_err());

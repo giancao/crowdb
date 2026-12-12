@@ -10,17 +10,17 @@ const disk: RemovedDisk = { disk_id: 'one', disk_group_id: 7, operation_id: 'sou
 const inventory: DiskInventory = { observed_at_ms: 1, filesystems: [], disks: [{ path: disk.container_path, backend: 'file',
   backing_identity: disk.backing_identity, capacity_bytes: 64 * 4096, allocated_bytes: 64 * 4096,
   supplied: false, error: null, backing_filesystem: null }] };
-it('requires the original observed type identity and capacity before Rejoin', () => {
+it('requires the original observed type identity and capacity before Re-add', () => {
   const props = { disk, ready: true, readonly: false, onInspect: vi.fn(), onRejoin: vi.fn() };
   const { rerender } = render(<RemovedDiskRow {...props} />);
-  expect(screen.getByRole('button', { name: 'Rejoin disk' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: 'Re-add disk' })).toBeDisabled();
   for (const replacement of [{ ...inventory.disks[0], backing_identity: 'file:other' },
     { ...inventory.disks[0], capacity_bytes: 4096 }, { ...inventory.disks[0], backend: 'block-device' as const }]) {
     rerender(<RemovedDiskRow {...props} inventory={{ ...inventory, disks: [replacement] }} />);
-    expect(screen.getByRole('button', { name: 'Rejoin disk' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Re-add disk' })).toBeDisabled();
   }
   rerender(<RemovedDiskRow {...props} inventory={inventory} />);
-  expect(screen.getByRole('button', { name: 'Rejoin disk' })).toBeEnabled();
+  expect(screen.getByRole('button', { name: 'Re-add disk' })).toBeEnabled();
   rerender(<RemovedDiskRow {...props} inventory={inventory} readonly />);
-  expect(screen.getByRole('button', { name: 'Rejoin disk' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: 'Re-add disk' })).toBeDisabled();
 });

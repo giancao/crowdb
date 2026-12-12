@@ -312,7 +312,7 @@ async fn unknown_owner_retirement_does_not_advance_to_index_cleanup() {
 }
 
 #[tokio::test]
-async fn removing_the_binding_deadline_does_not_remove_the_snapshot_deadline() {
+async fn expiry_rejects_a_missing_binding_deadline_before_reclamation() {
     let f = TestExpiryFixture::new().await;
     let snapshot = staged(&f, 2).await;
     let cb_key = key(&f.identity, snapshot);
@@ -331,21 +331,15 @@ async fn removing_the_binding_deadline_does_not_remove_the_snapshot_deadline() {
         CasOutcome::Applied(_)
     ));
     f.clock.store(EXPIRES + 86400, Ordering::Relaxed);
-    f.expire().await.unwrap();
+    let writes = f.store.writes();
+    assert!(matches!(f.expire().await, Err(AuthorityError::Corrupt)));
+    assert_eq!(f.store.writes(), writes);
+    assert!(matches!(
+        f.authority.snapshot_reclaim_after(&f.identity, snapshot).await,
+        Err(AuthorityError::SnapshotProtected)
+    ));
     assert_eq!(
-        f.authority
-            .snapshot_reclaim_after(&f.identity, snapshot)
-            .await
-            .unwrap(),
-        EXPIRES + 86400 + 1200
-    );
-    assert_eq!(
-        f.authority
-            .publication_status(&f.identity, OperationId::from_bytes(snapshot.as_bytes()).unwrap())
-            .await
-            .unwrap()
-            .publication
-            .state,
-        PublicationState::Aborted
+        f.store.get(&cb_key).await.unwrap().unwrap().bytes,
+        serde_json::to_vec(&binding).unwrap()
     );
 }

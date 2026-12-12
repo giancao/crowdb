@@ -33,10 +33,7 @@ pub use node::{
     NodeManagementError, NodeRuntimeConfig, NODE_SERVICE_TYPE,
 };
 #[cfg(feature = "test-util")]
-pub use node::{
-    member_recovery_destinations_for_tests, recovery_authority_work_for_tests,
-    unique_member_endpoints_for_tests,
-};
+pub use node::{member_recovery_destinations_for_tests, recovery_authority_work_for_tests};
 pub use probe::{ProbeError, ProbeExecutor};
 pub use process::{ProcessError, ProcessManager};
 pub use profile::{

@@ -13,8 +13,7 @@ use crowdb_access_iceberg::catalog::{
 use crowdb_access_iceberg::key::{IcebergKey, NamespaceId, OperationId};
 use crowdb_access_iceberg::namespace::{
     authority_key, ChildScan, NamespaceCreateRequest, NamespaceCreator, NamespaceDropRequest,
-    NamespaceDropper, NamespaceIdentifier, NamespaceJournal, NamespaceProperties, NamespaceRepository,
-    NamespaceStore,
+    NamespaceDropper, NamespaceIdentifier, NamespaceProperties, NamespaceRepository, NamespaceStore,
 };
 use crowdb_access_iceberg::operation::RequestIdentity;
 use crowdb_access_iceberg::record::StorageRecord;
@@ -51,11 +50,6 @@ pub async fn prepare(store: Arc<RoutedCatalogStore>, context: CatalogContext) ->
         .is_err());
     assert!(!fault.armed.load(Ordering::SeqCst), "terminal fault must fire");
     assert_eq!(fault.calls_after_fault.load(Ordering::SeqCst), 0);
-    assert!(NamespaceJournal::new(store.clone())
-        .load(context, request.identity.operation)
-        .await
-        .unwrap()
-        .is_none());
     assert_retired(store.as_ref(), context, namespace).await;
     assert!(!NamespaceRepository::new(store)
         .exists(context, &request.identifier)

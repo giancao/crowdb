@@ -7,7 +7,7 @@ use super::content::{MAX_CHUNK_DIRECTORY_BYTES, MAX_CHUNK_TREE_HEIGHT};
 use super::{ChunkRoot, TableLocation};
 
 pub const MAX_DIRECTORY_ENTRIES: usize = 256;
-const HEADER_BYTES: usize = 56;
+const HEADER_BYTES: usize = 72;
 const ENTRY_BYTES: usize = 93;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -72,15 +72,9 @@ impl ChunkDirectory {
     pub(crate) fn encode_frontier(&self) -> Result<Vec<u8>, ValidationError> {
         self.frontier_length()?;
         let mut bytes = Vec::with_capacity(HEADER_BYTES + ENTRY_BYTES * self.entries.len());
-        bytes.extend_from_slice(if self.owner.table.storage_namespace.is_some() {
-            b"ICEN\x02"
-        } else {
-            b"ICEN\x01"
-        });
+        bytes.extend_from_slice(b"ICEN\x02");
         bytes.extend_from_slice(self.owner.table.catalog.as_bytes());
-        if let Some(namespace) = self.owner.table.storage_namespace {
-            bytes.extend_from_slice(namespace.as_bytes());
-        }
+        bytes.extend_from_slice(self.owner.table.storage_namespace.as_bytes());
         bytes.extend_from_slice(self.owner.table.table.as_bytes());
         bytes.extend_from_slice(self.owner.file.as_bytes());
         bytes.push(self.height);
@@ -130,15 +124,11 @@ impl ChunkDirectory {
         }
         let mut cursor = Cursor(bytes);
         let version = cursor.take::<5>()?;
-        if version != *b"ICEN\x01" && version != *b"ICEN\x02" {
+        if version != *b"ICEN\x02" {
             return Err(ValidationError::Record);
         }
         let catalog = CatalogId::from_bytes(&cursor.take::<16>()?)?;
-        let storage_namespace = if version == *b"ICEN\x02" {
-            Some(NamespaceId::from_bytes(&cursor.take::<16>()?)?)
-        } else {
-            None
-        };
+        let storage_namespace = NamespaceId::from_bytes(&cursor.take::<16>()?)?;
         let actual_owner = FileIdentity {
             table: TableLocation {
                 storage_namespace,

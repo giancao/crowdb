@@ -167,7 +167,7 @@ class StorageTest(unittest.TestCase):
             self.assertEqual(len(json.loads((root / "container-storage.json").read_text())["disks"]), 1)
             self.assertEqual([path.name for path in root.iterdir()], ["container-storage.json"])
 
-    def test_legacy_mapping_adds_lineage_only_for_unchanged_original(self):
+    def test_retained_mapping_requires_explicit_resource_identity(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "disk.img"
@@ -177,10 +177,10 @@ class StorageTest(unittest.TestCase):
                       for disk in disks]
             record_inputs(root, legacy)
             before = (root / "container-storage.json").read_bytes()
-            validate_retained_inputs(root, disks)
+            with self.assertRaisesRegex(ValueError, "no verified backing identity"):
+                validate_retained_inputs(root, disks)
             self.assertEqual((root / "container-storage.json").read_bytes(), before)
-            with self.assertRaisesRegex(ValueError, "missing or changed"):
-                validate_retained_inputs(root, [dict(disks[0], backing_identity="file:1:2")])
+            self.assertEqual(source.read_bytes(), b"retained")
 
     def test_file_and_loop_alias_are_rejected_before_launch(self):
         with tempfile.TemporaryDirectory() as directory:

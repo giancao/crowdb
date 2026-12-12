@@ -6,7 +6,7 @@ import { storageLifecycleMenu } from './storage';
 import type { MenuTarget } from '../topology/TopologyCanvas';
 
 it('routes disks to the node storage workspace while retaining diagnostic actions', () => {
-  const items = ['ddb-scan', 'disk-change-status', 'del-disk'].map(id => ({ id, label: id, onSelect: vi.fn() }));
+  const items = ['ddb-scan', 'dg-status'].map(id => ({ id, label: id, onSelect: vi.fn() }));
   const target = { type: 'Disk', id: 'disk', parentIds: { node_id: 7 } } as MenuTarget;
   const open = vi.fn();
   expect(storageLifecycleMenu(items, { type: 'Node', id: '7' } as MenuTarget, open)).toBe(items);

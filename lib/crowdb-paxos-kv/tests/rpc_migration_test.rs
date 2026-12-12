@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! R32 integration tests: exercise the KV consensus hot path over
+//! Integration tests: exercise the KV consensus hot path over
 //! crowdb-rpc (flatbuffer transport) instead of the legacy transport.
 
 mod common;
@@ -54,11 +54,14 @@ async fn start_crowdb_rpc_cluster_at(address: IpAddr) -> CrowdbRpcCluster {
     // the kernel picked could be taken in between, by another process or as
     // the local port of one of this process's own connections; a reserved one
     // cannot.
-    let leader_store = Arc::new(PxKvStore::new(leader_id, SocketAddr::new(address, unique_port())));
-    let follower_store = Arc::new(PxKvStore::new(
-        follower_id,
-        SocketAddr::new(address, unique_port()),
-    ));
+    let cluster_id = "route-target-cluster".to_string();
+    let store = |id| {
+        let mut store = PxKvStore::new(id, SocketAddr::new(address, unique_port()));
+        store.cluster_id = Some(cluster_id.clone());
+        Arc::new(store)
+    };
+    let leader_store = store(leader_id);
+    let follower_store = store(follower_id);
 
     leader_store.start().await.expect("leader start");
     follower_store.start().await.expect("follower start");
@@ -487,6 +490,28 @@ async fn recovered_routes_preserve_membership_and_reject_reused_peer_addresses()
         .is_err(),
         "a live endpoint hosting another replica must not contribute a promise"
     );
+    let mut foreign = PxKvStore::new(2, SocketAddr::new(Ipv4Addr::LOCALHOST.into(), unique_port()));
+    foreign.cluster_id = Some("foreign-cluster".into());
+    let foreign = Arc::new(foreign);
+    foreign.add_group_without_election(PxGroup::new(
+        1,
+        PxLocalReplica::new(2, PxLocalReplicaRole::Follower),
+    ));
+    foreign.start().await.unwrap();
+    group.set_recovery_routes(&std::collections::BTreeMap::from([(
+        2,
+        foreign.listen_addr().unwrap(),
+    )]));
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            remote.send_prepare(94, PxBallot::new(5, 1), 0, 1, 0)
+        )
+        .await
+        .is_err(),
+        "another cluster cannot promise even with the same group and replica ids"
+    );
+    foreign.stop();
     group.set_recovery_routes(&std::collections::BTreeMap::new());
     assert!(
         remote
@@ -556,8 +581,11 @@ async fn verify_peer_connection_reuse(cluster: CrowdbRpcCluster) {
     let rpc = RpcClient::new();
     rpc.attach(&unrelated);
     let mut builder = flatbuffers::FlatBufferBuilder::new();
-    let cluster_id = std::env::var("CROWDB_PAXOS_KV_CLUSTER_ID").ok();
-    let target_cluster_id = cluster_id.as_deref().map(|id| builder.create_string(id));
+    let target_cluster_id = cluster
+        .leader
+        .cluster_id
+        .as_deref()
+        .map(|id| builder.create_string(id));
     let registration = FBPeerConnectionRegistration::create(
         &mut builder,
         &FBPeerConnectionRegistrationArgs {
@@ -653,7 +681,9 @@ async fn verify_peer_reconnect(
     let follower_address = cluster.follower.listen_addr().unwrap();
     cluster.follower.stop();
     cluster.follower.join().await;
-    let restarted = Arc::new(PxKvStore::new(2, follower_address));
+    let mut restarted = PxKvStore::new(2, follower_address);
+    restarted.cluster_id.clone_from(&cluster.follower.cluster_id);
+    let restarted = Arc::new(restarted);
     let mut restarted_group = PxGroup::new(1, PxLocalReplica::new(2, PxLocalReplicaRole::Follower));
     restarted_group.set_remote_replicas(vec![PxRemoteReplica::new(1, endpoint.to_string())]);
     restarted.add_group_without_election(restarted_group);

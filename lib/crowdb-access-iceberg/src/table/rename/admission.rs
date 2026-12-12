@@ -30,7 +30,6 @@ impl TableRenames {
                 return Err(CatalogError::Busy);
             }
             if parent.lifecycle != NamespaceLifecycle::Ready
-                || parent.pending_operation.is_some()
                 || parent.identifier != identifier
                 || parent.name_epoch != name_epoch
             {

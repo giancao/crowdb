@@ -310,32 +310,38 @@ impl client::Handler for ClientHandler {
     }
 }
 
-/// Resolve the process-wide `known_hosts` store. The first call computes
-/// the path (`$CROWDB_PAXOS_KV_KNOWN_HOSTS` or `~/.crowdb-paxos-kv/known_hosts`) and
-/// memoizes the resulting `KnownHostsStore` for the rest of the
-/// process. If neither path is resolvable we still hand back an
-/// in-memory store so connections can proceed under TOFU rules within
-/// a single process — but those keys won't survive a restart.
-fn known_hosts_store_for_session() -> Result<Arc<KnownHostsStore>> {
-    use std::sync::OnceLock;
-    static SHARED: OnceLock<Arc<KnownHostsStore>> = OnceLock::new();
-    if let Some(s) = SHARED.get() {
-        return Ok(s.clone());
+static KNOWN_HOSTS_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Set the address-based SSH trust store for this process before its first connection.
+/// Pinned member verification uses the admitted key directly.
+///
+/// # Errors
+/// Rejects an empty path or a change after the process has selected its store.
+pub fn configure_known_hosts(path: PathBuf) -> Result<()> {
+    if path.as_os_str().is_empty() {
+        return Err(Error::Config("SSH known_hosts path is empty".into()));
     }
-    let path = KnownHostsStore::default_path().unwrap_or_else(|| {
-        // No HOME or override: keep the fallback inside the workspace runtime
-        // namespace so cleanup and inspection remain deterministic.
-        warn!("ssh: cannot resolve $HOME or $CROWDB_PAXOS_KV_KNOWN_HOSTS; using in-memory known_hosts (keys will not persist)");
-        crowdb_protocol::port::namespace::runtime_root()
-            .join("persistent")
-            .join("ssh")
-            .join(format!("known-hosts-{}", std::process::id()))
+    if let Err(requested) = KNOWN_HOSTS_PATH.set(path) {
+        if KNOWN_HOSTS_PATH.get() != Some(&requested) {
+            return Err(Error::Config("SSH known_hosts path already selected".into()));
+        }
+    }
+    Ok(())
+}
+
+fn known_hosts_store_for_session() -> Result<Arc<KnownHostsStore>> {
+    static SHARED: std::sync::OnceLock<Arc<KnownHostsStore>> = std::sync::OnceLock::new();
+    if let Some(store) = SHARED.get() {
+        return Ok(store.clone());
+    }
+    let path = KNOWN_HOSTS_PATH.get_or_init(|| {
+        KnownHostsStore::default_path().unwrap_or_else(|| {
+            crowdb_protocol::port::namespace::runtime_root().join("persistent/ssh/known_hosts")
+        })
     });
-    let store = KnownHostsStore::open(&path)
+    let store = KnownHostsStore::open(path)
         .map_err(|e| Error::Config(format!("open known_hosts {}: {e}", path.display())))?;
-    let arc = Arc::new(store);
-    let _ = SHARED.set(arc.clone());
-    Ok(arc)
+    Ok(SHARED.get_or_init(|| Arc::new(store)).clone())
 }
 
 /// Default SSH key path used when [`SshCreds::resolve`] would walk

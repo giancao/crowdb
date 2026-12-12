@@ -1,12 +1,11 @@
 use crowdb_protocol::iceberg_fb::{
-    FBPayloadPage, FBPayloadPageArgs, FBPayloadReference, FBPayloadReferenceArgs, FBRetryResult,
-    FBRetryResultArgs,
+    FBPayloadPage, FBPayloadPageArgs, FBPayloadReference, FBPayloadReferenceArgs,
 };
 use flatbuffers::{FlatBufferBuilder, WIPOffset};
 
 use crate::error::ValidationError;
 use crate::key::{CatalogId, OperationId};
-use crate::operation::{PayloadPage, PayloadReference, RetryResult, PAYLOAD_PAGE_BYTES};
+use crate::operation::{PayloadPage, PayloadReference, PAYLOAD_PAGE_BYTES};
 
 pub(super) fn encode_reference<'buffer>(
     builder: &mut FlatBufferBuilder<'buffer>,
@@ -71,29 +70,4 @@ pub(super) fn decode_page(value: FBPayloadPage<'_>) -> Result<PayloadPage, Valid
     };
     page.validate()?;
     Ok(page)
-}
-
-pub(super) fn encode_result<'buffer>(
-    builder: &mut FlatBufferBuilder<'buffer>,
-    result: &RetryResult,
-) -> Result<WIPOffset<FBRetryResult<'buffer>>, ValidationError> {
-    result.validate()?;
-    let binding = super::retry::encode(builder, &result.binding)?;
-    let body = encode_reference(builder, &result.body)?;
-    Ok(FBRetryResult::create(
-        builder,
-        &FBRetryResultArgs {
-            binding: Some(binding),
-            body: Some(body),
-        },
-    ))
-}
-
-pub(super) fn decode_result(value: FBRetryResult<'_>) -> Result<RetryResult, ValidationError> {
-    let result = RetryResult {
-        binding: super::retry::decode(value.binding())?,
-        body: decode_reference(value.body())?,
-    };
-    result.validate()?;
-    Ok(result)
 }

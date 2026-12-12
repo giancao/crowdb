@@ -24,7 +24,7 @@ impl TestRetention {
         let fixture = TestNamespace::new().await;
         let table = TableLocation {
             catalog: fixture.context.catalog,
-            storage_namespace: None,
+            storage_namespace: crowdb_access_iceberg::key::NamespaceId::random(),
             table: TableId::from_bytes(&[11; 16]).unwrap(),
         };
         let files = FileRepository::new(fixture.store.clone());

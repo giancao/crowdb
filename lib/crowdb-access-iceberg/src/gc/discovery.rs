@@ -1,5 +1,5 @@
 use crate::{
-    catalog::{CatalogContext, CatalogError, CatalogStorageLayout, StoreError},
+    catalog::{CatalogContext, CatalogError, StoreError},
     error::ValidationError,
     file::MultipartPhase,
     key::{CatalogScope, IcebergKey, OperationId, StorageKey, TableStorageScope},
@@ -111,31 +111,23 @@ impl GcRepository {
             return Err(CatalogError::Busy);
         }
         let native = task.discovery_scope == task.last_discovery_scope();
+        self.validate_catalog(task.context.catalog).await?;
+        // Slots preceding the multipart lanes have no native data. Keep the
+        // persisted lane numbers so a task can resume its live scan cursor.
+        let first = task.last_discovery_scope() - 2;
+        let scope = task.discovery_scope.max(first);
         let scan = GcScan {
             native,
             catalog: task.context.catalog,
-            scope: if native {
-                None
-            } else {
-                Some(if task.kind == GcTaskKind::MultipartCleanup {
-                    match task.discovery_scope {
-                        0 => CatalogScope::FileLocation,
-                        1 => CatalogScope::MultipartPart,
-                        _ => CatalogScope::MultipartSession,
-                    }
-                } else {
-                    match task.discovery_scope {
-                        0 => CatalogScope::File,
-                        1 => CatalogScope::FileLocation,
-                        2 => CatalogScope::MultipartPart,
-                        _ => CatalogScope::MultipartSession,
-                    }
-                })
+            scope: match task.last_discovery_scope() - scope {
+                2 => Some(CatalogScope::MultipartPart),
+                1 => Some(CatalogScope::MultipartSession),
+                _ => None,
             },
             prefix: if native {
                 task.head
                     .as_ref()
-                    .and_then(|head| head.storage_location().storage_path())
+                    .map(|head| head.storage_location().storage_path())
                     .map_or_else(Vec::new, |table| table.to_string().into_bytes())
             } else {
                 Vec::new()
@@ -145,17 +137,10 @@ impl GcRepository {
             bytes: (crate::record::MAX_RECORD_BYTES + crate::key::MAX_KEY_BYTES)
                 .min(limits.step_bytes as usize),
         };
-        let page = if self.discovery_layout_allows(task, native).await? {
-            self.store.scan_gc(scan.clone()).await?
-        } else {
-            crowdb_chunk_kv_client::MultiScanPage {
-                items: Vec::new(),
-                continuation: None,
-                terminal_failure: None,
-            }
-        };
+        let page = self.store.scan_gc(scan.clone()).await?;
         scan.validate_page(&page)?;
         let mut next = task.progress()?;
+        next.discovery_scope = scope;
         for item in &page.items {
             match self.discover_item(task, item, limits, now_ms).await {
                 Ok(()) => next.scan_after.clone_from(&item.key),
@@ -191,22 +176,6 @@ impl GcRepository {
         Ok(())
     }
 
-    async fn discovery_layout_allows(&self, task: &GcTask, native: bool) -> Result<bool, CatalogError> {
-        let layout = self.catalog_layout(task.context.catalog).await?;
-        if task.head.as_ref().is_some_and(|head| {
-            head.storage_location().storage_namespace.is_some() != (layout == CatalogStorageLayout::Native)
-        }) {
-            return Err(ValidationError::IdentityMismatch.into());
-        }
-        let data_scope = task.discovery_scope == 0
-            || (task.kind != GcTaskKind::MultipartCleanup && task.discovery_scope == 1);
-        Ok(if native {
-            layout == CatalogStorageLayout::Native
-        } else {
-            !data_scope || layout == CatalogStorageLayout::Legacy
-        })
-    }
-
     async fn discovery_candidate(
         &self,
         task: &GcTask,
@@ -216,29 +185,16 @@ impl GcRepository {
         now_ms: u64,
     ) -> Result<Option<GcCandidate>, CatalogError> {
         let mut deleted_ms = None;
-        let (file, part, assembly) = match key {
+        let (file, part) = match key {
             StorageKey::NativeTable(key) if key.scope != TableStorageScope::File => return Ok(None),
-            StorageKey::Legacy(IcebergKey::Catalog {
-                scope: CatalogScope::File,
-                ..
-            }) => {
-                let StorageRecord::File(file) = StorageRecord::decode(key, bytes)? else {
-                    return Err(ValidationError::Record.into());
-                };
-                (*file, None, None)
-            }
-            StorageKey::NativeTable(_)
-            | StorageKey::Legacy(IcebergKey::Catalog {
-                scope: CatalogScope::FileLocation,
-                ..
-            }) => {
+            StorageKey::NativeTable(_) => {
                 let Some((file, deleted)) = self.discovery_file(task, key, bytes).await? else {
                     return Ok(None);
                 };
                 deleted_ms = deleted;
-                (file, None, None)
+                (file, None)
             }
-            StorageKey::Legacy(IcebergKey::Catalog {
+            StorageKey::CatalogOrSystem(IcebergKey::Catalog {
                 scope: CatalogScope::MultipartPart,
                 ..
             }) => {
@@ -248,27 +204,16 @@ impl GcRepository {
                 if !self.part_is_abandoned(task, &part, now_ms).await? {
                     return Ok(None);
                 }
-                (GcCandidate::part_file(&part)?, Some(*part), None)
+                (GcCandidate::part_file(&part)?, Some(*part))
             }
-            StorageKey::Legacy(IcebergKey::Catalog {
+            StorageKey::CatalogOrSystem(IcebergKey::Catalog {
                 scope: CatalogScope::MultipartSession,
                 ..
             }) => {
-                let StorageRecord::MultipartSession(session) = StorageRecord::decode(key, bytes)? else {
-                    return Err(ValidationError::Record.into());
-                };
-                if session
-                    .completion
-                    .as_ref()
-                    .and_then(|completion| completion.progress.writer.as_ref())
-                    .is_none()
-                    || !self.session_is_abandoned(task, &session, now_ms).await?
-                {
-                    return Ok(None);
-                }
-                (GcCandidate::assembly_file(&session)?, None, Some(session))
+                StorageRecord::decode(key, bytes)?;
+                return Ok(None);
             }
-            StorageKey::Legacy(_) => return Err(ValidationError::Record.into()),
+            StorageKey::CatalogOrSystem(_) => return Err(ValidationError::Record.into()),
         };
         if task
             .head
@@ -277,7 +222,7 @@ impl GcRepository {
         {
             return Ok(None);
         }
-        let mut candidate = GcCandidate {
+        let candidate = GcCandidate {
             completed_round: 0,
             task: task.identity,
             generation: task.head.as_ref().map_or(0, |head| head.generation),
@@ -304,10 +249,7 @@ impl GcRepository {
             cursor: TreeReclaimCursor::new(&file)?,
             file,
             part,
-            assembly,
-            next_root: 0,
         };
-        candidate.cursor = candidate.initial_cursor()?;
         Ok(Some(candidate))
     }
 
@@ -325,7 +267,7 @@ impl GcRepository {
                 Ok(Some((*file, None)))
             }
             StorageRecord::DeletedFile(record) => Ok(Some((record.file, Some(record.deleted_ms)))),
-            StorageRecord::File(_) | StorageRecord::FileMapping(_) => Ok(None),
+            StorageRecord::File(_) => Ok(None),
             _ => Err(ValidationError::Record.into()),
         }
     }
@@ -424,13 +366,6 @@ impl GcRepository {
             .checked_add(authority.admission_bounds.request_ms)
             .and_then(|time| time.checked_add(authority.admission_bounds.clock_skew_ms))
             .ok_or(ValidationError::Deadline)?;
-        Ok(terminal
-            && session.context == task.context
-            && session.pending.is_none()
-            && match session.credit {
-                None => true,
-                Some(credit) => credit.released,
-            }
-            && now_ms >= deadline)
+        Ok(terminal && session.context == task.context && now_ms >= deadline)
     }
 }

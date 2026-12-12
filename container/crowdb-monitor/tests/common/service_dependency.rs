@@ -8,7 +8,7 @@ use crowdb_protocol::{
 };
 use std::sync::Arc;
 
-pub async fn publish_online_disk(kv: Arc<PaxosKvClient>) {
+pub async fn publish_online_disk(kv: Arc<PaxosKvClient>, host: &str) {
     let hardware = HardwareClient::from_shared(kv.clone());
     hardware
         .add_rack(
@@ -33,30 +33,34 @@ pub async fn publish_online_disk(kv: Arc<PaxosKvClient>) {
         .unwrap();
     let disk = DiskId { high: 0, low: 7 };
     hardware
-        .add_disk_group(
-            1,
-            2,
-            7,
-            &DiskGroupValue {
-                disk_ids: vec![disk],
-                ..Default::default()
-            },
-        )
+        .add_disk_group(1, 2, 7, &DiskGroupValue::default())
         .await
         .unwrap();
-    hardware
-        .add_disk(
-            1,
-            2,
-            7,
-            &disk,
-            &DiskValue {
-                status: HwStatus::Up as i32,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    crowdb_paxos_kv_client::test_storage::admit_file_disk(
+        &hardware,
+        &crowdb_protocol::key::DiskKey {
+            rack_id: 1,
+            node_id: 2,
+            disk_group_id: 7,
+            disk_id: disk,
+        },
+        DiskValue {
+            status: HwStatus::Up as i32,
+            capacity_units: 64,
+            zone_size_units: 64,
+            unit_size_bytes: 4096,
+            zone_count: 1,
+            device_path: "/fixture/disks/dependency".into(),
+            ..Default::default()
+        },
+        crowdb_protocol::disk_storage::PhysicalBacking {
+            physical_host_id: host.into(),
+            resource_identity: "file:1:7".into(),
+            capacity_bytes: 64 * 4096,
+        },
+    )
+    .await
+    .unwrap();
 }
 
 pub async fn ready_listener() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {

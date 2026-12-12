@@ -38,16 +38,14 @@ impl TestDropReads {
 impl CatalogStore for TestDropReads {
     async fn get(&self, key: &[u8]) -> Result<Option<StoredValue>, StoreError> {
         let index = match StorageKey::decode(key)? {
-            StorageKey::Legacy(IcebergKey::System {
+            StorageKey::CatalogOrSystem(IcebergKey::System {
                 scope: SystemScope::ActiveRoot,
                 ..
             }) => 0,
-            StorageKey::Legacy(IcebergKey::Catalog { scope, .. }) => match scope {
+            StorageKey::CatalogOrSystem(IcebergKey::Catalog { scope, .. }) => match scope {
                 CatalogScope::NamespaceName => 1,
                 CatalogScope::NamespaceAuthority => 2,
                 CatalogScope::TableName => 3,
-                CatalogScope::TableHead => 4,
-                CatalogScope::FileLocation | CatalogScope::File => 5,
                 other => panic!("unexpected foreground GET: {other:?}"),
             },
             StorageKey::NativeTable(key) => match key.scope {
@@ -55,7 +53,7 @@ impl CatalogStore for TestDropReads {
                 TableStorageScope::File => 5,
                 other => panic!("unexpected native GET: {other:?}"),
             },
-            other @ StorageKey::Legacy(_) => panic!("unexpected foreground GET: {other:?}"),
+            other @ StorageKey::CatalogOrSystem(_) => panic!("unexpected foreground GET: {other:?}"),
         };
         self.counts[index].fetch_add(1, Ordering::SeqCst);
         self.inner.get(key).await

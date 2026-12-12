@@ -8,7 +8,7 @@ import type { DiskBackingInfo, FilePreparation } from './types';
 import { filePhaseLabel, pendingFilePreparation } from './types';
 
 export function DiskBackingProperties({ nodeId, groupId, diskId, observationKey }: { nodeId: number; groupId: number; diskId: string; observationKey?: unknown }) {
-  const [record, setRecord] = useState<DiskBackingInfo | null>();
+  const [record, setRecord] = useState<DiskBackingInfo>();
   const [operation, setOperation] = useState<FilePreparation>();
   const [error, setError] = useState('');
   const [revision, setRevision] = useState(0);
@@ -21,7 +21,7 @@ export function DiskBackingProperties({ nodeId, groupId, diskId, observationKey 
         const backing = await diskBacking(nodeId, groupId, diskId, { signal: controller.signal });
         if (controller.signal.aborted) return;
         setRecord(backing); setError('');
-        if (backing?.container_path.endsWith(`/managed-${backing.operation_id}.img`)) {
+        if (backing.container_path.endsWith(`/managed-${backing.operation_id}.img`)) {
           const current = await nodeDiskFile(nodeId, backing.operation_id, { signal: controller.signal });
           if (controller.signal.aborted) return;
           setOperation(current);
@@ -40,16 +40,13 @@ export function DiskBackingProperties({ nodeId, groupId, diskId, observationKey 
     ['KV binding', record.binding ?? 'Unbound'], ['Allocation units', record.capacity_units],
     ['Unit size (bytes)', String(record.unit_size_bytes)], ['Zone units', record.zone_size_units], ['Zone count', String(record.zone_count)],
     ['Authority observed', new Date(record.observed_at_ms).toLocaleString()], ['Operation ID', record.operation_id],
-    ...(record.physical_backing ? [
-      ['Physical host', record.physical_backing.host_id], ['Physical resource', record.physical_backing.resource_identity],
-      ['Physical capacity (bytes)', record.physical_backing.capacity_bytes], ['Usable capacity (bytes)', record.physical_backing.usable_bytes],
-      ['Unusable tail (bytes)', record.physical_backing.tail_bytes],
-    ] : []),
+    ['Physical host', record.physical_backing.host_id], ['Physical resource', record.physical_backing.resource_identity],
+    ['Physical capacity (bytes)', record.physical_backing.capacity_bytes], ['Usable capacity (bytes)', record.physical_backing.usable_bytes],
+    ['Unusable tail (bytes)', record.physical_backing.tail_bytes],
   ] : [];
   return <section aria-label="Disk backing properties" className="tw-space-y-2">
     <Button size="sm" variant="secondary" onClick={() => setRevision(value => value + 1)}>Refresh backing properties</Button>
     {record === undefined && !error && <p role="status" className="tw-text-xs tw-text-muted">Loading backing metadata…</p>}
-    {record === null && <p className="tw-text-xs tw-text-muted">Backing identity and backend are unknown for this legacy disk.</p>}
     {error && <p role="alert" className="tw-text-xs tw-text-failed">{error} · {record ? 'Last-known backing properties retained.' : 'Backing properties unavailable.'}</p>}
     {record && <dl className="tw-border tw-border-border tw-rounded tw-divide-y tw-divide-border">{fields.map(([label, value]) =>
       <div key={label} className="tw-p-2 tw-text-xs tw-space-y-1"><dt className="tw-text-muted">{label}</dt><dd className="tw-font-mono tw-break-all">{value}</dd></div>)}</dl>}

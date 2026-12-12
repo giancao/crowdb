@@ -4,7 +4,7 @@
 use super::fixture::TestKvCluster as KvCluster;
 use crowdb_console_shared::config::{ConsoleConfig, NodeEntry};
 use crowdb_console_shared::error::Error;
-use crowdb_console_shared::ops::{cluster as cluster_ops, hardware, OpContext};
+use crowdb_console_shared::ops::{hardware, OpContext};
 use std::sync::atomic::Ordering;
 
 use super::bootstrap_authority;
@@ -13,9 +13,8 @@ use super::rpc_response_proxy;
 #[tokio::test]
 #[ignore = "requires the owned release KV containers"]
 async fn separate_consoles_confirm_matching_hardware_and_reject_conflicts() {
-    let cluster = KvCluster::start().await;
-    let bootstrap = bootstrap_authority::context(&cluster).await;
-    cluster_ops::init(&bootstrap, &[1]).await.unwrap();
+    let (cluster, bootstrap) = bootstrap_authority::bare();
+    bootstrap_authority::initialize(&bootstrap).await.unwrap();
 
     let first = OpContext::new(
         cluster.group0_leader_endpoint.clone(),
@@ -123,9 +122,8 @@ async fn separate_consoles_confirm_matching_hardware_and_reject_conflicts() {
 #[tokio::test]
 #[ignore = "requires the owned release KV containers"]
 async fn concurrent_node_creates_preserve_both_rack_memberships() {
-    let cluster = KvCluster::start().await;
-    let bootstrap = bootstrap_authority::context(&cluster).await;
-    cluster_ops::init(&bootstrap, &[1]).await.unwrap();
+    let (cluster, bootstrap) = bootstrap_authority::bare();
+    bootstrap_authority::initialize(&bootstrap).await.unwrap();
     let first = OpContext::new(
         cluster.group0_leader_endpoint.clone(),
         cluster.mgmt_endpoints.clone(),
@@ -182,9 +180,8 @@ async fn committed_rack_survives_a_lost_conditional_write_response() {
 #[tokio::test]
 #[ignore = "requires the owned release KV containers"]
 async fn two_consoles_share_disk_groups_and_disks_without_local_topology() {
-    let cluster = KvCluster::start().await;
-    let bootstrap = bootstrap_authority::context(&cluster).await;
-    cluster_ops::init(&bootstrap, &[1]).await.unwrap();
+    let (cluster, bootstrap) = bootstrap_authority::bare();
+    bootstrap_authority::initialize(&bootstrap).await.unwrap();
     let first = OpContext::new(
         cluster.group0_leader_endpoint.clone(),
         cluster.mgmt_endpoints.clone(),
@@ -225,17 +222,26 @@ async fn two_consoles_share_disk_groups_and_disks_without_local_topology() {
         hardware::list_disk_groups_from_group0(&second, 12).await.unwrap()[0].name,
         "hot"
     );
-    let disk = hardware::AddDiskInput {
-        disk_id: "0000000000000000-000000000000000c".into(),
-        disk_type: "Ssd".into(),
-        capacity_bytes: 4096,
-        zone_size_bytes: 4096,
-        unit_size_bytes: 4096,
-        // This fixture owns metadata only, with no physical medium to remove.
-        device_path: String::new(),
+    let key = crowdb_protocol::key::DiskKey {
+        rack_id: 12,
+        node_id: 12,
+        disk_group_id: 5,
+        disk_id: crowdb_protocol::common::DiskId { high: 0, low: 12 },
     };
-    hardware::add_disk_to_group0(&first, 12, 5, &disk).await.unwrap();
-    hardware::add_disk_to_group0(&second, 12, 5, &disk).await.unwrap();
+    let disk = crowdb_protocol::diskdb::rpc::DiskValue {
+        status: crowdb_protocol::common::HwStatus::Up as i32,
+        capacity_units: 64,
+        zone_size_units: 64,
+        zone_count: 1,
+        unit_size_bytes: 4096,
+        ..Default::default()
+    };
+    for ctx in [&first, &second] {
+        let hw = crowdb_paxos_kv_client::HardwareClient::from_shared(ctx.kv_arc().clone());
+        crowdb_paxos_kv_client::test_storage::admit_metadata_disk(&hw, &key, disk.clone())
+            .await
+            .unwrap();
+    }
     assert_eq!(
         hardware::list_disks_from_group0(&second, 12, 5)
             .await
@@ -251,13 +257,6 @@ async fn two_consoles_share_disk_groups_and_disks_without_local_topology() {
         hardware::remove_node_from_group0(&second, 12).await,
         Err(Error::Conflict { .. })
     ));
-    hardware::remove_disk_from_group0(&second, 12, 5, &disk.disk_id)
-        .await
-        .unwrap();
-    hardware::remove_disk_group_from_group0(&first, 12, 5)
-        .await
-        .unwrap();
-    hardware::remove_node_from_group0(&second, 12).await.unwrap();
     assert!(first.config().disk_groups.is_empty());
     assert!(second.config().disks.is_empty());
 }
@@ -265,9 +264,8 @@ async fn two_consoles_share_disk_groups_and_disks_without_local_topology() {
 #[tokio::test]
 #[ignore = "requires the owned release KV containers"]
 async fn committed_disk_group_survives_a_lost_response() {
-    let cluster = KvCluster::start().await;
-    let bootstrap = bootstrap_authority::context(&cluster).await;
-    cluster_ops::init(&bootstrap, &[1]).await.unwrap();
+    let (cluster, bootstrap) = bootstrap_authority::bare();
+    bootstrap_authority::initialize(&bootstrap).await.unwrap();
     let proxy = rpc_response_proxy::TestResponseProxy::start(cluster.group0_leader_endpoint.clone()).await;
     let ctx = OpContext::new(
         proxy.endpoint.clone(),
@@ -308,9 +306,8 @@ async fn committed_disk_group_survives_a_lost_response() {
 #[tokio::test]
 #[ignore = "requires the owned release KV containers"]
 async fn the_ids_of_removed_hardware_are_accepted_again() {
-    let cluster = KvCluster::start().await;
-    let bootstrap = bootstrap_authority::context(&cluster).await;
-    cluster_ops::init(&bootstrap, &[1]).await.unwrap();
+    let (cluster, bootstrap) = bootstrap_authority::bare();
+    bootstrap_authority::initialize(&bootstrap).await.unwrap();
     let ctx = OpContext::new(
         cluster.group0_leader_endpoint.clone(),
         cluster.mgmt_endpoints.clone(),
@@ -326,15 +323,6 @@ async fn the_ids_of_removed_hardware_are_accepted_again() {
         ssh_password: None,
         ssh_credential_ref: None,
     };
-    let disk = hardware::AddDiskInput {
-        disk_id: "0000000000000000-000000000000000d".into(),
-        disk_type: "Ssd".into(),
-        capacity_bytes: 4096,
-        zone_size_bytes: 4096,
-        unit_size_bytes: 4096,
-        // This fixture owns metadata only, with no physical medium to remove.
-        device_path: String::new(),
-    };
     for (rack, host, group) in [("first", "127.0.0.1", "hot"), ("second", "127.0.0.2", "cold")] {
         hardware::add_rack_to_group0(&ctx, 12, rack)
             .await
@@ -345,7 +333,6 @@ async fn the_ids_of_removed_hardware_are_accepted_again() {
         hardware::add_disk_group_to_group0(&ctx, 12, 5, group)
             .await
             .unwrap_or_else(|error| panic!("disk group 5 as {group}: {error}"));
-        hardware::add_disk_to_group0(&ctx, 12, 5, &disk).await.unwrap();
         let groups = hardware::list_disk_groups_from_group0(&ctx, 12).await.unwrap();
         assert_eq!(groups.len(), 1, "{groups:?}");
         assert_eq!(groups[0].name, group);
@@ -355,9 +342,6 @@ async fn the_ids_of_removed_hardware_are_accepted_again() {
             "{racks:?}"
         );
 
-        hardware::remove_disk_from_group0(&ctx, 12, 5, &disk.disk_id)
-            .await
-            .unwrap();
         hardware::remove_disk_group_from_group0(&ctx, 12, 5)
             .await
             .unwrap();

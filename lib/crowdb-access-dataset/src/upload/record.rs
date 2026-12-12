@@ -2,7 +2,7 @@
 // Licensed under the Apache License, Version 2.0.
 
 use super::{
-    decode, OperationId, UploadError, UploadRecord, UploadState, MAX_OWNERS, MAX_PARTS, MAX_RETIRED_OWNERS,
+    OperationId, UploadError, UploadRecord, UploadState, MAX_OWNERS, MAX_PARTS, MAX_RETIRED_OWNERS,
     MAX_UPLOAD_PART_BYTES,
 };
 
@@ -49,18 +49,11 @@ pub(super) fn decode_session(bytes: &[u8]) -> Result<UploadRecord, UploadError> 
     if bytes == crate::authority::dataset_lifecycle::RETIRED_RESOURCE {
         return Err(UploadError::Conflict);
     }
-    let mut record = if bytes.starts_with(MAGIC) || bytes.starts_with(WIDE_MAGIC) {
-        decode_binary(bytes)?
-    } else {
-        let legacy: UploadRecord = decode(bytes)?;
-        // JSON sessions predate streaming and only supported 4 MiB parts.
-        if legacy.part_size > 4 * 1024 * 1024 || !legacy.md5_declared {
-            return Err(UploadError::Integrity);
-        }
-        legacy
-    };
+    if !bytes.starts_with(MAGIC) && !bytes.starts_with(WIDE_MAGIC) {
+        return Err(UploadError::Integrity);
+    }
+    let record = decode_binary(bytes)?;
     validate(&record)?;
-    record.version = record.version.max(4);
     Ok(record)
 }
 
@@ -156,8 +149,7 @@ fn identities(bytes: &[u8]) -> Vec<OperationId> {
 }
 
 fn validate(record: &UploadRecord) -> Result<(), UploadError> {
-    if !matches!(record.version, 2..=5)
-        || (record.version == 2 && !record.retired_owners.is_empty())
+    if !matches!(record.version, 4 | 5)
         || (record.version == 5 && record.retired_owners.len() != MAX_RETIRED_OWNERS)
         || record.retired_owners.len() > MAX_RETIRED_OWNERS
         || record.retired_owners.windows(2).any(|pair| pair[0] >= pair[1])

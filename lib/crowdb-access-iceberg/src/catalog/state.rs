@@ -45,7 +45,6 @@ pub enum CatalogLifecycle {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum CatalogStorageLayout {
-    Legacy = 1,
     Native = 2,
 }
 
@@ -54,7 +53,6 @@ impl CatalogStorageLayout {
     /// Rejects unrecognized persisted layouts without attempting a fallback.
     pub fn from_version(version: u8) -> Result<Self, ValidationError> {
         match version {
-            1 => Ok(Self::Legacy),
             2 => Ok(Self::Native),
             _ => Err(ValidationError::KeyVersion(version)),
         }
@@ -76,9 +74,9 @@ pub struct CatalogAuthority {
 impl CatalogAuthority {
     /// # Errors
     /// Rejects invalid display names; no table format support is enabled initially.
-    pub fn new(catalog: CatalogId, display_name: String) -> Result<Self, ValidationError> {
+    pub fn new_native(catalog: CatalogId, display_name: String) -> Result<Self, ValidationError> {
         let authority = Self {
-            storage_layout: CatalogStorageLayout::Legacy,
+            storage_layout: CatalogStorageLayout::Native,
             catalog,
             display_name,
             name_generation: 1,
@@ -89,16 +87,6 @@ impl CatalogAuthority {
         };
         authority.validate()?;
         Ok(authority)
-    }
-
-    /// Creates an authority for a new catalog without relabeling existing data.
-    /// # Errors
-    /// Rejects invalid display names.
-    pub fn new_native(catalog: CatalogId, display_name: String) -> Result<Self, ValidationError> {
-        Ok(Self {
-            storage_layout: CatalogStorageLayout::Native,
-            ..Self::new(catalog, display_name)?
-        })
     }
 
     /// # Errors
@@ -211,7 +199,7 @@ impl ClearTransition {
     }
 }
 
-fn validate_display_name(name: &str) -> Result<(), ValidationError> {
+pub(crate) fn validate_display_name(name: &str) -> Result<(), ValidationError> {
     if name.is_empty() || name.len() > 1024 || name.contains('\0') {
         return Err(ValidationError::Text);
     }

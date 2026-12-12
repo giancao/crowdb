@@ -7,7 +7,7 @@ import json
 import socket
 import time
 from allocation import create_network, node_data, start_node
-from diskio_config import diskio_arguments
+from diskio_config import diskio_arguments, file_host_id, prepare_file_disk
 from fixture import Cluster, wait
 
 
@@ -65,7 +65,12 @@ class DiskioDiscoveryCluster(DiskioCluster):
 
     def start(self):
         Cluster.start(self)
-        self.client(self.bundle, "seed", "diskio::hardware::seed")
+        if self.backend == "file":
+            for high, low in ((0, 1), (0, 2), (0, 3), (0xAB, 4), (0, 42)):
+                prepare_file_disk(self, 1, 10, high, low, f"disk-{low}.dat", 512 << 20)
+            self.client(self.bundle, "seed", "diskio::hardware::seed_files")
+        else:
+            self.client(self.bundle, "seed", "diskio::hardware::seed")
         data = node_data(self, 1)
         address = str(ipaddress.ip_address(self.addresses[0]) + 1)
         self.addresses.append(self.launch_diskio(1, data, address, latency=self.latency))
@@ -78,12 +83,16 @@ class DiskioDiscoveryCluster(DiskioCluster):
 
     def launch_diskio(self, index, data, address, fault_rate=None, latency=None, running=True):
         fault_rate = self.fault_rate if fault_rate is None else fault_rate
+        disks = () if self.backend == "file" else [(identity, "", [128 << 20] * 4)
+                                                    for identity in ("1", "2", "3", "ab:4")]
         return start_node(self, index, data, diskio_arguments(
-            data, address, dummy_disk=self.backend, fault_error_rate=fault_rate,
+            data, address, disks=disks, dummy_disk=None if self.backend == "file" else self.backend,
+            o_direct=self.backend != "file", fault_error_rate=fault_rate,
             fault_latency=tuple(map(int, latency.split(":"))) if latency else None, log=True,
             group0={"kv_seeds": [self.origins[0]], "instance_id": 999, "rack_id": 1, "node_id": 10,
                     "disk_group_id": 100, "sync_interval_ms": 200, "registration_ttl_ms": 10000,
-                    "auto_discover_disks": True}), address, running=running)
+                    "auto_discover_disks": self.backend == "file"}), address, running=running,
+            environment=(f"CROWDB_PHYSICAL_HOST_ID={file_host_id(10)}",) if self.backend == "file" else ())
     def ready(self):
         if not self.diskio_started:
             return Cluster.ready(self)

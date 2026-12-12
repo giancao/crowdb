@@ -77,9 +77,12 @@ int ScheduledExecutor::run_due_tasks(const std::function<void(int)> &rearm)
         try {
             task.mapped().callback();
         }
-        catch (...) {
+        catch (const std::exception &e) {
             // One receiver must not strand other accepted timers.
-            CRB_LOG_ERROR("scheduled task callback threw an exception");
+            CRB_LOG_ERROR("scheduled task {} callback threw: {}", task.key(), e.what());
+        }
+        catch (...) {
+            CRB_LOG_ERROR("scheduled task {} callback threw an unknown exception", task.key());
         }
     }
     std::scoped_lock lock(mu_);
@@ -110,14 +113,16 @@ void ScheduledExecutor::close()
         tasks_.swap(cancelled);
     }
     for (auto &[id, task] : cancelled) {
-        (void)id;
         if (task.cancelled) {
             try {
                 task.cancelled();
             }
-            catch (...) {
+            catch (const std::exception &e) {
                 // One receiver must not strand the remaining cancellations.
-                CRB_LOG_ERROR("scheduled task cancellation callback threw an exception");
+                CRB_LOG_ERROR("scheduled task {} cancellation callback threw: {}", id, e.what());
+            }
+            catch (...) {
+                CRB_LOG_ERROR("scheduled task {} cancellation callback threw an unknown exception", id);
             }
         }
     }

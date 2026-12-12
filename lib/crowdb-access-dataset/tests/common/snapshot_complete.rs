@@ -32,9 +32,6 @@ pub struct Store {
 }
 
 impl Store {
-    pub fn storage(&self) -> &dyn DatasetStore {
-        &self.inner
-    }
     fn check_read(&self, key: &[u8]) {
         if self.unknown.load(Ordering::Relaxed) {
             self.reads_after_unknown.fetch_add(1, Ordering::Relaxed);
@@ -126,9 +123,6 @@ impl DatasetStore for Store {
     }
 }
 
-pub fn key(prefix: &[u8], identity: &DatasetIdentity, snapshot: SnapshotId) -> Vec<u8> {
-    [prefix, identity.key().unwrap().as_slice(), snapshot.as_bytes()].concat()
-}
 pub fn candidate(operation: OperationId) -> OperationId {
     let mut hash = Sha256::new();
     hash.update(b"crowdb-composition-candidate-v1\0");
@@ -146,23 +140,4 @@ pub async fn fixture() -> (Arc<Store>, Arc<DatasetAuthority>, DatasetIdentity, S
         .await
         .unwrap();
     (store, authority, identity, parent)
-}
-pub async fn finish_cleanup(
-    authority: &DatasetAuthority,
-    identity: &DatasetIdentity,
-    operation: OperationId,
-) {
-    let mut cursor =
-        crowdb_access_dataset::composition::CompositionReclaimCursor::new(identity.clone(), operation);
-    for _ in 0..100 {
-        if authority
-            .cleanup_composition_candidates_step_for_tests(&mut cursor, &ReadCancellation::new())
-            .await
-            .unwrap()
-            .complete
-        {
-            return;
-        }
-    }
-    panic!("candidate cleanup did not finish");
 }

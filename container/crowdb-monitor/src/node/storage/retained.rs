@@ -30,17 +30,12 @@ pub(crate) fn check(
         .iter()
         .find(|disk| disk.path == record.geometry.device_path)
         .ok_or_else(|| io::Error::other("retained medium is missing from discovery"))?;
-    let capacity = record
-        .physical_capacity_bytes()
-        .ok_or_else(|| io::Error::other("retained capacity overflows"))?;
+    let capacity = record.physical_backing.capacity_bytes;
     if observed.error.is_some()
         || observed.backend != Some(record.backend)
         || observed.backing_identity.as_ref() != Some(&record.backing_identity)
         || observed.capacity_bytes != Some(capacity)
-        || record
-            .physical_backing
-            .as_ref()
-            .is_some_and(|backing| observed.resource_identity.as_ref() != Some(&backing.resource_identity))
+        || observed.resource_identity.as_ref() != Some(&record.physical_backing.resource_identity)
     {
         return Err(io::Error::other(format!(
             "retained medium observation conflicts: {}",

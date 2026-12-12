@@ -1,6 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 #include "btree/tree_core_access.h"
+#include "split_overlay_test_support.h"
 
 #include <gtest/gtest.h>
 
@@ -67,21 +68,22 @@ TEST_F(TreeCoreSourceStats, FlushAndGenerationReplacementKeepOldOwnersOutOfCurre
 
 TEST_F(TreeCoreSourceStats, InheritedFrozenSummaryTracksOnlyItsFixedParentPrefix)
 {
-    Crowdbtree child(config);
-    auto      *child_core = TreeCoreAccess::get(child);
+    Crowdbtree                   child(config);
+    auto                        *child_core = TreeCoreAccess::get(child);
+    test_split::TestSplitOverlay overlay;
+    auto                         status = overlay.arm(*tree, child);
+    ASSERT_TRUE(status.ok()) << status.to_string();
     ASSERT_TRUE(tree->put("a", "parent-a").ok());
     ASSERT_TRUE(tree->put("b", "parent-b").ok());
-    auto status = child.install_split_memtable_overlay(*tree, 2);
+    status = overlay.install(0, 2);
     ASSERT_TRUE(status.ok()) << status.to_string();
     expect_current(*child_core);
     EXPECT_EQ(child_core->source_stats().records, 2U);
     ASSERT_TRUE(child.put("a", "child-a").ok());
     ASSERT_TRUE(tree->put("c", "parent-c").ok());
     EXPECT_EQ(child_core->source_stats().records, 3U);
-    uint64_t generation = 0;
-    uint64_t frontier   = 0;
-    ASSERT_TRUE(tree->begin_split_memtable_view(&generation, &frontier).ok());
-    status = tree->publish_split_memtable_view(generation, 2, child, KeyRange::unbounded());
+    const auto generation = overlay.installed.generation;
+    status                = test_split::publish_installed_split(*tree, generation, 2, child, KeyRange::unbounded());
     ASSERT_TRUE(status.ok()) << status.to_string();
     expect_current(*child_core);
     EXPECT_EQ(child_core->source_stats().records, 1U);

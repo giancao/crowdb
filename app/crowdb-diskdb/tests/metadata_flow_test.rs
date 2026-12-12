@@ -106,7 +106,7 @@ async fn seed_hardware(hw: &HardwareClient) {
         DG_ID,
         &DiskGroupValue {
             status: HwStatus::Up as i32,
-            disk_ids: disk_ids.clone(),
+            disk_ids: Vec::new(),
             name: String::new(),
         },
     )
@@ -115,12 +115,15 @@ async fn seed_hardware(hw: &HardwareClient) {
 
     // Disks
     for did in &disk_ids {
-        hw.add_disk(
-            RACK_ID,
-            NODE_ID,
-            DG_ID,
-            did,
-            &DiskValue {
+        crowdb_paxos_kv_client::test_storage::admit_metadata_disk(
+            hw,
+            &crowdb_protocol::key::DiskKey {
+                rack_id: RACK_ID,
+                node_id: NODE_ID,
+                disk_group_id: DG_ID,
+                disk_id: *did,
+            },
+            DiskValue {
                 disk_type: DiskType::BlockSsd as i32,
                 capacity_units: CAPACITY_UNITS,
                 zone_size_units: ZONE_SIZE_UNITS,
@@ -191,7 +194,7 @@ async fn diskdb_allocate_free() {
     assert_eq!(outcome.groups_added, 1, "expected 1 disk-group added");
     assert_eq!(outcome.disks_added, 3, "expected 3 disks added");
 
-    // 5. Wait for background zone load to complete (R81: disks start
+    // 5. Wait for background zone load to complete (disks start
     //    in Init state, zones load in background).
     wait_for_disks_ready(&container, DG_ID, 3, ZONE_COUNT).await;
 
@@ -416,7 +419,7 @@ async fn diskdb_blind_free_validation_at_compaction() {
     assert_eq!(outcome.groups_added, 1);
     assert_eq!(outcome.disks_added, 3);
 
-    // Wait for background zone load (R81).
+    // Wait for background zone load.
     wait_for_disks_ready(&container, DG_ID, 3, ZONE_COUNT).await;
 
     let dg = container
@@ -543,7 +546,7 @@ async fn diskdb_allocate_all_free_all() {
     assert_eq!(outcome.groups_added, 1);
     assert_eq!(outcome.disks_added, 3);
 
-    // Wait for background zone load (R81).
+    // Wait for background zone load.
     wait_for_disks_ready(&container, DG_ID, 3, ZONE_COUNT).await;
 
     let dg = container
@@ -788,7 +791,7 @@ async fn diskdb_compact_zone_rpc() {
     assert_eq!(outcome.groups_added, 1);
     assert_eq!(outcome.disks_added, 3);
 
-    // Wait for background zone load (R81).
+    // Wait for background zone load.
     wait_for_disks_ready(&container, DG_ID, 3, ZONE_COUNT).await;
 
     let dg = container.get_disk_group(DG_ID).expect("disk-group exists");
@@ -1011,9 +1014,20 @@ async fn diskdb_suspect_rediscovery() {
 
     // 2. Remove the disk from group 0 (simulates absence — the sync
     //    scan no longer returns it).
-    hw.remove_disk(RACK_ID, NODE_ID, DG_ID, &target_disk_id)
+    let key = crowdb_protocol::key::DiskKey {
+        rack_id: RACK_ID,
+        node_id: NODE_ID,
+        disk_group_id: DG_ID,
+        disk_id: target_disk_id,
+    };
+    let path = crowdb_protocol::TextKey::to_path(&key);
+    let before = hw
+        .get_disk(RACK_ID, NODE_ID, DG_ID, &target_disk_id)
         .await
-        .expect("remove disk");
+        .unwrap()
+        .unwrap();
+    // Remove just the observed row to model a missing scan result, then restore its exact bytes.
+    hw.kv().delete(0, 0, path.as_bytes(), None).await.unwrap();
 
     // 3. Tick → Up → Suspect (first absence, anti-flapping buffer).
     let outcome = keepalive.tick().await;
@@ -1045,23 +1059,10 @@ async fn diskdb_suspect_rediscovery() {
 
     // 5. Re-add the disk to group 0 with Up status (simulates
     //    rediscovery — the disk comes back).
-    hw.add_disk(
-        RACK_ID,
-        NODE_ID,
-        DG_ID,
-        &target_disk_id,
-        &DiskValue {
-            disk_type: DiskType::BlockSsd as i32,
-            capacity_units: CAPACITY_UNITS,
-            zone_size_units: ZONE_SIZE_UNITS,
-            unit_size_bytes: UNIT_SIZE_BYTES,
-            zone_count: ZONE_COUNT,
-            status: HwStatus::Up as i32,
-            device_path: String::new(),
-        },
-    )
-    .await
-    .expect("re-add disk");
+    hw.kv()
+        .put_cas(0, 0, path.as_bytes(), &serde_json::to_vec(&before).unwrap(), 0)
+        .await
+        .unwrap();
 
     // 6. Tick → Suspect → Up (rediscovery via recover_disk_to_up).
     let outcome = keepalive.tick().await;

@@ -60,7 +60,7 @@ impl NamespaceDropper {
         authority: NamespaceAuthority,
         budget: &mut usize,
     ) -> Result<Option<NamespaceAuthority>, CatalogError> {
-        if authority.lifecycle != NamespaceLifecycle::Dropping || authority.pending_operation.is_some() {
+        if authority.lifecycle != NamespaceLifecycle::Dropping {
             return Err(ValidationError::Record.into());
         }
         let key = name_key(context.catalog, authority.parent, authority.identifier.name())?;
@@ -84,7 +84,7 @@ impl NamespaceDropper {
         authority: NamespaceAuthority,
         authority_bytes: Vec<u8>,
     ) -> Result<(), CatalogError> {
-        if authority.lifecycle != NamespaceLifecycle::Dropping || authority.pending_operation.is_some() {
+        if authority.lifecycle != NamespaceLifecycle::Dropping {
             return Err(ValidationError::Record.into());
         }
         let binding = DropBinding::new(
@@ -114,20 +114,12 @@ impl NamespaceDropper {
                 self.finish_resource_drop(context, &binding).await?;
                 return Ok(None);
             };
-            if authority.lifecycle == NamespaceLifecycle::Tombstone {
-                self.creator.repository.check_context(context).await?;
-                self.finish_resource_drop(context, &binding).await?;
-                return Ok(None);
-            }
             if fenced && authority.lifecycle == NamespaceLifecycle::Ready {
                 let restored = authority.clone();
                 self.creator.repository.check_context(context).await?;
                 return Ok(Some(restored));
             }
-            if authority.creating_child.is_some()
-                || authority.rename.is_some()
-                || authority.pending_operation.is_some()
-            {
+            if authority.creating_child.is_some() || authority.rename.is_some() {
                 let authority = authority.clone();
                 self.settle_drop_occupancy(context, &mut binding, authority, budget)
                     .await?;
@@ -175,12 +167,6 @@ impl NamespaceDropper {
                 self.creator.names.clone(),
             )
             .recover(context, rename)
-            .await?;
-        } else if let Some(owner) = authority.pending_operation {
-            Box::pin(
-                self.creator
-                    .help_marker(context, authority.namespace, owner, budget),
-            )
             .await?;
         }
         let value = self

@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 pub fn owner() -> FileIdentity {
     FileIdentity {
         table: TableLocation {
-            storage_namespace: None,
+            storage_namespace: crowdb_access_iceberg::key::NamespaceId::random(),
             catalog: CatalogId::random(),
             table: TableId::random(),
         },

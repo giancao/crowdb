@@ -103,7 +103,7 @@ async fn reserved_names_are_hidden_but_corruption_is_not_silently_filtered() {
     let fixture = TestNamespace::new().await;
     let authority = fixture.authority(None, &["reserved"]);
     let mut mapping = fixture.publish(&authority).await;
-    mapping.state = NamespaceMappingState::Reserved;
+    mapping.state = NamespaceMappingState::ReservedResource;
     let key = name_key(mapping.catalog, mapping.parent, &mapping.name).unwrap();
     fixture
         .put(key.clone(), StorageRecord::NamespaceMapping(mapping))

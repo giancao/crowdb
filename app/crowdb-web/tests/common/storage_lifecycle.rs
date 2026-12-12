@@ -37,7 +37,6 @@ impl TestStorageApi {
         )));
         kv.seed_leader(0, 0, cluster.group0_leader_endpoint.clone());
         let hardware = HardwareClient::from_shared(kv.clone());
-        let disk = seed_hardware(&hardware).await;
         let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("storage-lifecycle-api");
         let config = configuration(&cluster.mgmt_endpoints[0]);
         let prepared = PreparedBootstrap::open(&root.path().join("prepared.json"), &config, &[2]).unwrap();
@@ -79,6 +78,7 @@ impl TestStorageApi {
         )
         .await
         .unwrap();
+        let disk = seed_hardware(&hardware).await;
         std::fs::write(
             root.path().join("node-binding.json"),
             serde_json::to_vec(&NodeBinding {
@@ -180,9 +180,13 @@ async fn seed_hardware(hw: &HardwareClient) -> DiskKey {
         high: u64::MAX,
         low: u64::MAX,
     };
-    hw.admit_disk_storage(&DiskStorageRecord {
-        version: 1,
-        physical_backing: None,
+    let record = DiskStorageRecord {
+        version: 2,
+        physical_backing: crowdb_protocol::disk_storage::PhysicalBacking {
+            physical_host_id: "host-2".into(),
+            resource_identity: "file:1:2".into(),
+            capacity_bytes: 128 * 4096,
+        },
         operation_id: "operation".into(),
         rack_id: 1,
         node_id: 2,
@@ -202,10 +206,9 @@ async fn seed_hardware(hw: &HardwareClient) -> DiskKey {
             zone_size_units: 128,
             zone_count: 1,
         },
-    })
-    .await
-    .unwrap();
-    hw.set_disk_status(1, 2, 3, &disk_id, HwStatus::Up).await.unwrap();
+    };
+    hw.admit_disk_storage(&record).await.unwrap();
+    hw.activate_disk_storage(&record).await.unwrap();
     DiskKey {
         rack_id: 1,
         node_id: 2,

@@ -5,7 +5,7 @@ use crowdb_chunk_client::ReclaimOutcome;
 use crate::{
     catalog::{CatalogError, CatalogLifecycle, RootState},
     error::ValidationError,
-    file::{file_key, FileBlockStore, FileIoError},
+    file::{FileBlockStore, FileIoError},
     key::{CatalogScope, IcebergKey, SystemScope},
     record::StorageRecord,
 };
@@ -16,7 +16,6 @@ use super::{
 };
 
 mod admission;
-mod assembly;
 mod cleanup;
 mod inactive;
 mod live;

@@ -26,9 +26,6 @@ use crowdb_access_iceberg::{
 use fixture::TestNamespace;
 use retirement::TestPropertyRetirementStore;
 
-#[path = "namespace_property_retirement/legacy.rs"]
-mod legacy;
-
 async fn setup(depth: usize) -> (TestNamespace, NamespaceAuthority) {
     let fixture = TestNamespace::new().await;
     let names = ["root", "branch", "parent"];

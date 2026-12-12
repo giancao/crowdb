@@ -119,30 +119,13 @@ impl NamespaceStore for TestNamespaceReplyStore {
     }
 }
 
-async fn fresh_key(store: &common::TestStore) -> String {
-    for _ in 0..32 {
-        let mut bytes = *OperationId::random().as_bytes();
-        let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()).unwrap();
-        bytes[..6].copy_from_slice(&now.to_be_bytes()[2..]);
-        bytes[6] = (bytes[6] & 15) | 0x70;
-        bytes[8] = (bytes[8] & 63) | 0x80;
-        let operation = OperationId::from_bytes(&bytes).unwrap();
-        if store
-            .get(
-                &ledger_key(SystemScope::RetryBinding, operation)
-                    .unwrap()
-                    .encode()
-                    .unwrap(),
-            )
-            .await
-            .unwrap()
-            .is_some()
-        {
-            continue;
-        }
-        return wire_key(operation);
-    }
-    panic!("no free retry fixture slot");
+fn fresh_key() -> String {
+    let mut bytes = *OperationId::random().as_bytes();
+    let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()).unwrap();
+    bytes[..6].copy_from_slice(&now.to_be_bytes()[2..]);
+    bytes[6] = (bytes[6] & 15) | 0x70;
+    bytes[8] = (bytes[8] & 63) | 0x80;
+    wire_key(OperationId::from_bytes(&bytes).unwrap())
 }
 
 fn wire_key(operation: OperationId) -> String {
@@ -192,7 +175,7 @@ async fn namespace_writes_use_distinct_credentials_and_current_resources_without
         );
     }
     assert_eq!(store.values.load().len(), before);
-    let key = fresh_key(&store).await;
+    let key = fresh_key();
     let created = send(address, "POST", "/v1/namespaces", "w", Some(&key), body).await;
     assert_eq!(created.0, 200);
     assert_eq!(
@@ -219,7 +202,7 @@ async fn namespace_writes_use_distinct_credentials_and_current_resources_without
         serde_json::from_str::<serde_json::Value>(&namespace_response(address, "different").await.1).unwrap(),
         serde_json::json!({"namespace": ["different"], "properties": {}})
     );
-    let duplicate_key = fresh_key(&store).await;
+    let duplicate_key = fresh_key();
     let duplicate = send(address, "POST", "/v1/namespaces", "w", Some(&duplicate_key), body).await;
     assert_already_exists(&duplicate);
     verify_property_replay(&store, address).await;
@@ -260,7 +243,7 @@ async fn namespace_response(address: std::net::SocketAddr, name: &str) -> (u16, 
 }
 
 async fn verify_property_replay(store: &common::TestStore, address: std::net::SocketAddr) {
-    let update_key = fresh_key(store).await;
+    let update_key = fresh_key();
     let records = store.values.load().len();
     let changes = r#"{"removals":["owner","missing"],"updates":{"value":"kept"}}"#;
     let updated = send(
@@ -318,7 +301,7 @@ async fn verify_drop_replay(
     body: &str,
 ) {
     let original = namespace_id(store, "parent");
-    let drop_key = fresh_key(store).await;
+    let drop_key = fresh_key();
     assert_eq!(
         send(
             address,
@@ -380,8 +363,8 @@ async fn verify_drop_replay(
 
 #[tokio::test]
 async fn failed_requests_without_a_resource_operation_can_retry_after_the_cause_changes() {
-    let (store, address, stop, server) = setup().await;
-    let key = fresh_key(&store).await;
+    let (_store, address, stop, server) = setup().await;
+    let key = fresh_key();
     let body = r#"{"namespace":["missing","child"]}"#;
     let failed = send(address, "POST", "/v1/namespaces", "w", Some(&key), body).await;
     assert_eq!(failed.0, 400);
@@ -404,7 +387,7 @@ async fn failed_requests_without_a_resource_operation_can_retry_after_the_cause_
             .0,
         200
     );
-    let invalid_key = fresh_key(&store).await;
+    let invalid_key = fresh_key();
     let malformed = send(address, "POST", "/v1/namespaces", "w", Some(&invalid_key), "{").await;
     assert_eq!(malformed.0, 400);
     assert_eq!(
@@ -457,7 +440,7 @@ async fn colliding_uuidv7_headers_do_not_create_shared_http_binding_state() {
         bytes[8] = 0x80;
         bytes[14..].copy_from_slice(&sequence.to_be_bytes());
         let operation = OperationId::from_bytes(&bytes).unwrap();
-        let slot = ledger_key(SystemScope::RetryBinding, operation)
+        let slot = ledger_key(SystemScope::ManagementOperation, operation)
             .unwrap()
             .encode()
             .unwrap();
@@ -526,18 +509,10 @@ async fn colliding_uuidv7_headers_do_not_create_shared_http_binding_state() {
         serde_json::from_str::<serde_json::Value>(&namespace_response(address, "second").await.1).unwrap(),
         serde_json::from_str::<serde_json::Value>(&second_response.1).unwrap()
     );
-    let overflow = IcebergKey::System {
-        scope: SystemScope::RetryOverflow,
-        suffix: second.as_bytes().to_vec(),
-    };
-    assert!(!store.values.load().contains_key(&overflow.encode().unwrap()));
-    assert!(store.values.load().keys().all(|key| !matches!(
-        IcebergKey::decode(key),
-        Ok(IcebergKey::System {
-            scope: SystemScope::RetryBinding | SystemScope::RetryOverflow,
-            ..
-        })
-    )));
+    let keys = store.values.load();
+    assert!(keys
+        .keys()
+        .all(|key| !key.starts_with(b"ICE\0\x01\x00\x03") && !key.starts_with(b"ICE\0\x01\x00\x06")));
     stop.send(()).unwrap();
     server.await.unwrap();
 }
@@ -549,7 +524,7 @@ async fn server_errors_leave_recoverable_publication_and_large_final_responses()
         .map(|index| (format!("key{index}"), "v".repeat(8190)))
         .collect();
     for mode in [1, 2, 3] {
-        let key = fresh_key(&store).await;
+        let key = fresh_key();
         let namespace = format!("lost-{mode}");
         let body =
             serde_json::to_string(&serde_json::json!({"namespace": [namespace], "properties": properties}))

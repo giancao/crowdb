@@ -16,7 +16,7 @@ pub(super) async fn join(
     Json(request): Json<JoinGroupRequest>,
 ) -> Result<(StatusCode, Json<JoinGroupResult>), ManagementError> {
     super::system_bootstrap::begin(&state)?
-        .run(join_owned(state, request))
+        .run(Box::pin(join_owned(state, request)))
         .await
 }
 

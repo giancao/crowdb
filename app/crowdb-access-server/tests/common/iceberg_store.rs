@@ -188,13 +188,7 @@ impl CatalogStore for TestStore {
         let value = self.values.load().get(key).cloned();
         if matches!(
             crowdb_access_iceberg::key::StorageKey::decode(key),
-            Ok(crowdb_access_iceberg::key::StorageKey::Legacy(
-                crowdb_access_iceberg::key::IcebergKey::Catalog {
-                    scope: crowdb_access_iceberg::key::CatalogScope::File
-                        | crowdb_access_iceberg::key::CatalogScope::FileLocation,
-                    ..
-                }
-            ) | crowdb_access_iceberg::key::StorageKey::NativeTable(
+            Ok(crowdb_access_iceberg::key::StorageKey::NativeTable(
                 crowdb_access_iceberg::key::TableStorageKey {
                     scope: crowdb_access_iceberg::key::TableStorageScope::File,
                     ..
@@ -221,12 +215,7 @@ impl CatalogStore for TestStore {
         identity.validate().unwrap();
         if matches!(
             crowdb_access_iceberg::key::StorageKey::decode(key),
-            Ok(crowdb_access_iceberg::key::StorageKey::Legacy(
-                crowdb_access_iceberg::key::IcebergKey::Catalog {
-                    scope: crowdb_access_iceberg::key::CatalogScope::TableHead,
-                    ..
-                }
-            ) | crowdb_access_iceberg::key::StorageKey::NativeTable(
+            Ok(crowdb_access_iceberg::key::StorageKey::NativeTable(
                 crowdb_access_iceberg::key::TableStorageKey {
                     scope: crowdb_access_iceberg::key::TableStorageScope::Head,
                     ..
@@ -256,25 +245,10 @@ impl CatalogStore for TestStore {
                 let mode = self.lose_reply_kind.load(Ordering::SeqCst);
                 let lose = mode == 1
                     || match crowdb_access_iceberg::key::StorageKey::decode(key) {
-                        Ok(crowdb_access_iceberg::key::StorageKey::Legacy(
+                        Ok(crowdb_access_iceberg::key::StorageKey::CatalogOrSystem(
                             crowdb_access_iceberg::key::IcebergKey::Catalog { scope, .. },
                         )) => {
-                            (mode == 2
-                                && scope == crowdb_access_iceberg::key::CatalogScope::NamespaceAuthority)
-                                || (mode == 3
-                                    && scope == crowdb_access_iceberg::key::CatalogScope::NamespaceOperation
-                                    && matches!(crowdb_access_iceberg::key::IcebergKey::decode(key).and_then(|key|
-                                        crowdb_access_iceberg::record::StorageRecord::decode(&key, value)),
-                                        Ok(crowdb_access_iceberg::record::StorageRecord::NamespaceOperation(operation))
-                                            if operation.phase == crowdb_access_iceberg::namespace::NamespacePhase::Complete))
-                                || (mode == 5 && scope == crowdb_access_iceberg::key::CatalogScope::TableHead)
-                                || (mode == 4
-                                    && scope
-                                        == crowdb_access_iceberg::key::CatalogScope::TableCommitOperation
-                                    && matches!(crowdb_access_iceberg::key::IcebergKey::decode(key).and_then(|key|
-                                        crowdb_access_iceberg::record::StorageRecord::decode(&key, value)),
-                                        Ok(crowdb_access_iceberg::record::StorageRecord::TableCommitOperation(operation))
-                                            if operation.phase == crowdb_access_iceberg::commit::TableCommitPhase::Rejected))
+                            mode == 2 && scope == crowdb_access_iceberg::key::CatalogScope::NamespaceAuthority
                         }
                         Ok(crowdb_access_iceberg::key::StorageKey::NativeTable(key)) => {
                             mode == 5 && key.scope == crowdb_access_iceberg::key::TableStorageScope::Head

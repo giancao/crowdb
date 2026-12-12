@@ -67,7 +67,7 @@ impl DatasetAuthority {
             .snapshot_candidate(identity, snapshot)
             .await?
             .ok_or(AuthorityError::SnapshotNotFound)?;
-        if candidate.version != 2 && !self.legacy_candidate_ready(identity, &candidate).await? {
+        if candidate.version != 2 {
             return Err(AuthorityError::SnapshotNotFound);
         }
         self.ensure_snapshot_live(identity, snapshot).await?;
@@ -80,9 +80,6 @@ impl DatasetAuthority {
             return Err(AuthorityError::SnapshotHeadConflict {
                 observed: Box::new(observed),
             });
-        }
-        if let Some(current) = &current {
-            self.preserve_legacy_head(identity, current).await?;
         }
         let bytes = encode_head(HeadRecord {
             latest: Some(snapshot),

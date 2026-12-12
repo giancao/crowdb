@@ -7,6 +7,7 @@ use crowdb_chunkdb::allocator::{ChunkAllocator, DiskdbClientPool, StripAllocType
 use crowdb_chunkdb::selector::PlacementConstraints;
 use crowdb_chunkdb::topology::build_snapshot;
 use crowdb_paxos_kv_client::ServiceRegistryClient;
+use crowdb_protocol::TextKey as _;
 use std::sync::Arc;
 
 #[tokio::test]
@@ -17,13 +18,21 @@ async fn changed_disk_geometry_is_rejected_before_allocating_any_fragment() {
     let disks = hardware.list_all_disks().await.unwrap();
     let mut disk = disks[0].clone();
     disk.value.unit_size_bytes *= 2;
+    // Inject corruption below admission to exercise the allocator's independent check.
+    let key = crowdb_protocol::key::DiskKey {
+        rack_id: disk.rack_id,
+        node_id: disk.node_id,
+        disk_group_id: disk.disk_group_id,
+        disk_id: disk.disk_id,
+    };
     hardware
-        .add_disk(
-            disk.rack_id,
-            disk.node_id,
-            disk.disk_group_id,
-            &disk.disk_id,
-            &disk.value,
+        .kv()
+        .put(
+            0,
+            0,
+            key.to_path().as_bytes(),
+            &serde_json::to_vec(&disk.value).unwrap(),
+            None,
         )
         .await
         .unwrap();

@@ -29,19 +29,11 @@ fn tenant() -> TenantId {
 
 fn modern_session() -> MultipartSessionRecord {
     let mut session = super::session();
-    session.legacy_observation = None;
     session.max_parts = 10_000;
     session.max_part_bytes = 5 << 30;
     session.max_object_bytes = 5 << 40;
     session.max_staged_bytes = 10_000 * (5 << 30);
     session
-}
-
-fn strict_v4(session: &MultipartSessionRecord) -> MultipartSessionRecord {
-    let mut bytes = session.encode().unwrap();
-    bytes[4] = 4;
-    MultipartSessionRecord::decode(&bytes, session.bucket_id, &session.object_key, &session.upload_id)
-        .unwrap()
 }
 
 fn selection(part: &MultipartPartRecord) -> [CompletionPart; 1] {
@@ -146,7 +138,6 @@ async fn modern_part_is_three_reads_two_conditional_writes_without_upload_mutati
         .repository
         .put_stream_part(&test.session, &part(), 110)
         .await
-        .unwrap()
         .unwrap();
     assert_eq!(test.delta(before), (3, 2));
     test.assert_no_upload_writes(start);
@@ -161,7 +152,6 @@ async fn modern_part_is_three_reads_two_conditional_writes_without_upload_mutati
     let open = test.repository.load(&test.session).await.unwrap().unwrap();
     assert_eq!(open.revision, 1);
     assert_eq!((open.part_count, open.staged_bytes), (0, 0));
-    assert!(open.pending.is_none());
 }
 
 #[tokio::test]
@@ -171,7 +161,6 @@ async fn fresh_matching_part_keeps_two_read_no_write_replay() {
         .repository
         .put_stream_part(&test.session, &part(), 110)
         .await
-        .unwrap()
         .unwrap();
     let before = test.probe.counts();
     let start = test.probe.operation_log().len();
@@ -182,7 +171,7 @@ async fn fresh_matching_part_keeps_two_read_no_write_replay() {
             .put_stream_part(&test.session, &relocated, 111)
             .await
             .unwrap(),
-        Some(saved)
+        saved
     );
     assert_eq!(test.delta(before), (2, 0));
     assert_eq!(test.probe.operation_log().len() - start, 2);
@@ -200,11 +189,7 @@ async fn distinct_part_numbers_share_no_upload_cas_or_counter() {
         writes.spawn(async move {
             let mut value = part();
             value.number = number;
-            repository
-                .put_stream_part(&session, &value, 110)
-                .await
-                .unwrap()
-                .unwrap()
+            repository.put_stream_part(&session, &value, 110).await.unwrap()
         });
     }
     let mut numbers = Vec::new();

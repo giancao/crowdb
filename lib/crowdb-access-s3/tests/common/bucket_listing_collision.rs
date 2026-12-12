@@ -78,9 +78,8 @@ pub(super) fn session() -> MultipartSessionRecord {
         max_staged_bytes: 1000,
         part_count: 0,
         staged_bytes: 0,
-        pending: None,
+
         selection: None,
-        legacy_observation: None,
     }
 }
 

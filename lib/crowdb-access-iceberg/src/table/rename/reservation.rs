@@ -28,14 +28,7 @@ impl TableRenames {
                         return Err(ValidationError::Record.into());
                     };
                     if existing.state == TableMappingState::Reserved {
-                        Box::pin(crate::commit::TableCreator::help_reservation(
-                            self.store.clone(),
-                            self.names.clone(),
-                            context,
-                            &existing,
-                            &mut 16,
-                        ))
-                        .await?;
+                        Box::pin(self.help_reserved(context, &existing)).await?;
                         return Err(CatalogError::Busy);
                     }
                     let head_key = storage_head_key(existing.storage_location());

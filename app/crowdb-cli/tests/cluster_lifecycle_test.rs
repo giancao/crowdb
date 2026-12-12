@@ -296,7 +296,7 @@ async fn default_single_node_start_seals_identity_and_resumes_without_duplicate_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn legacy_receipts_retain_protocol_ports_on_resume_and_recreation() {
+async fn retired_receipt_versions_reject_resume_before_runtime_changes() {
     for version in [1, 2] {
         let test = TestDocker::new();
         let (port, server) = serve("local", 1, true).await;
@@ -310,44 +310,12 @@ async fn legacy_receipts_retain_protocol_ports_on_resume_and_recreation() {
         legacy["version"] = json!(version);
         let accepted = serde_json::to_vec(&legacy).unwrap();
         fs::write(&path, &accepted).unwrap();
-        let internal = if version == 1 {
-            [9090, 9091, 9092, 9093]
-        } else {
-            [9090, 16000, 17000, 18000]
-        };
-        let ports: serde_json::Map<_, _> = internal
-            .into_iter()
-            .zip(0_u16..)
-            .map(|(internal, offset)| {
-                (
-                    format!("{internal}/tcp"),
-                    json!([{"HostIp":"127.0.0.1","HostPort":(port+offset).to_string()}]),
-                )
-            })
-            .collect();
-        let mut state = test.state();
-        state["container"]["crowdb-local-1"]["HostConfig"]["PortBindings"] = json!(ports);
-        state["container"]["crowdb-local-1"]["Config"]["Env"] = json!([
-            "CROWDB_CLUSTER=local",
-            "CROWDB_INITIAL_VOTERS=1",
-            format!("CROWDB_S3_PUBLIC_URI=http://127.0.0.1:{}", port + 1),
-            format!("CROWDB_ICEBERG_PUBLIC_URI=http://127.0.0.1:{}", port + 2),
-            format!("CROWDB_DATASET_PUBLIC_URI=http://127.0.0.1:{}", port + 3),
-        ]);
-        test.save(&state);
-        test.run(None, &["stop"], 0);
-        test.run(None, &["start", "--wait", "0"], 0);
+        let before = test.state();
+        let refused = test.run(None, &["start", "--wait", "0"], 2);
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("invalid local Docker launch identity"));
         assert_eq!(fs::read(&path).unwrap(), accepted);
-        let mut state = test.state();
-        state["container"] = json!({});
-        test.save(&state);
-        test.run(None, &["start", "--wait", "0"], 0);
-        assert_eq!(fs::read(&path).unwrap(), accepted);
-        assert_eq!(
-            test.state()["container"]["crowdb-local-1"]["HostConfig"]["PortBindings"],
-            json!(ports)
-        );
-        assert_eq!(test.state()["volume"].as_object().unwrap().len(), 1);
+        assert_eq!(test.state()["container"], before["container"]);
+        assert_eq!(test.state()["volume"], before["volume"]);
         server.abort();
     }
 }

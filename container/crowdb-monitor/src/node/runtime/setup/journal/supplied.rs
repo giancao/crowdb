@@ -39,10 +39,7 @@ pub(super) fn validate(state: &AcceptedSetup) -> Result<()> {
             .iter()
             .find(|disk| disk.path == selected.path)
             .ok_or("sealed medium observation missing")?;
-        let physical = record
-            .physical_backing
-            .as_ref()
-            .ok_or("sealed medium physical identity missing")?;
+        let physical = &record.physical_backing;
         if operation.is_nil()
             || operation.to_string() != record.operation_id
             || (record.disk_id.high, record.disk_id.low) != (high, low)

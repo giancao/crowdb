@@ -6,15 +6,32 @@ mod common;
 mod file;
 #[path = "common/multipart_recovery_store.rs"]
 mod scan;
+#[path = "common/multipart_stream.rs"]
+mod stream;
 
 use std::sync::{atomic::Ordering, Arc};
 use std::time::Duration;
 
 use crowdb_access_iceberg::file::{
-    FileIdentity, FileTreeWriter, MultipartLimits, MultipartPart, MultipartPhase, MultipartRecovery,
-    MultipartRepository, MultipartSelection, MultipartSession, SelectedPart,
+    FileIdentity, MultipartLimits, MultipartPart, MultipartPhase, MultipartRecovery, MultipartRepository,
+    MultipartSelection, MultipartSession,
 };
 use crowdb_access_iceberg::key::{FileId, OperationId};
+
+#[tokio::test]
+async fn empty_recovery_page_only_reads_context() {
+    let fixture = file::TestFile::new(common::TestStore::default()).await;
+    let before = fixture.store.values.load_full();
+    let reads = fixture.store.reads.load(Ordering::SeqCst);
+    let writes = fixture.store.writes.load(Ordering::SeqCst);
+    let recovery = MultipartRecovery::new(fixture.store.clone());
+    let report = recovery.recover_page(fixture.context, None, 200).await.unwrap();
+    assert_eq!((report.progressed, report.retained, report.deferred), (0, 0, 0));
+    assert!(report.failures.is_empty());
+    assert_eq!(fixture.store.reads.load(Ordering::SeqCst) - reads, 2);
+    assert_eq!(fixture.store.writes.load(Ordering::SeqCst), writes);
+    assert_eq!(*fixture.store.values.load_full(), *before);
+}
 
 fn session(fixture: &file::TestFile, identity: u8, ttl_ms: u64) -> MultipartSession {
     let record = fixture.record(&format!("{identity}.json"), b"{}");
@@ -38,12 +55,9 @@ fn session(fixture: &file::TestFile, identity: u8, ttl_ms: u64) -> MultipartSess
             ttl_ms,
         },
         phase: MultipartPhase::Open,
-        part_count: 0,
-        staged_bytes: 0,
+
         completion: None,
         published: None,
-        pending: None,
-        credit: None,
     }
 }
 
@@ -60,35 +74,30 @@ async fn background_recovery_never_opens_payload_and_does_not_starve_later_expir
         file: FileId::random(),
         ..first.owner
     };
-    let mut writer = FileTreeWriter::new(blocks.clone(), owner, 8).unwrap();
-    writer.push(b"{}").await.unwrap();
+    let descriptor = stream::stored(blocks.as_ref(), owner, b"{}").await;
     let part = MultipartPart {
         upload: first.upload,
         number: 1,
         revision: 1,
         modified_ms: 101,
         owner,
-        tree: Some(writer.finish().await.unwrap()),
-        stream: None,
+        stream: descriptor,
     };
-    repository.reserve_part(&first, &part, 101).await.unwrap();
+    assert_eq!(
+        repository.put_stream_part(&first, &part, 101).await.unwrap(),
+        Some(part.clone())
+    );
     first = repository
         .load(first.context, first.upload)
         .await
         .unwrap()
         .unwrap();
-    repository.settle_part(&first).await.unwrap();
     first = repository
         .load(first.context, first.upload)
         .await
         .unwrap()
         .unwrap();
-    let selection = MultipartSelection::new(vec![SelectedPart {
-        number: 1,
-        revision: 1,
-        digest: part.selection_digest(),
-    }])
-    .unwrap();
+    let selection = MultipartSelection::with_stream_parts(std::slice::from_ref(&part)).unwrap();
     repository
         .freeze_completion(&first, &selection, 102)
         .await

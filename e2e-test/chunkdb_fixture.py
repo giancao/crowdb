@@ -8,7 +8,7 @@ import socket
 import time
 from allocation import node_data, start_node
 from diskdb_fixture import DiskdbCluster
-from diskio_config import WRITE_REQUEST_AGE_MS, diskio_arguments
+from diskio_config import WRITE_REQUEST_AGE_MS, diskio_arguments, file_host_id, prepare_file_disk
 from fixture import HTTP, wait
 
 
@@ -142,6 +142,13 @@ memory_bytes = {o["repair_memory_bytes"]}
 '''
 
     def start(self):
+        if self.storage_backend == "file":
+            for offset in range(6):
+                index = self.chunkdb_index + len(self.service_instances) + offset
+                for disk in range(1, 4):
+                    disk_id = (1000 + offset) * 10 + disk
+                    prepare_file_disk(self, index, 10 + offset, 0, disk_id,
+                                      f"disk-{disk_id}.dat", self.disk_bytes)
         super().start()
         base = ipaddress.ip_address(self.addresses[0])
         endpoints = []
@@ -153,22 +160,21 @@ memory_bytes = {o["repair_memory_bytes"]}
             rpc_port = self.diskio_port(index) if hasattr(self, "diskio_port") else 7200
             data = node_data(self, index)
             disks = []
-            if self.storage_backend == "file":
-                for disk in range(1, 4):
-                    disk_id = (1000 + offset) * 10 + disk
-                    path = data / f"disk-{disk_id}.dat"
-                    with path.open("wb") as output:
-                        output.truncate(self.disk_bytes)
-                    path.chmod(0o666)
-                    disks.append((f"{disk_id:x}", f"/opt/crowdb/data/{path.name}", self.disk_bytes))
+            file_backed = self.storage_backend == "file"
+            for disk in range(1, 4):
+                disk_id = (1000 + offset) * 10 + disk
+                path = f"/opt/crowdb/data/media/disk-{disk_id}.dat" if file_backed else ""
+                zones = self.disk_bytes if file_backed else [128 << 20] * 4
+                disks.append((f"{disk_id:x}", path, zones))
             self.addresses.append(start_node(self, index, data, diskio_arguments(
-                data, address, port=rpc_port, o_direct=not disks,
-                dummy_disk=None if disks else self.storage_backend, disks=disks,
+                data, address, port=rpc_port, o_direct=not file_backed,
+                dummy_disk=None if file_backed else self.storage_backend, disks=disks,
                 fault_error_rate=self.fault_rate, log=True,
                 group0={"kv_seeds": [self.origins[0]], "instance_id": 8000 + offset, "rack_id": 100 + offset,
                         "node_id": 10 + offset, "disk_group_id": 1000 + offset, "sync_interval_ms": 200,
-                        "registration_ttl_ms": 10000, "auto_discover_disks": True}), address,
-                preserve_network=self.diskio_process_exit))
+                        "registration_ttl_ms": 10000, "auto_discover_disks": file_backed}), address,
+                preserve_network=self.diskio_process_exit,
+                environment=(f"CROWDB_PHYSICAL_HOST_ID={file_host_id(10 + offset)}",) if file_backed else ()))
             endpoints.append({"node": index, "ip": address, "rpc_port": rpc_port,
                 "instance_id": 8000 + offset, "disk_group_id": 1000 + offset,
                 "data": str(data), "backend": self.storage_backend, "fault_rate": self.fault_rate})

@@ -66,17 +66,17 @@ async fn legacy_preparation_rebuilds_final_rows_without_progress_and_reuses_read
 }
 
 #[tokio::test]
-async fn legacy_progress_is_observed_but_never_resumed_or_allowed_to_override_a_ready_root() {
+async fn retired_progress_is_rejected_and_cannot_override_a_ready_root() {
     let (store, authority, identity, snapshot, _) = legacy::fixture(false).await;
     let key = legacy::index_key(&identity, snapshot, b'P');
     let bytes = legacy::old_progress(snapshot, false);
     store.inner.compare_exchange(&key, None, &bytes).await.unwrap();
-    let old = authority
-        .inspection_preparation_status(&identity, snapshot, &ReadCancellation::new())
-        .await
-        .unwrap();
-    assert_eq!(old.state, PreparationState::Preparing);
-    assert_eq!(old.revision, 7);
+    assert!(matches!(
+        authority
+            .inspection_preparation_status(&identity, snapshot, &ReadCancellation::new())
+            .await,
+        Err(InspectionError::Corrupt)
+    ));
     let reads = store.progress_reads.load(Ordering::Relaxed);
     let result = authority
         .prepare_inspection(

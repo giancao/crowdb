@@ -7,7 +7,6 @@ mod common;
 #[allow(dead_code)]
 mod fixture;
 
-use crowdb_access_iceberg::key::{CatalogScope, IcebergKey};
 use fixture::TestTableHttp;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -36,14 +35,14 @@ fn mutations(fixture: &TestTableHttp) -> Vec<(Vec<u8>, Vec<u8>)> {
         .iter()
         .filter(|(key, _)| {
             matches!(
-                IcebergKey::decode(key),
-                Ok(IcebergKey::Catalog {
-                    scope: CatalogScope::TableHead
-                        | CatalogScope::TableCommitOperation
-                        | CatalogScope::File
-                        | CatalogScope::FileLocation,
-                    ..
-                })
+                crowdb_access_iceberg::key::StorageKey::decode(key),
+                Ok(crowdb_access_iceberg::key::StorageKey::NativeTable(
+                    crowdb_access_iceberg::key::TableStorageKey {
+                        scope: crowdb_access_iceberg::key::TableStorageScope::Head
+                            | crowdb_access_iceberg::key::TableStorageScope::File,
+                        ..
+                    }
+                ))
             )
         })
         .map(|(key, value)| (key.clone(), value.bytes.clone()))

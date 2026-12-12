@@ -7,7 +7,7 @@ mod store;
 
 use std::sync::{atomic::Ordering, Arc};
 
-use crowdb_access_iceberg::key::{IcebergKey, TableId};
+use crowdb_access_iceberg::key::{StorageKey, TableId, TableStorageKey};
 use crowdb_access_iceberg::metadata_projection::{MetadataRead, MAX_PROJECTION_BYTES, PROJECTION_PAGE_BYTES};
 use fixture::{TestProjection, TestUnavailableProjectionStore};
 use sha2::{Digest, Sha256};
@@ -16,17 +16,17 @@ const JSON: &[u8] = b"{ \n \"refs\" : {\"main\": { \"snapshot-id\": 123 }}, \"un
 
 #[tokio::test]
 async fn native_projection_pages_are_bound_to_storage_namespace_and_generation() {
-    use crowdb_access_iceberg::key::{NamespaceId, StorageKey, TableStorageScope};
+    use crowdb_access_iceberg::key::{NamespaceId, TableStorageScope};
     let mut fixture = TestProjection::new(JSON).await;
     let mut table = fixture.record.location.table();
-    table.storage_namespace = Some(NamespaceId::random());
+    table.storage_namespace = NamespaceId::random();
     fixture.record.location = table.file("metadata/v7.json").unwrap();
     assert!(fixture.projection.put(&fixture.record, 7, JSON).await);
     for key in fixture.store.values.load().keys() {
         let StorageKey::NativeTable(key) = StorageKey::decode(key).unwrap() else {
             panic!()
         };
-        assert_eq!(key.table, table.storage_path().unwrap());
+        assert_eq!(key.table, table.storage_path());
         assert_eq!(key.scope, TableStorageScope::Projection);
         assert!(key.suffix.starts_with("7/"));
     }
@@ -39,7 +39,7 @@ async fn native_projection_pages_are_bound_to_storage_namespace_and_generation()
         MetadataRead::Selected(_)
     ));
     assert_eq!(fixture.blocks.reads.load(Ordering::SeqCst), 0);
-    table.storage_namespace = Some(NamespaceId::random());
+    table.storage_namespace = NamespaceId::random();
     let mut foreign = fixture.record.clone();
     foreign.location = table.file("metadata/v7.json").unwrap();
     assert!(!matches!(
@@ -65,7 +65,7 @@ async fn selected_children_preserve_bytes_without_reading_canonical_blocks() {
     assert_eq!(values["unknown"], b"[1,  2]");
     assert_eq!(fixture.blocks.reads.load(Ordering::SeqCst), 0);
     for key in fixture.store.values.load().keys() {
-        assert_eq!(IcebergKey::decode(key).unwrap().encode().unwrap(), *key);
+        assert_eq!(StorageKey::decode(key).unwrap().encode().unwrap(), *key);
     }
     fixture.fallback(7, &[], JSON).await;
 }
@@ -113,7 +113,7 @@ async fn root_identity_version_and_bounds_are_checked_even_with_valid_checksum()
         let fixture = TestProjection::new(JSON).await;
         assert!(fixture.projection.put(&fixture.record, 7, JSON).await);
         let mut values = (**fixture.store.values.load()).clone();
-        let (_, root) = values.iter_mut().find(|(key, _)| key.ends_with(&[0; 4])).unwrap();
+        let (_, root) = values.iter_mut().find(|(key, _)| key.ends_with(b"/0/0")).unwrap();
         let mut body: serde_json::Value = serde_json::from_slice(&root.bytes[32..]).unwrap();
         match field {
             "catalog" | "table" | "digest" => {
@@ -210,8 +210,12 @@ async fn wrong_canonical_digest_and_foreign_table_cannot_use_projection() {
     assert!(fixture.projection.put(&fixture.record, 7, JSON).await);
     let mut record = fixture.record.clone();
     record.digest[0] ^= 1;
+    let MetadataRead::Canonical(mut reader) = fixture.projection.select(record, 7, &["refs"]).await.unwrap()
+    else {
+        panic!("unexpected projection for a different digest");
+    };
     assert!(matches!(
-        fixture.projection.select(record, 7, &["refs"]).await,
+        reader.next().await,
         Err(crowdb_access_iceberg::file::FileIoError::Invalid(
             crowdb_access_iceberg::error::ValidationError::Record
         ))
@@ -258,39 +262,13 @@ async fn oversized_stored_pages_and_invalid_key_dimensions_are_rejected() {
         fixture.store.values.store(Arc::new(values));
         fixture.fallback(7, &["refs", "unknown"], JSON).await;
     }
-    let root = original.keys().find(|key| key.ends_with(&[0; 4])).unwrap();
-    let IcebergKey::Catalog {
-        catalog,
-        scope,
-        suffix,
-    } = IcebergKey::decode(root).unwrap()
-    else {
-        panic!("catalog key");
-    };
-    for (index, value) in [(57, 0), (59, 65), (61, 64), (61, 2)] {
-        let mut invalid = suffix.clone();
-        invalid[index] = value;
-        assert!(IcebergKey::Catalog {
-            catalog,
-            scope,
-            suffix: invalid
-        }
-        .encode()
-        .is_err());
+    let root = original.keys().find(|key| key.ends_with(b"/0/0")).unwrap();
+    let mut key = TableStorageKey::decode(root).unwrap();
+    let prefix = key.suffix.split('/').take(2).collect::<Vec<_>>().join("/");
+    for invalid in ["0/0/0", "2/65/0", "2/1/64", "2/0/2", "1/0/1", "02/1/0"] {
+        key.suffix = format!("{prefix}/{invalid}");
+        assert!(key.encode().is_err());
     }
-    for version in [1, 2] {
-        let mut receipt = suffix.clone();
-        receipt[57] = version;
-        receipt[61] = 1;
-        assert_eq!(
-            IcebergKey::Catalog {
-                catalog,
-                scope,
-                suffix: receipt
-            }
-            .encode()
-            .is_ok(),
-            version == 2
-        );
-    }
+    key.suffix = format!("{prefix}/2/0/1");
+    assert_eq!(TableStorageKey::decode(&key.encode().unwrap()).unwrap(), key);
 }

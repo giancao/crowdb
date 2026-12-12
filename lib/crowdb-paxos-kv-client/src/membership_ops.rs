@@ -21,7 +21,7 @@ pub mod resume_system;
 pub mod submission;
 
 pub use change_progress::{no_progress, ChangeProgress, ChangeStep, ProgressLines};
-pub use context::{MembershipContext, NodeDirectory};
+pub use context::{MembershipContext, MembershipTiming, NodeDirectory};
 pub use group_wiring::{create_local, resolve, rollback, wire};
 pub use publication::{complete_initial, group, initial_membership, remove, replica_value, store};
 pub use replica::{

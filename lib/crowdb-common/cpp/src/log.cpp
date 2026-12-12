@@ -181,8 +181,9 @@ void init_logging(const std::string &log_dir, const std::string &level, size_t m
         spdlog::set_default_logger(g_logger);
         g_enabled.store(true, std::memory_order_relaxed);
     }
-    catch (const std::exception &) {
+    catch (const std::exception &e) {
         // A logging failure must never take down the engine.
+        std::fprintf(stderr, "crowdb log: cannot initialize logging: %s\n", e.what());
         g_logger.reset();
         g_tp.reset();
         g_enabled.store(false, std::memory_order_relaxed);

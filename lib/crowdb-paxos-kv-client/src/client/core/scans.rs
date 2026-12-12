@@ -4,10 +4,23 @@
 use super::{now_ms, JournalOp, JournalScanOutcome, PaxosKvClient, ScanDirection, ScanOutcome};
 use crate::error::{Error, Result};
 use bytes::Bytes;
-use crowdb_paxos_kv::rpc::ReadMode;
-use std::time::Instant;
+use crowdb_paxos_kv::rpc::{KvErrorCode, ReadMode};
+use std::time::{Duration, Instant};
 
 impl PaxosKvClient {
+    /// Wait for the next attempt only while the scan's absolute deadline allows it.
+    async fn wait_for_scan_retry(&self, backoff: &mut Duration, deadline: Option<u64>) -> bool {
+        if let Some(deadline) = deadline {
+            let remaining = Duration::from_millis(deadline.saturating_sub(now_ms()));
+            if remaining <= *backoff {
+                tokio::time::sleep(remaining).await;
+                return false;
+            }
+        }
+        self.wait_for_backoff(backoff).await;
+        deadline.map_or(true, |until| now_ms() < until)
+    }
+
     /// Prefix-scan a group's key space. Uses S3-style pagination
     /// (`start_after` + `truncated`): the server applies a byte budget to
     /// each unary response so every page is provably bounded regardless of
@@ -436,6 +449,20 @@ impl PaxosKvClient {
                         endpoint = self.wait_and_refresh_leader(store_id, group_id, &endpoint).await;
                         self.metrics
                             .on_leader_resolved(store_id, group_id, &endpoint, "unknown_leader");
+                    } else if resp.error_code == KvErrorCode::KvErrorUnavailable as i32
+                        && !self.wait_for_scan_retry(&mut backoff, deadline).await
+                    {
+                        if all_items.is_empty() {
+                            return Err(Error::Server(resp.error));
+                        }
+                        return Ok(ScanOutcome {
+                            items: all_items,
+                            commit_slots: all_commit_slots,
+                            truncated: true,
+                            timed_out: true,
+                            read_slot: page1_read_slot.unwrap_or(0),
+                            scan_cutoff: fixed_scan_cutoff,
+                        });
                     }
                 }
                 Err(msg) => {
@@ -545,6 +572,10 @@ impl PaxosKvClient {
                         endpoint = self.wait_and_refresh_leader(store_id, group_id, &endpoint).await;
                         self.metrics
                             .on_leader_resolved(store_id, group_id, &endpoint, "unknown_leader");
+                    } else if resp.error_code == KvErrorCode::KvErrorUnavailable as i32
+                        && !self.wait_for_scan_retry(&mut backoff, deadline).await
+                    {
+                        return Err(Error::Server(resp.error));
                     }
                 }
                 Err(msg) => {
@@ -700,6 +731,17 @@ impl PaxosKvClient {
                         endpoint = self.wait_and_refresh_leader(store_id, group_id, &endpoint).await;
                         self.metrics
                             .on_leader_resolved(store_id, group_id, &endpoint, "unknown_leader");
+                    } else if resp.error_code == KvErrorCode::KvErrorUnavailable as i32
+                        && !self.wait_for_scan_retry(&mut backoff, deadline).await
+                    {
+                        if all_ops.is_empty() {
+                            return Err(Error::Server(resp.error));
+                        }
+                        return Ok(JournalScanOutcome {
+                            ops: all_ops,
+                            truncated: true,
+                            read_slot: page1_read_slot.unwrap_or(0),
+                        });
                     }
                 }
                 Err(Error::JournalScanGcGap) => {

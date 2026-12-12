@@ -6,7 +6,7 @@ use crowdb_access_iceberg::key::{CatalogId, OperationId, TableId};
 
 fn grant() -> FileGrant {
     FileGrant {
-        storage_namespace: None,
+        storage_namespace: crowdb_access_iceberg::key::NamespaceId::random(),
         context: CatalogContext {
             catalog: CatalogId::random(),
             activation_epoch: 1,
@@ -39,7 +39,7 @@ fn delegated_credentials_verify_across_servers_without_storing_secret_material()
     assert_eq!(verified.grant(), &grant);
     assert_eq!(verified.secret_access_key(), issued.secret_access_key());
     assert_eq!(issued.access_key_id().len(), 20);
-    assert_eq!(issued.session_token().len(), 207);
+    assert_eq!(issued.session_token().len(), 228);
     assert_eq!(issued.secret_access_key().len(), 43);
     assert!(!issued.session_token().contains(issued.secret_access_key()));
     let mut another = grant;
@@ -81,7 +81,7 @@ fn cached_validation_still_checks_expiry_and_catalog_epoch() {
 fn grants_bind_exact_table_operations_and_independent_byte_limits() {
     let grant = grant();
     let location = TableLocation {
-        storage_namespace: None,
+        storage_namespace: grant.storage_namespace,
         catalog: grant.context.catalog,
         table: grant.table,
     }
@@ -102,12 +102,12 @@ fn grants_bind_exact_table_operations_and_independent_byte_limits() {
     );
     for table in [
         TableLocation {
-            storage_namespace: None,
+            storage_namespace: crowdb_access_iceberg::key::NamespaceId::random(),
             catalog: CatalogId::random(),
             table: grant.table,
         },
         TableLocation {
-            storage_namespace: None,
+            storage_namespace: grant.storage_namespace,
             catalog: grant.context.catalog,
             table: TableId::random(),
         },

@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-use crate::{legacy, publication, upload};
+use crate::{publication, upload};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use crowdb_access_dataset::*;
 use std::sync::{
@@ -109,38 +109,5 @@ impl TestCleanup {
             identity,
             parent,
         }
-    }
-    pub async fn draft(&self, operation: OperationId) -> Vec<u8> {
-        legacy::editing_composition(
-            self.store.as_ref(),
-            &self.authority,
-            &self.identity,
-            operation,
-            self.parent,
-        )
-        .await;
-        legacy::composition_edit(self.store.as_ref(), &self.identity, operation, vec![], false).await;
-        let manifest: ManifestRecord = bincode::deserialize(&publication::publication_manifest(1)).unwrap();
-        legacy::composition_window(self.store.as_ref(), &self.identity, operation, &manifest.samples).await;
-        self.authority
-            .abandon_composition(&self.identity, operation, 1)
-            .await
-            .unwrap();
-        for prefix in [b"DS\0CCP\0".as_slice(), b"DS\0CCG\0", b"DS\0CEG\0"] {
-            self.store
-                .compare_exchange(
-                    &legacy::key(prefix, &self.identity, operation),
-                    None,
-                    b"corrupt obsolete progress",
-                )
-                .await
-                .unwrap();
-        }
-        self.store
-            .get(&legacy::key(b"DS\0CD\0", &self.identity, operation))
-            .await
-            .unwrap()
-            .unwrap()
-            .bytes
     }
 }

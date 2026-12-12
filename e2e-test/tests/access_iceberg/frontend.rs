@@ -54,13 +54,13 @@ impl TestFrontend {
     }
 }
 
-pub(super) fn command(seeds: &[String]) -> Command {
+pub(super) fn command(role: char) -> Command {
     let artifacts = PathBuf::from(std::env::var("CROWDB_E2E_ARTIFACTS").unwrap());
     let mut command = Command::new(artifacts.join("release-access-cli"));
     command
         .arg("iceberg")
         .arg("--config")
-        .arg(artifacts.join("iceberg.toml"))
+        .arg(artifacts.join(format!("iceberg-{role}.toml")))
         .env(
             "LD_LIBRARY_PATH",
             format!(
@@ -68,11 +68,6 @@ pub(super) fn command(seeds: &[String]) -> Command {
                 artifacts.join("release-cli-lib").display(),
                 std::env::var("LD_LIBRARY_PATH").unwrap_or_default()
             ),
-        )
-        .env("CROWDB_MANAGEMENT_SEEDS", seeds.join(","))
-        .env("CROWDB_ICEBERG_READ_TOKEN", "r".repeat(32))
-        .env("CROWDB_ICEBERG_WRITE_TOKEN", "w".repeat(32))
-        .env("CROWDB_ICEBERG_MANAGE_TOKEN", "m".repeat(32))
-        .env("CROWDB_ICEBERG_CLEAR_TOKEN", "c".repeat(32));
+        );
     command
 }

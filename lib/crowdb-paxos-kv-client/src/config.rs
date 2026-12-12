@@ -106,8 +106,10 @@ pub struct ClientConfig {
     /// fetch.
     pub topology_min_refresh_interval: Duration,
     pub retry: RetryConfig,
+    /// Freshness window for service registrations read through this client.
+    pub discovery_cache_ttl: Duration,
     /// How `MinSlot` reads pick their first endpoint. See
-    /// [`ReadEndpointPolicy`]. Default `Leader` preserves the pre-R26
+    /// [`ReadEndpointPolicy`]. Default `Leader` preserves the earlier
     /// behavior; `AnyReplica` enables follower read distribution.
     pub read_endpoint_policy: ReadEndpointPolicy,
     /// Enable Nagle's algorithm (disable `TCP_NODELAY`) on client RPC
@@ -136,6 +138,7 @@ impl ClientConfig {
             pool_size_per_endpoint: 1,
             topology_min_refresh_interval: Duration::from_millis(200),
             retry: RetryConfig::default(),
+            discovery_cache_ttl: Duration::from_secs(5),
             read_endpoint_policy: ReadEndpointPolicy::default(),
             enable_nagle: false,
             quickack: false,

@@ -24,10 +24,6 @@ pub(super) fn start_cleanup(
         let mut next_snapshot = tokio::time::Instant::now();
         let mut candidate_cursor = crowdb_access_dataset::SnapshotExpirySweep::default();
         let mut next_candidate = tokio::time::Instant::now();
-        let mut composition_cursor = crowdb_access_dataset::composition::CompositionReclaimSweep::default();
-        let mut next_composition = tokio::time::Instant::now();
-        let mut split_cursor = crowdb_access_dataset::split::SplitReclaimSweep::default();
-        let mut next_split = tokio::time::Instant::now();
         let mut revision_cursor = crowdb_access_dataset::split::SplitRevisionReclaimSweep::default();
         let mut next_revision = tokio::time::Instant::now();
         let mut upload_cursor = UploadExpiryCursor::default();
@@ -60,25 +56,6 @@ pub(super) fn start_cleanup(
                     next_candidate = tokio::time::Instant::now() + delay;
                     if let Err(error) = result {
                         tracing::error!(%error, "Dataset candidate expiry failed; resource deadlines retained for retry");
-                    }
-                }
-                () = tokio::time::sleep_until(next_split) => {
-                    let result = authority.reclaim_splits_page(&mut split_cursor,
-                        &crowdb_access_dataset::ReadCancellation::new()).await;
-                    let delay = next_delay(split_cursor.has_more(), result.is_ok(), Duration::from_secs(15));
-                    next_split = tokio::time::Instant::now() + delay;
-                    if let Err(error) = result {
-                        tracing::error!(%error, "Dataset legacy Split cleanup failed; resource facts retained for retry");
-                    }
-                }
-                () = tokio::time::sleep_until(next_composition), if uploads.is_some() => {
-                    let Some(uploads) = &uploads else { continue };
-                    let result = authority.reclaim_compositions_page(uploads, &mut composition_cursor,
-                        &crowdb_access_dataset::ReadCancellation::new()).await;
-                    let delay = next_delay(composition_cursor.has_more(), result.is_ok(), Duration::from_secs(15));
-                    next_composition = tokio::time::Instant::now() + delay;
-                    if let Err(error) = result {
-                        tracing::error!(%error, "Dataset legacy Composition cleanup failed; resource facts retained for retry");
                     }
                 }
                 () = tokio::time::sleep_until(next_snapshot), if uploads.is_some() => {

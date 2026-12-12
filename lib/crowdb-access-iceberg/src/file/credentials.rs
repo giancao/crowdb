@@ -53,7 +53,7 @@ impl FileOperations {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FileGrant {
-    pub storage_namespace: Option<NamespaceId>,
+    pub storage_namespace: NamespaceId,
     pub context: CatalogContext,
     pub table: TableId,
     pub principal: [u8; 32],

@@ -8,18 +8,18 @@ mod fixtures;
 mod race;
 #[path = "common/multipart_recovery_store.rs"]
 mod scan;
+#[path = "common/multipart_stream.rs"]
+mod stream;
 
 use std::sync::atomic::Ordering;
 
 use crowdb_access_iceberg::catalog::{CatalogError, CatalogStore, RootState, StoredValue};
 use crowdb_access_iceberg::file::{
-    FileIdentity, FileTree, MultipartLister, MultipartPart, MultipartPartScan, MultipartPhase,
-    MultipartSession,
+    FileIdentity, MultipartLister, MultipartPart, MultipartPartScan, MultipartPhase, MultipartSession,
 };
 use crowdb_access_iceberg::key::{FileId, OperationId};
 use crowdb_access_iceberg::operation::mutation_identity;
 use crowdb_access_iceberg::record::StorageRecord;
-use sha2::{Digest, Sha256};
 
 async fn setup() -> (file::TestFile, MultipartSession, Vec<MultipartPart>) {
     let fixture = file::TestFile::new(common::TestStore::default()).await;
@@ -31,7 +31,7 @@ async fn setup() -> (file::TestFile, MultipartSession, Vec<MultipartPart>) {
     };
     session.location = fixture.table.file("file").unwrap();
     session.limits.max_parts = 1000;
-    session.part_count = 300;
+
     let parts: Vec<_> = (0..300)
         .map(|index| MultipartPart {
             upload: session.upload,
@@ -42,12 +42,7 @@ async fn setup() -> (file::TestFile, MultipartSession, Vec<MultipartPart>) {
                 file: FileId::random(),
                 ..session.owner
             },
-            tree: Some(FileTree {
-                root: None,
-                length: 0,
-                digest: Sha256::digest([]).into(),
-            }),
-            stream: None,
+            stream: stream::descriptor(b"", 1),
         })
         .collect();
     fixture.store.values.rcu(|values| {

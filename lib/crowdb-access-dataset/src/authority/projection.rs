@@ -6,7 +6,7 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-mod legacy;
+mod ordered;
 
 impl DatasetAuthority {
     /// Resolves a bounded projection in one metadata traversal per ancestor.

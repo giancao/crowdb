@@ -21,22 +21,6 @@ FlushReportSender FlushOperation::report_sender() noexcept
     return {this, &FlushOperation::submit_report};
 }
 
-FlushReportSender FlushOperation::capture_sender() noexcept
-{
-    return {this, &FlushOperation::submit_capture};
-}
-
-FrozenSourceView FlushOperation::frozen_sources() const noexcept
-{
-    return state_->frozen;
-}
-
-void FlushOperation::submit_capture(void *source, FlushReportComplete complete, void *context)
-{
-    auto state = static_cast<FlushOperation *>(source)->state_;
-    state->start(nullptr, context, complete, true);
-}
-
 void FlushOperation::submit_report(void *source, FlushReportComplete complete, void *context)
 {
     auto state = static_cast<FlushOperation *>(source)->state_;
@@ -69,7 +53,7 @@ bool FlushOperation::State::stopped() const noexcept
 }
 
 bool FlushOperation::State::start(detail::CallbackComplete callback, void *argument,
-                                  FlushReportComplete report_callback, bool only_capture, bool reject_running) noexcept
+                                  FlushReportComplete report_callback, bool reject_running) noexcept
 {
     auto previous = lifecycle.load(std::memory_order_acquire);
     do {
@@ -87,18 +71,14 @@ bool FlushOperation::State::start(detail::CallbackComplete callback, void *argum
         }
     } while (!lifecycle.compare_exchange_weak(previous, previous | kRunning, std::memory_order_acq_rel));
     started_at_ns = tree_metrics_now_ns();
-    batch_metrics.reset();
-    if (!only_capture) {
-        batch_metrics.emplace(publisher.work_metrics(), TreeStage::FlushBatch, started_at_ns);
-        CRB_LOG_INFO("flush begin: tree={} start_ns={} persistent={}", static_cast<const void *>(&publisher),
-                     started_at_ns, options.persistent);
-    }
+    batch_metrics.emplace(publisher.work_metrics(), TreeStage::FlushBatch, started_at_ns);
+    CRB_LOG_INFO("flush begin: tree={} start_ns={} persistent={}", static_cast<const void *>(&publisher), started_at_ns,
+                 options.persistent);
     capture_metrics.reset();
     drain_metrics.reset();
     complete               = callback;
     report_complete        = report_callback;
     context                = argument;
-    capture_only           = only_capture;
     report.admission_stale = false;
     covered_at_start       = complete_success.load(std::memory_order_acquire) ||
                              (report.handoff_status.ok() &&
@@ -153,33 +133,6 @@ void FlushOperation::State::run_cpu(void *context) noexcept
 
 void FlushOperation::State::begin()
 {
-
-    if (capture_only && !frozen.base && covered_at_start) {
-        // A normal connection already handed off this source set. Pair the
-        // newly requested capture with that complete source-free L1, not its
-        // former catalog floor. Existing capture pairs never change.
-        frozen.base               = publisher.capture_complete();
-        frozen.frontier           = frozen.base->coverage;
-        report.floor              = frozen.frontier;
-        report.frontier           = frozen.frontier;
-        report.published_coverage = frozen.frontier;
-        report.handoff_status     = Status::Ok();
-        report.phase              = FlushPhase::kCaptured;
-        finish();
-        return;
-    }
-    if (capture_only && (frozen.base || (capture && capture->drained()))) {
-        if (!frozen.base) {
-            frozen = {.catalog  = capture->expected_catalog(),
-                      .base     = publisher.capture_complete(),
-                      .frontier = capture->frontier(),
-                      .batch_id = capture->batch_id()};
-        }
-        report.handoff_status = Status::Ok();
-        report.phase          = FlushPhase::kCaptured;
-        finish();
-        return;
-    }
     if (complete_success.load(std::memory_order_acquire)) {
         report.phase = FlushPhase::kComplete;
         finish();
@@ -226,10 +179,6 @@ void FlushOperation::State::begin()
         report.frontier           = source_view->floor;
         report.published_coverage = source_view->floor;
         if (!admitted && !options.persistent && contiguous.load(std::memory_order_acquire) <= source_view->floor) {
-            if (capture_only) {
-                frozen.base     = tree_view;
-                frozen.frontier = source_view->floor;
-            }
             report.handoff_status     = Status::Ok();
             report.maintenance_status = Status::Ok();
             report.deferred_pages     = tree_view->stats.dirty_pages;
@@ -354,14 +303,12 @@ void FlushOperation::State::finish() noexcept
         outcome = TreeOutcome::Cancelled;
     }
     const auto now = tree_metrics_now_ns();
-    if (!capture_only) {
-        CRB_LOG_INFO("flush end: tree={} start_ns={} end_ns={} persistent={} batch={} floor={} frontier={} "
-                     "coverage={} handoff_ok={} maintenance_ok={} admission_stale={} phase={} input_tables={}",
-                     static_cast<const void *>(&publisher), started_at_ns, now, options.persistent, report.batch_id,
-                     report.floor, report.frontier, report.published_coverage, report.handoff_status.ok(),
-                     report.maintenance_status.ok(), report.admission_stale, static_cast<unsigned>(report.phase),
-                     input_tables);
-    }
+    CRB_LOG_INFO("flush end: tree={} start_ns={} end_ns={} persistent={} batch={} floor={} frontier={} "
+                 "coverage={} handoff_ok={} maintenance_ok={} admission_stale={} phase={} input_tables={}",
+                 static_cast<const void *>(&publisher), started_at_ns, now, options.persistent, report.batch_id,
+                 report.floor, report.frontier, report.published_coverage, report.handoff_status.ok(),
+                 report.maintenance_status.ok(), report.admission_stale, static_cast<unsigned>(report.phase),
+                 input_tables);
     if (batch_metrics) {
         const auto batch_outcome =
             outcome == TreeOutcome::Success && !report.maintenance_status.ok() ? TreeOutcome::Error : outcome;

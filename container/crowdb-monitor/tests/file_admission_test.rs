@@ -18,7 +18,7 @@ use std::os::unix::fs::MetadataExt;
 mod node_setup;
 
 #[tokio::test]
-async fn managed_files_reserve_physical_identity_and_replay_old_receipts_without_migration() {
+async fn managed_files_reserve_physical_identity_and_reject_old_receipts_on_replay() {
     let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("managed-file-admission");
     let (authority, hardware, request) = fixture(root.path()).await;
     accept_file_for_tests(root.path(), &request).unwrap();
@@ -45,7 +45,7 @@ async fn managed_files_reserve_physical_identity_and_replay_old_receipts_without
     };
     let record = hardware.disk_storage(&key).await.unwrap().unwrap();
     assert_eq!(record.version, 2);
-    let physical = record.physical_backing.as_ref().unwrap();
+    let physical = &record.physical_backing;
     assert_eq!(physical.physical_host_id, "owned-host");
     assert_eq!(physical.resource_identity, prepared.backing_identity.unwrap());
     assert_eq!(physical.capacity_bytes, request.capacity_bytes);
@@ -66,7 +66,7 @@ async fn managed_files_reserve_physical_identity_and_replay_old_receipts_without
         .await
         .unwrap();
     assert_eq!(claims.items.len(), 1);
-    legacy_replay(root.path(), &request, &hardware, &authority, record).await;
+    reject_old_receipt(root.path(), &request, &hardware, &authority, record).await;
     assert_eq!(
         hardware
             .get_disk_with_revision(&key)
@@ -139,24 +139,25 @@ async fn fixture(root: &std::path::Path) -> (node_setup::TestAuthority, Hardware
     (authority, hardware, request)
 }
 
-async fn legacy_replay(
+async fn reject_old_receipt(
     root: &std::path::Path,
     request: &PrepareDiskFile,
     hardware: &HardwareClient,
     authority: &node_setup::TestAuthority,
-    mut record: DiskStorageRecord,
+    record: DiskStorageRecord,
 ) {
-    // Represent an existing deployed schema without upgrading its interpretation.
+    publish_file_for_tests(root, &request.operation_id).await.unwrap();
     hardware.activate_disk_storage(&record).await.unwrap();
-    record.version = 1;
-    record.physical_backing = None;
+    let mut previous = serde_json::to_value(&record).unwrap();
+    previous["version"] = 1.into();
+    previous.as_object_mut().unwrap().remove("physical_backing");
     authority
         .kv
         .put(
             0,
             0,
             record.key().as_bytes(),
-            &serde_json::to_vec(&record).unwrap(),
+            &serde_json::to_vec(&previous).unwrap(),
             None,
         )
         .await
@@ -166,7 +167,7 @@ async fn legacy_replay(
         .get(0, 0, record.key().as_bytes(), ReadMode::Linearizable, None)
         .await
         .unwrap();
-    publish_file_for_tests(root, &request.operation_id).await.unwrap();
+    assert!(publish_file_for_tests(root, &request.operation_id).await.is_err());
     let new = authority
         .kv
         .get(0, 0, record.key().as_bytes(), ReadMode::Linearizable, None)
@@ -185,10 +186,7 @@ async fn legacy_replay(
         ) => {
             assert_eq!(a, b);
             assert_eq!(x, y);
-            assert_eq!(
-                serde_json::from_slice::<DiskStorageRecord>(&b).unwrap().version,
-                1
-            );
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&b).unwrap(), previous);
         }
         _ => panic!("legacy receipt disappeared"),
     }

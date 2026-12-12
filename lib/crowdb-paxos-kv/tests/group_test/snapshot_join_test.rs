@@ -153,7 +153,7 @@ async fn snapshot_larger_than_64_mib_joins_through_bounded_reads() {
     let endpoint = leader.listen_addr().expect("leader started").to_string();
     assert_eq!(
         new_group
-            .join_via_snapshot_with_config(&endpoint, 1024 * 1024, 3)
+            .join_via_snapshot_with_config(&endpoint, 1024 * 1024, 3, None)
             .await
             .expect("large snapshot join succeeds"),
         last_slot

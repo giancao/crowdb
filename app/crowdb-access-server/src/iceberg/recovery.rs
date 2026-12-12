@@ -8,36 +8,28 @@ pub(super) async fn run(repository: Arc<CatalogRepository>, recovery: NamespaceR
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut context = None;
-    let mut continuations = [None, None];
-    let mut phase = 0;
+    let mut continuation = None;
     loop {
         interval.tick().await;
         let result = tokio::time::timeout(Duration::from_secs(1), async {
             let (root, _) = repository.status().await?;
             if root.state != RootState::Ready {
-                continuations = [None, None];
+                continuation = None;
                 return Ok(None);
             }
             if context != Some(root.context) {
                 context = Some(root.context);
-                continuations = [None, None];
+                continuation = None;
             }
-            if phase == 0 {
-                recovery
-                    .recover_page(root.context, continuations[phase].clone())
-                    .await
-                    .map(Some)
-            } else {
-                recovery
-                    .repair_page(root.context, continuations[phase].clone())
-                    .await
-                    .map(Some)
-            }
+            recovery
+                .repair_page(root.context, continuation.clone())
+                .await
+                .map(Some)
         })
         .await;
         match result {
             Ok(Ok(Some(page))) => {
-                continuations[phase] = page.continuation;
+                continuation = page.continuation;
                 for (operation, error) in page.failures {
                     tracing::error!(%operation, %error, "namespace recovery failed; retrying on a later sweep");
                 }
@@ -49,11 +41,10 @@ pub(super) async fn run(repository: Arc<CatalogRepository>, recovery: NamespaceR
             }
             Ok(Ok(None)) => {}
             Ok(Err(error)) => {
-                continuations[phase] = None;
+                continuation = None;
                 tracing::error!(%error, "namespace recovery scan failed; restarting sweep");
             }
             Err(_) => tracing::warn!("namespace recovery time budget exhausted; retrying page"),
         }
-        phase = 1 - phase;
     }
 }

@@ -1,10 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! REST proxy for diskdb runtime RPCs under `/api/diskdb/` plus
-//! `PUT /api/disks/:disk_id/status`. The console web layer routes
-//! CLI and web UI requests through here → `DiskdbClient` → crowdb-rpc →
-//! `crowdb-diskdb`. No direct crowdb-rpc from the browser or CLI.
+//! REST proxy for diskdb runtime RPCs under `/api/diskdb/`.
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -23,7 +20,7 @@ use crowdb_protocol::diskdb::rpc::{
     TriggerScanResponse, ZoneUsage,
 };
 
-use crate::error::{err_400, err_404, err_502, ErrorBody};
+use crate::error::{err_400, err_502, ErrorBody};
 use crate::mgmt::build_hardware_client;
 use crate::state::AppState;
 
@@ -38,11 +35,12 @@ pub(crate) async fn build_diskdb_client(state: &AppState) -> Option<DiskdbClient
     build_hardware_client(state).await?;
     // Use the shared ServiceDiscoveryClient's ServiceRegistryClient so
     // the discovery cache + connection pool are shared with the rest
-    // of the web server (R128).
+    // of the web server.
     let discovery = state.discovery_client().await;
     let svc = discovery.registry().clone();
     let transport = std::sync::Arc::new(DiskdbRpcTransport::new());
-    let client = DiskdbClient::new(svc, transport);
+    let client = DiskdbClient::new(svc, transport)
+        .with_registry_refresh_interval(state.observation.route_refresh_interval_ms);
     if let Err(e) = client.refresh_endpoints().await {
         warn!(error = %e, "build_diskdb_client: refresh_endpoints failed");
     }
@@ -519,50 +517,6 @@ pub async fn http_diskdb_rebuild(
             total_free_units: total_free,
         }))
     }
-}
-
-/// `PUT /api/disks/:disk_id/status` — set a disk's `HwStatus` via
-/// `HardwareClient.set_disk_status`. Resolves the disk's
-/// rack/node/dg from config.
-///
-/// # Panics
-/// Panics if the `RwLock` is poisoned.
-///
-/// # Errors
-/// Returns `404` if the disk is not in config, `400` on invalid
-/// status, `502` on group-0 write failure.
-pub async fn http_set_disk_status(
-    State(state): State<AppState>,
-    Path(disk_id): Path<String>,
-    Json(body): Json<SetStatusBody>,
-) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
-    let requested_id = parse_disk_id(&disk_id);
-    let (rack_id, node_id, dg_id, disk_id_proto) = {
-        let cfg = state.config.read().unwrap();
-        let disk = cfg
-            .disks
-            .iter()
-            .find(|disk| {
-                disk.disk_id == disk_id
-                    || requested_id
-                        .as_ref()
-                        .is_some_and(|id| parse_disk_id(&disk.disk_id).as_ref() == Some(id))
-            })
-            .cloned()
-            .ok_or_else(|| err_404(format!("disk {disk_id} not found")))?;
-        let did = parse_disk_id(&disk.disk_id)
-            .ok_or_else(|| err_400(format!("invalid disk_id format: {}", disk.disk_id)))?;
-        (disk.rack_id, disk.node_id, disk.disk_group_id, did)
-    };
-    let status =
-        parse_hw_status(&body.status).ok_or_else(|| err_400(format!("invalid status: {}", body.status)))?;
-    let hw = build_hardware_client(&state)
-        .await
-        .ok_or_else(|| err_502("no group-0 endpoint; cluster not initialized"))?;
-    hw.set_disk_status(rack_id, node_id, dg_id, &disk_id_proto, status)
-        .await
-        .map_err(|e| err_502(format!("set_disk_status: {e}")))?;
-    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `PUT /api/disk-groups/:rack_id/:node_id/:dg_id/status` — set a

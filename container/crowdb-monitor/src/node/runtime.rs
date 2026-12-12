@@ -63,10 +63,7 @@ pub use recovery::{
     accept_member_trust_for_tests, check_member_trust_for_tests, member_trust_ready_for_tests,
 };
 #[cfg(feature = "test-util")]
-pub use recovery::{
-    member_recovery_destinations_for_tests, recovery_authority_work_for_tests,
-    unique_member_endpoints_for_tests,
-};
+pub use recovery::{member_recovery_destinations_for_tests, recovery_authority_work_for_tests};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -114,6 +111,7 @@ pub async fn run_node_with_inputs(
         return Err("node requires a bounded physical host identity".into());
     }
     DiscoveryConfig::validate_seed_origins(&config.discovery.seeds)?;
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let profile = kv::node_profile(&config)?;
     let root = profile.paths.data_root.clone();
     super::startup::accept_node_policy(&root, file, explicit)?;
@@ -132,7 +130,12 @@ pub async fn run_node_with_inputs(
     let web = web_service(&profile, config.bind.port())?;
     processes.start(&web, &BTreeMap::new()).await?;
     recovery::publish_local(&root, &config.discovery.addresses)?;
-    let endpoint_recovery = recovery::start(root.clone(), config.bind.port(), web_port(&profile)?);
+    let endpoint_recovery = recovery::start(
+        root.clone(),
+        config.bind.port(),
+        web_port(&profile)?,
+        Duration::from_millis(profile.member_endpoint_refresh_ms.get()),
+    );
     kv::resume(&profile, &mut processes).await?;
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let discovery_root = root.clone();
@@ -148,7 +151,6 @@ pub async fn run_node_with_inputs(
         )
         .await
     });
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut initialization = initialization::Initialization::default();
     initialization.resume(&profile)?;
     let mut file_allocator = file_preparation::FileAllocator::default();
@@ -194,17 +196,32 @@ pub async fn run_node_with_inputs(
     health.stop().await;
     drop(endpoint_recovery);
     initialization.stop().await;
-    setup.stop().await;
     storage_health.stop().await;
+    let _ = stop.send(());
+    let stop_result = stop_services(&profile, &mut processes).await;
+    setup.stop().await;
     file_allocator.stop().await;
     supplied_storage.stop().await;
-    let _ = stop.send(());
-    if !discovery.is_finished() {
-        discovery.await??;
-    }
-    stop_services(&profile, &mut processes).await?;
-    std::fs::remove_file(socket)?;
+    let discovery_result = finish_discovery(discovery).await;
+    let _ = std::fs::remove_file(socket);
+    stop_result?;
+    discovery_result?;
     result
+}
+
+async fn finish_discovery(
+    mut discovery: tokio::task::JoinHandle<std::result::Result<(), super::NodeManagementError>>,
+) -> Result<()> {
+    if discovery.is_finished() {
+        return Ok(());
+    }
+    if let Ok(outcome) = tokio::time::timeout(Duration::from_secs(2), &mut discovery).await {
+        outcome??;
+        return Ok(());
+    }
+    discovery.abort();
+    let _ = discovery.await;
+    Ok(())
 }
 
 /// A setup pass that ended is acted on at once. What it published is started
@@ -355,6 +372,13 @@ fn web_service(profile: &DeploymentProfile, monitor_port: u16) -> Result<Service
             .into(),
     );
     let mut generated = toml::Table::new();
+    server.insert(
+        "ssh_known_hosts".into(),
+        root.join("ssh/console-known_hosts")
+            .to_string_lossy()
+            .into_owned()
+            .into(),
+    );
     generated.insert("server".into(), toml::Value::Table(server));
     let composed = services::compose_generated(profile, "web", &toml::to_string(&generated)?)?;
     // Written again at every start, beside the generated KV file.
@@ -367,12 +391,6 @@ fn web_service(profile: &DeploymentProfile, monitor_port: u16) -> Result<Service
         "--log-dir".into(),
         profile.paths.log_root.join("web").to_string_lossy().into_owned(),
     ];
-    web.env.insert(
-        "CROWDB_PAXOS_KV_KNOWN_HOSTS".into(),
-        root.join("ssh/console-known_hosts")
-            .to_string_lossy()
-            .into_owned(),
-    );
     Ok(web)
 }
 

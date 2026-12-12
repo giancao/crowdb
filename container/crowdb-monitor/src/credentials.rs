@@ -121,6 +121,34 @@ impl ServerCredentials {
     }
 
     #[must_use]
+    pub(crate) fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    /// Configure an Access management child with the existing private server credential file.
+    /// The caller keeps the returned file alive until the child exits.
+    ///
+    /// # Errors
+    /// Propagates file creation or serialization failures.
+    pub fn access_command_config(
+        &self,
+        seeds: &[String],
+        command_token: Option<&Path>,
+    ) -> std::io::Result<tempfile::NamedTempFile> {
+        let mut settings = serde_json::json!({"common": {"credentials_file": self.directory.join(SERVER_FILE), "management_seeds": seeds}});
+        if let Some(path) = command_token {
+            settings["iceberg"] = serde_json::json!({"command_token_file": path});
+        }
+        let mut config = tempfile::NamedTempFile::new_in(&self.directory)?;
+        config.write_all(
+            toml::to_string(&settings)
+                .map_err(std::io::Error::other)?
+                .as_bytes(),
+        )?;
+        Ok(config)
+    }
+
+    #[must_use]
     pub fn s3_master_key(&self) -> &str {
         &self.s3_master_key
     }
@@ -232,16 +260,10 @@ fn random_hex() -> String {
 }
 
 fn read_private(path: &Path) -> Result<String, CredentialError> {
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.file_type().is_file()
-        || metadata.permissions().mode() & 0o777 != 0o600
-        || metadata.len() > MAX_ENV_BYTES
-    {
-        return Err(CredentialError::Invalid(
-            "credential file must be a bounded mode-0600 regular file",
-        ));
-    }
-    Ok(fs::read_to_string(path)?)
+    Ok(crowdb_common::private_file::read_private_text(
+        path,
+        MAX_ENV_BYTES,
+    )?)
 }
 
 fn atomic_private_write(path: &Path, body: &[u8]) -> Result<(), CredentialError> {

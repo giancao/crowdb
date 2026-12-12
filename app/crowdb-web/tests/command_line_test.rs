@@ -51,6 +51,15 @@ fn the_configuration_file_is_checked_before_the_console_starts() {
         refused("[server]\nport = 0\nnode_monitor = \"http://127.0.0.1:9095\"\n")
             .contains("server.port must be > 0")
     );
+    for delay in ["0", "-1", "2147483648"] {
+        let config = format!(
+            "[server]\nnode_monitor = \"http://127.0.0.1:9095\"\n[browser]\ntopology_poll_ms = {delay}\n"
+        );
+        let message = refused(&config);
+        assert!(
+            message.contains("browser polling intervals") || message.contains("failed to load configuration")
+        );
+    }
     // A misspelled key is an error, not a silently ignored setting.
     assert!(refused("[server]\nnode_monitr = \"http://127.0.0.1:9095\"\n")
         .contains("failed to load configuration"));

@@ -26,10 +26,10 @@ pub(super) enum Record {
         confirmed: Locations,
     },
     Membership {
+        submission_id: uuid::Uuid,
         #[serde(flatten)]
         operation: GroupOperation,
-        #[serde(default)]
-        unconfirmed_replicas: Option<Locations>,
+        unconfirmed_replicas: Locations,
     },
 }
 
@@ -117,10 +117,19 @@ impl GroupOperationClient {
     }
 
     pub(super) async fn stored(&self, store_id: u64, group_id: u64) -> Result<Option<(Record, u64)>> {
+        self.stored_with_attempts(store_id, group_id, &mut 0).await
+    }
+
+    pub(super) async fn stored_with_attempts(
+        &self,
+        store_id: u64,
+        group_id: u64,
+        attempts: &mut u32,
+    ) -> Result<Option<(Record, u64)>> {
         let key = KvGroupOperationKey { store_id, group_id }.to_path();
         match self
             .kv
-            .get(0, 0, key.as_bytes(), ReadMode::Linearizable, None)
+            .get_with_attempts(0, 0, key.as_bytes(), ReadMode::Linearizable, None, attempts)
             .await?
         {
             GetOutcome::Found { value, revision } => Ok(Some((decode(&key, &value)?, revision))),
@@ -203,13 +212,14 @@ impl GroupOperationClient {
                 Record::Membership {
                     operation,
                     unconfirmed_replicas,
+                    ..
                 },
                 revision,
             )) => {
                 if operation.state.in_progress() {
                     return Err(conflict(store_id, group_id, "a membership operation is in progress").into());
                 }
-                (placements(&operation, unconfirmed_replicas), Some(revision))
+                (unconfirmed_replicas, Some(revision))
             }
             None => (Locations::new(), None),
         };
@@ -372,16 +382,6 @@ impl GroupOperationClient {
     }
 }
 
-pub(super) fn placements(operation: &GroupOperation, saved: Option<Locations>) -> Locations {
-    saved.unwrap_or_else(|| {
-        let mut pending = Locations::new();
-        if operation.state != crowdb_protocol::kv_membership::GroupOperationState::Succeeded {
-            pending.extend(operation.node_id.zip(operation.replica_id));
-        }
-        pending
-    })
-}
-
 pub(super) fn membership(
     store_id: u64,
     group_id: u64,
@@ -391,10 +391,12 @@ pub(super) fn membership(
     match row {
         Record::Removing { .. } => Err(conflict(store_id, group_id, "group deletion is in progress")),
         Record::Membership {
+            submission_id,
             operation,
             unconfirmed_replicas,
         } if (operation.store_id, operation.group_id) == (store_id, group_id) => Ok(GroupOperationSnapshot {
-            unconfirmed: placements(&operation, unconfirmed_replicas),
+            submission_id,
+            unconfirmed: unconfirmed_replicas,
             record: operation,
             revision,
         }),

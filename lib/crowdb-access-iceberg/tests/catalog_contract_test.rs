@@ -78,7 +78,7 @@ fn clear_includes_every_old_access_window_and_rejects_overflow() {
 
 #[test]
 fn rename_preserves_identity_configuration_and_original_authority() {
-    let original = CatalogAuthority::new(CatalogId::random(), "warehouse".into()).unwrap();
+    let original = CatalogAuthority::new_native(CatalogId::random(), "warehouse".into()).unwrap();
     let renamed = original.renamed("new-name".into()).unwrap();
     assert_eq!(renamed.catalog, original.catalog);
     assert_eq!(renamed.config_generation, original.config_generation);

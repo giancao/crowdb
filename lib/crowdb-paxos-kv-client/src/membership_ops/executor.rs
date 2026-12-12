@@ -32,20 +32,12 @@ use crate::GroupOperationSnapshot;
 /// Whether this process leads Group 0 now.
 pub type LeaderProbe = Arc<dyn Fn() -> bool + Send + Sync>;
 
-/// How often an executor looks whether it still leads Group 0 and whether
-/// the step it is in has changed.
-const WATCH_EVERY: Duration = Duration::from_millis(200);
-
-/// The shortest time between two writes of the same step's progress, and
-/// between two looks for a request to cancel.
-const REPORT_EVERY: Duration = Duration::from_secs(2);
-
 /// How often one execution decides anew what the operation needs. Each
 /// pass completes a recorded change or makes one attempt.
 const PASSES: usize = 6;
 
 /// The longest an executor waits before it reads Group 0 again after a
-/// read failed. The wait starts at [`WATCH_EVERY`] and doubles.
+/// read failed. The wait starts at the configured watch interval and doubles.
 const READ_AGAIN_MAX: Duration = Duration::from_secs(5);
 
 /// A number an executor writes into the record it takes, to tell its own
@@ -110,7 +102,7 @@ impl<'a> Held<'a> {
                     if !(self.leads)() {
                         return Err(Interrupted::Lost);
                     }
-                    tokio::time::sleep(WATCH_EVERY).await;
+                    tokio::time::sleep(self.ctx.timing.watch).await;
                 }
             }
         }
@@ -167,13 +159,13 @@ impl<'a> Held<'a> {
         let mut written = tokio::time::Instant::now();
         let mut looked = tokio::time::Instant::now();
         loop {
-            tokio::time::sleep(WATCH_EVERY).await;
+            tokio::time::sleep(self.ctx.timing.watch).await;
             if !(self.leads)() {
                 return Interrupted::Lost;
             }
             let (step, waiting) = progress.borrow().clone();
             let next_step = step != self.record().step;
-            let next_text = waiting != self.record().waiting && written.elapsed() >= REPORT_EVERY;
+            let next_text = waiting != self.record().waiting && written.elapsed() >= self.ctx.timing.report;
             if next_step || next_text {
                 let reported = self
                     .write(|record| {
@@ -186,7 +178,7 @@ impl<'a> Held<'a> {
                 }
                 written = tokio::time::Instant::now();
                 looked = written;
-            } else if looked.elapsed() >= REPORT_EVERY {
+            } else if looked.elapsed() >= self.ctx.timing.report {
                 looked = tokio::time::Instant::now();
                 let (store_id, group_id) = (self.record().store_id, self.record().group_id);
                 if let Ok(Some(now)) = self.ctx.operations().read(store_id, group_id).await {
@@ -308,7 +300,7 @@ impl Standing {
     /// is returned as the error.
     async fn read_while_leading(held: &Held<'_>) -> std::result::Result<Result<Self>, Interrupted> {
         let (store_id, group_id) = (held.record().store_id, held.record().group_id);
-        let mut wait = WATCH_EVERY;
+        let mut wait = held.ctx.timing.watch;
         loop {
             let error = match Self::read(held.ctx, store_id, group_id).await {
                 Ok(standing) => return Ok(Ok(standing)),
@@ -320,7 +312,9 @@ impl Standing {
             }
             tracing::warn!(s = store_id, g = group_id, %error, "the membership of a group was not read");
             tokio::time::sleep(wait).await;
-            wait = (wait * 2).min(READ_AGAIN_MAX);
+            wait = wait
+                .saturating_mul(2)
+                .min(READ_AGAIN_MAX.max(held.ctx.timing.watch));
         }
     }
 

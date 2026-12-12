@@ -48,9 +48,11 @@ impl StorageHealth {
 
     pub(super) async fn stop(&mut self) {
         if let Some(task) = self.task.take() {
+            task.abort();
             match task.await {
                 Ok(Ok(_)) => {}
                 Ok(Err(error)) => eprintln!("disk health observation stopped: {error}"),
+                Err(error) if error.is_cancelled() => {}
                 Err(error) => eprintln!("disk health worker stopped: {error}"),
             }
         }

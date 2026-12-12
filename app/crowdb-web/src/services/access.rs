@@ -46,7 +46,7 @@ pub(crate) fn origin(state: &AppState, protocol: &str) -> Option<String> {
     } else {
         "ICEBERG_URI="
     };
-    crowdb_monitor::show_client_credentials(state.runtime_root.as_ref())
+    crowdb_monitor::show_client_credentials(state.credential_root.as_ref())
         .ok()?
         .lines()
         .find_map(|line| line.strip_prefix(key).map(str::to_owned))
@@ -59,7 +59,7 @@ pub(crate) fn reader(state: &AppState, target: Option<&str>) -> Result<Option<St
     if target.is_none() || origin(state, "iceberg").as_deref() != target {
         return Ok(None);
     }
-    let credentials = crowdb_monitor::ServerCredentials::load_existing(state.runtime_root.as_ref())
+    let credentials = crowdb_monitor::ServerCredentials::load_existing(state.credential_root.as_ref())
         .map_err(|error| error.to_string())?;
     Ok(credentials
         .server_env()

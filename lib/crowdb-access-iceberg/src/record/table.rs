@@ -16,15 +16,13 @@ pub(super) fn encode_retired<'buffer>(
     crate::table::storage_head_key(table).encode()?;
     let catalog = builder.create_vector(table.catalog.as_bytes());
     let table_id = builder.create_vector(table.table.as_bytes());
-    let storage_namespace = table
-        .storage_namespace
-        .map(|id| builder.create_vector(id.as_bytes()));
+    let storage_namespace = builder.create_vector(table.storage_namespace.as_bytes());
     Ok(FBRetiredTable::create(
         builder,
         &FBRetiredTableArgs {
             catalog: Some(catalog),
             table_id: Some(table_id),
-            storage_namespace,
+            storage_namespace: Some(storage_namespace),
         },
     ))
 }
@@ -35,10 +33,9 @@ pub(super) fn decode_retired(
     Ok(crate::file::TableLocation {
         catalog: CatalogId::from_bytes(value.catalog().bytes())?,
         table: TableId::from_bytes(value.table_id().bytes())?,
-        storage_namespace: value
-            .storage_namespace()
-            .map(|id| NamespaceId::from_bytes(id.bytes()))
-            .transpose()?,
+        storage_namespace: NamespaceId::from_bytes(
+            value.storage_namespace().ok_or(ValidationError::Record)?.bytes(),
+        )?,
     })
 }
 
@@ -137,9 +134,7 @@ pub(super) fn encode_mapping<'buffer>(
     let namespace_id = builder.create_vector(mapping.namespace.as_bytes());
     let name = builder.create_string(&mapping.name);
     let operation = builder.create_vector(mapping.operation.as_bytes());
-    let storage_namespace = mapping
-        .storage_namespace
-        .map(|id| builder.create_vector(id.as_bytes()));
+    let storage_namespace = builder.create_vector(mapping.storage_namespace.as_bytes());
     Ok(FBTableMapping::create(
         builder,
         &FBTableMappingArgs {
@@ -153,17 +148,16 @@ pub(super) fn encode_mapping<'buffer>(
                 TableMappingState::Reserved => 0,
                 TableMappingState::Published => 1,
             },
-            storage_namespace,
+            storage_namespace: Some(storage_namespace),
         },
     ))
 }
 
 pub(super) fn decode_mapping(value: FBTableMapping<'_>) -> Result<TableMapping, ValidationError> {
     let mapping = TableMapping {
-        storage_namespace: value
-            .storage_namespace()
-            .map(|id| NamespaceId::from_bytes(id.bytes()))
-            .transpose()?,
+        storage_namespace: NamespaceId::from_bytes(
+            value.storage_namespace().ok_or(ValidationError::Record)?.bytes(),
+        )?,
         catalog: CatalogId::from_bytes(value.catalog().bytes())?,
         table: TableId::from_bytes(value.table_id().bytes())?,
         namespace: NamespaceId::from_bytes(value.namespace_id().bytes())?,

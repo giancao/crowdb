@@ -72,7 +72,6 @@ async fn changed_dropping_generation_discards_the_complete_old_empty_proof() {
         .unwrap();
     assert_eq!(ready.lifecycle, NamespaceLifecycle::Dropping);
     ready.lifecycle = NamespaceLifecycle::Ready;
-    ready.pending_operation = None;
     ready.admission_fence += 1;
     ready.mutation_revision += 1;
     // A rival's nonempty proof restored F2. A real creator now publishes a child.
@@ -211,7 +210,6 @@ async fn mapping_repair_finishes_ownerless_dropping_without_a_legacy_operation()
             .unwrap()
             .unwrap();
         assert_eq!(selected.lifecycle, NamespaceLifecycle::Dropping);
-        assert_eq!(selected.pending_operation, None);
         let page = NamespaceRecovery::new(store.clone())
             .repair_page(fixture.context, None)
             .await
@@ -225,7 +223,6 @@ async fn mapping_repair_finishes_ownerless_dropping_without_a_legacy_operation()
         if child {
             let restored = result.unwrap();
             assert_eq!(restored.lifecycle, NamespaceLifecycle::Ready);
-            assert_eq!(restored.pending_operation, None);
         } else {
             assert!(result.is_none());
         }

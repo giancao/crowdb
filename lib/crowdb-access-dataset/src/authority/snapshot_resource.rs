@@ -11,7 +11,7 @@ pub(super) const CANDIDATE_LIFETIME_SECONDS: u64 = 86400;
 /// Internal resource metadata; the public Snapshot representation stays unchanged.
 pub(crate) struct SnapshotResource {
     pub record: SnapshotRecord,
-    pub gc_after: Option<u64>,
+    pub gc_after: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -26,36 +26,21 @@ struct BorrowedSnapshot<'a> {
     gc_after: u64,
 }
 
-#[derive(Serialize)]
-struct BorrowedLegacySnapshot<'a> {
-    publication: &'a SnapshotPublication,
-}
-
 impl SnapshotResource {
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, AuthorityError> {
-        let version = bytes.get(..2).ok_or(AuthorityError::Corrupt)?;
-        match u16::from_le_bytes([version[0], version[1]]) {
-            1 => {
-                let stored: VersionedRecord<SnapshotRecord> = decode(bytes)?;
-                Ok(Self {
-                    record: stored.payload,
-                    gc_after: None,
-                })
-            }
-            2 => {
-                let stored: VersionedRecord<TimedSnapshot> = decode(bytes)?;
-                if stored.payload.gc_after == 0 {
-                    return Err(AuthorityError::Corrupt);
-                }
-                Ok(Self {
-                    record: SnapshotRecord {
-                        publication: stored.payload.publication,
-                    },
-                    gc_after: Some(stored.payload.gc_after),
-                })
-            }
-            _ => Err(AuthorityError::Corrupt),
+        if bytes.get(..2) != Some(2_u16.to_le_bytes().as_slice()) {
+            return Err(AuthorityError::Corrupt);
         }
+        let stored: VersionedRecord<TimedSnapshot> = decode(bytes)?;
+        if stored.payload.gc_after == 0 {
+            return Err(AuthorityError::Corrupt);
+        }
+        Ok(Self {
+            record: SnapshotRecord {
+                publication: stored.payload.publication,
+            },
+            gc_after: stored.payload.gc_after,
+        })
     }
 
     pub(crate) fn encode(&self) -> Result<Vec<u8>, AuthorityError> {
@@ -69,20 +54,19 @@ pub(crate) fn decode_snapshot(bytes: &[u8]) -> Result<SnapshotRecord, AuthorityE
 
 pub(super) fn encode_snapshot(
     publication: &SnapshotPublication,
-    gc_after: Option<u64>,
+    gc_after: u64,
 ) -> Result<Vec<u8>, AuthorityError> {
-    match gc_after {
-        Some(gc_after) if gc_after != 0 => bincode::serialize(&VersionedRecord {
-            version: 2,
-            payload: BorrowedSnapshot {
-                publication,
-                gc_after,
-            },
-        })
-        .map_err(|_| AuthorityError::Corrupt),
-        Some(_) => Err(AuthorityError::Corrupt),
-        None => super::encode(&BorrowedLegacySnapshot { publication }),
+    if gc_after == 0 {
+        return Err(AuthorityError::Corrupt);
     }
+    bincode::serialize(&VersionedRecord {
+        version: 2,
+        payload: BorrowedSnapshot {
+            publication,
+            gc_after,
+        },
+    })
+    .map_err(|_| AuthorityError::Corrupt)
 }
 
 fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, AuthorityError> {

@@ -137,6 +137,27 @@ async fn isolated_point_reads_preserve_rejection() {
 }
 
 #[tokio::test]
+async fn unavailable_point_reads_back_off_within_the_retry_budget() {
+    let peer = TestPointReadPeer::start(TestPointReply::Rejected).await;
+    let mut config = ClientConfig::new(vec![peer.endpoint.clone()]);
+    config.retry.max_retries = 2;
+    config.retry.backoff_base = Duration::from_millis(25);
+    config.retry.backoff_max = Duration::from_millis(40);
+    let client = PaxosKvClient::new(config);
+    client.seed_leader(0, 1, peer.endpoint.clone());
+    let start = std::time::Instant::now();
+    let result = client
+        .get(0, 1, b"/chunk/point", ReadMode::Linearizable, None)
+        .await;
+    assert!(
+        matches!(result, Err(Error::RetriesExhausted { attempts: 3, .. })),
+        "{result:?}"
+    );
+    assert_eq!(peer.state.gets.load(Ordering::Acquire), 3);
+    assert!(start.elapsed() >= Duration::from_millis(65));
+}
+
+#[tokio::test]
 async fn isolated_point_reads_keep_the_original_deadline() {
     let peer = TestPointReadPeer::start(TestPointReply::Held).await;
     let transport = PaxosKvRpcTransport::new().with_isolated_point_reads();
@@ -169,4 +190,65 @@ async fn failed_point_generation_does_not_evict_a_healthy_scan_pool() {
         5,
         "explicit clear must replace both pools; failed point reads must replace only their own generation"
     );
+}
+
+#[tokio::test]
+async fn unavailable_scan_stops_at_its_deadline_and_keeps_an_authorized_page() {
+    let peer = TestPointReadPeer::start(TestPointReply::ScanPageThenUnavailable).await;
+    let mut config = ClientConfig::new(vec![peer.endpoint.clone()]);
+    config.retry.backoff_base = Duration::from_secs(3);
+    let client = PaxosKvClient::new(config);
+    client.seed_leader(0, 1, peer.endpoint.clone());
+    let deadline = || {
+        Some(
+            u64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis(),
+            )
+            .unwrap()
+                + 350,
+        )
+    };
+    let partial = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.scan(
+            0,
+            1,
+            b"/bulk/",
+            b"",
+            b"",
+            0,
+            ReadMode::Linearizable,
+            None,
+            false,
+            deadline(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(partial.items.len(), 1);
+    assert_eq!(partial.read_slot, 17);
+    assert!(partial.timed_out && partial.truncated);
+    assert_eq!(peer.state.scans.load(Ordering::Acquire), 2);
+    let count = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.scan_count(
+            0,
+            1,
+            b"/bulk/",
+            b"",
+            b"",
+            0,
+            ReadMode::Linearizable,
+            None,
+            deadline(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(count.is_err(), "{count:?}");
+    assert_eq!(peer.state.scans.load(Ordering::Acquire), 3);
 }

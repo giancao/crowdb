@@ -103,7 +103,7 @@ def verify_file_admission(cluster):
         try:
             cluster.api(f"/api/nodes/{node}/disk-groups/{group}/disks/{disk['disk_id']}", method="DELETE", status=204)
         except AssertionError as error:
-            assert ": 409:" in str(error), error
+            assert ": 405:" in str(error), error
         else:
             raise AssertionError("legacy deletion bypassed retained disk lifecycle")
     cluster.command("restart", cluster.servers[0])

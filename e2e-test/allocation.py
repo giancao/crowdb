@@ -96,6 +96,10 @@ def create_network(cluster):
 def node_data(cluster, index, prepare_logs=True):
     data = (cluster.data_root / f"node{index}" / "data").resolve()
     data.mkdir(parents=True)
+    # Move the reserved media into this fresh mount without changing device or inode.
+    media = data.parent / "media"
+    if media.exists():
+        media.rename(data / "media")
     if prepare_logs:
         (data / "log").mkdir()
         (data / "log" / "container.log").touch()

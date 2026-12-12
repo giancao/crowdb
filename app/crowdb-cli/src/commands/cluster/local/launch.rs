@@ -148,6 +148,13 @@ pub(super) async fn run(docker: &Docker, record: &Launch) -> Result<()> {
     Ok(())
 }
 
+const PUBLIC_PORTS: [(u16, &str); 4] = [
+    (WEB_BASE, ""),
+    (crowdb_protocol::ACCESS_SERVER_HTTP_BASE, "S3"),
+    (crowdb_protocol::ACCESS_SERVER_ICEBERG_HTTP_BASE, "ICEBERG"),
+    (crowdb_protocol::ACCESS_SERVER_DATASET_HTTP_BASE, "DATASET"),
+];
+
 fn arguments(record: &Launch, index: u8) -> Vec<String> {
     let name = record.resource_name("container", index);
     let network = record.resource_name("network", 0);
@@ -172,16 +179,9 @@ fn arguments(record: &Launch, index: u8) -> Vec<String> {
             &format!("type=bind,source={directory},target={OVERRIDES_TARGET},readonly"),
         ]));
     }
-    let base = record.port_base + u16::from(index - 1) * if record.version < 3 { 10 } else { 1 };
-    for ((offset, protocol), internal) in [(0_u16, ""), (1, "S3"), (2, "ICEBERG"), (3, "DATASET")]
-        .into_iter()
-        .zip(record.container_ports())
-    {
-        let offset = if record.version < 3 {
-            offset
-        } else {
-            internal - WEB_BASE
-        };
+    let base = record.port_base + u16::from(index - 1);
+    for (internal, protocol) in PUBLIC_PORTS {
+        let offset = internal - WEB_BASE;
         args.extend(strings(&[
             "-p",
             &format!("127.0.0.1:{}:{internal}", base + offset),
@@ -205,14 +205,10 @@ fn arguments(record: &Launch, index: u8) -> Vec<String> {
 
 pub(super) fn verify(item: &Value, record: &Launch, index: u8) -> Result<()> {
     require_owned(item, record, "container")?;
-    let base = record.port_base + u16::from(index - 1) * if record.version < 3 { 10 } else { 1 };
+    let base = record.port_base + u16::from(index - 1);
     let mut ports = serde_json::Map::new();
-    for (offset, internal) in (0_u16..).zip(record.container_ports()) {
-        let offset = if record.version < 3 {
-            offset
-        } else {
-            internal - WEB_BASE
-        };
+    for (internal, _) in PUBLIC_PORTS {
+        let offset = internal - WEB_BASE;
         ports.insert(
             format!("{internal}/tcp"),
             json!([{"HostIp":"127.0.0.1", "HostPort":(base+offset).to_string()}]),
@@ -262,15 +258,8 @@ pub(super) fn verify(item: &Value, record: &Launch, index: u8) -> Result<()> {
         format!("CROWDB_CLUSTER={}", record.cluster),
         format!("CROWDB_INITIAL_VOTERS={}", record.nodes),
     ];
-    for ((offset, protocol), internal) in [(1_u16, "S3"), (2, "ICEBERG"), (3, "DATASET")]
-        .into_iter()
-        .zip(record.container_ports().into_iter().skip(1))
-    {
-        let offset = if record.version < 3 {
-            offset
-        } else {
-            internal - WEB_BASE
-        };
+    for (internal, protocol) in PUBLIC_PORTS.into_iter().skip(1) {
+        let offset = internal - WEB_BASE;
         expected.push(format!(
             "CROWDB_{protocol}_PUBLIC_URI=http://127.0.0.1:{}",
             base + offset

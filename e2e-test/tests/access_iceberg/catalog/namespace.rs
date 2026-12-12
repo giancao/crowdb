@@ -23,7 +23,7 @@ pub async fn verify_name_index(stack: &TestNativeStorage, catalog: CatalogId) {
             namespace: NamespaceId::random(),
             name_epoch: 1,
             operation: OperationId::random(),
-            state: NamespaceMappingState::Reserved,
+            state: NamespaceMappingState::ReservedResource,
         };
         let key = name_key(catalog, parent, name).unwrap().encode().unwrap();
         let bytes = StorageRecord::NamespaceMapping(mapping.clone()).encode().unwrap();

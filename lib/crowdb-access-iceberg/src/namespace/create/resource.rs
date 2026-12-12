@@ -52,7 +52,6 @@ impl NamespaceCreator {
             admission_fence: 1,
             mutation_revision: 1,
             lifecycle: NamespaceLifecycle::Ready,
-            pending_operation: None,
             creating_child: None,
             rename: None,
             properties: request.properties.clone(),
@@ -140,10 +139,6 @@ impl NamespaceCreator {
                     if self.settle_resource_mapping(context, &existing, budget).await? {
                         return Ok(false);
                     }
-                }
-                NamespaceMappingState::Reserved => {
-                    Box::pin(self.resume_with_budget(context, existing.operation, budget)).await?;
-                    return Err(CatalogError::Busy);
                 }
                 NamespaceMappingState::Published => {
                     let child_key = authority_key(existing.catalog, existing.namespace);

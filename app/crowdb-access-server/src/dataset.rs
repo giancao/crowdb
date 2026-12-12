@@ -4,7 +4,6 @@
 mod api;
 mod cleanup;
 use cleanup::start_cleanup;
-mod legacy;
 mod models;
 
 use std::convert::Infallible;
@@ -13,7 +12,7 @@ use std::time::Duration;
 
 use crowdb_access_dataset::{
     AuthorityError, ChunkKvDatasetStore, ChunkPayloadStorage, DatasetAuthority, DatasetReadService,
-    DatasetSnapshotRequest, DatasetUploads, UploadedChunkReader,
+    DatasetUploads, UploadedChunkReader,
 };
 use crowdb_chunk_kv_client::{
     ChunkKvClient, ChunkKvRpcTransport, ClientConfig as ChunkKvConfig, Group0ChunkKvRangeCatalogSource,
@@ -52,11 +51,23 @@ impl DatasetHttpService {
         if request.uri().path().starts_with("/api/dataset/") {
             self.handle_api(request).await
         } else {
-            self.handle_legacy(request)
-                .await
-                .map(|full| full.map_err(|never| match never {}).boxed_unsync())
+            Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .body(body(Bytes::new()))
+                .expect("static 404 response")
         }
     }
+
+    fn authorized(&self, request: &Request<Incoming>) -> bool {
+        let Some(expected) = &self.bearer else { return true };
+        request
+            .headers()
+            .get(hyper::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .is_some_and(|value| value.as_bytes() == expected.as_bytes())
+    }
+
     #[must_use]
     pub fn new(reads: Arc<DatasetReadService>, request_timeout: Duration) -> Self {
         Self {
@@ -110,18 +121,6 @@ fn status_for_authority(error: &AuthorityError) -> StatusCode {
     }
 }
 
-async fn decode_snapshot_request(
-    request: Request<Incoming>,
-    timeout: Duration,
-) -> Option<DatasetSnapshotRequest> {
-    let body = tokio::time::timeout(timeout, request.into_body().collect())
-        .await
-        .ok()?
-        .ok()?
-        .to_bytes();
-    bincode::deserialize(&body).ok()
-}
-
 /// Runs Dataset as a standalone Access Server command.
 ///
 /// # Errors
@@ -144,14 +143,25 @@ pub async fn run_with_shutdown(
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<(), BoxError> {
     let (access, arguments) = crate::config::load_args(arguments)?;
+    run_configured(&access, &arguments, shutdown).await
+}
+
+/// Runs a listener using the process's validated startup configuration.
+/// # Errors
+/// Returns authentication, storage, argument, or listener failures.
+pub async fn run_configured(
+    access: &crate::config::AccessConfig,
+    arguments: &[String],
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Result<(), BoxError> {
     if !arguments.is_empty() && arguments != ["serve"] {
         return Err("unexpected Dataset server arguments".into());
     }
+    let bearer = crate::config::AccessSecrets::load(access.common.credentials_file.as_deref())?.dataset()?;
     let address = access
         .dataset
         .listen
         .clone()
-        .or_else(|| std::env::var("CROWDB_DATASET_LISTEN").ok())
         .unwrap_or_else(|| format!("127.0.0.1:{}", crowdb_protocol::ACCESS_SERVER_DATASET_HTTP_BASE));
     let _: std::net::SocketAddr = address.parse()?;
     let seeds = if access.common.management_seeds.is_empty() {
@@ -169,7 +179,10 @@ pub async fn run_with_shutdown(
     }
     let control = Arc::new(PaxosKvClient::new(KvConfig::new(seeds.clone())));
     let source = Arc::new(Group0ChunkKvRangeCatalogSource::from_shared(Arc::clone(&control)));
-    let chunk_config = ChunkKvConfig::default();
+    let chunk_config = ChunkKvConfig {
+        catalog_refresh_interval_ms: access.common.route_refresh_interval_ms,
+        ..Default::default()
+    };
     let transport = Arc::new(ChunkKvRpcTransport::with_config(
         chunk_config.max_owner_connections,
         1,
@@ -187,6 +200,7 @@ pub async fn run_with_shutdown(
         control,
         access.dataset.max_in_flight,
         access.dataset_small_write(),
+        access.common.route_refresh_interval_ms,
     )
     .await?;
     let uploads = Arc::new(DatasetUploads::new(
@@ -214,18 +228,7 @@ pub async fn run_with_shutdown(
         DatasetHttpService::new(reads, Duration::from_secs(access.dataset.request_timeout_seconds))
             .with_api_capacity(access.dataset.max_in_flight)
             .with_uploads(Arc::clone(&uploads));
-    let bearer = std::env::var("CROWDB_DATASET_READ_TOKEN").ok().or_else(|| {
-        std::env::var("CROWDB_S3_MASTER_KEY")
-            .ok()
-            .filter(|key| !key.is_empty())
-            .map(|key| crowdb_protocol::dataset_auth::deployment_bearer(&key))
-    });
-    if let Some(token) = bearer {
-        if token.is_empty() {
-            return Err("CROWDB_DATASET_READ_TOKEN must not be empty".into());
-        }
-        service = service.with_bearer(Arc::<str>::from(token));
-    }
+    service = service.with_bearer(Arc::<str>::from(bearer));
     let listener = TcpListener::bind(address).await?;
     let expiry = start_cleanup(authority, Some(uploads));
     let result = serve(listener, Arc::new(service), shutdown).await;
@@ -251,11 +254,12 @@ async fn connect_payloads(
     control: Arc<PaxosKvClient>,
     capacity: usize,
     mut small_write: crowdb_chunk_client::SmallWritePolicy,
+    refresh_ms: std::num::NonZeroU64,
 ) -> Result<crowdb_chunk_client::ChunkIoClient, BoxError> {
     use crowdb_chunk_client::{ChunkIoClient, ChunkIoClientConfig};
     small_write.max_pipelines = capacity.clamp(1, 8);
     small_write.memory_budget = 128 * 1024 * 1024;
-    Ok(ChunkIoClient::connect_with_kv(
+    Ok(ChunkIoClient::connect_with_route_refresh(
         ChunkIoClientConfig {
             management_seeds: seeds,
             diskio_connections_per_endpoint: 4,
@@ -263,6 +267,9 @@ async fn connect_payloads(
             small_write,
         },
         control,
+        crowdb_chunk_client::ChunkReadPolicy::default(),
+        None,
+        refresh_ms,
     )
     .await?)
 }
@@ -310,27 +317,6 @@ pub async fn serve(
         while connections.join_next().await.is_some() {}
     }
     Ok(())
-}
-
-fn response(status: StatusCode, body: Vec<u8>) -> Response<Full<Bytes>> {
-    Response::builder()
-        .status(status)
-        .body(Full::new(Bytes::from(body)))
-        .unwrap()
-}
-
-fn cancelled_status() -> StatusCode {
-    StatusCode::from_u16(499).expect("499 is a valid HTTP status")
-}
-
-fn encode<T: serde::Serialize>(status: StatusCode, value: &T) -> Response<Full<Bytes>> {
-    match bincode::serialize(value) {
-        Ok(body) => response(status, body),
-        Err(_) => response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            b"response encoding failed".to_vec(),
-        ),
-    }
 }
 
 fn unix_seconds() -> u64 {

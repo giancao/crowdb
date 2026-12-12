@@ -165,12 +165,8 @@ fn authority(test: &TestTableHttp) -> BTreeMap<Vec<u8>, StoredValue> {
         .filter(|(key, _)| {
             matches!(
                 StorageKey::decode(key),
-                Ok(StorageKey::Legacy(IcebergKey::Catalog {
-                    scope: CatalogScope::TableHead
-                        | CatalogScope::TableName
-                        | CatalogScope::File
-                        | CatalogScope::FileLocation
-                        | CatalogScope::Reclamation,
+                Ok(StorageKey::CatalogOrSystem(IcebergKey::Catalog {
+                    scope: CatalogScope::TableName | CatalogScope::Reclamation,
                     ..
                 }) | StorageKey::NativeTable(TableStorageKey {
                     scope: TableStorageScope::Head | TableStorageScope::File,
@@ -225,7 +221,7 @@ async fn lost_drop_reply_retries_the_current_name_and_preserves_exact_purge_owne
             .filter(|key| {
                 matches!(
                     StorageKey::decode(key).unwrap(),
-                    StorageKey::Legacy(IcebergKey::Catalog {
+                    StorageKey::CatalogOrSystem(IcebergKey::Catalog {
                         scope: CatalogScope::Reclamation,
                         ..
                     })
@@ -269,10 +265,7 @@ async fn delete(client: &reqwest::Client, path: &str, identity: &str) -> reqwest
 fn is_file(key: &[u8]) -> bool {
     matches!(
         StorageKey::decode(key).unwrap(),
-        StorageKey::Legacy(IcebergKey::Catalog {
-            scope: CatalogScope::File | CatalogScope::FileLocation,
-            ..
-        }) | StorageKey::NativeTable(TableStorageKey {
+        StorageKey::NativeTable(TableStorageKey {
             scope: TableStorageScope::File,
             ..
         })

@@ -9,9 +9,7 @@ use crowdb_access_iceberg::{
     key::{IcebergKey, NamespaceId, OperationId, TableId},
     operation::mutation_identity,
     record::StorageRecord,
-    table::{
-        head_key, name_key, TableHead, TableLifecycle, TableMapping, TableMappingState, TableRepository,
-    },
+    table::{name_key, TableHead, TableLifecycle, TableMapping, TableMappingState, TableRepository},
 };
 
 fn head(record: &FileRecord) -> TableHead {
@@ -36,7 +34,7 @@ fn head(record: &FileRecord) -> TableHead {
 
 fn mapping(head: &TableHead) -> TableMapping {
     TableMapping {
-        storage_namespace: None,
+        storage_namespace: head.storage_location().storage_namespace,
         catalog: head.catalog,
         namespace: head.namespace,
         name: head.name.clone(),
@@ -47,8 +45,12 @@ fn mapping(head: &TableHead) -> TableMapping {
     }
 }
 
-async fn put(store: &common::TestStore, key: IcebergKey, record: StorageRecord) {
-    let key = key.encode().unwrap();
+async fn put(
+    store: &common::TestStore,
+    key: impl crowdb_access_iceberg::record::StorageRecordKey,
+    record: StorageRecord,
+) {
+    let key = key.storage_bytes().unwrap();
     let bytes = record.encode().unwrap();
     let previous = store.get(&key).await.unwrap();
     let expected = previous.as_ref().map(|value| value.bytes.as_slice());
@@ -68,8 +70,11 @@ async fn new_fixture() -> fixture::TestFile {
             suffix: Vec::new(),
         },
         StorageRecord::Authority(
-            crowdb_access_iceberg::catalog::CatalogAuthority::new(fixture.context.catalog, "test".into())
-                .unwrap(),
+            crowdb_access_iceberg::catalog::CatalogAuthority::new_native(
+                fixture.context.catalog,
+                "test".into(),
+            )
+            .unwrap(),
         ),
     )
     .await;
@@ -82,11 +87,11 @@ async fn name_mappings_preserve_storage_namespace_across_live_namespace_moves() 
     let mut file = fixture.record("metadata/one.json", b"{}");
     let mut location = file.location.table();
     let storage_namespace = NamespaceId::random();
-    location.storage_namespace = Some(storage_namespace);
+    location.storage_namespace = storage_namespace;
     file.location = location.file("metadata/one.json").unwrap();
     let mut head = head(&file);
     let mut mapping = mapping(&head);
-    mapping.storage_namespace = Some(storage_namespace);
+    mapping.storage_namespace = storage_namespace;
     assert!(mapping.resolves(&head));
     FileRepository::new(fixture.store.clone())
         .publish(fixture.context, &file)
@@ -167,7 +172,7 @@ async fn name_mappings_preserve_storage_namespace_across_live_namespace_moves() 
         StorageRecord::decode(&key, &record.encode().unwrap()).unwrap(),
         record
     );
-    mapping.storage_namespace = Some(NamespaceId::random());
+    mapping.storage_namespace = NamespaceId::random();
     assert!(!mapping.resolves(&head));
 }
 
@@ -183,7 +188,7 @@ async fn selection_pins_one_head_and_immutable_metadata_generation() {
     let mapping = mapping(&head);
     put(
         &fixture.store,
-        head_key(head.catalog, head.table),
+        crowdb_access_iceberg::table::storage_head_key(head.storage_location()),
         StorageRecord::TableHead(Box::new(head.clone())),
     )
     .await;
@@ -212,7 +217,7 @@ async fn selection_pins_one_head_and_immutable_metadata_generation() {
     head.metadata_digest = second_file.digest;
     put(
         &fixture.store,
-        head_key(head.catalog, head.table),
+        crowdb_access_iceberg::table::storage_head_key(head.storage_location()),
         StorageRecord::TableHead(Box::new(head.clone())),
     )
     .await;
@@ -255,7 +260,7 @@ async fn reservations_stale_names_and_tombstones_do_not_resolve() {
         }
         put(
             &fixture.store,
-            head_key(head.catalog, head.table),
+            crowdb_access_iceberg::table::storage_head_key(head.storage_location()),
             StorageRecord::TableHead(Box::new(head.clone())),
         )
         .await;
@@ -296,7 +301,7 @@ async fn corrupt_selected_file_is_not_reported_as_table_absence() {
         }
         put(
             &fixture.store,
-            head_key(head.catalog, head.table),
+            crowdb_access_iceberg::table::storage_head_key(head.storage_location()),
             StorageRecord::TableHead(Box::new(head.clone())),
         )
         .await;
@@ -323,10 +328,21 @@ async fn bounded_table_records_round_trip_and_reject_wrong_keys_and_versions() {
         let bytes = record.encode().unwrap();
         assert!(bytes.len() < 4096);
         assert_eq!(
-            StorageRecord::decode(&head_key(head.catalog, head.table), &bytes).unwrap(),
+            StorageRecord::decode(
+                &crowdb_access_iceberg::table::storage_head_key(head.storage_location()),
+                &bytes
+            )
+            .unwrap(),
             record
         );
-        assert!(StorageRecord::decode(&head_key(head.catalog, TableId::random()), &bytes).is_err());
+        assert!(StorageRecord::decode(
+            &crowdb_access_iceberg::table::storage_head_key(crowdb_access_iceberg::file::TableLocation {
+                table: TableId::random(),
+                ..head.storage_location()
+            }),
+            &bytes
+        )
+        .is_err());
     }
     let mapping = mapping(&head);
     let record = StorageRecord::TableMapping(mapping.clone());

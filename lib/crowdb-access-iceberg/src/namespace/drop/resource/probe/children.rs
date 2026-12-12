@@ -6,8 +6,7 @@ use crate::{
     error::ValidationError,
     key::IcebergKey,
     namespace::{
-        authority_key, retire_absent_namespace, NamespaceAction, NamespaceDropper, NamespaceJournal,
-        NamespaceMappingState, NamespaceSlot,
+        authority_key, retire_absent_namespace, NamespaceDropper, NamespaceMappingState, NamespaceSlot,
     },
     operation::mutation_identity,
     record::StorageRecord,
@@ -35,26 +34,6 @@ impl NamespaceDropper {
             self.creator
                 .settle_resource_mapping(context, &mapping, budget)
                 .await?;
-            return Ok(DropProbe::Restart);
-        }
-        if mapping.state == NamespaceMappingState::Reserved {
-            let owner = NamespaceJournal::new(self.creator.repository.store.clone())
-                .load(context, mapping.operation)
-                .await?
-                .ok_or(ValidationError::Record)?;
-            if owner.action != NamespaceAction::Create
-                || owner.parent != mapping.parent
-                || owner.namespace != mapping.namespace
-                || owner.identifier.parent().as_ref() != Some(&binding.identifier)
-                || owner.identifier.name() != mapping.name
-            {
-                return Err(ValidationError::Record.into());
-            }
-            Box::pin(
-                self.creator
-                    .resume_with_budget(context, mapping.operation, budget),
-            )
-            .await?;
             return Ok(DropProbe::Restart);
         }
         let key = authority_key(context.catalog, mapping.namespace);
@@ -107,13 +86,13 @@ impl NamespaceDropper {
             return Err(ValidationError::IdentityMismatch.into());
         }
         if mapping.state == crate::table::TableMappingState::Reserved {
-            Box::pin(crate::commit::TableCreator::help_reservation(
-                self.creator.repository.store.clone(),
-                self.creator.names.clone(),
-                context,
-                &mapping,
-                budget,
-            ))
+            Box::pin(
+                crate::table::TableRenames::from_parts(
+                    self.creator.repository.store.clone(),
+                    self.creator.names.clone(),
+                )
+                .help_reserved(context, &mapping),
+            )
             .await?;
             return Ok(DropProbe::Restart);
         }

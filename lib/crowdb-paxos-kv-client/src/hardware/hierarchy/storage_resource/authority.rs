@@ -6,9 +6,7 @@
 use crate::{Error, GetOutcome, PaxosKvClient, ReadMode, Result};
 use crowdb_protocol::disk_storage::DiskStorageRecord;
 use serde::Deserialize;
-use std::collections::BTreeMap;
-
-pub(super) type Hosts = BTreeMap<u64, String>;
+use std::collections::BTreeSet;
 
 #[derive(Deserialize)]
 struct Registry {
@@ -24,7 +22,7 @@ struct AdmissionNode {
     cancelled: bool,
 }
 
-pub(super) async fn hosts(kv: &PaxosKvClient, record: &DiskStorageRecord) -> Result<Hosts> {
+pub(super) async fn verify_host(kv: &PaxosKvClient, record: &DiskStorageRecord) -> Result<()> {
     let GetOutcome::Found { value, .. } = kv
         .get(0, 0, b"/deployment/nodes", ReadMode::Linearizable, None)
         .await?
@@ -41,19 +39,14 @@ pub(super) async fn hosts(kv: &PaxosKvClient, record: &DiskStorageRecord) -> Res
     if registry.nodes.len() > 4096 {
         return Err(Error::Server("physical node authority exceeds bound".into()));
     }
-    let backing = record
-        .physical_backing
-        .as_ref()
-        .ok_or_else(|| Error::Server("physical backing missing".into()))?;
-    let mut hosts = Hosts::new();
+    let backing = &record.physical_backing;
+    let mut ids = BTreeSet::new();
     let mut authorized = false;
     for node in registry.nodes {
         if node.physical_host_id.is_empty()
             || node.physical_host_id.len() > 256
             || node.physical_host_id.contains('\0')
-            || hosts
-                .insert(node.node_id, node.physical_host_id.clone())
-                .is_some()
+            || !ids.insert(node.node_id)
         {
             return Err(Error::Server(
                 "physical node authority is invalid or ambiguous".into(),
@@ -71,5 +64,5 @@ pub(super) async fn hosts(kv: &PaxosKvClient, record: &DiskStorageRecord) -> Res
             "physical resource host differs from confirmed node admission".into(),
         ));
     }
-    Ok(hosts)
+    Ok(())
 }

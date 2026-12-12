@@ -11,9 +11,15 @@ fi
 if [[ ${1:-} == --tmp-only ]]; then
     exec python container/oci-image/clean-test-disks.py "$@"
 fi
+if [[ ${1:-} == --build-cache ]]; then
+    exec python container/oci-image/clean-test-disks.py "$@"
+fi
 if [[ $# -gt 1 || ( $# -eq 1 && $1 != --runtime-only ) ]]; then
-    echo 'usage: pixi run clean [--runtime-only | --tmp-only [--dry-run] | --e2e-artifacts [--dry-run] [DIR...]]' >&2
+    echo 'usage: pixi run clean [--runtime-only | --tmp-only [--dry-run] | --e2e-artifacts [--dry-run] [DIR...] | --build-cache [--dry-run] [--max-age-days DAYS]]' >&2
     exit 2
+fi
+if [[ $# -eq 0 ]]; then
+    python container/oci-image/clean-test-disks.py --report-build-cache
 fi
 bash tools/pixi-tasks/clean-env.sh
 if [[ $# -eq 1 ]]; then

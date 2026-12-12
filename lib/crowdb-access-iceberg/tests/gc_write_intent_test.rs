@@ -63,7 +63,7 @@ impl TestWrites {
     }
 
     async fn retire(&self) -> GcTask {
-        let mut authority = CatalogAuthority::new(self.file.context.catalog, "old".into()).unwrap();
+        let mut authority = CatalogAuthority::new_native(self.file.context.catalog, "old".into()).unwrap();
         authority.lifecycle = CatalogLifecycle::Retired;
         let key = IcebergKey::Catalog {
             catalog: self.file.context.catalog,

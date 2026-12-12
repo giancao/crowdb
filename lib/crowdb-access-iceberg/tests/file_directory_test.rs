@@ -8,7 +8,7 @@ fn directory(count: usize) -> ChunkDirectory {
     ChunkDirectory {
         owner: FileIdentity {
             table: TableLocation {
-                storage_namespace: None,
+                storage_namespace: crowdb_access_iceberg::key::NamespaceId::random(),
                 catalog: CatalogId::random(),
                 table: TableId::random(),
             },
@@ -39,7 +39,7 @@ fn directory(count: usize) -> ChunkDirectory {
 #[test]
 fn native_directories_preserve_storage_namespace_and_reject_foreign_owners() {
     let mut node = directory(2);
-    node.owner.table.storage_namespace = Some(crowdb_access_iceberg::key::NamespaceId::random());
+    node.owner.table.storage_namespace = crowdb_access_iceberg::key::NamespaceId::random();
     let bytes = node.encode().unwrap();
     assert_eq!(&bytes[..5], b"ICEN\x02");
     assert_eq!(
@@ -47,10 +47,12 @@ fn native_directories_preserve_storage_namespace_and_reject_foreign_owners() {
         node
     );
     let mut foreign = node.owner;
-    foreign.table.storage_namespace = Some(crowdb_access_iceberg::key::NamespaceId::random());
+    foreign.table.storage_namespace = crowdb_access_iceberg::key::NamespaceId::random();
     assert!(ChunkDirectory::decode(&bytes, foreign, node.height, node.length().unwrap()).is_err());
-    foreign.table.storage_namespace = None;
-    assert!(ChunkDirectory::decode(&bytes, foreign, node.height, node.length().unwrap()).is_err());
+    let mut retired = bytes;
+    retired[..5].copy_from_slice(b"ICEN\x01");
+    retired.drain(21..37);
+    assert!(ChunkDirectory::decode(&retired, node.owner, node.height, node.length().unwrap()).is_err());
 }
 
 #[test]
@@ -104,7 +106,7 @@ fn directories_reject_invalid_addresses_versions_children_and_overflow() {
         assert!(broken.encode().is_err());
     }
     let mut bytes = node.encode().unwrap();
-    bytes[4] = 2;
+    bytes[4] = 3;
     assert!(ChunkDirectory::decode(&bytes, node.owner, 1, 200).is_err());
     bytes = node.encode().unwrap();
     bytes.push(0);

@@ -208,14 +208,26 @@ impl TransitionExecutor {
         &self,
         transition: &TransferTransition,
     ) -> Result<(), MonitorError> {
-        if let Some(partition) = self.service.hosted_partition(transition.partition_id) {
+        if let Some(partition) = self.service.prepared_transfer_target(transition.partition_id) {
             let snapshot = partition.snapshot();
             if snapshot.ownership_epoch == transition.target_epoch
-                && snapshot.lifecycle == crowdb_chunk_kv::PartitionLifecycle::Prepared
+                && matches!(
+                    snapshot.lifecycle,
+                    crowdb_chunk_kv::PartitionLifecycle::Prepared
+                        | crowdb_chunk_kv::PartitionLifecycle::TransferFencing
+                        | crowdb_chunk_kv::PartitionLifecycle::TransferQuiesced
+                )
             {
                 self.release_transfer_generation_pin(transition).await?;
+                partition
+                    .suspend_for_shutdown(transition.target_epoch)
+                    .await
+                    .map_err(|error| plan_error(&error.to_string()))?;
                 self.service
                     .discard_prepared_transfer_target(transition.partition_id, transition.target_epoch);
+                tokio::spawn(async move {
+                    let _ = partition.close().await;
+                });
             }
         }
         Ok(())
@@ -316,17 +328,38 @@ impl TransitionExecutor {
         let hosted = self
             .service
             .hosted_partition(transition.partition_id)
-            .filter(|partition| {
-                let snapshot = partition.snapshot();
-                snapshot.ownership_epoch == transition.target_epoch
-                    && snapshot.lifecycle == crowdb_chunk_kv::PartitionLifecycle::Prepared
-            });
+            .filter(|partition| ChunkKvService::prepared_transfer_target_matches(partition, &entry));
         let partition = if let Some(partition) = hosted.as_ref() {
             if transition.phase == TransferPhase::CatchupPublished {
                 self.storage.catch_up_transfer_target(partition, &entry).await?;
             }
             partition.clone()
         } else {
+            if let Some(stale) = self
+                .service
+                .prepared_transfer_target(transition.partition_id)
+                .filter(|partition| {
+                    let snapshot = partition.snapshot();
+                    matches!(
+                        snapshot.lifecycle,
+                        crowdb_chunk_kv::PartitionLifecycle::Prepared
+                            | crowdb_chunk_kv::PartitionLifecycle::TransferFencing
+                            | crowdb_chunk_kv::PartitionLifecycle::TransferQuiesced
+                    ) && snapshot.ownership_epoch <= transition.target_epoch
+                })
+            {
+                let old_epoch = stale.snapshot().ownership_epoch;
+                stale
+                    .suspend_for_shutdown(old_epoch)
+                    .await
+                    .map_err(|error| plan_error(&error.to_string()))?;
+                self.service
+                    .discard_prepared_transfer_target(transition.partition_id, old_epoch);
+                stale
+                    .close()
+                    .await
+                    .map_err(|error| plan_error(&error.to_string()))?;
+            }
             self.storage
                 .recover_partition(&entry)
                 .await

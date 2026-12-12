@@ -43,11 +43,30 @@ impl ChunkIoClient {
         read_policy: ChunkReadPolicy,
         rdma: Option<crowdb_rpc_ffi::RdmaConfig>,
     ) -> Result<Self> {
+        Self::connect_with_route_refresh(
+            config,
+            kv,
+            read_policy,
+            rdma,
+            std::num::NonZeroU64::new(5_000).unwrap_or(std::num::NonZeroU64::MIN),
+        )
+        .await
+    }
+
+    /// Connects embedded storage clients with their host's route refresh interval.
+    pub async fn connect_with_route_refresh(
+        config: ChunkIoClientConfig,
+        kv: Arc<PaxosKvClient>,
+        read_policy: ChunkReadPolicy,
+        rdma: Option<crowdb_rpc_ffi::RdmaConfig>,
+        refresh_ms: std::num::NonZeroU64,
+    ) -> Result<Self> {
         let service = ServiceRegistryClient::from_shared(kv.clone());
         let hardware = HardwareClient::from_shared(kv.clone());
         let range_binding = discover_current_range_bindings(&service, kv.clone()).await?;
         let chunkdb_transport = Arc::new(ChunkdbRpcTransport::new());
-        let mut chunkdb = ChunkdbClient::new(service.clone(), Arc::clone(&chunkdb_transport));
+        let mut chunkdb = ChunkdbClient::new(service.clone(), Arc::clone(&chunkdb_transport))
+            .with_registry_refresh_interval(refresh_ms);
         if let Some(range_binding) = range_binding {
             chunkdb = chunkdb.with_range_binding(range_binding);
         }
@@ -58,6 +77,7 @@ impl ChunkIoClient {
                 &service,
                 &hardware,
                 crowdb_diskio_client::DiskioClientConfig {
+                    topology_refresh_interval_ms: refresh_ms,
                     normal_connections_per_endpoint: config.diskio_connections_per_endpoint,
                     rpc_workers: config.diskio_rpc_workers,
                     rdma,

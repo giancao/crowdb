@@ -130,7 +130,7 @@ impl OpContext {
     /// Like [`Self::with_shared_client`] but does NOT call
     /// `kv.seed_leader(0, 0, ...)`. Use this when the shared client
     /// may already have a better leader hint from a prior
-    /// `ops::cluster::init` or from a `NotLeaderHint` response, and
+    /// `ops::cluster::init_prepared` or from a `NotLeaderHint` response, and
     /// the caller only has a fallback (possibly stale) endpoint.
     /// `mgmt_seeds` are still applied so topology discovery can find
     /// new nodes.

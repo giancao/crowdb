@@ -8,7 +8,7 @@
 #![allow(unsafe_code)]
 #![allow(dead_code)] // Wired in Phase 7 (server wiring)
 
-//! crowdb-rpc handler set for the KV consensus service (R32 migration).
+//! crowdb-rpc handler set for the KV consensus service (migration).
 //!
 //! Each handler dispatches by `msg_type` to the existing consensus
 //! logic — the same logic bodies as the former `PxReplicaService` in
@@ -59,7 +59,6 @@ pub struct PxRpcService {
     store: Arc<PxKvStore>,
     rt: Handle,
     snapshots: Arc<SnapshotRegistry>,
-    cluster_id: Option<String>,
 }
 
 fn spawn_request<F>(rt: &Handle, operation: &'static str, store_id: u64, future: F)
@@ -125,12 +124,7 @@ impl PxRpcService {
                 registry.reap_expired();
             }
         });
-        Self {
-            store,
-            rt,
-            snapshots,
-            cluster_id: std::env::var("CROWDB_PAXOS_KV_CLUSTER_ID").ok(),
-        }
+        Self { store, rt, snapshots }
     }
 
     /// Register all consensus request handlers into the `RpcServer`.
@@ -227,7 +221,7 @@ impl PxRpcService {
         else {
             return true;
         };
-        if target.target_cluster_id() != self.cluster_id.as_deref() {
+        if target.target_cluster_id() != self.store.cluster_id.as_deref() {
             return false;
         }
         target.target_replica_id() == 0

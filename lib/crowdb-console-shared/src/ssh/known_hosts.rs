@@ -74,13 +74,9 @@ pub(crate) struct KnownHostsStore {
 }
 
 impl KnownHostsStore {
-    /// Default file path: `$CROWDB_PAXOS_KV_KNOWN_HOSTS` if set, else
-    /// `~/.crowdb-paxos-kv/known_hosts`.
+    /// Standalone default for address-based SSH verification.
     #[must_use]
     pub(crate) fn default_path() -> Option<PathBuf> {
-        if let Ok(p) = std::env::var("CROWDB_PAXOS_KV_KNOWN_HOSTS") {
-            return Some(PathBuf::from(p));
-        }
         dirs::home_dir().map(|h| h.join(".crowdb-paxos-kv").join("known_hosts"))
     }
 

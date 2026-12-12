@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! Integration tests for R27 `ReadIndex` batching: concurrent
+//! Integration tests for `ReadIndex` batching: concurrent
 //! linearizable reads with an expired lease coalesce onto a single
 //! heartbeat round instead of one round per read.
 //!
@@ -173,6 +173,10 @@ async fn readindex_batch_propagates_no_quorum_to_all_waiters() {
             .expect("read did not complete")
             .expect("task joined");
         assert!(!r.ok, "no-quorum batched read must not succeed");
+        assert_eq!(
+            r.error_code,
+            crowdb_paxos_kv::rpc::KvErrorCode::KvErrorUnavailable as i32
+        );
         assert!(
             r.not_leader_hint.is_empty(),
             "no-quorum surfaces as Unavailable, not a NotLeader redirect"

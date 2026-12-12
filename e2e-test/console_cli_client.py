@@ -37,7 +37,7 @@ class CliClient:
         return environment
 
     def arguments(self, *arguments):
-        return [str(self.bundle / "crowdb-cli"), "--cluster", self.run_id, *arguments]
+        return [str(self.bundle / "crowdb-cli"), "--cluster", self.run_id, "--ssh-known-hosts", str(self.root / "known_hosts"), *arguments]
 
     def invoke(self, *arguments, endpoint=None, expected_exit=0):
         self.phase_number += 1

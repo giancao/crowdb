@@ -63,7 +63,9 @@ class TaskEntrypointsTest(unittest.TestCase):
     def test_full_clean_stops_recorded_processes_before_deleting_state_and_artifacts(self):
         result, commands = self.execute('clean-build.sh')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(commands[0], 'runtime-clean')
+        self.assertEqual(commands[:2], [
+            'python container/oci-image/clean-test-disks.py --report-build-cache', 'runtime-clean',
+        ])
         self.assertTrue(any(command.startswith('sudo ') and command.endswith('cargo clean')
                             for command in commands))
         self.assertIn('sudo rm -rf -- sdk/target', commands)
@@ -79,10 +81,19 @@ class TaskEntrypointsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(commands, ['python container/oci-image/clean-test-disks.py --dry-run'])
 
+    def test_build_cache_preview_skips_the_full_clean(self):
+        result, commands = self.execute('clean-build.sh', ['--build-cache', '--dry-run', '--max-age-days', '7'])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(commands, [
+            'python container/oci-image/clean-test-disks.py --build-cache --dry-run --max-age-days 7',
+        ])
+
     def test_failed_runtime_cleanup_prevents_artifact_deletion(self):
         result, commands = self.execute('clean-build.sh', fail_step='runtime-clean')
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(commands, ['runtime-clean'])
+        self.assertEqual(commands, [
+            'python container/oci-image/clean-test-disks.py --report-build-cache', 'runtime-clean',
+        ])
 
     def test_unknown_clean_options_fail_before_effects(self):
         result, commands = self.execute('clean-build.sh', ['--unknown'])

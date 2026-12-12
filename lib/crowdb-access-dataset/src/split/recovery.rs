@@ -2,25 +2,9 @@
 // Licensed under the Apache License, Version 2.0.
 
 use super::{key, SplitHead, SplitLifecycleError};
-use crate::{
-    AuthorityError, CasOutcome, CommitAttempt, CommitTarget, DatasetAuthority, DatasetIdentity, OperationId,
-    SnapshotId, SuccessfulCommit,
-};
+use crate::{AuthorityError, CasOutcome, DatasetAuthority, DatasetIdentity, OperationId, SnapshotId};
 
 impl DatasetAuthority {
-    pub(crate) async fn recover_split_commit(
-        &self,
-        identity: &DatasetIdentity,
-        attempt: &CommitAttempt,
-    ) -> Result<Option<SuccessfulCommit>, AuthorityError> {
-        let CommitTarget::SplitRevision { snapshot, revision } = attempt.target else {
-            return Err(AuthorityError::Corrupt);
-        };
-        self.split_revision_receipt(identity, snapshot, revision)
-            .await
-            .map(|receipt| receipt.filter(|r| r.attempt == *attempt))
-            .map_err(authority_error)
-    }
     pub(crate) async fn fence_split_publication(
         &self,
         identity: &DatasetIdentity,

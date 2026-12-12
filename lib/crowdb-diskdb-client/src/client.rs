@@ -34,7 +34,7 @@ use crate::routing::{DiskdbRoutingState, EndpointRoute};
 use crate::rpc_transport::DiskdbRpcTransport;
 use crate::{DiskdbClientError, Result};
 
-const REGISTRY_REFRESH_INTERVAL_MS: u64 = 5_000;
+const DEFAULT_REGISTRY_REFRESH_MS: u64 = 5_000;
 
 fn unix_time_ms() -> u64 {
     SystemTime::now()
@@ -71,6 +71,7 @@ pub struct DiskdbClient {
     retry: RetryConfig,
     /// Last successful (or in-flight) group-0 route refresh. Shared between
     /// clones so one caller refreshes each generation without a hot-path lock.
+    registry_refresh_interval_ms: u64,
     last_registry_refresh_ms: Arc<AtomicU64>,
 }
 
@@ -104,6 +105,7 @@ impl DiskdbClient {
             routing: Arc::new(DiskdbRoutingState::new()),
             rpc_transport,
             retry: RetryConfig::default(),
+            registry_refresh_interval_ms: DEFAULT_REGISTRY_REFRESH_MS,
             last_registry_refresh_ms: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -112,6 +114,13 @@ impl DiskdbClient {
     #[must_use]
     pub fn with_retry_config(mut self, retry: RetryConfig) -> Self {
         self.retry = retry;
+        self
+    }
+
+    /// Age at which a cached registry observation should be refreshed.
+    #[must_use]
+    pub fn with_registry_refresh_interval(mut self, interval_ms: std::num::NonZeroU64) -> Self {
+        self.registry_refresh_interval_ms = interval_ms.get();
         self
     }
 
@@ -164,7 +173,7 @@ impl DiskdbClient {
     async fn refresh_routes_if_due(&self) {
         let observed = self.last_registry_refresh_ms.load(Ordering::Acquire);
         let now = unix_time_ms();
-        if now.saturating_sub(observed) < REGISTRY_REFRESH_INTERVAL_MS
+        if now.saturating_sub(observed) < self.registry_refresh_interval_ms
             || self
                 .last_registry_refresh_ms
                 .compare_exchange(observed, now, Ordering::AcqRel, Ordering::Acquire)

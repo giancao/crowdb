@@ -1,6 +1,6 @@
 use super::{limits, Error, TableCreationOutcome, TableCreationRequest, TableCreator};
 use crate::{
-    catalog::{check_context, CatalogStorageLayout},
+    catalog::check_context,
     commit::{evaluate_table_creation, CreateTableRequest},
     error::ValidationError,
     file::TableLocation,
@@ -21,16 +21,16 @@ impl TableCreator {
         if decoded.stage_create() {
             return Err(Error::Unsupported("staged table creation"));
         }
-        let layout = self.storage_layout(request.context).await?;
-        let parent = self.direct_parent(request, layout).await?;
-        let target = target(request, parent.namespace, decoded.name(), layout)?;
+        self.validate_catalog(request.context).await?;
+        let parent = self.direct_parent(request).await?;
+        let target = target(request, parent.namespace, decoded.name())?;
         let initial = evaluate_table_creation(&decoded, target, request.timestamp_ms, limits())?;
         let response =
             crate::commit::publication::metadata_response(&initial.head, initial.document.canonical())?;
         self.validate_response_size(&response)?;
         crate::commit::publication::write_metadata_file(
             self.store.clone(),
-            self.blocks.clone().ok_or(crate::catalog::CatalogError::Busy)?,
+            self.blocks.clone(),
             request.context,
             &initial.document,
         )
@@ -49,10 +49,10 @@ impl TableCreator {
         })
     }
 
-    pub(super) async fn storage_layout(
+    pub(super) async fn validate_catalog(
         &self,
         context: crate::catalog::CatalogContext,
-    ) -> Result<CatalogStorageLayout, Error> {
+    ) -> Result<(), Error> {
         let key = crate::key::IcebergKey::Catalog {
             catalog: context.catalog,
             scope: crate::key::CatalogScope::Authority,
@@ -64,31 +64,29 @@ impl TableCreator {
             .await
             .map_err(crate::catalog::CatalogError::from)?
             .ok_or(crate::catalog::CatalogError::Uninitialized)?;
-        let crate::record::StorageRecord::Authority(authority) =
+        let crate::record::StorageRecord::Authority(_) =
             crate::record::StorageRecord::decode(&key, &value.bytes)?
         else {
             return Err(ValidationError::Record.into());
         };
-        Ok(authority.storage_layout)
+        Ok(())
     }
 
     pub(super) async fn direct_parent(
         &self,
         request: &TableCreationRequest,
-        layout: CatalogStorageLayout,
     ) -> Result<NamespaceAuthority, Error> {
         let repository = NamespaceRepository::from_parts(self.store.clone(), self.names.clone());
-        let parent =
-            if layout == CatalogStorageLayout::Native && request.namespace.components() == ["default"] {
-                repository
-                    .ensure_default(request.context, request.identity.issued_ms)
-                    .await?
-            } else {
-                repository
-                    .load(request.context, &request.namespace)
-                    .await?
-                    .ok_or(Error::NamespaceMissing)?
-            };
+        let parent = if request.namespace.components() == ["default"] {
+            repository
+                .ensure_default(request.context, request.identity.issued_ms)
+                .await?
+        } else {
+            repository
+                .load(request.context, &request.namespace)
+                .await?
+                .ok_or(Error::NamespaceMissing)?
+        };
         if parent.lifecycle != NamespaceLifecycle::Ready {
             return Err(Error::NamespaceMissing);
         }
@@ -107,10 +105,9 @@ pub(super) fn target(
     request: &TableCreationRequest,
     namespace: NamespaceId,
     name: &str,
-    layout: CatalogStorageLayout,
 ) -> Result<TableHead, ValidationError> {
     let table = TableLocation {
-        storage_namespace: (layout == CatalogStorageLayout::Native).then_some(namespace),
+        storage_namespace: namespace,
         catalog: request.context.catalog,
         table: TableId::random(),
     };

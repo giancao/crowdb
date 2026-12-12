@@ -99,13 +99,7 @@ impl CatalogStore for TestDropStore {
         }
         let terminal = IcebergKey::decode(key)
             .and_then(|key| StorageRecord::decode(&key, value))
-            .is_ok_and(|record| match record {
-                StorageRecord::RetiredNamespace { .. } => true,
-                StorageRecord::NamespaceAuthority(authority) => {
-                    authority.lifecycle == crowdb_access_iceberg::namespace::NamespaceLifecycle::Tombstone
-                }
-                _ => false,
-            });
+            .is_ok_and(|record| matches!(record, StorageRecord::RetiredNamespace { .. }));
         if terminal && self.terminal_pause.swap(false, Ordering::SeqCst) {
             self.entered.notify_one();
             self.release.notified().await;
@@ -160,12 +154,6 @@ impl NamespaceRecoveryStore for TestDropStore {
         scan: NamespaceRecoveryScan,
     ) -> Result<MultiScanPage, StoreError> {
         self.inner.scan_namespace_mappings(scan).await
-    }
-    async fn scan_namespace_operations(
-        &self,
-        scan: NamespaceRecoveryScan,
-    ) -> Result<MultiScanPage, StoreError> {
-        self.inner.scan_namespace_operations(scan).await
     }
 }
 

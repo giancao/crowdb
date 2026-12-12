@@ -7,7 +7,7 @@
 
 use crowdb_protocol::common::{HwStatus, NodeValue, RackValue};
 
-use crate::config::{DiskEntry, NodeEntry, RackEntry};
+use crate::config::{NodeEntry, RackEntry};
 use crate::error::{Error, Result};
 use crate::ops::OpContext;
 
@@ -17,9 +17,8 @@ mod relocation;
 pub use relocation::relocate_node;
 
 pub use authority_storage::{
-    add_disk_group_bound_to_group0, add_disk_group_to_group0, add_disk_to_group0, add_disks_to_group0,
-    list_disk_groups_from_group0, list_disks_from_group0, remove_disk_from_group0,
-    remove_disk_group_from_group0,
+    add_disk_group_bound_to_group0, add_disk_group_to_group0, list_disk_groups_from_group0,
+    list_disks_from_group0, remove_disk_group_from_group0,
 };
 
 /// Create a rack only after Group 0 confirms the exact record.
@@ -131,124 +130,4 @@ pub async fn remove_rack_from_group0(ctx: &OpContext, rack_id: u64) -> Result<()
 /// uncertain authority result.
 pub async fn remove_node_from_group0(ctx: &OpContext, node_id: u64) -> Result<()> {
     authority::remove_empty_node(ctx, node_id).await
-}
-
-// ── disk ────────────────────────────────────────────────────────
-
-/// Input for adding a disk. Mirrors the web handler's `AddDiskBody`.
-#[derive(Debug, Clone, serde::Deserialize)]
-pub struct AddDiskInput {
-    pub disk_id: String,
-    pub disk_type: String,
-    pub capacity_bytes: u64,
-    pub zone_size_bytes: u64,
-    pub unit_size_bytes: u32,
-    pub device_path: String,
-}
-
-/// Validate a single disk-add input, producing the `DiskEntry`, proto
-/// `DiskId`, and `DiskValue` of the Group 0 record.
-///
-/// # Errors
-/// Returns [`Error::Validation`] on invalid `disk_id` format, zero
-/// unit/zone sizes, non-multiple `zone_size`, or capacity < `zone_size`.
-/// Returns [`Error::Validation`] on unknown `disk_type`.
-pub fn validate_disk_input(
-    input: &AddDiskInput,
-    dg_id: u64,
-    rack_id: u64,
-    node_id: u64,
-) -> Result<(
-    DiskEntry,
-    crowdb_protocol::common::DiskId,
-    crowdb_protocol::diskdb::rpc::DiskValue,
-)> {
-    use crowdb_protocol::DiskIdExt;
-
-    let disk_id_proto =
-        crowdb_protocol::common::DiskId::from_display_string(&input.disk_id).map_err(|e| {
-            Error::Validation {
-                field: "disk_id".into(),
-                message: format!("invalid `disk_id` format for {}: {e}", input.disk_id),
-            }
-        })?;
-
-    if input.unit_size_bytes == 0 || input.zone_size_bytes == 0 {
-        return Err(Error::Validation {
-            field: "unit_size_bytes".into(),
-            message: format!(
-                "disk {}: unit_size_bytes and zone_size_bytes must be non-zero",
-                input.disk_id
-            ),
-        });
-    }
-    if input.zone_size_bytes % u64::from(input.unit_size_bytes) != 0 {
-        return Err(Error::Validation {
-            field: "zone_size_bytes".into(),
-            message: format!(
-                "disk {}: zone_size_bytes must be a multiple of unit_size_bytes",
-                input.disk_id
-            ),
-        });
-    }
-    if input.capacity_bytes < input.zone_size_bytes {
-        return Err(Error::Validation {
-            field: "capacity_bytes".into(),
-            message: format!(
-                "disk {}: capacity_bytes must be >= zone_size_bytes",
-                input.disk_id
-            ),
-        });
-    }
-
-    let unit_size = u64::from(input.unit_size_bytes);
-    if input.capacity_bytes % unit_size != 0 {
-        return Err(Error::Validation {
-            field: "capacity_bytes".into(),
-            message: "capacity_bytes must be a multiple of unit_size_bytes".into(),
-        });
-    }
-    let capacity_units = input.capacity_bytes / unit_size;
-    let zone_size_units = input.zone_size_bytes / unit_size;
-    let zone_count = u32::try_from(capacity_units / zone_size_units).map_err(|_| Error::Validation {
-        field: "capacity_bytes".into(),
-        message: "disk zone count exceeds the supported range".into(),
-    })?;
-
-    let disk_type_proto = match input.disk_type.as_str() {
-        "Hdd" | "BLOCK_HDD" => crowdb_protocol::diskdb::rpc::DiskType::BlockHdd as i32,
-        "Ssd" | "BLOCK_SSD" => crowdb_protocol::diskdb::rpc::DiskType::BlockSsd as i32,
-        "ZONE_SSD" => crowdb_protocol::diskdb::rpc::DiskType::ZoneSsd as i32,
-        "SMR_HDD" => crowdb_protocol::diskdb::rpc::DiskType::SmrHdd as i32,
-        other => {
-            return Err(Error::Validation {
-                field: "disk_type".into(),
-                message: format!("disk {}: unknown `disk_type`: {other}", input.disk_id),
-            });
-        }
-    };
-
-    let entry = DiskEntry {
-        disk_id: input.disk_id.clone(),
-        disk_group_id: dg_id,
-        rack_id,
-        node_id,
-        disk_type: input.disk_type.clone(),
-        capacity_bytes: input.capacity_bytes,
-        zone_size_bytes: input.zone_size_bytes,
-        unit_size_bytes: input.unit_size_bytes,
-        device_path: input.device_path.clone(),
-    };
-
-    let value = crowdb_protocol::diskdb::rpc::DiskValue {
-        status: HwStatus::Up as i32,
-        disk_type: disk_type_proto,
-        capacity_units,
-        zone_size_units,
-        unit_size_bytes: input.unit_size_bytes,
-        zone_count,
-        device_path: input.device_path.clone(),
-    };
-
-    Ok((entry, disk_id_proto, value))
 }

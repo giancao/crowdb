@@ -6,6 +6,7 @@
 use crowdb_paxos_kv_client::HardwareClient;
 use crowdb_protocol::common::{DiskId, HwStatus, NodeValue, RackValue};
 use crowdb_protocol::diskdb::rpc::{DiskGroupValue, DiskType, DiskValue};
+use crowdb_protocol::key::DiskKey;
 
 pub const RACK_ID: u64 = 1;
 pub const NODE_ID: u64 = 10;
@@ -24,10 +25,41 @@ pub fn make_disk_id(high: u64, low: u64) -> DiskId {
     DiskId { high, low }
 }
 
+/// How this case consumes the disks it publishes to Group 0.
+#[derive(Clone, Copy)]
+pub(crate) enum FixtureMedia {
+    Metadata,
+    File,
+}
+
+impl FixtureMedia {
+    pub(crate) async fn install(self, hw: &HardwareClient, key: DiskKey, mut geometry: DiskValue) {
+        match self {
+            Self::Metadata => {
+                crowdb_paxos_kv_client::test_storage::admit_metadata_disk(hw, &key, geometry)
+                    .await
+                    .unwrap();
+            }
+            Self::File => {
+                let name = format!("medium-{}-{}.json", key.disk_id.high, key.disk_id.low);
+                let path =
+                    std::path::PathBuf::from(std::env::var("CROWDB_E2E_ARTIFACTS").unwrap()).join(name);
+                let media: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(path).expect("fixture medium")).unwrap();
+                geometry.device_path = media["path"].as_str().unwrap().to_owned();
+                let backing = serde_json::from_value(media["backing"].clone()).unwrap();
+                crowdb_paxos_kv_client::test_storage::admit_file_disk(hw, &key, geometry, backing)
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+}
+
 /// Seed hardware metadata into group 0: rack, node, disk-group, disks,
 /// owner lease, and KV-group bind. The `disk_ids` parameter controls
 /// how many disks are created.
-pub async fn seed_hardware(hw: &HardwareClient, disk_ids: &[DiskId]) {
+pub(crate) async fn seed_hardware(hw: &HardwareClient, disk_ids: &[DiskId], media: FixtureMedia) {
     hw.add_rack(
         RACK_ID,
         &RackValue {
@@ -60,7 +92,7 @@ pub async fn seed_hardware(hw: &HardwareClient, disk_ids: &[DiskId]) {
         DG_ID,
         &DiskGroupValue {
             status: HwStatus::Up as i32,
-            disk_ids: disk_ids.to_vec(),
+            disk_ids: Vec::new(),
             name: String::new(),
         },
     )
@@ -68,23 +100,26 @@ pub async fn seed_hardware(hw: &HardwareClient, disk_ids: &[DiskId]) {
     .expect("add disk-group");
 
     for did in disk_ids {
-        hw.add_disk(
-            RACK_ID,
-            NODE_ID,
-            DG_ID,
-            did,
-            &DiskValue {
-                disk_type: DiskType::BlockSsd as i32,
-                capacity_units: CAPACITY_UNITS,
-                zone_size_units: ZONE_SIZE_UNITS,
-                unit_size_bytes: UNIT_SIZE_BYTES,
-                zone_count: ZONE_COUNT,
-                status: HwStatus::Up as i32,
-                device_path: String::new(),
-            },
-        )
-        .await
-        .expect("add disk");
+        media
+            .install(
+                hw,
+                DiskKey {
+                    rack_id: RACK_ID,
+                    node_id: NODE_ID,
+                    disk_group_id: DG_ID,
+                    disk_id: *did,
+                },
+                DiskValue {
+                    disk_type: DiskType::BlockSsd as i32,
+                    capacity_units: CAPACITY_UNITS,
+                    zone_size_units: ZONE_SIZE_UNITS,
+                    unit_size_bytes: UNIT_SIZE_BYTES,
+                    zone_count: ZONE_COUNT,
+                    status: HwStatus::Up as i32,
+                    device_path: String::new(),
+                },
+            )
+            .await;
     }
 
     let lease_ms = std::time::SystemTime::now()

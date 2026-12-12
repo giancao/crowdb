@@ -123,14 +123,8 @@ impl MultipartRepository {
 
     pub(crate) async fn abort_observed(
         &self,
-        mut current: MultipartSessionRecord,
+        current: MultipartSessionRecord,
     ) -> Result<MultipartSessionRecord, MultipartRepositoryError> {
-        if current.pending.is_some() {
-            current = self.settle_current_part(&current).await?.current;
-            if current.pending.is_some() {
-                return Err(MultipartRepositoryError::Busy);
-            }
-        }
         if current.phase == MultipartPhase::Aborted {
             return Ok(current);
         }

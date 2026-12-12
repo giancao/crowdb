@@ -4,7 +4,6 @@
 //! Authority and each node publish independently; reads never drive sampling.
 
 use super::{
-    cache::MAX_AGE,
     sampling::{sample_node, sample_service_health},
     source::Production,
     ServiceObservations,
@@ -81,7 +80,7 @@ async fn coordinate(state: AppState, source: Arc<dyn ServiceObservationSource>) 
     let mut nodes: BTreeMap<u64, (NodeBinding, NodeEntry, AbortHandle)> = BTreeMap::new();
     let mut health: BTreeMap<(u64, String), (NodeBinding, NodeEntry, ServerEntry, AbortHandle)> =
         BTreeMap::new();
-    let mut interval = tokio::time::interval(Duration::from_millis(100));
+    let mut interval = tokio::time::interval(state.observation.reconcile_interval);
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         tokio::select! {
@@ -128,7 +127,7 @@ async fn coordinate(state: AppState, source: Arc<dyn ServiceObservationSource>) 
 }
 
 async fn authority(state: AppState, source: Arc<dyn ServiceObservationSource>) {
-    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    let mut interval = tokio::time::interval(state.observation.sample_interval);
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         tokio::select! { _ = interval.tick() => {}, () = state.service_observations.changed.notified() => {} }
@@ -138,7 +137,7 @@ async fn authority(state: AppState, source: Arc<dyn ServiceObservationSource>) {
         state.service_observations.synchronize(Some(&binding));
         let epoch = state.service_observations.latest.load().authority_epoch;
         let started = Instant::now();
-        let intents = match tokio::time::timeout(MAX_AGE, source.intents(&state)).await {
+        let intents = match tokio::time::timeout(state.observation.max_age, source.intents(&state)).await {
             Ok(Ok(intents)) => intents,
             Ok(Err(error)) => {
                 phase_error(&state, binding.node_id, "authority", started, &error);
@@ -150,7 +149,7 @@ async fn authority(state: AppState, source: Arc<dyn ServiceObservationSource>) {
                     binding.node_id,
                     "authority",
                     started,
-                    "three-second sampling deadline exceeded",
+                    "sampling deadline exceeded",
                 );
                 continue;
             }

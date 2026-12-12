@@ -7,7 +7,7 @@ use crowdb_access_iceberg::{
     catalog::{CatalogAuthority, CatalogStore},
     file::{FileRecord, FileRepository},
     gc::{BudgetedGcStore, GcIoBudget, GcLimits, GcRepository, GcTask},
-    key::{CatalogScope, IcebergKey, NamespaceId, OperationId},
+    key::{CatalogScope, IcebergKey, OperationId},
     operation::mutation_identity,
     record::StorageRecord,
 };
@@ -23,14 +23,9 @@ pub struct TestDiscovery {
 }
 
 impl TestDiscovery {
-    pub async fn new(native: bool) -> Self {
-        let mut file = TestFile::new(TestStore::default()).await;
-        let authority = if native {
-            file.table.storage_namespace = Some(NamespaceId::random());
-            CatalogAuthority::new_native(file.context.catalog, "budget".into()).unwrap()
-        } else {
-            CatalogAuthority::new(file.context.catalog, "budget".into()).unwrap()
-        };
+    pub async fn new() -> Self {
+        let file = TestFile::new(TestStore::default()).await;
+        let authority = CatalogAuthority::new_native(file.context.catalog, "budget".into()).unwrap();
         let key = IcebergKey::Catalog {
             catalog: file.context.catalog,
             scope: CatalogScope::Authority,
@@ -58,7 +53,7 @@ impl TestDiscovery {
             GcLimits::default(),
         )
         .unwrap();
-        task.discovery_scope = if native { 4 } else { 1 };
+        task.discovery_scope = 4;
         GcRepository::new(file.store.clone()).create(&task).await.unwrap();
         let budget = Arc::new(GcIoBudget::new(64 * 1024 * 1024, 128, 8 * 1024 * 1024, 128));
         let store = Arc::new(BudgetedGcStore::new(file.store.clone(), budget.clone()));

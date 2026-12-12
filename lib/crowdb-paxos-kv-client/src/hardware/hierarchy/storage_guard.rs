@@ -9,7 +9,7 @@ use super::{mutation, HardwareClient};
 use crate::{BatchOp, Error, ReadMode, Result};
 
 impl HardwareClient {
-    pub(super) async fn legacy_put<T: serde::Serialize>(
+    pub(super) async fn put_hierarchy_record<T: serde::Serialize>(
         &self,
         rack_id: u64,
         scope: (Option<u64>, Option<u64>),
@@ -33,7 +33,7 @@ impl HardwareClient {
             }
             if current.is_some() || !allow_initial {
                 return Err(Error::Server(
-                    "retained storage cannot be replaced through a compatibility write".into(),
+                    "retained storage cannot be replaced through a hierarchy write".into(),
                 ));
             }
         }
@@ -49,7 +49,7 @@ impl HardwareClient {
                 .batch_write_cas(0, 0, &operations, rack_path.as_bytes(), revision)
                 .await?;
         } else {
-            // Legacy fixtures may construct children before their rack. These
+            // Callers may construct children before their rack. These
             // records cannot participate in managed admission without a rack.
             self.kv
                 .batch_write_cas(
@@ -97,24 +97,33 @@ impl HardwareClient {
         Ok(!rows.items.is_empty() || rows.truncated)
     }
 
-    pub(super) async fn legacy_delete(
+    pub(super) async fn delete_hierarchy_record(
         &self,
         rack_id: u64,
         target: &str,
         retained_prefix: &str,
     ) -> Result<()> {
         for attempt in 0..9 {
-            match self.legacy_delete_once(rack_id, target, retained_prefix).await {
+            match self
+                .delete_hierarchy_record_once(rack_id, target, retained_prefix)
+                .await
+            {
                 Err(Error::CasFailed { .. } | Error::CasBusy) => {
                     mutation::wait_for_rack_conflict(target, attempt).await;
                 }
                 result => return result,
             }
         }
-        self.legacy_delete_once(rack_id, target, retained_prefix).await
+        self.delete_hierarchy_record_once(rack_id, target, retained_prefix)
+            .await
     }
 
-    async fn legacy_delete_once(&self, rack_id: u64, target: &str, retained_prefix: &str) -> Result<()> {
+    async fn delete_hierarchy_record_once(
+        &self,
+        rack_id: u64,
+        target: &str,
+        retained_prefix: &str,
+    ) -> Result<()> {
         let rack_path = RackKey { rack_id }.to_path();
         let rack = mutation::read(&self.kv, &rack_path).await?;
         if self.storage_prefix_exists(retained_prefix).await? {
@@ -122,7 +131,6 @@ impl HardwareClient {
                 "retained disks require the Offline/Remove lifecycle; parent deletion is blocked".into(),
             ));
         }
-        self.reject_legacy_media_deletion(target).await?;
         if mutation::read(&self.kv, target).await?.is_none() {
             return Ok(());
         }

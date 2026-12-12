@@ -11,13 +11,12 @@ use super::{
 };
 use crowdb_console_shared::{
     config::{NodeEntry, ServerEntry, ServiceType},
-    ops::{
-        hardware::{self, AddDiskInput},
-        OpContext,
-    },
+    ops::{hardware, OpContext},
 };
 use crowdb_protocol::{
-    common::{HwStatus, NodeValue, RackValue},
+    common::{DiskId, HwStatus},
+    diskdb::rpc::{DiskType, DiskValue},
+    key::DiskKey,
     port::namespace::assign_process_ports,
     ServicePort,
 };
@@ -56,26 +55,10 @@ async fn ensure_hardware(ctx: &OpContext, nodes: &[NodeEntry]) -> TestResult<()>
                 .find(|rack| rack.id == node.rack_id)
                 .map(|rack| rack.name.clone())
                 .unwrap_or_default();
-            let rack = RackValue {
-                status: HwStatus::Up as i32,
-                node_ids: Vec::new(),
-                name,
-            };
-            ctx.sysmd().add_rack(node.rack_id, &rack).await?;
+            hardware::add_rack_to_group0(ctx, node.rack_id, &name).await?;
         }
         if ctx.sysmd().get_node(node.rack_id, node.id).await?.is_none() {
-            let value = NodeValue {
-                status: HwStatus::Up as i32,
-                last_used_dg_id: 0,
-                disk_group_ids: Vec::new(),
-                status_changed_at_ms: 0,
-                temp_failure_since_ms: None,
-                management_host: node.host.clone(),
-                ssh_port: node.ssh_port,
-                ssh_user: node.ssh_user.clone(),
-                ssh_credential_ref: node.ssh_credential_ref.clone(),
-            };
-            ctx.sysmd().add_node(node.rack_id, node.id, &value).await?;
+            hardware::add_node_to_group0(ctx, node.clone()).await?;
         }
     }
     Ok(())
@@ -85,21 +68,39 @@ async fn ensure_hardware(ctx: &OpContext, nodes: &[NodeEntry]) -> TestResult<()>
 /// and bound to the data groups in turn.
 async fn provision(ctx: &OpContext, nodes: &[NodeEntry], options: &TestSetup) -> TestResult<()> {
     let lease_expiry_ms = u64::try_from(std::time::UNIX_EPOCH.elapsed()?.as_millis())? + 3_600_000;
+    let hw = crowdb_paxos_kv_client::HardwareClient::from_shared(Arc::clone(ctx.kv_arc()));
+    let unit = u64::from(options.disk_unit_size_bytes);
+    let zone = options.disk_zone_size_bytes;
+    let bytes = options.disk_capacity_bytes;
+    if unit == 0 || zone == 0 || bytes == 0 || zone % unit != 0 || bytes % zone != 0 {
+        return Err("measurement disks require whole zones and units".into());
+    }
+    let geometry = DiskValue {
+        disk_type: DiskType::BlockSsd as i32,
+        status: HwStatus::Up as i32,
+        capacity_units: bytes / unit,
+        zone_size_units: zone / unit,
+        unit_size_bytes: options.disk_unit_size_bytes,
+        zone_count: u32::try_from(bytes / zone)?,
+        device_path: String::new(),
+    };
     let mut bound = 0;
     for node in nodes {
         for local in 1..=u64::try_from(options.disk_groups_per_node)? {
             let group = node.id * 100 + local;
             hardware::add_disk_group_to_group0(ctx, node.id, group, &format!("bench-dg-{group}")).await?;
             for disk in 1..=options.disks_per_group {
-                let disk = AddDiskInput {
-                    disk_id: format!("{group:016x}{disk:016x}"),
-                    disk_type: "BLOCK_SSD".into(),
-                    capacity_bytes: options.disk_capacity_bytes,
-                    zone_size_bytes: options.disk_zone_size_bytes,
-                    unit_size_bytes: options.disk_unit_size_bytes,
-                    device_path: String::new(),
+                let key = DiskKey {
+                    rack_id: node.rack_id,
+                    node_id: node.id,
+                    disk_group_id: group,
+                    disk_id: DiskId {
+                        high: group,
+                        low: u64::try_from(disk)?,
+                    },
                 };
-                hardware::add_disk_to_group0(ctx, node.id, group, &disk).await?;
+                crowdb_paxos_kv_client::test_storage::admit_metadata_disk(&hw, &key, geometry.clone())
+                    .await?;
             }
             if ctx
                 .sysmd()

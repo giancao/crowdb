@@ -3,33 +3,27 @@
 
 use std::sync::Arc;
 
-use crowdb_paxos_kv::cluster::{
-    group::PxGroup, paxos_kv_server::PaxosKvServer, PxKvStore, PxLocalReplica, PxLocalReplicaRole,
-};
-use crowdb_paxos_kv_client::{BatchOp, ClientConfig, GetOutcome, HardwareClient, PaxosKvClient, ReadMode};
+#[path = "common/storage.rs"]
+mod storage;
+use crowdb_paxos_kv_client::{BatchOp, GetOutcome, ReadMode};
 use crowdb_protocol::{
-    common::{DiskId, HwStatus, RackValue},
+    common::HwStatus,
     diskdb::rpc::{DiskGroupValue, DiskValue},
-    key::{DiskKey, RackKey, TextKey},
+    key::{RackKey, TextKey},
 };
-
-struct TestHardware {
-    store: Arc<PxKvStore>,
-    hardware: HardwareClient,
-}
+use storage::{key, record, TestStorage};
 
 #[tokio::test]
 async fn concurrent_status_changes_reobserve_the_shared_rack_fence() {
-    let fixture = TestHardware::start().await;
+    let fixture = TestStorage::start().await;
     let hw = &fixture.hardware;
-    let first = key();
-    let mut second = key();
-    second.disk_id.low += 1;
-    for key in [&first, &second] {
-        hw.add_disk(1, 2, 3, &key.disk_id, &DiskValue::default())
-            .await
-            .unwrap();
-    }
+    let first = record(5);
+    let mut second = record(6);
+    second.geometry.device_path.push_str("-second");
+    hw.admit_disk_storage(&first).await.unwrap();
+    hw.admit_disk_storage(&second).await.unwrap();
+    let first = key(&first);
+    let second = key(&second);
     let (first_result, second_result) = tokio::join!(
         hw.set_disk_status(1, 2, 3, &first.disk_id, HwStatus::Suspect),
         hw.set_disk_status(1, 2, 3, &second.disk_id, HwStatus::Up)
@@ -53,7 +47,7 @@ async fn concurrent_status_changes_reobserve_the_shared_rack_fence() {
 
 #[tokio::test]
 async fn concurrent_disk_group_changes_do_not_exhaust_retries_on_inflight_rack_updates() {
-    let fixture = TestHardware::start().await;
+    let fixture = TestStorage::start().await;
     let hardware = Arc::new(fixture.hardware.clone());
     for group in 1..=32 {
         hardware
@@ -98,12 +92,10 @@ async fn concurrent_disk_group_changes_do_not_exhaust_retries_on_inflight_rack_u
 
 #[tokio::test]
 async fn status_change_invalidates_an_already_prepared_hierarchy_removal() {
-    let fixture = TestHardware::start().await;
+    let fixture = TestStorage::start().await;
     let hw = &fixture.hardware;
-    let key = key();
-    hw.add_disk(1, 2, 3, &key.disk_id, &DiskValue::default())
-        .await
-        .unwrap();
+    let key = key(&record(5));
+    hw.admit_disk_storage(&record(5)).await.unwrap();
     let rack = RackKey { rack_id: 1 }.to_path();
     let GetOutcome::Found { value, revision } = hw
         .kv()
@@ -137,42 +129,11 @@ async fn status_change_invalidates_an_already_prepared_hierarchy_removal() {
     );
 }
 
-impl TestHardware {
-    async fn start() -> Self {
-        let store = Arc::new(PxKvStore::new(0, "127.0.0.1:0".parse().unwrap()));
-        store.add_group(PxGroup::new(
-            0,
-            PxLocalReplica::new(1, PxLocalReplicaRole::Leader),
-        ));
-        store.start().await.unwrap();
-        let client = PaxosKvClient::new(ClientConfig::new(vec![]));
-        client.seed_leader(0, 0, store.listen_addr().unwrap().to_string());
-        let hardware = HardwareClient::new(client);
-        hardware.add_rack(1, &RackValue::default()).await.unwrap();
-        Self { store, hardware }
-    }
-}
-
-impl Drop for TestHardware {
-    fn drop(&mut self) {
-        self.store.stop();
-    }
-}
-
-fn key() -> DiskKey {
-    DiskKey {
-        rack_id: 1,
-        node_id: 2,
-        disk_group_id: 3,
-        disk_id: DiskId { high: 4, low: 5 },
-    }
-}
-
 #[tokio::test]
-async fn setting_status_never_creates_a_missing_or_removed_disk() {
-    let fixture = TestHardware::start().await;
+async fn setting_status_never_creates_a_missing_disk() {
+    let fixture = TestStorage::start().await;
     let hw = &fixture.hardware;
-    let key = key();
+    let key = key(&record(5));
     for status in [HwStatus::Offline, HwStatus::Up] {
         let error = hw
             .set_disk_status(1, 2, 3, &key.disk_id, status)
@@ -181,29 +142,13 @@ async fn setting_status_never_creates_a_missing_or_removed_disk() {
         assert!(error.to_string().contains("does not exist"));
         assert!(hw.get_disk_with_revision(&key).await.unwrap().is_none());
     }
-    hw.kv()
-        .put(
-            0,
-            0,
-            key.to_path().as_bytes(),
-            &serde_json::to_vec(&DiskValue::default()).unwrap(),
-            None,
-        )
-        .await
-        .unwrap();
-    hw.remove_disk(1, 2, 3, &key.disk_id).await.unwrap();
-    assert!(hw
-        .set_disk_status(1, 2, 3, &key.disk_id, HwStatus::Up)
-        .await
-        .is_err());
-    assert!(hw.get_disk_with_revision(&key).await.unwrap().is_none());
 }
 
 #[tokio::test]
 async fn status_transition_preserves_geometry_and_noop_preserves_revision() {
-    let fixture = TestHardware::start().await;
+    let fixture = TestStorage::start().await;
     let hw = &fixture.hardware;
-    let key = key();
+    let key = key(&record(5));
     let original = DiskValue {
         status: HwStatus::Up as i32,
         disk_type: 1,
@@ -213,7 +158,11 @@ async fn status_transition_preserves_geometry_and_noop_preserves_revision() {
         zone_count: 4,
         device_path: "/data/original.img".into(),
     };
-    hw.add_disk(1, 2, 3, &key.disk_id, &original).await.unwrap();
+    let mut disk = record(5);
+    disk.geometry = original.clone();
+    disk.geometry.status = HwStatus::Init as i32;
+    hw.admit_disk_storage(&disk).await.unwrap();
+    hw.activate_disk_storage(&disk).await.unwrap();
     let (_, initial_revision) = hw.get_disk_with_revision(&key).await.unwrap().unwrap();
     hw.set_disk_status(1, 2, 3, &key.disk_id, HwStatus::Offline)
         .await

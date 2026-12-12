@@ -66,9 +66,8 @@ impl S3Executor {
             max_staged_bytes: 10_000 * (5 << 30),
             part_count: 0,
             staged_bytes: 0,
-            pending: None,
+
             selection: None,
-            legacy_observation: None,
         };
         self.multipart_repository()
             .begin(&session)

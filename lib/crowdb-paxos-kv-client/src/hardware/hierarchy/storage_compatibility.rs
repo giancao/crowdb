@@ -59,7 +59,6 @@ impl HardwareClient {
                 .await;
             let (_, after) = self.storage_rack(rack_id).await?;
             // Receipt and membership scans must describe one hardware revision.
-            // A concurrent publication cannot be interpreted as legacy media.
             if before == after {
                 return result;
             }
@@ -139,19 +138,16 @@ impl HardwareClient {
             let path = String::from_utf8_lossy(&key);
             let key = DiskKey::from_path(&path).map_err(|error| Error::SysdataKeyParse(error.to_string()))?;
             let disk: DiskValue = mutation::decode(&path, &bytes)?;
-            let existing_media = if let Some(record) = retained.get(&key.disk_id) {
-                let mut geometry = record.geometry.clone();
-                geometry.status = disk.status;
-                if record.removed || geometry != disk {
-                    return Err(Error::Server(
-                        "disk membership differs from retained backing geometry".into(),
-                    ));
-                }
-                record.media_type
-            } else {
-                Some(disk.disk_type)
-            };
-            compatible(media, unit_size, existing_media, disk.unit_size_bytes)?;
+            let record = retained
+                .get(&key.disk_id)
+                .ok_or_else(|| Error::Server("disk membership is missing its backing receipt".into()))?;
+            let mut geometry = record.geometry.clone();
+            geometry.status = disk.status;
+            if record.removed || geometry != disk {
+                return Err(Error::Server(
+                    "disk membership differs from retained backing geometry".into(),
+                ));
+            }
         }
         Ok(())
     }

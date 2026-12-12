@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 fn owner() -> FileIdentity {
     FileIdentity {
         table: TableLocation {
-            storage_namespace: None,
+            storage_namespace: crowdb_access_iceberg::key::NamespaceId::random(),
             catalog: CatalogId::random(),
             table: TableId::random(),
         },
@@ -25,7 +25,7 @@ fn resumable_digest_matches_rustcrypto_at_every_padding_and_update_boundary() {
             for chunk in bytes.chunks(step) {
                 digest.update(chunk).unwrap();
                 let checkpoint = digest.checkpoint();
-                assert_eq!(checkpoint.len(), 189);
+                assert_eq!(checkpoint.len(), 205);
                 digest = FileDigest::restore(owner, &checkpoint).unwrap();
             }
             assert_eq!(digest.length(), bytes.len() as u64);
@@ -53,14 +53,18 @@ fn digest_checkpoints_bind_file_identity_and_detect_every_changed_byte() {
         &checkpoint
     )
     .is_err());
-    assert!(FileDigest::restore(owner, &checkpoint[..188]).is_err());
+    assert!(FileDigest::restore(owner, &checkpoint[..204]).is_err());
     let mut extra = checkpoint.clone();
     extra.push(0);
     assert!(FileDigest::restore(owner, &extra).is_err());
+    let mut prior = checkpoint[..157].to_vec();
+    prior[4] = 1;
+    prior.extend_from_slice(&Sha256::digest(&prior));
+    assert!(FileDigest::restore(owner, &prior).is_err());
     let mut corrupt = checkpoint;
     corrupt[156] = 1;
-    let checksum = Sha256::digest(&corrupt[..157]);
-    corrupt[157..].copy_from_slice(&checksum);
+    let checksum = Sha256::digest(&corrupt[..173]);
+    corrupt[173..].copy_from_slice(&checksum);
     assert!(FileDigest::restore(owner, &corrupt).is_err());
 }
 

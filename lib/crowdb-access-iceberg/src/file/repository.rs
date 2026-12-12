@@ -5,7 +5,7 @@ use crate::error::ValidationError;
 use crate::operation::mutation_identity;
 use crate::record::StorageRecord;
 
-use super::{canonical_file_key, file_key, DeletedFile, FileLocation, FileRecord};
+use super::{canonical_file_key, DeletedFile, FileLocation, FileRecord};
 
 mod deletion;
 
@@ -80,7 +80,7 @@ impl FileRepository {
                 Err(CatalogError::Conflict)
             };
         }
-        let file = self.resolve_value(location, &current.bytes).await?;
+        let file = Self::resolve_value(location, &current.bytes)?;
         if file != *expected {
             return Err(CatalogError::Conflict);
         }
@@ -199,7 +199,7 @@ impl FileRepository {
                         CasOutcome::Conflict(_) => return Err(CatalogError::Conflict),
                     }
                 } else {
-                    self.resolve_value(&candidate.location, &value.bytes).await?
+                    Self::resolve_value(&candidate.location, &value.bytes)?
                 }
             }
             CasOutcome::Conflict(None) => return Err(CatalogError::Busy),
@@ -218,29 +218,13 @@ impl FileRepository {
         ) {
             return Ok(None);
         }
-        self.resolve_value(location, &value.bytes).await.map(Some)
+        Self::resolve_value(location, &value.bytes).map(Some)
     }
 
-    pub(super) async fn resolve_value(
-        &self,
-        location: &FileLocation,
-        bytes: &[u8],
-    ) -> Result<FileRecord, CatalogError> {
+    pub(super) fn resolve_value(location: &FileLocation, bytes: &[u8]) -> Result<FileRecord, CatalogError> {
         let key = canonical_file_key(location);
         let record = match StorageRecord::decode_storage(&key, bytes)? {
             StorageRecord::File(record) => record,
-            StorageRecord::FileMapping(mapping) => {
-                let key = file_key(location.table().catalog, mapping.file);
-                let value = self
-                    .store
-                    .get(&key.encode()?)
-                    .await?
-                    .ok_or(ValidationError::Record)?;
-                let StorageRecord::File(record) = StorageRecord::decode(&key, &value.bytes)? else {
-                    return Err(ValidationError::Record.into());
-                };
-                record
-            }
             StorageRecord::DeletedFile(_) => return Err(CatalogError::Conflict),
             _ => return Err(ValidationError::Record.into()),
         };

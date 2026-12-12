@@ -21,8 +21,9 @@ use crowdb_access_s3::metrics::{DependencyHealth, S3Health, S3Metrics};
 use crowdb_access_s3::native_buffer::NativeBodyAllocator;
 #[cfg(feature = "s3")]
 use crowdb_access_s3::storage::{S3LargeWriteSettings, S3WriteSettings};
+use crowdb_access_server::config::load_args;
 #[cfg(feature = "s3")]
-use crowdb_access_server::config::{load_args, AccessConfig};
+use crowdb_access_server::config::AccessConfig;
 #[cfg(feature = "s3")]
 use crowdb_access_server::credentials::CredentialAuthority;
 #[cfg(feature = "s3")]
@@ -41,18 +42,17 @@ use tokio::sync::watch;
 #[tokio::main]
 #[allow(clippy::too_many_lines)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let (access_config, mut args) = load_args(std::env::args().skip(1).collect())?;
+    init_access_logging(access_config.common.log_dir.as_deref().unwrap_or_default())?;
     if args.first().is_some_and(|arg| arg == "dataset") {
-        args.remove(0);
-        init_access_logging()?;
-        return crowdb_access_server::dataset::run(args)
-            .await
-            .map_err(|error| -> Box<dyn std::error::Error> { error });
+        return crowdb_access_server::dataset::run_configured(&access_config, &args[1..], async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await
+        .map_err(|error| -> Box<dyn std::error::Error> { error });
     }
     if args.first().is_some_and(|arg| arg == "iceberg") {
-        args.remove(0);
-        init_access_logging()?;
-        return crowdb_access_server::iceberg::run(args)
+        return crowdb_access_server::iceberg::run_configured(access_config, &args[1..], None)
             .await
             .map_err(|error| -> Box<dyn std::error::Error> { error });
     }
@@ -60,24 +60,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if s3_only {
         args.remove(0);
     }
-    init_access_logging()?;
-    #[cfg(feature = "s3")]
-    let (access_config, remaining_args) = load_args(args.clone())?;
-    #[cfg(not(feature = "s3"))]
-    let _ = args;
     #[cfg(feature = "s3")]
     if matches!(
-        remaining_args.first().map(String::as_str),
+        args.first().map(String::as_str),
         Some("issue-user" | "ensure-user" | "lookup-user")
     ) {
-        return issue_user(&remaining_args, &access_config).await;
+        return issue_user(&args, &access_config).await;
     }
     #[cfg(feature = "s3")]
-    if !remaining_args.is_empty() {
+    if !args.is_empty() {
         return Err("unexpected S3 server arguments".into());
     }
     #[cfg(feature = "s3")]
-    if !s3_only && access_config.s3.listen.is_none() && std::env::var_os("CROWDB_S3_LISTEN").is_none() {
+    if !s3_only && access_config.s3.listen.is_none() {
         return Err("S3 listen address is required when starting both access listeners".into());
     }
     #[cfg(feature = "s3")]
@@ -86,12 +81,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let s3 = run_s3(&access_config, Some(shutdown_rx.clone()));
-        let iceberg = crowdb_access_server::iceberg::run_with_shutdown(args, Some(shutdown_rx.clone()));
-        let dataset_enabled =
-            access_config.dataset.listen.is_some() || std::env::var_os("CROWDB_DATASET_LISTEN").is_some();
-        if dataset_enabled {
-            let dataset = crowdb_access_server::dataset::run_with_shutdown(
-                std::env::args().skip(1).filter(|arg| arg != "dataset").collect(),
+        let iceberg = crowdb_access_server::iceberg::run_configured(
+            access_config.clone(),
+            &args,
+            Some(shutdown_rx.clone()),
+        );
+        if access_config.dataset.listen.is_some() {
+            let dataset = crowdb_access_server::dataset::run_configured(
+                &access_config,
+                &args,
                 wait_for_shutdown(Some(shutdown_rx)),
             );
             Box::pin(crowdb_access_server::listeners::run_three(
@@ -123,13 +121,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     #[cfg(not(feature = "s3"))]
-    crowdb_access_server::iceberg::run(args)
+    crowdb_access_server::iceberg::run_configured(access_config, &args, None)
         .await
         .map_err(|error| -> Box<dyn std::error::Error> { error })?;
     Ok(())
 }
 
-fn init_access_logging() -> Result<(), std::io::Error> {
+fn init_access_logging(log_dir: &str) -> Result<(), std::io::Error> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
@@ -137,12 +135,11 @@ fn init_access_logging() -> Result<(), std::io::Error> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
         )
         .init();
-    let log_dir = std::env::var("CROWDB_ACCESS_LOG_DIR").unwrap_or_default();
     if !log_dir.is_empty() {
-        std::fs::create_dir_all(&log_dir)?;
+        std::fs::create_dir_all(log_dir)?;
     }
     crowdb_rpc_ffi::init_logging(
-        &log_dir,
+        log_dir,
         if log_dir.is_empty() { "warn" } else { "info" },
         30,
         5,
@@ -159,29 +156,25 @@ async fn run_s3(
     access_config: &AccessConfig,
     shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(address) = access_config
-        .s3
-        .listen
-        .clone()
-        .or_else(|| std::env::var("CROWDB_S3_LISTEN").ok())
-    {
+    if let Some(address) = access_config.s3.listen.clone() {
         let management_seeds = configured_management_seeds(access_config)?;
         let tenant_name = match &access_config.s3.tenant {
             Some(name) => name.clone(),
             None => required_env("CROWDB_S3_TENANT")?,
         };
         let tenant = TenantId::new(tenant_name.into_bytes())?;
-        let master_key = MasterKey::from_hex(&required_env("CROWDB_S3_MASTER_KEY")?)?;
+        let secrets = crowdb_access_server::config::AccessSecrets::load(
+            access_config.common.credentials_file.as_deref(),
+        )?;
+        let master_key = MasterKey::from_hex(secrets.required("CROWDB_S3_MASTER_KEY")?)?;
         let credential_cipher = Arc::new(CredentialCipher::new(&master_key));
         let continuation_key = credential_cipher.continuation_key().to_vec();
         let write_policies = s3_write_policies(access_config)?;
-        let storage = S3StorageClients::connect_with_chunk_kv_config(
-            management_seeds,
-            access_config.common.diskio_connections_per_endpoint,
-            access_config.common.diskio_rpc_workers,
-            write_policies.small,
+        let storage = S3StorageClients::connect_configured(
+            access_config.chunk_io_config(management_seeds, write_policies.small),
             access_config.read.policy(),
             &access_config.common.chunk_kv_rpc,
+            access_config.common.route_refresh_interval_ms,
         )
         .await?;
         let chunks = Arc::clone(&storage.chunks);
@@ -208,7 +201,7 @@ async fn run_s3(
         .unwrap_or(10_000);
         let health = Arc::new(S3Health::starting(cleanup_backlog_limit));
         let (operations, object_inspector) =
-            configured_s3_operations(storage, service_config, Arc::clone(&metrics))?;
+            configured_s3_operations(storage, service_config, Arc::clone(&metrics), &secrets)?;
         let expiry_task = start_multipart_expiry(Arc::clone(&operations));
         let native_budget = configured_usize(
             access_config.s3.native_budget_bytes,
@@ -272,7 +265,6 @@ async fn bind_health_listener(access_config: &AccessConfig) -> std::io::Result<T
         .health
         .listen
         .clone()
-        .or_else(|| std::env::var("CROWDB_ACCESS_HEALTH_LISTEN").ok())
         .unwrap_or_else(|| format!("127.0.0.1:{}", crowdb_protocol::ACCESS_SERVER_HEALTH_HTTP_BASE));
     TcpListener::bind(address).await
 }
@@ -334,10 +326,7 @@ async fn authenticate_s3(
     ),
     Box<dyn std::error::Error>,
 > {
-    let trusted_network = access
-        .s3
-        .trusted_network
-        .unwrap_or(std::env::var("CROWDB_S3_TRUSTED_NETWORK").as_deref() == Ok("true"));
+    let trusted_network = access.s3.trusted_network.unwrap_or(false);
     if trusted_network {
         tracing::warn!(%address, "starting S3 with explicit trusted-network authentication bypass");
         return Ok((Arc::new(TrustedNetworkAuthenticator::new()), None, true));
@@ -425,7 +414,9 @@ async fn issue_user(args: &[String], access: &AccessConfig) -> Result<(), Box<dy
     if args.len() != 2 {
         return Err("usage: crowdb-access-server issue-user|ensure-user|lookup-user USER".into());
     }
-    let master_key = MasterKey::from_hex(&required_env("CROWDB_S3_MASTER_KEY")?)?;
+    let secrets =
+        crowdb_access_server::config::AccessSecrets::load(access.common.credentials_file.as_deref())?;
+    let master_key = MasterKey::from_hex(secrets.required("CROWDB_S3_MASTER_KEY")?)?;
     let cipher = Arc::new(CredentialCipher::new(&master_key));
     let seeds = if access.common.management_seeds.is_empty() {
         management_seeds()?
@@ -518,6 +509,7 @@ fn configured_s3_operations(
     storage: S3StorageClients,
     config: S3ServiceConfig,
     metrics: Arc<S3Metrics>,
+    secrets: &crowdb_access_server::config::AccessSecrets,
 ) -> Result<
     (
         Arc<ProductionS3Operations>,
@@ -525,7 +517,8 @@ fn configured_s3_operations(
     ),
     Box<dyn std::error::Error>,
 > {
-    let inspector = crowdb_access_server::s3::ObjectInspector::from_environment(
+    let inspector = crowdb_access_server::s3::ObjectInspector::from_credentials(
+        secrets,
         Arc::clone(&storage.metadata),
         config.tenant.clone(),
         config.continuation_key.clone(),

@@ -32,7 +32,7 @@ impl FileRepository {
             let gc = GcRepository::new(Arc::new(PublicationGcStore(self.store.clone())));
             Box::pin(gc.claim_deleted_file(context, deleted, deleted.deleted_ms, GcLimits::default())).await?
         };
-        if candidate.file != deleted.file || candidate.part.is_some() || candidate.assembly.is_some() {
+        if candidate.file != deleted.file || candidate.part.is_some() {
             return Err(CatalogError::Conflict);
         }
         Ok(())

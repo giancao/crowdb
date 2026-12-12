@@ -33,7 +33,6 @@ mod runtime;
 mod table_credentials;
 mod table_limits;
 mod table_read;
-mod table_recovery;
 mod table_write;
 
 pub use file_admission::{FileAdmissionError, FileServiceLimits, FileTransferAdmission};
@@ -48,7 +47,7 @@ pub use file_selection::{CompletePart, CompleteRequestError, CompleteResolveErro
 pub use file_upload::{FileUploadBudget, FileUploadConstraints, FileUploadError};
 pub use http::{serve, IcebergHttpService};
 pub use metrics::{IcebergMetricsSnapshot, MetricCounts, ICEBERG_OUTCOME_NAMES, ICEBERG_ROUTE_NAMES};
-pub use runtime::{run, run_with_shutdown, IcebergRuntimeConfig};
+pub use runtime::{run, run_configured, run_with_shutdown, IcebergRuntimeConfig};
 
 #[cfg(feature = "test-util")]
 pub use connection::active_io_for_tests;

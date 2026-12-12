@@ -80,6 +80,10 @@ async fn deleting_a_kv_server_deletes_its_replicas_within_what_their_groups_tole
     .await;
 
     // Two members tolerate none out: the replica stays and so does the server.
+    let preview = "/api/nodes/4/server/removal-preview";
+    let refused = http.get(format!("{base}{preview}")).send().await.unwrap();
+    assert_eq!(refused.status(), 409);
+    assert!(refused.text().await.unwrap().contains("0 tolerated"));
     let (status, reply) = delete_kv_server(&http, &base, 4).await;
     assert_eq!(status, 409, "{reply}");
     assert!(
@@ -112,6 +116,21 @@ async fn deleting_a_kv_server_deletes_its_replicas_within_what_their_groups_tole
     assert_eq!(settled_on(&unchanged), Some(vec![1, 2, 4]), "{unchanged}");
 
     // Three running members tolerate one out: node 4's replica is deleted, then its server.
+    let rows = request(&http, &base, Method::GET, preview, Value::Null, 200).await;
+    let target = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["store_id"] == 7 && row["group_id"] == 70)
+        .unwrap();
+    assert_eq!(target["remaining_members"], 2);
+    let unchanged = request(&http, &base, Method::GET, GROUP, Value::Null, 200).await;
+    assert_eq!(settled_on(&unchanged), Some(vec![1, 2, 4]));
+    assert!(unchanged["replicas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["node_id"] == 4 && row["replica_id"] == target["replica_id"]));
     let (status, reply) = delete_kv_server(&http, &base, 4).await;
     assert_eq!(status, 204, "{reply}");
     group_until(&http, &base, "two members remain", |group| {

@@ -8,7 +8,7 @@ mod namespace_store;
 use std::sync::atomic::Ordering;
 
 use crowdb_access_iceberg::catalog::{CatalogContext, CatalogError, RootState};
-use crowdb_access_iceberg::key::{CatalogId, NamespaceId, OperationId};
+use crowdb_access_iceberg::key::{CatalogId, NamespaceId};
 use crowdb_access_iceberg::namespace::{
     authority_key, name_key, NamespaceIdentifier, NamespaceLifecycle, NamespaceMappingState,
     NamespaceRepository,
@@ -49,7 +49,7 @@ async fn unpublished_missing_and_stale_authorities_are_not_visible() {
     for variant in 0..3 {
         let mut mapping = original.clone();
         match variant {
-            0 => mapping.state = NamespaceMappingState::Reserved,
+            0 => mapping.state = NamespaceMappingState::ReservedResource,
             1 => mapping.namespace = NamespaceId::random(),
             _ => mapping.name_epoch += 1,
         }
@@ -77,12 +77,7 @@ async fn property_and_fence_changes_preserve_reads_but_tombstones_hide_descendan
     parent.property_revision += 1;
     parent.admission_fence += 1;
     parent.mutation_revision += 2;
-    parent.pending_operation = Some(OperationId::random());
-    for lifecycle in [
-        NamespaceLifecycle::Ready,
-        NamespaceLifecycle::Dropping,
-        NamespaceLifecycle::Tombstone,
-    ] {
+    for lifecycle in [NamespaceLifecycle::Ready, NamespaceLifecycle::Dropping] {
         parent.lifecycle = lifecycle;
         fixture
             .put(
@@ -90,14 +85,24 @@ async fn property_and_fence_changes_preserve_reads_but_tombstones_hide_descendan
                 StorageRecord::NamespaceAuthority(Box::new(parent.clone())),
             )
             .await;
-        assert_eq!(
-            repository
-                .exists(fixture.context, &child.identifier)
-                .await
-                .unwrap(),
-            lifecycle != NamespaceLifecycle::Tombstone
-        );
+        assert!(repository
+            .exists(fixture.context, &child.identifier)
+            .await
+            .unwrap());
     }
+    fixture
+        .put(
+            authority_key(parent.catalog, parent.namespace),
+            StorageRecord::RetiredNamespace {
+                catalog: parent.catalog,
+                namespace: parent.namespace,
+            },
+        )
+        .await;
+    assert!(!repository
+        .exists(fixture.context, &child.identifier)
+        .await
+        .unwrap());
 }
 
 #[tokio::test]

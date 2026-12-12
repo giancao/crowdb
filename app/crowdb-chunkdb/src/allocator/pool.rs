@@ -25,8 +25,6 @@ use crowdb_protocol::diskdb::rpc::{
 mod recovery;
 pub(crate) use recovery::BlockMutationError;
 
-const REGISTRY_REFRESH_INTERVAL_MS: u64 = 5_000;
-
 fn unix_time_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -48,6 +46,7 @@ pub struct DiskdbClientPool {
     transport: Arc<DiskdbRpcTransport>,
     /// Last successful (or in-flight) group-0 refresh. One caller refreshes
     /// each generation without making allocation paths contend on a lock.
+    registry_refresh_interval_ms: std::num::NonZeroU64,
     last_registry_refresh_ms: AtomicU64,
 }
 
@@ -65,8 +64,15 @@ impl DiskdbClientPool {
             endpoints: ArcSwap::from_pointee(HashMap::new()),
             disk_id_to_dg: ArcSwap::from_pointee(HashMap::new()),
             transport: Arc::new(DiskdbRpcTransport::with_pool_size(pool_size, workers)),
+            registry_refresh_interval_ms: crowdb_common::config::default_route_refresh_interval_ms(),
             last_registry_refresh_ms: AtomicU64::new(0),
         }
+    }
+
+    #[must_use]
+    pub fn with_registry_refresh_interval(mut self, interval_ms: std::num::NonZeroU64) -> Self {
+        self.registry_refresh_interval_ms = interval_ms;
+        self
     }
 
     /// Update the `disk_id → disk_group_id` reverse lookup cache from
@@ -139,7 +145,7 @@ impl DiskdbClientPool {
     async fn refresh_endpoints_if_due(&self) {
         let observed = self.last_registry_refresh_ms.load(Ordering::Acquire);
         let now = unix_time_ms();
-        if now.saturating_sub(observed) < REGISTRY_REFRESH_INTERVAL_MS
+        if now.saturating_sub(observed) < self.registry_refresh_interval_ms.get()
             || self
                 .last_registry_refresh_ms
                 .compare_exchange(observed, now, Ordering::AcqRel, Ordering::Acquire)

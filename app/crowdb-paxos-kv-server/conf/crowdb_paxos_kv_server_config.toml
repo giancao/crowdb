@@ -2,8 +2,8 @@
 # Licensed under the Apache License, Version 2.0.
 #
 # Paxos KV Server
-# crowdb-paxos-kv-server --root <data-dir> --config <this-file>
-# Read at startup. Paths, backends and log locations are supplied through the CLI.
+# crowdb-paxos-kv-server --config <this-file>
+# The monitor supplies node identity and paths when it generates the service file.
 # These are the existing defaults. Find maximum sustainable flush throughput with
 # ample resources first, then reduce resources using the measured curves.
 # Sizes are integer bytes; 1 MiB = 1,048,576 bytes. Tune threads, queues and budgets
@@ -14,6 +14,17 @@
 
 # Preserve the default apply mode when introducing a configuration file.
 async_engine_apply = true
+
+# Example for node 1. Set these values for the node that will run the server.
+[node]
+# A managed node receives its accepted cluster ID from its monitor.
+# cluster_id = "example-cluster"
+node_id = 1
+instance_id = 1
+root = "/opt/crowdb/data/kv/node-1"
+recovery_root = "/opt/crowdb/data"
+management_port = 10135
+rpc_ports = [11135, 11136]
 
 # Keep Tree field additions, removals, renames and explanations in sync with:
 # app/crowdb-chunk-kv-server/conf/crowdb_chunk_kv_server_config.toml
@@ -179,6 +190,14 @@ coalesce_drain_threshold = 1
 reject_on_inflight_window_full = false
 
 [server]
+# How long newly submitted membership operations wait for the next leader scan.
+membership_scan_interval_ms = 250
+# Cleanup is checked on those scans and runs at most once per interval.
+membership_cleanup_interval_ms = 30_000
+membership_watch_interval_ms = 200
+membership_report_interval_ms = 2_000
+# Must exceed the leader lease plus the maximum election timeout.
+membership_step_down_election_ms = 15_000
 # RPC I/O workers are separate from Tree CPU and backend workers.
 rpc_workers = 2
 # Connections per replica peer.

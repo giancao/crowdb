@@ -156,7 +156,7 @@ struct TestWorkerGate
     }
 };
 
-TEST(CheckpointHandoffReport, ReconnectCannotChangeTheDeliveredFrontier)
+TEST(CheckpointHandoffReport, QueuedCheckpointFailsAfterALaterFlushAdvancesCoverage)
 {
     TestHandoffCheckpoint test;
     auto                  handoff_runtime = std::make_shared<detail::FlushRuntime>(1, 8);
@@ -182,8 +182,8 @@ TEST(CheckpointHandoffReport, ReconnectCannotChangeTheDeliveredFrontier)
     handoff_runtime->drain();
     EXPECT_EQ(test.handoff->result().frontier, 11U);
 
-    // Keep the checkpoint continuation queued while a later flush and a split
-    // capture reconnect change the shared handoff object's mutable report.
+    // Keep the checkpoint continuation queued while a later flush moves the
+    // published coverage past the frontier its handoff delivered.
     ASSERT_TRUE(test.sources.try_admit(11, &writer).ok());
     ASSERT_TRUE(writer.upsert("c", 12, encode_cell_buf(12, OpKind::kPut, "twelve")).ok());
     writer.release();
@@ -191,9 +191,8 @@ TEST(CheckpointHandoffReport, ReconnectCannotChangeTheDeliveredFrontier)
     std::shared_ptr<FlushOperation> next;
     ASSERT_TRUE(controller.prepare(test.partition(1024 * 1024), &next).ok());
     ASSERT_TRUE(next->wait().ok());
-    FlushResult recaptured;
-    ASSERT_TRUE(test.handoff->wait_capture(&recaptured).ok());
-    EXPECT_EQ(recaptured.frontier, 12U);
+    EXPECT_EQ(test.publisher.capture()->coverage, 12U);
+    EXPECT_EQ(test.handoff->result().frontier, 11U);
     checkpoint_gate.release();
     test.local.source.runtime->drain();
     EXPECT_EQ(done.status.code(), Code::kUnavailable);

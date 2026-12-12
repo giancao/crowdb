@@ -95,7 +95,7 @@ impl FileTransferAdmission {
 
     /// Intersects verified credentials with service and durable session bounds.
     /// # Errors
-    /// Rejects wrong table, principal, operation, upload, expiry or released legacy credit.
+    /// Rejects wrong table, principal, operation, upload or expiry.
     pub fn authorize(
         grant: &FileGrant,
         request: &FileRequest,
@@ -142,12 +142,7 @@ impl FileTransferAdmission {
                 if now_ms < session.created_ms || now_ms >= session.expires_ms {
                     return Err(FileAdmissionError::State);
                 }
-                if session.credit.is_some_and(|credit| credit.released)
-                    && !(request.operation == FileOperation::CompleteMultipart
-                        && session.phase == MultipartPhase::Published)
-                {
-                    return Err(FileAdmissionError::State);
-                }
+
                 file_bytes = file_bytes.min(session.limits.max_file_bytes);
                 staged_bytes = staged_bytes.min(session.limits.max_staged_bytes);
                 if let MultipartRequest::Upload { part_number, .. } = multipart {
@@ -179,9 +174,6 @@ impl FileTransferAdmission {
             || session.validate().is_err()
             || session.phase != MultipartPhase::Open
             || session.revision != 1
-            || session.part_count != 0
-            || session.pending.is_some()
-            || session.credit.is_some()
             || session.context != self.context
             || session.principal != self.principal
             || session.location != self.location
@@ -205,10 +197,6 @@ impl FileTransferAdmission {
             return Err(FileAdmissionError::Bounds);
         }
         Ok(())
-    }
-
-    pub(super) fn copy_byte_limit(&self) -> u64 {
-        self.request_bytes.min(self.file_bytes)
     }
 
     pub(super) const fn request_byte_limit(&self) -> u64 {

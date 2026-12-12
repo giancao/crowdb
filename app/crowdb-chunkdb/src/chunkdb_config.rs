@@ -81,6 +81,7 @@ pub struct ChunkdbConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ConversionIoConfig {
+    pub route_refresh_interval_ms: std::num::NonZeroU64,
     pub normal_connections_per_endpoint: usize,
     pub priority_connections_per_endpoint: usize,
     pub rpc_workers: u32,
@@ -89,6 +90,7 @@ pub struct ConversionIoConfig {
 impl Default for ConversionIoConfig {
     fn default() -> Self {
         Self {
+            route_refresh_interval_ms: crowdb_common::config::default_route_refresh_interval_ms(),
             normal_connections_per_endpoint: 1,
             priority_connections_per_endpoint: 1,
             rpc_workers: 2,
@@ -426,6 +428,8 @@ impl ConversionConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServerConfig {
+    #[serde(default = "crowdb_common::config::default_route_refresh_interval_ms")]
+    pub route_refresh_interval_ms: std::num::NonZeroU64,
     /// crowdb-rpc I/O workers serving this process.
     #[serde(default = "default_rpc_workers")]
     pub rpc_workers: u32,
@@ -572,6 +576,7 @@ fn default_rpc_listen_addr() -> String {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
+            route_refresh_interval_ms: crowdb_common::config::default_route_refresh_interval_ms(),
             rpc_workers: default_rpc_workers(),
             http_listen_addr: format!("0.0.0.0:{CHUNKDB_HTTP_BASE}"),
             rpc_listen_addr: default_rpc_listen_addr(),
@@ -610,7 +615,7 @@ impl Default for TopologyConfig {
     }
 }
 
-/// Lifecycle lock + cache configuration (R100).
+/// Lifecycle lock + cache configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LifecycleConfig {

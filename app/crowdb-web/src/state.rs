@@ -10,6 +10,11 @@ use crowdb_console_shared::monitor::MonitorCache;
 use crowdb_console_shared::ops::OpContext;
 use crowdb_console_shared::{config::ServerEntry, ConsoleConfig};
 
+mod browser;
+pub use browser::BrowserConfig;
+mod observation;
+pub use observation::ObservationConfig;
+
 /// Shared, mutable console state.
 ///
 /// `config` is this console's copy of the topology: the draft a node keeps
@@ -20,6 +25,8 @@ use crowdb_console_shared::{config::ServerEntry, ConsoleConfig};
 /// request (the service registry may not be ready at console startup).
 #[derive(Clone)]
 pub struct AppState {
+    pub browser: BrowserConfig,
+    pub observation: ObservationConfig,
     pub(crate) node_observations: Arc<crate::node::observation::NodeObservations>,
     pub(crate) service_observations: Arc<crate::services::observation::ServiceObservations>,
     pub(crate) service_operations: Arc<arc_swap::ArcSwap<std::collections::HashSet<String>>>,
@@ -29,6 +36,7 @@ pub struct AppState {
     pub config: Arc<RwLock<ConsoleConfig>>,
     pub(crate) config_path: Option<PathBuf>,
     pub runtime_root: Arc<PathBuf>,
+    pub credential_root: Arc<PathBuf>,
     pub monitor_cache: Arc<MonitorCache>,
     pub diskdb_client: Arc<tokio::sync::RwLock<Option<crowdb_diskdb_client::DiskdbClient>>>,
     /// Cached crowdb-rpc transport reused across KV requests to avoid
@@ -96,6 +104,8 @@ impl AppState {
     #[must_use]
     pub fn with_runtime_root(config: ConsoleConfig, runtime_root: PathBuf) -> Self {
         Self {
+            browser: BrowserConfig::default(),
+            observation: ObservationConfig::default(),
             node_observations: Arc::default(),
             service_observations: Arc::default(),
             service_operations: Arc::new(arc_swap::ArcSwap::from_pointee(std::collections::HashSet::new())),
@@ -103,6 +113,7 @@ impl AppState {
             membership_sightings: Arc::default(),
             config: Arc::new(RwLock::new(config)),
             config_path: None,
+            credential_root: Arc::new(runtime_root.clone()),
             runtime_root: Arc::new(runtime_root),
             monitor_cache: Arc::new(MonitorCache::new()),
             diskdb_client: Arc::new(tokio::sync::RwLock::new(None)),
@@ -209,6 +220,12 @@ impl AppState {
         t
     }
 
+    pub(crate) fn kv_config(&self, seeds: Vec<String>) -> crowdb_paxos_kv_client::ClientConfig {
+        let mut config = crowdb_paxos_kv_client::ClientConfig::new(seeds);
+        config.discovery_cache_ttl = self.observation.discovery_cache_ttl;
+        config
+    }
+
     /// Get or create a cached `PaxosKvClient` sharing the cached RPC
     /// transport. The topology cache persists across requests so the
     /// leader endpoint is not re-discovered from seeds on every call.
@@ -223,7 +240,7 @@ impl AppState {
         }
         let transport = self.kv_rpc_transport().await;
         let c = Arc::new(crowdb_paxos_kv_client::PaxosKvClient::new_with_rpc_transport(
-            crowdb_paxos_kv_client::ClientConfig::new(Vec::new()),
+            self.kv_config(Vec::new()),
             transport,
         ));
         *guard = Some(Arc::clone(&c));
@@ -303,7 +320,7 @@ impl AppState {
         // monitor cache (the actual leader). A config-derived fallback
         // (`group0_endpoint`) is just the first node hosting store 0 —
         // not necessarily the leader. Overwriting with it clobbers the
-        // correct hint set by a prior `ops::cluster::init` or
+        // correct hint set by a prior `ops::cluster::init_prepared` or
         // `NotLeaderHint`, causing sysdata writes to hit a non-leader
         // that returns "not leader" with no hint (mid-election),
         // exhausting retries. When no live endpoint is available,

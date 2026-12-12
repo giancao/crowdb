@@ -62,7 +62,7 @@ async fn independent_uploads_need_one_create_write_and_no_shared_registry() {
 }
 
 #[tokio::test]
-async fn legacy_registry_fields_are_unnecessary_for_expiry_after_restart() {
+async fn expired_json_upload_with_registry_fields_is_rejected_after_restart() {
     let store = access_store::TestAccessStore::shared();
     let payloads = Arc::new(upload::TestPayload::default());
     let uploads = DatasetUploads::new(store.clone(), payloads.clone());
@@ -82,17 +82,15 @@ async fn legacy_registry_fields_are_unnecessary_for_expiry_after_restart() {
         .await
         .unwrap();
     let restarted = DatasetUploads::new(store.clone(), payloads);
-    restarted
-        .expire_step(20, &mut crowdb_access_dataset::UploadExpiryCursor::default())
-        .await
-        .unwrap();
-    assert!(restarted.get(&location).await.unwrap().cleanup_complete);
     let writes = store.writes.load(Ordering::Relaxed);
-    restarted.abort(&location).await.unwrap();
-    restarted
+    assert!(matches!(
+        restarted.metadata(&location).await,
+        Err(UploadError::Integrity)
+    ));
+    assert!(restarted
         .expire_step(20, &mut crowdb_access_dataset::UploadExpiryCursor::default())
         .await
-        .unwrap();
+        .is_err());
     assert_eq!(store.writes.load(Ordering::Relaxed), writes);
 }
 

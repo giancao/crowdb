@@ -261,89 +261,6 @@ TEST_F(FlushReportTest, NoProgressDoesNotCountAHandoff)
     EXPECT_EQ(report.frontier, report.floor);
 }
 
-TEST_F(FlushReportTest, CaptureDrainsWritersWithoutCoverageAndNormalSenderResumesTheSamePrefix)
-{
-    FlushController         controller(publisher, runtime, sources, contiguous, lane);
-    SourceAdmission::Writer writer;
-    ASSERT_TRUE(sources.try_admit(0, &writer).ok());
-    ASSERT_TRUE(writer.table()->upsert("a", 1, encode_cell_buf(1, OpKind::kPut, "inherited")));
-    const auto                      original = writer.table();
-    std::shared_ptr<FlushOperation> flush;
-    ASSERT_TRUE(controller.prepare(reserve(), &flush).ok());
-    std::promise<FlushResult> terminal;
-    auto                      future  = terminal.get_future();
-    auto                      capture = stdexec::connect(flush->capture_sender(), ReportReceiver{&terminal});
-    stdexec::start(capture);
-    runtime.drain();
-    EXPECT_EQ(future.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
-    EXPECT_EQ(publisher.capture()->coverage, 0U);
-    writer.release();
-    const auto report = future.get();
-    ASSERT_TRUE(report.handoff_status.ok());
-    EXPECT_EQ(report.phase, FlushPhase::kCaptured);
-    EXPECT_EQ(report.frontier, 1U);
-    EXPECT_EQ(report.published_coverage, 0U);
-    EXPECT_FALSE(report.handoff_advanced);
-    const auto frozen = flush->frozen_sources();
-    ASSERT_TRUE(frozen.catalog);
-    ASSERT_TRUE(frozen.base);
-    EXPECT_EQ(frozen.base->coverage, frozen.catalog->floor);
-    ASSERT_EQ(frozen.catalog->tables.size(), 1U);
-    EXPECT_EQ(frozen.catalog->tables.front(), original);
-    EXPECT_TRUE(original->closed());
-    EXPECT_EQ(original->writers(), 0U);
-
-    SourceAdmission::Writer successor;
-    ASSERT_TRUE(sources.try_admit(1, &successor).ok());
-    EXPECT_NE(successor.table(), original);
-    ASSERT_TRUE(successor.table()->upsert("a", 2, encode_cell_buf(2, OpKind::kPut, "parent-later")));
-    successor.release();
-    contiguous.store(2);
-    const auto resumed = stdexec::sync_wait(flush->report_sender());
-    if (!resumed) {
-        FAIL() << "flush sender stopped";
-    }
-    EXPECT_TRUE(std::get<0>(*resumed).handoff_status.ok());
-    EXPECT_TRUE(std::get<0>(*resumed).handoff_advanced);
-    EXPECT_EQ(std::get<0>(*resumed).published_coverage, 1U);
-    EXPECT_EQ(publisher.capture()->coverage, 1U);
-    EXPECT_EQ(flush->frozen_sources().catalog, frozen.catalog);
-    EXPECT_EQ(flush->frozen_sources().base, frozen.base);
-    auto guard  = original->read_guard();
-    auto cursor = original->prefix_cursor(1);
-    ASSERT_TRUE(cursor.valid());
-    EXPECT_EQ(CellView(cursor.cell_version()->cell.slice()).value().to_string(), "inherited");
-}
-
-TEST_F(FlushReportTest, RepeatedCaptureHasTheSameFrozenIdentityAndDoesNotPublish)
-{
-    FlushController         controller(publisher, runtime, sources, contiguous, lane);
-    SourceAdmission::Writer writer;
-    ASSERT_TRUE(sources.try_admit(0, &writer).ok());
-    ASSERT_TRUE(writer.table()->upsert("a", 1, encode_cell_buf(1, OpKind::kPut, "value")));
-    writer.release();
-    std::shared_ptr<FlushOperation> flush;
-    ASSERT_TRUE(controller.prepare(reserve(), &flush).ok());
-    auto first = stdexec::sync_wait(flush->capture_sender());
-    if (!first) {
-        FAIL() << "flush sender stopped";
-    }
-    ASSERT_TRUE(std::get<0>(*first).handoff_status.ok());
-    const auto frozen  = flush->frozen_sources();
-    const auto version = publisher.capture()->commit_seq;
-    auto       second  = stdexec::sync_wait(flush->capture_sender());
-    if (!second) {
-        FAIL() << "flush sender stopped";
-    }
-    EXPECT_TRUE(std::get<0>(*second).handoff_status.ok());
-    EXPECT_EQ(publisher.capture()->commit_seq, version);
-    EXPECT_EQ(publisher.capture()->coverage, 0U);
-    EXPECT_EQ(flush->frozen_sources().catalog, frozen.catalog);
-    EXPECT_EQ(flush->frozen_sources().base, frozen.base);
-    EXPECT_EQ(flush->frozen_sources().frontier, 1U);
-    EXPECT_EQ(flush->frozen_sources().batch_id, frozen.batch_id);
-}
-
 struct ProgressReceiver
 {
     using receiver_concept = stdexec::receiver_tag;
@@ -365,7 +282,10 @@ struct ProgressReceiver
     }
 };
 
-TEST_F(FlushReportTest, ProgressWakeupsDistinguishSuccessorCaptureAndHandoff)
+// A waiter registered before the flush wakes when the successor is published,
+// while the old source still drains. One registered after that wakes when the
+// handoff completes.
+TEST_F(FlushReportTest, ProgressWakeupsDistinguishSuccessorAndHandoff)
 {
     std::shared_ptr<ApplyProgress> progress;
     ASSERT_TRUE(ApplyProgress::create(1, reserve(), &progress).ok());
@@ -380,31 +300,21 @@ TEST_F(FlushReportTest, ProgressWakeupsDistinguishSuccessorCaptureAndHandoff)
     auto                   successor_wait = stdexec::connect(successor.sender(), ProgressReceiver{&successor_ready});
     stdexec::start(successor_wait);
     std::promise<FlushResult> terminal;
-    auto                      future  = terminal.get_future();
-    auto                      capture = stdexec::connect(flush->capture_sender(), ReportReceiver{&terminal});
-    stdexec::start(capture);
+    auto                      future    = terminal.get_future();
+    auto                      connected = stdexec::connect(flush->report_sender(), ReportReceiver{&terminal});
+    stdexec::start(connected);
     runtime.drain();
     EXPECT_EQ(successor_ready.load(std::memory_order_acquire), 1U);
     EXPECT_EQ(future.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
     EXPECT_EQ(publisher.capture()->coverage, 0U);
-    std::atomic<size_t>    capture_ready{0};
-    ApplyProgress::Request capture_done(*progress, progress->sequence());
-    auto                   capture_wait = stdexec::connect(capture_done.sender(), ProgressReceiver{&capture_ready});
-    stdexec::start(capture_wait);
-    writer.release();
-    const auto captured = future.get();
-    EXPECT_EQ(captured.phase, FlushPhase::kCaptured);
-    EXPECT_FALSE(captured.handoff_advanced);
-    EXPECT_EQ(capture_ready.load(std::memory_order_acquire), 1U);
     std::atomic<size_t>    handoff_ready{0};
     ApplyProgress::Request handoff_done(*progress, progress->sequence());
     auto                   handoff_wait = stdexec::connect(handoff_done.sender(), ProgressReceiver{&handoff_ready});
     stdexec::start(handoff_wait);
-    const auto completed = stdexec::sync_wait(flush->report_sender());
-    if (!completed) {
-        FAIL() << "flush sender stopped";
-    }
-    EXPECT_TRUE(std::get<0>(completed.value()).handoff_advanced);
+    writer.release();
+    const auto completed = future.get();
+    EXPECT_TRUE(completed.handoff_status.ok());
+    EXPECT_TRUE(completed.handoff_advanced);
     EXPECT_EQ(handoff_ready.load(std::memory_order_acquire), 1U);
     EXPECT_EQ(publisher.capture()->coverage, 1U);
 }

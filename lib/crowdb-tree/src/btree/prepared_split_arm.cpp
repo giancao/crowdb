@@ -130,7 +130,6 @@ try {
             return Status::unavailable("source already has a fixed split prefix");
         }
         state->session                           = detail::reserved_shared<SplitSourceSession>(metadata);
-        state->session->generation               = source.capture()->generation;
         state->session->session                  = ++source.state_->split_sequence;
         state->session->limits                   = source.state_->sources->catalog()->active_budget->options();
         state->session->limits.max_entries       = limits.max_records;

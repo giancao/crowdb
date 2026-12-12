@@ -41,7 +41,7 @@ class NativeObservationTest(unittest.TestCase):
     def cluster(self, owner="owned", image="image", mount="/owned/data"):
         info = {"Id": "immutable", "Image": image, "Config": {"Labels": {LABEL: owner}},
                 "Mounts": [{"Source": mount, "Destination": "/opt/crowdb/data"}]}
-        return SimpleNamespace(run_id="owned", image="image", servers=["node"],
+        return SimpleNamespace(run_id="owned", image="image", physical_host_id="host-a", servers=["node"],
             data_paths=[Path("/owned/data")], command=Mock(return_value=json.dumps([info])))
 
     def test_foreign_owner_image_or_mount_rejects_before_namespace_read(self):
@@ -65,7 +65,8 @@ class NativeObservationTest(unittest.TestCase):
         inspection = cluster.command.return_value
         cluster.command.side_effect = [inspection, "81a4:20:30:8589934592\n"]
         self.assertEqual(disk_backing(cluster, 0), {"path": "/opt/crowdb/data/disks/disk-1.img",
-                         "backing_identity": "file:20:30", "capacity_bytes": 8 * 1024 ** 3})
+                         "physical_backing": {"physical_host_id": "host-a", "resource_identity": "file:20:30",
+                                              "capacity_bytes": 8 * 1024 ** 3}})
         cluster.command.assert_called_with("exec", "--user", "crowdb", "immutable", "stat",
                                            "--format=%f:%d:%i:%s", "--", "/opt/crowdb/data/disks/disk-1.img")
         for observation in ("a1ff:20:30:8589934592", "81a4:20:30:8589934593", "81a4:20:0:8589934592"):
@@ -87,7 +88,7 @@ class NativeObservationTest(unittest.TestCase):
         cluster.command.side_effect = [inspection, f"81a4:20:31:{4096 * 1024 ** 3}"]
         actual = disk_backing(cluster, 0, spare=True)
         self.assertEqual(actual["path"], "/opt/crowdb/data/disks/capacity-spare.img")
-        self.assertEqual(actual["backing_identity"], "file:20:31")
+        self.assertEqual(actual["physical_backing"]["resource_identity"], "file:20:31")
         cluster.spare_disk_gib = 0
         cluster.command.side_effect = [inspection]
         with self.assertRaisesRegex(ValueError, "owned first-node"):

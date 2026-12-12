@@ -33,6 +33,29 @@ pub(super) fn compose(profile: &DeploymentProfile, intent: &NodeServiceIntent) -
     {
         return Ok(intent.configuration.clone());
     }
+    if intent.kind == "access" {
+        let mut config: toml::Table = toml::from_str(&intent.configuration)?;
+        let common = config
+            .entry("common")
+            .or_insert_with(|| toml::Table::new().into())
+            .as_table_mut()
+            .ok_or("access common settings must be a table")?;
+        for (key, path) in [
+            ("log_dir", profile.paths.log_root.join(&intent.service_id)),
+            (
+                "credentials_file",
+                profile.paths.data_root.join("secrets/server.env"),
+            ),
+        ] {
+            if common
+                .insert(key.into(), path.to_string_lossy().into_owned().into())
+                .is_some()
+            {
+                return Err(format!("access intent changes node-owned common.{key}").into());
+            }
+        }
+        return compose_generated(profile, "access", &toml::to_string(&config)?);
+    }
     compose_generated(profile, &intent.kind, &intent.configuration)
 }
 

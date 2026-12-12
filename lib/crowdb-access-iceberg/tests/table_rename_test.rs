@@ -20,7 +20,7 @@ mod rename;
 
 use crowdb_access_iceberg::{
     catalog::{CatalogError, StoredValue},
-    key::{CatalogScope, IcebergKey, OperationId},
+    key::{IcebergKey, OperationId},
     namespace::{NamespaceAuthority, NamespaceLifecycle, NamespaceRepository},
     record::StorageRecord,
     table::{TableLifecycleAction, TableLifecycles, TableRepository},
@@ -30,13 +30,9 @@ use std::sync::atomic::Ordering;
 #[tokio::test]
 async fn fresh_rename_uses_resource_facts_without_reading_an_old_request_journal() {
     let (test, request, _) = rename::setup(false).await;
-    let key = IcebergKey::Catalog {
-        catalog: request.context.catalog,
-        scope: CatalogScope::TableLifecycleOperation,
-        suffix: request.identity.operation.as_bytes().to_vec(),
-    }
-    .encode()
-    .unwrap();
+    let mut key = IcebergKey::catalog_range(request.context.catalog).start;
+    key.push(17); // Retired lifecycle journal scope.
+    key.extend_from_slice(request.identity.operation.as_bytes());
     let bytes = b"obsolete journal must not be consulted".to_vec();
     test.fixture.store.values.rcu(|values| {
         let mut next = (**values).clone();
@@ -116,7 +112,7 @@ async fn repeated_namespace_conflicts_use_observed_values_without_gets() {
 
 fn assert_no_occupancy(test: &creation::TestCreation) {
     for (key, value) in test.fixture.store.values.load().iter() {
-        let key = IcebergKey::decode(key).unwrap();
+        let key = crowdb_access_iceberg::key::StorageKey::decode(key).unwrap();
         if let StorageRecord::NamespaceAuthority(parent) = StorageRecord::decode(&key, &value.bytes).unwrap()
         {
             assert!(parent.rename.is_none());
@@ -224,7 +220,12 @@ async fn occupancy_codec_binds_both_parents_and_excludes_deletion_and_legacy_mar
         .load()
         .iter()
         .filter_map(|(key, value)| {
-            match StorageRecord::decode(&IcebergKey::decode(key).unwrap(), &value.bytes).unwrap() {
+            match StorageRecord::decode(
+                &crowdb_access_iceberg::key::StorageKey::decode(key).unwrap(),
+                &value.bytes,
+            )
+            .unwrap()
+            {
                 StorageRecord::NamespaceAuthority(parent) if parent.rename.is_some() => Some(*parent),
                 _ => None,
             }
@@ -244,9 +245,8 @@ async fn occupancy_codec_binds_both_parents_and_excludes_deletion_and_legacy_mar
             match mutation {
                 0 => {
                     bad.lifecycle = NamespaceLifecycle::Dropping;
-                    bad.pending_operation = Some(OperationId::random());
                 }
-                1 => bad.pending_operation = Some(OperationId::random()),
+                1 => bad.creating_child = Some(crowdb_access_iceberg::key::NamespaceId::random()),
                 _ => {
                     bad.rename.as_mut().unwrap().source.catalog =
                         crowdb_access_iceberg::key::CatalogId::random();

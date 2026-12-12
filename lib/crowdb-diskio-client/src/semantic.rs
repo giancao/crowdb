@@ -32,8 +32,6 @@ pub use observation::{DiskPlacement, DiskTopologyView};
 mod write;
 mod write_views;
 
-const TOPOLOGY_REFRESH_INTERVAL_MS: u64 = 5_000;
-
 fn unix_time_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -91,6 +89,7 @@ impl OperationOptions {
 /// Discovery, pool, and retry bounds for a semantic client.
 #[derive(Debug, Clone)]
 pub struct DiskioClientConfig {
+    pub topology_refresh_interval_ms: std::num::NonZeroU64,
     /// Explicit data-transport configuration; `None` retains native environment defaults.
     pub rdma: Option<crowdb_rpc_ffi::RdmaConfig>,
     pub management_seeds: Vec<String>,
@@ -134,6 +133,7 @@ impl NativeDiskIoRoutes {
 impl Default for DiskioClientConfig {
     fn default() -> Self {
         Self {
+            topology_refresh_interval_ms: std::num::NonZeroU64::new(5_000).unwrap(),
             rdma: None,
             management_seeds: Vec::new(),
             normal_connections_per_endpoint: 2,
@@ -464,7 +464,7 @@ impl DiskioClient {
         }
         let observed = self.last_topology_refresh_ms.load(Ordering::Acquire);
         let now = unix_time_ms();
-        if now.saturating_sub(observed) < TOPOLOGY_REFRESH_INTERVAL_MS
+        if now.saturating_sub(observed) < self.config.topology_refresh_interval_ms.get()
             || self
                 .last_topology_refresh_ms
                 .compare_exchange(observed, now, Ordering::AcqRel, Ordering::Acquire)

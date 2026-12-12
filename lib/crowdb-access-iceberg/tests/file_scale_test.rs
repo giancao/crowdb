@@ -16,7 +16,7 @@ use crowdb_access_iceberg::{
 async fn logical_tib(store: &blocks::TestBlocks) -> FileRecord {
     let owner = FileIdentity {
         table: TableLocation {
-            storage_namespace: None,
+            storage_namespace: crowdb_access_iceberg::key::NamespaceId::random(),
             catalog: CatalogId::random(),
             table: TableId::random(),
         },
@@ -97,8 +97,6 @@ async fn tib_reclamation_progress_serializes_a_bounded_resumable_cursor() {
     let store = blocks::TestBlocks::default();
     let record = logical_tib(&store).await;
     let mut candidate = GcCandidate {
-        assembly: None,
-        next_root: 0,
         completed_round: 0,
         task: OperationId::random(),
         generation: 1,

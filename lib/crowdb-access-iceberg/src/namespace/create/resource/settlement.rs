@@ -62,12 +62,10 @@ impl NamespaceCreator {
                         && authority.lifecycle == NamespaceLifecycle::Ready
                     {
                         creator.publish_resource_name(&mapping).await?;
-                    } else if mapping.state != NamespaceMappingState::Published
-                        && authority.lifecycle != NamespaceLifecycle::Tombstone
-                    {
+                    } else if mapping.state != NamespaceMappingState::Published {
                         return Err(CatalogError::Busy);
                     }
-                } else if authority.lifecycle != NamespaceLifecycle::Tombstone {
+                } else {
                     retire_namespace_slot(
                         creator.repository.store.as_ref(),
                         context.catalog,
@@ -76,7 +74,7 @@ impl NamespaceCreator {
                     )
                     .await?;
                 }
-            } else if authority.lifecycle != NamespaceLifecycle::Tombstone {
+            } else {
                 retire_namespace_slot(
                     creator.repository.store.as_ref(),
                     context.catalog,

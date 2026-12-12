@@ -96,16 +96,8 @@ pub async fn serve_node_management(
         loop {
             tokio::select! {
                 _ = seeds.tick(), if !config.seeds.is_empty() => {
-                    let mut probes = tokio::task::JoinSet::new();
-                    for seed in &config.seeds {
-                        let seed = seed.clone(); let client = seed_client.clone();
-                        probes.spawn(async move {
-                            let result = probe_seed(&client, &seed).await;
-                            (seed, result)
-                        });
-                    }
-                    while let Some(reply) = probes.join_next().await {
-                        if let Ok((seed, observation)) = reply { discovery.observe_seed(&seed, observation.map(|handshake| handshake.advertisement)); }
+                    if !probe_seeds(&config.seeds, &seed_client, &mut discovery, &mut stopped).await {
+                        break;
                     }
                 }
                 _ = tick.tick() => {
@@ -142,6 +134,40 @@ pub async fn serve_node_management(
     server?;
     discovery?;
     Ok(())
+}
+
+async fn probe_seeds(
+    seeds: &[String],
+    seed_client: &reqwest::Client,
+    discovery: &mut NodeDiscovery,
+    stopped: &mut watch::Receiver<bool>,
+) -> bool {
+    let mut probes = tokio::task::JoinSet::new();
+    for seed in seeds {
+        let seed = seed.clone();
+        let client = seed_client.clone();
+        probes.spawn(async move {
+            let result = probe_seed(&client, &seed).await;
+            (seed, result)
+        });
+    }
+    loop {
+        tokio::select! {
+            reply = probes.join_next() => match reply {
+                Some(Ok((seed, observation))) => {
+                    discovery.observe_seed(&seed, observation.map(|handshake| handshake.advertisement));
+                }
+                Some(Err(_)) => {}
+                None => return true,
+            },
+            result = stopped.changed() => {
+                if result.is_err() || *stopped.borrow() {
+                    probes.abort_all();
+                    return false;
+                }
+            }
+        }
+    }
 }
 
 impl DiscoveryConfig {

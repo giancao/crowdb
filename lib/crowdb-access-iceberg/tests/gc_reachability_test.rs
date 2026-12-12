@@ -16,7 +16,7 @@ mod blocks;
 
 fn table() -> TableLocation {
     TableLocation {
-        storage_namespace: None,
+        storage_namespace: crowdb_access_iceberg::key::NamespaceId::random(),
         catalog: CatalogId::random(),
         table: TableId::random(),
     }

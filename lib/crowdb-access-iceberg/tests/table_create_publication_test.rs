@@ -44,7 +44,7 @@ async fn native_catalog_creation_freezes_namespace_in_storage_identity() {
         .await
         .unwrap()
         .unwrap();
-    let path = selected.head.storage_location().storage_path().unwrap();
+    let path = selected.head.storage_location().storage_path();
     assert_eq!(path.storage_namespace, test.parent.namespace);
     assert_eq!(path.catalog, test.fixture.context.catalog);
     assert!(selected
@@ -105,7 +105,7 @@ async fn native_catalog_creation_freezes_namespace_in_storage_identity() {
         .unwrap();
     assert_eq!(
         selected.head.storage_location().storage_namespace,
-        Some(namespace.namespace)
+        namespace.namespace
     );
     assert_ne!(namespace.namespace, test.parent.namespace);
 }
@@ -176,7 +176,7 @@ async fn immediate_create_publishes_one_table_with_only_final_resource_writes() 
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(parent.pending_operation, None);
+    assert_eq!(parent.creating_child, None);
     assert_eq!(parent.admission_fence, test.parent.admission_fence);
     assert_eq!(parent.property_revision, test.parent.property_revision);
     let drop = NamespaceDropper::new(test.fixture.store.clone())
@@ -227,12 +227,12 @@ async fn duplicate_name_and_changed_input_do_not_replace_a_published_head() {
 
 fn assert_no_creation_process(test: &TestCreation) {
     use crowdb_access_iceberg::key::{CatalogScope, IcebergKey};
+    let mut retired_prefix = IcebergKey::catalog_range(test.fixture.context.catalog).start;
+    retired_prefix.push(16);
     for key in test.fixture.store.values.load().keys() {
+        assert!(!key.starts_with(&retired_prefix));
         if let Ok(IcebergKey::Catalog { scope, .. }) = IcebergKey::decode(key) {
-            assert!(!matches!(
-                scope,
-                CatalogScope::TableCreateOperation | CatalogScope::OperationPayload
-            ));
+            assert!(!matches!(scope, CatalogScope::OperationPayload));
         }
     }
 }

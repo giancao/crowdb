@@ -32,7 +32,7 @@ pub(crate) async fn trigger(
         super::records(state)?,
     )
     .map_err(map_config_err)?;
-    let credentials = crowdb_monitor::ServerCredentials::load_or_create(state.runtime_root.as_ref())
+    let credentials = crowdb_monitor::ServerCredentials::load_or_create(state.credential_root.as_ref())
         .map_err(|error| err_502(error.to_string()))?;
     control(
         state,

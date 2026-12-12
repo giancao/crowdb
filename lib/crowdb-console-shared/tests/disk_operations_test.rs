@@ -206,7 +206,7 @@ fn a_device_becomes_a_disk_of_whole_zones_under_the_identity_of_its_operation() 
         (32 * 1024, 3, 96 * 1024)
     );
     assert_eq!(record.geometry.unit_size_bytes, 1024 * 1024);
-    let backing = record.physical_backing.as_ref().unwrap();
+    let backing = &record.physical_backing;
     assert_eq!(
         (
             backing.physical_host_id.as_str(),
@@ -467,11 +467,11 @@ fn admitted(disk_id: DiskId) -> DiskStorageRecord {
         media_type: None,
         sparse: false,
         removed: false,
-        physical_backing: Some(PhysicalBacking {
+        physical_backing: PhysicalBacking {
             physical_host_id: "host-a".into(),
             resource_identity: "file:3:4".into(),
             capacity_bytes: GIB,
-        }),
+        },
         geometry: DiskValue {
             status: HwStatus::Init as i32,
             disk_type: 0,

@@ -207,11 +207,11 @@ impl TestInlineStore {
 
     fn stage(key: &[u8]) -> Option<TestStage> {
         match StorageKey::decode(key).unwrap() {
-            StorageKey::Legacy(crowdb_access_iceberg::key::IcebergKey::Catalog {
+            StorageKey::CatalogOrSystem(crowdb_access_iceberg::key::IcebergKey::Catalog {
                 scope: CatalogScope::GcCandidate,
                 ..
             }) => Some(TestStage::Candidate),
-            StorageKey::Legacy(crowdb_access_iceberg::key::IcebergKey::Catalog {
+            StorageKey::CatalogOrSystem(crowdb_access_iceberg::key::IcebergKey::Catalog {
                 scope: CatalogScope::GcTask,
                 ..
             }) => Some(TestStage::Task),
@@ -268,7 +268,7 @@ pub struct TestInline {
 impl TestInline {
     pub async fn new() -> Self {
         let mut file = TestFile::new(TestStore::default()).await;
-        file.table.storage_namespace = Some(NamespaceId::random());
+        file.table.storage_namespace = NamespaceId::random();
         let record = file.record("metadata/inline.json", b"{}");
         let head = Self::tombstone_head(&file, &record);
         let mut task = GcTask::plan(
@@ -293,8 +293,6 @@ impl TestInline {
             cursor: TreeReclaimCursor::new(&record).unwrap(),
             file: record,
             part: None,
-            assembly: None,
-            next_root: 0,
         };
         let marker = TablePurgeTask {
             activation_epoch: file.context.activation_epoch,
@@ -323,11 +321,11 @@ impl TestInline {
         };
         for (key, record) in [
             (
-                StorageKey::Legacy(test.task.key()),
+                StorageKey::CatalogOrSystem(test.task.key()),
                 StorageRecord::GcTask(Box::new(test.task.clone())),
             ),
             (
-                StorageKey::Legacy(marker.key()),
+                StorageKey::CatalogOrSystem(marker.key()),
                 StorageRecord::TablePurgeTask(Box::new(marker)),
             ),
             (
@@ -339,11 +337,11 @@ impl TestInline {
                 StorageRecord::File(Box::new(test.candidate.file.clone())),
             ),
             (
-                StorageKey::Legacy(test.candidate.claim_key()),
+                StorageKey::CatalogOrSystem(test.candidate.claim_key()),
                 StorageRecord::GcCandidate(Box::new(test.candidate.clone())),
             ),
             (
-                StorageKey::Legacy(test.candidate.key()),
+                StorageKey::CatalogOrSystem(test.candidate.key()),
                 StorageRecord::GcCandidate(Box::new(test.candidate.clone())),
             ),
         ] {
@@ -419,7 +417,7 @@ impl TestInline {
 
     pub fn durable_candidate(&self) -> GcCandidate {
         let Some(StorageRecord::GcCandidate(candidate)) =
-            self.record(&StorageKey::Legacy(self.candidate.key()))
+            self.record(&StorageKey::CatalogOrSystem(self.candidate.key()))
         else {
             panic!("missing candidate")
         };
@@ -427,7 +425,8 @@ impl TestInline {
     }
 
     pub fn durable_task(&self) -> GcTask {
-        let Some(StorageRecord::GcTask(task)) = self.record(&StorageKey::Legacy(self.task.key())) else {
+        let Some(StorageRecord::GcTask(task)) = self.record(&StorageKey::CatalogOrSystem(self.task.key()))
+        else {
             panic!("missing task")
         };
         *task

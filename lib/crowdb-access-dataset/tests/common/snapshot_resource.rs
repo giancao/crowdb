@@ -61,16 +61,10 @@ pub async fn mutate(
 ) {
     let key = snapshot_key(identity, snapshot);
     let value = store.get(&key).await.unwrap().unwrap();
-    let bytes = if value.bytes[..2] == 2_u16.to_le_bytes() {
-        let (version, mut resource): (u16, TestTimedSnapshot) = bincode::deserialize(&value.bytes).unwrap();
-        update(&mut resource.publication);
-        bincode::serialize(&(version, resource)).unwrap()
-    } else {
-        let (version, mut resource): (u16, SnapshotRecord) = bincode::deserialize(&value.bytes).unwrap();
-        assert_eq!(version, 1);
-        update(&mut resource.publication);
-        bincode::serialize(&(version, resource)).unwrap()
-    };
+    let (version, mut resource): (u16, TestTimedSnapshot) = bincode::deserialize(&value.bytes).unwrap();
+    assert_eq!(version, 2);
+    update(&mut resource.publication);
+    let bytes = bincode::serialize(&(version, resource)).unwrap();
     assert!(matches!(
         store
             .compare_exchange(&key, Some(&value.bytes), &bytes)

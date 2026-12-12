@@ -1,101 +1,75 @@
-#[path = "common/file_blocks.rs"]
-mod blocks;
 #[path = "common/multipart.rs"]
 mod fixtures;
-#[path = "common/legacy_checkpoint.rs"]
-mod legacy_checkpoint;
+#[path = "common/multipart_stream.rs"]
+mod stream;
 
-use blocks::TestBlocks;
-use crowdb_access_iceberg::file::{
-    AssemblyPart, AssemblyProgress, FileDigest, FileIdentity, FileTreeWriter, MultipartPart, MultipartPhase,
-    PartFingerprint,
-};
+use crowdb_access_iceberg::file::{FileIdentity, MultipartPart, MultipartPhase};
 use crowdb_access_iceberg::key::{CatalogId, CatalogScope, FileId, IcebergKey};
 use crowdb_access_iceberg::record::StorageRecord;
-use std::sync::Arc;
 
-async fn legacy_progress(
-    store: Arc<TestBlocks>,
-    owner: FileIdentity,
-    part: &AssemblyPart,
-) -> AssemblyProgress {
-    let prefix = b"by";
-    let (checkpoint, _) = legacy_checkpoint::TestLegacyCheckpoint::create(store, owner, prefix, 3).await;
-    let mut digest = FileDigest::new(part.owner);
-    digest.update(prefix).unwrap();
-    AssemblyProgress {
-        selection: [3; 32],
-        next_part: 0,
-        part_offset: 2,
-        completed_bytes: 2,
-        writer: Some(checkpoint),
-        active: Some(PartFingerprint {
-            owner: part.owner,
-            length: part.tree.length,
-            digest: part.tree.digest,
-        }),
-        part_digest: Some(digest.checkpoint()),
+// Each fixture contains the old writer's big-endian key length, key and record.
+fn split_fixture(bytes: &[u8]) -> (&[u8], &[u8]) {
+    let length = u16::from_be_bytes([bytes[0], bytes[1]]);
+    bytes[2..].split_at(usize::from(length))
+}
+
+#[test]
+fn retired_global_admission_and_session_credit_are_rejected() {
+    use crowdb_access_iceberg::error::ValidationError;
+    let (key, session) = split_fixture(include_bytes!("fixtures/session-credit.bin"));
+    let session_key = IcebergKey::decode(key).unwrap();
+    assert_eq!(
+        StorageRecord::decode(&session_key, session),
+        Err(ValidationError::Record)
+    );
+    let (key, admission) = split_fixture(include_bytes!("fixtures/admission-credit.bin"));
+    assert_eq!(IcebergKey::decode(key), Err(ValidationError::Key));
+    assert_eq!(
+        StorageRecord::decode(&session_key, admission),
+        Err(ValidationError::Record)
+    );
+}
+
+#[test]
+fn retired_tree_parts_and_publication_candidates_are_rejected() {
+    for fixture in [
+        include_bytes!("fixtures/tree-part.bin").as_slice(),
+        include_bytes!("fixtures/tree-publication.bin").as_slice(),
+    ] {
+        let (key, value) = split_fixture(fixture);
+        assert_eq!(
+            StorageRecord::decode(&IcebergKey::decode(key).unwrap(), value),
+            Err(crowdb_access_iceberg::error::ValidationError::Record)
+        );
     }
 }
 
 #[tokio::test]
 async fn native_multipart_identity_round_trips_the_full_storage_path() {
     let mut session = fixtures::session();
-    session.owner.table.storage_namespace = Some(crowdb_access_iceberg::key::NamespaceId::random());
+    session.owner.table.storage_namespace = crowdb_access_iceberg::key::NamespaceId::random();
     session.location = session.owner.table.file(session.location.relative_key()).unwrap();
     let record = StorageRecord::MultipartSession(Box::new(session.clone()));
     assert_eq!(
         StorageRecord::decode(&session.key(), &record.encode().unwrap()).unwrap(),
         record
     );
-    session.owner.table.storage_namespace = Some(crowdb_access_iceberg::key::NamespaceId::random());
+    session.owner.table.storage_namespace = crowdb_access_iceberg::key::NamespaceId::random();
     assert!(session.validate().is_err());
 }
 
-#[tokio::test]
-async fn native_partial_multipart_checkpoint_survives_record_reload() {
-    let store = Arc::new(TestBlocks::default());
-    let mut session = fixtures::session();
-    session.owner.table.storage_namespace = Some(crowdb_access_iceberg::key::NamespaceId::random());
-    session.location = session.owner.table.file("data/native.parquet").unwrap();
-    let owner = FileIdentity {
-        file: FileId::random(),
-        ..session.owner
-    };
-    let mut writer = FileTreeWriter::new(store.clone(), owner, 3).unwrap();
-    writer.push(b"bytes").await.unwrap();
-    let part = AssemblyPart {
-        ordinal: 0,
-        owner,
-        tree: writer.finish().await.unwrap(),
-    };
-    session.part_count = 1;
-    session.staged_bytes = 5;
-    session.phase = MultipartPhase::Completing;
-    session.completion = Some(fixtures::completion(&session));
-    let completion = session.completion.as_mut().unwrap();
-    completion.progress = legacy_progress(store.clone(), session.owner, &part).await;
-    assert_eq!(completion.progress.part_digest.as_ref().unwrap().len(), 205);
-    let record = StorageRecord::MultipartSession(Box::new(session.clone()));
+#[test]
+fn retired_partial_progress_is_rejected_before_recovery_or_gc() {
+    let (key, value) = split_fixture(include_bytes!("fixtures/partial-multipart.bin"));
+    let key = IcebergKey::decode(key).unwrap();
     assert_eq!(
-        StorageRecord::decode(&session.key(), &record.encode().unwrap()).unwrap(),
-        record
+        StorageRecord::decode(&key, value),
+        Err(crowdb_access_iceberg::error::ValidationError::Record)
     );
-    let completion = session.completion.as_mut().unwrap();
-    completion
-        .progress
-        .active
-        .as_mut()
-        .unwrap()
-        .owner
-        .table
-        .storage_namespace = Some(crowdb_access_iceberg::key::NamespaceId::random());
-    assert!(session.validate().is_err());
 }
 
 #[tokio::test]
-async fn multipart_records_round_trip_open_partial_publishing_published_and_aborted_states() {
-    let store = Arc::new(TestBlocks::default());
+async fn multipart_records_round_trip_open_completing_publishing_published_and_aborted_states() {
     let mut session = fixtures::session();
     let check = |session: &crowdb_access_iceberg::file::MultipartSession| {
         let record = StorageRecord::MultipartSession(Box::new(session.clone()));
@@ -108,28 +82,13 @@ async fn multipart_records_round_trip_open_partial_publishing_published_and_abor
         file: FileId::random(),
         ..session.owner
     };
-    let mut writer = FileTreeWriter::new(store.clone(), owner, 3).unwrap();
-    writer.push(b"bytes").await.unwrap();
-    let part = AssemblyPart {
-        ordinal: 0,
-        owner,
-        tree: writer.finish().await.unwrap(),
-    };
-    session.part_count = 1;
-    session.staged_bytes = 5;
+    let descriptor = stream::descriptor(b"bytes", 1);
     session.phase = MultipartPhase::Completing;
     session.completion = Some(fixtures::completion(&session));
-    let completion = session.completion.as_mut().unwrap();
-    completion.progress = legacy_progress(store.clone(), session.owner, &part).await;
     check(&session);
     let completion = session.completion.as_mut().unwrap();
-    completion.progress.writer = None;
     completion.progress.next_part = 1;
-    completion.progress.part_offset = 0;
-    completion.progress.completed_bytes = part.tree.length;
-    completion.progress.active = None;
-    completion.progress.part_digest = None;
-    completion.candidate = Some(part.tree.clone());
+    completion.progress.completed_bytes = descriptor.length;
     completion.publication = Some(completion.selection.clone());
     session.phase = MultipartPhase::Publishing;
     check(&session);
@@ -147,8 +106,7 @@ async fn multipart_records_round_trip_open_partial_publishing_published_and_abor
         revision: 2,
         modified_ms: 101,
         owner,
-        tree: Some(part.tree),
-        stream: None,
+        stream: descriptor,
     };
     let record = StorageRecord::MultipartPart(Box::new(part.clone()));
     let bytes = record.encode().unwrap();

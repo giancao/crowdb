@@ -62,7 +62,7 @@ async fn active_creates_write_only_final_resources_and_bounded_parent_occupancy(
             assert!(!matches!(
                 IcebergKey::decode(key).unwrap(),
                 IcebergKey::Catalog {
-                    scope: CatalogScope::NamespaceOperation | CatalogScope::OperationPayload,
+                    scope: CatalogScope::OperationPayload,
                     ..
                 }
             ));

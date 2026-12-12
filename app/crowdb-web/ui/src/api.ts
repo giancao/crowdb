@@ -430,8 +430,24 @@ export async function getServer(nodeId: number, options?: RequestOptions): Promi
   return jsonOrThrow(await fetchWithOptions(url, { ...options, method: 'GET' }));
 }
 
-/** What the confirmation of a KV server's deletion tells the operator. */
-export const kvServerDeletionWarning = "Deletes this node's replica of every group, then stops the KV server. The replicas are deleted, not moved: each group has one member fewer. Refused while the node holds a replica of Group 0, or when a group would have more members out than it tolerates. Stored data is preserved.";
+export interface RemovalTarget {
+  store_id: number;
+  group_id: number;
+  replica_id: number;
+  remaining_members: number;
+}
+
+export async function previewServerRemoval(nodeId: number, options?: RequestOptions): Promise<RemovalTarget[]> {
+  return jsonOrThrow(await fetchWithOptions(`/api/nodes/${nodeId}/server/removal-preview`, { ...options, skipDeduplication: true }));
+}
+
+interface PendingReplica extends Omit<RemovalTarget, 'remaining_members'> {
+  progress: { operation_id: number; step: string | null; waiting: string };
+}
+
+export class PendingServerRemoval extends Error {
+  constructor(message: string, readonly replicas: PendingReplica[]) { super(message); }
+}
 
 /**
  * Delete the KV server of a node. Its replica of every group is deleted
@@ -442,8 +458,8 @@ export const kvServerDeletionWarning = "Deletes this node's replica of every gro
 export async function removeServer(nodeId: number, options?: RequestOptions): Promise<void> {
   const url = `/api/nodes/${encodeURIComponent(nodeId)}/server`;
   const response = await fetchWithOptions(url, { ...options, method: 'DELETE', skipDeduplication: true });
-  const body = await jsonOrThrow<{ message?: string } | undefined>(response);
-  if (response.status === 202) throw new Error(body?.message ?? 'replicas are still being deleted; delete the KV server again later');
+  const body = await jsonOrThrow<{ message: string; pending: PendingReplica[] } | undefined>(response);
+  if (response.status === 202) throw new PendingServerRemoval(body?.message ?? 'replicas are still being deleted; delete the KV server again later', body?.pending ?? []);
 }
 
 /**
@@ -829,7 +845,7 @@ export async function healthCheck(options?: RequestOptions): Promise<{ status: '
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// ── Disk / DiskDB API (R77) ───────────────────────────────────────
+// ── Disk / DiskDB API ───────────────────────────────────────
 
 export interface DeployDiskdbRequest {
   rpc_port: number;
@@ -925,21 +941,6 @@ export async function rebuildDiskdbZoneBitmap(
       skipDeduplication: true,
     }),
   );
-}
-
-/** `PUT /api/disks/:disk_id/status` — set a disk's hardware status. */
-export async function setDiskStatus(diskId: string, status: string, options?: RequestOptions): Promise<void> {
-  const resp = await fetchWithOptions(`/api/disks/${encodeURIComponent(diskId)}/status`, {
-    ...options,
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ status }),
-    skipDeduplication: true,
-  });
-  if (!resp.ok) {
-    const body = await resp.text().catch(() => '');
-    throw new Error(`PUT /api/disks/${diskId}/status: HTTP ${resp.status}: ${body}`);
-  }
 }
 
 /** `PUT /api/disk-groups/:rack_id/:node_id/:dg_id/status` — set a disk-group's hardware status. */
@@ -1096,19 +1097,6 @@ export async function removeDiskGroup(nodeId: number, dgId: number, options?: Re
   }
 }
 
-/** `DELETE /api/nodes/:id/disk-groups/:dg_id/disks/:disk_id` — remove a disk. */
-export async function removeDisk(nodeId: number, dgId: number, diskId: string, options?: RequestOptions): Promise<void> {
-  const resp = await fetchWithOptions(`/api/nodes/${encodeURIComponent(nodeId)}/disk-groups/${encodeURIComponent(dgId)}/disks/${encodeURIComponent(diskId)}`, {
-    ...options,
-    method: 'DELETE',
-    skipDeduplication: true,
-  });
-  if (!resp.ok) {
-    const body = await resp.text().catch(() => '');
-    throw new Error(`DELETE disk: HTTP ${resp.status}: ${body}`);
-  }
-}
-
 /** `GET /api/servers` — list all deployed server entries. */
 export interface ServerSummary {
   /** Fresh authenticated process evidence; omitted by legacy local inventories. */
@@ -1144,7 +1132,7 @@ export async function createNodeDiskFile(nodeId: number, body: import('./storage
   }));
 }
 
-export function diskBacking(nodeId: number, groupId: number, diskId: string, options?: RequestOptions): Promise<import('./storage/types').DiskBackingInfo | null> {
+export function diskBacking(nodeId: number, groupId: number, diskId: string, options?: RequestOptions): Promise<import('./storage/types').DiskBackingInfo> {
   return inventoryJson(`/api/nodes/${nodeId}/disk-groups/${groupId}/disks/${encodeURIComponent(diskId)}/backing`, options);
 }
 

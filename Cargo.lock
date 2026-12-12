@@ -622,7 +622,6 @@ dependencies = [
  "crowdb-rpc-ffi",
  "futures",
  "md-5",
- "reqwest",
  "serde",
  "serde_json",
  "sha2",
@@ -1120,6 +1119,7 @@ dependencies = [
  "axum",
  "clap",
  "crowdb-chunk-kv-client",
+ "crowdb-common",
  "crowdb-console-shared",
  "crowdb-diskio-client",
  "crowdb-monitor",
@@ -1138,6 +1138,7 @@ dependencies = [
  "serde",
  "serde_json",
  "ssh-key",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "toml",
@@ -1205,6 +1206,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -1286,6 +1288,34 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "crowdb-sdk-core"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "crowdb-sdk-dataset"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "bytes",
+ "crowdb-sdk-core",
+ "hex",
+ "md-5",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -1591,6 +1621,7 @@ dependencies = [
  "crowdb-paxos-kv-client",
  "crowdb-protocol",
  "crowdb-rpc-ffi",
+ "crowdb-sdk-dataset",
  "crowdb-sdk-native",
  "flatbuffers",
  "futures",

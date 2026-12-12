@@ -51,7 +51,7 @@ async function main() {
     await page.keyboard.press('Escape');
     const capabilities = await page.request.get(new URL('/api/mode', process.argv[2]).href);
     expect(capabilities.ok()).toBe(true);
-    expect(await capabilities.json()).toEqual({ mode: 'node' });
+    expect(await capabilities.json()).toEqual({ mode: 'node', polling: { topology_poll_ms: expect.any(Number), capacity_poll_ms: expect.any(Number), inactive_poll_ms: expect.any(Number) } });
     if (process.argv[3]) {
       await verifyAuthorityOutage(page, process.argv[3]);
     }

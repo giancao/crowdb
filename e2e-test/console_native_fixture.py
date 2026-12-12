@@ -8,6 +8,7 @@ import default_ports as ports
 import urllib.request
 import urllib.error
 from urllib.parse import urlparse
+from managed_fixture import test_monitor_profile
 from allocation import LABEL, create_network, node_data, start_node
 from fixture import Cluster, HTTP, wait
 from console_browser_client import BrowserClient
@@ -81,6 +82,10 @@ class NativeConsoleCluster(BrowserClient, Cluster):
         host = json.loads(self.command("info", "--format", "{{json .}}"))["ID"]
         if not isinstance(host, str) or not host:
             raise AssertionError("Docker physical host identity is absent")
+        self.physical_host_id = host
+        profile = self.artifacts / "monitor-profile.toml"
+        profile.write_text(test_monitor_profile())
+        profile_mount = f"type=bind,source={profile},target=/opt/crowdb/etc/profile.toml,readonly"
         for index in range(self.node_count):
             data = node_data(self, index, prepare_logs=False)
             environment, mounts = accept_policy(self, index, data, host)
@@ -109,7 +114,7 @@ class NativeConsoleCluster(BrowserClient, Cluster):
                 "-R", "crowdb:crowdb", "/opt/crowdb/data")
             self.addresses.append(start_node(self, index, data, (), memory="2048m", pids_limit=512,
                 address=str(subnet.network_address + index + 2),
-                mounts=mounts, environment=(*environment,
+                mounts=(*mounts, profile_mount), environment=(*environment,
                     "CROWDB_DISK_INPUTS=" + json.dumps(self.candidate_inputs if index == 0 else []))))
         self.ready()
         for address in self.addresses:
@@ -288,8 +293,10 @@ class NativeConsoleCluster(BrowserClient, Cluster):
 
                 "console::native_browser::disk_inspector_and_selection":
                     "native diagnostics: disk Inspector and Capacity selection retain two actual groups",
-                "console::native_browser::disk_maintenance_and_status_badges":
-                    "native diagnostics: disk maintenance menus route to owners and retain every hardware badge",
+                "console::native_browser::disk_maintenance_routes_to_owners":
+                    "native diagnostics: disk maintenance menus route to owners",
+                "console::native_browser::reported_disk_health_badges":
+                    "native diagnostics: hardware tree retains every reported disk and group status",
                 "console::native_browser::hardware_capacity_and_dashed_status":
                     "native diagnostics: hardware capacity aggregates disks and dashed status updates",
                 "console::native_browser::auxiliary_dialog_defaults":

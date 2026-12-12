@@ -11,6 +11,7 @@ use axum::Json;
 use crowdb_console_shared::ops::OpContext;
 use crowdb_protocol::common::ReplicaValue;
 use crowdb_protocol::mgmt::node::NodeServiceAction;
+use serde::Serialize;
 use serde_json::json;
 
 use super::membership_operation::{self, by_this_console, Removal};
@@ -44,31 +45,7 @@ pub(crate) async fn http_delete_node_server(
         .op_context()
         .await
         .map_err(|error| err_502(format!("{error}")))?;
-    let held = replicas_on(&ctx, node_id).await?;
-    if held
-        .iter()
-        .any(|replica| by_this_console(replica.store_id, replica.group_id))
-    {
-        return Err(err_409(format!(
-            "node {node_id} holds a replica of Group 0: remove it first, Group 0 changes its own members by hand"
-        )));
-    }
-    let mut beyond = Vec::new();
-    for replica in &held {
-        let view = super::group_ops::group_view(&state, replica.store_id, replica.group_id).await?;
-        if let Some((out, members, tolerated)) = view.loss_beyond_tolerance(replica.replica_id) {
-            beyond.push(format!(
-                "group {} of store {} ({out} of {members} members out, {tolerated} tolerated)",
-                replica.group_id, replica.store_id
-            ));
-        }
-    }
-    if !beyond.is_empty() {
-        return Err(err_409(format!(
-            "deleting the KV server of node {node_id} takes more members out than a group tolerates: {}",
-            beyond.join("; ")
-        )));
-    }
+    let held = checked_replicas(&state, &ctx, node_id).await?;
     let removals = futures::future::join_all(held.iter().map(|replica| {
         membership_operation::remove_or_follow(
             &ctx,
@@ -82,8 +59,8 @@ pub(crate) async fn http_delete_node_server(
     for (replica, removal) in held.iter().zip(removals) {
         match removal.map_err(map_config_err)? {
             Removal::Done => {}
-            Removal::Going => going.push(json!({
-                "store_id": replica.store_id, "group_id": replica.group_id, "replica_id": replica.replica_id,
+            Removal::Going(progress) => going.push(json!({
+                "store_id": replica.store_id, "group_id": replica.group_id, "replica_id": replica.replica_id, "progress": progress,
             })),
             Removal::Rested(operation) => return Err(err_409(membership_operation::rested(&operation))),
         }
@@ -107,6 +84,78 @@ pub(crate) async fn http_delete_node_server(
     crate::services::remote::kv_action(&state, node_id, NodeServiceAction::Delete).await?;
     super::refresh_node_cache(&state, node_id).await;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+#[derive(Serialize)]
+pub(crate) struct RemovalTarget {
+    store_id: u64,
+    group_id: u64,
+    replica_id: u64,
+    remaining_members: usize,
+}
+
+/// Inspect the same replicas and refusal conditions used at deletion time.
+pub(crate) async fn http_preview_kv_removal(
+    State(state): State<AppState>,
+    Path(node_id): Path<u64>,
+) -> Result<Json<Vec<RemovalTarget>>, Failure> {
+    let ctx = state
+        .op_context()
+        .await
+        .map_err(|error| err_502(error.to_string()))?;
+    checked_replicas(&state, &ctx, node_id).await.map(Json)
+}
+
+async fn checked_replicas(
+    state: &AppState,
+    ctx: &OpContext,
+    node_id: u64,
+) -> Result<Vec<RemovalTarget>, Failure> {
+    let held = replicas_on(ctx, node_id).await?;
+    if held
+        .iter()
+        .any(|replica| by_this_console(replica.store_id, replica.group_id))
+    {
+        return Err(err_409(format!(
+            "node {node_id} holds a replica of Group 0: remove it first, Group 0 changes its own members by hand"
+        )));
+    }
+    let mut beyond = Vec::new();
+    let mut targets = Vec::with_capacity(held.len());
+    for replica in held {
+        let view = super::group_ops::group_view(state, replica.store_id, replica.group_id).await?;
+        let remaining_members = view.voting_replica_ids.as_ref().map_or_else(
+            || {
+                view.replicas
+                    .iter()
+                    .filter(|row| {
+                        row.replica_id != replica.replica_id
+                            && row.state != crowdb_console_shared::cluster::ReplicaState::CatchingUp
+                    })
+                    .count()
+            },
+            |voters| voters.iter().filter(|id| **id != replica.replica_id).count(),
+        );
+        targets.push(RemovalTarget {
+            store_id: replica.store_id,
+            group_id: replica.group_id,
+            replica_id: replica.replica_id,
+            remaining_members,
+        });
+        if let Some((out, members, tolerated)) = view.loss_beyond_tolerance(replica.replica_id) {
+            beyond.push(format!(
+                "group {} of store {} ({out} of {members} members out, {tolerated} tolerated)",
+                replica.group_id, replica.store_id
+            ));
+        }
+    }
+    if !beyond.is_empty() {
+        return Err(err_409(format!(
+            "deleting the KV server of node {node_id} takes more members out than a group tolerates: {}",
+            beyond.join("; ")
+        )));
+    }
+    Ok(targets)
 }
 
 /// The replicas Group 0 records on the node.

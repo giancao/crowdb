@@ -4,7 +4,7 @@
 use super::{now_ms, BatchOp, GetOutcome, PaxosKvClient, WriteOutcome};
 use crate::error::{Error, Result};
 use bytes::Bytes;
-use crowdb_paxos_kv::rpc::{KvBatchItem, ReadMode};
+use crowdb_paxos_kv::rpc::{KvBatchItem, KvErrorCode, ReadMode};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -147,7 +147,6 @@ impl PaxosKvClient {
     ///
     /// # Errors
     /// See [`Error`].
-    #[allow(clippy::too_many_lines)]
     pub async fn get(
         &self,
         store_id: u64,
@@ -155,6 +154,20 @@ impl PaxosKvClient {
         key: &[u8],
         read_mode: ReadMode,
         min_slot: Option<u64>,
+    ) -> Result<GetOutcome> {
+        self.get_with_attempts(store_id, group_id, key, read_mode, min_slot, &mut 0)
+            .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn get_with_attempts(
+        &self,
+        store_id: u64,
+        group_id: u64,
+        key: &[u8],
+        read_mode: ReadMode,
+        min_slot: Option<u64>,
+        attempts: &mut u32,
     ) -> Result<GetOutcome> {
         let min_slot = self.resolve_min_slot(store_id, group_id, read_mode, min_slot);
         let mut endpoint = self.resolve_read_endpoint(store_id, group_id, read_mode).await?;
@@ -164,7 +177,6 @@ impl PaxosKvClient {
                 status: "rpc transport not set".into(),
             });
         };
-        let mut attempts = 0u32;
         let mut redirects = crate::client::retry::Redirects::default();
         let mut backoff = self.retry.backoff_base;
         loop {
@@ -192,7 +204,7 @@ impl PaxosKvClient {
                             s = store_id,
                             g = group_id,
                             replica = %endpoint,
-                            attempt = attempts,
+                            attempt = *attempts,
                             elapsed_ms,
                             "kv get: slow response"
                         );
@@ -236,12 +248,14 @@ impl PaxosKvClient {
                         });
                     }
                     self.metrics.record_get_error();
-                    attempts = self.count_other(attempts, &resp.error)?;
+                    *attempts = self.count_other(*attempts, &resp.error)?;
                     if Self::is_unknown_leader(resp.error_code, &resp.error) {
                         self.metrics.on_leader_error(store_id, group_id, &endpoint);
                         endpoint = self.wait_and_refresh_leader(store_id, group_id, &endpoint).await;
                         self.metrics
                             .on_leader_resolved(store_id, group_id, &endpoint, "unknown_leader");
+                    } else if resp.error_code == KvErrorCode::KvErrorUnavailable as i32 {
+                        self.wait_for_backoff(&mut backoff).await;
                     }
                 }
                 Err(msg) => {
@@ -249,7 +263,7 @@ impl PaxosKvClient {
                         s = store_id,
                         g = group_id,
                         replica = %endpoint,
-                        attempt = attempts,
+                        attempt = *attempts,
                         error = %msg,
                         elapsed_ms = t0.elapsed().as_millis(),
                         "kv get: transport error"
@@ -262,7 +276,7 @@ impl PaxosKvClient {
                         .await;
                     self.metrics
                         .on_leader_resolved(store_id, group_id, &endpoint, "transport_error");
-                    attempts = self.count_other(attempts, &msg)?;
+                    *attempts = self.count_other(*attempts, &msg)?;
                 }
             }
         }

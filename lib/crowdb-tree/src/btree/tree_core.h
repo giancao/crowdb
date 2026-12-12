@@ -37,8 +37,6 @@ struct ExternalValue;
 struct ApplyInputOwner;
 struct ReadablePageCatalog;
 struct CheckpointOptions;
-struct SplitGeneration;
-struct SplitSourceSession;
 
 struct TreeCoreBootstrap
 {
@@ -117,12 +115,8 @@ class TreeCore : public std::enable_shared_from_this<TreeCore>
     void   request_gc_floor(uint64_t floor) noexcept;
     [[nodiscard]] uint64_t requested_gc_floor() const noexcept;
     Status                 clear();
-    Status                 install_split_overlay(TreeCore &source, uint64_t journal_frontier);
     Status                 clear_split_overlay(TreeCore &source);
-    Status                 begin_split_view(uint64_t *generation, uint64_t *journal_frontier);
     Status                 release_split_view(uint64_t generation);
-    Status                 publish_split_view(uint64_t generation, uint64_t journal_frontier, TreeCore &destination,
-                                              const KeyRange &range);
     Status publish_installed_split_view_async(uint64_t generation, uint64_t journal_frontier, TreeCore &destination,
                                               const KeyRange &range, std::function<void(Status)> complete);
     Status install_portable(std::vector<leaf_entry> entries, uint64_t coverage);
@@ -222,14 +216,11 @@ class TreeCore : public std::enable_shared_from_this<TreeCore>
     friend class PreparedSplitOverlay;
     // Candidate already owns a fully validated immutable graph. Null creates
     // a new empty generation. All failures precede old-source closure.
-    Status install_generation(std::shared_ptr<const TreeRoot> candidate, const SplitGeneration *split = nullptr);
+    Status install_generation(std::shared_ptr<const TreeRoot> candidate);
     Status prepare_readable(std::shared_ptr<const ReadablePageCatalog>            catalog,
                             const std::shared_ptr<detail::AllocationReservation> &credit,
                             std::shared_ptr<const TreeRoot>                      *out);
     Status capture_read_only_view(std::shared_ptr<const TreeRoot> view, std::shared_ptr<PublishedReadViewContext> *out);
-    Status install_split_baseline(const SplitSourceSession &session, uint64_t identity, uint64_t end);
-    // Caller holds both split gates and the source ingress.
-    Status install_split_overlay_guarded(TreeCore &source, uint64_t journal_frontier);
     explicit TreeCore(detail::ReservedUnique<State> state);
     detail::ReservedUnique<State> state_;
 };

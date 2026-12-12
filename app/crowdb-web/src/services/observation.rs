@@ -77,8 +77,12 @@ pub async fn http_list_servers(State(state): State<AppState>) -> Json<Vec<Server
         .servers
         .iter()
         .map(|s| {
-            let (pid, health, start_pending, process_observed) =
-                observed.read(binding.as_ref(), s.node_id.and_then(|id| cfg.node(id)), s);
+            let (pid, health, start_pending, process_observed) = observed.read(
+                binding.as_ref(),
+                s.node_id.and_then(|id| cfg.node(id)),
+                s,
+                state.observation.max_age,
+            );
             ServerSummary {
                 id: s.id.clone(),
                 node_id: s.node_id,

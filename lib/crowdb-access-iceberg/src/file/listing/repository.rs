@@ -1,6 +1,6 @@
 use crate::catalog::{check_context, CatalogError, StoreError};
 use crate::error::ValidationError;
-use crate::key::{IcebergKey, StorageKey};
+use crate::key::StorageKey;
 use crate::record::StorageRecord;
 
 use super::{successor, FileListPage, FileListRequest, FileListTokens, FileLocationScan, ListedFile};
@@ -61,7 +61,7 @@ impl FileRepository {
         let bounds = scan.request()?;
         let page = self.store.scan_file_locations(scan).await?;
         validate_page(&page, &bounds)?;
-        let consumed = self.collect_page(&page, request, &mut start, &mut result).await?;
+        let consumed = Self::collect_page(&page, request, &mut start, &mut result)?;
         let more = consumed < page.items.len() || page.continuation.is_some();
         if more && start < end {
             result.next_continuation_token = Some(tokens.issue(grant, request, &start, expires));
@@ -69,8 +69,7 @@ impl FileRepository {
         check_context(self.store.as_ref(), grant.context).await?;
         Ok(result)
     }
-    async fn collect_page(
-        &self,
+    fn collect_page(
         page: &crowdb_chunk_kv_client::MultiScanPage,
         request: &FileListRequest,
         start: &mut Vec<u8>,
@@ -96,15 +95,11 @@ impl FileRepository {
                 continue;
             }
             let relative = match &key {
-                StorageKey::Legacy(IcebergKey::Catalog { suffix, .. }) => {
-                    std::str::from_utf8(suffix.get(16..).ok_or(ValidationError::Key)?)
-                        .map_err(|_| ValidationError::Key)?
-                }
                 StorageKey::NativeTable(key) => key.suffix.as_str(),
-                StorageKey::Legacy(_) => return Err(ValidationError::Key.into()),
+                StorageKey::CatalogOrSystem(_) => return Err(ValidationError::Key.into()),
             };
             let location = request.table.file(relative)?;
-            let record = self.resolve_value(&location, &item.value).await?;
+            let record = Self::resolve_value(&location, &item.value)?;
             let object_key = location.object_key();
             if let Some(delimiter) = &request.delimiter {
                 let rest = object_key

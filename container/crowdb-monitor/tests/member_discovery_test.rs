@@ -4,6 +4,18 @@
 #[path = "common/member_trust.rs"]
 mod trust;
 
+fn local_endpoint(
+    discovery_id: &str,
+    address: &str,
+) -> crowdb_protocol::mgmt::node::recovery::MemberEndpoint {
+    crowdb_protocol::mgmt::node::recovery::MemberEndpoint {
+        node_id: 1,
+        discovery_id: discovery_id.to_owned(),
+        boot_id: uuid::Uuid::new_v4().to_string(),
+        addresses: vec![address.parse().unwrap()],
+    }
+}
+
 #[tokio::test]
 async fn stale_authority_contacts_cannot_starve_publication_through_recovered_routes() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -50,12 +62,23 @@ fn pinned_retained_contacts_are_probed_when_multicast_discovery_is_empty() {
         root.path(),
         &config,
         &trust,
+        &local_endpoint(&trust.members[0].discovery_id, "203.0.113.1"),
         crowdb_protocol::mgmt::node::CandidateSnapshot::default(),
     )
     .unwrap();
-    assert_eq!(probes.iter().map(|node| node.id).collect::<Vec<_>>(), [1, 2, 3]);
+    assert_eq!(
+        probes
+            .iter()
+            .map(|node| (node.id, node.host.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (1, "203.0.113.1"),
+            (1, "192.0.2.1"),
+            (2, "192.0.2.2"),
+            (3, "192.0.2.3")
+        ]
+    );
     for node in probes {
-        assert_eq!(node.host, format!("192.0.2.{}", node.id));
         assert_eq!(node.ssh_port, 2200 + u16::try_from(node.id).unwrap());
         assert!(node.ssh_password.is_none());
         assert_eq!(
@@ -105,9 +128,14 @@ fn retained_contacts_do_not_crowd_a_changed_address_out_of_the_probe_budget() {
         }],
         discovery_diagnostics: Vec::new(),
     };
-    let probes =
-        crowdb_monitor::member_recovery_destinations_for_tests(root.path(), &config, &trust, snapshot)
-            .unwrap();
+    let probes = crowdb_monitor::member_recovery_destinations_for_tests(
+        root.path(),
+        &config,
+        &trust,
+        &local_endpoint(&trust.members[0].discovery_id, "192.0.2.1"),
+        snapshot,
+    )
+    .unwrap();
     assert_eq!(probes.len(), 64);
     assert!(
         probes

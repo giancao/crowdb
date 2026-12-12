@@ -9,15 +9,11 @@ use crate::{
     },
 };
 
-mod journal;
 mod layout;
-mod operation;
 mod properties;
 mod publisher;
 mod schema;
 
-pub use journal::TableCreateJournal;
-pub use operation::{TableCreateOperation, TableCreatePhase, TableCreateStage, TableStageBinding};
 pub use publisher::{
     StagedCommitLimits, StagedCommitRequest, TableCreationOutcome, TableCreationRequest, TableCreator,
 };

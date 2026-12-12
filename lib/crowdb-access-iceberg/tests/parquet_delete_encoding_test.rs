@@ -30,7 +30,7 @@ impl PositionDeleteTargets for TestTargets {
 
 fn table() -> TableLocation {
     TableLocation {
-        storage_namespace: None,
+        storage_namespace: crowdb_access_iceberg::key::NamespaceId::from_bytes(&[3; 16]).unwrap(),
         catalog: CatalogId::from_bytes(&[1; 16]).unwrap(),
         table: TableId::from_bytes(&[2; 16]).unwrap(),
     }

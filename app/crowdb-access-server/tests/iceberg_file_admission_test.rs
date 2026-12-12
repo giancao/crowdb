@@ -7,8 +7,8 @@ use std::sync::{atomic::Ordering, Arc};
 
 use crowdb_access_iceberg::catalog::CatalogContext;
 use crowdb_access_iceberg::file::{
-    ByteRange, FileGrant, FileIdentity, FileOperation, FileOperations, MultipartCredit, MultipartLimits,
-    MultipartPhase, MultipartSession, TableLocation,
+    ByteRange, FileGrant, FileIdentity, FileOperation, FileOperations, MultipartLimits, MultipartPhase,
+    MultipartSession, TableLocation,
 };
 use crowdb_access_iceberg::key::{CatalogId, FileId, OperationId, TableId};
 use crowdb_access_server::iceberg::{
@@ -20,7 +20,7 @@ use hyper::Method;
 
 fn grant(operations: &[FileOperation]) -> FileGrant {
     FileGrant {
-        storage_namespace: None,
+        storage_namespace: crowdb_access_iceberg::key::NamespaceId::random(),
         context: CatalogContext {
             catalog: CatalogId::random(),
             activation_epoch: 1,
@@ -38,7 +38,7 @@ fn grant(operations: &[FileOperation]) -> FileGrant {
 
 fn location(grant: &FileGrant) -> crowdb_access_iceberg::file::FileLocation {
     TableLocation {
-        storage_namespace: None,
+        storage_namespace: grant.storage_namespace,
         catalog: grant.context.catalog,
         table: grant.table,
     }
@@ -89,12 +89,9 @@ fn session(grant: &FileGrant) -> MultipartSession {
             ttl_ms: 100,
         },
         phase: MultipartPhase::Open,
-        part_count: 0,
-        staged_bytes: 0,
+
         completion: None,
         published: None,
-        pending: None,
-        credit: None,
     }
 }
 
@@ -114,7 +111,7 @@ fn authorization_intersects_grant_operation_scope_and_service_limits() {
     ));
     let mut wrong = get_request.clone();
     wrong.location = TableLocation {
-        storage_namespace: None,
+        storage_namespace: grant.storage_namespace,
         catalog: grant.context.catalog,
         table: TableId::random(),
     }
@@ -146,6 +143,7 @@ async fn authorized_upload_and_range_reads_enforce_declared_and_actual_bytes() {
     let mut grant = grant(&[FileOperation::Put, FileOperation::Get]);
     grant.context.catalog = owner.table.catalog;
     grant.table = owner.table.table;
+    grant.storage_namespace = owner.table.storage_namespace;
     let put =
         FileTransferAdmission::authorize(&grant, &request(&grant, &Method::PUT, ""), service(), None, 101)
             .unwrap();
@@ -205,7 +203,7 @@ async fn authorized_upload_and_range_reads_enforce_declared_and_actual_bytes() {
 }
 
 #[test]
-fn multipart_session_limits_and_legacy_released_credit_fail_closed() {
+fn multipart_session_limits_and_principal_are_enforced() {
     let grant = grant(&[
         FileOperation::CreateMultipart,
         FileOperation::UploadPart,
@@ -244,11 +242,6 @@ fn multipart_session_limits_and_legacy_released_credit_fail_closed() {
         &format!("?uploadId={}&partNumber=1", session.upload),
     );
     assert!(FileTransferAdmission::authorize(&grant, &part_request, service(), Some(&session), 101).is_ok());
-    session.credit = Some(MultipartCredit {
-        policy: OperationId::random(),
-        sequence: 2,
-        released: false,
-    });
     let part =
         FileTransferAdmission::authorize(&grant, &part_request, service(), Some(&session), 101).unwrap();
     assert!(part.check_bytes(4, 12).is_ok());
@@ -256,8 +249,5 @@ fn multipart_session_limits_and_legacy_released_credit_fail_closed() {
     let list = request(&grant, &Method::GET, &format!("?uploadId={}", session.upload));
     assert!(FileTransferAdmission::authorize(&grant, &list, service(), Some(&session), 101).is_ok());
     session.principal[0] ^= 1;
-    assert!(FileTransferAdmission::authorize(&grant, &part_request, service(), Some(&session), 101).is_err());
-    session.principal = grant.principal;
-    session.credit.as_mut().unwrap().released = true;
     assert!(FileTransferAdmission::authorize(&grant, &part_request, service(), Some(&session), 101).is_err());
 }

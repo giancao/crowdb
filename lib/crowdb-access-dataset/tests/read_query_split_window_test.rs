@@ -245,7 +245,7 @@ async fn original_shuffle_worker_partition_and_checkpoint_replay_stay_stateless(
 }
 
 #[tokio::test]
-async fn legacy_snapshot_format_uses_the_same_window_and_never_backfills_state() {
+async fn a_retired_snapshot_without_a_binding_cannot_admit_a_split_read() {
     let fixture = TestWindowFixture::new(ids(45), range(0, 20)).await;
     let head = fixture.authority.inspect_head(&fixture.identity).await.unwrap();
     fixture
@@ -277,12 +277,12 @@ async fn legacy_snapshot_format_uses_the_same_window_and_never_backfills_state()
         .delete(&[b"DS\0CB\0".as_slice(), &scope].concat())
         .await
         .unwrap();
-    let (reads, binding) = fixture.bind(fixture.spec(range(0, 20))).await;
-    let page = reads
-        .next(&fixture.identity, &binding.cursor, &ReadCancellation::new())
-        .await
-        .unwrap();
-    assert_eq!(page.ids, ids(20));
-    assert_eq!(fixture.store.page_reads(), 1);
+    fixture.store.reset();
+    let reads = DatasetReads::new(fixture.authority.clone());
+    assert!(matches!(
+        reads.bind(&fixture.identity, fixture.spec(range(0, 20))).await,
+        Err(AuthorityError::SnapshotNotFound)
+    ));
+    assert_eq!(fixture.store.page_reads(), 0);
     assert_eq!(fixture.store.writes.load(Ordering::Relaxed), 0);
 }

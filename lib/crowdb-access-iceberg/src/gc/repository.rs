@@ -18,10 +18,7 @@ pub struct GcRepository {
 }
 
 impl GcRepository {
-    pub(super) async fn catalog_layout(
-        &self,
-        catalog: CatalogId,
-    ) -> Result<crate::catalog::CatalogStorageLayout, CatalogError> {
+    pub(super) async fn validate_catalog(&self, catalog: CatalogId) -> Result<(), CatalogError> {
         let key = IcebergKey::Catalog {
             catalog,
             scope: CatalogScope::Authority,
@@ -32,10 +29,10 @@ impl GcRepository {
             .get(&key.encode()?)
             .await?
             .ok_or(ValidationError::Record)?;
-        let StorageRecord::Authority(authority) = StorageRecord::decode(&key, &value.bytes)? else {
+        let StorageRecord::Authority(_) = StorageRecord::decode(&key, &value.bytes)? else {
             return Err(ValidationError::Record.into());
         };
-        Ok(authority.storage_layout)
+        Ok(())
     }
     #[must_use]
     pub fn new(store: Arc<dyn GcStore>) -> Self {
@@ -155,7 +152,6 @@ impl GcRepository {
                 || before.task != after.task
                 || before.file != after.file
                 || before.part != after.part
-                || before.assembly != after.assembly
                 || before.first_seen_ms != after.first_seen_ms
                 || before.not_before_ms != after.not_before_ms
                 || before.revision.checked_add(1) != Some(after.revision)
@@ -178,8 +174,12 @@ impl GcRepository {
         before: Option<&StorageRecord>,
         after: &StorageRecord,
     ) -> Result<(), CatalogError> {
-        self.change_storage(&crate::key::StorageKey::Legacy(key.clone()), before, after)
-            .await
+        self.change_storage(
+            &crate::key::StorageKey::CatalogOrSystem(key.clone()),
+            before,
+            after,
+        )
+        .await
     }
 
     pub(super) async fn change_storage(
@@ -202,9 +202,13 @@ impl GcRepository {
         before: Option<&StorageRecord>,
         after: &StorageRecord,
     ) -> Result<CasOutcome, CatalogError> {
-        self.exchange_storage(&crate::key::StorageKey::Legacy(key.clone()), before, after)
-            .await
-            .map(|(outcome, _)| outcome)
+        self.exchange_storage(
+            &crate::key::StorageKey::CatalogOrSystem(key.clone()),
+            before,
+            after,
+        )
+        .await
+        .map(|(outcome, _)| outcome)
     }
 
     async fn exchange_storage(
@@ -214,7 +218,9 @@ impl GcRepository {
         after: &StorageRecord,
     ) -> Result<(CasOutcome, Vec<u8>), CatalogError> {
         match key {
-            crate::key::StorageKey::Legacy(key) => self.check_retirement_mutation(key, after).await?,
+            crate::key::StorageKey::CatalogOrSystem(key) => {
+                self.check_retirement_mutation(key, after).await?;
+            }
             crate::key::StorageKey::NativeTable(key) => {
                 if self.retirement(key.table.catalog).await?.is_some() {
                     return Err(CatalogError::Busy);

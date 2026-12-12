@@ -1,7 +1,7 @@
 use std::sync::{atomic::Ordering, Arc};
 
 use crowdb_access_iceberg::{
-    catalog::{CatalogAuthority, CatalogLifecycle, CatalogStore, RootState},
+    catalog::{CatalogLifecycle, CatalogStore, RootState},
     commit::{StagedCommitRequest, TableCreator},
     file::TableLocation,
     gc::{GcLimits, GcPhase, GcRepository, GcTask, GcWorker},
@@ -21,24 +21,8 @@ pub struct TestRetiredTable {
 }
 
 impl TestRetiredTable {
-    pub async fn new(native: bool) -> Self {
+    pub async fn new() -> Self {
         let staged = TestStaged::new().await;
-        if native {
-            staged
-                .namespace
-                .put(
-                    IcebergKey::Catalog {
-                        catalog: staged.namespace.context.catalog,
-                        scope: CatalogScope::Authority,
-                        suffix: Vec::new(),
-                    },
-                    StorageRecord::Authority(
-                        CatalogAuthority::new_native(staged.namespace.context.catalog, "native".into())
-                            .unwrap(),
-                    ),
-                )
-                .await;
-        }
         let mut request = staged.commit_request().await;
         let mut body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
         body["updates"][10]["updates"]["large"] = serde_json::json!("metadata".repeat(12_000));

@@ -13,7 +13,7 @@ use crowdb_access_iceberg::key::{CatalogId, FileId, TableId};
 fn owner() -> FileIdentity {
     FileIdentity {
         table: TableLocation {
-            storage_namespace: None,
+            storage_namespace: crowdb_access_iceberg::key::NamespaceId::random(),
             catalog: CatalogId::random(),
             table: TableId::random(),
         },

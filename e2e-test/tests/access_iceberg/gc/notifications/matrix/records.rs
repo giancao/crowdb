@@ -27,7 +27,7 @@ async fn seed_sparse(store: Arc<RoutedCatalogStore>, context: CatalogContext) ->
     let location = TableLocation {
         catalog: context.catalog,
         table: live,
-        storage_namespace: Some(NamespaceId::from_bytes(live.as_bytes()).unwrap()),
+        storage_namespace: NamespaceId::from_bytes(live.as_bytes()).unwrap(),
     };
     let repository = FileRepository::new(store.clone());
     let now = now_ms();

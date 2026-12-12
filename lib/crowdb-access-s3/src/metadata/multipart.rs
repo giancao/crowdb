@@ -4,9 +4,7 @@
 //! Versioned durable S3 multipart session and part values.
 
 use bincode::Options as _;
-use crowdb_access_multipart::{
-    next_part_revision, validate_selected_parts, MultipartBounds, MultipartComposer, SelectedPart,
-};
+use crowdb_access_multipart::{validate_selected_parts, MultipartBounds, MultipartComposer, SelectedPart};
 use crowdb_protocol::chunkdb::rpc::Location;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -21,9 +19,6 @@ const MAX_CONTENT_TYPE_BYTES: usize = 1024;
 
 pub use crowdb_access_multipart::MultipartPhase;
 
-mod legacy;
-mod session_format;
-
 /// Creates a random upload identity whose byte order follows initiation time.
 /// Uploads created in the same millisecond have an unspecified relative order.
 #[must_use]
@@ -33,7 +28,7 @@ pub fn new_upload_id(now_ms: u64) -> [u8; 16] {
     id
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct MultipartSessionRecord {
     pub bucket_id: BucketId,
     pub object_key: Vec<u8>,
@@ -50,48 +45,28 @@ pub struct MultipartSessionRecord {
     pub max_staged_bytes: u64,
     pub part_count: u16,
     pub staged_bytes: u64,
-    pub pending: Option<PendingPartMutation>,
+    #[serde(with = "selection_v5")]
     pub selection: Option<Vec<SelectedPart>>,
-    /// Original strict-format authority for an exact-value CAS, never persisted.
-    #[serde(skip)]
-    pub legacy_observation: Option<(u64, Vec<u8>)>,
 }
 
-impl PartialEq for MultipartSessionRecord {
-    fn eq(&self, other: &Self) -> bool {
-        // Encoding provenance does not change the resource's identity.
-        self.bucket_id == other.bucket_id
-            && self.object_key == other.object_key
-            && self.upload_id == other.upload_id
-            && self.revision == other.revision
-            && self.phase == other.phase
-            && self.created_ms == other.created_ms
-            && self.expires_ms == other.expires_ms
-            && self.content_type == other.content_type
-            && self.attributes == other.attributes
-            && self.max_parts == other.max_parts
-            && self.max_part_bytes == other.max_part_bytes
-            && self.max_object_bytes == other.max_object_bytes
-            && self.max_staged_bytes == other.max_staged_bytes
-            && self.part_count == other.part_count
-            && self.staged_bytes == other.staged_bytes
-            && self.pending == other.pending
-            && self.selection == other.selection
+// Version 5 reserves a zero byte immediately before the optional frozen selection.
+mod selection_v5 {
+    use super::SelectedPart;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(value: &impl Serialize, serializer: S) -> Result<S::Ok, S::Error> {
+        (0u8, value).serialize(serializer)
     }
-}
 
-impl Eq for MultipartSessionRecord {}
-
-/// A durable session fence for publishing one current-part pointer.
-/// The immutable after-generation is stored before reserving this mutation.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct PendingPartMutation {
-    pub number: u16,
-    pub before_revision: Option<u64>,
-    pub before_digest: Option<[u8; 32]>,
-    pub after_revision: u64,
-    pub after_digest: [u8; 32],
-    pub after_length: u64,
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Vec<SelectedPart>>, D::Error> {
+        let (reserved, value) = <(u8, Option<Vec<SelectedPart>>)>::deserialize(deserializer)?;
+        if reserved != 0 {
+            return Err(serde::de::Error::custom("invalid multipart selection prefix"));
+        }
+        Ok(value)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -123,7 +98,7 @@ impl MultipartSessionRecord {
     /// Rejects incoherent phases, bounds and oversized records.
     pub fn encode(&self) -> Result<Vec<u8>, MultipartRecordError> {
         self.validate()?;
-        self.encode_session()
+        encode(SESSION_MAGIC, self)
     }
 
     /// Decodes and binds one session to the requested bucket, key and upload.
@@ -144,21 +119,9 @@ impl MultipartSessionRecord {
     }
 
     pub(crate) fn decode_unbound(bytes: &[u8]) -> Result<Self, MultipartRecordError> {
-        let record = session_format::decode_session(bytes)?;
+        let record: Self = decode(SESSION_MAGIC, bytes)?;
         record.validate()?;
         Ok(record)
-    }
-
-    pub(crate) fn expected_value(&self) -> Result<Vec<u8>, MultipartRecordError> {
-        if let Some((revision, bytes)) = &self.legacy_observation {
-            if *revision == self.revision {
-                let original = Self::decode_unbound(bytes)?;
-                if original == *self && original.uses_independent_parts() == self.uses_independent_parts() {
-                    return Ok(bytes.clone());
-                }
-            }
-        }
-        self.encode()
     }
 
     fn validate(&self) -> Result<(), MultipartRecordError> {
@@ -176,6 +139,9 @@ impl MultipartSessionRecord {
                 max_staged_bytes: self.max_staged_bytes,
             })
             .valid()
+            || u64::from(self.max_parts)
+                .checked_mul(self.max_part_bytes)
+                .map_or(true, |limit| limit > self.max_staged_bytes)
             || self.part_count > self.max_parts
             || self.staged_bytes > self.max_staged_bytes
         {
@@ -184,20 +150,6 @@ impl MultipartSessionRecord {
         if let Some(selection) = &self.selection {
             validate_selected_parts(selection, self.max_parts).map_err(|_| MultipartRecordError::Invalid)?;
             if selection.len() > usize::from(self.part_count) {
-                return Err(MultipartRecordError::Invalid);
-            }
-        }
-        if let Some(pending) = &self.pending {
-            if self.phase != MultipartPhase::Open
-                || self.part_count == 0
-                || pending.number == 0
-                || pending.number > self.max_parts
-                || pending.after_length > self.max_part_bytes
-                || self.staged_bytes < pending.after_length
-                || pending.before_revision.is_some() != pending.before_digest.is_some()
-                || next_part_revision(pending.before_revision)
-                    .map_or(true, |minimum| pending.after_revision < minimum)
-            {
                 return Err(MultipartRecordError::Invalid);
             }
         }

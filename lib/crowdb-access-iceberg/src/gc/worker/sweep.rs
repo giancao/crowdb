@@ -6,8 +6,8 @@ use crate::{
 use crowdb_protocol::chunkdb::rpc::Location;
 
 use super::{
-    file_key, CandidatePhase, CatalogError, GcCandidate, GcPhase, GcStalledReason, GcTask, GcTaskKind,
-    GcWorkError, GcWorker, IcebergKey, ReclaimOutcome, ReclaimStep, StorageRecord, ValidationError,
+    CandidatePhase, CatalogError, GcCandidate, GcPhase, GcStalledReason, GcTask, GcTaskKind, GcWorkError,
+    GcWorker, IcebergKey, ReclaimOutcome, ReclaimStep, StorageRecord, ValidationError,
 };
 
 impl GcWorker {
@@ -157,7 +157,6 @@ impl GcWorker {
         if now_ms < candidate.not_before_ms {
             return Err(CatalogError::Busy.into());
         }
-        self.verify_assembly(task, candidate, now_ms).await?;
         if !self.verify_deleted_authority(task, candidate).await? {
             return Ok(DeleteProgress::Protected);
         }
@@ -192,13 +191,12 @@ impl GcWorker {
         next.phase = CandidatePhase::Deleting;
         let inline_purge = task.kind == GcTaskKind::PurgeTable
             && candidate.part.is_none()
-            && candidate.assembly.is_none()
             && matches!(candidate.file.content, FileContent::Inline { .. });
         if candidate.phase == CandidatePhase::Retained && !inline_purge {
             self.repository.candidate(Some(candidate), &next).await?;
             return Ok(DeleteProgress::Advanced);
         }
-        if candidate.part.as_ref().is_some_and(|part| part.stream.is_some())
+        if candidate.part.is_some()
             && self
                 .repository
                 .part_is_selected(task, candidate.part.as_ref().ok_or(ValidationError::Record)?)
@@ -231,10 +229,6 @@ impl GcWorker {
             match candidate.cursor.next(self.blocks.as_ref()).await? {
                 ReclaimStep::Descended(cursor) | ReclaimStep::Delete(cursor) => next.cursor = cursor,
                 ReclaimStep::Complete => {
-                    if self.advance_assembly(candidate, &mut next).await? {
-                        self.repository.candidate(Some(candidate), &next).await?;
-                        return Ok(DeleteProgress::Advanced);
-                    }
                     self.remove_file_authority(candidate).await?;
                     next.phase = CandidatePhase::Complete;
                     next.completed_round = sweep_round;
@@ -254,10 +248,7 @@ impl GcWorker {
         task: &GcTask,
         candidate: &GcCandidate,
     ) -> Result<bool, GcWorkError> {
-        if task.kind != GcTaskKind::MultipartCleanup
-            || candidate.part.is_some()
-            || candidate.assembly.is_some()
-        {
+        if task.kind != GcTaskKind::MultipartCleanup || candidate.part.is_some() {
             return Ok(true);
         }
         let key = canonical_file_key(&candidate.file.location);
@@ -271,7 +262,6 @@ impl GcWorker {
             match StorageRecord::decode(&key, &value.bytes)? {
                 StorageRecord::DeletedFile(deleted) if deleted.file == candidate.file => {}
                 StorageRecord::File(current) if current.file != candidate.file.file => {}
-                StorageRecord::FileMapping(current) if current.file != candidate.file.file => {}
                 StorageRecord::File(current)
                     if *current == candidate.file && GcCandidate::is_initial_metadata(&current) =>
                 {
@@ -322,19 +312,12 @@ impl GcWorker {
     }
 
     async fn remove_file_authority(&self, candidate: &GcCandidate) -> Result<(), GcWorkError> {
-        if candidate.assembly.is_some() {
-            return Ok(());
-        }
         if let Some(part) = &candidate.part {
             return self
                 .remove_record(&part.key(), &StorageRecord::MultipartPart(Box::new(part.clone())))
                 .await;
         }
-        let mapping = crate::file::FileMapping {
-            file: candidate.file.file,
-            location: candidate.file.location.clone(),
-        };
-        let location = canonical_file_key(&mapping.location);
+        let location = canonical_file_key(&candidate.file.location);
         if let Some(value) = self
             .repository
             .store
@@ -351,23 +334,11 @@ impl GcWorker {
                 StorageRecord::File(record) if *record == candidate.file => {
                     return self.remove_record(&location, &StorageRecord::File(record)).await;
                 }
-                StorageRecord::FileMapping(existing) if existing == mapping => {
-                    self.remove_record(&location, &StorageRecord::FileMapping(mapping.clone()))
-                        .await?;
-                }
                 StorageRecord::File(record) if record.file != candidate.file.file => {}
-                StorageRecord::FileMapping(existing) if existing.file != candidate.file.file => {}
                 _ => return Err(CatalogError::Conflict.into()),
             }
         }
-        if mapping.location.table().storage_namespace.is_some() {
-            return Ok(());
-        }
-        self.remove_record(
-            &file_key(mapping.location.table().catalog, mapping.file),
-            &StorageRecord::File(Box::new(candidate.file.clone())),
-        )
-        .await
+        Ok(())
     }
 
     async fn remove_record<Key: StorageRecordKey>(

@@ -48,22 +48,16 @@ impl ObjectInspector {
     /// Installs the management surface only when explicit management credentials exist.
     /// # Errors
     /// Rejects incomplete or invalid configured bearer credentials.
-    pub fn from_environment(
+    pub fn from_credentials(
+        secrets: &crate::config::AccessSecrets,
         metadata: Arc<ChunkKvMetadataStore>,
         tenant: TenantId,
         continuation_key: Vec<u8>,
     ) -> Result<Option<Self>, super::BoxError> {
-        let manager = match std::env::var("CROWDB_ICEBERG_MANAGE_TOKEN") {
-            Ok(value) => value,
-            Err(std::env::VarError::NotPresent) => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        let authentication = BearerAuthenticator::new(
-            &std::env::var("CROWDB_ICEBERG_READ_TOKEN")?,
-            &std::env::var("CROWDB_ICEBERG_WRITE_TOKEN")?,
-            &manager,
-            &std::env::var("CROWDB_ICEBERG_CLEAR_TOKEN")?,
-        )?;
+        if !secrets.has_iceberg_credentials() {
+            return Ok(None);
+        }
+        let authentication = secrets.iceberg()?;
         Self::new(authentication, metadata, tenant, continuation_key)
             .map(Some)
             .map_err(Into::into)

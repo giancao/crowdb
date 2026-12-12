@@ -101,10 +101,9 @@ pub(super) async fn read(state: &AppState, path: &str) -> Option<Response> {
 
 pub(super) async fn delete(state: &AppState, path: &str) -> Option<Response> {
     let parts: Vec<_> = path.trim_matches('/').split('/').collect();
-    let (node, group, disk) = match parts.as_slice() {
-        ["api", "nodes", node] => (node, None, None),
-        ["api", "nodes", node, "disk-groups", group] => (node, Some(group), None),
-        ["api", "nodes", node, "disk-groups", group, "disks", disk] => (node, Some(group), Some(*disk)),
+    let (node, group) = match parts.as_slice() {
+        ["api", "nodes", node] => (node, None),
+        ["api", "nodes", node, "disk-groups", group] => (node, Some(group)),
         _ => return None,
     };
     let invalid = if group.is_some() {
@@ -122,12 +121,9 @@ pub(super) async fn delete(state: &AppState, path: &str) -> Option<Response> {
         Ok(ctx) => ctx,
         Err(error) => return Some(failure(&error)),
     };
-    let removed = match (group, disk) {
-        (None, _) => hardware::remove_node_from_group0(&ctx, node).await,
-        (Some(group), None) => hardware::remove_disk_group_from_group0(&ctx, node, group).await,
-        (Some(group), Some(disk)) => hardware::remove_disk_from_group0(&ctx, node, group, disk)
-            .await
-            .map(|_| ()),
+    let removed = match group {
+        None => hardware::remove_node_from_group0(&ctx, node).await,
+        Some(group) => hardware::remove_disk_group_from_group0(&ctx, node, group).await,
     };
     Some(match removed {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),

@@ -7,7 +7,7 @@ use super::{IcebergKey, TableStorageKey, MAX_KEY_BYTES};
 /// Dispatches storage envelopes without trying another layout on decode failure.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StorageKey {
-    Legacy(IcebergKey),
+    CatalogOrSystem(IcebergKey),
     NativeTable(TableStorageKey),
 }
 
@@ -16,7 +16,7 @@ impl StorageKey {
     /// Rejects invalid keys in the explicitly selected layout.
     pub fn encode(&self) -> Result<Vec<u8>, ValidationError> {
         match self {
-            Self::Legacy(key) => key.encode(),
+            Self::CatalogOrSystem(key) => key.encode(),
             Self::NativeTable(key) => key.encode(),
         }
     }
@@ -30,7 +30,7 @@ impl StorageKey {
             return Err(ValidationError::Key);
         }
         match bytes.get(4).copied().ok_or(ValidationError::Key)? {
-            1 => IcebergKey::decode(bytes).map(Self::Legacy),
+            1 => IcebergKey::decode(bytes).map(Self::CatalogOrSystem),
             2 => TableStorageKey::decode(bytes).map(Self::NativeTable),
             version => Err(ValidationError::KeyVersion(version)),
         }

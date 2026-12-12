@@ -270,15 +270,43 @@ pub async fn connect(
 pub async fn connect_with_chunk_kv_config(
     seeds: Vec<String>,
     read_policy: ChunkReadPolicy,
-    mut small_write: SmallWritePolicy,
+    small_write: SmallWritePolicy,
     diskio_connections_per_endpoint: usize,
     diskio_rpc_workers: u32,
     chunk_kv_rpc: &ChunkKvRpcTransportConfig,
     file_grant_ttl_ms: u64,
 ) -> Result<(Arc<CatalogRepository>, Arc<RoutedCatalogStore>, ChunkIoClient), IcebergStorageError> {
-    small_write.chunk_type = ChunkType::IcebergTableShared;
-    let control = Arc::new(PaxosKvClient::new(KvConfig::new(seeds.clone())));
-    let client_config = ClientConfig::default();
+    connect_configured(
+        ChunkIoClientConfig {
+            management_seeds: seeds,
+            diskio_connections_per_endpoint,
+            diskio_rpc_workers,
+            small_write,
+        },
+        read_policy,
+        chunk_kv_rpc,
+        std::num::NonZeroU64::new(5_000).unwrap_or(std::num::NonZeroU64::MIN),
+        file_grant_ttl_ms,
+    )
+    .await
+}
+
+/// Connect with the host process's route refresh interval.
+/// # Errors
+/// Returns a transport, discovery or storage configuration failure.
+pub async fn connect_configured(
+    mut io: ChunkIoClientConfig,
+    read_policy: ChunkReadPolicy,
+    chunk_kv_rpc: &ChunkKvRpcTransportConfig,
+    refresh_ms: std::num::NonZeroU64,
+    file_grant_ttl_ms: u64,
+) -> Result<(Arc<CatalogRepository>, Arc<RoutedCatalogStore>, ChunkIoClient), IcebergStorageError> {
+    io.small_write.chunk_type = ChunkType::IcebergTableShared;
+    let control = Arc::new(PaxosKvClient::new(KvConfig::new(io.management_seeds.clone())));
+    let client_config = ClientConfig {
+        catalog_refresh_interval_ms: refresh_ms,
+        ..Default::default()
+    };
     let source = Arc::new(Group0ChunkKvRangeCatalogSource::from_shared(Arc::clone(&control)));
     let transport = Arc::new(ChunkKvRpcTransport::with_config(
         client_config.max_owner_connections,
@@ -297,16 +325,7 @@ pub async fn connect_with_chunk_kv_config(
             ..ClearBounds::default()
         },
     )?);
-    let chunks = ChunkIoClient::connect_with_kv_read_policy(
-        ChunkIoClientConfig {
-            management_seeds: seeds,
-            diskio_connections_per_endpoint,
-            diskio_rpc_workers,
-            small_write,
-        },
-        control,
-        read_policy,
-    )
-    .await?;
+    let chunks =
+        ChunkIoClient::connect_with_route_refresh(io, control, read_policy, None, refresh_ms).await?;
     Ok((repository, store, chunks))
 }

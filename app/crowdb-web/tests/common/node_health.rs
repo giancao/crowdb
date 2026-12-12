@@ -29,9 +29,13 @@ pub struct TestNodeHealth {
 }
 impl TestNodeHealth {
     pub fn new() -> Self {
-        let state = AppState::default()
+        Self::with_timing(crowdb_web::state::ObservationConfig::default())
+    }
+    pub fn with_timing(timing: crowdb_web::state::ObservationConfig) -> Self {
+        let mut state = AppState::default()
             .with_node_monitor("http://127.0.0.1:1")
             .unwrap();
+        state.observation = timing;
         let app = crowdb_web::router(state.clone());
         Self {
             state,

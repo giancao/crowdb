@@ -4,8 +4,11 @@
 
 import ipaddress
 import json
+import tomllib
 import urllib.request
 
+from access_startup import node_config, iceberg_credentials, private_text, write_credentials
+from allocation import merged, toml_text
 from allocation import node_data, start_node
 from chunk_kv_fixture import ChunkKvCluster
 from fixture import HTTP, wait
@@ -39,34 +42,22 @@ class AccessIcebergCluster(ChunkKvCluster):
         super().start()
         if not (self.native_files or self.catalog_lifecycle or self.deferred_access):
             self.client(self.bundle, "iceberg-initialize", "access_iceberg::initialize")
-        config = self.artifacts / "iceberg.toml"
-        config.write_text(access_config(self.file_grant_ttl_ms))
+        settings = tomllib.loads(access_config(self.file_grant_ttl_ms))
         for index in (12, 13):
             address = str(ipaddress.ip_address(self.addresses[0]) + index)
-            environment = (
-                "CROWDB_MANAGEMENT_SEEDS=" + ",".join(self.origins[:3]),
-                f"CROWDB_ICEBERG_LISTEN={address}:7502",
-                "CROWDB_ACCESS_HEALTH_LISTEN=0.0.0.0:7501",
-                "CROWDB_ACCESS_LOG_DIR=/opt/crowdb/data/log/access",
-                "CROWDB_ICEBERG_READ_TOKEN=" + "r" * 32,
-                "CROWDB_ICEBERG_WRITE_TOKEN=" + "w" * 32,
-                "CROWDB_ICEBERG_MANAGE_TOKEN=" + "m" * 32,
-                "CROWDB_ICEBERG_CLEAR_TOKEN=" + "c" * 32,
-                "CROWDB_ICEBERG_GC_ENABLED=" + ("1" if (self.native_files and index == 13) or self.gc_worker else "0"),
-            )
+            gc = {"enabled": bool((self.native_files and index == 13) or self.gc_worker)}
             if self.gc_worker:
-                if self.gc_catalogs:
-                    environment += ("CROWDB_ICEBERG_GC_CATALOGS=" + ",".join(self.gc_catalogs),)
-                if self.gc_interval_ms is not None:
-                    environment += (f"CROWDB_ICEBERG_GC_INTERVAL_MS={self.gc_interval_ms}",)
-                if self.gc_page_items is not None:
-                    environment += (f"CROWDB_ICEBERG_GC_PAGE_ITEMS={self.gc_page_items}",)
-                if self.gc_retry_base_ms is not None:
-                    environment += (f"CROWDB_ICEBERG_GC_RETRY_BASE_MS={self.gc_retry_base_ms}",)
-            observed = start_node(self, index, node_data(self, index),
-                ("server", "access", "iceberg", "--config", "/opt/crowdb/etc/e2e-iceberg.toml", "serve"),
-                address, environment=environment,
-                mounts=(f"type=bind,source={config},target=/opt/crowdb/etc/e2e-iceberg.toml,readonly",),
+                for key, value in (("catalogs", list(self.gc_catalogs)), ("interval_ms", self.gc_interval_ms),
+                                   ("page_items", self.gc_page_items), ("retry_base_ms", self.gc_retry_base_ms)):
+                    if value is not None:
+                        gc[key] = value
+            data = node_data(self, index)
+            config = node_config(self, data, merged(settings, {"iceberg": {"listen": f"{address}:7502", "gc": gc},
+                                                           "health": {"listen": "0.0.0.0:7501"}}), iceberg_credentials())
+            if index == 12:
+                # Host-side file tests use the same thresholds as the first frontend.
+                (self.artifacts / "iceberg.toml").write_bytes((data / "access.toml").read_bytes())
+            observed = start_node(self, index, data, ("server", "access", "iceberg", "--config", config, "serve"), address,
                 running=not (self.native_files or self.catalog_lifecycle or self.deferred_access))
             if observed != address:
                 raise AssertionError("Iceberg inspected IP differs from its listener address")
@@ -74,6 +65,15 @@ class AccessIcebergCluster(ChunkKvCluster):
             if not (self.native_files or self.catalog_lifecycle or self.deferred_access):
                 self.ready_iceberg(index)
         if self.catalog_lifecycle:
+            server_file = self.artifacts / "management.credentials"
+            write_credentials(server_file, iceberg_credentials())
+            for role in ("r", "w", "m", "c"):
+                token = self.artifacts / f"command-{role}.token"
+                private_text(token, role * 32)
+                (self.artifacts / f"iceberg-{role}.toml").write_text(toml_text(merged(settings, {
+                    "common": {"credentials_file": str(server_file), "management_seeds": self.origins[:3]},
+                    "iceberg": {"command_token_file": str(token)},
+                })))
             self.command("cp", self.servers[12] + ":/opt/crowdb/bin/crowdb-access-server",
                          str(self.artifacts / "release-access-cli"))
             self.command("cp", self.servers[12] + ":/opt/crowdb/lib",

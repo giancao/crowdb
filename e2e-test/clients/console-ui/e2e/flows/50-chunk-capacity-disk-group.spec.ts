@@ -58,7 +58,7 @@ test('native capacity: disk-group CRUD and explicit owner binding use mounted st
     .not.toContain(Number(await id.inputValue()));
   await page.keyboard.press('Escape');
   await group.click({ button: 'right' });
-  for (const name of ['Create File Disk', 'Manage node storage', 'Delete Disk Group']) {
+  for (const name of ['Add Disk', 'Manage node storage', 'Delete Disk Group']) {
     await expect(page.getByRole('menuitem', { name, exact: true })).toBeVisible();
   }
   for (const name of ['Trigger Consistency Scan', 'Recalc Usage']) {
@@ -87,15 +87,15 @@ test('native capacity: disk-group CRUD and explicit owner binding use mounted st
     expect(response.status(), await response.text()).toBe(201);
   });
   const accepted = await step('create a managed file through the group menu', async () => {
-    await diskMenu(page, group, 'Create File Disk');
-    const add = page.getByRole('dialog', { name: 'Create File Disk', exact: true });
+    await diskMenu(page, group, 'Add Disk');
+    const add = page.getByRole('dialog', { name: 'Add Disk', exact: true });
     await expect(add.getByLabel('Capacity (GiB)')).toHaveValue('16');
     await expect(add.getByLabel('Disk group')).toHaveValue('520');
     await expect(add.getByLabel('Sparse file')).not.toBeChecked();
     await add.getByLabel('Capacity (GiB)').fill('0.0625');
     const pending = page.waitForResponse(response => response.request().method() === 'POST'
       && new URL(response.url()).pathname === '/api/nodes/1/disk-files');
-    await add.getByRole('button', { name: 'Create and Join', exact: true }).click();
+    await add.getByRole('button', { name: 'Add Disk', exact: true }).click();
     const response = await pending;
     expect(response.status(), await response.text()).toBe(202);
     await expect(add).toHaveCount(0);

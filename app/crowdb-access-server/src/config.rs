@@ -3,7 +3,10 @@
 
 //! Startup configuration shared by the S3 and Iceberg access processes.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+mod secrets;
+pub use secrets::AccessSecrets;
 
 use crowdb_access_iceberg::file::{FILE_GRANT_TTL_MS, MIN_FILE_GRANT_TTL_MS};
 use crowdb_chunk_client::{ChunkReadPolicy, SmallWritePolicy};
@@ -56,6 +59,11 @@ impl Default for DeploymentConfig {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct CommonConfig {
+    pub route_refresh_interval_ms: std::num::NonZeroU64,
+    /// Private file containing listener credentials.
+    pub credentials_file: Option<PathBuf>,
+    /// Access RPC log directory. Unset sends diagnostics to stderr.
+    pub log_dir: Option<String>,
     pub management_seeds: Vec<String>,
     pub diskio_connections_per_endpoint: usize,
     pub diskio_rpc_workers: u32,
@@ -65,6 +73,9 @@ pub struct CommonConfig {
 impl Default for CommonConfig {
     fn default() -> Self {
         Self {
+            route_refresh_interval_ms: crowdb_common::config::default_route_refresh_interval_ms(),
+            credentials_file: None,
+            log_dir: None,
             management_seeds: Vec::new(),
             diskio_connections_per_endpoint: 2,
             diskio_rpc_workers: 2,
@@ -198,6 +209,8 @@ pub struct S3Config {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct IcebergConfig {
+    /// Caller credential for authenticated local management commands.
+    pub command_token_file: Option<PathBuf>,
     /// Overrides the legacy shared small-write policy for Iceberg only.
     pub small_write: Option<SmallWriteConfig>,
     pub listen: Option<String>,
@@ -248,6 +261,20 @@ impl Default for DatasetConfig {
 }
 
 impl AccessConfig {
+    #[must_use]
+    pub fn chunk_io_config(
+        &self,
+        seeds: Vec<String>,
+        small_write: crowdb_chunk_client::SmallWritePolicy,
+    ) -> crowdb_chunk_client::ChunkIoClientConfig {
+        crowdb_chunk_client::ChunkIoClientConfig {
+            management_seeds: seeds,
+            diskio_connections_per_endpoint: self.common.diskio_connections_per_endpoint,
+            diskio_rpc_workers: self.common.diskio_rpc_workers,
+            small_write,
+        }
+    }
+
     #[must_use]
     pub fn dataset_large_write(&self) -> crowdb_chunk_client::LargeWritePolicy {
         let mut large = crowdb_access_dataset::ChunkPayloadStorage::large_policy(

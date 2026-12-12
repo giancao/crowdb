@@ -1,6 +1,6 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
-use crowdb_tree_ffi::{Config, Crowdbtree, TreeRuntime};
+use crowdb_tree_ffi::{Config, Crowdbtree, SplitOverlayLimits, TreeRuntime};
 use std::sync::Arc;
 
 #[test]
@@ -11,10 +11,22 @@ fn inherited_source_outlives_parent_and_collector_outlives_child() {
         frame_bytes: 4096,
         ..Default::default()
     };
-    let parent = Crowdbtree::open(&config).unwrap();
-    let child = Crowdbtree::open(&config).unwrap();
+    let parent = Arc::new(Crowdbtree::open(&config).unwrap());
+    let child = Arc::new(Crowdbtree::open(&config).unwrap());
+    let overlay = parent
+        .arm_split_overlay(
+            child.clone(),
+            SplitOverlayLimits {
+                max_records: 8,
+                max_bytes: 64 * 1024,
+            },
+        )
+        .unwrap();
     parent.apply_put(1, b"key", &vec![b'v'; 4096]).unwrap();
-    child.install_split_memtable_overlay(&parent, 1).unwrap();
+    overlay.prepare(0).unwrap();
+    assert_eq!(overlay.try_install(1).unwrap().frontier, 1);
+    // The capability holds both trees; the child keeps the installed prefix.
+    drop(overlay);
     let collector = parent.work_metrics_collector().unwrap();
     drop(parent);
     assert_eq!(child.get(b"key").unwrap().unwrap().1, vec![b'v'; 4096]);

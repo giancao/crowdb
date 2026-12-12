@@ -9,11 +9,10 @@ use crowdb_diskdb::{
 };
 use crowdb_paxos_kv_client::HardwareClient;
 use crowdb_protocol::{
-    common::{DiskId, DiskioHardwareScope, HwStatus, NodeValue, RackValue},
-    disk_storage::{DiskExclusionRecord, DiskExclusionReporter, DiskOnlineState, DiskStorageRecord},
-    diskdb::rpc::{BusyBlockValue, DiskGroupValue, DiskValue},
+    common::{DiskId, DiskioHardwareScope},
+    disk_storage::{DiskExclusionRecord, DiskExclusionReporter, DiskOnlineState},
+    diskdb::rpc::BusyBlockValue,
     key::DiskKey,
-    mgmt::node::storage::DiskBackend,
 };
 use std::{sync::Arc, time::Duration};
 
@@ -36,71 +35,7 @@ pub struct TestOnline {
 
 impl TestOnline {
     async fn seed_hardware(hardware: &HardwareClient) {
-        hardware
-            .add_rack(
-                1,
-                &RackValue {
-                    status: HwStatus::Up as i32,
-                    node_ids: vec![2],
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        hardware
-            .add_node(
-                1,
-                2,
-                &NodeValue {
-                    status: HwStatus::Up as i32,
-                    disk_group_ids: vec![3],
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        hardware
-            .add_disk_group(
-                1,
-                2,
-                3,
-                &DiskGroupValue {
-                    status: HwStatus::Up as i32,
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        hardware
-            .admit_disk_storage(&DiskStorageRecord {
-                version: 1,
-                physical_backing: None,
-                operation_id: "new-disk".into(),
-                rack_id: 1,
-                node_id: 2,
-                disk_group_id: 3,
-                disk_id: ID,
-                backend: DiskBackend::File,
-                backing_identity: "file:1:2".into(),
-                media_type: None,
-                sparse: false,
-                removed: false,
-                geometry: DiskValue {
-                    status: HwStatus::Init as i32,
-                    capacity_units: 128,
-                    zone_size_units: 128,
-                    zone_count: 1,
-                    unit_size_bytes: 4096,
-                    disk_type: 0,
-                    device_path: "/opt/crowdb/data/disks/original.img".into(),
-                },
-            })
-            .await
-            .unwrap();
-        hardware
-            .activate_disk_storage(&hardware.disk_storage(&KEY).await.unwrap().unwrap())
-            .await
-            .unwrap();
+        crate::common::metadata::admit_single_disk(hardware, &KEY).await;
         hardware.set_owner(1, 2, 3, 999, u64::MAX).await.unwrap();
         hardware.set_bind(1, 2, 3, 0, 1).await.unwrap();
     }

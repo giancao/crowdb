@@ -11,7 +11,7 @@ use crowdb_access_dataset::{
     UploadExpiryCursor, UploadState,
 };
 use md5::{Digest, Md5};
-use saturation::{canonical, historical, owner, TestSaturation};
+use saturation::{canonical, historical, owner, public, TestSaturation};
 use serde_json::json;
 use std::{sync::atomic::Ordering, time::Duration};
 
@@ -33,7 +33,7 @@ async fn saturated_retirement_fences_old_writers_and_preserves_existing_owner_re
     assert_eq!(value["version"], 5);
     assert_eq!(value["retired_owners"].as_array().unwrap().len(), 4096);
     assert_eq!(value["owners"], json!([owner(0xb1)]));
-    let old: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    let old: serde_json::Value = public(&original);
     assert!(matches!(old["version"].as_u64(), Some(2..=4)));
     assert!(
         !matches!(value["version"].as_u64(), Some(2..=4)),
@@ -92,7 +92,7 @@ async fn reaching_capacity_invalidates_a_paused_claim_without_a_confirmation_get
 }
 
 #[tokio::test]
-async fn absent_retirement_at_capacity_fences_a_legacy_claim_before_cleanup_reports_success() {
+async fn absent_retirement_at_capacity_fences_a_stale_claim_before_cleanup_reports_success() {
     let test = TestSaturation::new(4096, false).await;
     let original = test.raw().await;
     let before = test.store.counts();
@@ -103,7 +103,7 @@ async fn absent_retirement_at_capacity_fences_a_legacy_claim_before_cleanup_repo
     assert_eq!(value["version"], 5);
     assert_eq!(value["owners"], json!([owner(0xb0), owner(0xb1)]));
     assert_eq!(value["retired_owners"].as_array().unwrap().len(), 4096);
-    let mut old: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    let mut old: serde_json::Value = public(&original);
     old["owners"] = json!([owner(0xb0), owner(0xb1), owner(0xc0)]);
     let CasOutcome::Conflict(Some(observed)) = test.stale_exchange(&original, &canonical(old)).await else {
         panic!()
@@ -135,7 +135,7 @@ async fn saturated_retirement_reuses_a_competing_release_observation() {
 async fn unknown_saturated_retirements_restart_and_expire_a_large_record_without_new_rpc_phases() {
     let test = TestSaturation::new(4096, true).await;
     assert_eq!(test.key.len(), 65_529);
-    assert!(test.raw().await.len() > 256 * 1024);
+    assert_eq!(test.raw().await.len(), 52 + (4096 + 2) * 16);
     for identity in [owner(0xb0), owner(0xb1)] {
         test.store.lose_reply.store(true, Ordering::Relaxed);
         let before = test.store.counts();
@@ -236,8 +236,7 @@ async fn canonical_maximum_owner_record_and_legal_metadata_key_fit_the_fixed_poi
     value["expires_at"] = json!(u64::MAX);
     test.install(value).await;
     let length = test.raw().await.len();
-    assert!(length + test.key.len() > 256 * 1024);
-    assert!(length <= 4352 * 66 + 1024);
+    assert_eq!(length, 52 + 4352 * 16);
     assert!(length + test.key.len() < 352 * 1024);
     let budget = MetadataScanBudget {
         items: 1,
@@ -259,11 +258,11 @@ async fn noncanonical_oversized_authorities_return_a_visible_expiry_limit() {
     for identity in [owner(0xb0), owner(0xb1)] {
         test.uploads.retire_owner(&test.key, identity).await.unwrap();
     }
-    // Oversized legacy JSON remains a separate compatibility obligation even
-    // after ordinary mutators have converted the resource to compact storage.
     let mut bytes = canonical(test.value().await);
-    bytes.extend(std::iter::repeat_n(b' ', 100_000));
-    test.install_bytes(&bytes).await;
+    bytes.resize(352 * 1024 + 1, 0);
+    test.store
+        .replace_on_bounded_read
+        .store(Some(std::sync::Arc::new(bytes.clone())));
     assert!(matches!(
         test.restart()
             .expire_step(2000, &mut UploadExpiryCursor::default())
@@ -272,10 +271,10 @@ async fn noncanonical_oversized_authorities_return_a_visible_expiry_limit() {
     ));
     assert_eq!(test.store.budget.load(Ordering::Relaxed), 352 * 1024);
     assert_eq!(test.raw().await, bytes);
-    let record = test.restart().metadata(&test.key).await.unwrap();
-    assert_eq!(record.version, 5);
-    assert_eq!(record.state, UploadState::Complete);
-    assert!(!record.cleanup_complete);
+    assert!(matches!(
+        test.restart().metadata(&test.key).await,
+        Err(UploadError::Integrity)
+    ));
 }
 
 async fn assert_denied(test: &TestSaturation, identity: crowdb_access_dataset::OperationId, conflict: bool) {

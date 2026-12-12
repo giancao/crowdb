@@ -12,12 +12,11 @@
 //! Most hierarchy writes are blind puts; values are small (< 1 KB).
 //! Disk status updates use revision CAS and never create missing disks.
 
+mod cascade;
 mod disk_exclusion;
 mod disk_identity;
 mod disk_status;
 mod group_identity;
-mod legacy_cascade;
-mod legacy_media;
 mod mutation;
 mod owner_session;
 mod ownership;
@@ -245,7 +244,7 @@ impl HardwareClient {
     /// Add or replace a rack record.
     pub async fn add_rack(&self, rack_id: RackId, value: &RackValue) -> Result<()> {
         let key = RackKey { rack_id };
-        self.legacy_put(rack_id, (None, None), &key.to_path(), value, false)
+        self.put_hierarchy_record(rack_id, (None, None), &key.to_path(), value, false)
             .await
     }
 
@@ -258,7 +257,7 @@ impl HardwareClient {
     /// Remove a rack record.
     pub async fn remove_rack(&self, rack_id: RackId) -> Result<()> {
         let key = RackKey { rack_id };
-        self.legacy_delete(rack_id, &key.to_path(), &format!("/hw/disk-storage/{rack_id}/"))
+        self.delete_hierarchy_record(rack_id, &key.to_path(), &format!("/hw/disk-storage/{rack_id}/"))
             .await
     }
 
@@ -290,7 +289,7 @@ impl HardwareClient {
     /// Add or replace a node record.
     pub async fn add_node(&self, rack_id: RackId, node_id: NodeId, value: &NodeValue) -> Result<()> {
         let key = NodeKey { rack_id, node_id };
-        self.legacy_put(rack_id, (Some(node_id), None), &key.to_path(), value, false)
+        self.put_hierarchy_record(rack_id, (Some(node_id), None), &key.to_path(), value, false)
             .await
     }
 
@@ -303,7 +302,7 @@ impl HardwareClient {
     /// Remove a node record.
     pub async fn remove_node(&self, rack_id: RackId, node_id: NodeId) -> Result<()> {
         let key = NodeKey { rack_id, node_id };
-        self.legacy_delete(
+        self.delete_hierarchy_record(
             rack_id,
             &key.to_path(),
             &format!("/hw/disk-storage/{rack_id}/{node_id}/"),
@@ -365,7 +364,7 @@ impl HardwareClient {
             disk_group_id: dg_id,
         };
         self.reserve_disk_group_id(&key).await?;
-        self.legacy_put(
+        self.put_hierarchy_record(
             rack_id,
             (Some(node_id), Some(dg_id)),
             &key.to_path(),
@@ -409,7 +408,7 @@ impl HardwareClient {
             node_id,
             disk_group_id: dg_id,
         };
-        self.legacy_delete(
+        self.delete_hierarchy_record(
             rack_id,
             &key.to_path(),
             &format!("/hw/disk-storage/{rack_id}/{node_id}/{dg_id}/"),
@@ -481,32 +480,6 @@ impl HardwareClient {
 // ── disk ────────────────────────────────────────────────────────
 
 impl HardwareClient {
-    /// Add or replace a disk record.
-    pub async fn add_disk(
-        &self,
-        rack_id: RackId,
-        node_id: NodeId,
-        dg_id: DiskGroupId,
-        disk_id: &crowdb_protocol::common::DiskId,
-        value: &DiskValue,
-    ) -> Result<()> {
-        let key = DiskKey {
-            rack_id,
-            node_id,
-            disk_group_id: dg_id,
-            disk_id: *disk_id,
-        };
-        self.reserve_disk_id(&key).await?;
-        self.legacy_put(
-            rack_id,
-            (Some(node_id), Some(dg_id)),
-            &key.to_path(),
-            value,
-            false,
-        )
-        .await
-    }
-
     /// Read a disk record.
     pub async fn get_disk(
         &self,
@@ -522,28 +495,6 @@ impl HardwareClient {
             disk_id: *disk_id,
         };
         get_json(&self.kv, &key.to_path()).await
-    }
-
-    /// Remove a disk record.
-    pub async fn remove_disk(
-        &self,
-        rack_id: RackId,
-        node_id: NodeId,
-        dg_id: DiskGroupId,
-        disk_id: &crowdb_protocol::common::DiskId,
-    ) -> Result<()> {
-        let key = DiskKey {
-            rack_id,
-            node_id,
-            disk_group_id: dg_id,
-            disk_id: *disk_id,
-        };
-        self.legacy_delete(
-            rack_id,
-            &key.to_path(),
-            &crowdb_protocol::disk_storage::DiskStorageRecord::key_for(&key),
-        )
-        .await
     }
 
     /// List all disks in a disk-group (prefix scan
@@ -702,7 +653,7 @@ impl HardwareClient {
             disk_group_id: dg_id,
         };
         let value = crowdb_protocol::common::BindMapValue { store_id, group_id };
-        self.legacy_put(
+        self.put_hierarchy_record(
             rack_id,
             (Some(node_id), Some(dg_id)),
             &key.to_path(),
@@ -762,7 +713,7 @@ impl HardwareClient {
             node_id,
             disk_group_id: dg_id,
         };
-        self.legacy_delete(
+        self.delete_hierarchy_record(
             rack_id,
             &key.to_path(),
             &format!("/hw/disk-storage/{rack_id}/{node_id}/{dg_id}/"),
@@ -787,20 +738,6 @@ impl HardwareClient {
 // ── cascading remove ─────────────────────────────────────────────
 
 impl HardwareClient {
-    /// Remove a disk record + any derived records below it.
-    /// Disks have no derived records in group 0 (zone/busy/free records
-    /// live on the disk-group's bind, not group 0), so this is equivalent
-    /// to `remove_disk`.
-    pub async fn remove_disk_cascade(
-        &self,
-        rack_id: RackId,
-        node_id: NodeId,
-        dg_id: DiskGroupId,
-        disk_id: &crowdb_protocol::common::DiskId,
-    ) -> Result<()> {
-        self.remove_disk(rack_id, node_id, dg_id, disk_id).await
-    }
-
     /// Remove a disk-group record + all derived records: child disks,
     /// owner map entry, bind map entry, usage summary.
     pub async fn remove_disk_group_cascade(
@@ -809,21 +746,19 @@ impl HardwareClient {
         node_id: NodeId,
         dg_id: DiskGroupId,
     ) -> Result<()> {
-        self.legacy_cascade(rack_id, legacy_cascade::Scope::Group(node_id, dg_id))
-            .await
+        self.cascade(rack_id, cascade::Scope::Group(node_id, dg_id)).await
     }
 
     /// Remove a node record + all derived records: child disk-groups
     /// (with their disks, owner, bind, usage), then the node itself.
     pub async fn remove_node_cascade(&self, rack_id: RackId, node_id: NodeId) -> Result<()> {
-        self.legacy_cascade(rack_id, legacy_cascade::Scope::Node(node_id))
-            .await
+        self.cascade(rack_id, cascade::Scope::Node(node_id)).await
     }
 
     /// Remove a rack record + all derived records: child nodes (with
     /// their disk-groups, disks, owner, bind, usage), then the rack itself.
     pub async fn remove_rack_cascade(&self, rack_id: RackId) -> Result<()> {
-        self.legacy_cascade(rack_id, legacy_cascade::Scope::Rack).await
+        self.cascade(rack_id, cascade::Scope::Rack).await
     }
 }
 

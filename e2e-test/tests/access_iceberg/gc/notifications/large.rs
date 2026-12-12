@@ -107,7 +107,7 @@ impl TestLargeRange {
         let table = TableLocation {
             catalog: context.catalog,
             table,
-            storage_namespace: Some(NamespaceId::from_bytes(table.as_bytes()).unwrap()),
+            storage_namespace: NamespaceId::from_bytes(table.as_bytes()).unwrap(),
         };
         let file = FileRecord::from_uploaded_locations(
             FileId::random(),

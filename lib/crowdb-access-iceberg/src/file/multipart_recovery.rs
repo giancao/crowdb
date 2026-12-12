@@ -8,7 +8,7 @@ use crate::error::ValidationError;
 use crate::key::{IcebergKey, OperationId};
 use crate::record::{StorageRecord, MAX_RECORD_BYTES};
 
-use super::{MultipartPhase, MultipartRepository, MultipartSession, MultipartWorkError};
+use super::{MultipartPhase, MultipartRepository, MultipartSession};
 
 mod scan;
 pub use scan::{MultipartRecoveryScan, MultipartRecoveryStore};
@@ -25,8 +25,7 @@ pub struct MultipartRecoveryPage {
     pub progressed: usize,
     pub deferred: usize,
     pub retained: usize,
-    pub awaiting_seal: Vec<OperationId>,
-    pub failures: Vec<(OperationId, MultipartWorkError)>,
+    pub failures: Vec<(OperationId, CatalogError)>,
 }
 
 impl MultipartRecovery {
@@ -49,7 +48,7 @@ impl MultipartRecovery {
         Ok(self)
     }
 
-    /// Settles legacy metadata and expires abandoned resources without copying file bytes.
+    /// Settles multipart publication and expires abandoned sessions using their durable state.
     /// # Errors
     /// Rejects retired contexts, corrupt pages, foreign cursors and scan failures.
     pub async fn recover_page(
@@ -71,7 +70,6 @@ impl MultipartRecovery {
             progressed: 0,
             deferred: 0,
             retained: 0,
-            awaiting_seal: Vec::new(),
             failures: Vec::new(),
         };
         for session in sessions {
@@ -87,7 +85,6 @@ impl MultipartRecovery {
                 Ok(RecoveryAction::Progressed) => report.progressed += 1,
                 Ok(RecoveryAction::Deferred) => report.deferred += 1,
                 Ok(RecoveryAction::Retained) => report.retained += 1,
-                Ok(RecoveryAction::AwaitingSeal) => report.awaiting_seal.push(session.upload),
                 Err(error) => report.failures.push((session.upload, error)),
             }
         }
@@ -99,20 +96,11 @@ impl MultipartRecovery {
         &self,
         session: &MultipartSession,
         now_ms: u64,
-    ) -> Result<RecoveryAction, MultipartWorkError> {
-        let changed = if session.pending.is_some() {
-            self.repository.settle_part(session).await?
-        } else if matches!(session.phase, MultipartPhase::Open | MultipartPhase::Completing)
+    ) -> Result<RecoveryAction, CatalogError> {
+        let changed = if matches!(session.phase, MultipartPhase::Open | MultipartPhase::Completing)
             && now_ms >= session.expires_ms
         {
             self.repository.abort(session).await?
-        } else if session.phase == MultipartPhase::Completing {
-            let completion = session.completion.as_ref().ok_or(ValidationError::Record)?;
-            return Ok(if completion.progress.next_part == completion.selected_parts {
-                RecoveryAction::AwaitingSeal
-            } else {
-                RecoveryAction::Retained
-            });
         } else if session.phase == MultipartPhase::Publishing {
             self.repository.publish(session).await?.is_applied()
         } else {
@@ -130,7 +118,6 @@ enum RecoveryAction {
     Progressed,
     Deferred,
     Retained,
-    AwaitingSeal,
 }
 
 fn validate_page(

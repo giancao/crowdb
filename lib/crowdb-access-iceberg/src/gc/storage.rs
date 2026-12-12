@@ -34,7 +34,7 @@ impl GcSystemScan {
         let mut start = b"ICE\0".to_vec();
         start.extend_from_slice(&[1, 0, SystemScope::ManagementOperation as u8]);
         let mut end = b"ICE\0".to_vec();
-        end.extend_from_slice(&[1, 0, SystemScope::RetryOverflow as u8 + 1]);
+        end.extend_from_slice(&[1, 0, SystemScope::AuditOverflow as u8 + 1]);
         (start, end)
     }
 

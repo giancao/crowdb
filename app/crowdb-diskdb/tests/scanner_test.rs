@@ -93,19 +93,22 @@ async fn seed_hardware(hw: &HardwareClient) {
         DG_ID,
         &DiskGroupValue {
             status: HwStatus::Up as i32,
-            disk_ids: disk_ids.clone(),
+            disk_ids: Vec::new(),
             name: String::new(),
         },
     )
     .await
     .expect("add disk-group");
     for did in &disk_ids {
-        hw.add_disk(
-            RACK_ID,
-            NODE_ID,
-            DG_ID,
-            did,
-            &DiskValue {
+        crowdb_paxos_kv_client::test_storage::admit_metadata_disk(
+            hw,
+            &crowdb_protocol::key::DiskKey {
+                rack_id: RACK_ID,
+                node_id: NODE_ID,
+                disk_group_id: DG_ID,
+                disk_id: *did,
+            },
+            DiskValue {
                 disk_type: DiskType::BlockSsd as i32,
                 capacity_units: CAPACITY_UNITS,
                 zone_size_units: ZONE_SIZE_UNITS,
@@ -340,7 +343,7 @@ async fn scan_ghosts_detects_and_corrects_ghost_busy() {
     assert_eq!(outcome.groups_added, 1);
     assert_eq!(outcome.disks_added, 3);
 
-    // R81: wait for the background Init→Up zone load before allocating.
+    // Wait for the background Init→Up zone load before allocating.
     wait_for_disks_ready(&container, DG_ID, 3, ZONE_COUNT).await;
 
     let dg = container.get_disk_group(DG_ID).expect("disk-group exists");
@@ -461,7 +464,7 @@ async fn scan_integrity_detects_corrupt_snapshot() {
     let outcome = keepalive.tick().await;
     assert_eq!(outcome.groups_added, 1);
 
-    // R81: wait for the background Init→Up zone load before scanning.
+    // Wait for the background Init→Up zone load before scanning.
     wait_for_disks_ready(&container, DG_ID, 3, ZONE_COUNT).await;
 
     let dg = container.get_disk_group(DG_ID).expect("disk-group exists");

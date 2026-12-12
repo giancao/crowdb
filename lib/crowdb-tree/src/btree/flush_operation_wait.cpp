@@ -7,25 +7,6 @@ namespace crowdb::tree
 {
 Status FlushOperation::wait(FlushResult *out)
 {
-    FlushResult local;
-    auto       &report = out == nullptr ? local : *out;
-    auto        status = wait_report(false, &report);
-    if (!status.ok()) {
-        return status;
-    }
-    return report.handoff_status.ok() ? report.maintenance_status : report.handoff_status;
-}
-
-Status FlushOperation::wait_capture(FlushResult *out)
-{
-    return wait_report(true, out);
-}
-
-Status FlushOperation::wait_report(bool capture_only, FlushResult *out)
-{
-    if (out == nullptr) {
-        return Status::invalid_argument("flush host wait requires a report output");
-    }
     if (detail::FlushRuntime::on_worker_thread()) {
         return Status::unavailable("a runtime worker cannot wait for a flush");
     }
@@ -49,7 +30,7 @@ Status FlushOperation::wait_report(bool capture_only, FlushResult *out)
         result.done.signal();
     };
     auto state = state_;
-    while (!state->start(nullptr, &completion, callback, capture_only, false)) {
+    while (!state->start(nullptr, &completion, callback, false)) {
         auto observed = state->lifecycle.load(std::memory_order_acquire);
         while ((observed & State::kRunning) != 0) {
             state->lifecycle.wait(observed, std::memory_order_acquire);
@@ -57,7 +38,14 @@ Status FlushOperation::wait_report(bool capture_only, FlushResult *out)
         }
     }
     completion.done.wait();
-    *out = std::move(completion.report);
-    return completion.status;
+    auto status = std::move(completion.status);
+    if (status.ok()) {
+        status = completion.report.handoff_status.ok() ? completion.report.maintenance_status
+                                                       : completion.report.handoff_status;
+    }
+    if (out != nullptr) {
+        *out = std::move(completion.report);
+    }
+    return status;
 }
 } // namespace crowdb::tree

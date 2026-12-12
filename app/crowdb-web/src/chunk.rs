@@ -270,6 +270,7 @@ pub(crate) async fn detail(State(state): State<AppState>, Path(id): Path<String>
         ServiceRegistryClient::from_shared(kv.clone()),
         Arc::clone(&state.chunk_rpc_transport),
     )
+    .with_registry_refresh_interval(state.observation.route_refresh_interval_ms)
     .with_range_binding(RangeBindingClient::from_shared(kv));
     let result = client
         .query_chunk(QueryChunkRequest {

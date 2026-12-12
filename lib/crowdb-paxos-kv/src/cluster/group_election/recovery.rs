@@ -132,7 +132,13 @@ impl PxGroup {
         }
         match self.run_accept_phase(replica, &entry, self.quorum()).await {
             AcceptAttempt::Chosen => {
-                replica.learn_chosen(&entry, &[]).await;
+                // Publish the quorum proof now. The apply loop replays chosen
+                // entries in slot order, including gaps below this window.
+                if !replica.on_chosen_notice(slot, entry.number()) && slot > replica.contiguous_applied() {
+                    // Other voters formed the quorum without a matching local accept.
+                    replica.learner.stage_chosen(entry.clone());
+                    replica.wake_apply_loop();
+                }
                 self.fan_out_chosen_notice(&entry, self.group_id);
                 true
             }

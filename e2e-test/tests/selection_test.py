@@ -50,7 +50,7 @@ class SelectionTest(unittest.TestCase):
 
     def test_console_operations_combines_host_client_scopes(self):
         cases = json.loads(self.invoke("--list", "--scope", "console.operations"))
-        self.assertEqual(len(cases), 165)
+        self.assertEqual(len(cases), 166)
         self.assertEqual(sum(case["scope"] == "console.managed" for case in cases), 2)
         exact = json.loads(self.invoke("--list", "--scope", "console.operations", "--case", cases[0]["case"]))
         self.assertEqual(exact, [cases[0]])
@@ -94,7 +94,7 @@ class SelectionTest(unittest.TestCase):
             self.assertEqual(case_resources(case, 2), (1.5, count * 2048 + 512))
 
     def test_client_and_metadata_scopes_expose_their_named_flows(self):
-        for scope, count in (("kv.client", 6), ("kv.metadata", 15)):
+        for scope, count in (("kv.client", 6), ("kv.metadata", 13)):
             cases = json.loads(self.invoke("--list", "--scope", scope))
             self.assertEqual(len(cases), count)
             self.assertTrue(all(case["scope"] == scope for case in cases))
@@ -112,7 +112,7 @@ class SelectionTest(unittest.TestCase):
                               ["dataset.http"] * 6 + ["dataset.sdk"] * 2)
         self.assertTrue(all(case["nodes"] == 13 for case in dataset))
         console = json.loads(self.invoke("--list", "--layer", "console"))
-        self.assertEqual(len(console), 165)
+        self.assertEqual(len(console), 166)
         wal_nodes = {"the_isolated_leader_loses_its_lease_and_is_removed": 4, "remove_leader_from_five_node_group_elects_new_leader": 6,
                      "quorum_grows_and_shrinks_while_the_group_is_written": 6,
                      "group_zero_loses_and_gains_a_member": 5,
@@ -141,6 +141,10 @@ class SelectionTest(unittest.TestCase):
                 "console::cli_container::stopped_system_follower",
             ):
                 self.assertEqual(case["nodes"], 4)
+            elif case["scope"] == "console.bootstrap":
+                self.assertEqual(case["nodes"], 1)
+            elif case["scope"] == "console.hardware":
+                self.assertEqual(case["nodes"], 3 if case["case"].endswith("committed_rack_survives_a_lost_conditional_write_response") else 1)
             elif case["scope"] == "console.native.browser.six-node":
                 self.assertEqual(case["nodes"], 6)
             elif case["case"].endswith("independent_subsets"):

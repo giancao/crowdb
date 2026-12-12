@@ -34,7 +34,7 @@ use crowdb_access_iceberg::{
     commit::{CandidateAuxiliaryLimits, CandidateFileSource},
     file::{ContentFormat, FileContent, FileKind, FileRecord, FileRepository},
     record::StorageRecord,
-    table::{head_key, SelectedTable},
+    table::SelectedTable,
 };
 use provenance::TestPrior;
 use serde_json::{json, Value};
@@ -146,7 +146,7 @@ async fn accepted() -> TestPrior {
     fixture
         .namespace
         .put(
-            head_key(head.catalog, head.table),
+            crowdb_access_iceberg::table::storage_head_key(head.storage_location()),
             StorageRecord::TableHead(Box::new(head.clone())),
         )
         .await;

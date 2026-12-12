@@ -26,7 +26,7 @@ pub enum FileS3ErrorCode {
     InvalidPart,
     EntityTooLarge,
     InvalidRequest,
-    RestartMultipart,
+
     InternalError,
     NoSuchKey,
     InvalidRange,
@@ -44,7 +44,6 @@ impl FileS3ErrorCode {
             Self::NoSuchUpload | Self::NoSuchKey => StatusCode::NOT_FOUND,
             Self::InvalidPart
             | Self::InvalidRequest
-            | Self::RestartMultipart
             | Self::BadDigest
             | Self::EntityTooSmall
             | Self::EntityTooLarge => StatusCode::BAD_REQUEST,
@@ -63,9 +62,6 @@ impl FileS3ErrorCode {
             Self::InvalidPart => "One or more parts are invalid",
             Self::EntityTooLarge => "The request exceeds the allowed size",
             Self::InvalidRequest => "The request is invalid",
-            Self::RestartMultipart => {
-                "Legacy byte progress cannot be resumed; abort and create a new multipart upload"
-            }
             Self::InternalError => "The service could not complete the request",
             Self::NoSuchKey => "The specified key does not exist",
             Self::InvalidRange => "The requested range cannot be satisfied",
@@ -83,7 +79,7 @@ impl FileS3ErrorCode {
             Self::NoSuchUpload => "NoSuchUpload",
             Self::InvalidPart => "InvalidPart",
             Self::EntityTooLarge => "EntityTooLarge",
-            Self::InvalidRequest | Self::RestartMultipart => "InvalidRequest",
+            Self::InvalidRequest => "InvalidRequest",
             Self::InternalError => "InternalError",
             Self::NoSuchKey => "NoSuchKey",
             Self::InvalidRange => "InvalidRange",
@@ -202,11 +198,9 @@ impl MultipartResponses {
             || response_url.len() > 2048
             || !(response_url.starts_with("https://") || response_url.starts_with("http://"))
             || session.completion.as_ref().map_or(true, |completion| {
-                if let Some(candidate) = &completion.candidate {
-                    candidate.length != record.length || candidate.digest != record.digest
-                } else {
-                    completion.publication.is_none() || completion.progress.completed_bytes != record.length
-                }
+                completion.publication.is_none()
+                    || completion.progress.completed_bytes != record.length
+                    || record.content.etag().is_none()
             })
         {
             return Err(FileResponseError::Invalid);

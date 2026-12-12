@@ -75,38 +75,6 @@ pub struct PromiseResponse {
     pub decided: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Default)]
-pub struct AcceptRequest {
-    pub version: u32,
-    pub slot: u64,
-    pub round: u64,
-    pub leader_id: u64,
-    pub term: u64,
-    pub value: Option<AcceptedValue>,
-    pub request_id: u64,
-    pub request_create_ms: u64,
-    /// Legacy single dedup tag (fields 9/10). Kept populated with the first
-    /// coalesced tag (or 0) for backward-compat with older followers during a
-    /// rolling upgrade. New replicas prefer `dedup_tags` (field 13), which
-    /// carries one tag per coalesced client op.
-    pub client_id: u64,
-    pub seq: u64,
-    pub group_id: u64,
-    /// P5 M2: see PrepareRequest.membership_epoch.
-    pub membership_epoch: u64,
-    /// R36: one (client_id, seq) dedup tag per coalesced client op, all
-    /// mapping to this slot. Empty for repair/election entries and for
-    /// older leaders (fall back to legacy client_id/seq).
-    pub dedup_tags: Vec<DedupTag>,
-}
-
-/// R36: a single (client_id, seq) dedup mapping for a chosen slot.
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
-pub struct DedupTag {
-    pub client_id: u64,
-    pub seq: u64,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct AcceptedResponse {
     pub version: u32,
@@ -263,12 +231,7 @@ pub struct StepDownResponse {
     pub request_create_ms: u64,
 }
 
-// ── Learner stream ──────────────────────────────────────────────
-
-/// Per-peer bidi LearnerStream. Multiplexes Accept + Heartbeat + Chosen
-/// notifications on one stream per (group_id, peer_id) pair so heartbeats
-/// cannot reorder ahead of an Accept they logically follow. Prepare /
-/// RequestVote / PreVote / StepDown remain unary RPCs.
+/// Announces the chosen ballot for one slot to a follower.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct ChosenNotification {
     pub version: u32,
@@ -278,39 +241,10 @@ pub struct ChosenNotification {
     pub leader_id: u64,
     pub request_id: u64,
     pub request_create_ms: u64,
-    /// R65: ballot round of the chosen value. The full chosen ballot is
+    /// Ballot round of the chosen value. The full chosen ballot is
     /// (ballot_round, leader_id). The follower compares its accepted ballot
     /// against this to detect stale values before applying.
     pub ballot_round: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Default)]
-pub struct LearnerStreamRequest {
-    pub frame: Option<learner_stream_request::Frame>,
-}
-
-/// Nested oneof module matching prost's codegen pattern.
-pub mod learner_stream_request {
-    #[derive(Clone, PartialEq, Debug)]
-    pub enum Frame {
-        Accept(super::AcceptRequest),
-        Heartbeat(super::HeartbeatRequest),
-        Chosen(super::ChosenNotification),
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Default)]
-pub struct LearnerStreamResponse {
-    pub frame: Option<learner_stream_response::Frame>,
-}
-
-/// Nested oneof module matching prost's codegen pattern.
-pub mod learner_stream_response {
-    #[derive(Clone, PartialEq, Debug)]
-    pub enum Frame {
-        Accepted(super::AcceptedResponse),
-        Heartbeat(super::HeartbeatResponse),
-    }
 }
 
 // ── #20 New-member snapshot install ─────────────────────────────

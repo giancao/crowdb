@@ -156,7 +156,7 @@ async fn assert_cost(purge: bool) {
             !matches!(
                 IcebergKey::decode(key).unwrap(),
                 IcebergKey::Catalog {
-                    scope: CatalogScope::TableLifecycleOperation | CatalogScope::OperationPayload,
+                    scope: CatalogScope::OperationPayload,
                     ..
                 }
             ),

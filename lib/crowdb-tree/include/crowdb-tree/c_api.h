@@ -87,7 +87,7 @@ ct_status ct_scan_result_data(const ct_scan_result *result, const uint8_t **data
                               int32_t *truncated);
 void      ct_scan_result_free(ct_scan_result *result);
 
-// Result of a cadence-driven ct_compact_sparse_blocks pass (R129); mirrors
+// Result of a cadence-driven ct_compact_sparse_blocks pass; mirrors
 // crowdb::tree::MergeGcStats.
 using ct_merge_gc_stats = struct
 {
@@ -362,7 +362,7 @@ uint64_t  ct_last_applied_slot(const ct_tree *t);
 size_t    ct_frozen_table_count(const ct_tree *t);
 // gc_slot = min(snapshot_slot, safe_slot); see crowdb::tree::set_gc_watermark.
 void ct_set_gc_watermark(ct_tree *t, uint64_t snapshot_slot, uint64_t safe_slot);
-// Cadence-driven block compaction (R129). Selects sparse source blocks,
+// Cadence-driven block compaction. Selects sparse source blocks,
 // relocates their live extents through a snapshot, and deletes blocks
 // unreachable from any retained root. Non-block stores and disabled
 // configurations return an empty stats result with no snapshot write.
@@ -445,7 +445,7 @@ ct_status ct_apply_put(ct_tree *t, uint64_t slot, const uint8_t *key, size_t kle
 ct_status ct_apply_delete(ct_tree *t, uint64_t slot, const uint8_t *key, size_t klen);
 void      ct_force_advance_slot(ct_tree *t, uint64_t slot);
 
-// ── Zero-copy write path (R3) ──────────────────────────────────────
+// ── Zero-copy write path ──────────────────────────────────────
 //
 // Handle-based alloc-then-apply: the caller writes key and value bytes
 // directly into crowdb-tree-owned memory, then ct_apply_put_owned consumes
@@ -531,13 +531,7 @@ ct_status ct_put(ct_tree *t, const uint8_t *key, size_t klen, const uint8_t *val
 ct_status ct_del(ct_tree *t, const uint8_t *key, size_t klen);
 
 ct_status ct_flush(ct_tree *t);
-ct_status ct_begin_split_memtable_view(ct_tree *t, uint64_t *out_generation, uint64_t *out_journal_frontier);
-ct_status ct_install_split_memtable_overlay(ct_tree *destination, ct_tree *source, uint64_t journal_frontier);
 ct_status ct_clear_split_memtable_overlay(ct_tree *destination, ct_tree *source);
-ct_status ct_publish_split_memtable_view(ct_tree *source, uint64_t generation, uint64_t journal_frontier,
-                                         ct_tree *destination, const uint8_t *range_start, size_t range_start_len,
-                                         int has_range_start, const uint8_t *range_end, size_t range_end_len,
-                                         int has_range_end);
 // Accepted submissions complete once. A missing installed prefix is reported
 // as NotFound before submission so the caller can prepare its baseline first.
 ct_status ct_publish_installed_split_view_async(ct_tree *source, uint64_t generation, uint64_t journal_frontier,

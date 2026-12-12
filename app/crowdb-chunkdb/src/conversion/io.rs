@@ -76,6 +76,7 @@ impl ConversionDiskIo {
             service.clone(),
             hardware.clone(),
             DiskioClientConfig {
+                topology_refresh_interval_ms: self.config.route_refresh_interval_ms,
                 normal_connections_per_endpoint: self.config.normal_connections_per_endpoint,
                 priority_connections_per_endpoint: self.config.priority_connections_per_endpoint,
                 rpc_workers: self.config.rpc_workers,

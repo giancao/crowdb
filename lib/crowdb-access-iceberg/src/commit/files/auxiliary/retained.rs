@@ -19,11 +19,7 @@ impl<'document> Statistics<'document> {
     ) -> Result<Self, Error> {
         let mut entries = BTreeMap::new();
         if let Some(prior) = prior {
-            if !source
-                .fence
-                .prior()
-                .is_some_and(|source| source.selected().head == *prior.selected_head())
-            {
+            if source.prior.selected().head != *prior.selected_head() {
                 return Err(Error::Binding);
             }
             if let Some(values) = prior.fields().get("partition-statistics") {

@@ -4,12 +4,11 @@
 mod streaming;
 mod upload_faults;
 
-use crowdb_access_dataset::{
-    DatasetManifestResponse, DatasetPublishRequest, DatasetPublishResponse, DatasetScanRequest,
-    DatasetScanResponse, DatasetSnapshotRequest, FieldDefinition, FieldLocator, FieldRecord, ManifestRecord,
-    Ordering, ReadPlan, SampleRecord, SchemaRecord, Selection, SnapshotId,
+use base64::{engine::general_purpose::STANDARD, Engine};
+use crowdb_sdk_dataset::{
+    wire::BatchEvent, DatasetClient, FieldDefinition, FieldValue, Manifest, Publication, ReadPlan, Sample,
+    Selection,
 };
-use md5::{Digest, Md5};
 
 fn endpoint() -> String {
     format!("http://{}:7503", crate::common::management::addresses(13)[12])
@@ -22,118 +21,93 @@ fn client() -> reqwest::Client {
         .unwrap()
 }
 
-async fn post(client: &reqwest::Client, path: &str, body: Vec<u8>) -> Vec<u8> {
-    let response = client
-        .post(format!("{}{path}", endpoint()))
-        .bearer_auth("token")
-        .body(body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-    response.bytes().await.unwrap().to_vec()
-}
-
 #[tokio::test]
 #[ignore = "requires the owned release Dataset fixture"]
 async fn listener_authenticates_and_serves_create_open() {
     let client = client();
-    let denied = client
-        .get(format!("{}/v1/dataset/open", endpoint()))
-        .send()
-        .await
-        .unwrap();
+    let dataset = format!("{}/api/dataset/v1/namespaces/dataset-ns/datasets/e2e", endpoint());
+    let denied = client.get(&dataset).send().await.unwrap();
     assert_eq!(denied.status(), reqwest::StatusCode::UNAUTHORIZED);
-    post(&client, "/v1/dataset/create", Vec::new()).await;
-    let opened = client
-        .get(format!("{}/v1/dataset/open", endpoint()))
-        .bearer_auth("token")
-        .send()
-        .await
-        .unwrap();
+    let created = client.put(&dataset).bearer_auth("token").send().await.unwrap();
+    assert_eq!(created.status(), reqwest::StatusCode::OK);
+    let created: serde_json::Value = created.json().await.unwrap();
+    assert_eq!(created["name"], "e2e");
+    assert!(created["id"].as_str().is_some_and(|id| !id.is_empty()));
+    let opened = client.get(&dataset).bearer_auth("token").send().await.unwrap();
     assert_eq!(opened.status(), reqwest::StatusCode::OK);
-}
-
-fn manifest() -> ManifestRecord {
-    let value = b"payload".to_vec();
-    ManifestRecord {
-        version: 1,
-        snapshot: SnapshotId::random(),
-        schema: SchemaRecord {
-            version: 1,
-            fields: vec![FieldDefinition {
-                name: "value".into(),
-                required: true,
-            }],
-        },
-        samples: vec![SampleRecord {
-            sample_id: b"sample-1".to_vec(),
-            fields: vec![FieldRecord {
-                name: "value".into(),
-                value: FieldLocator::Inline {
-                    md5: Md5::digest(&value).into(),
-                    value,
-                },
-            }],
-        }],
-    }
+    assert_eq!(opened.json::<serde_json::Value>().await.unwrap(), created);
 }
 
 #[tokio::test]
 #[ignore = "requires the owned release Dataset fixture"]
 async fn publish_persist_restart_and_scan_round_trip() {
-    let client = client();
-    post(&client, "/v1/dataset/create", Vec::new()).await;
-    let mut manifest = manifest();
-    let publication = DatasetPublishRequest {
+    let client = DatasetClient::new(&endpoint(), "e2e", Some("token".into())).unwrap();
+    client.create().await.unwrap();
+    let sample_id = STANDARD.encode(b"sample-1");
+    let publication = Publication {
+        operation: uuid::Uuid::new_v4().simple().to_string(),
         parent: None,
-        manifest: bincode::serialize(&manifest).unwrap(),
-        operation: None,
+        manifest: Manifest {
+            schema: vec![FieldDefinition {
+                name: "value".into(),
+                required: true,
+            }],
+            samples: vec![Sample {
+                id: sample_id.clone(),
+                fields: [(
+                    "value".into(),
+                    FieldValue::Inline {
+                        data: STANDARD.encode(b"payload"),
+                    },
+                )]
+                .into(),
+            }],
+        },
     };
-    let published: DatasetPublishResponse = bincode::deserialize(
-        &post(
-            &client,
-            "/v1/dataset/publish",
-            bincode::serialize(&publication).unwrap(),
-        )
-        .await,
-    )
-    .unwrap();
-    manifest.snapshot = published.snapshot;
+    let published = client.publish(&publication).await.unwrap();
     crate::common::control::node("kill", 12).await;
     crate::common::control::node("kill", 11).await;
     crate::common::control::node("start", 11).await;
     crate::common::control::node("start", 12).await;
-    let persisted: DatasetManifestResponse = bincode::deserialize(
-        &post(
-            &client,
-            "/v1/dataset/manifest",
-            bincode::serialize(&DatasetSnapshotRequest {
-                snapshot: published.snapshot,
-            })
-            .unwrap(),
-        )
-        .await,
-    )
-    .unwrap();
-    assert_eq!(persisted.manifest, manifest);
-    let request = DatasetScanRequest {
-        plan: ReadPlan {
-            snapshot: published.snapshot,
-            selection: Selection::Prefix(b"sample".to_vec()),
-            ordering: Ordering::SampleId,
-            projection: vec!["value".into()],
+    let persisted = client.manifest(&published.id).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(persisted).unwrap(),
+        serde_json::to_value(&publication.manifest).unwrap()
+    );
+    let binding = client
+        .bind_read(&ReadPlan {
+            snapshot: published.id.clone(),
+            selection: Selection::Prefix {
+                value: STANDARD.encode(b"sample"),
+            },
+            fields: vec!["value".into()],
             batch_size: 1,
-        },
-        shuffle: None,
-        cursor: None,
+            partition: crowdb_sdk_dataset::WorkerPartition::default(),
+            shuffle: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(binding.snapshot, published.id);
+    let mut batch = client.next_batch(&binding.cursor).await.unwrap();
+    let Some(BatchEvent::Header(header)) = batch.next_event().await.unwrap() else {
+        panic!("expected Dataset batch header");
     };
-    let scanned: DatasetScanResponse =
-        bincode::deserialize(&post(&client, "/v1/dataset/scan", bincode::serialize(&request).unwrap()).await)
-            .unwrap();
-    assert!(scanned.end);
-    assert_eq!(scanned.samples.len(), 1);
-    assert_eq!(scanned.snapshot, published.snapshot);
-    assert_eq!(scanned.samples[0].sample_id, b"sample-1");
-    assert_eq!(scanned.samples[0].values["value"], b"payload");
+    assert_eq!(header.snapshot, published.id);
+    assert_eq!(header.sample_ids, [sample_id]);
+    assert_eq!(header.fields.len(), 1);
+    assert_eq!(header.fields[0].field, "value");
+    assert_eq!(header.fields[0].length, 7);
+    assert!(header.end);
+    assert!(header.next.is_none());
+    let mut payload = Vec::new();
+    loop {
+        match batch.next_event().await.unwrap() {
+            Some(BatchEvent::Data(bytes)) => payload.extend_from_slice(&bytes),
+            Some(BatchEvent::FieldEnd) => break,
+            other => panic!("unexpected Dataset field event {other:?}"),
+        }
+    }
+    assert_eq!(payload, b"payload");
+    assert!(matches!(batch.next_event().await.unwrap(), Some(BatchEvent::End)));
+    assert!(batch.next_event().await.unwrap().is_none());
 }

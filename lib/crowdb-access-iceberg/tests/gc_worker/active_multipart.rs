@@ -1,3 +1,4 @@
+use crate::stream;
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
@@ -5,7 +6,7 @@ use std::sync::{atomic::Ordering, Arc};
 
 use crowdb_access_iceberg::{
     catalog::CatalogStore,
-    file::{FileBlockStore, FileIdentity, FileTreeWriter, MultipartPart, MultipartPhase},
+    file::{FileBlockStore, FileIdentity, MultipartPart, MultipartPhase},
     gc::{CandidatePhase, GcCandidate, GcLimits, GcPhase, GcRepository, GcTask, GcWorker},
     key::{FileId, IcebergKey},
     operation::mutation_identity,
@@ -23,22 +24,19 @@ async fn active_multipart_cleanup_reclaims_expired_part_without_touching_publish
     session.owner.table = fixture.table;
     session.location = fixture.table.file("multipart/object.parquet").unwrap();
     session.phase = MultipartPhase::Aborted;
-    session.part_count = 1;
-    session.staged_bytes = 20;
+
     let owner = FileIdentity {
         table: fixture.table,
         file: FileId::random(),
     };
-    let mut writer = FileTreeWriter::new(blocks.clone(), owner, 128).unwrap();
-    writer.push(&[7; 20]).await.unwrap();
+    let descriptor = stream::stored(blocks.as_ref(), owner, &[7; 20]).await;
     let part = MultipartPart {
         upload: session.upload,
         number: 1,
         revision: 1,
         modified_ms: 100,
         owner,
-        tree: Some(writer.finish().await.unwrap()),
-        stream: None,
+        stream: descriptor,
     };
     let session_key = session.key().encode().unwrap();
     let part_key = part.key().encode().unwrap();
@@ -89,7 +87,7 @@ async fn active_multipart_cleanup_reclaims_expired_part_without_touching_publish
     task = finish_at(&repository, blocks.clone(), limits, task, next_period_ms).await;
     assert_eq!(task.phase, GcPhase::Complete, "{task:?}");
     assert_eq!(task.deleted, 1);
-    assert_eq!(task.reclaimed_bytes, part.tree.as_ref().unwrap().length);
+    assert_eq!(task.reclaimed_bytes, part.length());
     assert_eq!(task.sweep_round, previous.sweep_round + 1);
     let completed = load_candidate(fixture.store.as_ref(), &candidate_key).await;
     assert_eq!(completed.phase, CandidatePhase::Complete);

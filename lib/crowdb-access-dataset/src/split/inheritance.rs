@@ -1,30 +1,15 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-use super::{
-    DraftSplit, MembershipOrigin, SplitDraftRecord, SplitLifecycleError, SplitName, SplitRevisionRecord,
-};
+use super::{DraftSplit, MembershipOrigin, SplitLifecycleError, SplitName, SplitRevisionRecord};
 use crate::{
     inspection::work::InspectionWork, DatasetAuthority, DatasetIdentity, MetadataScanBudget,
     ReadCancellation, SnapshotId,
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    time::Duration,
-};
+use std::{collections::BTreeMap, time::Duration};
 
 mod membership;
 
-pub(super) fn source_owners(record: &SplitDraftRecord) -> BTreeSet<SnapshotId> {
-    record
-        .splits
-        .iter()
-        .filter_map(|split| match &split.origin {
-            MembershipOrigin::Inherited(source) => Some(source.snapshot),
-            MembershipOrigin::Evaluated => None,
-        })
-        .collect()
-}
 impl DatasetAuthority {
     pub(super) async fn validate_split_definitions(
         &self,

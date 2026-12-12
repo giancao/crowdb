@@ -25,6 +25,7 @@ pub struct TestSaturationStore {
     exchanges: AtomicUsize,
     bounded: AtomicUsize,
     pub budget: AtomicUsize,
+    pub replace_on_bounded_read: arc_swap::ArcSwapOption<Vec<u8>>,
 }
 
 impl TestSaturationStore {
@@ -57,6 +58,15 @@ impl DatasetStore for TestSaturationStore {
     ) -> Result<Option<StoredValue>, StoreError> {
         self.bounded.fetch_add(1, Ordering::Relaxed);
         self.budget.store(budget.bytes, Ordering::Relaxed);
+        if let Some(bytes) = self.replace_on_bounded_read.swap(None) {
+            let current = self.inner.get(key).await?.unwrap();
+            assert!(matches!(
+                self.inner
+                    .compare_exchange(key, Some(&current.bytes), &bytes)
+                    .await?,
+                CasOutcome::Applied(_)
+            ));
+        }
         self.inner.get_bounded(key, budget, cancel).await
     }
 
@@ -158,6 +168,7 @@ impl TestSaturation {
             exchanges: AtomicUsize::new(0),
             bounded: AtomicUsize::new(0),
             budget: AtomicUsize::new(0),
+            replace_on_bounded_read: arc_swap::ArcSwapOption::empty(),
         });
         Self {
             uploads: DatasetUploads::new(store.clone(), store.payloads.clone()),
@@ -214,9 +225,12 @@ pub fn historical(index: u16) -> OperationId {
 }
 
 pub fn canonical(value: Value) -> Vec<u8> {
-    serde_json::to_vec(&serde_json::from_value::<UploadRecord>(value).unwrap()).unwrap()
+    serde_json::from_value::<UploadRecord>(value)
+        .unwrap()
+        .encode_stored_for_tests()
+        .unwrap()
 }
 
-fn public(bytes: &[u8]) -> Value {
+pub fn public(bytes: &[u8]) -> Value {
     serde_json::to_value(UploadRecord::decode_stored_for_tests(bytes).unwrap()).unwrap()
 }

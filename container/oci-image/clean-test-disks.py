@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026-present Gian <crow.db@outlook.com>
 # Licensed under the Apache License, Version 2.0.
-"""Clean CrowDB temporary files or file disks from completed Docker bridge E2E runs."""
+"""Clean CrowDB build caches, temporary files, or disks from completed E2E runs."""
 
 import argparse
 import json
@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 
+import clean_build_cache
 import clean_tmp
 from docker_local_state import Docker
 from host_data_cleanup import mount_paths
@@ -97,10 +98,26 @@ def clean(disks):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dry-run', action='store_true', help='list cleanup candidates without deleting files')
-    parser.add_argument('--tmp-only', action='store_true', help='clean CrowDB paths in host temporary directories')
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument('--tmp-only', action='store_true', help='clean CrowDB paths in host temporary directories')
+    scope.add_argument('--build-cache', action='store_true', help='clean expired CrowDB build cache entries')
+    scope.add_argument('--report-build-cache', action='store_true', help='report cache and Codex worktree usage')
+    parser.add_argument('--max-age-days', type=int, help='retain build outputs modified within this many days (default: 30)')
     parser.add_argument('directories', nargs='*', type=Path,
                         help='E2E run or artifacts directories (default: CrowDB temporary runs)')
     args = parser.parse_args(argv)
+    if args.max_age_days is not None and (not args.build_cache or args.max_age_days < 1):
+        parser.error('--max-age-days requires --build-cache and a positive number of days')
+    if args.build_cache or args.report_build_cache:
+        if args.directories:
+            parser.error('build cache commands use the home cache directory')
+        cache, worktrees = clean_build_cache.roots()
+        clean_build_cache.report(cache, worktrees)
+        if args.build_cache and cache.is_dir():
+            sources = docker_bind_sources(Docker()) if shutil.which('docker') else set()
+            clean_build_cache.prune(cache, days=args.max_age_days or 30, mounts=mount_paths(),
+                                    bind_sources=sources, dry_run=args.dry_run)
+        return
     roots = (Path(tempfile.gettempdir()), Path('/tmp'))
     if args.tmp_only:
         if args.directories:

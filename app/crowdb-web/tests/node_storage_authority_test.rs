@@ -37,33 +37,26 @@ async fn bound_storage_reads_observe_monitor_publication_without_console_cache_r
     )));
     kv.seed_leader(0, 0, cluster.group0_leader_endpoint.clone());
     let hw = HardwareClient::from_shared(kv.clone());
-    hw.add_rack(
-        1,
-        &RackValue {
-            node_ids: vec![2],
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    hw.add_node(
-        1,
-        2,
-        &NodeValue {
-            disk_group_ids: vec![7],
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
+    prepare_disk_groups(&hw).await;
     let first = DiskId { high: 1, low: 1 };
     let second = DiskId { high: 1, low: 2 };
-    let mut group = DiskGroupValue {
-        disk_ids: vec![first],
+    let key = |disk_id| crowdb_protocol::key::DiskKey {
+        rack_id: 1,
+        node_id: 2,
+        disk_group_id: 7,
+        disk_id,
+    };
+    let geometry = DiskValue {
+        status: crowdb_protocol::common::HwStatus::Up as i32,
+        capacity_units: 64,
+        zone_size_units: 64,
+        zone_count: 1,
+        unit_size_bytes: 4096,
         ..Default::default()
     };
-    hw.add_disk_group(1, 2, 7, &group).await.unwrap();
-    hw.add_disk(1, 2, 7, &first, &DiskValue::default()).await.unwrap();
+    crowdb_paxos_kv_client::test_storage::admit_metadata_disk(&hw, &key(first), geometry.clone())
+        .await
+        .unwrap();
     let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("node-storage-authority");
     std::fs::write(
         root.path().join("node-binding.json"),
@@ -94,11 +87,9 @@ async fn bound_storage_reads_observe_monitor_publication_without_console_cache_r
             .len(),
         1
     );
-    hw.add_disk(1, 2, 7, &second, &DiskValue::default())
+    crowdb_paxos_kv_client::test_storage::admit_metadata_disk(&hw, &key(second), geometry)
         .await
         .unwrap();
-    group.disk_ids.push(second);
-    hw.add_disk_group(1, 2, 7, &group).await.unwrap();
     assert!(
         state.config.read().unwrap().disks.is_empty(),
         "the console has no refreshed local projection"
@@ -125,7 +116,16 @@ async fn bound_storage_reads_observe_monitor_publication_without_console_cache_r
     );
 }
 
-async fn verify_retained_backing(app: &axum::Router, hw: &HardwareClient) {
+async fn prepare_disk_groups(hw: &HardwareClient) {
+    hw.add_rack(
+        1,
+        &RackValue {
+            node_ids: vec![2],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     hw.add_node(
         1,
         2,
@@ -136,14 +136,29 @@ async fn verify_retained_backing(app: &axum::Router, hw: &HardwareClient) {
     )
     .await
     .unwrap();
+    hw.add_disk_group(1, 2, 7, &DiskGroupValue::default())
+        .await
+        .unwrap();
     hw.add_disk_group(1, 2, 8, &DiskGroupValue::default())
         .await
         .unwrap();
+}
+
+async fn verify_retained_backing(app: &axum::Router, hw: &HardwareClient) {
     let backing_path = "/api/nodes/2/disk-groups/8/disks/ffffffffffffffff-ffffffffffffffff/backing";
-    assert!(read(app, backing_path).await.is_null());
+    let response = app
+        .clone()
+        .oneshot(Request::builder().uri(backing_path).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
     let record = crowdb_protocol::disk_storage::DiskStorageRecord {
-        version: 1,
-        physical_backing: None,
+        version: 2,
+        physical_backing: crowdb_protocol::disk_storage::PhysicalBacking {
+            physical_host_id: "fixture-node-2".into(),
+            resource_identity: "file:1:9007199254740993".into(),
+            capacity_bytes: 4096 * 4096,
+        },
         operation_id: "backing-observation".into(),
         rack_id: 1,
         node_id: 2,

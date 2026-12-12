@@ -1,10 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use crowdb_access_iceberg::{
-    catalog::{
-        CatalogContext, CatalogRepository, CatalogStorageLayout, ClearBounds, ManagementPrivilege,
-        StoredValue,
-    },
+    catalog::{CatalogContext, CatalogRepository, ClearBounds, ManagementPrivilege, StoredValue},
     file::{ContentFormat, FileContent, FileKind, FileRecord, FileRepository, TableLocation},
     key::{FileId, IcebergKey, NamespaceId, OperationId, StorageKey, TableId},
     namespace::{
@@ -171,15 +168,8 @@ impl TestTableHttp {
     }
 
     pub async fn install_with_location(&self, name: &str, trailing_slash: bool) -> (TableHead, Vec<u8>) {
-        let authority = CatalogRepository::new(self.store.clone(), ClearBounds::default())
-            .unwrap()
-            .status()
-            .await
-            .unwrap()
-            .1;
         let location = TableLocation {
-            storage_namespace: (authority.storage_layout == CatalogStorageLayout::Native)
-                .then_some(self.namespace),
+            storage_namespace: self.namespace,
             catalog: self.context.catalog,
             table: TableId::random(),
         };
@@ -254,7 +244,7 @@ impl TestTableHttp {
     }
 
     pub fn put(&self, key: &IcebergKey, record: &StorageRecord) {
-        self.put_storage(&StorageKey::Legacy(key.clone()), record);
+        self.put_storage(&StorageKey::CatalogOrSystem(key.clone()), record);
     }
 
     pub fn put_storage(&self, key: &StorageKey, record: &StorageRecord) {

@@ -45,10 +45,7 @@ pub(crate) fn verify(
     mut progress: impl FnMut(u64) -> io::Result<()>,
 ) -> io::Result<VerifiedMedium> {
     observe(root, supplied, record)?;
-    let backing = record
-        .physical_backing
-        .as_ref()
-        .ok_or_else(|| io::Error::other("physical lineage missing"))?;
+    let backing = &record.physical_backing;
     let flags = rustix::fs::OFlags::NOFOLLOW
         | if record.backend == DiskBackend::BlockDevice {
             rustix::fs::OFlags::EXCL
@@ -91,10 +88,7 @@ pub(crate) fn verify(
 
 pub(crate) fn observe(root: &Path, supplied: &[DiskInput], record: &DiskStorageRecord) -> io::Result<()> {
     record.validate().map_err(io::Error::other)?;
-    let backing = record
-        .physical_backing
-        .as_ref()
-        .ok_or_else(|| io::Error::other("blank verification requires verified physical lineage"))?;
+    let backing = &record.physical_backing;
     if record.removed || record.geometry.status != crowdb_protocol::common::HwStatus::Init as i32 {
         return Err(io::Error::other("blank verification requires fresh Init intent"));
     }

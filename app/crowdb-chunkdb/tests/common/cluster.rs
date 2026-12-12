@@ -196,7 +196,7 @@ pub async fn seed_hardware_layout_from_disk_group(
                 dg_id,
                 &DiskGroupValue {
                     status: HwStatus::Up as i32,
-                    disk_ids: disk_ids.clone(),
+                    disk_ids: Vec::new(),
                     name: String::new(),
                 },
             )
@@ -204,23 +204,25 @@ pub async fn seed_hardware_layout_from_disk_group(
             .expect("add disk-group");
 
             for did in &disk_ids {
-                hw.add_disk(
-                    *rack_id,
-                    *node_id,
-                    dg_id,
-                    did,
-                    &DiskValue {
-                        disk_type: DiskType::BlockSsd as i32,
-                        capacity_units,
-                        zone_size_units: ZONE_SIZE_UNITS,
-                        unit_size_bytes: UNIT_SIZE_BYTES,
-                        zone_count,
-                        status: HwStatus::Up as i32,
-                        device_path: String::new(),
-                    },
-                )
-                .await
-                .expect("add disk");
+                // DiskDB exercises allocation metadata here without opening media.
+                let key = crowdb_protocol::key::DiskKey {
+                    rack_id: *rack_id,
+                    node_id: *node_id,
+                    disk_group_id: dg_id,
+                    disk_id: *did,
+                };
+                let geometry = DiskValue {
+                    disk_type: DiskType::BlockSsd as i32,
+                    capacity_units,
+                    zone_size_units: ZONE_SIZE_UNITS,
+                    unit_size_bytes: UNIT_SIZE_BYTES,
+                    zone_count,
+                    status: HwStatus::Up as i32,
+                    device_path: String::new(),
+                };
+                crowdb_paxos_kv_client::test_storage::admit_metadata_disk(hw, &key, geometry)
+                    .await
+                    .expect("admit fixture disk");
             }
 
             hw.set_owner(*rack_id, *node_id, dg_id, INSTANCE_ID, lease_ms)

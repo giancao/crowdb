@@ -1,32 +1,15 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! Complete immutable composition resources and legacy draft inspection/retirement.
+//! Immutable composition preparation from caller-owned input.
 
-mod resource;
-pub use resource::{CompositionRequest, CompositionResult};
-mod reclamation;
-pub use reclamation::{CompositionReclaimCursor, CompositionReclaimSweep};
-
-mod record;
-pub use record::{CompositionRecord, CompositionSource, DraftProgress};
-
-mod candidates;
-mod cleanup;
-mod identity;
-pub use candidates::CompositionCandidateCleanup;
-pub use cleanup::CompositionScratchCleanup;
-mod edit;
-mod edit_cleanup;
-pub use edit_cleanup::CompositionEditCleanup;
-mod evaluation;
-pub use evaluation::CompositionPreview;
 mod input;
-mod key;
+mod record;
+mod resource;
 mod state;
-mod uploads;
-pub use input::{CompositionDraft, CompositionPreparation, SampleChange};
-pub use uploads::{CompositionUploadCleanup, CompositionUploadStatus};
+pub use input::SampleChange;
+pub use record::CompositionSource;
+pub use resource::{CompositionRequest, CompositionResult};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CompositionError {

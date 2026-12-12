@@ -8,6 +8,7 @@ import subprocess
 import urllib.error
 import urllib.request
 
+from access_startup import node_config
 from allocation import node_data, start_node
 from chunk_kv_fixture import ChunkKvCluster
 from fixture import HTTP, wait
@@ -19,18 +20,12 @@ class AccessDatasetCluster(ChunkKvCluster):
         index = 12
         address = str(ipaddress.ip_address(self.addresses[0]) + index)
         # The persistent fixture has six racks. Exercise real 4+2 writes and rotation.
-        config = self.artifacts / "dataset-access.toml"
-        config.write_text("[small_write]\nec_data = 4\nec_code = 2\n[dataset]\nmax_chunk_size = 16777216\n")
-        observed = start_node(self, index, node_data(self, index),
-            ("server", "access", "dataset", "serve", "--config", "/opt/crowdb/etc/dataset-access.toml"), address,
-            mounts=(f"type=bind,source={config},target=/opt/crowdb/etc/dataset-access.toml,readonly",),
-            environment=(
-                "CROWDB_MANAGEMENT_SEEDS=" + ",".join(self.origins[:3]),
-                f"CROWDB_DATASET_LISTEN={address}:7503",
-                "CROWDB_DATASET_READ_TOKEN=token",
-                "CROWDB_DATASET_NAME=e2e",
-                "CROWDB_ACCESS_LOG_DIR=/opt/crowdb/data/log/access",
-            ))
+        data = node_data(self, index)
+        config = node_config(self, data, {"small_write": {"ec_data": 4, "ec_code": 2},
+                                         "dataset": {"listen": f"{address}:7503", "max_chunk_size": 16777216}},
+                             {"CROWDB_DATASET_READ_TOKEN": "token"})
+        observed = start_node(self, index, data, ("server", "access", "dataset", "serve", "--config", config),
+                              address, environment=("CROWDB_DATASET_NAME=e2e",))
         if observed != address:
             raise AssertionError("Dataset inspected address differs from its listener")
         self.addresses.append(observed)
@@ -41,7 +36,7 @@ class AccessDatasetCluster(ChunkKvCluster):
         def probe():
             try:
                 HTTP.open(urllib.request.Request(
-                    f"http://{self.addresses[12]}:7503/v1/dataset/open"), timeout=2)
+                    f"http://{self.addresses[12]}:7503/api/dataset/v2/capabilities"), timeout=2)
             except urllib.error.HTTPError as error:
                 return error.code == 401
             return False

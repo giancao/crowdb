@@ -9,6 +9,8 @@ import subprocess
 import time
 from pathlib import Path
 
+from access_startup import node_config, write_credentials
+from allocation import toml_text
 from allocation import node_data, start_node
 from chunk_kv_fixture import ChunkKvCluster
 from fixture import HTTP, wait
@@ -26,17 +28,13 @@ class AccessS3Cluster(ChunkKvCluster):
             credentials.unlink(missing_ok=True)
         for index in (12, 13):
             address = str(ipaddress.ip_address(self.addresses[0]) + index)
-            environment = (
-                f"CROWDB_S3_LISTEN={address}:7500",
-                "CROWDB_ACCESS_HEALTH_LISTEN=0.0.0.0:7501",
-                "CROWDB_ACCESS_LOG_DIR=/opt/crowdb/data/log/access",
-                "CROWDB_MANAGEMENT_SEEDS=" + ",".join(self.origins[:3]),
-                "CROWDB_S3_TENANT=boto3-e2e", "CROWDB_S3_MASTER_KEY=" + "11" * 32,
-                "CROWDB_S3_REGION=us-east-1", "CROWDB_S3_EC_DATA=2", "CROWDB_S3_EC_CODE=1",
-                "CROWDB_S3_NATIVE_BUDGET_BYTES=1048576", "CROWDB_S3_MAX_CHUNK_SIZE=4194304",
-            )
-            observed = start_node(self, index, node_data(self, index),
-                                  ("server", "access", "s3"), address, environment=environment)
+            data = node_data(self, index)
+            config = node_config(self, data, {
+                "s3": {"listen": f"{address}:7500", "tenant": "boto3-e2e", "region": "us-east-1", "ec_data": 2,
+                       "ec_code": 1, "native_budget_bytes": 1048576, "max_chunk_size": 4194304},
+                "health": {"listen": "0.0.0.0:7501"},
+            }, {"CROWDB_S3_MASTER_KEY": "11" * 32})
+            observed = start_node(self, index, data, ("server", "access", "s3", "--config", config), address)
             if observed != address:
                 raise AssertionError("Access inspected address differs from advertised endpoint")
             self.addresses.append(observed)
@@ -65,7 +63,6 @@ class AccessS3Cluster(ChunkKvCluster):
         bypass = ",".join(filter(None, [env.get("NO_PROXY", ""), env.get("no_proxy", ""), *self.addresses]))
         env.update(NO_PROXY=bypass, no_proxy=bypass)
         env["CROWDB_MANAGEMENT_SEEDS"] = ",".join(self.origins[:3])
-        env["CROWDB_S3_MASTER_KEY"] = "11" * 32
         env["LD_LIBRARY_PATH"] = str(self.artifacts / "release-cli-lib") + ":" + env.get("LD_LIBRARY_PATH", "")
         return env
 
@@ -121,7 +118,11 @@ class AccessS3Cluster(ChunkKvCluster):
             binary = self.artifacts / "release-access-cli"
             self.command("cp", self.servers[12] + ":/opt/crowdb/bin/crowdb-access-server", str(binary))
             self.command("cp", self.servers[12] + ":/opt/crowdb/lib", str(self.artifacts / "release-cli-lib"))
-            arguments = [str(binary)]
+            secrets = self.artifacts / "admin.credentials"
+            write_credentials(secrets, {"CROWDB_S3_MASTER_KEY": "11" * 32})
+            config = self.artifacts / "admin.toml"
+            config.write_text(toml_text({"common": {"credentials_file": str(secrets), "management_seeds": self.origins[:3]}}))
+            arguments = [str(binary), str(config)]
         if name == "benchmark":
             info = json.loads(self.command("inspect", self.servers[12]))[0]
             arguments = ["--endpoint", f"http://{self.addresses[12]}:7500", "--server-pid",

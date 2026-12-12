@@ -12,38 +12,13 @@ use crowdb_protocol::{
 };
 use storage::{key, record, TestStorage};
 
-async fn registry(test: &TestStorage, hosts: &[(u64, u64, &str)], confirmed: bool) {
-    let nodes: Vec<_> = hosts
-        .iter()
-        .map(|(node, rack, host)| {
-            serde_json::json!({
-                "node_id":node,"rack_id":rack,"physical_host_id":host,"confirmed":confirmed,"cancelled":false,
-                "discovery_id":format!("00000000-0000-4000-8000-{node:012x}"),
-                "operation_id":format!("10000000-0000-4000-8000-{node:012x}"),
-                "host":"127.0.0.1","ssh_port":22,"ssh_user":"fixture",
-            })
-        })
-        .collect();
-    test.hardware
-        .kv()
-        .put(
-            0,
-            0,
-            b"/deployment/nodes",
-            &serde_json::to_vec(&serde_json::json!({"cluster_id":"owned-cluster","nodes":nodes})).unwrap(),
-            None,
-        )
-        .await
-        .unwrap();
-}
-
 fn physical(mut record: DiskStorageRecord, host: &str, resource: &str) -> DiskStorageRecord {
     record.version = 2;
-    record.physical_backing = Some(PhysicalBacking {
+    record.physical_backing = PhysicalBacking {
         physical_host_id: host.into(),
         resource_identity: resource.into(),
-        capacity_bytes: record.physical_capacity_bytes().unwrap(),
-    });
+        capacity_bytes: record.physical_backing.capacity_bytes,
+    };
     record
 }
 
@@ -85,7 +60,7 @@ async fn file_and_raw_aliases_on_one_host_cannot_cross_independent_rack_fences()
     let mut other = physical(peer(&test).await, "host-a", "file:10:20");
     other.backend = DiskBackend::BlockDevice;
     other.backing_identity = "device:47".into();
-    registry(&test, &[(2, 1, "host-a"), (5, 4, "host-a")], true).await;
+    test.set_hosts(&[(2, 1, "host-a"), (5, 4, "host-a")], true).await;
     let (first, second) = tokio::join!(
         test.hardware.admit_disk_storage(&original),
         test.hardware.admit_disk_storage(&other)
@@ -122,7 +97,7 @@ async fn equal_local_device_numbers_on_distinct_physical_hosts_are_independent()
     let mut other = physical(peer(&test).await, "host-b", "device:47");
     other.backend = DiskBackend::BlockDevice;
     other.backing_identity = "device:47".into();
-    registry(&test, &[(2, 1, "host-a"), (5, 4, "host-b")], true).await;
+    test.set_hosts(&[(2, 1, "host-a"), (5, 4, "host-b")], true).await;
     let (first, second) = tokio::join!(
         test.hardware.admit_disk_storage(&original),
         test.hardware.admit_disk_storage(&other)
@@ -141,7 +116,7 @@ async fn equal_local_device_numbers_on_distinct_physical_hosts_are_independent()
 #[tokio::test]
 async fn interrupted_resource_reservation_never_fabricates_membership_or_releases_its_identity() {
     let test = TestStorage::start().await;
-    registry(&test, &[(2, 1, "host-a")], true).await;
+    test.set_hosts(&[(2, 1, "host-a")], true).await;
     let original = physical(record(5), "host-a", "file:10:20");
     test.hardware.reserve_disk_resource(&original).await.unwrap();
     assert!(test
@@ -213,29 +188,46 @@ async fn interrupted_resource_reservation_never_fabricates_membership_or_release
 }
 
 #[tokio::test]
-async fn legacy_file_receipts_prevent_cross_node_alias_admission() {
+async fn unsupported_receipt_cannot_claim_disk_or_resource() {
     let test = TestStorage::start().await;
-    test.hardware.admit_disk_storage(&record(5)).await.unwrap();
-    let other = physical(peer(&test).await, "host-a", "file:10:20");
-    registry(&test, &[(2, 1, "host-a"), (5, 4, "host-a")], true).await;
-    let error = test.hardware.admit_disk_storage(&other).await.unwrap_err();
-    assert!(error.to_string().contains("legacy retained storage"), "{error}");
-    assert!(test
-        .hardware
-        .get_disk_with_revision(&key(&other))
-        .await
-        .unwrap()
-        .is_none());
+    let mut unsupported = record(5);
+    unsupported.version = 1;
+    assert!(test.hardware.admit_disk_storage(&unsupported).await.is_err());
+    for prefix in [
+        "/hw/disk-resource/",
+        "/hw/disk-id/",
+        "/hw/disk/",
+        "/hw/disk-storage/",
+    ] {
+        let page = test
+            .hardware
+            .kv()
+            .scan(
+                0,
+                0,
+                prefix.as_bytes(),
+                b"",
+                b"",
+                1,
+                ReadMode::Linearizable,
+                None,
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(page.items.is_empty(), "{prefix}");
+    }
 }
 
 #[tokio::test]
 async fn unconfirmed_or_changed_physical_host_authority_cannot_reserve_a_resource() {
-    let test = TestStorage::start().await;
+    let test = TestStorage::start_without_registry().await;
     let original = physical(record(5), "host-a", "file:10:20");
     assert!(test.hardware.reserve_disk_resource(&original).await.is_err());
-    registry(&test, &[(2, 1, "host-b")], true).await;
+    test.set_hosts(&[(2, 1, "host-b")], true).await;
     assert!(test.hardware.reserve_disk_resource(&original).await.is_err());
-    registry(&test, &[(2, 1, "host-a")], false).await;
+    test.set_hosts(&[(2, 1, "host-a")], false).await;
     assert!(test.hardware.reserve_disk_resource(&original).await.is_err());
     let rows = test
         .hardware
@@ -258,54 +250,9 @@ async fn unconfirmed_or_changed_physical_host_authority_cannot_reserve_a_resourc
 }
 
 #[tokio::test]
-async fn unknown_legacy_raw_lineage_requires_migration_without_new_membership() {
-    let test = TestStorage::start().await;
-    let mut legacy = record(5);
-    legacy.backend = DiskBackend::BlockDevice;
-    legacy.backing_identity = "device:47".into();
-    test.hardware.admit_disk_storage(&legacy).await.unwrap();
-    let other = physical(peer(&test).await, "host-a", "file:11:21");
-    registry(&test, &[(2, 1, "host-a"), (5, 4, "host-a")], true).await;
-    let error = test.hardware.admit_disk_storage(&other).await.unwrap_err();
-    assert!(
-        error.to_string().contains("legacy raw backing lineage"),
-        "{error}"
-    );
-    assert!(test
-        .hardware
-        .get_disk_with_revision(&key(&other))
-        .await
-        .unwrap()
-        .is_none());
-}
-
-#[tokio::test]
-async fn legacy_physical_membership_without_receipt_cannot_be_guessed_safe() {
-    let test = TestStorage::start().await;
-    let legacy = record(5);
-    test.hardware
-        .add_disk(1, 2, 3, &legacy.disk_id, &legacy.geometry)
-        .await
-        .unwrap();
-    let other = physical(peer(&test).await, "host-a", "file:11:21");
-    registry(&test, &[(2, 1, "host-a"), (5, 4, "host-a")], true).await;
-    let error = test.hardware.admit_disk_storage(&other).await.unwrap_err();
-    assert!(
-        error.to_string().contains("no verified backing receipt"),
-        "{error}"
-    );
-    assert!(test
-        .hardware
-        .get_disk_with_revision(&key(&other))
-        .await
-        .unwrap()
-        .is_none());
-}
-
-#[tokio::test]
 async fn changed_host_authority_blocks_activation_without_changing_init_membership() {
     let test = TestStorage::start().await;
-    registry(&test, &[(2, 1, "host-a")], true).await;
+    test.set_hosts(&[(2, 1, "host-a")], true).await;
     let original = physical(record(5), "host-a", "file:10:20");
     test.hardware.admit_disk_storage(&original).await.unwrap();
     let before = test
@@ -313,7 +260,7 @@ async fn changed_host_authority_blocks_activation_without_changing_init_membersh
         .get_disk_with_revision(&key(&original))
         .await
         .unwrap();
-    registry(&test, &[(2, 1, "host-b")], true).await;
+    test.set_hosts(&[(2, 1, "host-b")], true).await;
     assert!(test.hardware.activate_disk_storage(&original).await.is_err());
     assert_eq!(
         test.hardware

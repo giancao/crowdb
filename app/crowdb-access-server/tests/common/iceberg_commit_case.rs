@@ -4,32 +4,13 @@ use sha2::{Digest, Sha256};
 
 fn identity() -> String {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    static BUCKETS: [std::sync::atomic::AtomicU64; 64] = [const { std::sync::atomic::AtomicU64::new(0) }; 64];
-    for _ in 0..100_000 {
-        let now = super::common::now_ms();
-        let key = format!(
-            "{:08x}-{:04x}-7000-8000-{:012x}",
-            now >> 16,
-            now & 0xffff,
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        );
-        let operation: crowdb_access_iceberg::key::OperationId = key.parse().unwrap();
-        let crowdb_access_iceberg::key::IcebergKey::System { suffix, .. } =
-            crowdb_access_iceberg::operation::ledger_key(
-                crowdb_access_iceberg::key::SystemScope::RetryBinding,
-                operation,
-            )
-            .unwrap()
-        else {
-            unreachable!()
-        };
-        let bucket = usize::from(u16::from_be_bytes([suffix[14], suffix[15]])) - 1;
-        let mask = 1_u64 << (bucket % 64);
-        if BUCKETS[bucket / 64].fetch_or(mask, std::sync::atomic::Ordering::Relaxed) & mask == 0 {
-            return key;
-        }
-    }
-    panic!("crash fixture exhausted distinct retry admission buckets")
+    let now = super::common::now_ms();
+    format!(
+        "{:08x}-{:04x}-7000-8000-{:012x}",
+        now >> 16,
+        now & 0xffff,
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
 }
 
 pub struct TestCommitCase {

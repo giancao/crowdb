@@ -5,8 +5,8 @@
 
 mod index;
 mod key;
-mod legacy;
 mod preparation;
+mod rebuild;
 mod record;
 mod rows;
 mod status;

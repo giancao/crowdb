@@ -31,9 +31,6 @@ impl DatasetAuthority {
         let key = key::head(identity)?;
         let mut old = self.store.get(&key).await?;
         for _ in 0..64 {
-            if let Some(old) = &old {
-                self.preserve_legacy_head(identity, old).await?;
-            }
             let head = old
                 .as_ref()
                 .map(|v| decode_head(&v.bytes))
@@ -90,6 +87,7 @@ impl DatasetAuthority {
                 return Err(AuthorityError::SnapshotProtected);
             }
         }
+        self.reject_retired_snapshot_anchor(identity).await?;
         if let Some(owner) = self.fence_reclaim(identity, snapshot).await? {
             let protected = async {
                 let head = self.store.get(&key::head(identity)?).await?;
@@ -102,8 +100,7 @@ impl DatasetAuthority {
                             .await?
                             .is_some()
                         || self.snapshot_reachable_from_head(identity, snapshot).await?
-                        || self.has_live_snapshot_children(identity, snapshot).await?
-                        || self.legacy_live_descendant(identity, snapshot).await?,
+                        || self.has_live_snapshot_children(identity, snapshot).await?,
                 )
             }
             .await;
@@ -181,21 +178,5 @@ impl DatasetAuthority {
             }
         }
         Err(AuthorityError::HeadConflict)
-    }
-    /// Fences a cancelled modern candidate without retiring a successful historical publication.
-    pub(crate) async fn abort_uncommitted_candidate(
-        &self,
-        identity: &DatasetIdentity,
-        snapshot: SnapshotId,
-    ) -> Result<bool, AuthorityError> {
-        if self.seal_incomplete_snapshot(identity, snapshot).await? {
-            return Ok(true);
-        }
-        if let Some(owner) = self.fence_reclaim(identity, snapshot).await? {
-            self.begin_terminal_retirement(identity, snapshot, owner, 0)
-                .await?;
-        }
-        self.retire_snapshot_record(identity, snapshot).await?;
-        Ok(false)
     }
 }

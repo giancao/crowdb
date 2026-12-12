@@ -18,7 +18,7 @@ async fn directory_deletion_resumes_without_rereading_deleted_children() {
     let blocks = Arc::new(blocks::TestBlocks::default());
     let owner = FileIdentity {
         table: TableLocation {
-            storage_namespace: None,
+            storage_namespace: crowdb_access_iceberg::key::NamespaceId::random(),
             catalog: CatalogId::random(),
             table: TableId::random(),
         },
@@ -38,8 +38,6 @@ async fn directory_deletion_resumes_without_rereading_deleted_children() {
         hint: None,
     };
     let mut candidate = GcCandidate {
-        assembly: None,
-        next_root: 0,
         completed_round: 0,
         task: OperationId::random(),
         generation: 1,
@@ -98,7 +96,7 @@ async fn corrupt_directory_never_authorizes_a_child_deletion() {
     let blocks = blocks::TestBlocks::default();
     let owner = FileIdentity {
         table: TableLocation {
-            storage_namespace: None,
+            storage_namespace: crowdb_access_iceberg::key::NamespaceId::random(),
             catalog: CatalogId::random(),
             table: TableId::random(),
         },

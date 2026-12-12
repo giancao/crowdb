@@ -71,7 +71,7 @@ async fn retained_data_probe() {
                 DiskBackend::File
             }
         );
-        assert_eq!(record.physical_backing.as_ref().unwrap().physical_host_id, host);
+        assert_eq!(record.physical_backing.physical_host_id, host);
         assert_eq!(record.geometry.unit_size_bytes, unit);
         assert_eq!(record.geometry.capacity_units, 64);
         assert_eq!(

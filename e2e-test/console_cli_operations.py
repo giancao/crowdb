@@ -59,8 +59,6 @@ def disks(cluster):
     secret = cluster.root / "ssh-password"
     secret.write_text("crowdb\n")
     secret.chmod(0o600)
-    # Host keys of this run only: addresses are used again by later runs.
-    cluster.extra_environment = {"CROWDB_PAXOS_KV_KNOWN_HOSTS": str(cluster.root / "known_hosts")}
     ssh = ("--password-file", str(secret))
     target = ("--node", node, "--group", group)
     before = listed()
@@ -547,7 +545,8 @@ def system_member_fault(cluster, *, leader):
     victim = next(i for i, g in enumerate(system) if g["leader_id"] and (g["local_replica_id"] == g["leader_id"]) == leader)
     replica = local(victim, 9, 94)["local_replica_id"]
     live = [i for i in range(3) if i != victim]
-    web = [f"http://{cluster.addresses[i]}:6135" for i in live]
+    web_by_node = [f"http://{address}:6135" for address in cluster.addresses]
+    web = [web_by_node[i] for i in live]
     identity = request(web[0], "/api/cluster/target")["cluster_id"]
     witness_path = "/api/stores/9/groups/94/kv/get?key=witness"
     witness = request(web[0], witness_path)
@@ -574,8 +573,13 @@ def system_member_fault(cluster, *, leader):
             cluster.control({"action": "unpause", "node": victim})
         else:
             cluster.command("start", cluster.servers[victim])
-        wait(lambda: request(cluster.origins[victim], "/topology"), lambda row: bool(row["stores"]),
-             "restored former voter", seconds=60)
+        def restored_member_ready():
+            if not request(cluster.origins[victim], "/topology")["stores"]:
+                return False
+            membership = "/api/stores/0/groups/0/kv/get?key=%2Fkv%2Fmembers%2F9%2F94"
+            return request(web_by_node[victim], membership)["found"]
+
+        wait(restored_member_ready, bool, "restored voter serves a linearizable Group 0 read", seconds=60)
     [ready] = group_zero(cluster, "/kv/members/9/94")
     assert ready["installation"]["state"] == "ready" and len(ready["members"]) == 2, ready
     assert all(m["replica_id"] != replica for m in ready["members"]), ready

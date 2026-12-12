@@ -12,7 +12,7 @@ use crowdb_console_shared::{
     ops::{cluster::readiness, OpContext},
     ConsoleConfig,
 };
-use crowdb_paxos_kv_client::{ClientConfig, PaxosKvClient};
+use crowdb_paxos_kv_client::PaxosKvClient;
 use crowdb_protocol::mgmt::{
     cluster::{ClusterStatus, DependencyKind, DependencyObservation, DependencyState, ReadinessReason},
     node::observation::NodeRuntimeObservation,
@@ -34,7 +34,7 @@ pub(crate) async fn read(State(state): State<AppState>) -> Result<Json<ClusterSt
         .binding
         .as_ref()
         .map_or_else(Vec::new, |binding| binding.management_seeds.clone());
-    let client = Arc::new(PaxosKvClient::new(ClientConfig::new(seeds.clone())));
+    let client = Arc::new(PaxosKvClient::new(state.kv_config(seeds.clone())));
     let context = OpContext::with_shared_client_preserving_hint(client, &seeds, ConsoleConfig::default());
     let id = local.binding.as_ref().map_or_else(
         || "local-node/observation".into(),

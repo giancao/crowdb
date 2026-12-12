@@ -463,6 +463,31 @@ async fn deleting_a_damaged_group_keeps_its_journal_under_another_name() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn giving_up_a_damaged_replica_forgets_it_before_deleting_the_tree() {
+    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("damaged-delete-order");
+    let (config, registry) = node_with_a_damaged_group(root.path()).await;
+    let management = Management::start(&registry).await;
+    let tree = store_crowdb_tree_path(&config.data_root, 0, 1);
+    let held = root.path().join("held-tree");
+    std::fs::rename(&tree, &held).unwrap();
+    std::fs::write(&tree, b"not a directory").unwrap();
+    let (status, body) = management
+        .request(Method::DELETE, "/stores/0/groups/1", None)
+        .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(body.contains("failed to delete engine dir"), "{body}");
+    let node = NodeConfigStore::new(&config.config_root).load().await.unwrap();
+    assert!(node.group(0, 1).is_none());
+    assert!(node.group(0, 2).is_some());
+    assert_eq!(set_aside(&config).len(), 1);
+    registry
+        .get_store(0)
+        .unwrap()
+        .shutdown(Duration::from_secs(2))
+        .await;
+}
+
 /// A member of group 1 that holds one value, to join from.
 async fn source_member() -> Arc<PxKvStore> {
     let store = Arc::new(PxKvStore::new(0, "127.0.0.1:0".parse().unwrap()));

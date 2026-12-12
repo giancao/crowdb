@@ -33,7 +33,7 @@ pub struct TestCpuCase {
 }
 
 impl TestCpuCase {
-    pub async fn new(retired: u32, compact: bool) -> Self {
+    pub async fn new(retired: u32) -> Self {
         let key = DatasetUploads::location(
             &DatasetIdentity::new(NamespacePath::root(), "owner-cpu").unwrap(),
             owner(0xe0, 0),
@@ -56,11 +56,7 @@ impl TestCpuCase {
         let decoded: UploadRecord = serde_json::from_value(value.clone()).unwrap();
         let json = serde_json::to_vec(&decoded).unwrap();
         let before = StoredValue {
-            bytes: if compact {
-                decoded.encode_stored_for_tests().unwrap()
-            } else {
-                json.clone()
-            },
+            bytes: decoded.encode_stored_for_tests().unwrap(),
             revision: 1,
         };
         retired_owners.push(victim);

@@ -3,7 +3,7 @@
 
 //! Cluster-level operations: topology, readiness, init.
 //!
-//! `init` bootstraps group 0 (store 0, group 0) on the selected nodes,
+//! `init_prepared` bootstraps group 0 (store 0, group 0) on the selected nodes,
 //! wires remotes, and writes the hardware + KV-cluster topology into
 //! group-0 sysdata.
 
@@ -15,7 +15,7 @@ mod bootstrap;
 pub mod readiness;
 #[cfg(feature = "test-util")]
 pub use bootstrap::publish_topology_for_tests;
-pub use bootstrap::{init, init_prepared, InitSummary};
+pub use bootstrap::{init_prepared, InitSummary};
 
 // Bootstrap runs before Group 0 registration exists, so the bootstrap's own
 // configuration supplies the initial management endpoint for each selected node.

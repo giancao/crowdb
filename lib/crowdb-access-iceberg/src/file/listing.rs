@@ -4,7 +4,7 @@ use crowdb_chunk_kv_client::MultiScanRequest;
 use crowdb_protocol::chunk_kv::ScanDirection;
 
 use crate::error::ValidationError;
-use crate::key::{CatalogScope, IcebergKey, TableStorageKey};
+use crate::key::TableStorageKey;
 
 use super::{TableLocation, MAX_OBJECT_KEY_BYTES};
 
@@ -66,30 +66,15 @@ impl FileListRequest {
             .prefix
             .strip_prefix(&self.table.object_prefix())
             .ok_or(ValidationError::Key)?;
-        if let Some(table) = self.table.storage_path() {
-            let range = TableStorageKey::file_range(table, relative)?;
-            return Ok((range.start, range.end));
-        }
-        let mut start = IcebergKey::catalog_range(self.table.catalog).start;
-        start.push(CatalogScope::FileLocation as u8);
-        start.extend_from_slice(self.table.table.as_bytes());
-        start.extend_from_slice(relative.as_bytes());
-        let end = successor(&start).ok_or(ValidationError::Key)?;
-        Ok((start, end))
+        let range = TableStorageKey::file_range(self.table.storage_path(), relative)?;
+        Ok((range.start, range.end))
     }
 
     fn storage_key(&self, object_key: &str) -> Result<Vec<u8>, ValidationError> {
         let relative = object_key
             .strip_prefix(&self.table.object_prefix())
             .ok_or(ValidationError::Key)?;
-        if let Some(table) = self.table.storage_path() {
-            return Ok(TableStorageKey::file_range(table, relative)?.start);
-        }
-        let mut key = IcebergKey::catalog_range(self.table.catalog).start;
-        key.push(CatalogScope::FileLocation as u8);
-        key.extend_from_slice(self.table.table.as_bytes());
-        key.extend_from_slice(relative.as_bytes());
-        Ok(key)
+        Ok(TableStorageKey::file_range(self.table.storage_path(), relative)?.start)
     }
 }
 

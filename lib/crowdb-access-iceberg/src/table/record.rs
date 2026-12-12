@@ -62,7 +62,7 @@ pub enum TableMappingState {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TableMapping {
-    pub storage_namespace: Option<NamespaceId>,
+    pub storage_namespace: NamespaceId,
     pub catalog: CatalogId,
     pub namespace: NamespaceId,
     pub name: String,

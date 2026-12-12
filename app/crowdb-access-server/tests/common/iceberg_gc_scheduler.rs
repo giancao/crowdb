@@ -97,7 +97,7 @@ pub async fn purge(store: &TestStore, context: CatalogContext, identity: u8) -> 
             metadata_location: TableLocation {
                 catalog: context.catalog,
                 table,
-                storage_namespace: None,
+                storage_namespace: crowdb_access_iceberg::key::NamespaceId::from_bytes(&[3; 16]).unwrap(),
             }
             .file(&format!("metadata/1-{metadata_file}.metadata.json"))
             .unwrap(),
@@ -162,7 +162,9 @@ pub async fn setup() -> (Arc<TestStore>, CatalogContext, GcTask) {
                 scope: CatalogScope::Authority,
                 suffix: Vec::new(),
             },
-            StorageRecord::Authority(CatalogAuthority::new(context.catalog, "current".into()).unwrap()),
+            StorageRecord::Authority(
+                CatalogAuthority::new_native(context.catalog, "current".into()).unwrap(),
+            ),
         ),
     ] {
         let key = key.encode().unwrap();

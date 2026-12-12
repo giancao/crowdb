@@ -5,10 +5,10 @@
 
 namespace crowdb::tree
 {
-Status TreeCore::install_generation(std::shared_ptr<const TreeRoot> candidate, const SplitGeneration *split)
+Status TreeCore::install_generation(std::shared_ptr<const TreeRoot> candidate)
 {
     std::shared_ptr<TreeGenerationLease> prepared;
-    auto status = TreeGenerationLease::prepare(*this, std::move(candidate), split, &prepared);
+    auto status = TreeGenerationLease::prepare(*this, std::move(candidate), nullptr, &prepared);
     if (!status.ok()) {
         return status;
     }

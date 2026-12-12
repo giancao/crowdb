@@ -48,7 +48,7 @@ struct FlushOperation::State : std::enable_shared_from_this<State>
     }
 
     bool        start(detail::CallbackComplete callback, void *argument, FlushReportComplete report_callback = nullptr,
-                      bool only_capture = false, bool reject_running = true) noexcept;
+                      bool reject_running = true) noexcept;
     void        dispatch(CpuStage stage) noexcept;
     static void run_cpu(void *context) noexcept;
     void        begin();
@@ -87,8 +87,6 @@ struct FlushOperation::State : std::enable_shared_from_this<State>
     std::shared_ptr<PublicationRequest>         release_request;
     std::atomic<bool>                           replaceable{false};
     std::shared_ptr<SourceCapture>              capture;
-    FrozenSourceView                            frozen;
-    bool                                        capture_only = false;
     std::shared_ptr<FlushBatch>                 batch;
     std::shared_ptr<InstallRecord>              source_record;
     std::shared_ptr<const PublishedSources>     expected_sources;

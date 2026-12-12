@@ -1,7 +1,6 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-mod migration;
 use crate::authority::snapshot_resource::SnapshotResource;
 use crate::{
     authority::decode_head, key, AuthorityError, DatasetAuthority, DatasetIdentity, MetadataScan,
@@ -76,9 +75,7 @@ impl DatasetAuthority {
                 return Err(AuthorityError::Corrupt);
             }
             if resource.record.publication.state == crate::PublicationState::Aborted
-                || resource
-                    .gc_after
-                    .is_some_and(|deadline| deadline > self.reclaim_time())
+                || resource.gc_after > self.reclaim_time()
             {
                 continue;
             }
@@ -93,12 +90,15 @@ impl DatasetAuthority {
             if self.expired_snapshot_protected(&identity, snapshot).await? {
                 continue;
             }
-            let deadline = match resource.gc_after {
-                Some(deadline) => deadline,
-                None => self.migrate_snapshot_deadline(&identity, snapshot, value).await?,
-            };
-            if deadline > self.reclaim_time() {
-                continue;
+            // Missing content is possible after a partial prepare. If a binding
+            // exists, verify its original deadline before acquiring the fence.
+            match self.snapshot_candidate(&identity, snapshot).await {
+                Ok(Some(binding)) if binding.expires_at != resource.gc_after => {
+                    return Err(AuthorityError::Corrupt)
+                }
+                Err(AuthorityError::SnapshotProtected) => continue,
+                Err(error) => return Err(error),
+                Ok(_) => {}
             }
             match self.begin_reclaim(&identity, snapshot).await {
                 Ok(_) | Err(AuthorityError::SnapshotProtected) => {}
@@ -130,8 +130,7 @@ impl DatasetAuthority {
                     .await?
                     .is_some()
                 || self.snapshot_reachable_from_head(identity, snapshot).await?
-                || self.has_live_snapshot_children(identity, snapshot).await?
-                || self.legacy_live_descendant(identity, snapshot).await?,
+                || self.has_live_snapshot_children(identity, snapshot).await?,
         )
     }
 }

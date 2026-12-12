@@ -142,18 +142,6 @@ void FlushOperation::State::stage_done(Stage stage, Status status) noexcept
             return;
         }
         if (stage == Stage::kDrain) {
-            if (capture_only && !frozen.base) {
-                frozen = {.catalog  = capture->expected_catalog(),
-                          .base     = publisher.capture_complete(),
-                          .frontier = capture->frontier(),
-                          .batch_id = capture->batch_id()};
-            }
-            if (capture_only) {
-                report.handoff_status = Status::Ok();
-                report.phase          = FlushPhase::kCaptured;
-                finish();
-                return;
-            }
             dispatch(CpuStage::kBatch);
             return;
         }

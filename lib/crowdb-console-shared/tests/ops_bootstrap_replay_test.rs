@@ -4,7 +4,7 @@
 #[path = "common/bootstrap_node.rs"]
 mod bootstrap_node;
 
-use bootstrap_node::{context, TestNode};
+use bootstrap_node::{context, identity, TestNode};
 use crowdb_console_shared::error::Error;
 use crowdb_console_shared::ops::cluster;
 use std::sync::atomic::Ordering;
@@ -14,7 +14,8 @@ async fn failed_bootstrap_retry_never_deletes_an_existing_system_group() {
     let first = TestNode::start(Some(1), false).await;
     let second = TestNode::start(None, true).await;
     let ctx = context(&first, &second);
-    assert!(cluster::init(&ctx, &[1, 2]).await.is_err());
+    assert!(cluster::init_prepared(&ctx, &[1, 2], &identity()).await.is_err());
+    assert!(first.initialized.load(Ordering::SeqCst));
     assert!(
         !first.deleted.load(Ordering::SeqCst),
         "retry deleted an existing Group 0"
@@ -27,7 +28,8 @@ async fn interrupted_bootstrap_preserves_new_group_for_identity_checked_resume()
     let first = TestNode::start(None, false).await;
     let second = TestNode::start(None, true).await;
     let ctx = context(&first, &second);
-    assert!(cluster::init(&ctx, &[1, 2]).await.is_err());
+    assert!(cluster::init_prepared(&ctx, &[1, 2], &identity()).await.is_err());
+    assert!(first.initialized.load(Ordering::SeqCst));
     assert!(!first.deleted.load(Ordering::SeqCst));
 }
 
@@ -35,10 +37,12 @@ async fn interrupted_bootstrap_preserves_new_group_for_identity_checked_resume()
 async fn retry_rejects_an_existing_system_group_with_a_different_replica_identity() {
     let first = TestNode::start(Some(99), false).await;
     let second = TestNode::start(None, true).await;
-    let error = cluster::init(&context(&first, &second), &[1, 2])
+    let error = cluster::init_prepared(&context(&first, &second), &[1, 2], &identity())
         .await
         .unwrap_err();
     assert!(matches!(error, Error::Conflict { .. }), "{error}");
+    assert!(!first.initialized.load(Ordering::SeqCst));
+    assert!(!second.initialized.load(Ordering::SeqCst));
     assert!(!first.deleted.load(Ordering::SeqCst));
 }
 
@@ -48,13 +52,33 @@ async fn incomplete_bootstrap_wiring_never_publishes_membership() {
         let first = TestNode::start(None, false).await;
         let second = TestNode::with_wiring(None, false, omit_endpoint, reject_wiring).await;
         let ctx = context(&first, &second);
-        let result =
-            tokio::time::timeout(std::time::Duration::from_secs(2), cluster::init(&ctx, &[1, 2])).await;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            cluster::init_prepared(&ctx, &[1, 2], &identity()),
+        )
+        .await;
         assert!(result
             .expect("wiring failure must stop initialization before waiting for authority")
             .is_err());
+        assert!(first.initialized.load(Ordering::SeqCst));
+        assert!(second.initialized.load(Ordering::SeqCst));
         assert!(ctx.config().stores.is_empty());
         assert!(ctx.config().groups.is_empty());
         assert!(!first.deleted.load(Ordering::SeqCst));
+    }
+}
+
+#[tokio::test]
+async fn bootstrap_rejects_empty_and_duplicate_members_before_contacting_nodes() {
+    let ctx = crowdb_console_shared::ops::OpContext::new(
+        "127.0.0.1:1".into(),
+        vec![],
+        crowdb_console_shared::ConsoleConfig::default(),
+    );
+    for nodes in [&[][..], &[1, 1, 2]] {
+        let error = cluster::init_prepared(&ctx, nodes, &identity())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Validation { field, .. } if field == "nodes"));
     }
 }

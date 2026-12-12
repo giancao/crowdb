@@ -93,8 +93,8 @@ pub struct Readded {
 /// while it is read is read again, three times at most.
 ///
 /// # Errors
-/// [`DiskError::Refused`] when the revision keeps changing, the disk has
-/// no backing record, or its records do not agree.
+/// [`DiskError::Refused`] when the revision keeps changing or the records disagree.
+/// [`DiskError::NotFound`] when the backing record is absent.
 pub async fn observe(hardware: &HardwareClient, key: &DiskKey) -> DiskResult<DiskLifecycle> {
     for _ in 0..3 {
         if let Some(observed) = observe_once(hardware, key).await? {
@@ -111,9 +111,7 @@ async fn observe_once(hardware: &HardwareClient, key: &DiskKey) -> DiskResult<Op
         .disk_storage(key)
         .await
         .map_err(authority)?
-        .ok_or_else(|| {
-            refused("Legacy disk backing is unknown; retained identity is required for this lifecycle")
-        })?;
+        .ok_or_else(|| DiskError::NotFound("Disk backing not found".into()))?;
     if backing.removed {
         let receipt = hardware
             .disk_removal_receipt(key)
@@ -262,7 +260,7 @@ pub async fn online(access: &DiskAccess, key: &DiskKey, expected: u64) -> DiskRe
         .await
         .map_err(unconfirmed)?
         .filter(|record| !record.removed)
-        .ok_or_else(|| refused("Online requires registered retained backing"))?;
+        .ok_or_else(|| DiskError::NotFound("Disk backing not found".into()))?;
     let condition = RetainedDiskCondition::Offline {
         revision: expected.to_string(),
     };
@@ -294,7 +292,7 @@ pub async fn readd(access: &DiskAccess, key: &DiskKey, removal_operation_id: &st
         .disk_storage(key)
         .await
         .map_err(unconfirmed)?
-        .ok_or_else(|| refused("Retained backing is unavailable"))?;
+        .ok_or_else(|| DiskError::NotFound("Disk backing not found".into()))?;
     let receipt = hardware
         .disk_removal_receipt(key)
         .await
@@ -367,7 +365,7 @@ async fn verify_medium(
         || medium.disk_id != key.disk_id.to_display_string()
         || medium.backend != backing.backend
         || medium.backing_identity != backing.backing_identity
-        || Some(medium.capacity_bytes) != backing.physical_capacity_bytes()
+        || medium.capacity_bytes != backing.physical_backing.capacity_bytes
     {
         return Err(refused(
             "Original medium could not be verified; disk membership was not changed",

@@ -41,6 +41,10 @@ use commands::{
 #[derive(Parser, Debug)]
 #[command(name = "crowdb-cli", version, about = "CrowDB cluster console (CLI)")]
 struct Cli {
+    /// Address-based SSH trust file for node admission. Defaults to the user's `known_hosts` store.
+    #[arg(long, global = true)]
+    ssh_known_hosts: Option<PathBuf>,
+
     /// Select a saved application cluster binding.
     #[arg(long, global = true, env = "CROWDB_CLUSTER")]
     cluster: Option<String>,
@@ -132,6 +136,12 @@ enum PaxosKvVerb {
 
 fn main() -> ExitCode {
     let mut cli = Cli::parse();
+    if let Some(path) = cli.ssh_known_hosts.take() {
+        if let Err(error) = crowdb_console_shared::ssh::configure_known_hosts(path) {
+            eprintln!("{error}");
+            return ExitCode::FAILURE;
+        }
+    }
     print_command();
 
     // Port-alloc is a synchronous bootstrap tool: no tokio runtime,

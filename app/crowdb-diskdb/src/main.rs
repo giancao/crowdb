@@ -180,15 +180,24 @@ async fn main() {
     let svc = ServiceRegistryClient::from_shared(Arc::clone(&kv_client)).with_registration_ttl(
         std::time::Duration::from_secs(u64::from(config.load().heartbeat.ttl_secs)),
     );
+    let refresh_ms = config.load().server.route_refresh_interval_ms;
     let owner_client = Arc::new(
         ChunkdbClient::new(svc.clone(), Arc::new(ChunkdbRpcTransport::new()))
+            .with_registry_refresh_interval(refresh_ms)
             .with_range_binding(KvRangeBindingClient::from_shared(Arc::clone(&kv_client))),
     );
-    let relocation_io = Arc::new(DiskioRelocationIo::new(svc.clone(), hw.clone()));
-    let relocation_source_free = Arc::new(DiskdbClient::new(
+    let relocation_io = Arc::new(DiskioRelocationIo::new(
         svc.clone(),
-        Arc::new(DiskdbRpcTransport::new()),
+        hw.clone(),
+        crowdb_diskio_client::DiskioClientConfig {
+            topology_refresh_interval_ms: refresh_ms,
+            ..Default::default()
+        },
     ));
+    let relocation_source_free = Arc::new(
+        DiskdbClient::new(svc.clone(), Arc::new(DiskdbRpcTransport::new()))
+            .with_registry_refresh_interval(refresh_ms),
+    );
     let monitor_request = EnsureDomainMonitorRequest {
         descriptor: config.load().ownership_monitor_descriptor(),
     };
@@ -320,7 +329,7 @@ async fn main() {
         .expect("rpc server listen");
     rpc_service.register_handlers(&rpc_server);
     rpc_server.start();
-    info!(%rpc_listen_addr, "crowdb-rpc server listening (R115 migration)");
+    info!(%rpc_listen_addr, "crowdb-rpc server listening");
 
     // Phase = Loading. Spawn zone loading as a background task — the
     // main task does not block on it. Each disk-group's zones are
@@ -501,7 +510,7 @@ fn create_metrics(
     (metrics, Some(runner))
 }
 
-/// Run R73 zone loading for all owned disk-groups, then set phase to
+/// Run zone loading for all owned disk-groups, then set phase to
 /// Up. Uses `ZoneLoader::load_disk_group` (strategy 2 journal replay
 /// with strategy 1 full-scan fallback) and replaces each disk-group in
 /// the container with its loaded counterpart.
@@ -511,7 +520,7 @@ async fn run_zone_load(
     config: &DdbConfig,
     metrics: &DiskdbMetrics,
 ) {
-    info!("running R73 zone load (background)");
+    info!("running zone load (background)");
 
     for dg_id in container.disk_group_ids() {
         let Some(dg) = container.get_disk_group(dg_id) else {
@@ -562,7 +571,7 @@ async fn run_zone_load(
         info!(dg_id, "disk-group loaded (strategy 2 + strategy 1 fallback)");
     }
     container.set_lifecycle_phase(StartupPhase::Up);
-    info!("R73 zone load complete; phase = Up");
+    info!("zone load complete; phase = Up");
 }
 
 fn load_config(args: &Cli) -> DdbConfig {

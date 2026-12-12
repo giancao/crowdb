@@ -14,6 +14,7 @@
 //! so may the leader of Group 0 that carries it out.
 
 mod peer_partition;
+mod production_defaults;
 
 use super::web_replicas::{assert_each_replica_holds, group_on, put};
 use super::web_voters::setup;
@@ -1583,13 +1584,13 @@ async fn a_change_that_waits_for_a_frozen_node_is_completed_without_it() {
         202,
     )
     .await;
-    // The replica has caught up and the lease of the last configuration is
-    // waited out: the change is recorded after that.
-    operation_until(&ctx, "the addition reaches its promotion", 30, |now| {
-        now.step == Some(crowdb_protocol::kv_membership::ChangeStep::Promoting)
-            || submission::at_rest(now.state)
+    // Catch-up has finished but the previous configuration's lease still
+    // prevents installation. Pause here so the target cannot acknowledge it.
+    let promoting = operation_until(&ctx, "the joining replica is ready to install", 30, |now| {
+        now.waiting.contains("lease of the previous configuration")
     })
     .await;
+    assert_eq!(promoting.state, GroupOperationState::Running, "{promoting:?}");
     control_until("pause", target, "paused").await;
     let waiting = operation_until(&ctx, "the addition waits for the frozen node", 60, |now| {
         now.waiting.contains("no answer") || submission::at_rest(now.state)

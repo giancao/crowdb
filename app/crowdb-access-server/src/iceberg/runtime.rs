@@ -6,7 +6,7 @@ use crowdb_access_iceberg::catalog::{
     RoutedCatalogStore,
 };
 use crowdb_access_iceberg::operation::{ManagementAction, ManagementRequest, RequestIdentity};
-use crowdb_access_iceberg::storage::{connect_with_chunk_kv_config, foreground_blocks};
+use crowdb_access_iceberg::storage::{connect_configured, foreground_blocks};
 use crowdb_access_iceberg::wire::BearerAuthenticator;
 use crowdb_access_s3::native_buffer::NativeBodyAllocator;
 use crowdb_chunk_client::ChunkIoClient;
@@ -27,12 +27,6 @@ pub struct IcebergRuntimeConfig {
 impl IcebergRuntimeConfig {
     /// # Errors
     /// Rejects missing/invalid credentials, seeds or listener configuration.
-    pub fn from_env() -> Result<Self, BoxError> {
-        Self::from_config(&AccessConfig::default())
-    }
-
-    /// # Errors
-    /// Rejects missing/invalid credentials, seeds or listener configuration.
     pub fn from_config(access: &AccessConfig) -> Result<Self, BoxError> {
         let management_seeds: Vec<_> = if access.common.management_seeds.is_empty() {
             let seeds = std::env::var("CROWDB_MANAGEMENT_SEEDS")?;
@@ -51,19 +45,12 @@ impl IcebergRuntimeConfig {
         if management_seeds.is_empty() || management_seeds.len() > 16 {
             return Err("one to sixteen management seeds are required".into());
         }
-        let authentication = BearerAuthenticator::new(
-            &std::env::var("CROWDB_ICEBERG_READ_TOKEN")?,
-            &std::env::var("CROWDB_ICEBERG_WRITE_TOKEN")
-                .map_err(|_| "CROWDB_ICEBERG_WRITE_TOKEN must be set")?,
-            &std::env::var("CROWDB_ICEBERG_MANAGE_TOKEN")?,
-            &std::env::var("CROWDB_ICEBERG_CLEAR_TOKEN")?,
-        )
-        .map_err(|error| format!("invalid Iceberg bearer credential configuration: {error}"))?;
+        let authentication =
+            crate::config::AccessSecrets::load(access.common.credentials_file.as_deref())?.iceberg()?;
         let listen = access
             .iceberg
             .listen
             .clone()
-            .or_else(|| std::env::var("CROWDB_ICEBERG_LISTEN").ok())
             .unwrap_or_else(|| format!("127.0.0.1:{}", crowdb_protocol::ACCESS_SERVER_ICEBERG_HTTP_BASE));
         let _: std::net::SocketAddr = listen.parse()?;
         Ok(Self {
@@ -89,17 +76,39 @@ pub async fn run_with_shutdown(
     shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<(), BoxError> {
     let (access_config, arguments) = load_args(arguments)?;
+    run_configured(access_config, &arguments, shutdown).await
+}
+
+/// Runs a listener or management command using the validated startup configuration.
+/// # Errors
+/// Returns argument, authentication, storage, or listener failures.
+pub async fn run_configured(
+    access_config: AccessConfig,
+    arguments: &[String],
+    shutdown: Option<watch::Receiver<bool>>,
+) -> Result<(), BoxError> {
     let config = IcebergRuntimeConfig::from_config(&access_config)?;
     if arguments.len() > 7 {
         return Err("too many Iceberg command arguments".into());
     }
-    let (repository, store, chunks) = connect_with_chunk_kv_config(
-        config.management_seeds.clone(),
+    let command_token = if !arguments.is_empty() && arguments != ["serve"] {
+        let path = access_config
+            .iceberg
+            .command_token_file
+            .as_deref()
+            .ok_or("iceberg.command_token_file is required for management commands")?;
+        crowdb_common::private_file::read_private_text(path, 4096)?
+    } else {
+        String::new()
+    };
+    let (repository, store, chunks) = connect_configured(
+        access_config.chunk_io_config(
+            config.management_seeds.clone(),
+            access_config.iceberg_small_write().policy(),
+        ),
         access_config.read.policy(),
-        access_config.iceberg_small_write().policy(),
-        access_config.common.diskio_connections_per_endpoint,
-        access_config.common.diskio_rpc_workers,
         &access_config.common.chunk_kv_rpc,
+        access_config.common.route_refresh_interval_ms,
         access_config.iceberg_file_grant_ttl_ms(),
     )
     .await?;
@@ -120,10 +129,17 @@ pub async fn run_with_shutdown(
             &config.authentication,
             &arguments[1..],
             &access_config.iceberg.gc,
+            command_token.trim_end(),
         )
         .await
     } else {
-        manage(&repository, &config.authentication, &arguments).await
+        manage(
+            &repository,
+            &config.authentication,
+            arguments,
+            command_token.trim_end(),
+        )
+        .await
     };
     let shutdown = chunks.shutdown_small_writes().await;
     result?;
@@ -205,7 +221,6 @@ async fn start_listener(
     tracing::info!(%address, "Iceberg listener ready");
     let serving = serve(listener, service, wait_for_shutdown(shutdown));
     let multipart = Box::pin(super::file_recovery::run(repository.clone(), store.clone()));
-    let tables = super::table_recovery::run(repository.clone(), store.clone(), blocks.clone());
     let (gc_store, gc_chunks) =
         connect_gc_pool(&access_config, management_seeds, store.clone(), gc_config.enabled).await?;
     let gc_client = gc_chunks.clone().unwrap_or_else(|| chunks.clone());
@@ -223,7 +238,6 @@ async fn start_listener(
             Err("Iceberg namespace recovery stopped unexpectedly".into())
         }
         () = multipart => Err("Iceberg multipart recovery stopped unexpectedly".into()),
-        () = tables => Err("Iceberg table recovery stopped unexpectedly".into()),
         () = gc => Err("Iceberg GC stopped unexpectedly".into()),
     };
     let gc_shutdown = if let Some(gc_chunks) = gc_chunks {
@@ -246,13 +260,11 @@ async fn connect_gc_pool(
     if !enabled {
         return Ok((store, None));
     }
-    let (_, gc_store, gc_chunks) = connect_with_chunk_kv_config(
-        management_seeds,
+    let (_, gc_store, gc_chunks) = connect_configured(
+        access_config.chunk_io_config(management_seeds, access_config.iceberg_small_write().policy()),
         access_config.read.policy(),
-        access_config.iceberg_small_write().policy(),
-        access_config.common.diskio_connections_per_endpoint,
-        access_config.common.diskio_rpc_workers,
         &access_config.common.chunk_kv_rpc,
+        access_config.common.route_refresh_interval_ms,
         access_config.iceberg_file_grant_ttl_ms(),
     )
     .await?;
@@ -280,8 +292,8 @@ async fn manage(
     repository: &CatalogRepository,
     authentication: &BearerAuthenticator,
     arguments: &[String],
+    token: &str,
 ) -> Result<(), BoxError> {
-    let token = std::env::var("CROWDB_ICEBERG_TOKEN")?;
     let principal = authentication
         .authenticate(&format!("Bearer {token}"))
         .ok_or("invalid management bearer token")?;

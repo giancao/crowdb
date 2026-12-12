@@ -12,7 +12,6 @@ use crowdb_protocol::{
 use serde::{Deserialize, Serialize};
 
 mod authority;
-mod legacy;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,14 +29,11 @@ impl HardwareClient {
     /// It survives interrupted admission and explicit Remove; retries reuse it.
     ///
     /// # Errors
-    /// Rejects mismatched node authority, aliases, changed requests and incomplete
-    /// legacy verification. Version-1 bootstrap remains a trusted compatibility API.
+    /// Rejects mismatched node authority, aliases and changed requests.
     pub async fn reserve_disk_resource(&self, record: &DiskStorageRecord) -> Result<()> {
         record.validate().map_err(|error| Error::Server(error.into()))?;
-        let Some(backing) = &record.physical_backing else {
-            return Ok(());
-        };
-        let hosts = authority::hosts(&self.kv, record).await?;
+        let backing = &record.physical_backing;
+        authority::verify_host(&self.kv, record).await?;
         let key = DiskKey {
             rack_id: record.rack_id,
             node_id: record.node_id,
@@ -70,7 +66,6 @@ impl HardwareClient {
                 }
                 return Ok(());
             }
-            legacy::verify(self, record, &hosts).await?;
             let bytes = serde_json::to_vec(&expected).map_err(|error| Error::Server(error.to_string()))?;
             match self.kv.put_cas(0, 0, path.as_bytes(), &bytes, 0).await {
                 Ok(_) => return Ok(()),

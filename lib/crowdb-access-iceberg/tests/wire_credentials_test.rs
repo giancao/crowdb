@@ -25,7 +25,7 @@ fn authenticator() -> BearerAuthenticator {
 }
 
 fn authority(context: CatalogContext) -> CatalogAuthority {
-    let mut authority = CatalogAuthority::new(context.catalog, "catalog".into()).unwrap();
+    let mut authority = CatalogAuthority::new_native(context.catalog, "catalog".into()).unwrap();
     authority.admission_bounds.delegated_access_ms = 1_800_000;
     authority.capabilities = Capabilities::from_bits(0x3fff).unwrap();
     authority
@@ -33,7 +33,7 @@ fn authority(context: CatalogContext) -> CatalogAuthority {
 
 fn target(table: TableId) -> FileDelegationTarget {
     FileDelegationTarget {
-        storage_namespace: None,
+        storage_namespace: crowdb_access_iceberg::key::NamespaceId::from_bytes(&[3; 16]).unwrap(),
         table,
         format_version: 2,
         staged: false,
@@ -47,7 +47,7 @@ fn only_independent_writer_receives_file_mutations() {
     let context = context();
     let table = TableId::random();
     let location = TableLocation {
-        storage_namespace: None,
+        storage_namespace: crowdb_access_iceberg::key::NamespaceId::from_bytes(&[3; 16]).unwrap(),
         catalog: context.catalog,
         table,
     }
@@ -101,7 +101,7 @@ fn only_independent_writer_receives_file_mutations() {
             Err(FileGrantError::Bounds)
         );
         let other = TableLocation {
-            storage_namespace: None,
+            storage_namespace: crowdb_access_iceberg::key::NamespaceId::from_bytes(&[3; 16]).unwrap(),
             catalog: context.catalog,
             table: TableId::random(),
         }
@@ -139,7 +139,7 @@ fn delegated_file_operations_follow_selected_version_and_draft_stage() {
             context,
             &authority,
             FileDelegationTarget {
-                storage_namespace: None,
+                storage_namespace: crowdb_access_iceberg::key::NamespaceId::from_bytes(&[3; 16]).unwrap(),
                 table,
                 format_version: 2,
                 staged: true,
@@ -155,7 +155,7 @@ fn delegated_file_operations_follow_selected_version_and_draft_stage() {
             context,
             &authority,
             FileDelegationTarget {
-                storage_namespace: None,
+                storage_namespace: crowdb_access_iceberg::key::NamespaceId::from_bytes(&[3; 16]).unwrap(),
                 table,
                 format_version: 3,
                 staged: false,
@@ -233,7 +233,7 @@ fn refresh_rotates_credentials_and_serializes_official_sdk_properties() {
     assert_eq!(
         credentials[0]["prefix"],
         TableLocation {
-            storage_namespace: None,
+            storage_namespace: crowdb_access_iceberg::key::NamespaceId::from_bytes(&[3; 16]).unwrap(),
             catalog: context.catalog,
             table
         }

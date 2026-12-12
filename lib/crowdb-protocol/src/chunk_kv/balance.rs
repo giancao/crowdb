@@ -143,7 +143,6 @@ impl BalanceWeights {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BalanceOwnerObservation {
     pub instance_id: u64,
-    #[serde(default)]
     pub rpc_endpoint: String,
     pub partition_count: u64,
     pub estimated_bytes: u64,
@@ -169,7 +168,6 @@ pub struct BalanceCandidateObservation {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BalanceObservation {
-    #[serde(default)]
     pub policy_version: u32,
     pub catalog_generation: u64,
     pub observed_at_ms: u64,
@@ -177,7 +175,7 @@ pub struct BalanceObservation {
     pub policy: ChunkKvRangeBalancePolicy,
     pub reason: String,
     pub deviation_percent_millionths: u64,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub loss_millionths: Option<u64>,
     pub owners: Vec<BalanceOwnerObservation>,
     pub partitions: Vec<BalancePartitionObservation>,

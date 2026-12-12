@@ -431,6 +431,7 @@ pub(super) async fn join_snapshot(
                     &req.peer_endpoint,
                     state.config.server.snapshot_chunk_bytes,
                     state.config.server.snapshot_restart_attempts,
+                    state.config.node.cluster_id.as_deref(),
                 )
                 .await
         }
@@ -1099,7 +1100,7 @@ async fn group_to_join(
     if !replacing || local == 0 {
         return Ok((group, None));
     }
-    if let Some(epoch) = reusable_tree(&group, req, local).await {
+    if let Some(epoch) = reusable_tree(&group, req, local, state.config.node.cluster_id.as_deref()).await {
         group.set_membership_epoch(epoch);
         group.local_replica().restore_membership_epoch(epoch);
         info!(
@@ -1137,6 +1138,7 @@ async fn reusable_tree(
     group: &crowdb_paxos_kv::cluster::group::PxGroup,
     req: &JoinGroupRequest,
     coverage: u64,
+    cluster_id: Option<&str>,
 ) -> Option<u64> {
     if coverage < req.membership_boundary_slot {
         info!(
@@ -1147,7 +1149,7 @@ async fn reusable_tree(
         return None;
     }
     let held = group
-        .history_after_is_held(&req.peer_endpoint, coverage)
+        .history_after_is_held(&req.peer_endpoint, coverage, cluster_id)
         .await
         .ok()??;
     if let Some(tree_bytes) = group.local_tree_live_bytes() {

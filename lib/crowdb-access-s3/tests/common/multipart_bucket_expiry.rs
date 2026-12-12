@@ -78,7 +78,6 @@ impl TestExpiry {
             .put_stream_part(upload, &value, CREATED + 1)
             .await
             .unwrap()
-            .unwrap()
     }
 
     pub(super) async fn evidence(&self, upload: &MultipartSessionRecord) -> Vec<(Vec<u8>, Vec<u8>)> {

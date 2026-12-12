@@ -5,7 +5,6 @@ use std::path::Path;
 
 use crowdb_access_iceberg::{
     catalog::CatalogContext,
-    commit::TableCommitJournal,
     file::FileRepository,
     namespace::{NamespaceIdentifier, NamespaceRepository},
     table::{SelectedTable, TableRepository},
@@ -31,12 +30,6 @@ pub async fn verify(stack: &TestCommitFixture, context: CatalogContext, director
     let request = tokio::spawn(async move { case::post(&endpoint, &path, &identity, &body).await });
     assert_eq!(loser.paused().await["label"], "head-2");
     let store = stack.store();
-    let journal = TableCommitJournal::new(store.clone());
-    assert!(journal
-        .load(context, case.identity.parse().unwrap())
-        .await
-        .unwrap()
-        .is_none());
     let before = selected(store.clone(), context, &case.name).await;
     assert_eq!(before.head.generation, 1);
     let operation: crowdb_access_iceberg::key::OperationId = case.identity.parse().unwrap();
@@ -76,11 +69,6 @@ pub async fn verify(stack: &TestCommitFixture, context: CatalogContext, director
         .await
         .unwrap();
     assert_eq!(changed.status(), 503);
-    assert!(journal
-        .load(context, case.identity.parse().unwrap())
-        .await
-        .unwrap()
-        .is_none());
     let current = selected(store, context, &case.name).await;
     assert_eq!(current.head.generation, 2);
     assert_ne!(current.head.metadata_location, candidate_location);

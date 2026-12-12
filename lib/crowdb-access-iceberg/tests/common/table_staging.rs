@@ -39,7 +39,8 @@ impl TestStaged {
                 crowdb_access_iceberg::catalog::RootState::Ready,
             )
             .await;
-        let parent = namespace.authority(None, &["parent"]);
+        let mut parent = namespace.authority(None, &["parent"]);
+        parent.namespace = crate::fixture::table().storage_namespace;
         namespace.publish(&parent).await;
         let request = TableCreationRequest {
             context: namespace.context,

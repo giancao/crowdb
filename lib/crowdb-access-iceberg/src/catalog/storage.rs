@@ -156,7 +156,7 @@ impl RoutedCatalogStore {
     ) -> Result<CasOutcome, StoreError> {
         if matches!(
             StorageKey::decode(key)?,
-            StorageKey::Legacy(IcebergKey::System {
+            StorageKey::CatalogOrSystem(IcebergKey::System {
                 scope: crate::key::SystemScope::ActiveRoot,
                 ..
             })

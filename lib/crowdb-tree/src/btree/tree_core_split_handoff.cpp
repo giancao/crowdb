@@ -2,8 +2,6 @@
 // Licensed under the Apache License, Version 2.0.
 #include "btree/allocation_bound.h"
 #include "btree/tree_core_internal.h"
-#include "btree/tree_core_split_wait.h"
-#include "snapshot/operation_wait.h"
 
 #include <algorithm>
 
@@ -139,62 +137,6 @@ Status TreeCore::State::prepare_split_handoff(const SplitSourceSession &session,
     }
     split_handoff = std::move(handoff);
     return Status::Ok();
-}
-
-Status TreeCore::publish_split_view(uint64_t generation, uint64_t journal_frontier, TreeCore &destination,
-                                    const KeyRange &range)
-try {
-    if (detail::FlushRuntime::on_worker_thread()) {
-        return Status::unavailable("a runtime worker cannot wait for a split publication");
-    }
-    if (&destination == this || config().runtime != destination.config().runtime || !range.validate().ok() ||
-        range.start() != destination.config().key_range.start() ||
-        range.end() != destination.config().key_range.end()) {
-        return Status::invalid_argument("split publication must cover the destination's complete key range");
-    }
-    State::Ingress ingress(*state_);
-    if (ingress.owner == nullptr) {
-        return Status::unavailable("split source ingress closed");
-    }
-    detail::SplitGate source_gate(state_->split_busy);
-    detail::SplitGate destination_gate(destination.state_->split_busy);
-    if (!source_gate.held() || !destination_gate.held()) {
-        return Status::unavailable("split administration is busy");
-    }
-    const auto session = state_->split_sources;
-    if (!session || !session->active || generation == 0 || generation != session->session ||
-        journal_frontier > session->frontier) {
-        return Status::invalid_argument("split source generation or frontier is not active");
-    }
-    // Keep the source session fixed across the destination's short ingress fence.
-    auto status = destination.install_split_overlay_guarded(*this, journal_frontier);
-    if (!status.ok()) {
-        return status;
-    }
-    State::Ingress destination_ingress(*destination.state_);
-    if (destination_ingress.owner == nullptr) {
-        return Status::unavailable("split destination ingress closed");
-    }
-    if (!destination.capture()->sources->inheritance && destination.capture()->coverage == journal_frontier &&
-        !destination.state_->split_handoff) {
-        return Status::Ok();
-    }
-    status = destination.state_->prepare_split_handoff(*session, state_->sources->identity(), journal_frontier);
-    if (!status.ok()) {
-        return status;
-    }
-    const auto handoff = destination.state_->split_handoff;
-    if (!handoff->operation) {
-        return Status::Ok();
-    }
-    status = detail::wait_snapshot_operation(handoff->operation);
-    if (!status.ok()) {
-        return status;
-    }
-    return finish_split_handoff(*handoff);
-}
-catch (const std::bad_alloc &) {
-    return Status::resource_exhausted("split handoff allocation failed");
 }
 
 Status TreeCore::publish_installed_split_view_async(uint64_t generation, uint64_t journal_frontier,

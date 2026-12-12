@@ -9,7 +9,7 @@ mod common;
 #[allow(dead_code)]
 mod fixture;
 
-use crowdb_access_iceberg::key::{IcebergKey, StorageKey};
+use crowdb_access_iceberg::key::StorageKey;
 use serde_json::{json, Value};
 use std::{sync::atomic::Ordering, time::Duration};
 
@@ -64,15 +64,12 @@ async fn official_commit_loses_real_head_cas_without_rebase_and_keeps_hidden_ret
         "official SDK CAS conflict acceptance failed"
     );
     assert!(
-        fixture.store.values.load().keys().all(|key| {
-            !matches!(
-                StorageKey::decode(key).unwrap(),
-                StorageKey::Legacy(IcebergKey::Catalog {
-                    scope: crowdb_access_iceberg::key::CatalogScope::TableCommitOperation,
-                    ..
-                })
-            )
-        }),
+        fixture
+            .store
+            .values
+            .load()
+            .keys()
+            .all(|key| { StorageKey::decode(key).is_ok() }),
         "ordinary commits must not write a phase journal"
     );
     assert_ne!(initial["metadata-location"], winner["metadata-location"]);

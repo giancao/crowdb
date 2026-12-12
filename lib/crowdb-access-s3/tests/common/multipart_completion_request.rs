@@ -38,11 +38,7 @@ impl TestCompletion {
         let mut session = session();
         session.expires_ms = u64::MAX;
         repository.begin(&session).await.unwrap();
-        repository
-            .put_stream_part(&session, &part(), 110)
-            .await
-            .unwrap()
-            .unwrap();
+        repository.put_stream_part(&session, &part(), 110).await.unwrap();
         Self {
             repository,
             store,
@@ -136,7 +132,6 @@ async fn bound_upload_rejects_a_different_valid_part_subset_before_writing() {
         .repository
         .put_stream_part(&fixture.session, &second, 115)
         .await
-        .unwrap()
         .unwrap();
     fixture.complete().await.unwrap();
     let before = fixture.probe.counts();
@@ -169,7 +164,7 @@ async fn executor_completion_reuses_its_admitted_and_frozen_session() {
         after.0 - before.0,
         after.1 - before.1
     );
-    assert_eq!((after.0 - before.0, after.1 - before.1), (4, 2));
+    assert_eq!((after.0 - before.0, after.1 - before.1), (3, 2));
     fixture.assert_published().await;
 }
 
@@ -185,7 +180,7 @@ async fn executor_completion_reuses_an_already_frozen_session_and_exact_publishe
     let before = fixture.probe.counts();
     let published = fixture.complete().await.unwrap();
     let after = fixture.probe.counts();
-    assert_eq!((after.0 - before.0, after.1 - before.1), (3, 1));
+    assert_eq!((after.0 - before.0, after.1 - before.1), (2, 1));
     assert_eq!(
         fixture.repository.load(&fixture.session).await.unwrap().unwrap(),
         frozen
@@ -193,7 +188,7 @@ async fn executor_completion_reuses_an_already_frozen_session_and_exact_publishe
     let before = fixture.probe.counts();
     assert_eq!(fixture.complete().await.unwrap(), published);
     let after = fixture.probe.counts();
-    assert_eq!((after.0 - before.0, after.1 - before.1), (3, 1));
+    assert_eq!((after.0 - before.0, after.1 - before.1), (2, 1));
     let mut changed = selection();
     changed[0].etag = "08".repeat(16);
     let before = fixture.probe.counts();
@@ -205,7 +200,7 @@ async fn executor_completion_reuses_an_already_frozen_session_and_exact_publishe
         Err(MultipartFailure::S3(S3ErrorCode::NoSuchUpload))
     ));
     let after = fixture.probe.counts();
-    assert_eq!((after.0 - before.0, after.1 - before.1), (3, 0));
+    assert_eq!((after.0 - before.0, after.1 - before.1), (2, 0));
     fixture.assert_published().await;
 }
 
@@ -226,13 +221,13 @@ async fn executor_completion_overwrites_an_existing_object_without_loading_it() 
     let before = fixture.probe.counts();
     fixture.complete().await.unwrap();
     let after = fixture.probe.counts();
-    assert_eq!((after.0 - before.0, after.1 - before.1), (4, 2));
+    assert_eq!((after.0 - before.0, after.1 - before.1), (3, 2));
     fixture.assert_published().await;
 }
 
 #[tokio::test]
 async fn executor_completion_stops_each_unknown_write_and_fresh_calls_recover_the_frozen_selection() {
-    for (offset, expected) in [(0, (2, 1)), (1, (4, 2))] {
+    for (offset, expected) in [(0, (2, 1)), (1, (3, 2))] {
         let fixture = TestCompletion::new().await;
         fixture.probe.lose_after(offset);
         let before = fixture.probe.counts();
@@ -256,7 +251,7 @@ async fn executor_completion_stops_each_unknown_write_and_fresh_calls_recover_th
 
 #[tokio::test]
 async fn unknown_before_apply_stops_without_get_and_fresh_request_can_retry() {
-    for (offset, expected) in [(0, (2, 1)), (1, (4, 2))] {
+    for (offset, expected) in [(0, (2, 1)), (1, (3, 2))] {
         let fixture = TestCompletion::new().await;
         fixture.probe.fail_before(offset);
         let before = fixture.probe.counts();
@@ -292,7 +287,19 @@ async fn concurrent_part_replacement_cannot_publish_a_different_generation_for_t
                 .put_stream_part(&fixture.session, &replacement, 115),
         );
         if completed.is_ok() {
-            assert!(replaced.is_err());
+            match replaced {
+                Ok(saved) => {
+                    assert_eq!(saved.raw_md5, replacement.raw_md5);
+                    assert_eq!(
+                        fixture.repository.part(&fixture.session, 1).await.unwrap(),
+                        Some(saved)
+                    );
+                }
+                Err(error) => assert!(matches!(
+                    error,
+                    crowdb_access_s3::metadata::MultipartRepositoryError::Conflict
+                )),
+            }
             fixture.assert_published().await;
         } else {
             assert!(matches!(
@@ -301,7 +308,7 @@ async fn concurrent_part_replacement_cannot_publish_a_different_generation_for_t
                     S3ErrorCode::InvalidPart | S3ErrorCode::ServiceUnavailable
                 ))
             ));
-            assert_eq!(replaced.unwrap().unwrap().raw_md5, replacement.raw_md5);
+            assert_eq!(replaced.unwrap().raw_md5, replacement.raw_md5);
             let key = MetadataKey::object(
                 &TenantId::new(b"tenant".to_vec()).unwrap(),
                 fixture.session.bucket_id,

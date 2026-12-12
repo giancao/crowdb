@@ -1,64 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    DatasetError, ManifestRecord, OperationId, ReadCursor, ReadPlan, SampleView, ShuffleSpec, SnapshotId,
-    SnapshotRecord, MAX_BATCH_SIZE,
-};
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct DatasetPublishRequest {
-    pub parent: Option<SnapshotId>,
-    pub manifest: Vec<u8>,
-    pub operation: Option<OperationId>,
-}
-
-impl DatasetPublishRequest {
-    /// # Errors
-    /// Rejects empty or oversized manifest bytes.
-    pub fn validate(&self) -> Result<(), DatasetError> {
-        if self.manifest.is_empty() || self.manifest.len() > 16 * 1024 * 1024 {
-            return Err(DatasetError::InvalidManifest);
-        }
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct DatasetPublishResponse {
-    pub snapshot: SnapshotId,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct DatasetSnapshotRequest {
-    pub snapshot: SnapshotId,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct DatasetSnapshotResponse {
-    pub snapshot: SnapshotRecord,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct DatasetSnapshotsResponse {
-    pub snapshots: Vec<SnapshotRecord>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct DatasetManifestResponse {
-    pub manifest: ManifestRecord,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct DatasetRetentionResponse {
-    pub snapshot: SnapshotId,
-    pub retained: bool,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct DatasetReclaimResponse {
-    pub snapshot: SnapshotId,
-    pub reclaimed: bool,
-}
+use crate::{DatasetError, ReadCursor, ReadPlan, SampleView, ShuffleSpec, SnapshotId, MAX_BATCH_SIZE};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DatasetReadRequest {

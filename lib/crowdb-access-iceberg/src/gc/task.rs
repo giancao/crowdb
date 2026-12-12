@@ -147,13 +147,15 @@ impl GcTask {
                 super::GcSystemScan::validate_cursor(&self.scan_after)?;
             } else {
                 match StorageKey::decode(&self.scan_after)? {
-                    StorageKey::Legacy(IcebergKey::Catalog { catalog, .. })
+                    StorageKey::CatalogOrSystem(IcebergKey::Catalog { catalog, .. })
                         if catalog == self.context.catalog => {}
                     StorageKey::NativeTable(key)
                         if key.table.catalog == self.context.catalog
-                            && self.head.as_ref().map_or(true, |head| {
-                                head.storage_location().storage_path() == Some(key.table)
-                            }) => {}
+                            && self
+                                .head
+                                .as_ref()
+                                .map_or(true, |head| head.storage_location().storage_path() == key.table) => {
+                    }
                     _ => return Err(ValidationError::Key),
                 }
             }

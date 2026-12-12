@@ -1,0 +1,23 @@
+# Copyright 2026-present Gian <crow.db@outlook.com>
+# Licensed under the Apache License, Version 2.0.
+
+[server]
+bind = "0.0.0.0"
+port = 6135
+ssh_known_hosts = "/opt/crowdb/data/ssh/console-known_hosts"
+runtime_dir = "/opt/crowdb/data/console"
+ui_root = "/opt/crowdb/ui"
+node_monitor = "http://127.0.0.1:9095"
+
+[observation]
+route_refresh_interval_ms = 10000
+discovery_cache_ttl_ms = 10000
+sample_interval_ms = 1000
+# A sample must finish while its evidence is still fresh.
+max_age_ms = 3000
+reconcile_interval_ms = 100
+
+[browser]
+topology_poll_ms = 10000
+capacity_poll_ms = 10000
+inactive_poll_ms = 30000

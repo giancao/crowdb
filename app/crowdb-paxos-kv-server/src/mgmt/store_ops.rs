@@ -132,6 +132,7 @@ pub(super) async fn add_store(
     if let Some(ref mr) = state.metrics_registry {
         store.set_metrics_registry(Arc::clone(mr));
     }
+    store.cluster_id.clone_from(&state.config.node.cluster_id);
     store.set_scan_byte_budget(state.config.server.scan_byte_budget);
     store.set_peer_pool_size(state.config.server.peer_pool_size);
     store.set_enable_nagle(state.config.server.enable_nagle);

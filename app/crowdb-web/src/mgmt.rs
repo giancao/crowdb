@@ -21,7 +21,7 @@ pub(crate) use group_ops::{
 };
 #[cfg(feature = "test-util")]
 pub use group_ops::{project_group_for_tests, project_group_with_others_for_tests};
-pub(crate) use kv_service::http_delete_node_server;
+pub(crate) use kv_service::{http_delete_node_server, http_preview_kv_removal};
 pub(crate) use replica_ops::{
     http_add_replica, http_cancel_change, http_get_replica, http_list_replicas, http_remove_replica,
     http_replace_replica, http_retry_change,
@@ -159,7 +159,7 @@ pub(crate) async fn build_hardware_client(
     Some(crowdb_paxos_kv_client::HardwareClient::from_shared(kv))
 }
 
-// ── Metrics proxy (R11) ───────────────────────────────────────────────
+// ── Metrics proxy ───────────────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct MetricsQuery {

@@ -7,7 +7,7 @@ use std::sync::{
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use crowdb_access_iceberg::catalog::{CasOutcome, CatalogStore, StoreError, StoredValue};
-use crowdb_access_iceberg::key::{CatalogScope, IcebergKey, StorageKey, TableStorageKey, TableStorageScope};
+use crowdb_access_iceberg::key::{StorageKey, TableStorageKey, TableStorageScope};
 use crowdb_protocol::chunk_kv::ClientRequestId;
 
 #[derive(Default)]
@@ -24,7 +24,6 @@ pub struct TestStore {
     pub reads: AtomicUsize,
     pub cas_attempts: AtomicUsize,
     pub projection_reads: AtomicUsize,
-    pub legacy_admission_calls: AtomicUsize,
     pub file_scans: AtomicUsize,
     pub fencing_delay_ms: AtomicUsize,
     pub fencing_barrier: Option<Arc<tokio::sync::Barrier>>,
@@ -68,13 +67,10 @@ impl TestStore {
     }
 
     async fn pause_file_location(&self, key: &[u8]) {
-        if matches!(
-            crowdb_access_iceberg::key::IcebergKey::decode(key),
-            Ok(crowdb_access_iceberg::key::IcebergKey::Catalog {
-                scope: crowdb_access_iceberg::key::CatalogScope::FileLocation,
-                ..
-            })
-        ) {
+        if matches!(crowdb_access_iceberg::key::StorageKey::decode(key),
+            Ok(crowdb_access_iceberg::key::StorageKey::NativeTable(table))
+            if table.scope == crowdb_access_iceberg::key::TableStorageScope::File)
+        {
             self.pause_file_mapping().await;
             if let Some(barrier) = &self.file_mapping_barrier {
                 if self.file_mapping_visits.fetch_add(1, Ordering::SeqCst) < 2 {
@@ -87,10 +83,7 @@ impl TestStore {
     fn lose_file_reply(&self, key: &[u8]) -> bool {
         matches!(
             StorageKey::decode(key),
-            Ok(StorageKey::Legacy(IcebergKey::Catalog {
-                scope: CatalogScope::FileLocation,
-                ..
-            }) | StorageKey::NativeTable(TableStorageKey {
+            Ok(StorageKey::NativeTable(TableStorageKey {
                 scope: TableStorageScope::File,
                 ..
             }))
@@ -109,7 +102,7 @@ impl TestStore {
             &self.table_head_pause_before
         };
         if (expected.is_none() || head.pending_operation.is_some() || expected.is_some_and(|bytes| {
-            crowdb_access_iceberg::key::IcebergKey::decode(key).ok()
+            crowdb_access_iceberg::key::StorageKey::decode(key).ok()
                 .and_then(|key| crowdb_access_iceberg::record::StorageRecord::decode(&key, bytes).ok())
                 .is_some_and(|record| matches!(record, crowdb_access_iceberg::record::StorageRecord::TableHead(before) if before.name_epoch < head.name_epoch))
         })) && enabled.swap(false, Ordering::SeqCst) {
@@ -136,11 +129,8 @@ impl TestStore {
                 crowdb_access_iceberg::key::IcebergKey::decode(key)
                     .and_then(|key| crowdb_access_iceberg::record::StorageRecord::decode(&key, value))
             {
-                if matches!(
-                    mapping.state,
-                    crowdb_access_iceberg::namespace::NamespaceMappingState::Reserved
-                        | crowdb_access_iceberg::namespace::NamespaceMappingState::ReservedResource
-                ) {
+                if mapping.state == crowdb_access_iceberg::namespace::NamespaceMappingState::ReservedResource
+                {
                     if let Some(barrier) = &self.namespace_reservation_barrier {
                         if self.namespace_reservation_visits.fetch_add(1, Ordering::SeqCst) < 2 {
                             barrier.wait().await;
@@ -157,8 +147,7 @@ impl TestStore {
                 .and_then(|key| crowdb_access_iceberg::record::StorageRecord::decode(&key, value))
         {
             if expected.is_some()
-                && (authority.pending_operation.is_some()
-                    || authority.creating_child.is_some()
+                && (authority.creating_child.is_some()
                     || authority.rename.is_some()
                     || expected
                         .and_then(|bytes| {
@@ -234,20 +223,8 @@ impl CatalogStore for TestStore {
         }
         self.reads.fetch_add(1, Ordering::SeqCst);
         if matches!(
-            IcebergKey::decode(key),
-            Ok(IcebergKey::Catalog {
-                scope: CatalogScope::MultipartAdmission,
-                ..
-            })
-        ) {
-            self.legacy_admission_calls.fetch_add(1, Ordering::SeqCst);
-        }
-        if matches!(
             StorageKey::decode(key),
-            Ok(StorageKey::Legacy(IcebergKey::Catalog {
-                scope: CatalogScope::MetadataProjection,
-                ..
-            }) | StorageKey::NativeTable(TableStorageKey {
+            Ok(StorageKey::NativeTable(TableStorageKey {
                 scope: TableStorageScope::Projection,
                 ..
             }))
@@ -265,15 +242,6 @@ impl CatalogStore for TestStore {
         identity: ClientRequestId,
     ) -> Result<CasOutcome, StoreError> {
         self.cas_attempts.fetch_add(1, Ordering::SeqCst);
-        if matches!(
-            IcebergKey::decode(key),
-            Ok(IcebergKey::Catalog {
-                scope: CatalogScope::MultipartAdmission,
-                ..
-            })
-        ) {
-            self.legacy_admission_calls.fetch_add(1, Ordering::SeqCst);
-        }
         identity.validate().unwrap();
         if self.yield_operations {
             tokio::task::yield_now().await;

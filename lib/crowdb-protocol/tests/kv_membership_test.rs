@@ -44,6 +44,13 @@ fn installed_and_previous_members_are_canonical_epoch_qualified_configuration() 
         boundary_slot: None,
     };
     record.validate().unwrap();
+    let mut missing = serde_json::to_value(&record).unwrap();
+    assert_eq!(
+        serde_json::from_value::<GroupMembership>(missing.clone()).unwrap(),
+        record
+    );
+    missing.as_object_mut().unwrap().remove("boundary_slot");
+    assert!(serde_json::from_value::<GroupMembership>(missing).is_err());
     record.epoch = 0;
     assert!(record.validate().is_err());
     let key = KvGroupMembersKey {
@@ -96,6 +103,14 @@ fn the_operation_of_a_group_has_one_key_and_names_its_state() {
     assert_eq!(encoded["kind"]["add_replica"]["node_id"], 7);
     assert_eq!(encoded["state"], "running");
     assert_eq!(encoded["step"], "catching_up");
+    for field in ["waiting", "executor", "cancel_requested"] {
+        let mut partial = encoded.clone();
+        partial.as_object_mut().unwrap().remove(field);
+        assert!(
+            serde_json::from_value::<GroupOperation>(partial).is_err(),
+            "{field}"
+        );
+    }
     assert_eq!(
         serde_json::from_value::<GroupOperation>(encoded).unwrap(),
         operation

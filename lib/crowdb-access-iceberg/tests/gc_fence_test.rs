@@ -4,7 +4,7 @@ use crowdb_access_iceberg::{
     key::{NamespaceId, OperationId},
     operation::mutation_identity,
     record::StorageRecord,
-    table::{head_key, TableHead, TableLifecycle},
+    table::{TableHead, TableLifecycle},
 };
 use std::sync::atomic::Ordering;
 
@@ -35,7 +35,9 @@ async fn fixture() -> (common::file::TestFile, GcTask) {
         operation_fence: 1,
         pending_operation: None,
     };
-    let key = head_key(head.catalog, head.table).encode().unwrap();
+    let key = crowdb_access_iceberg::table::storage_head_key(head.storage_location())
+        .encode()
+        .unwrap();
     let bytes = StorageRecord::TableHead(Box::new(head.clone())).encode().unwrap();
     fixture
         .store
@@ -93,7 +95,9 @@ async fn publication_using_pre_sweep_head_cannot_succeed_after_release() {
     let mut candidate = before.clone();
     candidate.generation += 1;
     candidate.operation_fence += 1;
-    let key = head_key(before.catalog, before.table).encode().unwrap();
+    let key = crowdb_access_iceberg::table::storage_head_key(before.storage_location())
+        .encode()
+        .unwrap();
     let before = StorageRecord::TableHead(Box::new(before)).encode().unwrap();
     let after = StorageRecord::TableHead(Box::new(candidate)).encode().unwrap();
     let outcome = fixture
@@ -122,7 +126,7 @@ async fn retiring_legacy_live_work_releases_an_unrecorded_fence() {
     assert!(!retired.paused);
     let mut expected = task.head.as_ref().unwrap().clone();
     expected.operation_fence += 2;
-    let key = head_key(expected.catalog, expected.table);
+    let key = crowdb_access_iceberg::table::storage_head_key(expected.storage_location());
     let stored = fixture.store.get(&key.encode().unwrap()).await.unwrap().unwrap();
     assert_eq!(
         StorageRecord::decode(&key, &stored.bytes).unwrap(),
@@ -138,7 +142,7 @@ async fn retiring_unfenced_live_work_does_not_change_the_ready_head() {
     assert!(repository.create(&task).await.is_err());
     seed_legacy_task(&fixture.store, &task).await;
     let head = task.head.as_ref().unwrap();
-    let key = head_key(head.catalog, head.table);
+    let key = crowdb_access_iceberg::table::storage_head_key(head.storage_location());
     let before = fixture.store.get(&key.encode().unwrap()).await.unwrap().unwrap();
     let retired = repository.retire_live(&task).await.unwrap();
     assert_eq!(retired.phase, GcPhase::Complete);
@@ -178,7 +182,9 @@ async fn changed_table_generation_rejects_gc_before_deletion() {
     let mut after = before.clone();
     after.generation += 1;
     after.operation_fence += 1;
-    let key = head_key(before.catalog, before.table).encode().unwrap();
+    let key = crowdb_access_iceberg::table::storage_head_key(before.storage_location())
+        .encode()
+        .unwrap();
     let before = StorageRecord::TableHead(Box::new(before.clone()))
         .encode()
         .unwrap();

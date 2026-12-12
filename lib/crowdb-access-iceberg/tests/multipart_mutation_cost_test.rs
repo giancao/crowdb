@@ -41,7 +41,6 @@ async fn complete_passes_known_states_and_selection_without_confirmation_reads()
             .repository
             .prepare_stream_publication(&frozen, &selection, 103)
             .await
-            .unwrap()
             .unwrap(),
     );
     assert_eq!(fixture.delta(before), (5, 2));
@@ -129,7 +128,6 @@ async fn unknown_part_reply_has_no_confirmation_get_and_full_retry_preserves_oth
             .repository
             .prepare_stream_publication(&frozen, &selection, 105)
             .await
-            .unwrap()
             .unwrap(),
     );
     let (_, record) = applied(fixture.repository.publish(&publishing).await.unwrap());
@@ -210,7 +208,6 @@ async fn a_replacement_after_freeze_cannot_change_the_selected_file_and_changed_
             .repository
             .prepare_stream_publication(&frozen, &selection, 104)
             .await
-            .unwrap()
             .unwrap(),
     );
     let (_, record) = applied(fixture.repository.publish(&publishing).await.unwrap());
@@ -257,7 +254,6 @@ async fn unknown_completion_mutations_do_not_read_to_confirm_and_retry_from_dura
                     .repository
                     .prepare_stream_publication(&frozen, &selection, 103)
                     .await
-                    .unwrap()
                     .unwrap(),
             );
             fixture.file.store.fail_after.store(

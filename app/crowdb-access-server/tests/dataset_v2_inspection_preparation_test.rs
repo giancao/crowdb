@@ -6,6 +6,7 @@ use crowdb_access_dataset::*;
 use dataset::{TestDatasetHttp, TestStore};
 use reqwest::Client;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::sync::{atomic::Ordering, Arc};
 
 #[derive(serde::Serialize)]
@@ -16,13 +17,8 @@ struct TestVersioned<T> {
 fn scoped(prefix: &[u8], identity: &DatasetIdentity, snapshot: SnapshotId) -> Vec<u8> {
     [prefix, &identity.key().unwrap(), snapshot.as_bytes()].concat()
 }
-async fn fixture(opaque: bool) -> (Arc<TestStore>, TestDatasetHttp, String, Vec<u8>, Vec<u8>) {
-    let store = Arc::new(TestStore::default());
-    let authority = DatasetAuthority::new(store.clone());
-    let identity = DatasetIdentity::new(NamespacePath::root(), "legacy-inspection").unwrap();
-    authority.create_dataset(identity.clone()).await.unwrap();
-    let snapshot = SnapshotId::random();
-    let manifest = ManifestRecord {
+fn manifest(snapshot: SnapshotId) -> ManifestRecord {
+    ManifestRecord {
         version: 1,
         snapshot,
         schema: SchemaRecord {
@@ -41,7 +37,14 @@ async fn fixture(opaque: bool) -> (Arc<TestStore>, TestDatasetHttp, String, Vec<
                 }],
             })
             .collect(),
-    };
+    }
+}
+async fn fixture(opaque: bool) -> (Arc<TestStore>, TestDatasetHttp, String, Vec<u8>, Vec<u8>) {
+    let store = Arc::new(TestStore::default());
+    let authority = DatasetAuthority::new(store.clone());
+    let identity = DatasetIdentity::new(NamespacePath::root(), "legacy-inspection").unwrap();
+    authority.create_dataset(identity.clone()).await.unwrap();
+    let snapshot = SnapshotId::random();
     let publication = SnapshotPublication {
         snapshot,
         parent: None,
@@ -49,17 +52,37 @@ async fn fixture(opaque: bool) -> (Arc<TestStore>, TestDatasetHttp, String, Vec<
         manifest: if opaque {
             b"opaque".to_vec()
         } else {
-            bincode::serialize(&manifest).unwrap()
+            bincode::serialize(&manifest(snapshot)).unwrap()
         },
         state: PublicationState::Published,
     };
+    let binding = json!({
+        "version": 2,
+        "snapshot": snapshot,
+        "parent": null,
+        "operation": publication.operation,
+        "manifest_sha256": <[u8; 32]>::from(Sha256::digest(&publication.manifest)),
+        "initial_split": null,
+        "expires_at": 86_400,
+    });
+    assert!(matches!(
+        store
+            .compare_exchange(
+                &scoped(b"DS\0CB\0", &identity, snapshot),
+                None,
+                &serde_json::to_vec(&binding).unwrap()
+            )
+            .await
+            .unwrap(),
+        CasOutcome::Applied(_)
+    ));
     store
         .compare_exchange(
             &scoped(b"DS\0S\0", &identity, snapshot),
             None,
             &bincode::serialize(&TestVersioned {
-                version: 1,
-                payload: SnapshotRecord { publication },
+                version: 2,
+                payload: (SnapshotRecord { publication }, 86_400_u64),
             })
             .unwrap(),
         )
@@ -72,11 +95,14 @@ async fn fixture(opaque: bool) -> (Arc<TestStore>, TestDatasetHttp, String, Vec<
             &head,
             None,
             &bincode::serialize(&TestVersioned {
-                version: 1,
-                payload: HeadRecord {
-                    latest: Some(snapshot),
-                    stable: None,
-                },
+                version: 4,
+                payload: (
+                    HeadRecord {
+                        latest: Some(snapshot),
+                        stable: None,
+                    },
+                    OperationId::random(),
+                ),
             })
             .unwrap(),
         )
@@ -106,9 +132,8 @@ async fn response(request: reqwest::RequestBuilder, expected: u16) -> Value {
 async fn inspection_post_finishes_once_without_rewriting_legacy_progress() {
     let (store, test, endpoint, progress, old) = fixture(false).await;
     let client = Client::new();
-    let status = response(client.get(format!("{endpoint}/inspection")), 200).await;
-    assert_eq!(status["state"], "preparing");
-    assert_eq!(status["revision"], "7");
+    let status = response(client.get(format!("{endpoint}/inspection")), 500).await;
+    assert_eq!(status["code"], "integrity");
     let before = store.mutations.load(Ordering::Relaxed);
     let ready = response(client.post(format!("{endpoint}/inspection")), 200).await;
     assert_eq!(ready["state"], "ready");

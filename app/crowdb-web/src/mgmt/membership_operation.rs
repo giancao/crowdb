@@ -49,9 +49,16 @@ pub(crate) enum Removal {
     /// The replica is removed, or the group with its last replica.
     Done,
     /// The operation goes on: the group view reports where it stands.
-    Going,
+    Going(RemovalProgress),
     /// The operation came to rest without removing the replica.
     Rested(GroupOperation),
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct RemovalProgress {
+    operation_id: u64,
+    step: Option<crowdb_protocol::kv_membership::ChangeStep>,
+    waiting: String,
 }
 
 /// Submit the removal of `replica_id` and follow it for up to `wait`. The
@@ -111,14 +118,24 @@ async fn followed(
     wait: Duration,
 ) -> Result<Removal> {
     let ops = ctx.membership_ops();
-    let followed = submission::follow(&ops, store_id, group_id, id, FOLLOW_EVERY, |_| {});
+    let mut progress = RemovalProgress {
+        operation_id: id,
+        step: None,
+        waiting: String::new(),
+    };
+    let followed = submission::follow(&ops, store_id, group_id, id, FOLLOW_EVERY, |seen| {
+        if let submission::Followed::Record(record) = seen {
+            progress.step = record.step;
+            progress.waiting.clone_from(&record.waiting);
+        }
+    });
     Ok(match tokio::time::timeout(wait, followed).await {
         Ok(Ok(rested)) if rested.state == GroupOperationState::Succeeded => Removal::Done,
         Ok(Ok(rested)) => Removal::Rested(rested),
         // Not at rest within the wait. Or the record of a later operation
         // has replaced this one's: how it ended is no longer recorded, and
         // the group view shows what the group holds now.
-        Err(_) | Ok(Err(Error::NotFound { .. })) => Removal::Going,
+        Err(_) | Ok(Err(Error::NotFound { .. })) => Removal::Going(progress),
         Ok(Err(error)) => return Err(error),
     })
 }

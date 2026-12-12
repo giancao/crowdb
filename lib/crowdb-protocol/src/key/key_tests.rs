@@ -94,6 +94,7 @@ fn roundtrip_free_block_key() {
     };
     let bytes = k.to_bytes();
     assert_eq!(bytes.len(), 39);
+    assert!(FreeBlockKey::from_bytes(&bytes[..31]).is_err());
     assert_eq!(FreeBlockKey::from_bytes(&bytes), Ok(k));
 }
 

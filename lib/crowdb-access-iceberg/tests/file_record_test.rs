@@ -1,6 +1,6 @@
 use crowdb_access_iceberg::file::{
-    file_key, location_key, ChunkRoot, ContentFormat, FileContent, FileKind, FileMapping, FileRecord,
-    FormatHint, InlineCodec, TableLocation, MAX_COMPRESSION_INPUT_BYTES, MAX_INLINE_BYTES,
+    ChunkRoot, ContentFormat, FileContent, FileKind, FileRecord, FormatHint, InlineCodec, TableLocation,
+    MAX_COMPRESSION_INPUT_BYTES, MAX_INLINE_BYTES,
 };
 use crowdb_access_iceberg::key::{CatalogId, FileId, TableId};
 use crowdb_access_iceberg::record::{StorageRecord, MAX_RECORD_BYTES};
@@ -12,7 +12,7 @@ fn record(input: &[u8]) -> FileRecord {
     FileRecord {
         file: FileId::random(),
         location: TableLocation {
-            storage_namespace: None,
+            storage_namespace: crowdb_access_iceberg::key::NamespaceId::random(),
             catalog: CatalogId::random(),
             table: TableId::random(),
         }
@@ -57,7 +57,7 @@ fn complete_chunk_locations_round_trip_without_a_file_sha256() {
     file.digest = [0; 32];
     file.content = content;
     file.validate().unwrap();
-    let key = file_key(file.location.table().catalog, file.file);
+    let key = crowdb_access_iceberg::file::canonical_file_key(&file.location);
     let encoded = StorageRecord::File(Box::new(file.clone())).encode().unwrap();
     assert_eq!(
         StorageRecord::decode(&key, &encoded).unwrap(),
@@ -138,32 +138,34 @@ fn binding_a_use_cannot_repair_invalid_immutable_authority() {
 }
 
 #[test]
-fn file_records_and_exact_location_mappings_are_key_bound() {
+fn file_records_bind_the_exact_storage_location() {
     for input in [b"{}".to_vec(), vec![b' '; MAX_COMPRESSION_INPUT_BYTES]] {
         let file = record(&input);
-        let key = file_key(file.location.table().catalog, file.file);
+        let key = crowdb_access_iceberg::file::canonical_file_key(&file.location);
         let value = StorageRecord::File(Box::new(file.clone()));
         let bytes = value.encode().unwrap();
         assert!(bytes.len() < MAX_RECORD_BYTES);
         assert_eq!(StorageRecord::decode(&key, &bytes).unwrap(), value);
-        assert!(StorageRecord::decode(&file_key(CatalogId::random(), file.file), &bytes).is_err());
+        for table in [
+            TableLocation {
+                catalog: CatalogId::random(),
+                ..file.location.table()
+            },
+            TableLocation {
+                table: TableId::random(),
+                ..file.location.table()
+            },
+        ] {
+            let other = table.file(file.location.relative_key()).unwrap();
+            assert!(
+                StorageRecord::decode(&crowdb_access_iceberg::file::canonical_file_key(&other), &bytes)
+                    .is_err()
+            );
+        }
+        let other = file.location.table().file("metadata/other.json").unwrap();
         assert!(
-            StorageRecord::decode(&file_key(file.location.table().catalog, FileId::random()), &bytes)
-                .is_err()
+            StorageRecord::decode(&crowdb_access_iceberg::file::canonical_file_key(&other), &bytes).is_err()
         );
-        let mapping = StorageRecord::FileMapping(FileMapping {
-            location: file.location.clone(),
-            file: file.file,
-        });
-        let bytes = mapping.encode().unwrap();
-        let key = location_key(&file.location);
-        assert_eq!(
-            crowdb_access_iceberg::key::IcebergKey::decode(&key.encode().unwrap()).unwrap(),
-            key
-        );
-        assert_eq!(StorageRecord::decode(&key, &bytes).unwrap(), mapping);
-        let other = file.location.table().file("metadata/0002.json").unwrap();
-        assert!(StorageRecord::decode(&location_key(&other), &bytes).is_err());
     }
 }
 
@@ -215,7 +217,7 @@ fn chunk_roots_are_fixed_size_and_invalid_hints_do_not_replace_canonical_bytes()
     });
     assert!(file.usable_hint().is_none());
     file.validate().unwrap();
-    let key = file_key(file.location.table().catalog, file.file);
+    let key = crowdb_access_iceberg::file::canonical_file_key(&file.location);
     let value = StorageRecord::File(Box::new(file.clone()));
     assert_eq!(
         StorageRecord::decode(&key, &value.encode().unwrap()).unwrap(),
@@ -238,7 +240,7 @@ fn file_decoder_rejects_unknown_tags_and_incoherent_storage_variants() {
     use crowdb_protocol::iceberg_fb as fb;
     use flatbuffers::FlatBufferBuilder;
     let file = record(b"{}");
-    let key = file_key(file.location.table().catalog, file.file);
+    let key = crowdb_access_iceberg::file::canonical_file_key(&file.location);
     for (kind, format, storage, length, payload, digest_length) in [
         (255, 0, 0, 2, true, 32),
         (0, 255, 0, 2, true, 32),

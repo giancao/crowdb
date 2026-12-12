@@ -3,11 +3,7 @@
 
 #[path = "common/storage.rs"]
 mod storage;
-use crowdb_protocol::{
-    disk_storage::DiskGroupIdReservation,
-    diskdb::rpc::DiskGroupValue,
-    key::{DiskGroupKey, TextKey},
-};
+use crowdb_protocol::{disk_storage::DiskGroupIdReservation, key::DiskGroupKey};
 use storage::TestStorage;
 
 #[tokio::test]
@@ -39,7 +35,7 @@ async fn numeric_group_id_cannot_be_reserved_at_two_hardware_locations() {
 }
 
 #[tokio::test]
-async fn allocation_skips_legacy_groups_and_retains_unique_unpublished_reservations() {
+async fn allocation_skips_existing_groups_and_retains_unique_unpublished_reservations() {
     let fixture = TestStorage::start().await;
     let hw = &fixture.hardware;
     let retained = storage::record(1);
@@ -64,32 +60,9 @@ async fn allocation_skips_legacy_groups_and_retains_unique_unpublished_reservati
 }
 
 #[tokio::test]
-async fn legacy_conflicts_and_unknown_reservation_versions_are_not_adopted() {
+async fn unknown_reservation_versions_are_not_adopted() {
     let fixture = TestStorage::start().await;
     let hw = &fixture.hardware;
-    let legacy = DiskGroupKey {
-        rack_id: 4,
-        node_id: 5,
-        disk_group_id: 300,
-    };
-    hw.kv()
-        .put(
-            0,
-            0,
-            legacy.to_path().as_bytes(),
-            &serde_json::to_vec(&DiskGroupValue::default()).unwrap(),
-            None,
-        )
-        .await
-        .unwrap();
-    assert!(hw
-        .reserve_disk_group_id(&DiskGroupKey {
-            rack_id: 1,
-            node_id: 2,
-            disk_group_id: 300
-        })
-        .await
-        .is_err());
     let key = DiskGroupKey {
         rack_id: 1,
         node_id: 2,

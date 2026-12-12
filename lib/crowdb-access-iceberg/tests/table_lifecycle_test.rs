@@ -11,19 +11,16 @@ mod fixture;
 #[path = "common/namespace_store.rs"]
 mod namespace_store;
 
-#[path = "common/legacy_table_drop.rs"]
-mod legacy;
-
 use creation::TestCreation;
 use crowdb_access_iceberg::{
     catalog::CatalogStore,
-    key::{CatalogScope, IcebergKey, OperationId},
+    key::{OperationId, StorageKey, TableStorageKey, TableStorageScope},
     namespace::{NamespaceDropper, NamespaceRepository},
     operation::RequestIdentity,
     record::StorageRecord,
     table::{
-        head_key, TableHead, TableLifecycle, TableLifecycleAction, TableLifecyclePhase,
-        TableLifecycleRequest, TableLifecycles, TableRepository,
+        TableHead, TableLifecycle, TableLifecycleAction, TableLifecycleRequest, TableLifecycles,
+        TableRepository,
     },
 };
 use std::sync::atomic::Ordering;
@@ -63,18 +60,13 @@ async fn setup(mode: u8) -> (TestCreation, TableLifecycleRequest) {
 }
 
 async fn assert_finished(test: &TestCreation, request: &TableLifecycleRequest, before: &TableHead) {
-    assert!(TableLifecycles::new(test.fixture.store.clone())
-        .load(request.context, request.identity.operation)
-        .await
-        .unwrap()
-        .is_none());
     let tables = TableRepository::new(test.fixture.store.clone());
     assert!(tables
         .select(request.context, test.parent.namespace, "events")
         .await
         .unwrap()
         .is_none());
-    let key = head_key(request.context.catalog, before.table);
+    let key = crowdb_access_iceberg::table::storage_head_key(before.storage_location());
     let value = test
         .fixture
         .store
@@ -100,7 +92,7 @@ async fn assert_finished(test: &TestCreation, request: &TableLifecycleRequest, b
                 .load()
                 .iter()
                 .filter_map(|(key, value)| {
-                    let key = IcebergKey::decode(key).unwrap();
+                    let key = StorageKey::decode(key).unwrap();
                     match StorageRecord::decode(&key, &value.bytes).unwrap() {
                         StorageRecord::TablePurgeTask(task) => Some(task),
                         _ => None,
@@ -121,7 +113,6 @@ async fn assert_finished(test: &TestCreation, request: &TableLifecycleRequest, b
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(parent.pending_operation.is_none());
             let selected = tables
                 .select(request.context, parent.namespace, name)
                 .await
@@ -162,11 +153,11 @@ async fn lifecycle_recovery_survives_every_durable_lost_response_without_file_io
                 .iter()
                 .filter(|(key, _)| {
                     matches!(
-                        IcebergKey::decode(key).unwrap(),
-                        IcebergKey::Catalog {
-                            scope: CatalogScope::File | CatalogScope::FileLocation,
+                        StorageKey::decode(key).unwrap(),
+                        StorageKey::NativeTable(TableStorageKey {
+                            scope: TableStorageScope::File,
                             ..
-                        }
+                        })
                     )
                 })
                 .map(|(key, value)| (key.clone(), value.clone()))
@@ -254,93 +245,4 @@ async fn namespace_can_drop_after_table_drop_or_cross_namespace_move() {
             .unwrap();
         assert_eq!(result.status, 204);
     }
-}
-
-#[tokio::test]
-async fn legacy_cleanup_cannot_remove_a_source_recreated_before_recovery() {
-    let (test, request) = setup(1).await;
-    let before = TableRepository::new(test.fixture.store.clone())
-        .select(request.context, test.parent.namespace, "events")
-        .await
-        .unwrap()
-        .unwrap()
-        .head;
-    legacy::install(
-        test.fixture.store.clone(),
-        &request,
-        before,
-        TableLifecyclePhase::Published,
-    )
-    .await;
-    let mut recreated = test.request.clone();
-    recreated.identity.operation = OperationId::random();
-    test.creator().create(&recreated).await.unwrap();
-    let tables = TableRepository::new(test.fixture.store.clone());
-    let replacement = tables
-        .select(request.context, test.parent.namespace, "events")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        TableLifecycles::new(test.fixture.store.clone())
-            .resume(request.context, request.identity.operation)
-            .await
-            .unwrap()
-            .status,
-        204
-    );
-    assert_eq!(
-        tables
-            .select(request.context, test.parent.namespace, "events")
-            .await
-            .unwrap(),
-        Some(replacement)
-    );
-}
-
-#[tokio::test]
-async fn lifecycle_records_reject_metadata_mutation_foreign_keys_and_retired_contexts() {
-    let (test, request) = setup(1).await;
-    let manager = TableLifecycles::new(test.fixture.store.clone());
-    let before = TableRepository::new(test.fixture.store.clone())
-        .select(request.context, test.parent.namespace, "events")
-        .await
-        .unwrap()
-        .unwrap()
-        .head;
-    let operation = legacy::install(
-        test.fixture.store.clone(),
-        &request,
-        before,
-        TableLifecyclePhase::Prepared,
-    )
-    .await;
-    let mut corrupted = operation.clone();
-    corrupted.candidate.generation += 1;
-    assert!(StorageRecord::TableLifecycleOperation(Box::new(corrupted))
-        .encode()
-        .is_err());
-    let mut corrupted = operation.clone();
-    corrupted.candidate.namespace = crowdb_access_iceberg::key::NamespaceId::random();
-    assert!(StorageRecord::TableLifecycleOperation(Box::new(corrupted))
-        .encode()
-        .is_err());
-    let mut corrupted = operation.clone();
-    corrupted.source.name_epoch += 1;
-    assert!(StorageRecord::TableLifecycleOperation(Box::new(corrupted))
-        .encode()
-        .is_err());
-    let mut foreign = operation.clone();
-    foreign.identity.operation = OperationId::random();
-    let bytes = StorageRecord::TableLifecycleOperation(Box::new(operation))
-        .encode()
-        .unwrap();
-    assert!(StorageRecord::decode(&foreign.key(), &bytes).is_err());
-    test.fixture
-        .root(
-            request.context,
-            crowdb_access_iceberg::catalog::RootState::Fencing,
-        )
-        .await;
-    assert!(manager.execute(&request).await.is_err());
 }

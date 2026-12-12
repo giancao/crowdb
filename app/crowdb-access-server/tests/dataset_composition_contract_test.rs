@@ -121,6 +121,58 @@ async fn retired_composition_workflow_writes_never_access_storage() {
     test.stop().await;
 }
 
+#[tokio::test]
+async fn retired_draft_records_are_invisible_to_status_and_abandon() {
+    use crowdb_access_dataset::{
+        CasOutcome, DatasetIdentity, DatasetStore, NamespacePath, OperationId, SnapshotId,
+    };
+
+    let store = Arc::new(TestStore::default());
+    let test = TestDatasetHttp::start_payload(store.clone()).await;
+    let client = Client::new();
+    let (root, snapshot) = common::fixture(&client, &test.origin).await;
+    let identity = DatasetIdentity::new(NamespacePath::root(), "splits").unwrap();
+    let snapshot = SnapshotId::from_bytes(&hex::decode(snapshot).unwrap()).unwrap();
+    let schema = test
+        .authority
+        .get_manifest(&identity, snapshot)
+        .await
+        .unwrap()
+        .schema;
+    let operation = OperationId::from_bytes(&[7; 16]).unwrap();
+    let policy = json!({"overlap":"Disjoint","coverage":"AllowUnassigned"});
+    let composition = json!({
+        "draft":{"record":{"version":3,"operation":operation,"parent":snapshot,
+            "parent_split_revision":null,"source":"All","revision":1,"edit_pages":0,
+            "source_lease_deadline":0,"progress":"Editing"},"schema":schema,"splits":[],
+            "policy":policy,"preparation":null},"edit":null,"journal":[],"evaluation":null
+    });
+    let split = json!({
+        "record":{"version":1,"operation":operation,"snapshot":snapshot,"expected_revision":null,
+            "revision":1,"policy":policy,"splits":[],"progress":"Editing"},
+        "work_version":1,"initial":false,"edit":null,"evaluation":null,"source_leases":[]
+    });
+    for (prefix, route, value) in [
+        (b"DS\0CD\0", "compositions", composition),
+        (b"DS\0SD\0", "split-drafts", split),
+    ] {
+        let key = [prefix.as_slice(), &identity.key().unwrap(), operation.as_bytes()].concat();
+        let bytes = serde_json::to_vec(&value).unwrap();
+        assert!(matches!(
+            store.compare_exchange(&key, None, &bytes).await.unwrap(),
+            CasOutcome::Applied(_)
+        ));
+        let url = format!("{root}/{route}/{operation}");
+        let before = store.mutations.load(Ordering::Relaxed);
+        response(client.get(&url), 404).await;
+        response(client.delete(&url).json(&json!({"expected_revision":"1"})), 404).await;
+        assert_eq!(store.mutations.load(Ordering::Relaxed), before);
+        assert_eq!(store.get(&key).await.unwrap().unwrap().bytes, bytes);
+    }
+    drop(client);
+    test.stop().await;
+}
+
 async fn create_upload(client: &Client, root: &str, upload: &str) {
     response(
         client

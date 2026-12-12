@@ -6,7 +6,7 @@ mod fixture;
 use std::sync::{atomic::Ordering, Arc};
 
 use crowdb_access_iceberg::catalog::{CatalogContext, CatalogError, CatalogStore, RootState};
-use crowdb_access_iceberg::file::{location_key, FileContent, FileRepository};
+use crowdb_access_iceberg::file::{FileContent, FileRepository};
 use crowdb_access_iceberg::key::{CatalogId, FileId};
 use crowdb_access_iceberg::operation::mutation_identity;
 use crowdb_protocol::chunkdb::rpc::Location;
@@ -137,7 +137,11 @@ async fn competing_candidates_select_one_file_and_retain_orphan_authority() {
         }
         assert!(fixture
             .store
-            .get(&location_key(&first.location).encode().unwrap())
+            .get(
+                &crowdb_access_iceberg::file::canonical_file_key(&first.location)
+                    .encode()
+                    .unwrap()
+            )
             .await
             .unwrap()
             .is_some());
@@ -154,7 +158,9 @@ async fn corrupt_bindings_and_retired_contexts_fail_closed() {
     collision.location = fixture.table.file("metadata/two.json").unwrap();
     collision.file = FileId::random();
     repository.publish(fixture.context, &collision).await.unwrap();
-    let key = location_key(&candidate.location).encode().unwrap();
+    let key = crowdb_access_iceberg::file::canonical_file_key(&candidate.location)
+        .encode()
+        .unwrap();
     let previous = fixture.store.get(&key).await.unwrap().unwrap();
     fixture
         .store
@@ -189,4 +195,18 @@ async fn corrupt_bindings_and_retired_contexts_fail_closed() {
         repository.publish(fixture.context, &collision).await,
         Err(CatalogError::Conflict)
     ));
+}
+
+#[tokio::test]
+async fn native_file_authority_rejects_retired_file_mapping_record() {
+    let fixture = TestFile::new(common::TestStore::default()).await;
+    let location = fixture.table.file("data.parquet").unwrap();
+    let key = crowdb_access_iceberg::file::canonical_file_key(&location);
+    assert_eq!(
+        crowdb_access_iceberg::record::StorageRecord::decode_storage(
+            &key,
+            include_bytes!("fixtures/file-mapping.bin")
+        ),
+        Err(crowdb_access_iceberg::error::ValidationError::Record)
+    );
 }

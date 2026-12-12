@@ -306,7 +306,7 @@ async fn verify_online_requires_original_medium(fixture: &TestStorageApi, path: 
 }
 
 #[tokio::test]
-async fn compatibility_delete_cannot_drop_an_unverified_legacy_physical_disk() {
+async fn missing_receipt_is_not_found_and_retired_delete_preserves_membership() {
     use crowdb_protocol::{
         common::DiskId,
         key::{DiskGroupKey, DiskKey, TextKey},
@@ -365,8 +365,27 @@ async fn compatibility_delete_cannot_drop_an_unverified_legacy_physical_disk() {
         "/api/nodes/2/disk-groups/3/disks/{}",
         key.disk_id.to_display_string()
     );
-    let response = request(&fixture.app, "DELETE", &path, None, StatusCode::CONFLICT).await;
-    assert!(response["error"].as_str().unwrap().contains("Offline/Remove"));
+    request(
+        &fixture.app,
+        "GET",
+        &format!("{path}/lifecycle"),
+        None,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(path)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(
         fixture
             .hardware

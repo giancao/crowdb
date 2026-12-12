@@ -135,19 +135,22 @@ async fn seed_hardware(hw: &HardwareClient) {
         DG_ID,
         &DiskGroupValue {
             status: HwStatus::Up as i32,
-            disk_ids: disk_ids.clone(),
+            disk_ids: Vec::new(),
             name: String::new(),
         },
     )
     .await
     .unwrap();
     for disk_id in disk_ids {
-        hw.add_disk(
-            1,
-            10,
-            DG_ID,
-            &disk_id,
-            &DiskValue {
+        crowdb_paxos_kv_client::test_storage::admit_metadata_disk(
+            hw,
+            &crowdb_protocol::key::DiskKey {
+                rack_id: 1,
+                node_id: 10,
+                disk_group_id: DG_ID,
+                disk_id,
+            },
+            DiskValue {
                 disk_type: DiskType::BlockSsd as i32,
                 capacity_units: 512,
                 zone_size_units: 128,

@@ -116,7 +116,7 @@ impl ControlClient {
         )
         .await
     }
-    /// Reads legacy publication receipts. Current pointer updates create no receipt history.
+    /// Queries the public commit status. Current pointer updates return no stored receipt.
     /// # Errors
     /// Returns capability, transport, invalid response or service errors.
     pub async fn commit_status(&self, attempt: &OpaqueId) -> Result<Option<CommitReceipt>, Error> {

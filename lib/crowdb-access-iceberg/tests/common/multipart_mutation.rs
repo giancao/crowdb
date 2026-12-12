@@ -1,3 +1,5 @@
+#[path = "multipart_stream.rs"]
+mod stream;
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
@@ -7,7 +9,7 @@ use crowdb_access_iceberg::{
     catalog::{CasOutcome, CatalogStore, StoreError, StoredValue},
     file::{
         FileContent, FileIdentity, MultipartMutation, MultipartPart, MultipartPhase, MultipartRepository,
-        MultipartSelection, MultipartSession, MultipartStreamPart,
+        MultipartSelection, MultipartSession,
     },
     key::{CatalogScope, FileId, IcebergKey},
     operation::mutation_identity,
@@ -113,10 +115,9 @@ impl TestUpload {
                 file: FileId::random(),
                 ..self.session.owner
             },
-            tree: None,
-            stream: Some(MultipartStreamPart {
-                length: bytes.len() as u64,
-                content: FileContent::from_locations(
+            stream: stream::from_content(
+                bytes.len() as u64,
+                FileContent::from_locations(
                     &[Location {
                         chunk_id: Some(ChunkId {
                             high: 7,
@@ -132,7 +133,7 @@ impl TestUpload {
                     format!("{:x}", Md5::digest(bytes)),
                 )
                 .unwrap(),
-            }),
+            ),
         }
     }
 

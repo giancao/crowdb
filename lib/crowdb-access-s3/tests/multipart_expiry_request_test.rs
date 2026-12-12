@@ -19,7 +19,7 @@ use expiry::*;
 #[tokio::test]
 async fn expired_refresh_reuses_the_freshly_loaded_authority_for_abort() {
     for abort in [false, true] {
-        let test = TestExpiry::new(false).await;
+        let test = TestExpiry::new().await;
         let before = test.probe.counts();
         let result = test.executor.refresh_multipart(&test.session, abort).await;
         if abort {
@@ -42,7 +42,7 @@ async fn expired_refresh_reuses_the_freshly_loaded_authority_for_abort() {
 #[tokio::test]
 async fn expired_identity_admission_counts_its_bucket_read_without_reloading_the_upload() {
     for abort in [false, true] {
-        let test = TestExpiry::new(false).await;
+        let test = TestExpiry::new().await;
         let before = test.probe.counts();
         let result = test
             .executor
@@ -74,7 +74,7 @@ async fn expired_identity_admission_counts_its_bucket_read_without_reloading_the
 async fn unknown_abort_stops_both_request_paths_and_restart_reads_the_durable_result() {
     for identity in [false, true] {
         for before_apply in [false, true] {
-            let test = TestExpiry::new(false).await;
+            let test = TestExpiry::new().await;
             if before_apply {
                 test.probe.fail_before(0);
             } else {
@@ -107,7 +107,7 @@ async fn unknown_abort_stops_both_request_paths_and_restart_reads_the_durable_re
 
 #[tokio::test]
 async fn expired_request_uses_a_returned_aborted_winner_without_readback() {
-    let test = TestExpiry::new(false).await;
+    let test = TestExpiry::new().await;
     let mut winner = test.repository.load(&test.session).await.unwrap().unwrap();
     winner.revision += 1;
     winner.phase = MultipartPhase::Aborted;
@@ -126,7 +126,7 @@ async fn expired_request_uses_a_returned_aborted_winner_without_readback() {
 
 #[tokio::test]
 async fn completion_winning_the_session_cas_is_never_overwritten_by_expiry() {
-    let test = TestExpiry::new(false).await;
+    let test = TestExpiry::new().await;
     let winner = test.completion_winner().await;
     test.probe.conflict(test.key(), winner.encode().unwrap(), 0);
     let before = test.probe.counts();
@@ -139,36 +139,8 @@ async fn completion_winning_the_session_cas_is_never_overwritten_by_expiry() {
 }
 
 #[tokio::test]
-async fn pending_pointer_recovery_retains_its_authority_and_generation_reads() {
-    let test = TestExpiry::new(true).await;
-    assert!(test
-        .repository
-        .load(&test.session)
-        .await
-        .unwrap()
-        .unwrap()
-        .pending
-        .is_some());
-    let before = test.probe.counts();
-    assert_eq!(
-        test.executor
-            .refresh_multipart(&test.session, true)
-            .await
-            .unwrap()
-            .phase,
-        MultipartPhase::Aborted
-    );
-    assert_eq!(
-        test.delta(before),
-        (4, 2),
-        "initial load plus pending authority, generation and pointer"
-    );
-    test.retained(MultipartPhase::Aborted).await;
-}
-
-#[tokio::test]
 async fn independent_public_abort_keeps_its_fresh_load_for_stale_callers() {
-    let test = TestExpiry::new(false).await;
+    let test = TestExpiry::new().await;
     let before = test.probe.counts();
     assert_eq!(
         test.repository.abort(&test.session).await.unwrap().phase,
@@ -187,7 +159,7 @@ async fn independent_public_abort_keeps_its_fresh_load_for_stale_callers() {
 #[tokio::test]
 async fn foreign_request_bindings_never_reach_an_abort_mutation() {
     for identity in 0..3 {
-        let test = TestExpiry::new(false).await;
+        let test = TestExpiry::new().await;
         let mut foreign = test.session.clone();
         match identity {
             0 => foreign.object_key = b"another".to_vec(),
@@ -204,7 +176,7 @@ async fn foreign_request_bindings_never_reach_an_abort_mutation() {
         assert_eq!(test.delta(before), (1, 0));
         test.retained(MultipartPhase::Open).await;
     }
-    let test = TestExpiry::new(false).await;
+    let test = TestExpiry::new().await;
     let before = test.probe.counts();
     assert!(matches!(
         test.executor
@@ -218,7 +190,7 @@ async fn foreign_request_bindings_never_reach_an_abort_mutation() {
 
 #[tokio::test]
 async fn an_aborted_observation_with_a_foreign_identity_is_rejected_without_reload() {
-    let test = TestExpiry::new(false).await;
+    let test = TestExpiry::new().await;
     let mut winner = test.repository.load(&test.session).await.unwrap().unwrap();
     winner.revision += 1;
     winner.phase = MultipartPhase::Aborted;
@@ -235,7 +207,7 @@ async fn an_aborted_observation_with_a_foreign_identity_is_rejected_without_relo
 
 #[tokio::test]
 async fn refresh_uses_the_current_expiry_instead_of_a_stale_callers_deadline() {
-    let test = TestExpiry::new(false).await;
+    let test = TestExpiry::new().await;
     let current = test.repository.load(&test.session).await.unwrap().unwrap();
     let mut extended = current.clone();
     extended.revision += 1;

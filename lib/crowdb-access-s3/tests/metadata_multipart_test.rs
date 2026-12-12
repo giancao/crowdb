@@ -32,9 +32,8 @@ fn session() -> MultipartSessionRecord {
         max_staged_bytes: 1_000,
         part_count: 0,
         staged_bytes: 0,
-        pending: None,
+
         selection: None,
-        legacy_observation: None,
     }
 }
 
@@ -90,6 +89,33 @@ fn session_and_part_records_round_trip_only_under_their_own_keys() {
     assert_eq!(
         MultipartPartRecord::decode(&bytes, part.bucket_id, &part.upload_id, 2),
         Err(MultipartRecordError::Identity)
+    );
+}
+
+// These digests pin the deployed v5 fixed-width encoding, including the reserved
+// zero byte before the optional selection. A round trip alone cannot detect a
+// writer and reader that both move that field.
+#[test]
+fn version_five_preserves_open_and_publishing_wire_bytes() {
+    use sha2::{Digest, Sha256};
+
+    let mut record = session();
+    record.attributes.clear();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(record.encode().unwrap())),
+        "5b9004a8c6ee684474fa7c7d49277d1914d65e3e36c0e7d252d80f664a068897"
+    );
+    record.phase = MultipartPhase::Publishing;
+    record.part_count = 1;
+    record.staged_bytes = 5;
+    record.selection = Some(vec![SelectedPart {
+        number: 1,
+        revision: 2,
+        digest: [4; 32],
+    }]);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(record.encode().unwrap())),
+        "8a3d2ffed6209e7e565fff428a8408ec80e0158af82271bab7b06b1dbdf019b8"
     );
 }
 

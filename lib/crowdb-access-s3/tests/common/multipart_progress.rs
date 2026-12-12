@@ -19,11 +19,7 @@ async fn concurrent_distinct_parts_publish_without_reuploading() {
             let mut value = part();
             value.number = number;
             let saved = repository.put_stream_part(&session, &value, 110).await.unwrap();
-            assert!(
-                saved.is_some(),
-                "part {number} was rejected by session contention"
-            );
-            assert_eq!(repository.part(&session, number).await.unwrap(), saved);
+            assert_eq!(repository.part(&session, number).await.unwrap(), Some(saved));
         }));
     }
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -34,9 +30,7 @@ async fn concurrent_distinct_parts_publish_without_reuploading() {
     .await
     .unwrap();
     let current = repository.load(&session).await.unwrap().unwrap();
-    assert_eq!(current.part_count, 10);
-    assert_eq!(current.staged_bytes, 50);
-    assert!(current.pending.is_none());
+    assert_eq!(current, session);
 }
 
 #[tokio::test]
@@ -52,11 +46,7 @@ async fn concurrent_replacements_return_their_own_part_content() {
         tasks.push(tokio::spawn(async move {
             let mut value = part();
             value.raw_md5 = [digest; 16];
-            let saved = repository
-                .put_stream_part(&session, &value, 110)
-                .await
-                .unwrap()
-                .unwrap();
+            let saved = repository.put_stream_part(&session, &value, 110).await.unwrap();
             assert_eq!(saved.raw_md5, value.raw_md5);
         }));
     }
@@ -64,9 +54,7 @@ async fn concurrent_replacements_return_their_own_part_content() {
         task.await.unwrap();
     }
     let current = repository.load(&session).await.unwrap().unwrap();
-    assert_eq!(current.part_count, 1);
-    assert_eq!(current.staged_bytes, 5);
-    assert!(current.pending.is_none());
+    assert_eq!(current, session);
 }
 
 #[tokio::test]
@@ -94,7 +82,6 @@ async fn orphan_generation_does_not_poison_retry_or_changed_part() {
         let saved = repository
             .put_stream_part(&session, &incoming, 110)
             .await
-            .unwrap()
             .expect("an orphan cannot permanently block publication");
         assert_eq!(saved.revision, if identical { 1 } else { 2 });
         assert_eq!(
@@ -111,9 +98,7 @@ async fn orphan_generation_does_not_poison_retry_or_changed_part() {
         );
         assert_eq!(repository.part(&session, 1).await.unwrap(), Some(saved));
         let current = repository.load(&session).await.unwrap().unwrap();
-        assert_eq!(current.part_count, 1);
-        assert_eq!(current.staged_bytes, 5);
-        assert!(current.pending.is_none());
+        assert_eq!(current, session);
         let frozen = repository
             .freeze_completion(
                 &session,

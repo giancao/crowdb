@@ -1,15 +1,14 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! Trusted legacy bootstrap for freshly truncated, owned native fixture files.
+//! Admission of the native fixture files with their measured physical identities.
 
 use super::TestNativeContext;
 use crowdb_paxos_kv_client::HardwareClient;
 use crowdb_protocol::{
     common::{DiskId, HwStatus},
-    disk_storage::DiskStorageRecord,
     diskdb::rpc::DiskValue,
-    mgmt::node::storage::DiskBackend,
+    key::DiskKey,
 };
 use reqwest::Method;
 use serde_json::Value;
@@ -34,33 +33,28 @@ pub(super) async fn admit(context: &TestNativeContext, units: [u64; 3], profile:
             .unwrap()
             .0;
         assert_eq!(backings[index]["path"], path);
-        assert_eq!(backings[index]["capacity_bytes"], capacity);
-        let record = DiskStorageRecord {
-            version: 1,
-            physical_backing: None,
-            operation_id: format!("native-file-{node}"),
-            rack_id: rack,
-            node_id: node,
-            disk_group_id: node,
-            disk_id: DiskId { high: 0, low: node },
-            backend: DiskBackend::File,
-            backing_identity: backings[index]["backing_identity"].as_str().unwrap().into(),
-            media_type: Some(0),
-            sparse: true,
-            removed: false,
-            geometry: DiskValue {
+        assert_eq!(backings[index]["physical_backing"]["capacity_bytes"], capacity);
+        crowdb_paxos_kv_client::test_storage::admit_file_disk(
+            &hardware,
+            &DiskKey {
+                rack_id: rack,
+                node_id: node,
+                disk_group_id: node,
+                disk_id: DiskId { high: 0, low: node },
+            },
+            DiskValue {
                 disk_type: 0,
                 capacity_units: capacity / units[index],
                 zone_size_units: zone / units[index],
                 unit_size_bytes: u32::try_from(units[index]).unwrap(),
                 zone_count: u32::try_from(capacity / zone).unwrap(),
-                status: HwStatus::Init as i32,
+                status: HwStatus::Up as i32,
                 device_path: path,
             },
-        };
-        record.validate().unwrap();
-        hardware.admit_disk_storage(&record).await.unwrap();
-        hardware.activate_disk_storage(&record).await.unwrap();
+            serde_json::from_value(backings[index]["physical_backing"].clone()).unwrap(),
+        )
+        .await
+        .unwrap();
         let rows = context
             .api(
                 Method::GET,

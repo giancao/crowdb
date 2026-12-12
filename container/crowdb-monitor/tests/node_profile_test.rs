@@ -13,6 +13,15 @@ fn catalog() -> DeploymentProfile {
 }
 
 #[test]
+fn member_endpoint_refresh_uses_the_profile_and_rejects_zero() {
+    let source = include_str!("../../oci-image/node-profile.toml");
+    assert_eq!(catalog().member_endpoint_refresh_ms.get(), 10_000);
+    let fast = DeploymentProfile::parse(&format!("member_endpoint_refresh_ms = 1000\n{source}")).unwrap();
+    assert_eq!(fast.member_endpoint_refresh_ms.get(), 1000);
+    assert!(DeploymentProfile::parse(&format!("member_endpoint_refresh_ms = 0\n{source}")).is_err());
+}
+
+#[test]
 fn node_catalog_has_no_rendered_service_configuration() {
     let profile = catalog();
     profile.validate_node_catalog().unwrap();

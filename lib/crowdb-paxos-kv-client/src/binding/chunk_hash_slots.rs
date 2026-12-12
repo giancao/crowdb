@@ -17,8 +17,7 @@ use crowdb_protocol::chunk_hash_slot::{
     ChunkStorageGroup,
 };
 use crowdb_protocol::key::{
-    ChunkHashSlotMapHeadKey, ChunkServiceHashSlotsKey, ChunkStorageHashSlotsKey, ChunkdbRangeBindingKey,
-    TextKey,
+    ChunkHashSlotMapHeadKey, ChunkServiceHashSlotsKey, ChunkStorageHashSlotsKey, TextKey,
 };
 use serde::{de::DeserializeOwned, Serialize};
 
@@ -106,7 +105,6 @@ impl ChunkHashSlotMapClient {
     }
 
     async fn read_once<O: MapOwner>(&self) -> Result<ChunkHashSlotMap<O>> {
-        self.reject_legacy().await?;
         let key = O::head().to_path();
         let (head, revision) = self
             .read_head::<O>()
@@ -135,11 +133,9 @@ impl ChunkHashSlotMapClient {
     }
 
     async fn initialize<O: MapOwner>(&self, map: &ChunkHashSlotMap<O>) -> Result<()> {
-        self.reject_legacy().await?;
         if let Some(pending) = self.initialization_state(map).await? {
             return self.finish_initialization(map, pending).await;
         }
-        self.reject_legacy_chunk_state().await?;
         let key = O::head().to_path();
         if !self.scan_prefix(&O::prefix()).await?.is_empty() {
             return Err(invalid(
@@ -190,51 +186,6 @@ impl ChunkHashSlotMapClient {
             GetOutcome::NotFound => Ok(None),
             GetOutcome::Found { value, revision } => Ok(Some((decode(key.as_bytes(), &value)?, revision))),
         }
-    }
-
-    async fn reject_legacy(&self) -> Result<()> {
-        let prefix = ChunkdbRangeBindingKey::prefix_all();
-        let page = self
-            .kv
-            .scan_bounded_at(0, 0, prefix.as_bytes(), &[], &[], 1, true, None, 0)
-            .await?;
-        if !page.items.is_empty() || page.truncated || page.timed_out {
-            return Err(invalid(
-                &prefix,
-                "legacy range layout requires explicit conversion",
-            ));
-        }
-        Ok(())
-    }
-
-    async fn reject_legacy_chunk_state(&self) -> Result<()> {
-        use crowdb_protocol::key::{
-            ChunkTaskKey, FinalizeChunkTaskKey, LeasedChunkTaskKey, ReadyChunkTaskKey,
-        };
-        for prefix in [
-            b"/chunk/".to_vec(),
-            b"/reservation/".to_vec(),
-            // Retired task indexes must not be mistaken for an empty layout.
-            vec![0xC0, 0, 0x0E],
-            vec![0xC0, 0, 0x0F],
-            vec![0xC0, 0, 0x10],
-            ChunkTaskKey::prefix_all(),
-            FinalizeChunkTaskKey::prefix_all(),
-            ReadyChunkTaskKey::prefix_all(),
-            LeasedChunkTaskKey::prefix_all(),
-        ] {
-            let page = self
-                .kv
-                .scan_bounded_at(0, 0, &prefix, &[], &[], 1, true, None, 0)
-                .await?;
-            if !page.items.is_empty() || page.truncated || page.timed_out {
-                return Err(invalid(
-                    "chunk hash slots",
-                    "legacy per-chunk state in group 0 requires explicit conversion",
-                ));
-            }
-        }
-        Ok(())
     }
 
     async fn scan_prefix(&self, prefix: &str) -> Result<Vec<(Bytes, Bytes)>> {

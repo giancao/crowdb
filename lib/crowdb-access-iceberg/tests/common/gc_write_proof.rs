@@ -22,7 +22,7 @@ async fn a_changed_unfenced_head_terminates_the_old_live_proof_without_deleting_
     }
     assert_eq!(task.phase, GcPhase::Roots);
     let mut head = task.head.clone().unwrap();
-    let key = head_key(head.catalog, head.table);
+    let key = crowdb_access_iceberg::table::storage_head_key(head.storage_location());
     let encoded = key.encode().unwrap();
     let before = store.get(&encoded).await.unwrap().unwrap();
     head.operation_fence += 2;
@@ -45,7 +45,7 @@ async fn a_changed_unfenced_head_terminates_the_old_live_proof_without_deleting_
     assert_eq!(task.deleted, 0);
     for file in files {
         assert!(store.values.load().iter().any(|(key, value)| {
-            IcebergKey::decode(key)
+            crowdb_access_iceberg::key::StorageKey::decode(key)
                 .ok()
                 .and_then(|key| StorageRecord::decode(&key, &value.bytes).ok())
                 .is_some_and(|record| matches!(record, StorageRecord::File(record) if record.file == file))
@@ -92,7 +92,7 @@ async fn live_proof_keeps_write_intents_for_reachable_owners_and_fences_orphans(
         assert_eq!(task.phase, GcPhase::Complete);
         if pass == 0 {
             let head = task.head.as_ref().unwrap();
-            let key = head_key(head.catalog, head.table);
+            let key = crowdb_access_iceberg::table::storage_head_key(head.storage_location());
             let value = store.get(&key.encode().unwrap()).await.unwrap().unwrap();
             let StorageRecord::TableHead(head) = StorageRecord::decode(&key, &value.bytes).unwrap() else {
                 panic!()

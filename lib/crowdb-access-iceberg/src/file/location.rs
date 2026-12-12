@@ -1,18 +1,14 @@
 use std::fmt;
 use std::str::FromStr;
 
-use data_encoding::BASE32_NOPAD;
-
 use crate::error::ValidationError;
 use crate::key::{CatalogId, NamespaceId, StorageTablePath, TableId};
 
 pub const MAX_OBJECT_KEY_BYTES: usize = 1024;
-const TABLE_PREFIX_BYTES: usize = 35;
-const BUCKET_BYTES: usize = 34;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct TableLocation {
-    pub storage_namespace: Option<NamespaceId>,
+    pub storage_namespace: NamespaceId,
     pub catalog: CatalogId,
     pub table: TableId,
 }
@@ -20,42 +16,27 @@ pub struct TableLocation {
 impl TableLocation {
     #[must_use]
     pub fn bucket(self) -> String {
-        if self.storage_namespace.is_some() {
-            return super::NATIVE_ICEBERG_BUCKET.to_owned();
-        }
-        format!(
-            "iceberg-{}",
-            BASE32_NOPAD.encode(self.catalog.as_bytes()).to_ascii_lowercase()
-        )
+        super::NATIVE_ICEBERG_BUCKET.to_owned()
     }
 
     #[must_use]
     pub fn object_prefix(self) -> String {
-        if let Some(path) = self.storage_path() {
-            return path.to_string();
-        }
-        format!("t/{}/", self.table)
+        self.storage_path().to_string()
     }
 
     #[must_use]
-    pub const fn storage_path(self) -> Option<StorageTablePath> {
-        match self.storage_namespace {
-            Some(storage_namespace) => Some(StorageTablePath {
-                catalog: self.catalog,
-                storage_namespace,
-                table: self.table,
-            }),
-            None => None,
+    pub const fn storage_path(self) -> StorageTablePath {
+        StorageTablePath {
+            catalog: self.catalog,
+            storage_namespace: self.storage_namespace,
+            table: self.table,
         }
     }
 
     /// # Errors
     /// Rejects keys outside this table or keys that cannot be represented exactly.
     pub fn file(self, relative_key: &str) -> Result<FileLocation, ValidationError> {
-        validate_relative_key(relative_key)?;
-        if self.storage_namespace.is_some() {
-            super::validate_native_relative_key(relative_key)?;
-        }
+        super::validate_native_relative_key(relative_key)?;
         Ok(FileLocation {
             table: self,
             relative_key: relative_key.to_owned(),
@@ -75,13 +56,10 @@ impl FromStr for TableLocation {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         let body = value.strip_prefix("s3://").ok_or(ValidationError::Key)?;
         let (bucket, prefix) = body.split_once('/').ok_or(ValidationError::Key)?;
-        if bucket == super::NATIVE_ICEBERG_BUCKET {
-            return StorageTablePath::from_prefix(prefix).map(Self::from);
-        }
-        if prefix.len() != TABLE_PREFIX_BYTES || !prefix.ends_with('/') {
+        if bucket != super::NATIVE_ICEBERG_BUCKET {
             return Err(ValidationError::Key);
         }
-        parse_table(bucket, &prefix[..prefix.len() - 1])
+        StorageTablePath::from_prefix(prefix).map(Self::from)
     }
 }
 
@@ -98,14 +76,11 @@ impl FileLocation {
         if key.len() > MAX_OBJECT_KEY_BYTES {
             return Err(ValidationError::KeyTooLarge);
         }
-        if bucket == super::NATIVE_ICEBERG_BUCKET {
-            let (table, relative) = StorageTablePath::split_object_key(key)?;
-            return TableLocation::from(table).file(relative);
+        if bucket != super::NATIVE_ICEBERG_BUCKET {
+            return Err(ValidationError::Key);
         }
-        let rest = key.strip_prefix("t/").ok_or(ValidationError::Key)?;
-        let (table, relative) = rest.split_once('/').ok_or(ValidationError::Key)?;
-        let table = parse_table(bucket, &format!("t/{table}"))?;
-        table.file(relative)
+        let (table, relative) = StorageTablePath::split_object_key(key)?;
+        TableLocation::from(table).file(relative)
     }
 
     #[must_use]
@@ -128,7 +103,7 @@ impl From<StorageTablePath> for TableLocation {
     fn from(path: StorageTablePath) -> Self {
         Self {
             catalog: path.catalog,
-            storage_namespace: Some(path.storage_namespace),
+            storage_namespace: path.storage_namespace,
             table: path.table,
         }
     }
@@ -144,7 +119,7 @@ impl FromStr for FileLocation {
     type Err = ValidationError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        if value.len() > 5 + BUCKET_BYTES + 1 + MAX_OBJECT_KEY_BYTES {
+        if value.len() > 5 + super::NATIVE_ICEBERG_BUCKET.len() + 1 + MAX_OBJECT_KEY_BYTES {
             return Err(ValidationError::KeyTooLarge);
         }
         let body = value.strip_prefix("s3://").ok_or(ValidationError::Key)?;
@@ -153,29 +128,8 @@ impl FromStr for FileLocation {
     }
 }
 
-fn parse_table(bucket: &str, prefix: &str) -> Result<TableLocation, ValidationError> {
-    if bucket.len() != BUCKET_BYTES || prefix.len() != TABLE_PREFIX_BYTES - 1 {
-        return Err(ValidationError::Key);
-    }
-    let encoded = bucket.strip_prefix("iceberg-").ok_or(ValidationError::Key)?;
-    let bytes = BASE32_NOPAD
-        .decode(encoded.to_ascii_uppercase().as_bytes())
-        .map_err(|_| ValidationError::Key)?;
-    let catalog = CatalogId::from_bytes(&bytes)?;
-    let table = prefix.strip_prefix("t/").ok_or(ValidationError::Key)?.parse()?;
-    let location = TableLocation {
-        storage_namespace: None,
-        catalog,
-        table,
-    };
-    if location.bucket() != bucket || format!("t/{table}") != prefix {
-        return Err(ValidationError::Key);
-    }
-    Ok(location)
-}
-
 pub(crate) fn validate_relative_key(key: &str) -> Result<(), ValidationError> {
-    if key.len() > MAX_OBJECT_KEY_BYTES - TABLE_PREFIX_BYTES {
+    if key.len() > MAX_OBJECT_KEY_BYTES - StorageTablePath::PREFIX_BYTES {
         return Err(ValidationError::KeyTooLarge);
     }
     if key.is_empty()

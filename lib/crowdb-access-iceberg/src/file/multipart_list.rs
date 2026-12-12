@@ -55,9 +55,6 @@ impl MultipartLister {
         {
             return Err(CatalogError::Conflict);
         }
-        if session.pending.is_some() {
-            return Err(CatalogError::Busy);
-        }
         let scan = MultipartPartScan {
             catalog: session.context.catalog,
             upload: session.upload,

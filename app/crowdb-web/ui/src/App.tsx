@@ -47,8 +47,8 @@ import { buildCrowdbKVServers } from './data/crowdbKvServers';
 import { isCrowdbKVServerAvailable } from './data/crowdbKvServers';
 import { changeInProgress, changeStopped, isDamagedReplica, isUnreachableReplica, membershipChanging, replicaNodesInUse, toUiHealth } from './utils/entityDisplay';
 import { ClusterView } from './views/ClusterView';
+import { DeleteKvServerDialog } from './components/dialogs/DeleteKvServerDialog';
 import { NodeStorage } from './storage/NodeStorage';
-import { CreateFileDiskDialog } from './storage/CreateFileDiskDialog';
 import type { CandidateSummary } from './storage/types';
 import { KvView } from './views/KvView';
 import { CapacityView } from './views/CapacityView';
@@ -73,7 +73,20 @@ export interface CrowdbConsoleProps {
   onEvent?: (event: { type: string; payload?: unknown }) => void;
 }
 
-function AppContent({ apiPrefix = '/api', modules, onEvent }: CrowdbConsoleProps) {
+interface BrowserPolling {
+  topology_poll_ms: number;
+  capacity_poll_ms: number;
+  inactive_poll_ms: number;
+}
+
+function validPolling(value: unknown): value is BrowserPolling {
+  if (!value || typeof value !== 'object') return false;
+  const settings = value as Partial<BrowserPolling>;
+  return [settings.topology_poll_ms, settings.capacity_poll_ms, settings.inactive_poll_ms]
+    .every(delay => typeof delay === 'number' && Number.isInteger(delay) && delay > 0 && delay <= 2147483647);
+}
+
+function AppContent({ polling, apiPrefix = '/api', modules, onEvent }: CrowdbConsoleProps & { polling: BrowserPolling }) {
   const { domain: activeDomain, setDomain } = useDomain();
   const { snapshot: candidateSnapshot, candidates: candidateNodes } = useNodeCandidates();
   const { selectedEntity, scopeEntity, scopeForDomain, selectionForDomain, selectEntity, clearSelection } = useSelection();
@@ -139,14 +152,14 @@ function AppContent({ apiPrefix = '/api', modules, onEvent }: CrowdbConsoleProps
   const { racks, nodes, nodeStores, nodeHealthById, nodeDiskGroups: clusterDiskGroups, loadNodeDisks, loadGroupDisks, loading: physLoading, error: physError, refresh: refreshPhysical } = useClusterTree({
     enabled: true,
     recursive: 2,
-    pollIntervalActive: 1000,
-    pollIntervalInactive: 30000,
+    pollIntervalActive: polling.topology_poll_ms,
+    pollIntervalInactive: polling.inactive_poll_ms,
   });
   const { stores, groups, loading: logLoading, error: logError, refresh: refreshLogical } = useLogicalTree({
     enabled: true,
     recursive: 2,
-    pollIntervalActive: 1000,
-    pollIntervalInactive: 30000,
+    pollIntervalActive: polling.topology_poll_ms,
+    pollIntervalInactive: polling.inactive_poll_ms,
   });
   const { instances: diskdbInstances, usage: capacityUsage, hardwareCapacity, scanStatus: capacityScanStatus, loading: capLoading, error: capError, refresh: refreshCapacity, refreshRuntime: observeCapacityRuntime } = useCapacityTree({
     enabled: domain === Domain.Capacity || domain === Domain.Cluster,
@@ -155,8 +168,8 @@ function AppContent({ apiPrefix = '/api', modules, onEvent }: CrowdbConsoleProps
       ? Number(scopeForDomain(Domain.Cluster)!.parentIds!.disk_group_id)
       : scopeForDomain(Domain.Cluster)?.type === 'DiskGroup' ? Number(scopeForDomain(Domain.Cluster)!.id) : undefined,
     diskId: scopeForDomain(Domain.Cluster)?.type === 'Disk' ? scopeForDomain(Domain.Cluster)!.id : undefined,
-    pollIntervalActive: 5000,
-    pollIntervalInactive: 30000,
+    pollIntervalActive: polling.capacity_poll_ms,
+    pollIntervalInactive: polling.inactive_poll_ms,
   });
 
   const nodeDiskGroups = clusterDiskGroups;
@@ -488,6 +501,7 @@ function AppContent({ apiPrefix = '/api', modules, onEvent }: CrowdbConsoleProps
           {workspaceNode && <div className="tw-p-4"><NodeStorage key={workspaceNode.id}
             nodeId={workspaceNode.id} rackId={workspaceNode.rack_id} active readonly={readonly}
             ready={managementAuthorized} inventory={nodeDiskGroups[workspaceNode.id]}
+            addToGroup={dialog.addDisk?.nodeId === workspaceNode.id ? { id: dialog.addDisk.dgId, close: closeDialogs } : undefined}
             hardware={hardwareCapacity} usage={capacityUsage} loadGroup={loadGroupDisks}
             candidatesOnly={clusterSelection?.section === 'candidates'} onCandidates={observeCandidates}
             onAddGroup={() => setDialog(previous => ({ ...previous, addDiskGroup: { nodeId: workspaceNode.id } }))} />
@@ -580,6 +594,16 @@ function AppContent({ apiPrefix = '/api', modules, onEvent }: CrowdbConsoleProps
           runMutation={runMutation}
         />
       )}
+      {dialog.deleteKv && <DeleteKvServerDialog key={dialog.deleteKv.nodeId} {...dialog.deleteKv} groups={groups}
+        onClose={closeDialogs} onDeleted={() => {
+          const action = `Delete ${dialog.deleteKv!.label}`;
+          const target = `Node ${dialog.deleteKv!.nodeId}`;
+          log({ action, target, status: 'Success' });
+          success(`${action}: ${target}`);
+          onEvent?.({ type: 'mutation', payload: { action, target } });
+          setDialog(current => current.deleteKv === dialog.deleteKv ? {} : current);
+          void handleRefresh();
+        }} />}
       {dialog.delete && (
         <ConfirmDeleteDialog
           isOpen
@@ -598,15 +622,6 @@ function AppContent({ apiPrefix = '/api', modules, onEvent }: CrowdbConsoleProps
           existingDgIds={existingDiskGroupIds}
           onSuccess={handleRefresh}
         />
-      )}
-      {dialog.addDisk && (
-        <CreateFileDiskDialog nodeId={dialog.addDisk.nodeId}
-          groups={nodeDiskGroups[dialog.addDisk.nodeId]?.diskGroups ?? []} groupId={dialog.addDisk.dgId} available={null}
-          onClose={closeDialogs} onAccepted={() => {
-            const node = nodes.find(node => node.id === dialog.addDisk!.nodeId);
-            closeDialogs();
-            if (node) selectEntity({ domain: Domain.Cluster, type: 'Node', id: String(node.id), parentIds: { rack_id: node.rack_id }, section: 'storage' });
-          }} />
       )}
       {dialog.assignDiskGroup && (
         <AssignDiskGroupDialog
@@ -675,7 +690,7 @@ function AppContent({ apiPrefix = '/api', modules, onEvent }: CrowdbConsoleProps
 export default function App(props: CrowdbConsoleProps = {}) {
   const apiPrefix = props.apiPrefix ?? '/api';
   // The backend has one mode, `node`: anything else means it cannot be used by this console.
-  const [mode, setMode] = useState<'loading' | 'node' | 'unavailable'>('loading');
+  const [polling, setPolling] = useState<BrowserPolling | 'loading' | 'unavailable'>('loading');
   useEffect(() => {
     let active = true;
     fetch(`${apiPrefix}/mode`)
@@ -684,15 +699,15 @@ export default function App(props: CrowdbConsoleProps = {}) {
         return response.json();
       })
       .then((body) => {
-        if (active) setMode(body?.mode === 'node' ? 'node' : 'unavailable');
+        if (active) setPolling(body?.mode === 'node' && validPolling(body.polling) ? body.polling : 'unavailable');
       })
       .catch(() => {
-        if (active) setMode('unavailable');
+        if (active) setPolling('unavailable');
       });
     return () => { active = false; };
   }, [apiPrefix]);
-  if (mode === 'loading') return <div className="tw-p-6 tw-text-muted">Loading console…</div>;
-  if (mode === 'unavailable') return <div role="alert" className="tw-p-6 tw-text-muted">Console mode unavailable.</div>;
+  if (polling === 'loading') return <div className="tw-p-6 tw-text-muted">Loading console…</div>;
+  if (polling === 'unavailable') return <div role="alert" className="tw-p-6 tw-text-muted">Console mode unavailable.</div>;
 
   return (
     <DomainProvider initialDomain={props.initialDomain === Domain.Dataset && props.modules?.dataset === false ? Domain.Cluster : props.initialDomain}>
@@ -700,7 +715,7 @@ export default function App(props: CrowdbConsoleProps = {}) {
         <ToastProvider>
           <ActivityProvider>
             <CandidateProvider>
-            <AppContent {...props} />
+            <AppContent {...props} polling={polling} />
             </CandidateProvider>
           </ActivityProvider>
         </ToastProvider>
