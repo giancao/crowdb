@@ -22,8 +22,6 @@ runs:
         {
           echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache"
           echo "CCACHE_COMPILERCHECK=content"
-          echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}"
-          echo "CCACHE_NOHASHDIR=1"
           echo "CCACHE_SLOPPINESS=include_file_mtime,time_macros"
           echo "CCACHE_MAXSIZE=2G"
         } >> "$GITHUB_ENV"

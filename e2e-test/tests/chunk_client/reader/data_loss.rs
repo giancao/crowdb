@@ -158,8 +158,9 @@ async fn mirror_read_succeeds_and_reports_replica_loss() {
         Err(ReadError::FailedRange { start: 0, end, .. }) if end == data.len() as u64
     ));
     // The durable read-failure marker changes the active chunk revision. The
-    // owning small-write pipeline must refresh that metadata and keep writing.
-    let next = Bytes::from(test_data(32 * KIB));
+    // owning small-write pipeline must refresh that metadata and keep writing
+    // in the same size-class lane.
+    let next = Bytes::from(test_data(60 * KIB));
     let mut writer = stack.client.prepare_small_write(next.len()).await.unwrap();
     writer.on_data(next).await.unwrap();
     let next_location = writer.on_finish().await.unwrap().remove(0);

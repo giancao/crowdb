@@ -554,8 +554,9 @@ def recorded_install(cluster, *, web_controls=False):
                 cancellation = start_command("paxos-kv", "replica", "cancel", *group)
             wait(lambda: group_zero(cluster, operation_key),
                  lambda rows: rows and rows[0]["id"] == pending["id"]
-                 and (rows[0]["cancel_requested"] or rows[0]["state"] == "cancelled"),
-                 "Group 0 accepts the cancellation")
+                 and (rows[0]["state"] == "cancelled"
+                      or rows[0].get("waiting", "").startswith("cancelling")),
+                 "Group 0 executor observes cancellation before Installing")
         finally:
             cluster.control({"action": "unpause", "node": target_index})
         completed = [(addition, 2)] if web_controls else [(cancellation, 0), (addition, 2)]

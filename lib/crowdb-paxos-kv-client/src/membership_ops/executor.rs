@@ -486,6 +486,9 @@ async fn carry_out(held: &mut Held<'_>, taken_over: bool) -> std::result::Result
             Err(Interrupted::Cancel) => {
                 begun = true;
                 if let Some(now) = not_recorded(ctx, store_id, group_id).await {
+                    let _ = held
+                        .write(|record| record.waiting = "cancelling: rolling back unrecorded attempt".into())
+                        .await;
                     discard_attempt(held, &now).await;
                     return Ok(Ended::Cancelled);
                 }

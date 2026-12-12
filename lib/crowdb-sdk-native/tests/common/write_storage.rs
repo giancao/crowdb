@@ -178,6 +178,7 @@ impl ChunkAllocator for TestWriteStorage {
             capacity: request.write_granularity * request.strip_count * request.data_num.max(1),
             chunk_type: request.chunk_type,
             writer_epoch: request.writer_epoch,
+            bitmap_unit_bytes: request.bitmap_unit_bytes,
             strips: (0..request.strip_count)
                 .map(|index| {
                     strip(

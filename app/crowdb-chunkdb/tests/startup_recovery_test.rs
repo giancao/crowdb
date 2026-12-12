@@ -99,9 +99,7 @@ impl TestRecovery {
             .replace(crowdb_chunkdb::routing::default_binding_table(0, 1))
             .unwrap();
         let (context, stop) = runtime_context::runtime_context(cluster.make_crowdb_client(), bindings, guard);
-        context
-            .pool
-            .update_disk_id_lookup(&harness.topology.snapshot().disk_groups());
+        context.cache.replace(harness.topology.snapshot());
         cluster
             .make_service_registry_client()
             .unregister("diskdb", INSTANCE_ID)

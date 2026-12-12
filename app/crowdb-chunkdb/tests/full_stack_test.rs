@@ -3051,7 +3051,8 @@ async fn assert_cancelled_reservations_replay_after_restart(
         .unwrap();
     interrupted.states[1] = StripReservationState::Cancelled as i32;
     harness.store.put_reservation_group(&interrupted).await.unwrap();
-    let restarted = ChunkdbHarness::start(cluster).await;
+    let mut restarted = ChunkdbHarness::start(cluster).await;
+    let saved_topology = restarted.pause_and_clear_topology().await;
     let due = assert_consumed_reservation_waits_for_reuse_grace(&restarted, &chunk_id, &group_id).await;
     assert_mirror_free_records(cluster, &interrupted.strips, false).await;
 
@@ -3062,9 +3063,7 @@ async fn assert_cancelled_reservations_replay_after_restart(
         .unwrap_err();
     assert!(matches!(error, LifecycleError::Allocation(_)), "{error}");
     assert_mirror_free_records(cluster, &interrupted.strips, false).await;
-    restarted
-        .pool
-        .update_disk_id_lookup(&restarted.topology.snapshot().disk_groups());
+    restarted.topology.replace(saved_topology);
     let outcome = restarted
         .handler
         .recover_expired_reservation_group(&chunk_id, &group_id, due)

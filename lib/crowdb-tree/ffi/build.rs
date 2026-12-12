@@ -129,10 +129,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     collect_cc(&common_src, &mut files)?;
 
     println!("cargo:rerun-if-env-changed=CMAKE_CXX_COMPILER_LAUNCHER");
-    if let (Ok(launcher), Ok(cxx)) = (std::env::var("CMAKE_CXX_COMPILER_LAUNCHER"), std::env::var("CXX")) {
+    if let Ok(launcher) = std::env::var("CMAKE_CXX_COMPILER_LAUNCHER") {
         let launcher = launcher.trim();
-        if !launcher.is_empty() && cxx.split_whitespace().next() != Some(launcher) {
-            std::env::set_var("CXX", format!("{launcher} {cxx}"));
+        if !launcher.is_empty() {
+            let cxx = std::env::var("CXX").unwrap_or_else(|_| "c++".to_owned());
+            if cxx.split_whitespace().next() != Some(launcher) {
+                std::env::set_var("CXX", format!("{launcher} {cxx}"));
+            }
         }
     }
 
