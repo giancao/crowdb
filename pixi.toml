@@ -151,6 +151,8 @@ guarded = "bash tools/pixi-tasks/guarded.sh"
 test = "python tools/pixi-tasks/test.py"
 test-suite = { cmd = "python tools/pixi-tasks/test.py all", depends-on = ["build"] }
 test-cpp = "bash tools/pixi-tasks/build-cpp.sh --tests-only && python tools/pixi-tasks/test.py unit cpp"
+test-cpp-tree = "bash tools/pixi-tasks/build-cpp.sh --tree-only && python tools/pixi-tasks/test.py unit cpp-tree"
+test-cpp-ffi = "bash tools/pixi-tasks/build-cpp.sh --rpc-diskio-only && python tools/pixi-tasks/test.py unit cpp-ffi"
 test-core = { cmd = "python tools/pixi-tasks/test.py unit core" }
 test-storage = "python tools/pixi-tasks/test.py unit storage"
 test-access = { cmd = "python tools/pixi-tasks/test.py unit access" }

@@ -1,0 +1,29 @@
+name: Setup ccache
+description: Restore shared ccache and configure CMake and cc-rs compiler launcher environment
+inputs:
+  owner:
+    description: Job-specific suffix to avoid cache save key collisions across parallel jobs
+    required: false
+    default: ${{ github.job }}
+runs:
+  using: composite
+  steps:
+    - name: Cache C++ compiler outputs
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/ccache
+        key: cpp-ccache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.lock') }}-${{ inputs.owner }}-${{ github.sha }}
+        restore-keys: |
+          cpp-ccache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.lock') }}-${{ inputs.owner }}-
+          cpp-ccache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.lock') }}-
+    - name: Export ccache environment
+      shell: bash
+      run: |
+        {
+          echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache"
+          echo "CCACHE_COMPILERCHECK=content"
+          echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}"
+          echo "CCACHE_NOHASHDIR=1"
+          echo "CCACHE_SLOPPINESS=include_file_mtime,time_macros"
+          echo "CCACHE_MAXSIZE=2G"
+        } >> "$GITHUB_ENV"

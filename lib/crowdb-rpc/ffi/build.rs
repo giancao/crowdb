@@ -105,6 +105,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         true
     });
 
+    println!("cargo:rerun-if-env-changed=CMAKE_CXX_COMPILER_LAUNCHER");
+    if let (Ok(launcher), Ok(cxx)) = (std::env::var("CMAKE_CXX_COMPILER_LAUNCHER"), std::env::var("CXX")) {
+        let launcher = launcher.trim();
+        if !launcher.is_empty() && cxx.split_whitespace().next() != Some(launcher) {
+            std::env::set_var("CXX", format!("{launcher} {cxx}"));
+        }
+    }
+
     let mut build = cc::Build::new();
     build
         .cpp(true)

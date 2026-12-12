@@ -20,7 +20,7 @@ RUST_GROUPS = {
     "access": ("access-multipart", "access-s3", "sdk-native", "sdk-native-python",
                "access-iceberg", "access-server", "access-dataset", "monitor"),
     "console": ("console-shared", "cli", "web"),
-    "cpp": ("tree-ffi", "rpc-ffi", "rpc-test"),
+    "cpp-ffi": ("tree-ffi", "rpc-ffi", "rpc-test"),
 }
 DOMAINS = ("kv", "diskdb", "diskio", "chunkdb", "chunk-stream", "chunk-client",
            "chunk-kv", "s3", "iceberg", "dataset", "console", "deployment")
@@ -112,6 +112,14 @@ def unit(group):
                                   ("diskio", "app/crowdb-diskio/build")):
             measurement.run(domain, ctest_command(directory))
         measurement.run("common", ["lib/crowdb-tree/build/crowdb-common-build/crowdbcommon_tests"])
+        measurement.run("cpp-ffi", rust_test_command("cpp-ffi") + ["--tests"], env=rust_test_environment())
+    elif group == "cpp-tree":
+        measurement.run("tree", ctest_command("lib/crowdb-tree/build"))
+        measurement.run("common", ["lib/crowdb-tree/build/crowdb-common-build/crowdbcommon_tests"])
+    elif group == "cpp-ffi":
+        for domain, directory in (("rpc", "lib/crowdb-rpc/build"),
+                                  ("diskio", "app/crowdb-diskio/build")):
+            measurement.run(domain, ctest_command(directory))
     if group in RUST_GROUPS:
         measurement.run(group, rust_test_command(group) + ["--tests"], env=rust_test_environment())
     if group == "access":
@@ -166,7 +174,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     units = commands.add_parser("unit")
-    units.add_argument("group", choices=(*RUST_GROUPS, "ui", "sdk", "boto3"))
+    units.add_argument("group", choices=(*RUST_GROUPS, "cpp", "cpp-tree", "ui", "sdk", "boto3"))
     for kind, choices in (("e2e", (*DOMAINS, "all")), ("profile", PROFILES)):
         sub = commands.add_parser(kind)
         sub.add_argument("selection", choices=choices)

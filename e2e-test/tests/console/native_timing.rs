@@ -130,6 +130,26 @@ async fn wait_until_served(
     assert_eq!(chunk.id, query.chunk_id);
 }
 
+/// The paused node's `DiskIO` registration can expire during the ~30s `ChunkDB`
+/// takeover; wait for all live `DiskIO` instances to renew under production
+/// heartbeat timing before building a cold client topology.
+async fn wait_for_live_diskio(registry: &ServiceRegistryClient, expected: usize) {
+    tokio::time::timeout(Duration::from_secs(25), async {
+        loop {
+            if registry
+                .read_all_diskio_instances()
+                .await
+                .is_ok_and(|instances| instances.len() == expected)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("unpaused DiskIO renews its live registration");
+}
+
 #[tokio::test]
 #[ignore = "requires a fresh three-node storage deployment with production ownership timing"]
 async fn production_chunk_owner_takeover_preserves_confirmed_bytes() {
@@ -184,9 +204,10 @@ async fn production_chunk_owner_takeover_preserves_confirmed_bytes() {
         .filter(|(i, _)| *i != index)
         .map(|(_, url)| url.clone())
         .collect::<Vec<_>>();
-    let fresh = ChunkHashSlotMapClient::new(std::sync::Arc::new(crowdb_paxos_kv_client::PaxosKvClient::new(
+    let fresh_kv = std::sync::Arc::new(crowdb_paxos_kv_client::PaxosKvClient::new(
         crowdb_paxos_kv_client::ClientConfig::new(survivors.clone()),
-    )));
+    ));
+    let fresh = ChunkHashSlotMapClient::new(fresh_kv.clone());
     let start = Instant::now();
     assert_eq!(crate::common::control::node("pause", index).await["Paused"], true);
     let new = tokio::time::timeout(Duration::from_secs(100), async {
@@ -218,6 +239,7 @@ async fn production_chunk_owner_takeover_preserves_confirmed_bytes() {
         matches!(rejected, Err(ChunkdbClientError::NotMyRange(_))),
         "{rejected:?}"
     );
+    wait_for_live_diskio(&ServiceRegistryClient::from_shared(fresh_kv), 3).await;
     let cold = ChunkIoClient::connect(io_config(survivors)).await.unwrap();
     assert_eq!(
         cold.read_object(&locations).await.unwrap().concat(),

@@ -3,10 +3,10 @@
 
 use bytes::Bytes;
 use crowdb_chunk_client::{ChunkIoClient, ChunkIoClientConfig, ChunkReadPolicy, SmallWritePolicy};
+use crowdb_chunk_stream::StreamRegistry;
 use crowdb_chunk_stream::{
     ProductionStreamRuntime, StreamConfig, StreamError, StreamName, StreamRecord, StreamRecordState,
 };
-use crowdb_chunk_stream::{StreamMetadataStore, StreamRegistry};
 use std::time::{Duration, Instant};
 
 fn witness() -> std::path::PathBuf {
@@ -273,26 +273,33 @@ async fn production_stream_initialization_returns_after_live_diskio_errors() {
         })
         .await
         .expect("publish Stream record");
-    let result = tokio::time::timeout(
+    let stream = tokio::time::timeout(
         Duration::from_secs(15),
         runtime.create_registered(stream_name, 0, 1),
     )
     .await
-    .expect("strip initialization exceeded the 15-second fault budget");
+    .expect("stream creation exceeded the 15-second fault budget")
+    .expect("stream creation allocates without DiskIO zero-fill writes");
+    let published = stream.observe_metadata(None, 0).unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(15),
+        stream.append(&[Bytes::from_static(b"live-diskio-fault")]),
+    )
+    .await
+    .expect("stream append exceeded the 15-second fault budget");
     assert!(
         result.is_err(),
-        "uninitialized strips became writable with all DiskIO writes failing"
+        "stream append succeeded with all DiskIO writes failing"
     );
-    let metadata =
-        crowdb_chunk_stream::KvStreamMetadataStore::new(crate::common::hardware::kv_client().into(), 0, 1)
-            .unwrap();
-    assert!(metadata
-        .record_store(1)
-        .unwrap()
-        .load_tail(stream_name)
-        .await
-        .unwrap()
-        .is_none());
+    assert_eq!(stream.tail(), 0, "failed append advanced the stream tail");
+    assert_eq!(
+        stream.metrics().rollovers,
+        0,
+        "faulted writes allowed an unsealed chunk rollover"
+    );
+    let observed = stream.observe_metadata(None, 0).unwrap();
+    assert_eq!(observed.generation, published.generation);
+    assert_eq!(observed.chunk, published.chunk);
     for index in 5..11 {
         let state = crate::common::control::node("status", index).await;
         assert_eq!(state["Running"], true, "faulted Diskio exited");

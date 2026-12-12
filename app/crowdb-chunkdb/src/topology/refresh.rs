@@ -56,7 +56,7 @@ pub async fn run_refresh_loop(
                 }
             }
             res = stop.changed() => {
-                if res.is_ok() && *stop.borrow() {
+                if res.is_err() || *stop.borrow() {
                     info!("topology: refresh loop stopping");
                     return;
                 }

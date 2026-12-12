@@ -8,7 +8,7 @@ from pathlib import Path
 
 
 COMPONENT_PACKAGES = {
-    "test-cpp": {"crowdb-tree-ffi", "crowdb-rpc-ffi", "crowdb-rpc-test"},
+    "test-cpp-ffi": {"crowdb-tree-ffi", "crowdb-rpc-ffi", "crowdb-rpc-test"},
     "test-core": {
         "crowdb-common", "crowdb-test-harness", "crowdb-protocol",
         "crowdb-paxos-kv", "crowdb-paxos-kv-client",
@@ -102,6 +102,7 @@ def main() -> int:
     reachable = graph.reachable(expand_matrix(workflow))
     required = {("default", task) for task in COMPONENT_PACKAGES}
     required.update({
+        ("default", "test-cpp-tree"),
         ("default", "test-container-e2e"),
         ("default", "test-container-e2e-fixture"),
         ("default", "test-measurement-fixture"),

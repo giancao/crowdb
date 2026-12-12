@@ -192,7 +192,7 @@ async fn exact_seal_resumes_cleanup_after_block_owner_discovery_failure() {
     let _diskdb = DiskdbServer::start(&cluster).await;
     // No reuse delay: the strips the seal trims are due at once, so the seal
     // itself comes to free them.
-    let harness = ChunkdbHarness::start_with_reuse_delays(
+    let mut harness = ChunkdbHarness::start_with_reuse_delays(
         &cluster,
         std::time::Duration::ZERO,
         std::time::Duration::ZERO,
@@ -217,7 +217,7 @@ async fn exact_seal_resumes_cleanup_after_block_owner_discovery_failure() {
         .await
         .unwrap();
     let id = chunk.id.unwrap();
-    harness.pool.update_disk_id_lookup(&[]);
+    let saved_topology = harness.pause_and_clear_topology().await;
     let sealed = harness.handler.seal_chunk_bytes(&id, 17).await.unwrap();
     assert_eq!(sealed.cleanup_intents[0].not_before_ms, 0);
     assert!(harness.handler.run_due_cleanup(&id).await.unwrap().is_some());
@@ -239,9 +239,7 @@ async fn exact_seal_resumes_cleanup_after_block_owner_discovery_failure() {
         Err(LifecycleError::StateConflict)
     ));
 
-    harness
-        .pool
-        .update_disk_id_lookup(&harness.topology.snapshot().disk_groups());
+    harness.topology.replace(saved_topology);
     let sealed = harness.handler.seal_chunk_bytes(&id, 17).await.unwrap();
     assert_eq!(sealed.acknowledged_cursor, 17);
     assert_eq!(sealed.strips, published.strips);

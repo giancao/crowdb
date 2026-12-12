@@ -486,6 +486,18 @@ impl DdbZone {
         free_records: &[crate::model::records::FreeRecord],
         scan_cutoff: u64,
     ) -> ZoneValue {
+        self.prepare_compaction_with_slots(free_records, scan_cutoff, scan_cutoff)
+    }
+
+    /// Build the durable zone snapshot produced by `free_records` with
+    /// explicit `snapshot_slot` and `compact_slot` watermarks.
+    #[must_use]
+    pub(crate) fn prepare_compaction_with_slots(
+        &self,
+        free_records: &[crate::model::records::FreeRecord],
+        snapshot_slot: u64,
+        compact_slot: u64,
+    ) -> ZoneValue {
         let usage_bits =
             UsageBitmap::restore_for_block_count(&self.usage_bits.snapshot(), self.unit_capacity);
         for free in free_records {
@@ -501,10 +513,10 @@ impl DdbZone {
         let mut value = ZoneValue {
             bitmap_codec: 1,
             usage_bitmap: usage_bits.snapshot(),
-            snapshot_slot: scan_cutoff,
+            snapshot_slot,
             crc32: 0,
             compact_ts: self.compact_ts.load(Ordering::Acquire).max(max_free_ts),
-            compact_slot: scan_cutoff,
+            compact_slot,
         };
         value.compress_bitmap();
         value.compute_checksum();

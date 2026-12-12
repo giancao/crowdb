@@ -240,7 +240,8 @@ def changed_files(arguments: list[str]) -> set[str] | None:
 
 def main() -> int:
     batch_size = max(1, int(os.environ.get("CT_LINT_BATCH_SIZE", str(DEFAULT_BATCH_SIZE))))
-    jobs = max(1, int(os.environ.get("CT_LINT_JOBS", str(DEFAULT_JOBS))))
+    default_jobs = min(DEFAULT_JOBS, os.cpu_count() or DEFAULT_JOBS)
+    jobs = max(1, int(os.environ.get("CT_LINT_JOBS", str(default_jobs))))
     changed = changed_files(sys.argv[1:])
     selected = changed if changed is not None else {str(Path(path)) for path in sys.argv[1:]} or None
     if changed is not None and not changed:

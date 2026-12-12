@@ -1190,3 +1190,129 @@ async fn preparatory_thread_produces_ready_zones() {
 
     eprintln!("preparatory_thread_produces_ready_zones: ALL CHECKS PASSED");
 }
+
+async fn start_tree_metadata_kv() -> (
+    Arc<crowdb_paxos_kv::cluster::PxKvStore>,
+    crowdb_diskdb::ddb_kv_client::DdbKvClient,
+) {
+    use crowdb_diskdb::ddb_kv_client::DdbKvClient;
+    use crowdb_paxos_kv::cluster::{
+        group::PxGroup, paxos_kv_server::PaxosKvServer, PxKvStore, PxLocalReplica, PxLocalReplicaRole,
+    };
+    use crowdb_paxos_kv::kv::{CrowdbTreeConfig, CrowdbTreeEngine};
+    use crowdb_paxos_kv::wal::{index::SegmentIndex, replay::ReplayResult};
+    use crowdb_paxos_kv_client::{ClientConfig, PaxosKvClient};
+    use crowdb_tree_ffi::PageStore;
+
+    let engine = CrowdbTreeEngine::open(&CrowdbTreeConfig {
+        page_store: Some(Arc::new(PageStore::open_mem(4096).unwrap())),
+        ..Default::default()
+    })
+    .unwrap();
+    let replay = ReplayResult {
+        records: Vec::new(),
+        index: SegmentIndex::new(),
+        max_segment_id: 0,
+        current_term: 1,
+        voted_for: None,
+        pending_entries: Vec::new(),
+        unread_segments: Vec::new(),
+    };
+    let replica = PxLocalReplica::restore_from_replay_with_engine(
+        1,
+        PxLocalReplicaRole::Leader,
+        &replay,
+        Box::new(engine),
+    )
+    .await
+    .unwrap();
+    let store = Arc::new(PxKvStore::new(STORE_ID, "127.0.0.1:0".parse().unwrap()));
+    store.add_group(PxGroup::new(DATA_GROUP_ID, replica));
+    store.start().await.unwrap();
+    let kv_client = PaxosKvClient::new(ClientConfig::new(vec![]));
+    kv_client.seed_leader(STORE_ID, DATA_GROUP_ID, store.listen_addr().unwrap().to_string());
+    (store, DdbKvClient::new(kv_client))
+}
+
+#[tokio::test]
+async fn compaction_chunks_large_free_backlogs_within_kv_batch_limit() {
+    use crowdb_protocol::diskdb::rpc::{BusyBlockValue, FreeBlockValue};
+    use std::sync::atomic::Ordering;
+
+    let (_store, ddb_kv) = start_tree_metadata_kv().await;
+    let disk_id = make_disk_id(77, 88);
+    let zone_idx = 0u32;
+    let bind = (STORE_ID, DATA_GROUP_ID);
+    let zone = Arc::new(DdbZone::new(disk_id, zone_idx, DG_ID, 1024));
+    let owner = make_chunk_id(1, 2);
+
+    // 600 allocated + freed blocks in one zone (1 + 2 * 600 = 1201 ops if sent
+    // in a single KV batch, exceeding Tree's default 1024 gap-entry limit).
+    let count = 600u64;
+    let mut busy_batch = Vec::new();
+    let mut free_batch = Vec::new();
+    for offset in 0..count {
+        let alloc_ts = 1_000 + offset;
+        assert!(zone.usage_bits.range_set(u32::try_from(offset).unwrap(), 1));
+        busy_batch.push((
+            disk_id,
+            zone_idx,
+            offset,
+            BusyBlockValue {
+                unit_count: 1,
+                owner_chunk: Some(owner),
+                unit_size: UNIT_SIZE_BYTES,
+                allocation_ts: alloc_ts,
+                ..Default::default()
+            },
+        ));
+        free_batch.push((
+            disk_id,
+            zone_idx,
+            offset,
+            FreeBlockValue {
+                unit_count: 1,
+                previous_owner: Some(owner),
+                pre_allocation_ts: alloc_ts,
+                free_ts: 10_000 + offset,
+            },
+        ));
+        if busy_batch.len() == 100 {
+            ddb_kv.persist_busy_batch(bind, &busy_batch).await.unwrap();
+            ddb_kv.persist_free_batch(bind, &free_batch).await.unwrap();
+            busy_batch.clear();
+            free_batch.clear();
+        }
+    }
+    zone.used_count
+        .store(u32::try_from(count).unwrap(), Ordering::Release);
+    zone.uncompacted_free_record_count
+        .store(u32::try_from(count).unwrap(), Ordering::Release);
+
+    let metrics = crowdb_diskdb::metrics::DiskdbMetrics::disabled();
+    crowdb_diskdb::recovery::compaction::compact_zone(&ddb_kv, bind, disk_id, &zone, zone_idx, &metrics)
+        .await
+        .expect("chunked compaction must succeed under Tree admission limits");
+
+    assert_eq!(zone.used_count.load(Ordering::Acquire), 0);
+    assert_eq!(zone.uncompacted_free_record_count.load(Ordering::Acquire), 0);
+    assert!(zone.compacted_ready.load(Ordering::Acquire));
+    let snapshot_slot = zone.snapshot_slot.load(Ordering::Acquire);
+    assert!(snapshot_slot > 0);
+    assert_eq!(zone.compact_slot.load(Ordering::Acquire), snapshot_slot);
+
+    let (remaining, _) = ddb_kv
+        .read_zone_records_bounded(bind, &disk_id, zone_idx)
+        .await
+        .unwrap();
+    assert!(remaining.busy.is_empty(), "all matched busy records deleted");
+    assert!(remaining.free.is_empty(), "all free records deleted");
+    let snapshot = ddb_kv
+        .get_zone_value(bind, &disk_id, zone_idx)
+        .await
+        .unwrap()
+        .expect("snapshot written");
+    assert!(snapshot.verify_checksum());
+    assert_eq!(snapshot.snapshot_slot, snapshot_slot);
+    assert_eq!(snapshot.compact_slot, snapshot_slot);
+}

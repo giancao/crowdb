@@ -33,6 +33,12 @@ mod schedule;
 #[cfg(feature = "test-util")]
 pub use schedule::CompactionSchedule as CompactionScheduleForTests;
 
+/// Upper bound on free records processed per atomic KV compaction batch.
+/// Each free record deletes at most one busy key and one free key, plus one
+/// `ZoneValue` put (`1 + 2 * 256 = 513` ops), staying within the Tree apply
+/// admission gap-entry limit (default 1024).
+const MAX_COMPACTION_FREE_RECORDS_PER_BATCH: usize = 256;
+
 /// RAII guard that clears the `compacting` flag on drop. Ensures the
 /// flag is cleared even on panic or early return (HIGH-5).
 struct CompactingGuard<'a>(&'a AtomicBool);
@@ -102,59 +108,82 @@ pub async fn compact_zone(
         return Ok(());
     }
 
-    let free_keys: Vec<Vec<u8>> = records.free.iter().map(|record| record.key.to_bytes()).collect();
-    #[allow(clippy::cast_possible_truncation)]
-    let free_count = free_keys.len() as u32;
-
-    let matching_frees = matching_free_records(&records, scan_cutoff);
     let busy_by_offset: HashMap<u64, _> = records
         .busy
         .iter()
         .map(|record| (record.key.unit_offset, record))
         .collect();
-    let busy_keys: Vec<Vec<u8>> = matching_frees
-        .iter()
-        .filter_map(|free| busy_by_offset.get(&free.key.unit_offset))
-        .map(|busy| busy.key.to_bytes())
-        .collect();
+    let chunks: Vec<&[crate::model::records::FreeRecord]> = if records.free.is_empty() {
+        vec![&[]]
+    } else {
+        records
+            .free
+            .chunks(MAX_COMPACTION_FREE_RECORDS_PER_BATCH)
+            .collect()
+    };
+    let chunk_count = chunks.len();
+    let mut total_free_count: u32 = 0;
+    let mut total_new_free_count: u32 = 0;
+    let mut final_compact_ts = zone.compact_ts.load(Ordering::Acquire);
 
-    // Step 2: prepare the prospective durable bitmap without changing the
-    // live zone. A failed batch must leave all in-memory state unchanged.
-    let merge_start = std::time::Instant::now();
-    let zv = zone.prepare_compaction(&matching_frees, scan_cutoff);
-    metrics
-        .compaction_merge_bitmap_latency
-        .observe(merge_start.elapsed().as_nanos().try_into().unwrap_or(u64::MAX));
+    for (chunk_idx, free_chunk) in chunks.into_iter().enumerate() {
+        let is_final = chunk_idx + 1 == chunk_count;
+        let free_keys: Vec<Vec<u8>> = free_chunk.iter().map(|record| record.key.to_bytes()).collect();
+        #[allow(clippy::cast_possible_truncation)]
+        let chunk_free_count = free_keys.len() as u32;
+        let chunk_matching_frees = matching_free_records_slice(free_chunk, &busy_by_offset, scan_cutoff);
+        let busy_keys: Vec<Vec<u8>> = chunk_matching_frees
+            .iter()
+            .filter_map(|free| busy_by_offset.get(&free.key.unit_offset))
+            .map(|busy| busy.key.to_bytes())
+            .collect();
 
-    // Step 3: atomic batch_write — Put ZoneValue + Delete all free
-    // records (I6). They succeed or fail together.
-    let persist_start = std::time::Instant::now();
-    kv.compact_zone_batch(bind, &disk_id, zone_idx, &zv, &busy_keys, &free_keys)
-        .await?;
-    metrics
-        .compaction_kv_persist_latency
-        .observe(persist_start.elapsed().as_nanos().try_into().unwrap_or(u64::MAX));
+        // Step 2: prepare the prospective durable bitmap without changing the
+        // live zone. A failed batch must leave all in-memory state unchanged.
+        // Intermediate chunks keep `compact_slot` at `previous_cutoff` so a
+        // crash or retry resumes the remaining free records.
+        let merge_start = std::time::Instant::now();
+        let batch_compact_slot = if is_final { scan_cutoff } else { previous_cutoff };
+        let zv = zone.prepare_compaction_with_slots(&chunk_matching_frees, scan_cutoff, batch_compact_slot);
+        metrics
+            .compaction_merge_bitmap_latency
+            .observe(merge_start.elapsed().as_nanos().try_into().unwrap_or(u64::MAX));
 
-    // Step 4: publish the durable result to the live cache only after the
-    // atomic batch succeeds. A crash before publication reloads the snapshot.
-    let result = zone.compact_zone_inner(&matching_frees);
-    zone.snapshot_slot.store(scan_cutoff, Ordering::Release);
-    zone.compact_slot.store(scan_cutoff, Ordering::Release);
+        // Step 3: atomic batch_write — Put ZoneValue + Delete this chunk's
+        // matched busy and free records (I6). They succeed or fail together.
+        let persist_start = std::time::Instant::now();
+        kv.compact_zone_batch(bind, &disk_id, zone_idx, &zv, &busy_keys, &free_keys)
+            .await?;
+        metrics
+            .compaction_kv_persist_latency
+            .observe(persist_start.elapsed().as_nanos().try_into().unwrap_or(u64::MAX));
 
-    // Step 5: decrement uncompacted_free_record_count by the total
-    // free records processed (both stale and new were deleted).
-    let _ = zone
-        .uncompacted_free_record_count
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-            Some(count.saturating_sub(free_count))
-        });
+        // Step 4: publish the durable result to the live cache only after the
+        // atomic batch succeeds. A crash before publication reloads the snapshot.
+        let result = zone.compact_zone_inner(&chunk_matching_frees);
+        zone.snapshot_slot.store(scan_cutoff, Ordering::Release);
+        if is_final {
+            zone.compact_slot.store(scan_cutoff, Ordering::Release);
+        }
+
+        // Step 5: decrement uncompacted_free_record_count by the free records
+        // processed in this batch (both stale and new were deleted).
+        let _ =
+            zone.uncompacted_free_record_count
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                    Some(count.saturating_sub(chunk_free_count))
+                });
+        metrics
+            .compaction_records_deleted_total
+            .inc_by(u64::from(chunk_free_count));
+        total_free_count = total_free_count.saturating_add(chunk_free_count);
+        total_new_free_count = total_new_free_count.saturating_add(result.new_free_count);
+        final_compact_ts = final_compact_ts.max(result.new_compact_ts);
+    }
 
     // Step 6: mark the zone as compacted and ready for rotation.
     zone.mark_compacted_ready();
 
-    metrics
-        .compaction_records_deleted_total
-        .inc_by(u64::from(free_count));
     metrics.compaction_latency.observe(
         compaction_start
             .elapsed()
@@ -166,10 +195,10 @@ pub async fn compact_zone(
     tracing::info!(
         disk_id = ?disk_id,
         zone_index = zone_idx,
-        free_count,
-        new_free_count = result.new_free_count,
-        stale_free_count = result.stale_free_count,
-        compact_ts = result.new_compact_ts,
+        free_count = total_free_count,
+        new_free_count = total_new_free_count,
+        stale_free_count = total_free_count.saturating_sub(total_new_free_count),
+        compact_ts = final_compact_ts,
         snapshot_slot = scan_cutoff,
         "compaction completed"
     );
@@ -183,8 +212,15 @@ fn matching_free_records(records: &ZoneRecords, scan_cutoff: u64) -> Vec<crate::
         .iter()
         .map(|record| (record.key.unit_offset, record))
         .collect();
-    records
-        .free
+    matching_free_records_slice(&records.free, &busy_by_offset, scan_cutoff)
+}
+
+fn matching_free_records_slice(
+    free_records: &[crate::model::records::FreeRecord],
+    busy_by_offset: &HashMap<u64, &crate::model::records::BusyRecord>,
+    scan_cutoff: u64,
+) -> Vec<crate::model::records::FreeRecord> {
+    free_records
         .iter()
         .filter(|free| {
             free.commit_slot <= scan_cutoff

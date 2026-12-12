@@ -526,6 +526,19 @@ async fn wait_for_topology_ready(topology: &TopologyCache, expected_disk_groups:
 // ── chunkdb handler ─────────────────────────────────────────────
 
 #[allow(dead_code)]
+struct TopologyRefreshGuard {
+    stop_tx: tokio::sync::watch::Sender<bool>,
+    refresh_handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for TopologyRefreshGuard {
+    fn drop(&mut self) {
+        let _ = self.stop_tx.send(true);
+        self.refresh_handle.abort();
+    }
+}
+
+#[allow(dead_code)]
 pub struct ChunkdbHarness {
     pub handler: Arc<LifecycleHandler>,
     pub metrics: Arc<crowdb_chunkdb::metrics::ChunkdbMetrics>,
@@ -533,10 +546,21 @@ pub struct ChunkdbHarness {
     pub allocator: Arc<ChunkAllocator>,
     pub pool: Arc<DiskdbClientPool>,
     pub topology: TopologyCache,
-    _refresh_handle: tokio::task::JoinHandle<()>,
+    refresh_guard: TopologyRefreshGuard,
 }
 
 impl ChunkdbHarness {
+    /// Stop background topology refreshes and clear the cached snapshot so
+    /// tests can deterministically exercise missing disk-group ownership.
+    #[allow(dead_code)]
+    pub async fn pause_and_clear_topology(&mut self) -> crowdb_chunkdb::topology::TopologySnapshot {
+        let _ = self.refresh_guard.stop_tx.send(true);
+        let _ = (&mut self.refresh_guard.refresh_handle).await;
+        let saved = self.topology.snapshot();
+        self.topology
+            .replace(crowdb_chunkdb::topology::TopologySnapshot::default());
+        saved
+    }
     /// `DiskDB` commits the allocated mirror blocks asynchronously in the same
     /// Paxos group. Finish that phase before measuring subsequent writer commits.
     pub async fn wait_for_committed_blocks(&self, blocks: u64) {
@@ -595,7 +619,7 @@ impl ChunkdbHarness {
         // Topology cache + refresh loop.
         let topology = TopologyCache::new();
         let hw = cluster.make_hardware_client();
-        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let refresh_cache = topology.clone();
         let refresh_handle = tokio::spawn(async move {
             run_refresh_loop(refresh_cache, hw, Duration::from_secs(5), stop_rx).await;
@@ -634,12 +658,15 @@ impl ChunkdbHarness {
 
         Self {
             handler,
+            metrics,
             store,
             allocator,
             pool,
             topology,
-            metrics,
-            _refresh_handle: refresh_handle,
+            refresh_guard: TopologyRefreshGuard {
+                stop_tx,
+                refresh_handle,
+            },
         }
     }
 }
