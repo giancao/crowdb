@@ -15,13 +15,8 @@ fn mutations(test: &TestListFixture, change: u8) -> Vec<TestListMutation> {
     let authority = authority_key(test.leaf.catalog, test.leaf.namespace);
     let mut leaf = test.leaf.clone();
     leaf.mutation_revision += 1;
-    if matches!(change, 0 | 3 | 6) {
-        leaf.lifecycle = if change == 6 {
-            NamespaceLifecycle::Dropping
-        } else {
-            NamespaceLifecycle::Tombstone
-        };
-        leaf.pending_operation = Some(OperationId::random());
+    if change == 6 {
+        leaf.lifecycle = NamespaceLifecycle::Dropping;
         leaf.admission_fence += 1;
     } else if change == 1 {
         leaf.name_epoch += 1;
@@ -55,7 +50,14 @@ fn mutations(test: &TestListFixture, change: u8) -> Vec<TestListMutation> {
     let mut changes = vec![TestListMutation::new(
         store,
         &authority,
-        &StorageRecord::NamespaceAuthority(Box::new(leaf)),
+        &if matches!(change, 0 | 3) {
+            StorageRecord::RetiredNamespace {
+                catalog: leaf.catalog,
+                namespace: leaf.namespace,
+            }
+        } else {
+            StorageRecord::NamespaceAuthority(Box::new(leaf))
+        },
     )];
     if change == 3 {
         let names: Vec<_> = test

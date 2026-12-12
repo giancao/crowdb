@@ -9,7 +9,7 @@ use crowdb_access_iceberg::{
     catalog::{CasOutcome, CatalogStore, StoreError, StoredValue},
     file::{ChunkRoot, FileBlockStore, FileIdentity, FileIoError, MultipartPartScan, MultipartPartStore},
     gc::{GcScan, GcStore, GcSystemScan},
-    key::{CatalogScope, IcebergKey, StorageKey, TableStorageKey, TableStorageScope},
+    key::{StorageKey, TableStorageKey, TableStorageScope},
     namespace::{ChildScan, NamespaceStore},
     record::StorageRecord,
 };
@@ -116,16 +116,11 @@ impl<Store: NamespaceStore + GcStore + MultipartPartStore> CatalogStore for Test
     ) -> Result<CasOutcome, StoreError> {
         let record_key = StorageKey::decode(key)?;
         let label = match StorageRecord::decode(&record_key, value)? {
-            StorageRecord::TableCreateOperation(operation) => format!("create-{:?}", operation.phase),
-            StorageRecord::TableCommitOperation(operation) => format!("commit-{:?}", operation.phase),
             StorageRecord::TableHead(head) => format!("head-{}", head.generation),
             StorageRecord::File(_)
                 if matches!(
                     record_key,
-                    StorageKey::Legacy(IcebergKey::Catalog {
-                        scope: CatalogScope::FileLocation,
-                        ..
-                    }) | StorageKey::NativeTable(TableStorageKey {
+                    StorageKey::NativeTable(TableStorageKey {
                         scope: TableStorageScope::File,
                         ..
                     })
@@ -134,7 +129,6 @@ impl<Store: NamespaceStore + GcStore + MultipartPartStore> CatalogStore for Test
                 "file-location-authority".into()
             }
             StorageRecord::File(_) => "file-record".into(),
-            StorageRecord::FileMapping(_) => "file-mapping".into(),
             StorageRecord::TableMapping(mapping) => format!("name-{:?}", mapping.state),
             StorageRecord::MultipartSession(session) => format!("multipart-{:?}", session.phase),
             _ => "journal-or-fence".into(),

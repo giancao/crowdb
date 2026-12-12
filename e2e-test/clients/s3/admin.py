@@ -8,7 +8,7 @@ import sys
 
 
 def invoke(command):
-    return subprocess.run(["pixi", "run", sys.argv[1], command, "s3-cli-e2e"],
+    return subprocess.run(["pixi", "run", sys.argv[1], "--config", sys.argv[2], command, "s3-cli-e2e"],
                           env=os.environ.copy(), capture_output=True, text=True, timeout=30)
 
 

@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-// plan-tree #3: MemTable double buffering (active_ + frozen_). See the
+// MemTable double buffering (active_ + frozen_). See the
 // active_/frozen_ member comment in crowdb-tree.h for the full design.
 #include "btree/tree_core_access.h"
 #include "crowdb-tree/crowdb-tree.h"
@@ -205,7 +205,7 @@ TEST(DoubleBuffer, GetAndScanResolveHighestSlotAcrossOutOfOrderFreezeBoundary)
 // Stress: concurrent readers (get + scan) racing a single writer whose small
 // memtable_flush_entries threshold forces frequent freeze-into-frozen_ swaps
 // (and flush() drains) throughout the run -- "reads see a consistent overlay
-// while a flush swap is in flight" (plan-tree #3's test checklist). Run under
+// while a flush swap is in flight". Run under
 // TSan/ASan to catch races/UAF in the active_/frozen_ swap + drain path.
 TEST(DoubleBuffer, ConcurrentReadersDuringFrequentFreezeAndDrainNoCorruption)
 {
@@ -312,7 +312,7 @@ TEST(DoubleBuffer, ConcurrentReadersDuringFrequentFreezeAndDrainNoCorruption)
     ASSERT_EQ(out.size(), oracle.size());
 }
 
-// R58: exercise the loser tree merge path (k > 2 sources) by forcing 3+
+// Exercise the loser tree merge path (k > 2 sources) by forcing 3+
 // frozen memtables to pile up without draining, then scan. The scan must
 // produce correct merge order (sorted keys), highest-slot-wins on key
 // collisions across L0 streams, no duplicate keys, and no missing keys.
@@ -363,7 +363,7 @@ TEST(DoubleBuffer, ScanMergeLoserTreeWithMultipleFrozenMemtables)
     EXPECT_EQ(out[2].value, "v210");
 }
 
-// R58: the loser tree path with non-overlapping keys across 3+ frozen
+// The loser tree path with non-overlapping keys across 3+ frozen
 // memtables — verifies correct merge order when each source has distinct
 // keys (no collisions, just k-way interleaving).
 TEST(DoubleBuffer, ScanMergeLoserTreeDistinctKeysAcrossFrozenMemtables)

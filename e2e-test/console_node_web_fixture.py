@@ -5,6 +5,7 @@
 from contextlib import ExitStack
 import ipaddress
 import json
+import tomllib
 import urllib.error
 import urllib.request
 from urllib.parse import urlparse
@@ -194,9 +195,33 @@ class NodeWebCluster(Cluster):
             raise AssertionError(f"no written WAL segment for store {store}, group {group} on node {node}")
         # Recovery seals the old segments before opening a new writer. A stopped
         # container can otherwise leave a crash tail whose truncation is valid.
-        super().control({"action": "start", "node": node})
-        wait(lambda: set(journal.glob("seg-*.ck")) - segments, bool, "new WAL writer after replay")
-        super().control({"action": "stop", "node": node})
+        # Isolate the voter on a temporary internal network during the seal
+        # restart so Group 0 cannot replicate new slots into the new segment and
+        # move the accepted tip past `target`.
+        container = self.servers[node]
+        seal_net = f"{self.run_id}-seal-{node}"
+        self.command("network", "create", "--internal", "--label", f"{LABEL}={self.run_id}", seal_net)
+        disconnected = False
+        connected_seal = False
+        stopped = None
+        try:
+            self.command("network", "disconnect", self.run_id, container)
+            disconnected = True
+            self.command("network", "connect", seal_net, container)
+            connected_seal = True
+            super().control({"action": "start", "node": node})
+            wait(lambda: set(journal.glob("seg-*.ck")) - segments, bool, "new WAL writer after replay")
+            stopped = super().control({"action": "stop", "node": node})
+            if stopped.get("ExitCode") != 0:
+                raise AssertionError(f"seal-restart stop on node {node} did not exit cleanly: {stopped}")
+        finally:
+            if connected_seal:
+                if stopped is None:
+                    super().control({"action": "stop", "node": node})
+                self.command("network", "disconnect", seal_net, container)
+            if disconnected:
+                self.command("network", "connect", "--ip", self.addresses[node], self.run_id, container)
+            self.command("network", "rm", seal_net)
         # Damage one byte of the first record below the segment's seal length.
         script = ('open(my $f, "+<", $ARGV[0]) or die $!; binmode $f; seek($f, 40, 0) or die $!; '
                   'read($f, my $b, 1) == 1 or die "no record"; seek($f, 40, 0) or die $!; '
@@ -214,6 +239,12 @@ class NodeWebCluster(Cluster):
 
     def control(self, body):
         action = body.get("action")
+        if action == "kv-read-timing":
+            index = body["node"]
+            if type(index) is not int or not 0 <= index < self.voters:
+                raise ValueError("KV timing requires an owned voter")
+            config = tomllib.loads(self.command("exec", self.servers[index], "cat", "/opt/crowdb/run/kv.toml"))
+            return {key: config[key] for key in ("election_profile", "election", "server") if key in config}
         if action == "partition-voter":
             index = body.get("node")
             if type(index) is not int or not 0 <= index < self.voters or getattr(self, "partition", None):

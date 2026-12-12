@@ -9,7 +9,7 @@ use super::{
     LifecycleHandler, LockPolicy, ProtoChunkState, ProtoStripType, StoreError, StripAllocType,
 };
 use crate::allocator::StripBatchSpec;
-use crowdb_protocol::{chunk_bitmap, chunk_stream::chunk_owner_key_matches_type, generate_chunk_id};
+use crowdb_protocol::{chunk_stream::chunk_owner_key_matches_type, generate_chunk_id};
 
 impl LifecycleHandler {
     /// Allocate a new chunk.
@@ -62,18 +62,25 @@ impl LifecycleHandler {
         bitmap_unit_bytes: u32,
     ) -> Result<Chunk, LifecycleError> {
         self.validate_strip_layout(strip_type, data_num, code_num, copy_count, write_granularity_kb)?;
-        if chunk_type.uses_bitmap() != (bitmap_unit_bytes != 0)
-            || (bitmap_unit_bytes != 0 && !chunk_bitmap::is_supported_unit(bitmap_unit_bytes))
-        {
+        if !chunk_type.supports_bitmap_unit(bitmap_unit_bytes) {
             return Err(LifecycleError::InvalidRequest(
                 "bitmap unit does not match chunk type".into(),
             ));
         }
+        self.validate_shared_initial_capacity(
+            chunk_type,
+            bitmap_unit_bytes,
+            write_granularity_kb,
+            strip_type,
+            data_num,
+            strip_count,
+        )?;
         if !chunk_owner_key_matches_type(chunk_type, &owner_key) {
             return Err(LifecycleError::InvalidRequest(
                 "chunk owner key does not match chunk type".into(),
             ));
         }
+        let next_strip_sequence = crate::allocator::strip_sequences(0, strip_count)?.end;
         let id = match chunk_id {
             Some(id) => id,
             None => self.generate_owned_chunk_id(chunk_type)?,
@@ -120,7 +127,7 @@ impl LifecycleHandler {
             acknowledged_cursor: 0,
             closed_strip_sequence: None,
             writer_lease_deadline_ms: writer_lease_deadline(now_ms, writer_epoch, writer_lease_ms),
-            next_strip_sequence: strip_count,
+            next_strip_sequence,
             cleanup_intents: Vec::new(),
             last_strip_replacement: None,
             owner_key,
@@ -150,6 +157,45 @@ impl LifecycleHandler {
         info!(chunk_id = ?id, strips = strip_count, "chunk allocated");
         allocation_guard.mark_success();
         Ok(chunk)
+    }
+
+    fn validate_shared_initial_capacity(
+        &self,
+        chunk_type: ChunkType,
+        bitmap_unit_bytes: u32,
+        write_granularity_kb: u32,
+        strip_type: ProtoStripType,
+        data_num: u32,
+        strip_count: u32,
+    ) -> Result<(), LifecycleError> {
+        if !chunk_type.is_shared_object() || strip_count == 0 {
+            return Ok(());
+        }
+        let unit_size_kb = self.topology.snapshot().unit_size_bytes() / 1024;
+        let unit_count = write_granularity_kb.div_ceil(unit_size_kb.max(1)).max(1);
+        let member_kb = if unit_size_kb == 0 {
+            u64::from(write_granularity_kb)
+        } else {
+            u64::from(unit_count).saturating_mul(u64::from(unit_size_kb))
+        };
+        let initial_kb = member_kb
+            .checked_mul(if strip_type == ProtoStripType::Ec {
+                u64::from(data_num)
+            } else {
+                1
+            })
+            .and_then(|strip_kb| strip_kb.checked_mul(u64::from(strip_count)))
+            .ok_or_else(|| LifecycleError::InvalidRequest("initial chunk capacity overflows".into()))?;
+        if initial_kb
+            > u64::from(crowdb_protocol::chunk_bitmap::max_shared_chunk_kb(
+                bitmap_unit_bytes,
+            ))
+        {
+            return Err(LifecycleError::InvalidRequest(
+                "shared chunk capacity exceeds bitmap unit limit".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn generate_owned_chunk_id(&self, chunk_type: ChunkType) -> Result<ChunkId, LifecycleError> {
@@ -231,6 +277,7 @@ impl LifecycleHandler {
         let unit_size_kb = snap.unit_size_bytes() / 1024;
         let unit_count = write_granularity_kb.div_ceil(unit_size_kb.max(1)).max(1);
 
+        super::validate_batch_capacity(0, unit_size_kb, unit_count, strip_alloc_type, strip_count)?;
         let mut strips = self
             .allocator
             .allocate_strips(

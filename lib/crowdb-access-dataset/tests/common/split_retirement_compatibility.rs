@@ -119,7 +119,7 @@ fn set_pages(record: &mut SplitRevisionRecord, count: usize) {
 }
 
 #[tokio::test]
-async fn legacy_heads_upgrade_to_a_fresh_fail_closed_generation() {
+async fn retirement_rejects_obsolete_heads_and_preserves_their_bytes() {
     for wrapped in [false, true] {
         let fixture = TestFixture::new().await;
         let legacy = SplitHead {
@@ -144,7 +144,7 @@ async fn legacy_heads_upgrade_to_a_fresh_fail_closed_generation() {
             }))
             .unwrap()
         } else {
-            legacy.encode().unwrap()
+            serde_json::to_vec(&legacy).unwrap()
         };
         let key = key::head(&fixture.identity, fixture.snapshot).unwrap();
         assert!(matches!(
@@ -156,7 +156,7 @@ async fn legacy_heads_upgrade_to_a_fresh_fail_closed_generation() {
                 .unwrap(),
             CasOutcome::Applied(_)
         ));
-        fixture
+        assert!(fixture
             .authority
             .delete_split_revision(
                 &fixture.identity,
@@ -165,24 +165,13 @@ async fn legacy_heads_upgrade_to_a_fresh_fail_closed_generation() {
                 &ReadCancellation::new(),
             )
             .await
-            .unwrap();
+            .is_err());
         let stored = fixture.store.inner.get(&key).await.unwrap().unwrap();
-        let upgraded = SplitHead::decode(&stored.bytes).unwrap();
-        assert_eq!(upgraded.version, 3);
-        assert_eq!(upgraded.revision, legacy.revision);
-        assert_ne!(upgraded.fence, legacy.fence);
-        assert_ne!(
-            CommitGeneration::from_head(&stored.bytes),
-            CommitGeneration::from_head(&bytes)
-        );
-        // The historical plain codec admits only version one; wrapped v2 also
-        // requires an attempt and cannot decode this new plain-head resource.
-        let old: serde_json::Value = serde_json::from_slice(&stored.bytes).unwrap();
-        assert_ne!(old["version"], 1);
-        assert!(old.get("head").is_none());
-        let mut future = upgraded;
-        future.version = 4;
-        let corrupt = serde_json::to_vec(&future).unwrap();
-        assert!(SplitHead::decode(&corrupt).is_err());
+        assert_eq!(stored.bytes, bytes);
+        assert!(fixture
+            .authority
+            .inspect_split_head(&fixture.identity, fixture.snapshot)
+            .await
+            .is_err());
     }
 }

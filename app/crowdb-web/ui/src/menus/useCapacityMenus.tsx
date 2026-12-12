@@ -2,7 +2,7 @@
 // Licensed under the Apache License, Version 2.0.
 import { useCallback } from 'react';
 import { Server, Database, Plus, Trash2, Activity, RotateCw, Square, HardDrive, Boxes } from 'lucide-react';
-import { triggerDiskdbScan, recalcDiskdbUsage, setDiskStatus, setDiskGroupStatus, restartDiskdb, stopDiskdb, removeDiskdb, removeDiskGroup, removeDisk } from '../api';
+import { triggerDiskdbScan, recalcDiskdbUsage, setDiskGroupStatus, restartDiskdb, stopDiskdb, removeDiskdb, removeDiskGroup } from '../api';
 
 import type { MenuTarget } from '../topology/TopologyCanvas';
 import type { MenuItemOrSeparator } from '../components/ContextMenu';
@@ -76,9 +76,9 @@ export function useCapacityMenus({ onManageNodeStorage, managementAuthorized, di
         const dgRackId = Number(p.rack_id);
         items.push({
           id: 'add-disk',
-          label: 'Create File Disk',
+          label: 'Add Disk',
           icon: <HardDrive className="tw-h-4 tw-w-4" />,
-          onSelect: () => setDialog((d) => ({ ...d, addDisk: { nodeId: dgNodeId, dgId } })),
+          onSelect: () => { onManageNodeStorage(dgNodeId); setDialog((d) => ({ ...d, addDisk: { nodeId: dgNodeId, dgId } })); },
         });
         items.push({ id: 's1', separator: true });
         items.push({
@@ -106,7 +106,6 @@ export function useCapacityMenus({ onManageNodeStorage, managementAuthorized, di
         });
       } else if (t.type === 'Disk') {
         const diskId = String(p.disk_id || t.rawId || t.id);
-        const diskNodeId = Number(p.node_id);
         const diskDgId = Number(p.disk_group_id);
         let diskZoneCount: number | undefined;
         for (const dg of capacityUsage?.disk_groups || []) {
@@ -137,23 +136,6 @@ export function useCapacityMenus({ onManageNodeStorage, managementAuthorized, di
           label: 'Recalc Usage',
           icon: <RotateCw className="tw-h-4 tw-w-4" />,
           onSelect: () => runMutation('Recalc Usage', t.label || t.id, () => recalcDiskdbUsage(diskDgId)),
-        });
-        items.push({ id: 's2', separator: true });
-        items.push({
-          id: 'disk-change-status',
-          label: 'Change Status',
-          icon: <Activity className="tw-h-4 tw-w-4" />,
-          submenu: buildStatusSubmenu((status) => runMutation(`Set Disk ${status}`, t.label || t.id, () => setDiskStatus(diskId, status))),
-        });
-        items.push({ id: 's3', separator: true });
-        items.push({
-          id: 'del-disk',
-          label: 'Delete Disk',
-          icon: <Trash2 className="tw-h-4 tw-w-4" />,
-          destructive: true,
-          onSelect: () => requestDelete('Disk', diskId, async () => {
-            await runMutation('Delete Disk', t.label || t.id, () => removeDisk(diskNodeId, diskDgId, diskId));
-          }, 'All zones on this disk will be lost.'),
         });
       }
       return storageLifecycleMenu(items, t, onManageNodeStorage);

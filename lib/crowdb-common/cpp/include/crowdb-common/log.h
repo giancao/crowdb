@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-// Crowdbtree logging facade (plan-tree #10).
+// Crowdbtree logging facade.
 //
 // The engine logs through the CRB_LOG_* macros below. When the library is built
 // with spdlog (the CMake build defines CROWDB_HAVE_SPDLOG), these expand to an

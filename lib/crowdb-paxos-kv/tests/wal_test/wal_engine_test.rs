@@ -92,7 +92,7 @@ async fn watchdog_wakes_idle_writer_and_stays_functional() {
     assert_eq!(device.fdatasync_count(), 1);
 }
 
-/// R10: `wal_skip_fsync` skips the durable `fdatasync` call on every write
+/// `wal_skip_fsync` skips the durable `fdatasync` call on every write
 /// batch while still writing the record to the segment and resolving the
 /// append ack (benchmark path-overhead isolation mode).
 #[tokio::test(flavor = "current_thread", start_paused = true)]

@@ -1,0 +1,2 @@
+[common]
+route_refresh_interval_ms = 1000

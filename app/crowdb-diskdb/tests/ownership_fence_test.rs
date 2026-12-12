@@ -51,17 +51,19 @@ async fn stale_zone_loader_cannot_mark_a_successor_disk_offline() {
     group.set_ownership_fence(Some(Arc::new(fence)));
     let scoped = kv.for_group(&group);
     let disk = DiskId { high: 0, low: 1 };
-    let online = DiskValue {
-        status: HwStatus::Up as i32,
-        ..Default::default()
+    let key = crowdb_protocol::key::DiskKey {
+        rack_id: 1,
+        node_id: 1,
+        disk_group_id: 1,
+        disk_id: disk,
     };
-    hardware.add_disk(1, 1, 1, &disk, &online).await.unwrap();
+    common::metadata::admit_single_disk(&hardware, &key).await;
+    let online = hardware.get_disk_with_revision(&key).await.unwrap().unwrap().0;
     scoped.mark_disk_offline_if_owned(&group, &disk).await.unwrap();
     assert_eq!(
         hardware.get_disk(1, 1, 1, &disk).await.unwrap().unwrap().status,
         HwStatus::Offline as i32
     );
-    hardware.add_disk(1, 1, 1, &disk, &online).await.unwrap();
     let crowdb_paxos_kv_client::GetOutcome::Found { revision, .. } = kv
         .kv()
         .get(0, 0, owner_key.as_bytes(), ReadMode::Linearizable, None)
@@ -70,6 +72,7 @@ async fn stale_zone_loader_cannot_mark_a_successor_disk_offline() {
     else {
         panic!("owner must remain present")
     };
+    reopen_after_exclusion(&cluster, &key, revision).await;
     assert!(scoped.mark_disk_offline_if_owned(&group, &disk).await.is_err());
     group.set_ownership_fence(Some(Arc::new(OwnershipFence {
         rack_id: 1,
@@ -91,6 +94,55 @@ async fn stale_zone_loader_cannot_mark_a_successor_disk_offline() {
         .unwrap();
     assert!(scoped.mark_disk_offline_if_owned(&group, &disk).await.is_err());
     assert_eq!(hardware.get_disk(1, 1, 1, &disk).await.unwrap().unwrap(), online);
+}
+
+async fn reopen_after_exclusion(cluster: &TestMetadata, key: &crowdb_protocol::key::DiskKey, owner: u64) {
+    use crowdb_protocol::common::DiskioHardwareScope;
+    use crowdb_protocol::disk_storage::{DiskExclusionRecord, DiskExclusionReporter, DiskOnlineState};
+    let hw = cluster.make_hardware_client();
+    let offline = hw.get_disk_with_revision(key).await.unwrap().unwrap().1;
+    cluster
+        .make_service_registry_client()
+        .heartbeat_diskio_scoped(
+            7,
+            "a:7200",
+            &DiskioHardwareScope {
+                version: 1,
+                rack_id: key.rack_id,
+                node_id: key.node_id,
+                disk_group_id: key.disk_group_id,
+            },
+            &[],
+            &[],
+        )
+        .await
+        .unwrap();
+    for (reporter, instance_id, owner_revision) in [
+        (DiskExclusionReporter::Diskdb, 1, Some(owner)),
+        (DiskExclusionReporter::Diskio, 7, None),
+    ] {
+        hw.acknowledge_disk_exclusion(&DiskExclusionRecord {
+            version: 1,
+            rack_id: key.rack_id,
+            node_id: key.node_id,
+            disk_group_id: key.disk_group_id,
+            disk_id: key.disk_id,
+            disk_revision: offline,
+            reporter,
+            instance_id,
+            owner_revision,
+        })
+        .await
+        .unwrap();
+    }
+    let request = hw.request_disk_online(key, offline).await.unwrap();
+    assert_eq!(
+        hw.finish_disk_online(key, &request, 1, owner, None)
+            .await
+            .unwrap()
+            .state,
+        DiskOnlineState::Complete
+    );
 }
 
 #[tokio::test]

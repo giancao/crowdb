@@ -4,6 +4,7 @@
 mod validation;
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -30,12 +31,19 @@ pub struct DeploymentProfile {
     pub placement_mode: String,
     pub s3_tenant: String,
     pub iceberg_catalog: String,
+    /// Interval between authenticated discovery passes for installed members.
+    #[serde(default = "default_member_endpoint_refresh_ms")]
+    pub member_endpoint_refresh_ms: NonZeroU64,
     pub paths: PathProfile,
     pub logs: LogProfile,
     #[serde(default)]
     pub public_endpoints: Vec<PublicEndpoint>,
     #[serde(default)]
     pub services: Vec<ServiceProfile>,
+}
+
+fn default_member_endpoint_refresh_ms() -> NonZeroU64 {
+    NonZeroU64::new(10_000).unwrap()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

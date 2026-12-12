@@ -71,7 +71,7 @@ inline void encode_cell_into(std::string *out, uint64_t slot, OpKind kind, Slice
     return s;
 }
 
-// buffer variants of the encoders (plan-tree #5 B2a): the encoded cell is one
+// buffer variants of the encoders: the encoded cell is one
 // contiguous allocation — the 9-byte header is written into the reserved prefix and
 // the value copied right after it, so there is no separate cell-header allocation.
 // Byte-for-byte identical to the std::string encoders above; `CellView` reads the

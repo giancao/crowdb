@@ -27,7 +27,10 @@ crowdb_rpc_status crowdb_rpc_client_send_one_way_conn(crowdb_rpc_client_t client
         if (data != nullptr) {
             crowdb_rpc_buffer_release(data);
         }
-        return submitted ? CROWDB_RPC_OK : conn->is_open() ? CROWDB_RPC_ERR_SEND_QUEUE : CROWDB_RPC_ERR_CONN_CLOSED;
+        if (submitted) {
+            return CROWDB_RPC_OK;
+        }
+        return conn->is_open() ? CROWDB_RPC_ERR_SEND_QUEUE : CROWDB_RPC_ERR_CONN_CLOSED;
     }
     catch (...) {
         return CROWDB_RPC_ERR_CONN_ERROR;

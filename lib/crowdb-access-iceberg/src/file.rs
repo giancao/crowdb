@@ -7,7 +7,6 @@ pub const FILE_GRANT_TTL_MS: u64 = 30 * 60 * 1000;
 /// Shortest lifetime a server may be configured with.
 pub const MIN_FILE_GRANT_TTL_MS: u64 = 1000;
 
-mod assembly;
 mod avro;
 mod blocks;
 mod content;
@@ -22,7 +21,6 @@ mod listing;
 mod location;
 pub use listing::{FileListPage, FileListRequest, FileListTokens, FileLocationScan, ListedFile};
 mod multipart;
-mod multipart_admission;
 mod multipart_list;
 mod multipart_recovery;
 mod multipart_repository;
@@ -43,7 +41,6 @@ mod write_intent;
 mod writer;
 pub use write_intent::FileWriteIntent;
 
-pub use assembly::{AssemblyPart, AssemblyProgress, FileAssembly, PartFingerprint};
 pub use avro::{
     AvroBlock, AvroBlocks, AvroCodec, AvroContainerError, AvroDatumLimits, AvroDecodedBlock, AvroFieldPath,
     AvroIntList, AvroLimits, AvroMetricMap, AvroMetricValue, AvroProjectedRecords, AvroProjection,
@@ -67,23 +64,19 @@ pub use format::{
     probe_orc_footer, probe_parquet_footer, probe_puffin_footer, FormatProbeError, OrcFooter, PuffinFooter,
 };
 pub use json::{JsonSealError, JsonSealer};
-pub use key::{canonical_file_key, file_key, location_key};
+pub use key::canonical_file_key;
 pub(crate) use location::validate_relative_key;
 pub use location::{FileLocation, TableLocation, MAX_OBJECT_KEY_BYTES};
 pub use multipart::{
-    MultipartCompletion, MultipartLimits, MultipartPart, MultipartPartMutation, MultipartPhase,
-    MultipartSession, MultipartStreamPart,
-};
-pub use multipart_admission::{
-    MultipartAdmissionLimits, MultipartAdmissionRecord, MultipartCredit, MultipartCreditAction,
-    MultipartCreditMutation,
+    AssemblyProgress, MultipartCompletion, MultipartLimits, MultipartPart, MultipartPhase, MultipartSession,
+    MultipartStreamPart,
 };
 pub use multipart_list::{MultipartLister, MultipartPartPage, MultipartPartScan, MultipartPartStore};
 pub use multipart_recovery::{
     MultipartRecovery, MultipartRecoveryPage, MultipartRecoveryScan, MultipartRecoveryStore,
 };
-pub use multipart_repository::{MultipartMutation, MultipartRepository, MultipartWorkError};
-pub use multipart_selection::{MultipartSelection, SelectedPart, SelectedStreamPart};
+pub use multipart_repository::{MultipartMutation, MultipartRepository};
+pub use multipart_selection::{MultipartSelection, SelectedPart};
 #[cfg(feature = "test-util")]
 pub use parquet::{
     read_parquet_integer_column_for_tests, read_parquet_nullable_integer_column_for_tests,
@@ -97,7 +90,7 @@ pub use parquet::{
 pub use puffin::{read_puffin_metadata, PuffinBlob, PuffinMetadata, PuffinMetadataError};
 pub use range::{resolve_range, ByteRange, RangeError};
 pub use reader::{FileReader, MAX_READ_FRAME_BYTES};
-pub use record::{ContentFormat, DeletedFile, FileKind, FileMapping, FileRecord, FormatHint};
+pub use record::{ContentFormat, DeletedFile, FileKind, FileRecord, FormatHint};
 pub use repository::FileRepository;
 pub use seal::{FileSealError, FileSealer};
-pub use writer::{FileTree, FileTreeWriter, FileWriterCheckpoint};
+pub use writer::{FileTree, FileTreeWriter};

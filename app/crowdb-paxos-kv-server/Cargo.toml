@@ -39,6 +39,7 @@ sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["process"] }
 crowdb-paxos-kv = { path = "../../lib/crowdb-paxos-kv", features = ["test-util"] }
 reqwest = { version = "0.12", features = ["json"] }
 crowdb-rpc-ffi = { path = "../../lib/crowdb-rpc/ffi", features = ["test-util"] }

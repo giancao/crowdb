@@ -95,7 +95,7 @@ impl PxAcceptor {
     /// `[start_slot, end_slot_exclusive)`. Yields `(slot, PxLogEntry)`
     /// clones for slots that have an accepted value; gaps (slots with no
     /// accepted entry, or slots below the trim point) are skipped. Used
-    /// by `JournalScan` (diskdb R73 strategy 2 replay).
+    /// by `JournalScan` (diskdb strategy 2 replay).
     ///
     /// Lock-free and safe under concurrent writers: each yielded entry
     /// is a clone taken while retaining the map entry.

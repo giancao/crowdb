@@ -53,7 +53,7 @@ impl SplitStateMachine {
         }
     }
 
-    /// Marks the parent worker as responsible for idempotent R142 preparation.
+    /// Marks the parent worker as responsible for idempotent preparation.
     ///
     /// # Errors
     ///

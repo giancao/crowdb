@@ -46,6 +46,8 @@ impl BaseConfig for DdbConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServerConfig {
+    #[serde(default = "crowdb_common::config::default_route_refresh_interval_ms")]
+    pub route_refresh_interval_ms: std::num::NonZeroU64,
     /// static: crowdb-rpc I/O workers serving this process.
     #[serde(default = "default_rpc_workers")]
     pub rpc_workers: u32,
@@ -85,6 +87,7 @@ const fn default_kv_rpc_workers() -> u32 {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
+            route_refresh_interval_ms: crowdb_common::config::default_route_refresh_interval_ms(),
             rpc_workers: default_rpc_workers(),
             http_listen_addr: format!("0.0.0.0:{DISKDB_HTTP_BASE}"),
             rpc_listen_addr: format!("0.0.0.0:{DISKDB_RPC_BASE}"),
@@ -203,7 +206,7 @@ impl Default for SyncConfig {
     }
 }
 
-/// Reporting loop configuration (R74 §7).
+/// Reporting loop configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReportingConfig {
     /// dynamic: reporting loop interval in seconds (default: 10).
@@ -360,6 +363,10 @@ pub struct RebalanceConfig {
     pub imbalance_threshold_pct: u32,
     pub max_jobs_per_cycle: u32,
     pub zone_delay_secs: u32,
+    /// Skew must persist this long before new relocation work starts.
+    pub hysteresis_secs: u32,
+    /// Free bytes a target disk must keep after receiving a block.
+    pub min_target_free_bytes: u64,
 }
 
 impl Default for RebalanceConfig {
@@ -370,6 +377,8 @@ impl Default for RebalanceConfig {
             imbalance_threshold_pct: 20,
             max_jobs_per_cycle: 1,
             zone_delay_secs: 3,
+            hysteresis_secs: 600,
+            min_target_free_bytes: 1 << 30,
         }
     }
 }

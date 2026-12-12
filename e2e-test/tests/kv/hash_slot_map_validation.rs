@@ -3,57 +3,8 @@
 
 use super::hash_slot_map::{services, TestGroup0};
 use crowdb_paxos_kv_client::{ChunkHashSlotMapClient, GetOutcome, ReadMode};
-use crowdb_protocol::key::{ChunkHashSlotMapHeadKey, ChunkServiceHashSlotsKey, TextKey};
+use crowdb_protocol::key::{ChunkServiceHashSlotsKey, TextKey};
 use std::sync::Arc;
-
-#[tokio::test]
-#[ignore = "requires the owned release-container Group-0 hash slot map profile"]
-async fn legacy_records_are_never_overwritten() {
-    let test = TestGroup0::start().await;
-    let client = ChunkHashSlotMapClient::new(Arc::clone(&test.kv));
-    test.kv
-        .put(0, 0, b"/chunkdb/range_bind/0", b"legacy", None)
-        .await
-        .unwrap();
-    assert!(client.initialize_service(&services(10)).await.is_err());
-    assert!(client.read_service().await.is_err());
-    assert!(
-        matches!(test.kv.get(0, 0, b"/chunkdb/range_bind/0", ReadMode::Linearizable, None).await.unwrap(),
-        GetOutcome::Found { value, .. } if value.as_ref() == b"legacy")
-    );
-    assert!(matches!(
-        test.kv
-            .get(
-                0,
-                0,
-                ChunkHashSlotMapHeadKey::Service.to_path().as_bytes(),
-                ReadMode::Linearizable,
-                None
-            )
-            .await
-            .unwrap(),
-        GetOutcome::NotFound
-    ));
-}
-
-#[tokio::test]
-#[ignore = "requires the owned release-container Group-0 hash slot map profile"]
-async fn legacy_chunk_state_without_range_bindings_is_not_reinterpreted() {
-    let test = TestGroup0::start().await;
-    test.kv
-        .put(0, 0, b"/chunk/old-id", b"existing", None)
-        .await
-        .unwrap();
-    let client = ChunkHashSlotMapClient::new(Arc::clone(&test.kv));
-    assert!(client.initialize_service(&services(10)).await.is_err());
-    assert!(matches!(
-        test.kv
-            .get(0, 0, b"/chunk/old-id", ReadMode::Linearizable, None)
-            .await
-            .unwrap(),
-        GetOutcome::Found { value, .. } if value.as_ref() == b"existing"
-    ));
-}
 
 #[tokio::test]
 #[ignore = "requires the owned release-container Group-0 hash slot map profile"]

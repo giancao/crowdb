@@ -178,11 +178,11 @@ async fn prepare(
                         .allocated_bytes
                         .is_some_and(|bytes| bytes < medium.capacity_bytes),
                 removed: false,
-                physical_backing: Some(PhysicalBacking {
+                physical_backing: PhysicalBacking {
                     physical_host_id: node.physical_host_id.clone(),
                     resource_identity: resource,
                     capacity_bytes: medium.capacity_bytes,
-                }),
+                },
                 geometry: DiskValue {
                     disk_type: medium.media_type.unwrap_or_default(),
                     capacity_units: (zone / unit) * zones,

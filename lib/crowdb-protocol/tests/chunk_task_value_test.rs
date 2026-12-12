@@ -55,3 +55,50 @@ fn task_value_bounds_last_error_without_splitting_utf8() {
     assert!(decoded.last_error.len() <= 1_024);
     assert!(decoded.last_error.is_char_boundary(decoded.last_error.len()));
 }
+
+#[test]
+fn relocation_checkpoint_requires_the_explicit_source_release_deadline() {
+    use crowdb_protocol::chunk_task::{RelocateSegmentTaskDisposition, RelocateSegmentTaskPayload};
+    use crowdb_protocol::diskdb::rpc::Segment;
+    let value = RelocateSegmentTaskPayload {
+        operation_id: ChunkId { high: 1, low: 2 },
+        chunk_id: ChunkId { high: 3, low: 4 },
+        source: Segment::default(),
+        target: Segment::default(),
+        disposition: RelocateSegmentTaskDisposition::Accepted,
+        expected_modify_ts: None,
+        strip_index: None,
+        source_free_not_before_ms: 0,
+    };
+    let encoded = serde_json::to_value(&value).unwrap();
+    assert_eq!(
+        serde_json::from_value::<RelocateSegmentTaskPayload>(encoded.clone()).unwrap(),
+        value
+    );
+    for field in ["source_free_not_before_ms", "strip_index", "expected_modify_ts"] {
+        let mut partial = encoded.clone();
+        partial.as_object_mut().unwrap().remove(field);
+        assert!(serde_json::from_value::<RelocateSegmentTaskPayload>(partial).is_err());
+    }
+}
+
+#[test]
+fn placement_repair_checkpoint_distinguishes_an_unselected_target_from_a_missing_field() {
+    use crowdb_protocol::chunk_task::PlacementRepairTaskPayload;
+    let checkpoint = PlacementRepairTaskPayload {
+        chunk_id: ChunkId { high: 1, low: 2 },
+        strip_sequence: 3,
+        placement_priority: 0,
+        repair_rack: false,
+        repair_node: false,
+        repair_disk: true,
+        target: None,
+    };
+    let mut json = serde_json::to_value(&checkpoint).unwrap();
+    assert_eq!(
+        serde_json::from_value::<PlacementRepairTaskPayload>(json.clone()).unwrap(),
+        checkpoint
+    );
+    json.as_object_mut().unwrap().remove("target");
+    assert!(serde_json::from_value::<PlacementRepairTaskPayload>(json).is_err());
+}

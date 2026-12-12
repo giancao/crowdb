@@ -19,7 +19,7 @@ EpollEngine::EpollEngine() = default;
 
 EpollEngine::~EpollEngine()
 {
-    shutdown();
+    EpollEngine::shutdown();
 }
 
 int EpollEngine::init()
@@ -130,8 +130,9 @@ void EpollEngine::add_external_fd(int fd, uint64_t tag)
     ev.events   = EPOLLIN;
     ev.data.u64 = EXTERNAL_EVENT | static_cast<uint64_t>(fd);
     int result  = ::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &ev);
-    if (result < 0 && errno == EEXIST)
+    if (result < 0 && errno == EEXIST) {
         result = ::epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, fd, &ev);
+    }
     if (result < 0) {
         std::scoped_lock lock(external_fds_mu_);
         external_fds_.erase(fd);
@@ -275,10 +276,11 @@ int EpollEngine::wait(EngineEvent *out_events, int max_events, int timeout_ms)
         if ((ev.data.u64 & CONNECTION_EVENT) != 0) {
             const auto id         = static_cast<int64_t>((ev.data.u64 & ~CONNECTION_EVENT) >> 1);
             const bool write_side = (ev.data.u64 & 1) != 0;
-            const auto type       = (ev.events & (EPOLLERR | EPOLLHUP)) != 0U ? SocketEvent::Error
-                                  : write_side                                ? SocketEvent::Writable
-                                                                              : SocketEvent::Readable;
-            out_events[out++]     = {
+            auto       type       = write_side ? SocketEvent::Writable : SocketEvent::Readable;
+            if ((ev.events & (EPOLLERR | EPOLLHUP)) != 0U) {
+                type = SocketEvent::Error;
+            }
+            out_events[out++] = {
                 .type = type, .fd = -1, .conn = nullptr, .connection_id = id, .write_side = write_side};
             continue;
         }

@@ -26,7 +26,7 @@ pub(crate) async fn read(State(state): State<AppState>) -> Result<Json<NodeRunti
         .latest
         .load_full()
         .ok_or_else(|| err_502("Backend node observation is pending"))?;
-    if observed.started.elapsed() > Duration::from_secs(3) {
+    if observed.started.elapsed() > state.observation.max_age {
         return Err(err_502(
             "Backend node observation expired; current health is unknown",
         ));

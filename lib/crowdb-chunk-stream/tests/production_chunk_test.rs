@@ -43,9 +43,6 @@ mod growth;
 #[path = "production_chunk_test/capacity_refresh.rs"]
 mod capacity_refresh;
 
-#[path = "common/initialization_window.rs"]
-mod initialization_window;
-
 #[path = "production_chunk_test/preparation.rs"]
 mod preparation;
 
@@ -98,7 +95,8 @@ struct Allocator {
     conflict_advance_once: AtomicBool,
     advance_calls: AtomicUsize,
     record_calls: AtomicUsize,
-    fail_growth_once: AtomicBool,
+    fail_growth_for: AtomicU64,
+    invalid_growth: AtomicBool,
     advance_during_growth: AtomicU64,
     conflict_replacement_once: AtomicBool,
 }
@@ -123,7 +121,8 @@ impl Allocator {
             conflict_advance_once: AtomicBool::new(false),
             advance_calls: AtomicUsize::new(0),
             record_calls: AtomicUsize::new(0),
-            fail_growth_once: AtomicBool::new(false),
+            fail_growth_for: AtomicU64::new(0),
+            invalid_growth: AtomicBool::new(false),
             advance_during_growth: AtomicU64::new(0),
             conflict_replacement_once: AtomicBool::new(false),
         }
@@ -245,9 +244,11 @@ impl ChunkAllocator for Allocator {
             self.growth_started.notify_one();
             self.growth_resume.notified().await;
         }
-        if request.chunk_id.is_some_and(|id| id.low == 8)
-            && self.fail_growth_once.swap(false, Ordering::AcqRel)
-        {
+        if request.chunk_id.is_some_and(|id| {
+            self.fail_growth_for
+                .compare_exchange(id.low, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        }) {
             return Err(IoError::AllocationFailed(
                 "injected allocation unavailability".into(),
             ));
@@ -274,6 +275,7 @@ impl ChunkAllocator for Allocator {
         let capacity = request.strip_size * unit_kb;
         let chunk_id = chunk.id.unwrap();
         let mut added = Vec::new();
+        let invalid = self.invalid_growth.swap(false, Ordering::AcqRel);
         for _ in 0..request.strip_count {
             let offset = chunk.capacity;
             let sequence = chunk.next_strip_sequence;
@@ -283,7 +285,7 @@ impl ChunkAllocator for Allocator {
                         high: (chunk_id.low - 8) * 1000 + u64::from(sequence) * 10 + u64::from(disk),
                         low: 0,
                     }),
-                    owner_chunk: Some(chunk_id),
+                    owner_chunk: (!invalid).then_some(chunk_id),
                     unit_offset: 0,
                     zone_index: 0,
                     unit_count: request.strip_size,
@@ -476,9 +478,6 @@ struct Disks {
     fsyncs: AtomicUsize,
     fail_disk_once: AtomicU64,
     fail_fsync_once: AtomicU64,
-    pause_initialization: AtomicBool,
-    initialization_started: tokio::sync::Notify,
-    initialization_resume: tokio::sync::Notify,
     drain_delay_ms: AtomicU64,
     fail_all_drains: AtomicBool,
     active_drains: AtomicUsize,
@@ -538,14 +537,6 @@ impl DiskWriter for Disks {
         offset: u64,
         data: Bytes,
     ) -> crowdb_chunk_client::Result<()> {
-        if segment
-            .disk_id
-            .is_some_and(|disk| disk.high > 2 && disk.high < 1000)
-            && self.pause_initialization.swap(false, Ordering::AcqRel)
-        {
-            self.initialization_started.notify_one();
-            self.initialization_resume.notified().await;
-        }
         self.write_at_byte_offset(segment, unit_bytes, offset, data)
             .await?;
         self.fsync(segment).await
@@ -580,7 +571,7 @@ impl DiskWriter for Disks {
             .unwrap()
             .push((*segment, unit_bytes, offset, data.clone()));
         let mut disks = self.bytes.lock().unwrap();
-        let bytes = disks.entry(disk).or_default();
+        let bytes = disks.entry(disk).or_insert_with(|| vec![0xcc; 1024 * 1024]);
         let start = usize::try_from(offset).unwrap();
         bytes.resize(bytes.len().max(start + data.len()), 0);
         bytes[start..start + data.len()].copy_from_slice(&data);
@@ -608,10 +599,8 @@ impl DiskWriter for Disks {
         length: u32,
     ) -> crowdb_chunk_client::Result<Bytes> {
         let disk = segment.disk_id.unwrap().high;
-        let disks = self.bytes.lock().unwrap();
-        let bytes = disks
-            .get(&disk)
-            .ok_or_else(|| IoError::ReadFailed("missing disk".into()))?;
+        let mut disks = self.bytes.lock().unwrap();
+        let bytes = disks.entry(disk).or_insert_with(|| vec![0xcc; 1024 * 1024]);
         let start = usize::try_from(offset).unwrap();
         let end = start + usize::try_from(length).unwrap();
         Ok(Bytes::copy_from_slice(&bytes[start..end]))
@@ -634,7 +623,7 @@ async fn production_store_writes_reads_and_releases_one_mirror_chunk() {
         .unwrap();
     let mut strip = TestGroupedStrip::default();
     let end = strip.append(&store, name, 9, active.chunk_id, b"stream").await;
-    assert_eq!(disks.fsyncs.load(Ordering::Relaxed), 4);
+    assert_eq!(disks.fsyncs.load(Ordering::Relaxed), 2);
     // A chunk with data is released only once it is sealed: until then the
     // caller is told to come back, not that anything is corrupt.
     assert!(matches!(

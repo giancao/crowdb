@@ -101,46 +101,13 @@ impl GcWorker {
         {
             return Ok(true);
         }
-        for scope in [CatalogScope::GcClaim, CatalogScope::GcAssemblyClaim] {
-            let mut suffix = intent.owner.table.table.as_bytes().to_vec();
-            suffix.extend_from_slice(intent.owner.file.as_bytes());
-            let key = IcebergKey::Catalog {
-                catalog: intent.owner.table.catalog,
-                scope,
-                suffix,
-            };
-            if let Some(value) = self
-                .repository
-                .store
-                .get(&key.encode()?)
-                .await
-                .map_err(CatalogError::from)?
-            {
-                let StorageRecord::GcCandidate(claim) = StorageRecord::decode(&key, &value.bytes)? else {
-                    return Err(ValidationError::Record.into());
-                };
-                let key = claim.key();
-                let value = self
-                    .repository
-                    .store
-                    .get(&key.encode()?)
-                    .await
-                    .map_err(CatalogError::from)?
-                    .ok_or(ValidationError::Record)?;
-                let StorageRecord::GcCandidate(candidate) = StorageRecord::decode(&key, &value.bytes)? else {
-                    return Err(ValidationError::Record.into());
-                };
-                self.repository.verify_claim(&candidate).await?;
-                if candidate.phase != super::CandidatePhase::Complete {
-                    return if task.kind == GcTaskKind::LiveTable {
-                        Ok(true)
-                    } else {
-                        Err(CatalogError::Busy.into())
-                    };
-                }
-            }
-        }
-        let key = crate::file::file_key(intent.owner.table.catalog, intent.owner.file);
+        let mut suffix = intent.owner.table.table.as_bytes().to_vec();
+        suffix.extend_from_slice(intent.owner.file.as_bytes());
+        let key = IcebergKey::Catalog {
+            catalog: intent.owner.table.catalog,
+            scope: CatalogScope::GcClaim,
+            suffix,
+        };
         if let Some(value) = self
             .repository
             .store
@@ -148,16 +115,28 @@ impl GcWorker {
             .await
             .map_err(CatalogError::from)?
         {
-            let StorageRecord::File(file) = StorageRecord::decode(&key, &value.bytes)? else {
+            let StorageRecord::GcCandidate(claim) = StorageRecord::decode(&key, &value.bytes)? else {
                 return Err(ValidationError::Record.into());
             };
-            if file.location.table() != intent.owner.table {
-                return Err(ValidationError::IdentityMismatch.into());
+            let key = claim.key();
+            let value = self
+                .repository
+                .store
+                .get(&key.encode()?)
+                .await
+                .map_err(CatalogError::from)?
+                .ok_or(ValidationError::Record)?;
+            let StorageRecord::GcCandidate(candidate) = StorageRecord::decode(&key, &value.bytes)? else {
+                return Err(ValidationError::Record.into());
+            };
+            self.repository.verify_claim(&candidate).await?;
+            if candidate.phase != super::CandidatePhase::Complete {
+                return if task.kind == GcTaskKind::LiveTable {
+                    Ok(true)
+                } else {
+                    Err(CatalogError::Busy.into())
+                };
             }
-            if task.kind != GcTaskKind::LiveTable {
-                return Err(CatalogError::Busy.into());
-            }
-            return Ok(true);
         }
         Ok(false)
     }

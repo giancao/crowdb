@@ -22,8 +22,9 @@ ControlStreamReceiver::ControlStreamReceiver(ControlStreamBudget budget, uint32_
     if (capacity > RDMA_DATAPATH_CAPACITY ||
         !valid_rdma_wire_capacity(capacity + RDMA_CONTROL_CAPACITY, RdmaWireLayout::ControlData) || generation == 0 ||
         max_message_bytes == 0 || max_message_bytes > INT32_MAX || max_message_bytes > budget_.limit() ||
-        timeout.count() <= 0)
+        timeout.count() <= 0) {
         throw std::invalid_argument("invalid logical control stream bounds");
+    }
 }
 
 bool ControlStreamReceiver::valid(const ControlFragment &f, size_t bytes) const
@@ -32,14 +33,17 @@ bool ControlStreamReceiver::valid(const ControlFragment &f, size_t bytes) const
         f.total == 0 || f.total > max_message_bytes_ || f.offset > f.total || bytes > f.total - f.offset ||
         bytes > capacity_ || f.message_type == RPC_CONTROL_FRAGMENT_MSG_TYPE ||
         f.message_type == RDMA_HANDSHAKE_MSG_TYPE || (f.message_flags & ~FLAG_ONE_WAY) != 0 ||
-        (f.stream_flags & ~uint8_t{7}) != 0)
+        (f.stream_flags & ~uint8_t{7}) != 0) {
         return false;
+    }
     const bool start = (f.stream_flags & CONTROL_STREAM_START) != 0;
     const bool end   = (f.stream_flags & CONTROL_STREAM_END) != 0;
-    if (start != (f.sequence == 0 && f.offset == 0))
+    if (start != (f.sequence == 0 && f.offset == 0)) {
         return false;
-    if ((f.stream_flags & CONTROL_STREAM_ERROR) != 0)
+    }
+    if ((f.stream_flags & CONTROL_STREAM_ERROR) != 0) {
         return end && !start && bytes == 0;
+    }
     return bytes != 0 && end == (bytes == f.total - f.offset) && (end || bytes == capacity_);
 }
 
@@ -60,20 +64,24 @@ ControlStreamResult ControlStreamReceiver::accept(const ControlFragment &f, std:
                                                   Clock::time_point now, std::unique_ptr<Frame> &completed)
 {
     completed.reset();
-    if (!valid(f, bytes.size()))
+    if (!valid(f, bytes.size())) {
         return ControlStreamResult::Invalid;
+    }
     if (!assembly_) {
-        if ((f.stream_flags & CONTROL_STREAM_START) == 0 || f.stream_id <= last_stream_id_)
+        if ((f.stream_flags & CONTROL_STREAM_START) == 0 || f.stream_id <= last_stream_id_) {
             return ControlStreamResult::Invalid;
+        }
         auto lease = budget_.try_reserve(f.total);
-        if (lease == nullptr)
+        if (lease == nullptr) {
             return ControlStreamResult::Backpressure;
+        }
         Assembly next{.first = f, .deadline = now + timeout_, .lease = std::move(lease), .bytes = {}};
         next.bytes.resize(static_cast<size_t>(f.total));
         assembly_ = std::move(next);
     }
-    if (!matches(f) || now >= assembly_->deadline)
+    if (!matches(f) || now >= assembly_->deadline) {
         return ControlStreamResult::Invalid;
+    }
     if ((f.stream_flags & CONTROL_STREAM_ERROR) != 0) {
         last_stream_id_ = f.stream_id;
         reset();
@@ -83,8 +91,9 @@ ControlStreamResult ControlStreamReceiver::accept(const ControlFragment &f, std:
     std::memcpy(a.bytes.data() + a.offset, bytes.data(), bytes.size());
     a.offset += bytes.size();
     ++a.next_sequence;
-    if ((f.stream_flags & CONTROL_STREAM_END) == 0)
+    if ((f.stream_flags & CONTROL_STREAM_END) == 0) {
         return ControlStreamResult::Accepted;
+    }
     auto frame                  = std::make_unique<Frame>();
     frame->header.msg_type      = f.message_type;
     frame->header.msg_size      = static_cast<uint32_t>(f.total);

@@ -37,22 +37,22 @@ bool FlushRuntime::on_worker_thread() noexcept
 
 void FlushRuntime::State::Receiver::set_value() const noexcept
 {
-    RuntimeWorkerScope                                  worker_scope;
-    std::unique_ptr<Job, decltype(&State::release_job)> owned(job, &State::release_job);
-    auto                                               *state   = owned->state;
-    auto                                                started = flush_runtime_now_ns();
-    state->inflight.fetch_add(1, std::memory_order_relaxed);
-    state->queued.fetch_sub(1, std::memory_order_relaxed);
+    RuntimeWorkerScope worker_scope;
+    auto              *owned   = job;
+    auto              *state   = owned->state;
+    auto               started = flush_runtime_now_ns();
+    auto              &stats   = state->worker_stats[PoolStorage::current_worker_index()];
+    State::WorkerStats::add(stats.started, 1);
     owned->lane->queued_.fetch_sub(1, std::memory_order_relaxed);
     if (owned->progress) {
         owned->progress->requested.exchange(false, std::memory_order_acq_rel);
     }
-    state->queue_ns.fetch_add(started - owned->queued_at, std::memory_order_relaxed);
+    State::WorkerStats::add(stats.queue_ns, started - owned->queued_at);
     owned->task(owned->context);
-    auto progress = owned->progress;
+    auto progress = std::move(owned->progress);
     auto owner    = std::move(owned->context_owner);
-    auto lane     = owned->lane;
-    owned.reset();
+    auto lane     = std::move(owned->lane);
+    State::release_job(owned, *lane, progress != nullptr);
     if (progress) {
         progress->complete(owner);
     }
@@ -63,9 +63,8 @@ void FlushRuntime::State::Receiver::set_value() const noexcept
     progress.reset();
     // Ownership cleanup still occupies this worker. Count it before publishing
     // completion, otherwise resource samples hide expensive retirement tails.
-    state->execute_ns.fetch_add(flush_runtime_now_ns() - started, std::memory_order_relaxed);
-    state->completed.fetch_add(1, std::memory_order_relaxed);
-    state->inflight.fetch_sub(1, std::memory_order_relaxed);
+    State::WorkerStats::add(stats.execute_ns, flush_runtime_now_ns() - started);
+    State::WorkerStats::add(stats.completed, 1);
     lane->finish_job();
     // A lane close callback may release its owners after notifying the host.
     // Runtime drain must still see this job until that callback has returned.
@@ -144,6 +143,7 @@ std::optional<size_t> FlushRuntime::allocation_bound(size_t workers) noexcept
         .add(exec::static_thread_pool::allocation_bound(static_cast<uint32_t>(workers)))
         .add_product(workers, PoolStorage::worker_bytes())
         .add_product(workers, sizeof(exec::static_thread_pool::scheduler))
+        .add_product(workers, sizeof(State::WorkerStats))
         .add(shared_allocation_bound<State::Activity>())
         .value();
 }
@@ -183,8 +183,8 @@ Status FlushRuntime::try_submit(std::shared_ptr<Lane> lane, Task task, void *con
     }
     try {
         MetadataAllocator<State::Job> allocator(lane->allocations_);
-        auto                         *job = std::construct_at(allocator.allocate(1), state_.get(), lane, task, context,
-                                                              std::shared_ptr<ProgressState>{}, std::move(owner));
+        auto *job = std::construct_at(allocator.allocate(1), state_.get(), std::move(lane), task, context,
+                                      std::shared_ptr<ProgressState>{}, std::move(owner));
         state_->submit(*job);
         return Status::Ok();
     }
@@ -232,13 +232,19 @@ void FlushRuntime::stop_workers(AsyncCompletion complete) noexcept
 
 FlushRuntime::Snapshot FlushRuntime::snapshot() const noexcept
 {
-    return {.queued     = state_->queued.load(std::memory_order_relaxed),
-            .inflight   = state_->inflight.load(std::memory_order_relaxed),
-            .submitted  = state_->submitted.load(std::memory_order_relaxed),
-            .completed  = state_->completed.load(std::memory_order_relaxed),
-            .rejected   = state_->rejected.load(std::memory_order_relaxed),
-            .queue_ns   = state_->queue_ns.load(std::memory_order_relaxed),
-            .execute_ns = state_->execute_ns.load(std::memory_order_relaxed)};
+    Snapshot result{};
+    uint64_t started = 0;
+    for (const auto &worker : state_->worker_stats) {
+        result.completed += worker.completed.load(std::memory_order_relaxed);
+        started += worker.started.load(std::memory_order_relaxed);
+        result.queue_ns += worker.queue_ns.load(std::memory_order_relaxed);
+        result.execute_ns += worker.execute_ns.load(std::memory_order_relaxed);
+    }
+    result.submitted = state_->submitted.load(std::memory_order_relaxed);
+    result.rejected  = state_->rejected.load(std::memory_order_relaxed);
+    result.queued    = result.submitted - std::min(started, result.submitted);
+    result.inflight  = started - std::min(started, result.completed);
+    return result;
 }
 
 size_t FlushRuntime::worker_count() const noexcept

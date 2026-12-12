@@ -1,9 +1,8 @@
 use std::sync::Arc;
 
-use super::{CommitPublicationError as Error, Publisher};
+use super::CommitPublicationError as Error;
 use crate::{
     catalog::{CatalogContext, CatalogStore},
-    commit::TableCommitOperation,
     error::ValidationError,
     file::{
         ContentFormat, FileBlockStore, FileContent, FileIdentity, FileKind, FileRecord, FileRepository,
@@ -12,25 +11,6 @@ use crate::{
     operation::MAX_PAYLOAD_BYTES,
     table::{TableHead, TableMetadataDocument},
 };
-
-impl Publisher {
-    pub(super) async fn write_candidate(
-        &self,
-        operation: &TableCommitOperation,
-        document: &TableMetadataDocument,
-    ) -> Result<(), Error> {
-        self.current(operation).await?;
-        write_metadata_file(
-            self.store.clone(),
-            self.blocks.clone(),
-            operation.context,
-            document,
-        )
-        .await?;
-        self.current(operation).await?;
-        Ok(())
-    }
-}
 
 pub(in crate::commit) async fn write_metadata_file(
     store: Arc<dyn CatalogStore>,

@@ -53,3 +53,24 @@ async fn backend_observation_failure_and_recovery_replace_cache_without_queries(
     assert!(crowdb_web::node_observation_time_for_tests(&fixture.state).is_some());
     assert!(fixture.read(200).await["observed_at_unix_ms"].as_u64().is_some());
 }
+
+#[tokio::test]
+async fn configured_cadence_and_expiry_reach_the_sampler_and_reader() {
+    use crowdb_web::state::ObservationConfig;
+    for field in ["sample_interval_ms", "max_age_ms", "reconcile_interval_ms"] {
+        assert!(toml::from_str::<ObservationConfig>(&format!("{field} = 0")).is_err());
+    }
+    let timing = toml::from_str("sample_interval_ms = 20\nmax_age_ms = 200").unwrap();
+    let mut fixture = TestNodeHealth::with_timing(timing);
+    fixture.start();
+    tokio::time::timeout(Duration::from_millis(750), fixture.after(1))
+        .await
+        .unwrap();
+    fixture.read(200).await;
+    drop(fixture.observer.take());
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(fixture.read(502).await["error"]
+        .as_str()
+        .unwrap()
+        .contains("expired"));
+}

@@ -6,7 +6,7 @@ mod storage;
 use crowdb_protocol::{
     common::{DiskId, HwStatus, NodeValue, RackValue},
     diskdb::rpc::DiskGroupValue,
-    key::TextKey,
+    key::{DiskKey, TextKey},
 };
 use storage::{key, record, TestStorage};
 
@@ -104,14 +104,18 @@ async fn missing_parent_and_retained_removed_identity_never_create_new_disks() {
 }
 
 #[tokio::test]
-async fn legacy_path_cannot_be_adopted_as_a_blank_medium() {
+async fn incomplete_membership_prevents_blank_admission() {
     let fixture = TestStorage::start().await;
     let original = record(5);
     fixture
-        .hardware
-        .add_disk(1, 2, 3, &DiskId { high: 7, low: 8 }, &original.geometry)
-        .await
-        .unwrap();
+        .seed_membership_without_receipt(
+            DiskKey {
+                disk_id: DiskId { high: 7, low: 8 },
+                ..key(&original)
+            },
+            &original.geometry,
+        )
+        .await;
     assert!(fixture.hardware.admit_disk_storage(&original).await.is_err());
     assert!(fixture
         .hardware
@@ -128,24 +132,18 @@ async fn legacy_path_cannot_be_adopted_as_a_blank_medium() {
 }
 
 #[tokio::test]
-async fn direct_and_cascade_deletion_preserve_retained_disks_and_legacy_siblings() {
+async fn direct_and_cascade_deletion_preserve_retained_disks() {
     let fixture = TestStorage::start().await;
     let hw = &fixture.hardware;
     let mut original = record(5);
     original.media_type = Some(0);
-    let sibling = DiskId { high: 9, low: 9 };
-    let mut legacy = original.geometry.clone();
-    legacy.device_path = "/data/legacy.img".into();
-    hw.add_disk(1, 2, 3, &sibling, &legacy).await.unwrap();
     hw.admit_disk_storage(&original).await.unwrap();
-    assert!(hw.remove_disk(1, 2, 3, &original.disk_id).await.is_err());
     assert!(hw.remove_disk_group(1, 2, 3).await.is_err());
     assert!(hw.remove_node(1, 2).await.is_err());
     assert!(hw.remove_rack(1).await.is_err());
     assert!(hw.remove_disk_group_cascade(1, 2, 3).await.is_err());
     assert!(hw.remove_node_cascade(1, 2).await.is_err());
     assert!(hw.remove_rack_cascade(1).await.is_err());
-    assert_eq!(hw.get_disk(1, 2, 3, &sibling).await.unwrap(), Some(legacy));
     assert_eq!(
         hw.get_disk(1, 2, 3, &original.disk_id).await.unwrap(),
         Some(original.geometry.clone())
@@ -251,7 +249,9 @@ async fn diskio_observations_retain_exact_revisions_and_reject_changed_geometry(
     assert_eq!(after[0].storage, Some(original.clone()));
     let mut changed = original.geometry.clone();
     changed.capacity_units += 1;
-    assert!(hw.add_disk(1, 2, 3, &original.disk_id, &changed).await.is_err());
+    let mut conflicting = original.clone();
+    conflicting.geometry = changed.clone();
+    assert!(hw.admit_disk_storage(&conflicting).await.is_err());
     hw.kv()
         .put(
             0,
@@ -344,4 +344,81 @@ async fn retained_pages_advance_and_reject_foreign_node_cursors() {
     assert!(end.is_none());
     assert!(hw.disk_storage_page(1, 99, next.as_deref(), 1).await.is_err());
     assert!(hw.disk_storage_page(1, 2, None, 65).await.is_err());
+}
+
+#[tokio::test]
+async fn fixture_admission_preserves_other_nodes_and_replays_only_matching_media() {
+    use crowdb_paxos_kv_client::{test_storage::admit_file_disk, GetOutcome, ReadMode};
+    let fixture = TestStorage::start_without_registry().await;
+    let hw = &fixture.hardware;
+    let original = serde_json::json!({
+        "cluster_id":"existing-cluster", "extra":"retained",
+        "nodes":[{"node_id":99,"rack_id":8,"physical_host_id":"other-host","confirmed":true,"extra":7}]
+    });
+    let registry_key = b"/deployment/nodes";
+    hw.kv()
+        .put(0, 0, registry_key, &serde_json::to_vec(&original).unwrap(), None)
+        .await
+        .unwrap();
+    // The second node lives on a different rack and DiskGroup.
+    hw.add_rack(
+        8,
+        &RackValue {
+            node_ids: vec![9],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    hw.add_node(
+        8,
+        9,
+        &NodeValue {
+            disk_group_ids: vec![10],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    hw.add_disk_group(8, 9, 10, &DiskGroupValue::default())
+        .await
+        .unwrap();
+    let one = record(1);
+    let mut two = record(2);
+    (two.rack_id, two.node_id, two.disk_group_id) = (8, 9, 10);
+    let a = key(&one);
+    let b = key(&two);
+    let mut geo = one.geometry.clone();
+    geo.status = HwStatus::Up as i32;
+    let backing = one.physical_backing;
+    let (first, second) = tokio::join!(
+        admit_file_disk(hw, &a, geo.clone(), backing.clone()),
+        admit_file_disk(hw, &b, two.geometry, two.physical_backing),
+    );
+    let first = first.unwrap();
+    second.unwrap();
+    assert_eq!(
+        admit_file_disk(hw, &a, geo.clone(), backing.clone())
+            .await
+            .unwrap(),
+        first
+    );
+    assert_eq!(hw.get_disk(1, 2, 3, &a.disk_id).await.unwrap().unwrap(), geo);
+    let mut wrong = backing;
+    wrong.physical_host_id = "another-host".into();
+    assert!(admit_file_disk(hw, &a, geo, wrong).await.is_err());
+    let GetOutcome::Found { value, .. } = hw
+        .kv()
+        .get(0, 0, registry_key, ReadMode::Linearizable, None)
+        .await
+        .unwrap()
+    else {
+        panic!("node registry missing");
+    };
+    let after: serde_json::Value = serde_json::from_slice(&value).unwrap();
+    assert_eq!(after["cluster_id"], original["cluster_id"]);
+    assert_eq!(after["extra"], original["extra"]);
+    assert_eq!(after["nodes"][0], original["nodes"][0]);
+    assert_eq!(after["nodes"].as_array().unwrap().len(), 3);
+    assert_eq!(hw.disk_storage(&a).await.unwrap(), Some(first));
 }

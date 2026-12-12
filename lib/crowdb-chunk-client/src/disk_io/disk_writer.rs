@@ -86,7 +86,7 @@ pub trait DiskWriter: Send + Sync {
         self.fsync(seg).await
     }
 
-    /// Initialize fresh storage with one synchronized submission and no retries.
+    /// Populate a replacement segment with one synchronized submission and no retries.
     /// An ambiguous result must never authorize subsequent writes or reuse.
     async fn initialize_synchronized_at_byte_offset(
         &self,
@@ -98,6 +98,28 @@ pub trait DiskWriter: Send + Sync {
         Err(IoError::WriteFailed(
             "disk writer does not support single-attempt initialization".into(),
         ))
+    }
+
+    /// Synchronize a complete physical range whose padding may be reconstructed locally.
+    async fn write_synchronized_extents(
+        &self,
+        seg: &Segment,
+        unit_bytes: u64,
+        offset: u64,
+        data: Vec<crowdb_diskio_client::DiskWriteView>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<()> {
+        let views = data
+            .into_iter()
+            .map(crowdb_diskio_client::DiskWriteView::into_bytes)
+            .collect();
+        if let Some(deadline) = deadline {
+            self.write_synchronized_views_until(seg, unit_bytes, offset, views, deadline)
+                .await
+        } else {
+            self.write_synchronized_views_at_byte_offset(seg, unit_bytes, offset, views)
+                .await
+        }
     }
 
     /// Synchronize ordered immutable views while retaining their owners.
@@ -129,7 +151,7 @@ pub trait DiskWriter: Send + Sync {
             .await
     }
 
-    /// Initialize once under the original owner deadline; never retry zeroing.
+    /// Write the replacement prefix once under the original owner deadline.
     async fn initialize_synchronized_until(
         &self,
         seg: &Segment,

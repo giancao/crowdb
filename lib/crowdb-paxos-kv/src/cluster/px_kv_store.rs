@@ -26,16 +26,18 @@ use tracing::{debug, info, info_span, Instrument};
 
 pub struct PxKvStore {
     pub store_id: u64,
+    /// Cluster identity used by inbound and outbound consensus RPC.
+    pub cluster_id: Option<String>,
     groups: ArcSwap<HashMap<u64, Arc<PxGroup>>>,
     /// Serializes management membership submission through persistence and
     /// publication. Data-path operations never take this guard.
     membership_guards: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) server_state: Mutex<RpcTaskState>,
     pub(crate) listen_addr: SocketAddr,
-    /// crowdb-rpc server state (R32 migration). Holds the `RpcServer`
+    /// crowdb-rpc server state (migration). Holds the `RpcServer`
     /// handle + the shared `PxRpcTransport` for outbound RPCs.
     pub(crate) rpc_server_state: Mutex<RpcServerState>,
-    /// Client-facing crowdb-rpc server state (R117 migration). Holds the
+    /// Client-facing crowdb-rpc server state (migration). Holds the
     /// `RpcServer` handle for the client-facing KV service.
     pub(crate) client_rpc_server_state: Mutex<RpcServerState>,
     /// Set the first time `shutdown()` is invoked. Subsequent calls are no-ops.
@@ -116,6 +118,7 @@ impl PxKvStore {
     pub fn new(store_id: u64, listen_addr: SocketAddr) -> Self {
         Self {
             store_id,
+            cluster_id: None,
             groups: ArcSwap::from_pointee(HashMap::new()),
             membership_guards: Mutex::new(HashMap::new()),
             server_state: Mutex::new(RpcTaskState::default()),
@@ -233,7 +236,7 @@ impl PxKvStore {
 
     /// Test-only: inject a fixed delay into every `kv_get` call on this
     /// store, so a test can simulate a slow replica for read-endpoint
-    /// policy acceptance tests (R39). The delay is applied before
+    /// policy acceptance tests. The delay is applied before
     /// `resolve_read_point`, affecting all read modes. `None` (default)
     /// means no delay.
     #[cfg(feature = "test-util")]
@@ -748,16 +751,12 @@ pub(crate) fn missing_group_response(request_id: u64, request_create_ms: u64) ->
 /// Build a failed [`crate::rpc::KvScanResponse`] carrying `error` and an
 /// optional `not_leader_hint`. Non-redirect failures pass an empty hint.
 pub(crate) fn scan_err(
+    error_code: crate::rpc::KvErrorCode,
     error: String,
     not_leader_hint: String,
     request_id: u64,
     request_create_ms: u64,
 ) -> crate::rpc::KvScanResponse {
-    let error_code = if error == "not leader" {
-        crate::rpc::KvErrorCode::KvErrorNotLeader as i32
-    } else {
-        crate::rpc::KvErrorCode::KvErrorInternal as i32
-    };
     crate::rpc::KvScanResponse {
         version: 1,
         ok: false,
@@ -768,7 +767,7 @@ pub(crate) fn scan_err(
         request_create_ms,
         read_slot: 0,
         not_leader_hint,
-        error_code,
+        error_code: error_code as i32,
         count: 0,
         timed_out: false,
         scan_cutoff: 0,
@@ -788,22 +787,14 @@ pub(crate) enum ReadDecision {
 
 /// Build a failed [`crate::rpc::KvJournalScanResponse`] carrying `error`
 /// and an optional `not_leader_hint`. Non-redirect failures pass an empty
-/// hint. `gc_gap` selects the `KV_ERROR_JOURNAL_SCAN_GC_GAP` code used
-/// when the caller asked for slots already below the WAL trim point.
+/// hint.
 pub(crate) fn journal_scan_err(
+    error_code: crate::rpc::KvErrorCode,
     error: String,
     not_leader_hint: String,
-    gc_gap: bool,
     request_id: u64,
     request_create_ms: u64,
 ) -> crate::rpc::KvJournalScanResponse {
-    let error_code = if error == "not leader" {
-        crate::rpc::KvErrorCode::KvErrorNotLeader as i32
-    } else if gc_gap {
-        crate::rpc::KvErrorCode::KvErrorJournalScanGcGap as i32
-    } else {
-        crate::rpc::KvErrorCode::KvErrorInternal as i32
-    };
     crate::rpc::KvJournalScanResponse {
         version: 1,
         ok: false,
@@ -812,7 +803,7 @@ pub(crate) fn journal_scan_err(
         truncated: false,
         last_op_slot: 0,
         read_slot: 0,
-        error_code,
+        error_code: error_code as i32,
         not_leader_hint,
         request_id,
         request_create_ms,

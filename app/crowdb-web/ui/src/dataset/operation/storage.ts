@@ -32,8 +32,7 @@ export async function listRequests(key: string): Promise<Operation[]> {
         if (String(cursor.key).length === key.length + 33) values.push(cursor.value);
         cursor.continue(); return;
       }
-      const legacy = store.get(key);
-      legacy.onsuccess = () => done([...values, ...(legacy.result ? [legacy.result] : [])].sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0)));
+      done(values.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0)));
     };
   });
 }
@@ -49,8 +48,7 @@ export async function writeRequest(key: string, value: Operation) {
     current.onsuccess = () => {
       if ((current.result?.localRevision ?? 0) !== (value.localRevision ?? 0)) { fail(new Error('This Draft changed in another tab. Reopen it before editing.')); return; }
       store.put({ ...value, localRevision: revision, updatedAt }, `${key}:${value.resource}`);
-      const legacy = store.get(key);
-      legacy.onsuccess = () => { if (legacy.result?.resource === value.resource) store.delete(key); done(); };
+      done();
     };
   });
   value.localRevision = revision; value.updatedAt = updatedAt;
@@ -62,8 +60,7 @@ export async function removeRequest(key: string, resource: string, revision?: nu
     current.onsuccess = () => {
       if (current.result && (current.result.localRevision ?? 0) !== (revision ?? 0)) { fail(new Error('This Draft changed in another tab. Reopen it before discarding.')); return; }
       store.delete(`${key}:${resource}`);
-      const legacy = store.get(key);
-      legacy.onsuccess = () => { if (legacy.result?.resource === resource) store.delete(key); done(); };
+      done();
     };
   });
   window.dispatchEvent(new Event('crowdb-dataset-drafts'));

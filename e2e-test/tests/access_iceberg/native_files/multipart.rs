@@ -1,17 +1,15 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-use std::sync::Arc;
-
 use crowdb_access_iceberg::catalog::CatalogContext;
 use crowdb_access_iceberg::file::{
-    FileIdentity, FileReader, FileTreeWriter, MultipartLimits, MultipartMutation, MultipartPart,
-    MultipartPhase, MultipartRecovery, MultipartRepository, MultipartSelection, MultipartSession,
-    NativeFileBlocks, SelectedPart, TableLocation,
+    FileIdentity, MultipartLimits, MultipartMutation, MultipartPart, MultipartPhase, MultipartRecovery,
+    MultipartRepository, MultipartSelection, MultipartSession, TableLocation,
 };
 use crowdb_access_iceberg::key::{FileId, OperationId};
+use crowdb_chunk_client::ChunkIoWriter;
 
-use super::{chunks, read_all, TestNativeStorage};
+use super::{chunks, TestNativeStorage};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the owned release native-file storage"]
@@ -42,18 +40,14 @@ fn initial_session(context: CatalogContext, table: TableLocation) -> MultipartSe
             ttl_ms: 10_000,
         },
         phase: MultipartPhase::Open,
-        part_count: 0,
-        staged_bytes: 0,
+
         completion: None,
         published: None,
-        pending: None,
-        credit: None,
     }
 }
 
 pub async fn verify_restart(stack: &mut TestNativeStorage, context: CatalogContext, table: TableLocation) {
     let client = chunks(stack).await;
-    let blocks = Arc::new(NativeFileBlocks::new(client.clone(), stack.store().await));
     let initial = initial_session(context, table);
     let repository = MultipartRepository::new(stack.store().await);
     repository.begin(&initial, 100).await.unwrap();
@@ -61,30 +55,34 @@ pub async fn verify_restart(stack: &mut TestNativeStorage, context: CatalogConte
         table,
         file: FileId::random(),
     };
-    let mut writer = FileTreeWriter::new(blocks.clone(), owner, 8).unwrap();
-    writer.push(b"durable multipart bytes").await.unwrap();
+    let data = b"durable multipart bytes";
+    let mut writer = client
+        .prepare_small_write_for_key(data.len(), owner.file.as_bytes())
+        .await
+        .unwrap();
+    writer.on_data(bytes::Bytes::from_static(data)).await.unwrap();
+    let locations = writer.finish_durable().await.unwrap();
     let part = MultipartPart {
         upload: initial.upload,
         number: 1,
         revision: 1,
         modified_ms: 101,
         owner,
-        tree: Some(writer.finish().await.unwrap()),
-        stream: None,
+        stream: crowdb_access_iceberg::file::MultipartStreamPart {
+            length: data.len() as u64,
+            bytes: bincode::serialize(&locations).unwrap(),
+            etag: format!("{:x}", <md5::Md5 as md5::Digest>::digest(data)),
+        },
     };
-    assert!(repository.reserve_part(&initial, &part, 101).await.unwrap());
-    let recovery = MultipartRecovery::new(stack.store().await);
-    let page = recovery.recover_page(context, None, 102).await.unwrap();
-    assert!(page.failures.is_empty(), "{:?}", page.failures);
-    assert_eq!(page.progressed, 1);
+    let saved = repository
+        .put_stream_part(&initial, &part, 101)
+        .await
+        .unwrap()
+        .unwrap();
     let current = repository.load(context, initial.upload).await.unwrap().unwrap();
-    assert!(current.pending.is_none());
-    let selection = MultipartSelection::new(vec![SelectedPart {
-        number: 1,
-        revision: 1,
-        digest: part.selection_digest(),
-    }])
-    .unwrap();
+    assert_eq!(current, initial);
+    let selection = MultipartSelection::with_stream_parts(&[saved]).unwrap();
+    let recovery = MultipartRecovery::new(stack.store().await);
     let MultipartMutation::Applied { session: frozen, .. } = repository
         .freeze_completion(&current, &selection, 103)
         .await
@@ -95,26 +93,21 @@ pub async fn verify_restart(stack: &mut TestNativeStorage, context: CatalogConte
     let page = recovery.recover_page(context, None, 104).await.unwrap();
     assert!(page.failures.is_empty(), "{:?}", page.failures);
     assert_eq!((page.progressed, page.retained), (0, 1));
-    assert!(page.awaiting_seal.is_empty());
-    let tree = repository
-        .assemble(
-            &frozen,
-            &selection,
-            blocks.clone(),
-            initial.limits.max_file_bytes,
-            8,
-        )
-        .await
-        .unwrap();
-    let reader = FileReader::from_tree(blocks.clone(), initial.owner, tree, None, 4096).unwrap();
-    assert_eq!(read_all(reader).await, b"durable multipart bytes");
+
+    assert_eq!(
+        client
+            .read_range(&locations, 0, data.len() as u64)
+            .await
+            .unwrap()
+            .concat(),
+        data
+    );
     let current = repository.load(context, initial.upload).await.unwrap().unwrap();
     assert_eq!(current, frozen);
     assert_eq!(current.completion.as_ref().unwrap().progress.completed_bytes, 0);
     client.shutdown_small_writes().await.unwrap();
     drop(recovery);
     drop(repository);
-    drop(blocks);
     drop(client);
     stack.restart_catalog().await;
     verify_retried(stack, &initial, &frozen, &selection).await;
@@ -127,7 +120,6 @@ async fn verify_retried(
     selection: &MultipartSelection,
 ) {
     let client = chunks(stack).await;
-    let blocks = Arc::new(NativeFileBlocks::new(client.clone(), stack.store().await));
     let repository = MultipartRepository::new(stack.store().await);
     let recovered = repository
         .load(initial.context, initial.upload)
@@ -137,41 +129,50 @@ async fn verify_retried(
     assert_eq!(&recovered, frozen);
     let progress = &recovered.completion.as_ref().unwrap().progress;
     assert_eq!((progress.next_part, progress.completed_bytes), (0, 0));
-    assert!(progress.writer.is_none());
     let recovery = MultipartRecovery::new(stack.store().await);
     for _ in 0..3 {
         let page = recovery.recover_page(initial.context, None, 105).await.unwrap();
         assert!(page.failures.is_empty(), "{:?}", page.failures);
         assert_eq!((page.progressed, page.retained), (0, 1));
-        assert!(page.awaiting_seal.is_empty());
     }
     let page = recovery.recover_page(initial.context, None, 105).await.unwrap();
     assert_eq!((page.progressed, page.retained), (0, 1));
-    assert!(page.awaiting_seal.is_empty());
+
     let current = repository
         .load(initial.context, initial.upload)
         .await
         .unwrap()
         .unwrap();
-    let tree = repository
-        .assemble(
-            &current,
-            selection,
-            blocks.clone(),
-            initial.limits.max_file_bytes,
-            8,
-        )
+    let update = repository
+        .prepare_stream_publication(&current, selection, 106)
         .await
         .unwrap();
-    let reader = FileReader::from_tree(blocks, initial.owner, tree, None, 4096).unwrap();
-    assert_eq!(read_all(reader).await, b"durable multipart bytes");
-    assert!(
-        crowdb_access_iceberg::file::FileRepository::new(stack.store().await)
-            .load(initial.context, &initial.location)
+    let MultipartMutation::Applied {
+        session: publishing, ..
+    } = update
+    else {
+        panic!("publishing state")
+    };
+    let record = repository
+        .publish(&publishing)
+        .await
+        .unwrap()
+        .into_value()
+        .unwrap();
+    let locations = record.content.locations(record.length).unwrap().unwrap();
+    assert_eq!(
+        client
+            .read_range(&locations, 0, record.length)
             .await
             .unwrap()
-            .is_none()
+            .concat(),
+        b"durable multipart bytes"
     );
-    assert!(repository.abort(&current).await.unwrap());
+    let published = repository
+        .load(initial.context, initial.upload)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(published.published, Some(record.file));
     client.shutdown_small_writes().await.unwrap();
 }

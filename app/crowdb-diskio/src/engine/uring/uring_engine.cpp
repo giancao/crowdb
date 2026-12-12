@@ -52,14 +52,14 @@ void UringEngine::submit_write(Disk *disk, off_t phys_offset, const uint8_t *dat
         }
         return;
     }
-    if (disk->is_o_direct() && disk->block_size() > 0) {
-        if ((size % disk->block_size()) != 0 || (static_cast<size_t>(phys_offset) % disk->block_size()) != 0) {
-            if (on_complete) {
-                on_complete(-EINVAL);
-            }
-            return;
+    if ((disk->is_o_direct() && disk->block_size() > 0) &&
+        ((size % disk->block_size()) != 0 || (static_cast<size_t>(phys_offset) % disk->block_size()) != 0)) {
+        if (on_complete) {
+            on_complete(-EINVAL);
         }
+        return;
     }
+
     uring_->submit_write(disk->fd(), data, size, phys_offset, std::move(on_complete));
 }
 
@@ -72,14 +72,14 @@ void UringEngine::submit_read(Disk *disk, off_t phys_offset, uint8_t *buf, size_
         }
         return;
     }
-    if (disk->is_o_direct() && disk->block_size() > 0) {
-        if ((size % disk->block_size()) != 0 || (static_cast<size_t>(phys_offset) % disk->block_size()) != 0) {
-            if (on_complete) {
-                on_complete(-EINVAL);
-            }
-            return;
+    if ((disk->is_o_direct() && disk->block_size() > 0) &&
+        ((size % disk->block_size()) != 0 || (static_cast<size_t>(phys_offset) % disk->block_size()) != 0)) {
+        if (on_complete) {
+            on_complete(-EINVAL);
         }
+        return;
     }
+
     uring_->submit_read(disk->fd(), buf, size, phys_offset, std::move(on_complete));
 }
 

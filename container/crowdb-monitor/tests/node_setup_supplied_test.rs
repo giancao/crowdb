@@ -235,7 +235,7 @@ async fn media_class_placement_and_disk_operations_survive_repeated_background_p
     );
     for request in first {
         request.validate().unwrap();
-        let backing = request.record.physical_backing.as_ref().unwrap();
+        let backing = &request.record.physical_backing;
         assert_eq!(backing.physical_host_id, "owned-host");
         assert_eq!(backing.capacity_bytes, 65 * 1024 * 1024 + 512);
         assert_eq!(request.record.geometry.capacity_units, 64);

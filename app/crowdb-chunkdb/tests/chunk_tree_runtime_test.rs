@@ -48,6 +48,7 @@ async fn storage_retaining_roots(
         0,
         300_000,
         2,
+        0,
         crowdb_tree_ffi::TreeTuningOptions {
             min_retained_roots,
             root_retention_duration_ms: 0,

@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 pub fn referenced() -> crowdb_access_iceberg::file::FileLocation {
     TableLocation {
-        storage_namespace: None,
+        storage_namespace: crowdb_access_iceberg::key::NamespaceId::random(),
         catalog: CatalogId::random(),
         table: TableId::random(),
     }

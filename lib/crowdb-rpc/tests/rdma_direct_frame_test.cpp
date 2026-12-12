@@ -27,7 +27,9 @@ TEST(RdmaDirectFrameTest, FullDatapathLengthIncludesFixedControlRegion)
     ASSERT_TRUE(parse_rdma_direct_control(control, RDMA_DATAPATH_CAPACITY, size, decoded));
     EXPECT_EQ(decoded.data_size, RDMA_DATAPATH_CAPACITY);
     EXPECT_EQ(decoded.msg_size, RDMA_CONTROL_CAPACITY - HEADER_SIZE);
-    uint64_t id = 0, created = 0, responded = 0;
+    uint64_t id        = 0;
+    uint64_t created   = 0;
+    uint64_t responded = 0;
     extract_control_fields(control.data() + HEADER_SIZE, decoded.msg_size, id, created, responded);
     EXPECT_EQ(id, 17U);
     EXPECT_FALSE(parse_rdma_direct_control(control, RDMA_DATAPATH_CAPACITY - 1, size, decoded));

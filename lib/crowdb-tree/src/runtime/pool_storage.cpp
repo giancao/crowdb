@@ -89,10 +89,21 @@ void *PoolStorage::start(void *resource, void (*execute)(void *, uint32_t) noexc
     return worker;
 }
 
+namespace
+{
+thread_local uint32_t executing_worker_index;
+}
+
+uint32_t PoolStorage::current_worker_index() noexcept
+{
+    return executing_worker_index;
+}
+
 void *PoolStorage::run(void *pointer) noexcept
 {
-    auto *worker = static_cast<Worker *>(pointer);
-    worker->id   = std::this_thread::get_id();
+    auto *worker           = static_cast<Worker *>(pointer);
+    executing_worker_index = worker->index;
+    worker->id             = std::this_thread::get_id();
     worker->ready.store(true, std::memory_order_release);
     worker->ready.notify_one();
     worker->execute(worker->context, worker->index);

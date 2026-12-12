@@ -100,7 +100,7 @@ impl TestDropInterleave {
         } else {
             root.state = RootState::Fencing;
         }
-        self.put(StorageKey::Legacy(key), StorageRecord::Active(root))
+        self.put(StorageKey::CatalogOrSystem(key), StorageRecord::Active(root))
             .await;
     }
 
@@ -119,8 +119,11 @@ impl TestDropInterleave {
             panic!()
         };
         authority.lifecycle = CatalogLifecycle::Retired;
-        self.put(StorageKey::Legacy(key), StorageRecord::Authority(authority))
-            .await;
+        self.put(
+            StorageKey::CatalogOrSystem(key),
+            StorageRecord::Authority(authority),
+        )
+        .await;
         self.put(
             storage_head_key(self.head.storage_location()),
             StorageRecord::RetiredTable(self.head.storage_location()),
@@ -166,13 +169,7 @@ impl CatalogStore for TestDropInterleave {
             self.reads_after_unknown.fetch_add(1, Ordering::SeqCst);
         }
         let result = self.reads.get(key).await?;
-        if matches!(
-            StorageKey::decode(key)?,
-            StorageKey::Legacy(IcebergKey::Catalog {
-                scope: CatalogScope::FileLocation | CatalogScope::File,
-                ..
-            })
-        ) || matches!(StorageKey::decode(key)?, StorageKey::NativeTable(key) if key.scope == TableStorageScope::File)
+        if matches!(StorageKey::decode(key)?, StorageKey::NativeTable(key) if key.scope == TableStorageScope::File)
         {
             self.after_metadata().await;
         }

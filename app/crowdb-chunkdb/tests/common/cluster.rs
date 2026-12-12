@@ -136,12 +136,28 @@ pub async fn seed_hardware_layout_with_zones(
     seed_hardware_layout_from_disk_group(hw, layout, zone_count, 1000).await
 }
 
+/// Seed the `seed_hardware` layout with a non-default allocation unit.
+pub async fn seed_hardware_with_unit_size(hw: &HardwareClient, unit_size_bytes: u32) -> Vec<u64> {
+    let layout = [(100, vec![10]), (101, vec![11]), (102, vec![12]), (103, vec![13])];
+    seed_hardware_layout_with_geometry(hw, &layout, ZONE_COUNT, 1000, unit_size_bytes).await
+}
+
 /// Seed an additional layout using disk-group IDs beginning at `first_dg_id`.
 pub async fn seed_hardware_layout_from_disk_group(
     hw: &HardwareClient,
     layout: &[(u64, Vec<u64>)],
     zone_count: u32,
     first_dg_id: u64,
+) -> Vec<u64> {
+    seed_hardware_layout_with_geometry(hw, layout, zone_count, first_dg_id, UNIT_SIZE_BYTES).await
+}
+
+async fn seed_hardware_layout_with_geometry(
+    hw: &HardwareClient,
+    layout: &[(u64, Vec<u64>)],
+    zone_count: u32,
+    first_dg_id: u64,
+    unit_size_bytes: u32,
 ) -> Vec<u64> {
     let capacity_units = ZONE_SIZE_UNITS.saturating_mul(u64::from(zone_count));
     let lease_ms = std::time::SystemTime::now()
@@ -196,7 +212,7 @@ pub async fn seed_hardware_layout_from_disk_group(
                 dg_id,
                 &DiskGroupValue {
                     status: HwStatus::Up as i32,
-                    disk_ids: disk_ids.clone(),
+                    disk_ids: Vec::new(),
                     name: String::new(),
                 },
             )
@@ -204,23 +220,25 @@ pub async fn seed_hardware_layout_from_disk_group(
             .expect("add disk-group");
 
             for did in &disk_ids {
-                hw.add_disk(
-                    *rack_id,
-                    *node_id,
-                    dg_id,
-                    did,
-                    &DiskValue {
-                        disk_type: DiskType::BlockSsd as i32,
-                        capacity_units,
-                        zone_size_units: ZONE_SIZE_UNITS,
-                        unit_size_bytes: UNIT_SIZE_BYTES,
-                        zone_count,
-                        status: HwStatus::Up as i32,
-                        device_path: String::new(),
-                    },
-                )
-                .await
-                .expect("add disk");
+                // DiskDB exercises allocation metadata here without opening media.
+                let key = crowdb_protocol::key::DiskKey {
+                    rack_id: *rack_id,
+                    node_id: *node_id,
+                    disk_group_id: dg_id,
+                    disk_id: *did,
+                };
+                let geometry = DiskValue {
+                    disk_type: DiskType::BlockSsd as i32,
+                    capacity_units,
+                    zone_size_units: ZONE_SIZE_UNITS,
+                    unit_size_bytes,
+                    zone_count,
+                    status: HwStatus::Up as i32,
+                    device_path: String::new(),
+                };
+                crowdb_paxos_kv_client::test_storage::admit_metadata_disk(hw, &key, geometry)
+                    .await
+                    .expect("admit fixture disk");
             }
 
             hw.set_owner(*rack_id, *node_id, dg_id, INSTANCE_ID, lease_ms)
@@ -508,6 +526,19 @@ async fn wait_for_topology_ready(topology: &TopologyCache, expected_disk_groups:
 // ── chunkdb handler ─────────────────────────────────────────────
 
 #[allow(dead_code)]
+struct TopologyRefreshGuard {
+    stop_tx: tokio::sync::watch::Sender<bool>,
+    refresh_handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for TopologyRefreshGuard {
+    fn drop(&mut self) {
+        let _ = self.stop_tx.send(true);
+        self.refresh_handle.abort();
+    }
+}
+
+#[allow(dead_code)]
 pub struct ChunkdbHarness {
     pub handler: Arc<LifecycleHandler>,
     pub metrics: Arc<crowdb_chunkdb::metrics::ChunkdbMetrics>,
@@ -515,10 +546,21 @@ pub struct ChunkdbHarness {
     pub allocator: Arc<ChunkAllocator>,
     pub pool: Arc<DiskdbClientPool>,
     pub topology: TopologyCache,
-    _refresh_handle: tokio::task::JoinHandle<()>,
+    refresh_guard: TopologyRefreshGuard,
 }
 
 impl ChunkdbHarness {
+    /// Stop background topology refreshes and clear the cached snapshot so
+    /// tests can deterministically exercise missing disk-group ownership.
+    #[allow(dead_code)]
+    pub async fn pause_and_clear_topology(&mut self) -> crowdb_chunkdb::topology::TopologySnapshot {
+        let _ = self.refresh_guard.stop_tx.send(true);
+        let _ = (&mut self.refresh_guard.refresh_handle).await;
+        let saved = self.topology.snapshot();
+        self.topology
+            .replace(crowdb_chunkdb::topology::TopologySnapshot::default());
+        saved
+    }
     /// `DiskDB` commits the allocated mirror blocks asynchronously in the same
     /// Paxos group. Finish that phase before measuring subsequent writer commits.
     pub async fn wait_for_committed_blocks(&self, blocks: u64) {
@@ -577,7 +619,7 @@ impl ChunkdbHarness {
         // Topology cache + refresh loop.
         let topology = TopologyCache::new();
         let hw = cluster.make_hardware_client();
-        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let refresh_cache = topology.clone();
         let refresh_handle = tokio::spawn(async move {
             run_refresh_loop(refresh_cache, hw, Duration::from_secs(5), stop_rx).await;
@@ -594,7 +636,7 @@ impl ChunkdbHarness {
 
         // Diskdb client pool.
         let svc = cluster.make_service_registry_client();
-        let pool = Arc::new(DiskdbClientPool::new(svc));
+        let pool = Arc::new(DiskdbClientPool::new(svc).with_topology(topology.clone()));
         pool.refresh_endpoints().await.expect("refresh endpoints");
         let allocator = Arc::new(ChunkAllocator::new(Arc::clone(&pool)));
 
@@ -616,12 +658,15 @@ impl ChunkdbHarness {
 
         Self {
             handler,
+            metrics,
             store,
             allocator,
             pool,
             topology,
-            metrics,
-            _refresh_handle: refresh_handle,
+            refresh_guard: TopologyRefreshGuard {
+                stop_tx,
+                refresh_handle,
+            },
         }
     }
 }

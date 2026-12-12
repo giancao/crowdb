@@ -57,7 +57,7 @@ try {
         const auto end   = range.offset + range.length;
         const bool closed =
             chunk->state() == FBChunkState_Sealed ||
-            (chunk->state() == FBChunkState_Active && chunk->closed_strip_sequence() != UINT32_MAX &&
+            (chunk->state() == FBChunkState_Active && chunk->closed_strip_sequence() != UINT16_MAX &&
              strip->strip_sequence() <= chunk->closed_strip_sequence() && end <= chunk->acknowledged_cursor());
         if (!closed || policy.reply_limit == 0 || !std::ranges::any_of(cleared, [&](const auto &r) {
                 return r.offset() < end && uint64_t{r.offset()} + r.size() > range.offset;

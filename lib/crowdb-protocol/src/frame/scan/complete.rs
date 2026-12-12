@@ -6,7 +6,9 @@ use sha2::Digest;
 use super::{
     frame_error, FramePrefixScanner, FrameScanError, FrameScanMode, PendingGroup, ScannedFrameExtent,
 };
-use crate::frame::{parse_frame, AppendGroupValidator, FrameError, FrameExtension, FrameLayout, FrameType};
+use crate::frame::{
+    parse_frame_content, AppendGroupValidator, FrameError, FrameExtension, FrameLayout, FrameType,
+};
 
 impl FramePrefixScanner {
     pub(super) fn accept_scan_frame(
@@ -14,12 +16,21 @@ impl FramePrefixScanner {
         offset: u64,
         bytes: &[u8],
     ) -> Result<Option<ScannedFrameExtent>, FrameScanError> {
-        let frame = parse_frame(bytes, self.config.chunk_id).map_err(|error| frame_error(offset, error))?;
+        let frame =
+            parse_frame_content(bytes, self.config.chunk_id).map_err(|error| frame_error(offset, error))?;
         self.frames_parsed += 1;
         if self.config.mode == FrameScanMode::Ordinary {
             if frame.header.extension != FrameExtension::None || frame.header.frame_type == FrameType::Stream
             {
                 return Err(frame_error(offset, FrameError::InvalidExtension));
+            }
+            let unit = self.config.align as usize;
+            if frame.header.frame_type.is_shared_object()
+                && unit != 0
+                && (offset % u64::from(self.config.align) != 0
+                    || frame.physical_length != frame.header.encoded_length().next_multiple_of(unit))
+            {
+                return Err(frame_error(offset, FrameError::InvalidRegionLength));
             }
             self.hash.update(bytes);
             return self

@@ -11,15 +11,6 @@ namespace crowdb::tree
 class ApplyProgress;
 class SourcePause;
 
-struct FrozenSourceView
-{
-    std::shared_ptr<const SourceCatalog> catalog;
-    // Complete L1 paired with catalog.floor, fixed before capture terminal.
-    std::shared_ptr<const TreeRoot> base     = nullptr;
-    uint64_t                        frontier = 0;
-    uint64_t                        batch_id = 0;
-};
-
 struct FlushReservePlan
 {
     std::shared_ptr<const TreeRoot>      view    = nullptr;
@@ -38,18 +29,10 @@ class FlushOperation
     FlushOperation                      &operator=(const FlushOperation &) = delete;
     [[nodiscard]] detail::CallbackSender sender() noexcept;
     [[nodiscard]] FlushReportSender      report_sender() noexcept;
-    // Close, publish the successor, and drain this exact finite source set.
-    // The normal sender resumes its handoff; capture does not credit coverage.
-    // Like the normal sender, only one connection may run at a time.
-    [[nodiscard]] FlushReportSender capture_sender() noexcept;
-    // Read after a successful capture terminal. These immutable owners remain
-    // valid while the operation resumes and after the source Tree closes.
-    [[nodiscard]] FrozenSourceView frozen_sources() const noexcept;
     // Host-only: wait for an existing connection, then run this finite operation.
-    [[nodiscard]] Status wait();
-    // Host capture joins a current connection and preserves its finite source
-    // identity; asynchronous sender connections still reject concurrent use.
-    [[nodiscard]] Status wait_capture(FlushResult *out);
+    // The optional output is the terminal snapshot from this connection.
+    // Asynchronous sender connections reject concurrent use instead.
+    [[nodiscard]] Status wait(FlushResult *out = nullptr);
     void                 request_stop() noexcept;
     // Read only after terminal. A retry preserves batch/capture identities.
     [[nodiscard]] const FlushResult &result() const noexcept;
@@ -61,10 +44,8 @@ class FlushOperation
     {
     }
 
-    [[nodiscard]] Status   wait_report(bool capture_only, FlushResult *out);
     static void            submit(void *source, detail::CallbackComplete complete, void *context);
     static void            submit_report(void *source, FlushReportComplete complete, void *context);
-    static void            submit_capture(void *source, FlushReportComplete complete, void *context);
     std::shared_ptr<State> state_;
 };
 

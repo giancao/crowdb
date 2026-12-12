@@ -117,34 +117,6 @@ impl_enum_conversions!(
     NotMyRange = 30
 );
 
-/// Sub-range ownership status.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Default)]
-#[repr(i32)]
-pub enum RangeStatus {
-    #[default]
-    Stable = 0,
-    InTransition = 1,
-}
-impl_enum_conversions!(RangeStatus, Stable = 0, InTransition = 1);
-
-/// chunkdb range migration lifecycle.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Default)]
-#[repr(i32)]
-pub enum ChunkdbMigrationState {
-    #[default]
-    NotMigrating = 0,
-    Copying = 1,
-    Cutover = 2,
-    Complete = 3,
-}
-impl_enum_conversions!(
-    ChunkdbMigrationState,
-    NotMigrating = 0,
-    Copying = 1,
-    Cutover = 2,
-    Complete = 3
-);
-
 // ── Common messages ─────────────────────────────────────────────
 
 /// 128-bit disk identifier, split into two uint64.
@@ -281,7 +253,6 @@ pub struct ChunkKvExtra {
     pub http_endpoint: Option<String>,
     pub capacity_bytes: u64,
     /// Hard partition limit enforced by this process, independent of byte capacity.
-    #[serde(default)]
     pub max_hosted_partitions: u64,
     pub durable_bytes: u64,
     pub request_rate: u64,
@@ -324,20 +295,15 @@ pub struct DiskdbExtra {
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct DiskGroupUsageSummary {
     pub disk_group_id: u64,
-    #[serde(default)]
     pub usage_known: bool,
     pub capacity_bytes: u64,
     pub used_bytes: u64,
     pub free_bytes: u64,
     pub disk_count: u32,
     pub allocatable_disk_count: u32,
-    #[serde(default)]
     pub allocatable_capacity_bytes: u64,
-    #[serde(default)]
     pub allocatable_used_bytes: u64,
-    #[serde(default)]
     pub allocatable_free_bytes: u64,
-    #[serde(default)]
     pub sampled_at_ms: u64,
 }
 
@@ -369,42 +335,11 @@ pub struct OwnerMapValue {
     pub instance_id: u64,
     pub lease_expiry_ms: u64,
     /// Group-0 revision of the manager process's accepted startup session.
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub process_epoch: u64,
-}
-
-fn is_zero_u64(value: &u64) -> bool {
-    *value == 0
 }
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct BindMapValue {
     pub store_id: u64,
     pub group_id: u64,
-}
-
-// ── chunkdb instance range binding ──────────────────────────────
-
-#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
-pub struct ChunkdbRangeBindingValue {
-    pub sub_range_index: u32,
-    pub range_start: u32,
-    pub range_end: u32,
-    pub instance_id: u64,
-    pub rpc_endpoint: String,
-    pub original_instance_id: u64,
-    pub original_endpoint: String,
-    pub status: i32,
-    pub last_change_time_ms: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
-pub struct ChunkdbRangeMigrationValue {
-    pub range_start: u32,
-    pub range_end: u32,
-    pub old_instance_id: u64,
-    pub old_endpoint: String,
-    pub new_instance_id: u64,
-    pub new_endpoint: String,
-    pub state: i32,
 }

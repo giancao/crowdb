@@ -175,7 +175,7 @@ pub fn router(state: AppState) -> axum::Router {
         // Deleting a node, a disk group or a disk is answered by `node::guard` from Group 0.
         .route("/api/nodes/:id", get(lifecycle::http_get_node))
         .route("/api/nodes/:id/ping", post(lifecycle::http_ping_node))
-        // Disk-group lifecycle (R81).
+        // Disk-group lifecycle.
         .route(
             "/api/nodes/:id/disk-groups",
             get(lifecycle::http_list_node_disk_groups).post(lifecycle::http_add_node_disk_group),
@@ -184,23 +184,14 @@ pub fn router(state: AppState) -> axum::Router {
             "/api/nodes/:id/disk-groups/:dg_id",
             get(lifecycle::http_get_node_disk_group),
         )
-        // Disk lifecycle (R81).
+        // Disk lifecycle.
         .route(
             "/api/nodes/:id/disk-groups/:dg_id/disks",
-            get(lifecycle::http_list_disks_in_group).post(lifecycle::http_add_disk),
-        )
-        .route(
-            "/api/nodes/:id/disk-groups/:dg_id/disks/batch",
-            post(lifecycle::http_add_disks_batch),
+            get(lifecycle::http_list_disks_in_group),
         )
         .route(
             "/api/nodes/:id/disk-groups/:dg_id/disks/:disk_id",
             get(lifecycle::http_get_disk),
-        )
-        // Disk status set (R77).
-        .route(
-            "/api/disks/:disk_id/status",
-            axum::routing::put(diskdb::http_set_disk_status),
         )
         // Disk-group status set.
         .route(
@@ -216,7 +207,7 @@ pub fn router(state: AppState) -> axum::Router {
             "/api/disk-groups/:rack_id/:node_id/:dg_id/bind",
             axum::routing::put(diskdb::http_set_disk_group_bind),
         )
-        // ── Diskdb runtime proxy (R77): /api/diskdb/* ───────────────
+        // ── Diskdb runtime proxy: /api/diskdb/* ───────────────
         .route("/api/diskdb/instances", get(diskdb::http_list_diskdb_instances))
         .route("/api/diskdb/usage", get(diskdb::http_diskdb_usage))
         .route("/api/hardware/capacity", get(diskdb::http_hardware_capacity))
@@ -229,13 +220,17 @@ pub fn router(state: AppState) -> axum::Router {
         .route("/api/diskdb/recalc", post(diskdb::http_diskdb_recalc))
         .route("/api/diskdb/compact", post(diskdb::http_diskdb_compact))
         .route("/api/diskdb/rebuild", post(diskdb::http_diskdb_rebuild))
-        // ── DiskDB deploy lifecycle (R77) ────────────────────────────
+        // ── DiskDB deploy lifecycle ────────────────────────────
         .route("/api/nodes/:id/diskdb/deploy", post(diskdb::http_deploy_diskdb))
         .route("/api/nodes/:id/diskdb/restart", post(diskdb::http_restart_diskdb))
         .route("/api/nodes/:id/diskdb/stop", post(diskdb::http_stop_diskdb))
         .route(
             "/api/nodes/:id/diskdb",
             axum::routing::delete(diskdb::http_delete_diskdb),
+        )
+        .route(
+            "/api/nodes/:id/server/removal-preview",
+            get(mgmt::http_preview_kv_removal),
         )
         .route(
             "/api/nodes/:id/server",
@@ -323,14 +318,14 @@ pub fn router(state: AppState) -> axum::Router {
         .route("/api/stores/:sid/groups/:gid/kv/scan", get(kv::http_kv_scan))
         .route("/api/stores/:sid/groups/:gid/kv/put", post(kv::http_kv_put))
         .route("/api/stores/:sid/groups/:gid/kv/delete", post(kv::http_kv_delete))
-        // ── Metrics proxy (R11): per-node, per-group (leader), per-store (aggregated) ──
+        // ── Metrics proxy: per-node, per-group (leader), per-store (aggregated) ──
         .route("/api/nodes/:id/metrics", get(mgmt::http_node_metrics))
         .route("/api/stores/:sid/metrics", get(mgmt::http_store_metrics))
         .route(
             "/api/stores/:sid/groups/:gid/metrics",
             get(mgmt::http_group_metrics),
         )
-        // ── Cluster init (R2): system group bootstrap ────────────────
+        // ── Cluster init: system group bootstrap ────────────────
         .route("/api/cluster/init", post(mgmt::http_cluster_init))
         // React SPA fallback.
         .fallback(spa::spa_fallback)

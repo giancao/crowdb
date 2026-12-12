@@ -21,83 +21,80 @@ use common::gc_discovery::TestDiscovery;
 
 #[tokio::test]
 async fn discovery_checkpoints_a_page_that_exceeds_the_window_request_budget() {
-    for native in [false, true] {
-        let test = TestDiscovery::new(native).await;
-        let mut task = test.task.clone();
-        for _ in 0..12 {
-            test.budget.reset();
-            let next = test
-                .repository()
-                .discover_files(&task, GcLimits::default(), 2000)
+    let test = TestDiscovery::new().await;
+    let mut task = test.task.clone();
+    for _ in 0..12 {
+        test.budget.reset();
+        let next = test
+            .repository()
+            .discover_files(&task, GcLimits::default(), 2000)
+            .await
+            .unwrap();
+        assert_eq!(
+            test.durable()
+                .task(task.context.catalog, task.identity)
                 .await
-                .unwrap();
-            assert_eq!(
-                test.durable()
-                    .task(task.context.catalog, task.identity)
-                    .await
-                    .unwrap()
-                    .unwrap(),
-                next
-            );
-            assert!(next.scan_after > task.scan_after || next.discovery_scope != task.discovery_scope);
-            task = next;
-            if task.discovery_scope != test.task.discovery_scope {
-                break;
-            }
-        }
-        assert_ne!(
-            task.discovery_scope, test.task.discovery_scope,
-            "discovery did not converge: {task:?}"
+                .unwrap()
+                .unwrap(),
+            next
         );
-        let values = test.file.store.values.load();
-        let candidates: Vec<_> = values
-            .iter()
-            .filter_map(|(key, value)| {
-                let key = IcebergKey::decode(key).ok()?;
-                if !matches!(
-                    key,
-                    IcebergKey::Catalog {
-                        scope: CatalogScope::GcCandidate,
-                        ..
-                    }
-                ) {
-                    return None;
-                }
-                let StorageRecord::GcCandidate(candidate) =
-                    StorageRecord::decode(&key, &value.bytes).unwrap()
-                else {
-                    panic!("candidate record")
-                };
-                Some(candidate)
-            })
-            .collect();
-        assert_eq!(candidates.len(), test.files.len());
-        for file in &test.files {
-            let candidate = candidates
-                .iter()
-                .find(|candidate| candidate.file == *file)
-                .unwrap();
-            assert_eq!(candidate.task, task.identity);
-            assert_eq!(candidate.first_seen_ms, 2000);
-            assert_eq!(
-                candidate.not_before_ms,
-                2000 + GcLimits::default().minimum_retention_ms
-            );
-            assert_eq!(
-                FileRepository::new(test.file.store.clone())
-                    .load(test.file.context, &file.location)
-                    .await
-                    .unwrap(),
-                Some(file.clone())
-            );
-            assert!(values.contains_key(&canonical_file_key(&file.location).encode().unwrap()));
+        assert!(next.scan_after > task.scan_after || next.discovery_scope != task.discovery_scope);
+        task = next;
+        if task.discovery_scope != test.task.discovery_scope {
+            break;
         }
+    }
+    assert_ne!(
+        task.discovery_scope, test.task.discovery_scope,
+        "discovery did not converge: {task:?}"
+    );
+    let values = test.file.store.values.load();
+    let candidates: Vec<_> = values
+        .iter()
+        .filter_map(|(key, value)| {
+            let key = IcebergKey::decode(key).ok()?;
+            if !matches!(
+                key,
+                IcebergKey::Catalog {
+                    scope: CatalogScope::GcCandidate,
+                    ..
+                }
+            ) {
+                return None;
+            }
+            let StorageRecord::GcCandidate(candidate) = StorageRecord::decode(&key, &value.bytes).unwrap()
+            else {
+                panic!("candidate record")
+            };
+            Some(candidate)
+        })
+        .collect();
+    assert_eq!(candidates.len(), test.files.len());
+    for file in &test.files {
+        let candidate = candidates
+            .iter()
+            .find(|candidate| candidate.file == *file)
+            .unwrap();
+        assert_eq!(candidate.task, task.identity);
+        assert_eq!(candidate.first_seen_ms, 2000);
+        assert_eq!(
+            candidate.not_before_ms,
+            2000 + GcLimits::default().minimum_retention_ms
+        );
+        assert_eq!(
+            FileRepository::new(test.file.store.clone())
+                .load(test.file.context, &file.location)
+                .await
+                .unwrap(),
+            Some(file.clone())
+        );
+        assert!(values.contains_key(&canonical_file_key(&file.location).encode().unwrap()));
     }
 }
 
 #[tokio::test]
 async fn exhausted_windows_keep_retirement_checks_and_bounded_progress_writes() {
-    let test = TestDiscovery::new(false).await;
+    let test = TestDiscovery::new().await;
     test.exhaust_requests().await;
     let mut task = test.task.clone();
     for _ in 0..8 {
@@ -156,7 +153,7 @@ async fn exhausted_windows_keep_retirement_checks_and_bounded_progress_writes() 
 
 #[tokio::test]
 async fn malformed_files_remain_errors_without_checkpointing_past_them() {
-    let test = TestDiscovery::new(false).await;
+    let test = TestDiscovery::new().await;
     let mut keys: Vec<_> = test
         .files
         .iter()

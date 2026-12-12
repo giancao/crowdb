@@ -94,23 +94,23 @@ pub struct KeepAlive {
     /// `heartbeat.interval_secs` from this handle each tick; when
     /// `None`, falls back to the fixed `config.interval` snapshot.
     config_handle: Option<Arc<arc_swap::ArcSwap<crate::ddb_config::DdbConfig>>>,
-    /// crowdb-rpc endpoint to register with the service registry (R74
-    /// keepalive piggyback). When empty, passes `""` (test mode).
+    /// crowdb-rpc endpoint to register with the service registry (keepalive
+    /// piggyback). When empty, passes `""` (test mode).
     rpc_endpoint: String,
     /// Optional metrics handle for sync latency/success/failure
-    /// observations (R74 §11).
+    /// observations.
     metrics: Option<DiskdbMetrics>,
     /// Optional sync trigger notify handle. When set, the keepalive
     /// uses `Trigger::TimerOrEvent` — waking on either the timer
     /// (safety-net polling) or the notify (woken by the `NotifyHandler`
     /// on a `WatchNotify` frame).
     sync_trigger: Option<Arc<tokio::sync::Notify>>,
-    /// Per-disk consecutive miss counts (R76 Missing→Bad confirmation).
+    /// Per-disk consecutive miss counts (Missing→Bad confirmation).
     /// Incremented when a disk is absent from sync; reset on
     /// rediscovery. When count >= `miss_threshold`, the disk
     /// transitions `Missing → Bad` and a recovery scan starts.
     disk_miss_counts: RwLock<HashMap<DiskId, u32>>,
-    /// Running per-disk recovery scan tasks (R76). Keyed by `DiskId`;
+    /// Running per-disk recovery scan tasks. Keyed by `DiskId`;
     /// removed when the task completes or is cancelled on recovery.
     recovery_scans: RwLock<HashMap<DiskId, RecoveryScanHandle>>,
     /// Cluster-aggregated `disk.bad.impacted_blocks` gauge. Each
@@ -193,7 +193,7 @@ impl KeepAlive {
     }
 
     /// Attach the crowdb-rpc endpoint to register with the service registry
-    /// (R74 keepalive piggyback). When set, `heartbeat` passes this
+    /// (keepalive piggyback). When set, `heartbeat` passes this
     /// endpoint + per-disk-group usage summaries to
     /// `heartbeat_diskdb`.
     #[must_use]
@@ -203,7 +203,7 @@ impl KeepAlive {
     }
 
     /// Attach a metrics handle for sync latency/success/failure
-    /// observations (R74 §11). Also wraps the
+    /// observations. Also wraps the
     /// `disk.bad.impacted_blocks` gauge in an `ImpactedBlocksGauge`
     /// aggregator so concurrent per-disk recovery scans sum into the
     /// gauge instead of overwriting each other.

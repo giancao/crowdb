@@ -29,7 +29,7 @@ use crate::task::{TaskExecutor, TaskManager, TaskStore};
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub struct RecoveryKey {
     pub chunk_id: ChunkId,
-    pub strip_sequence: u32,
+    pub strip_sequence: u16,
     pub segment: Segment,
 }
 

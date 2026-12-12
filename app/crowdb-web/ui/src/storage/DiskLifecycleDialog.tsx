@@ -119,7 +119,7 @@ export function DiskLifecycleDialog({ nodeId, groupId, diskId, onClose, onCommit
     } finally { if (!controller.current.signal.aborted) setBusy(false); }
   };
   return <Dialog isOpen title="Disk lifecycle" onClose={onClose} description={`Disk ${diskId} · Node ${nodeId} · DG-${groupId}`}
-    confirmLabel={submission ? 'Retry same operation' : action === 'offline' ? 'Mark Offline' : action === 'rejoin' ? 'Rejoin Offline'
+    confirmLabel={submission ? 'Retry same operation' : action === 'offline' ? 'Mark Offline' : action === 'rejoin' ? 'Re-add Offline'
       : action === 'online' ? (validationPending ? 'Validation in progress' : 'Validate and bring Online') : 'Remove disk'}
     onConfirm={submit} confirmLoading={busy} confirmDisabled={!canSubmit} destructive={action === 'removal'}>
     <div className="tw-space-y-3 tw-text-sm">

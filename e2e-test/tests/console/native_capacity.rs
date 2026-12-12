@@ -5,9 +5,8 @@ use super::native_context::TestNativeContext;
 use crowdb_paxos_kv_client::HardwareClient;
 use crowdb_protocol::{
     common::{DiskId, HwStatus},
-    disk_storage::DiskStorageRecord,
     diskdb::rpc::DiskValue,
-    mgmt::node::storage::DiskBackend,
+    key::DiskKey,
 };
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -29,7 +28,7 @@ pub(super) async fn prepare(context: &TestNativeContext) {
         .await;
     let backing = &profile["spare_backing"];
     assert_eq!(backing["path"], "/opt/crowdb/data/disks/capacity-spare.img");
-    assert_eq!(backing["capacity_bytes"], capacity);
+    assert_eq!(backing["physical_backing"]["capacity_bytes"], capacity);
     let hardware = HardwareClient::from_shared(context.kv.clone());
     let rack_id = hardware
         .list_nodes()
@@ -50,34 +49,27 @@ pub(super) async fn prepare(context: &TestNativeContext) {
     })
     .await
     .expect("the actual DiskDB initializes the new group before its media is admitted");
-    // This is a fresh, exclusively owned truncated fixture, matching the normal
-    // native fixture's trusted legacy bootstrap rather than a public bypass.
-    let record = DiskStorageRecord {
-        version: 1,
-        physical_backing: None,
-        operation_id: "native-capacity-spare".into(),
-        rack_id,
-        node_id: 1,
-        disk_group_id: 581,
-        disk_id: DiskId { high: 0, low: 0x581 },
-        backend: DiskBackend::File,
-        backing_identity: backing["backing_identity"].as_str().unwrap().into(),
-        media_type: Some(0),
-        sparse: true,
-        removed: false,
-        geometry: DiskValue {
+    crowdb_paxos_kv_client::test_storage::admit_file_disk(
+        &hardware,
+        &DiskKey {
+            rack_id,
+            node_id: 1,
+            disk_group_id: 581,
+            disk_id: DiskId { high: 0, low: 0x581 },
+        },
+        DiskValue {
             disk_type: 0,
             capacity_units: capacity / (128 * 1024),
             zone_size_units: 32 * 1024u64.pow(3) / (128 * 1024),
             unit_size_bytes: 128 * 1024,
             zone_count: 128,
-            status: HwStatus::Init as i32,
+            status: HwStatus::Up as i32,
             device_path: backing["path"].as_str().unwrap().into(),
         },
-    };
-    record.validate().unwrap();
-    hardware.admit_disk_storage(&record).await.unwrap();
-    hardware.activate_disk_storage(&record).await.unwrap();
+        serde_json::from_value(backing["physical_backing"].clone()).unwrap(),
+    )
+    .await
+    .unwrap();
     tokio::time::timeout_at(loaded_by, async {
         loop {
             let response = context

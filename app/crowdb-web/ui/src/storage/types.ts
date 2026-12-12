@@ -42,7 +42,7 @@ export interface FilePreparation {
 }
 export interface FilePreparationPage { items: FilePreparation[]; next: string | null }
 export interface DiskBackingInfo {
-  physical_backing?: { host_id: string; resource_identity: string; capacity_bytes: string; usable_bytes: string; tail_bytes: string };
+  physical_backing: { host_id: string; resource_identity: string; capacity_bytes: string; usable_bytes: string; tail_bytes: string };
   version: number; operation_id: string; backend: DiskBackend; backing_identity: string;
   media_type: number | null; sparse: boolean; removed: boolean; container_path: string;
   capacity_units: string; unit_size_bytes: number; zone_size_units: string; zone_count: number;

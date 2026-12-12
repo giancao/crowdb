@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-// R129: tombstone folding is part of snapshot preparation; the standalone
+// Tombstone folding is part of snapshot preparation; the standalone
 // resident-tree GC sweep is removed. These tests verify the watermark
 // contract and that snapshot folding drops eligible tombstones.
 #include "crowdb-tree/crowdb-tree.h"
@@ -82,7 +82,7 @@ TEST(Gc, SnapshotFoldingBelowWatermarkPreservesTombstone)
 }
 
 // A leaf that receives a delete and then no further writes keeps its
-// tombstone past gc_floor_ until a snapshot folds it. This is the R129
+// tombstone past gc_floor_ until a snapshot folds it. This is the
 // replacement for the old collect_garbage sweep: snapshot preparation
 // inspects clean resident LeafBase pages and rebuilds only those containing
 // eligible tombstones.
@@ -153,7 +153,7 @@ TEST(Gc, SnapshotFoldingReclaimsTombstoneAfterOpen)
 }
 
 // compact_sparse_blocks on a non-block store returns empty stats with no
-// snapshot write (R129 §5: non-block stores return a no-op result).
+// snapshot write (non-block stores return a no-op result).
 TEST(Gc, CompactSparseBlocksNoOpOnMemStore)
 {
     PageMemStore store(1);

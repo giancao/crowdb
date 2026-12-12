@@ -103,23 +103,24 @@ async fn explicit_rejoin_restores_original_offline_identity_and_is_idempotent() 
 }
 
 #[tokio::test]
-async fn rejoin_rejects_changed_removal_and_legacy_path_aliases() {
+async fn rejoin_rejects_changed_removal_and_conflicting_retained_paths() {
     let test = TestRemovedDisk::start().await;
     let hw = &test.fixture.hardware;
     let key = key(&test.removal.disk);
     assert!(hw.rejoin_disk_storage(&key, "another-removal").await.is_err());
-    // A legacy writer cannot make a retained medium a second disk during rejoin.
-    let mut alias = test.removal.disk.geometry.clone();
-    alias.status = HwStatus::Up as i32;
-    hw.add_disk(
-        1,
-        2,
-        99,
-        &crowdb_protocol::common::DiskId { high: 9, low: 9 },
-        &alias,
-    )
-    .await
-    .unwrap();
+    let mut alias = test.removal.disk.clone();
+    alias.disk_group_id = 99;
+    alias.disk_id = crowdb_protocol::common::DiskId { high: 9, low: 9 };
+    hw.kv()
+        .put(
+            0,
+            0,
+            alias.key().as_bytes(),
+            &serde_json::to_vec(&alias).unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
     assert!(hw
         .rejoin_disk_storage(&key, &test.removal.operation_id)
         .await

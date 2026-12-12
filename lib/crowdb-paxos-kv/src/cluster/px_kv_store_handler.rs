@@ -13,6 +13,7 @@ use crate::cluster::px_kv_store::{
 };
 use crate::kv::{Batch, Op};
 use crate::paxos::resolve::MAX_RESOLVE_QUERY_SLOTS;
+use crate::rpc::KvErrorCode;
 use bytes::Bytes;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -91,7 +92,11 @@ fn operation_error_response(
             request_id,
             request_create_ms,
         ),
-        KvGroupOperationError::Unavailable(message) | KvGroupOperationError::Internal(message) => {
+        KvGroupOperationError::Unavailable(message) => crate::rpc::KvResponse {
+            error_code: KvErrorCode::KvErrorUnavailable as i32,
+            ..crate::rpc::KvResponse::err(message, request_id, request_create_ms)
+        },
+        KvGroupOperationError::Internal(message) => {
             crate::rpc::KvResponse::err(message, request_id, request_create_ms)
         }
     }
@@ -281,14 +286,13 @@ impl KvStore for PxKvStore {
         request_create_ms: u64,
     ) -> crate::rpc::KvScanResponse {
         let Some(operations) = self.group_operations(group_id) else {
-            let mut response = scan_err(
+            return scan_err(
+                KvErrorCode::KvErrorNotLeader,
                 format!("group {group_id} not found in store {}", self.store_id),
                 String::new(),
                 request_id,
                 request_create_ms,
             );
-            response.error_code = crate::rpc::KvErrorCode::KvErrorNotLeader as i32;
-            return response;
         };
         let request = KvGroupScanRequest {
             prefix: Bytes::copy_from_slice(prefix),
@@ -328,12 +332,26 @@ impl KvStore for PxKvStore {
                 scan_cutoff: scan.scan_cutoff,
             },
             Err(KvGroupOperationError::NotLeader { leader_hint }) => scan_err(
+                KvErrorCode::KvErrorNotLeader,
                 "not leader".to_string(),
                 leader_hint,
                 request_id,
                 request_create_ms,
             ),
-            Err(error) => scan_err(error.to_string(), String::new(), request_id, request_create_ms),
+            Err(KvGroupOperationError::Unavailable(message)) => scan_err(
+                KvErrorCode::KvErrorUnavailable,
+                message,
+                String::new(),
+                request_id,
+                request_create_ms,
+            ),
+            Err(error) => scan_err(
+                KvErrorCode::KvErrorInternal,
+                error.to_string(),
+                String::new(),
+                request_id,
+                request_create_ms,
+            ),
         }
     }
 
@@ -562,15 +580,13 @@ impl KvStore for PxKvStore {
         request_create_ms: u64,
     ) -> crate::rpc::KvJournalScanResponse {
         let Some(group) = self.get_group(group_id) else {
-            let mut response = journal_scan_err(
+            return journal_scan_err(
+                KvErrorCode::KvErrorNotLeader,
                 format!("group {group_id} not found in store {}", self.store_id),
                 String::new(),
-                false,
                 request_id,
                 request_create_ms,
             );
-            response.error_code = crate::rpc::KvErrorCode::KvErrorNotLeader as i32;
-            return response;
         };
 
         // Read-mode routing mirrors `kv_scan`: linearizable runs the
@@ -580,15 +596,21 @@ impl KvStore for PxKvStore {
             ReadDecision::Serve { read_slot } => read_slot,
             ReadDecision::NotLeader { hint } => {
                 return journal_scan_err(
+                    KvErrorCode::KvErrorNotLeader,
                     "not leader".to_string(),
                     hint,
-                    false,
                     request_id,
                     request_create_ms,
                 );
             }
             ReadDecision::Unavailable { msg } => {
-                return journal_scan_err(msg, String::new(), false, request_id, request_create_ms);
+                return journal_scan_err(
+                    KvErrorCode::KvErrorUnavailable,
+                    msg,
+                    String::new(),
+                    request_id,
+                    request_create_ms,
+                );
             }
         };
 
@@ -601,9 +623,9 @@ impl KvStore for PxKvStore {
         let trim_slot = acceptor.trim_slot();
         if min_slot < trim_slot {
             return journal_scan_err(
+                KvErrorCode::KvErrorJournalScanGcGap,
                 format!("journal_scan min_slot {min_slot} below trim_slot {trim_slot} (slots GC'd)"),
                 String::new(),
-                true,
                 request_id,
                 request_create_ms,
             );
@@ -685,9 +707,9 @@ impl KvStore for PxKvStore {
                 };
                 if u64::try_from(entries.len()).unwrap_or(u64::MAX) != to - from + 1 {
                     return journal_scan_err(
+                        KvErrorCode::KvErrorJournalScanGcGap,
                         format!("journal_scan history is incomplete in slots {from}..={to}"),
                         String::new(),
-                        true,
                         request_id,
                         request_create_ms,
                     );

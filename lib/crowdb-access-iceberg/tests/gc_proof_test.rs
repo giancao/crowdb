@@ -7,7 +7,7 @@ use crowdb_access_iceberg::{
     key::{CatalogScope, FileId, IcebergKey, OperationId, SystemScope},
     operation::mutation_identity,
     record::StorageRecord,
-    table::{head_key, TableLifecycle, TablePurgeTask},
+    table::{TableLifecycle, TablePurgeTask},
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -27,8 +27,12 @@ mod common {
     pub mod gc_store;
 }
 
-async fn put(store: &common::TestStore, key: IcebergKey, record: StorageRecord) {
-    let key = key.encode().unwrap();
+async fn put(
+    store: &common::TestStore,
+    key: impl crowdb_access_iceberg::record::StorageRecordKey,
+    record: StorageRecord,
+) {
+    let key = key.storage_bytes().unwrap();
     let bytes = record.encode().unwrap();
     store
         .compare_exchange(&key, None, &bytes, mutation_identity(&key, None, &bytes))
@@ -70,7 +74,7 @@ async fn fixture_graph(
             scope: CatalogScope::Authority,
             suffix: Vec::new(),
         },
-        StorageRecord::Authority(CatalogAuthority::new(context.catalog, "test".into()).unwrap()),
+        StorageRecord::Authority(CatalogAuthority::new_native(context.catalog, "test".into()).unwrap()),
     )
     .await;
     let repository = FileRepository::new(store.clone());
@@ -120,7 +124,7 @@ async fn fixture_graph(
     files.push(file.file);
     put(
         &store,
-        head_key(head.catalog, head.table),
+        crowdb_access_iceberg::table::storage_head_key(head.storage_location()),
         StorageRecord::TableHead(Box::new(head.clone())),
     )
     .await;
@@ -190,7 +194,9 @@ async fn purge_marker_admission_is_idempotent_and_head_bound() {
     tombstone.lifecycle = TableLifecycle::Tombstone;
     tombstone.operation_fence += 1;
     tombstone.pending_operation = Some(OperationId::random());
-    let key = head_key(tombstone.catalog, tombstone.table).encode().unwrap();
+    let key = crowdb_access_iceberg::table::storage_head_key(tombstone.storage_location())
+        .encode()
+        .unwrap();
     let updated = StorageRecord::TableHead(Box::new(tombstone.clone()))
         .encode()
         .unwrap();
@@ -407,7 +413,7 @@ async fn live_sweep_keeps_proven_files_and_removes_only_an_unreferenced_file() {
         .is_none());
     for file in files {
         assert!(store.values.load().iter().any(|(key, value)| {
-            crowdb_access_iceberg::key::IcebergKey::decode(key)
+            crowdb_access_iceberg::key::StorageKey::decode(key)
                 .ok()
                 .and_then(|key| StorageRecord::decode(&key, &value.bytes).ok())
                 .is_some_and(|record| matches!(record, StorageRecord::File(record) if record.file == file))

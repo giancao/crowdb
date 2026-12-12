@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! R74 whole-flow space verification — single-thread + multi-thread.
+//! Whole-flow space verification — single-thread + multi-thread.
 //! 3 disks × 4 zones × 128 units; fill, verify rotation, free,
 //! reclaim, re-allocate. Multi-thread: 8 concurrent tasks × 192
 //! units, verify no double-allocation.

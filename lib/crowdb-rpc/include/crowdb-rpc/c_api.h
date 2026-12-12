@@ -406,7 +406,7 @@ void crowdb_rpc_conn_close(crowdb_rpc_conn_t conn);
 // smoke tests without writing a C++ handler.
 void crowdb_rpc_server_register_echo_handler(crowdb_rpc_server_t server, uint16_t msg_type);
 
-// ── Custom handler dispatch (R115: Rust server handlers) ──────────
+// ── Custom handler dispatch (Rust server handlers) ──────────
 
 // Dispatch callback invoked on the C++ I/O worker thread when a frame
 // with a registered msg_type arrives. The callback receives the
@@ -488,7 +488,7 @@ crowdb_rpc_status crowdb_rpc_server_submit_response_buffer(crowdb_rpc_server_t s
 crowdb_rpc_status crowdb_rpc_server_reply(crowdb_rpc_server_t server, void *frame_handle, crowdb_rpc_buffer_t control,
                                           crowdb_rpc_buffer_t data, uint16_t msg_type);
 
-// ── Client-side request handler dispatch (R114) ───────────────────
+// ── Client-side request handler dispatch ───────────────────
 
 // Register a custom dispatch callback on the CLIENT side for the given
 // msg_type. When a frame arrives whose request_id is not in the client's
@@ -509,7 +509,7 @@ void crowdb_rpc_client_clear_handlers(crowdb_rpc_client_t client);
 // frames are dropped.
 void crowdb_rpc_client_set_transport(crowdb_rpc_client_t client, crowdb_rpc_server_t server);
 
-// ── Server-side request-response correlation (R114) ───────────────
+// ── Server-side request-response correlation ───────────────
 
 // Wire an RpcClient into the server for server-initiated request-response
 // (e.g. WatchNotify: server sends a notify request, awaits ack). The

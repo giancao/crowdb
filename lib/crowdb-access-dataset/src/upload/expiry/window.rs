@@ -7,10 +7,10 @@ use super::{
 use crate::MetadataScan;
 use std::time::Duration;
 
-// Canonical JSON uses at most 66 bytes per owner including its separator, plus
-// 1 KiB for scalars and field names. Include the metadata key's <64 KiB limit.
+// The point-read budget includes the metadata key and the complete authority,
+// including the wide header and both owner lists.
 const AUTHORITY_READ_BYTES: usize = 352 * 1024;
-const _: () = assert!(AUTHORITY_READ_BYTES > (4096 + 256) * 66 + 1024 + 64 * 1024);
+const _: () = assert!(AUTHORITY_READ_BYTES > (4096 + 256) * 16 + 57 + 64 * 1024);
 
 impl DatasetUploads {
     pub(super) async fn expire_window(

@@ -412,7 +412,7 @@ impl DdbKvClient {
     }
 
     /// Read all records for one zone: `ZoneValue` + all `BusyBlockKey`
-    /// and `FreeBlockKey` entries. Used by R73 recovery.
+    /// and `FreeBlockKey` entries. Used by recovery.
     ///
     /// Does three prefix scans (zone, busy, free) and decodes the
     /// values.
@@ -579,7 +579,7 @@ impl DdbKvClient {
         Ok((records, cutoff))
     }
 
-    /// Delete a batch of free records by key (R73 compaction).
+    /// Delete a batch of free records by key (compaction).
     pub async fn delete_free_records_batch(&self, bind: Bind, keys: &[Vec<u8>]) -> Result<()> {
         let ops: Vec<BatchOp> = keys
             .iter()
@@ -627,7 +627,7 @@ impl DdbKvClient {
     }
 
     /// Point-lookup the `ZoneValue` snapshot at `ZoneKey` only (1
-    /// round-trip). Used by R73 recovery strategy 2 step a (load
+    /// round-trip). Used by recovery strategy 2 step a (load
     /// snapshot) — avoids the 2 wasted scans of `read_zone_records`
     /// when only the snapshot is needed. Returns `Ok(None)` if no
     /// `ZoneValue` exists (fresh zone).
@@ -686,7 +686,7 @@ impl DdbKvClient {
     }
 
     /// Slot-ordered journal scan over `BusyBlockKey` ops for one zone
-    /// (R73 recovery strategy 2 step c, scan 1). Wraps
+    /// (recovery strategy 2 step c, scan 1). Wraps
     /// `PaxosKvClient::journal_scan` with `BusyBlockKey::prefix_for_zone`.
     /// Returns ops in slot order; the caller replays them to rebuild
     /// the bitmap.
@@ -718,7 +718,7 @@ impl DdbKvClient {
     }
 
     /// Slot-ordered journal scan over `FreeBlockKey` ops for one zone
-    /// (R73 recovery strategy 2 step c, scan 2). Wraps
+    /// (recovery strategy 2 step c, scan 2). Wraps
     /// `PaxosKvClient::journal_scan` with `FreeBlockKey::prefix_for_zone`.
     pub async fn journal_scan_free(
         &self,

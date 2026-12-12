@@ -15,7 +15,6 @@ use crate::{
     ClientConfig, ClientError, RequestIdentityAllocator, Result,
 };
 
-const CATALOG_REFRESH_INTERVAL_MS: u64 = 5_000;
 const MAX_TARGET_INITIALIZATION_ATTEMPTS: u32 = 3;
 
 pub struct ChunkKvClient {
@@ -76,7 +75,7 @@ impl ChunkKvClient {
             .ok_or_else(|| ClientError::CatalogUnavailable("refresh produced no catalog".into()))
     }
 
-    /// Executes one get through the current owner and preserves all R143 fields.
+    /// Executes one get through the current owner and preserves all fields.
     ///
     /// # Errors
     ///
@@ -282,7 +281,7 @@ impl ChunkKvClient {
     pub(crate) async fn refresh_catalog_if_due(&self, deadline: Instant) {
         let observed = self.last_catalog_refresh_ms.load(Ordering::Acquire);
         let now = wall_now_ms();
-        if now.saturating_sub(observed) < CATALOG_REFRESH_INTERVAL_MS
+        if now.saturating_sub(observed) < self.config.catalog_refresh_interval_ms.get()
             || self
                 .last_catalog_refresh_ms
                 .compare_exchange(observed, now, Ordering::AcqRel, Ordering::Acquire)

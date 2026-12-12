@@ -8,12 +8,14 @@
 //! corresponding `ops::*` function.
 
 pub(crate) mod bench;
+pub(crate) mod chunk;
 pub(crate) mod cluster;
 pub(crate) mod paxos_kv;
 pub(crate) mod port_alloc;
 pub(crate) mod s3;
 
 pub(crate) use bench::{run_bench_verb, BenchVerb};
+pub(crate) use chunk::{run_chunk_verb, ChunkVerb};
 pub(crate) use cluster::{run_cluster_verb, ClusterVerb};
 pub(crate) use paxos_kv::{
     run_group_verb, run_paxos_kv_data_verb, run_replica_verb, run_store_verb, GroupVerb, PaxosKvDataVerb,

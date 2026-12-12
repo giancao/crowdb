@@ -71,7 +71,9 @@ void RdmaTransport::refresh_poll_stats() const
     uint64_t direct_sends    = 0;
     uint64_t direct_bytes    = 0;
     uint64_t copied_bytes    = 0;
-    uint64_t aggregate_bytes = 0, staging_bytes = 0, control_bytes = 0;
+    uint64_t aggregate_bytes = 0;
+    uint64_t staging_bytes   = 0;
+    uint64_t control_bytes   = 0;
     for (const auto &queue : completion_queues_) {
         polls += queue->poll_calls.load(std::memory_order_relaxed);
         empty += queue->empty_polls.load(std::memory_order_relaxed);

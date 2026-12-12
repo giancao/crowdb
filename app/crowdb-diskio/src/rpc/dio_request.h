@@ -16,22 +16,24 @@ namespace crowdb::diskio
 {
 template <typename Message> const Message *decode_disk_request(const crowdb::rpc::Frame &request)
 {
-    if (request.control.size() < sizeof(flatbuffers::uoffset_t))
+    if (request.control.size() < sizeof(flatbuffers::uoffset_t)) {
         return nullptr;
+    }
     flatbuffers::Verifier verifier(request.control.data(), request.control.size());
     return verifier.VerifyBuffer<Message>(nullptr) ? flatbuffers::GetRoot<Message>(request.control.data()) : nullptr;
 }
 
 inline DiskId parse_disk_id(const crowdb::rpc::proto::FBInt128 *id)
 {
-    return id == nullptr ? DiskId{0, 0} : DiskId{id->high(), id->low()};
+    return id == nullptr ? DiskId{.high = 0, .low = 0} : DiskId{.high = id->high(), .low = id->low()};
 }
 
 inline bool valid_disk_range(const Zone &zone, uint64_t offset, uint32_t size)
 {
     if (zone.base_offset < 0 || zone.capacity < 0 || offset > static_cast<uint64_t>(zone.capacity) ||
-        size > static_cast<uint64_t>(zone.capacity) - offset)
+        size > static_cast<uint64_t>(zone.capacity) - offset) {
         return false;
+    }
     const auto remaining = static_cast<uint64_t>(std::numeric_limits<off_t>::max() - zone.base_offset);
     return offset <= remaining && size <= remaining - offset;
 }

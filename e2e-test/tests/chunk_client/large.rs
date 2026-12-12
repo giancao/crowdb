@@ -34,6 +34,7 @@ fn policy(max_chunk_size: u64) -> LargeWritePolicy {
             large_mirror_copies: None,
             max_chunk_size,
             prefetch_strips_per_chunk: 2,
+            large_known_member_bytes: None,
             large_prefetch_max_strips_per_batch: 32,
             large_parallel_strip_writes: 4,
             large_held_buffers: 4,
@@ -81,10 +82,11 @@ async fn assert_ec_parity(stack: &E2eStack, chunk: &Chunk, location: &Location) 
             panic!("large-write chunk contains a non-EC strip");
         };
         let unit_bytes = u64::from(strip.unit_kb) * 1024;
+        let shard_bytes = unit_bytes * u64::from(ec.segments[0].unit_count);
         let mut data = Vec::new();
         for segment in ec.segments.iter().take(ec.data_num as usize) {
-            let length = remaining.min(unit_bytes);
-            let mut shard = vec![0; usize::try_from(unit_bytes).unwrap()];
+            let length = remaining.min(shard_bytes);
+            let mut shard = vec![0; usize::try_from(shard_bytes).unwrap()];
             if length > 0 {
                 let actual = stack
                     .read_segment(segment, unit_bytes, 0, u32::try_from(length).unwrap())
@@ -98,11 +100,54 @@ async fn assert_ec_parity(stack: &E2eStack, chunk: &Chunk, location: &Location) 
         let expected = encode_parity_from_shards(ec_4_1(), &refs).unwrap();
         for (segment, expected) in ec.segments.iter().skip(ec.data_num as usize).zip(expected) {
             let actual = stack
-                .read_segment(segment, unit_bytes, 0, u32::try_from(unit_bytes).unwrap())
+                .read_segment(segment, unit_bytes, 0, u32::try_from(shard_bytes).unwrap())
                 .await;
             assert_eq!(actual, expected);
         }
     }
+}
+
+#[tokio::test]
+#[ignore = "requires the owned release storage containers"]
+async fn known_size_selects_wide_members_and_a_short_tail() {
+    let stack = E2eStack::start(small_policy()).await;
+    let data = make_test_data(24 * MIB + 1024);
+    let mut configured = policy(64 * MIB as u64);
+    let cfg = Arc::make_mut(&mut configured.client);
+    cfg.prefetch_strips_per_chunk = 1;
+    cfg.large_known_member_bytes = Some(4 * MIB);
+    let result = stack
+        .client
+        .prepare_large_write(Some(data.len() as u64), configured)
+        .write_stream(data.as_slice())
+        .await
+        .unwrap();
+    assert_eq!(result.locations.len(), 1);
+    let location = &result.locations[0];
+    let chunk = stack.query_chunk(location).await;
+    let widths: Vec<_> = chunk
+        .strips
+        .iter()
+        .map(|s| {
+            let Some(Strip::EcStrip(ec)) = &s.strip else {
+                panic!("expected EC")
+            };
+            let width = ec.segments[0].unit_count;
+            assert!(ec.segments.iter().all(|segment| segment.unit_count == width));
+            width
+        })
+        .collect();
+    assert_eq!(widths, [1, 4, 2]);
+    assert_ec_parity(&stack, &chunk, location).await;
+    assert_bytes_match(
+        &stack
+            .client
+            .read_object(&result.locations)
+            .await
+            .unwrap()
+            .concat(),
+        &data,
+    );
 }
 
 #[tokio::test]

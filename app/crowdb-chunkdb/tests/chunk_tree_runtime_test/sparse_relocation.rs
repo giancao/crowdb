@@ -206,13 +206,14 @@ async fn page_ids(partition: &Partition) -> Vec<u64> {
     ids
 }
 
-async fn serving_tree(stack: &TestRuntimeStack) -> (ChunkKvStorage, Partition) {
+async fn serving_tree(stack: &TestRuntimeStack, strip_bytes: u32) -> (ChunkKvStorage, Partition) {
     let host = ChunkKvStorage::from_parts_with_tuning_for_tests(
         stack.cluster.make_crowdb_client(),
         stack.io.clone(),
         0,
         300_000,
         2,
+        strip_bytes,
         crowdb_tree_ffi::TreeTuningOptions {
             leaf_split_bytes: 4096,
             leaf_merge_bytes: 1024,
@@ -274,20 +275,26 @@ async fn verify_reopen(
 async fn check_flow(binary: Option<&Path>) {
     let (stack, tasks) = TestRuntimeStack::configured(true, binary).await;
     let tasks = tasks.unwrap();
-    let (host, partition) = serving_tree(&stack).await;
+    let strip_bytes = if binary.is_some() {
+        4 * 1024 * 1024
+    } else {
+        1024 * 1024
+    };
+    let (host, partition) = serving_tree(&stack, strip_bytes).await;
     let idle_checkpoints = partition.metrics().snapshot().checkpoints;
     drain(&partition).await;
     assert_eq!(partition.metrics().snapshot().checkpoints, idle_checkpoints);
     let mut seq = 0;
     let mut rng = 0x9e37_79b9_7f4a_7c15;
     let mut expected = Vec::new();
-    for key in 0..240 {
+    let keys = if binary.is_some() { 720_u64 } else { 240 };
+    for key in 0..keys {
         let mut saved = rng;
         expected.push(random_bytes(&mut saved, 20_000));
         put_random_value(&partition, &mut seq, &mut rng, key, 20_000).await;
     }
     partition.checkpoint(1).await.unwrap();
-    for key in (0..240).filter(|k| k % 16 != 0) {
+    for key in (0..keys).filter(|k| k % 16 != 0) {
         let mut saved = rng;
         expected[usize::try_from(key).unwrap()] = random_bytes(&mut saved, 20_000);
         put_random_value(&partition, &mut seq, &mut rng, key, 20_000).await;
@@ -304,7 +311,19 @@ async fn check_flow(binary: Option<&Path>) {
     drain(&partition).await;
     let pinned = stack.harness.store.list_chunks(None, 1024).await.unwrap();
     let candidates = sparse_strips(&pinned);
-    print_closed_page_density(&pinned, 225, 240);
+    assert!(candidates
+        .iter()
+        .all(|(_, strip)| strip.capacity * 1024 == strip_bytes));
+    let indexes: Vec<_> = pinned
+        .iter()
+        .filter(|chunk| chunk.chunk_type == ChunkType::PageIndex as i32)
+        .collect();
+    assert!(!indexes.is_empty());
+    assert!(indexes
+        .iter()
+        .flat_map(|chunk| &chunk.strips)
+        .all(|strip| strip.capacity == 1024));
+    print_closed_page_density(&pinned, keys - keys.div_ceil(16), keys);
     assert!(!candidates.is_empty(), "expected closed sparse page strips");
     assert!(
         partition.metrics().snapshot().checkpoints > before,

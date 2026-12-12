@@ -101,7 +101,7 @@ fn table_keys_are_version_isolated_and_round_trip() {
     let table = table();
     let legacy = IcebergKey::Catalog {
         catalog: table.catalog,
-        scope: CatalogScope::File,
+        scope: CatalogScope::NamespaceAuthority,
         suffix: vec![1; 16],
     }
     .encode()
@@ -109,7 +109,7 @@ fn table_keys_are_version_isolated_and_round_trip() {
     assert!(TableStorageKey::decode(&legacy).is_err());
     assert!(matches!(
         StorageKey::decode(&legacy).unwrap(),
-        StorageKey::Legacy(_)
+        StorageKey::CatalogOrSystem(_)
     ));
     for (scope, suffix, component) in [
         (TableStorageScope::Head, "", "head"),

@@ -1,10 +1,10 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-use super::{super::head::head_attempt, legacy::visibility_key, receipt::snapshot_commit_key};
+use super::{evidence::visibility_key, receipt::snapshot_commit_key};
 use crate::{
     inspection::{work::InspectionWork, InspectionError},
-    CommitTarget, DatasetAuthority, DatasetIdentity, SnapshotId, SuccessfulCommit,
+    DatasetAuthority, DatasetIdentity, SnapshotId,
 };
 
 impl DatasetAuthority {
@@ -41,64 +41,34 @@ impl DatasetAuthority {
                 4096,
             )
             .await?;
-        if let Some(candidate) = &candidate {
+        if let Some(candidate) = candidate {
             if candidate.bytes == super::complete::RETIRED {
                 return Ok(false);
             }
             let candidate = super::candidate::decode_candidate(&candidate.bytes, snapshot)?;
-            if candidate.version == 2 {
-                return Ok(true);
-            }
-            if candidate.version == 3 {
-                return Ok(false);
-            }
+            return Ok(candidate.version == 2);
         }
-        if let Some(value) = work
+        if work
             .get(
                 &snapshot_commit_key(identity, snapshot).map_err(AuthorityError::from)?,
                 8192,
             )
             .await?
+            .is_some()
         {
-            let receipt = SuccessfulCommit::decode(&value.bytes)?;
-            if receipt.attempt.target != (CommitTarget::Snapshot { snapshot }) {
-                return Err(InspectionError::Corrupt);
-            }
-            return Ok(true);
+            return Err(InspectionError::Corrupt);
         }
-        let head = work
-            .get(&crate::key::head(identity).map_err(AuthorityError::from)?, 8192)
-            .await?;
-        if let Some(value) = &head {
-            if head_attempt(&value.bytes)?.is_some_and(|a| a.target == (CommitTarget::Snapshot { snapshot }))
-            {
-                return Ok(true);
-            }
-        }
-        if let Some(value) = work
+        if work
             .get(
                 &visibility_key(identity, snapshot).map_err(AuthorityError::from)?,
                 2048,
             )
             .await?
+            .is_some()
         {
-            super::legacy::validate_visibility(&value.bytes, snapshot)?;
-            return Ok(true);
+            return Err(InspectionError::Corrupt);
         }
-        // A prepared modern candidate is not a legacy publication, even when
-        // a malformed old head happens to name it.
-        if let Some(candidate) = candidate {
-            return self
-                .legacy_candidate_available(
-                    identity,
-                    &super::candidate::decode_candidate(&candidate.bytes, snapshot)?,
-                    work,
-                )
-                .await;
-        }
-        Ok(self
-            .legacy_snapshot_visible(identity, snapshot, head.as_ref(), work)
-            .await?)
+        Ok(false)
     }
 }
 

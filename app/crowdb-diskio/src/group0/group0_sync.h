@@ -40,6 +40,7 @@ struct Group0SyncConfig
     uint32_t                      registration_ttl_ms = 20000;
     std::string                   rpc_endpoint; // e.g. "127.0.0.1:50051"
     bool                          auto_discover_disks = true;
+    bool                          o_direct            = true;
     DummyDiskType                 dummy_disk_type     = DummyDiskType::Null;
     std::optional<DiskProperties> dummy_props;
 };

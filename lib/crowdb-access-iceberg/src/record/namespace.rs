@@ -51,11 +51,7 @@ pub(super) fn encode_authority<'buffer>(
         .parent
         .map(|parent| builder.create_vector(parent.as_bytes()));
     let identifier = builder.create_vector(&authority.identifier.encode()?);
-    let operation_bytes = authority
-        .pending_operation
-        .as_ref()
-        .map_or(&[0; 16], OperationId::as_bytes);
-    let pending_operation = Some(builder.create_vector(operation_bytes));
+    let pending_operation = Some(builder.create_vector(&[0_u8; 16]));
     let mut properties = Vec::with_capacity(authority.properties.entries().len());
     for (key, value) in authority.properties.entries() {
         let key = builder.create_string(key);
@@ -91,9 +87,7 @@ pub(super) fn encode_authority<'buffer>(
             lifecycle: match authority.lifecycle {
                 NamespaceLifecycle::Ready if authority.creating_child.is_some() => 3,
                 NamespaceLifecycle::Ready => 0,
-                NamespaceLifecycle::Dropping if authority.pending_operation.is_none() => 4,
-                NamespaceLifecycle::Dropping => 1,
-                NamespaceLifecycle::Tombstone => 2,
+                NamespaceLifecycle::Dropping => 4,
             },
             pending_operation,
             properties: Some(properties),
@@ -109,8 +103,7 @@ pub(super) fn decode_authority(
     if (value.lifecycle() == 3) != value.creating_child().is_some() {
         return Err(ValidationError::Record);
     }
-    let unowned = value.pending_operation().bytes() == [0; 16];
-    if (matches!(value.lifecycle(), 1 | 2) && unowned) || (value.lifecycle() == 4 && !unowned) {
+    if value.pending_operation().bytes() != [0; 16] {
         return Err(ValidationError::Record);
     }
     if value.properties().len() > MAX_PROPERTIES {
@@ -139,14 +132,8 @@ pub(super) fn decode_authority(
         mutation_revision: value.mutation_revision(),
         lifecycle: match value.lifecycle() {
             0 | 3 => NamespaceLifecycle::Ready,
-            1 | 4 => NamespaceLifecycle::Dropping,
-            2 => NamespaceLifecycle::Tombstone,
+            4 => NamespaceLifecycle::Dropping,
             _ => return Err(ValidationError::Record),
-        },
-        pending_operation: if value.pending_operation().bytes() == [0; 16] {
-            None
-        } else {
-            Some(OperationId::from_bytes(value.pending_operation().bytes())?)
         },
         properties: NamespaceProperties::new(properties)?,
         rename: value.rename().map(decode_rename).transpose()?.map(Box::new),
@@ -216,7 +203,6 @@ pub(super) fn encode_mapping<'buffer>(
             name_epoch: mapping.name_epoch,
             operation: Some(operation),
             state: match mapping.state {
-                NamespaceMappingState::Reserved => 0,
                 NamespaceMappingState::ReservedResource => 2,
                 NamespaceMappingState::Published => 1,
             },
@@ -236,7 +222,6 @@ pub(super) fn decode_mapping(value: FBNamespaceMapping<'_>) -> Result<NamespaceM
         name_epoch: value.name_epoch(),
         operation: OperationId::from_bytes(value.operation().bytes())?,
         state: match value.state() {
-            0 => NamespaceMappingState::Reserved,
             2 => NamespaceMappingState::ReservedResource,
             1 => NamespaceMappingState::Published,
             _ => return Err(ValidationError::Record),

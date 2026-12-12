@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! Flatbuffer control-message schema layout tests (R104).
+//! Flatbuffer control-message schema layout tests.
 
 use crowdb_protocol::diskdb_fb::{
     FBExecuteRelocationRequest, FBExecuteRelocationRequestArgs, FBInt128 as FBDiskdbInt128, FBSegment,
@@ -156,6 +156,7 @@ fn disk_write_request_round_trip() {
     let req = FBDiskWriteRequest::create(
         &mut fbb,
         &FBDiskWriteRequestArgs {
+            padding: None,
             id: 1001,
             rpc_create_nano: 0,
             disk_id: Some(&disk_id),

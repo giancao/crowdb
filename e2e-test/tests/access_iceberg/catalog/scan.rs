@@ -1,18 +1,15 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! Historical response bytes remain decodable; new API calls use no ledger.
+//! Catalog scans paginate over independently stored payloads.
 
-use crowdb_access_iceberg::catalog::{
-    CasOutcome, CatalogContext, CatalogRepository, CatalogStore, RoutedCatalogStore,
-};
+use crowdb_access_iceberg::catalog::{CatalogContext, CatalogRepository, RoutedCatalogStore};
 use crowdb_access_iceberg::key::{IcebergKey, OperationId};
-use crowdb_access_iceberg::operation::{mutation_identity, RequestIdentity, RetryRecord};
-use crowdb_access_iceberg::record::StorageRecord;
+use crowdb_access_iceberg::operation::PayloadStore;
 use crowdb_chunk_kv_client::MultiScanRequest;
 use crowdb_protocol::chunk_kv::ScanDirection;
 
-use super::{now_ms, TestNativeStorage};
+use super::TestNativeStorage;
 
 pub(super) async fn catalog_keys(
     store: &RoutedCatalogStore,
@@ -45,38 +42,17 @@ pub(super) async fn catalog_keys(
     }
 }
 
-pub async fn verify_legacy_records(stack: &TestNativeStorage, repository: &CatalogRepository) {
+pub async fn verify_catalog_scan(stack: &TestNativeStorage, repository: &CatalogRepository) {
     let store = stack.store().await;
     let context = repository.status().await.unwrap().0.context;
-    for _ in 0..3 {
-        let record = RetryRecord {
-            identity: RequestIdentity {
-                operation: OperationId::random(),
-                issued_ms: now_ms(),
-            },
-            principal: "reader".into(),
-            route: "legacy fixture mutation".into(),
-            digest: [1; 32],
-            context,
-            retained_until_ms: now_ms() + 300_000,
-            status: 409,
-            body: b"conflict".to_vec(),
-        };
-        let key = record.result_key();
-        let bytes = StorageRecord::Retry(Box::new(record.clone())).encode().unwrap();
-        let encoded = key.encode().unwrap();
-        assert!(matches!(
-            store
-                .compare_exchange(&encoded, None, &bytes, mutation_identity(&encoded, None, &bytes))
-                .await
-                .unwrap(),
-            CasOutcome::Applied(_)
-        ));
-        let value = stack.store().await.get(&encoded).await.unwrap().unwrap();
-        assert_eq!(
-            StorageRecord::decode(&key, &value.bytes).unwrap(),
-            StorageRecord::Retry(Box::new(record))
-        );
+    let payloads = PayloadStore::new(store.clone());
+    for byte in 0..3 {
+        let value = vec![byte; 8];
+        let reference = payloads
+            .put(context.catalog, OperationId::random(), &value)
+            .await
+            .unwrap();
+        assert_eq!(payloads.get(&reference).await.unwrap(), value);
     }
     let range = IcebergKey::catalog_range(context.catalog);
     let mut scan = MultiScanRequest {

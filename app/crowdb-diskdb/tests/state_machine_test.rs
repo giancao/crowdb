@@ -136,7 +136,7 @@ fn test_transition_disk_applies_status_without_zone_marking() {
         .expect("Missing -> Bad");
 
     // The disk-level status is the sole gatekeeper; zones are not
-    // marked individually (R76 — no per-zone marking).
+    // marked individually.
     assert_eq!(disk.effective_status(), HwStatus::Bad);
     let zones = disk.zones.load();
     for z in zones.iter() {

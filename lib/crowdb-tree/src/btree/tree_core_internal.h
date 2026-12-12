@@ -29,8 +29,6 @@ struct TreeCore::State
     [[nodiscard]] SourceWriteOptions source_write_options() const;
     [[nodiscard]] FlushBatchOptions  flush_batch_options(size_t max_key_size) const;
     void                             release_resources() noexcept;
-    Status                           capture_split_sources(TreeCore &core, uint64_t target);
-    Status      install_split_sources(const SplitSourceSession &session, uint64_t identity, uint64_t end);
     Status      prepare_split_handoff(const SplitSourceSession &session, uint64_t identity, uint64_t end);
     bool        enter() noexcept;
     void        leave() noexcept;

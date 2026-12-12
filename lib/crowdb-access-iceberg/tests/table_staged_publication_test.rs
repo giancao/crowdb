@@ -36,12 +36,14 @@ use staging::TestStaged;
 use std::sync::atomic::Ordering;
 
 fn assert_no_process(test: &TestStaged) {
+    let mut retired_prefix = IcebergKey::catalog_range(test.namespace.context.catalog).start;
+    retired_prefix.push(16);
     for key in test.namespace.store.values.load().keys() {
-        if let StorageKey::Legacy(IcebergKey::Catalog { scope, .. }) = StorageKey::decode(key).unwrap() {
-            assert!(!matches!(
-                scope,
-                CatalogScope::TableCreateOperation | CatalogScope::OperationPayload
-            ));
+        assert!(!key.starts_with(&retired_prefix));
+        if let StorageKey::CatalogOrSystem(IcebergKey::Catalog { scope, .. }) =
+            StorageKey::decode(key).unwrap()
+        {
+            assert!(!matches!(scope, CatalogScope::OperationPayload));
         }
     }
 }

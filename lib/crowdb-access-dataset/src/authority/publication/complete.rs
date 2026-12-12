@@ -93,40 +93,4 @@ impl DatasetAuthority {
             CasOutcome::Conflict(_) => Err(AuthorityError::HeadConflict),
         }
     }
-
-    /// Competes with finalization on the resource root before retiring any content.
-    /// Returns true when the complete resource must survive draft cleanup.
-    pub(crate) async fn seal_incomplete_snapshot(
-        &self,
-        identity: &DatasetIdentity,
-        snapshot: SnapshotId,
-    ) -> Result<bool, AuthorityError> {
-        let key = candidate_key(identity, snapshot)?;
-        let mut observed = self.store.get(&key).await?;
-        for _ in 0..64 {
-            if let Some(value) = &observed {
-                if value.bytes == RETIRED {
-                    return Ok(false);
-                }
-                let candidate = decode_candidate(&value.bytes, snapshot)?;
-                if candidate.version == 2 {
-                    return Ok(true);
-                }
-                if self.legacy_candidate_ready(identity, &candidate).await? {
-                    return Ok(true);
-                }
-            } else if self.snapshot_commit(identity, snapshot).await?.is_some() {
-                return Ok(true);
-            }
-            match self
-                .store
-                .compare_exchange(&key, observed.as_ref().map(|v| v.bytes.as_slice()), RETIRED)
-                .await?
-            {
-                CasOutcome::Applied(_) => return Ok(false),
-                CasOutcome::Conflict(value) => observed = value,
-            }
-        }
-        Err(AuthorityError::HeadConflict)
-    }
 }

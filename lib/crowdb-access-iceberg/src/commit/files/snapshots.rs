@@ -41,32 +41,15 @@ impl CandidateFileSource {
         prior: &TableMetadataDocument,
         limits: CandidateSnapshotLimits,
     ) -> Result<CandidateSnapshotSummary, Error> {
-        if !self
-            .fence
-            .prior()
-            .is_some_and(|source| prior.selected_head() == &source.selected().head)
-        {
+        if prior.selected_head() != &self.prior.selected().head {
             return Err(Error::Binding);
         }
-        Box::pin(self.validate_snapshot_set(Some(prior), &limits)).await
-    }
-
-    /// Validates all initial snapshots, including parent-child DV checks within a staged transaction.
-    /// # Errors
-    /// Rejects missing reservation authority, foreign files, missing parents and exhausted limits.
-    pub async fn validate_initial_snapshots(
-        self: Arc<Self>,
-        limits: CandidateSnapshotLimits,
-    ) -> Result<CandidateSnapshotSummary, Error> {
-        if self.fence.prior().is_some() {
-            return Err(Error::Binding);
-        }
-        Box::pin(self.validate_snapshot_set(None, &limits)).await
+        Box::pin(self.validate_snapshot_set(prior, &limits)).await
     }
 
     async fn validate_snapshot_set(
         self: Arc<Self>,
-        prior: Option<&TableMetadataDocument>,
+        prior: &TableMetadataDocument,
         limits: &CandidateSnapshotLimits,
     ) -> Result<CandidateSnapshotSummary, Error> {
         self.ensure_current().await?;
@@ -101,7 +84,7 @@ impl CandidateFileSource {
                 let input = self.input(snapshot, mapping.clone()).await?;
                 let checked = validate_snapshot_files(self.blocks.clone(), input, files).await?;
                 remaining.charge(checked.manifests)?;
-                if !prior.is_some_and(|prior| prior.snapshots().contains_key(&snapshot.snapshot_id)) {
+                if !prior.snapshots().contains_key(&snapshot.snapshot_id) {
                     self.preserve(prior, snapshot, mapping.clone(), &mut remaining)
                         .await?;
                 }
@@ -167,7 +150,7 @@ impl CandidateFileSource {
 
     async fn preserve(
         self: &Arc<Self>,
-        prior: Option<&TableMetadataDocument>,
+        prior: &TableMetadataDocument,
         snapshot: &TableSnapshot,
         mapping: Option<ParquetFieldMapping>,
         remaining: &mut CandidateSnapshotLimits,
@@ -176,7 +159,8 @@ impl CandidateFileSource {
             return Ok(());
         };
         let parent = prior
-            .and_then(|prior| prior.snapshots().get(&parent_id))
+            .snapshots()
+            .get(&parent_id)
             .or_else(|| self.candidate.snapshots().get(&parent_id))
             .ok_or(Error::Binding)?;
         if parent.manifest_list.is_none() || snapshot.sequence == 0 {
@@ -187,7 +171,8 @@ impl CandidateFileSource {
             validate_snapshot_files(self.blocks.clone(), parent, remaining.file_limits()?).await?;
         remaining.charge(parent_summary.manifests)?;
         let parent = prior
-            .and_then(|prior| prior.snapshots().get(&parent_id))
+            .snapshots()
+            .get(&parent_id)
             .or_else(|| self.candidate.snapshots().get(&parent_id))
             .ok_or(Error::Binding)?;
         let parent = self.input(parent, mapping.clone()).await?;

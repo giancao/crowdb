@@ -15,7 +15,7 @@ mod namespaces;
 use std::sync::{atomic::Ordering, Arc};
 
 use crowdb_access_iceberg::{
-    key::{CatalogScope, IcebergKey},
+    key::{TableStorageKey, TableStorageScope},
     table::{SnapshotLoadingMode, TableLoad, TableLoader},
 };
 use fixture::TestTable;
@@ -39,9 +39,9 @@ async fn load(fixture: &TestTable, loader: &TableLoader, mode: SnapshotLoadingMo
 
 fn projection(key: &[u8]) -> bool {
     matches!(
-        IcebergKey::decode(key),
-        Ok(IcebergKey::Catalog {
-            scope: CatalogScope::MetadataProjection,
+        TableStorageKey::decode(key),
+        Ok(TableStorageKey {
+            scope: TableStorageScope::Projection,
             ..
         })
     )
@@ -204,7 +204,7 @@ async fn loads_reject_head_or_namespace_changes_during_reads() {
             fixture
                 .fixture
                 .put(
-                    crowdb_access_iceberg::table::head_key(next.catalog, next.table),
+                    crowdb_access_iceberg::table::storage_head_key(next.storage_location()),
                     crowdb_access_iceberg::record::StorageRecord::TableHead(Box::new(next)),
                 )
                 .await;

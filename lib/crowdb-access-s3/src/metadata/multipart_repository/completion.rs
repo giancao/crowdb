@@ -84,10 +84,6 @@ impl MultipartRepository {
             // in the same publication read, without a duplicate metadata load.
             return Ok(Some(current));
         }
-        if current.pending.is_some() {
-            self.settle_pending_part(&current).await?;
-            return Ok(None);
-        }
         if current.phase != MultipartPhase::Open
             || !live_at(current.created_ms, current.expires_ms, now_ms)
             || requested.is_empty()

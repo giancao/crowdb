@@ -249,6 +249,7 @@ impl BootstrapPartitionConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StorageConfig {
+    pub route_refresh_interval_ms: std::num::NonZeroU64,
     pub metadata_store_id: u64,
     pub stream_writer_lease_ms: u64,
     pub stream_mirror_copies: u32,
@@ -263,6 +264,7 @@ pub struct StorageConfig {
 impl Default for StorageConfig {
     fn default() -> Self {
         Self {
+            route_refresh_interval_ms: crowdb_common::config::default_route_refresh_interval_ms(),
             metadata_store_id: 1,
             stream_writer_lease_ms: crowdb_protocol::timing::DEFAULT_WRITER_LIVENESS_MS,
             stream_mirror_copies: 2,

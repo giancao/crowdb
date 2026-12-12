@@ -537,8 +537,9 @@ class SocketTransport : public Transport
 
     void on_external(uint64_t tag)
     {
-        if (external_handler_)
+        if (external_handler_) {
             external_handler_(tag);
+        }
     }
 
     bool                                 send_rdma_handshake(const std::shared_ptr<Connection> &conn);

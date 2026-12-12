@@ -126,7 +126,7 @@ async fn generation_changes_during_canonical_reads_fail_without_mixing() {
     fixture
         .fixture
         .put(
-            crowdb_access_iceberg::table::head_key(head.catalog, head.table),
+            crowdb_access_iceberg::table::storage_head_key(head.storage_location()),
             crowdb_access_iceberg::record::StorageRecord::TableHead(Box::new(head)),
         )
         .await;

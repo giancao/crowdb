@@ -276,7 +276,7 @@ class RdmaTransport : public Transport
     void                        retire_passive_accepts_at_shutdown();
     bool                        retry_passive_accept(const std::shared_ptr<PassiveAccept> &attempt);
     uint64_t schedule_passive_accept(std::weak_ptr<PassiveAccept> attempt, uint32_t delay_ms, bool deadline);
-    void     on_passive_accept_timer(const std::weak_ptr<PassiveAccept> &attempt, bool deadline);
+    void     on_passive_accept_timer(const std::weak_ptr<PassiveAccept> &weak, bool deadline);
 
     bool                            prime_receive(const std::shared_ptr<Connection> &connection);
     std::unique_ptr<RdmaBufferPool> make_pool(uint64_t bytes, uint32_t buffers);
@@ -415,8 +415,9 @@ class RdmaTransport : public Transport
 
         ~Operation()
         {
-            if (entered_)
+            if (entered_) {
                 state_->users.fetch_sub(1, std::memory_order_release);
+            }
         }
 
         explicit operator bool() const
@@ -491,7 +492,7 @@ class RdmaTransport : public Transport
 
     void        release_completed_frame(WorkRequest *work, const struct ibv_wc &wc);
     bool        release_completed_receive(WorkRequest *work, const struct ibv_wc &wc);
-    bool        release_completed_direct_receive(WorkRequest *work, const struct ibv_wc &wc);
+    bool        release_completed_direct_receive(WorkRequest *work, const struct ibv_wc &completion);
     bool        release_completed_packed_receive(WorkRequest *work, const struct ibv_wc &wc);
     void        record_completion_error(const struct ibv_wc &wc, bool expected_flush = false);
     static void repost_frame_release(void *context, Buffer *slot);

@@ -8,6 +8,8 @@ use thiserror::Error;
 /// Error type for chunk IO operations.
 #[derive(Debug, Error)]
 pub enum IoError {
+    #[error("no space for chunk allocation: {0}")]
+    NoSpace(String),
     #[error("chunk allocation failed: {0}")]
     AllocationFailed(String),
     #[error("shared writer lease expired")]
@@ -28,6 +30,8 @@ pub enum IoError {
     ChunkNotFound(String),
     #[error("chunk metadata conflict: {0}")]
     MetadataConflict(String),
+    #[error("invalid chunk request argument: {0}")]
+    InvalidArgument(String),
     #[error("chunk operation is not supported: {0}")]
     Unsupported(String),
     #[error("source read failed: {0}")]
@@ -88,8 +92,12 @@ pub type Result<T> = std::result::Result<T, IoError>;
 impl From<crowdb_chunkdb_client::ChunkdbClientError> for IoError {
     fn from(e: crowdb_chunkdb_client::ChunkdbClientError) -> Self {
         match e {
+            crowdb_chunkdb_client::ChunkdbClientError::NoSpace(message) => Self::NoSpace(message),
             crowdb_chunkdb_client::ChunkdbClientError::NotFound(message) => Self::ChunkNotFound(message),
             crowdb_chunkdb_client::ChunkdbClientError::Aborted(message) => Self::MetadataConflict(message),
+            crowdb_chunkdb_client::ChunkdbClientError::InvalidArgument(message) => {
+                Self::InvalidArgument(message)
+            }
             crowdb_chunkdb_client::ChunkdbClientError::Unimplemented(message) => Self::Unsupported(message),
             other => Self::AllocationFailed(other.to_string()),
         }

@@ -61,70 +61,41 @@ async fn snapshot_created_before_its_first_manifest_write_is_discovered_after_re
 }
 
 #[tokio::test]
-async fn an_old_resource_inherits_its_binding_deadline_without_a_new_wait() {
+async fn retired_snapshot_resources_are_rejected_without_rewriting_or_reclaiming_them() {
     let f = TestExpiryFixture::new().await;
     let snapshot = f.candidate(None, 2).await;
     resource::downgrade(f.store.as_ref(), &f.identity, snapshot).await;
+    let next = f.candidate(None, 3).await;
     f.clock.store(EXPIRES, Ordering::Relaxed);
-    f.expire().await.unwrap();
-    assert_eq!(
-        resource::deadline(f.store.as_ref(), &f.identity, snapshot).await,
-        EXPIRES
-    );
+    let writes = f.store.writes();
+    let mut cursor = SnapshotExpirySweep::default();
+    let cancel = ReadCancellation::new();
+    assert!(matches!(
+        f.authority
+            .expire_snapshot_candidates_page(&mut cursor, &cancel)
+            .await,
+        Err(AuthorityError::Corrupt)
+    ));
+    assert_eq!(f.store.writes(), writes);
+    assert!(matches!(
+        f.authority.get_snapshot(&f.identity, snapshot).await,
+        Err(AuthorityError::Corrupt)
+    ));
+    f.authority
+        .expire_snapshot_candidates_page(&mut cursor, &cancel)
+        .await
+        .unwrap();
     assert_eq!(
         f.authority
-            .snapshot_reclaim_after(&f.identity, snapshot)
+            .snapshot_reclaim_after(&f.identity, next)
             .await
             .unwrap(),
         EXPIRES + 1200
     );
-}
-
-#[tokio::test]
-async fn an_old_resource_without_a_deadline_gets_one_fixed_background_deadline() {
-    let f = TestExpiryFixture::new().await;
-    let snapshot = f.candidate(None, 2).await;
-    resource::downgrade(f.store.as_ref(), &f.identity, snapshot).await;
-    let cb_key = key(&f.identity, snapshot);
-    let value = f.store.get(&cb_key).await.unwrap().unwrap();
-    let mut binding: serde_json::Value = serde_json::from_slice(&value.bytes).unwrap();
-    binding.as_object_mut().unwrap().remove("expires_at");
     assert!(matches!(
-        f.store
-            .compare_exchange(
-                &cb_key,
-                Some(&value.bytes),
-                &serde_json::to_vec(&binding).unwrap()
-            )
-            .await
-            .unwrap(),
-        CasOutcome::Applied(_)
+        f.authority.snapshot_reclaim_after(&f.identity, snapshot).await,
+        Err(AuthorityError::SnapshotProtected)
     ));
-    f.clock.store(EXPIRES, Ordering::Relaxed);
-    let writes = f.store.writes();
-    f.expire().await.unwrap();
-    assert_eq!(f.store.writes(), writes + 1);
-    assert_eq!(
-        resource::deadline(f.store.as_ref(), &f.identity, snapshot).await,
-        EXPIRES + 86400
-    );
-    f.clock.store(EXPIRES + 1, Ordering::Relaxed);
-    let writes = f.store.writes();
-    f.expire().await.unwrap();
-    assert_eq!(f.store.writes(), writes);
-    assert_eq!(
-        resource::deadline(f.store.as_ref(), &f.identity, snapshot).await,
-        EXPIRES + 86400
-    );
-    f.clock.store(EXPIRES + 86400, Ordering::Relaxed);
-    f.expire().await.unwrap();
-    assert_eq!(
-        f.authority
-            .snapshot_reclaim_after(&f.identity, snapshot)
-            .await
-            .unwrap(),
-        EXPIRES + 86400 + 1200
-    );
 }
 
 #[tokio::test]
@@ -177,34 +148,6 @@ async fn a_late_first_manifest_write_cannot_escape_completed_retirement() {
     assert_eq!(
         resource::deadline(f.store.as_ref(), &f.identity, snapshot).await,
         EXPIRES
-    );
-}
-
-#[tokio::test]
-async fn unknown_deadline_migration_stops_before_any_followup_rpc() {
-    let f = TestExpiryFixture::new().await;
-    let snapshot = f.candidate(None, 2).await;
-    resource::downgrade(f.store.as_ref(), &f.identity, snapshot).await;
-    f.clock.store(EXPIRES, Ordering::Relaxed);
-    f.store.lose_deadline.store(true, Ordering::Relaxed);
-    assert!(matches!(
-        f.expire().await,
-        Err(AuthorityError::Store(StoreError::Rejected))
-    ));
-    assert_eq!(f.store.reads_after_unknown.load(Ordering::Relaxed), 0);
-    assert_eq!(f.store.writes_after_unknown.load(Ordering::Relaxed), 0);
-    f.store.unknown.store(false, Ordering::Relaxed);
-    assert_eq!(
-        resource::deadline(f.store.as_ref(), &f.identity, snapshot).await,
-        EXPIRES
-    );
-    f.expire().await.unwrap();
-    assert_eq!(
-        f.authority
-            .snapshot_reclaim_after(&f.identity, snapshot)
-            .await
-            .unwrap(),
-        EXPIRES + 1200
     );
 }
 

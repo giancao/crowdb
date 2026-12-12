@@ -53,10 +53,6 @@ impl GcWorker {
                             || operation.request.confirmation == Some(task.context.catalog))
                         && (!operation.terminal() || now_ms < operation.retained_until_ms)
                 }
-                StorageRecord::Retry(binding) => {
-                    binding.context == task.context
-                        && (binding.status == 0 || now_ms < binding.retained_until_ms)
-                }
                 _ => return Err(ValidationError::Record.into()),
             };
             if protected {

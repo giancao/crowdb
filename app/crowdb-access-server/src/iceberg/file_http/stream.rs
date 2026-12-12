@@ -300,17 +300,22 @@ impl WriteObject<'_> {
                 number,
                 now_ms,
             } => {
+                let crowdb_access_iceberg::file::FileContent::Locations { bytes, etag } = record.content
+                else {
+                    candidate.rejected();
+                    return Err(FileS3ErrorCode::InternalError);
+                };
                 let part = MultipartPart {
                     upload: session.upload,
                     number: *number,
                     revision: 1,
                     modified_ms: *now_ms,
                     owner: self.owner,
-                    tree: None,
-                    stream: Some(MultipartStreamPart {
+                    stream: MultipartStreamPart {
                         length: record.length,
-                        content: record.content,
-                    }),
+                        bytes,
+                        etag,
+                    },
                 };
                 match repository
                     .put_stream_part_with_ownership(session, &part, *now_ms, Some(candidate))

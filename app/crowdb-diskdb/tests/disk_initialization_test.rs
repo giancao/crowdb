@@ -182,18 +182,21 @@ async fn prepare_hardware(
         3,
         &DiskGroupValue {
             status: HwStatus::Up as i32,
-            disk_ids: vec![id],
+            disk_ids: Vec::new(),
             ..Default::default()
         },
     )
     .await
     .unwrap();
-    hw.add_disk(
-        1,
-        2,
-        3,
-        &id,
-        &DiskValue {
+    crowdb_paxos_kv_client::test_storage::admit_metadata_disk(
+        &hw,
+        &crowdb_protocol::key::DiskKey {
+            rack_id: 1,
+            node_id: 2,
+            disk_group_id: 3,
+            disk_id: id,
+        },
+        DiskValue {
             status: status as i32,
             disk_type: 0,
             capacity_units: 128,

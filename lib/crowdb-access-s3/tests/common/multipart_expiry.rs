@@ -118,39 +118,3 @@ async fn unknown_expiry_does_not_query_and_rescan_preserves_all_part_evidence() 
         .unwrap()
         .is_some());
 }
-
-#[tokio::test]
-async fn expiry_still_settles_a_pending_part_before_terminal_transition() {
-    let (repository, probe, _) = repository_with_probe().await;
-    let session = session();
-    repository.begin(&session).await.unwrap();
-    probe.lose_after(2);
-    assert_unknown(repository.put_stream_part(&session, &part(), 110).await);
-    assert!(repository
-        .load(&session)
-        .await
-        .unwrap()
-        .unwrap()
-        .pending
-        .is_some());
-    assert_eq!(
-        repository
-            .expire_page(session.bucket_id, None, 250, 1)
-            .await
-            .unwrap()
-            .expired,
-        1
-    );
-    let current = repository.load(&session).await.unwrap().unwrap();
-    assert_eq!(current.phase, MultipartPhase::Aborted);
-    assert!(current.pending.is_none());
-    assert_eq!(
-        repository.part(&session, 1).await.unwrap().unwrap().length,
-        part().length
-    );
-    assert!(repository
-        .part_generation(&session, 1, 1)
-        .await
-        .unwrap()
-        .is_some());
-}

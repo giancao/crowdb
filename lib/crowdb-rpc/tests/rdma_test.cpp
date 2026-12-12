@@ -31,7 +31,7 @@ void rdma_test_crash_handler(int signal_number)
 {
     void      *frames[64];
     const int  count    = ::backtrace(frames, 64);
-    const char prefix[] = "R239 RDMA crash backtrace:\n";
+    const char prefix[] = "RDMA crash backtrace:\n";
     (void)::write(STDERR_FILENO, prefix, sizeof(prefix) - 1);
     ::backtrace_symbols_fd(frames, count, STDERR_FILENO);
     std::_Exit(128 + signal_number);
@@ -157,16 +157,18 @@ TEST(RdmaHardwareTest, CompleteCmQpSendReceiveFlow)
 {
     constexpr uint64_t kFrameCount        = 8;
     constexpr int      kTimeoutIterations = 500;
-    if (std::getenv("CROWDB_RDMA_E2E") == nullptr)
+    if (std::getenv("CROWDB_RDMA_E2E") == nullptr) {
         GTEST_SKIP() << "set CROWDB_RDMA_E2E=1 to run against a live HCA";
+    }
     install_rdma_test_crash_handler();
     const char *address         = std::getenv("CROWDB_RDMA_E2E_LISTEN_ADDR");
     const char *connect_address = std::getenv("CROWDB_RDMA_E2E_CONNECT_ADDR");
-    const int   port =
-        std::getenv("CROWDB_RDMA_E2E_PORT") == nullptr ? 19100 : std::atoi(std::getenv("CROWDB_RDMA_E2E_PORT"));
+    const char *port_text       = std::getenv("CROWDB_RDMA_E2E_PORT");
+    const int   port            = port_text == nullptr ? 19100 : static_cast<int>(std::strtol(port_text, nullptr, 10));
     ASSERT_NE(address, nullptr);
-    if (connect_address == nullptr)
+    if (connect_address == nullptr) {
         connect_address = address;
+    }
 
     const char *role = std::getenv("CROWDB_RDMA_E2E_ROLE");
     if (role != nullptr && std::strcmp(role, "server") == 0) {
@@ -177,8 +179,9 @@ TEST(RdmaHardwareTest, CompleteCmQpSendReceiveFlow)
         for (int i = 0; i < kTimeoutIterations && accepted == nullptr; ++i) {
             accepted = server.accept();
             (void)server.drain_cq(32);
-            if (accepted == nullptr)
+            if (accepted == nullptr) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
         }
         ASSERT_NE(accepted, nullptr);
         accepted->set_on_frame([](Frame *frame, Connection *) { delete frame; });
@@ -186,7 +189,7 @@ TEST(RdmaHardwareTest, CompleteCmQpSendReceiveFlow)
             (void)server.drain_cq(32);
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
-        std::fprintf(stderr, "R239 server stats: receives=%llu posted=%llu cq_errors=%llu\n",
+        std::fprintf(stderr, "RDMA server stats: receives=%llu posted=%llu cq_errors=%llu\n",
                      static_cast<unsigned long long>(server.stats().receives.load()),
                      static_cast<unsigned long long>(server.stats().posted_receives.load()),
                      static_cast<unsigned long long>(server.stats().cq_errors.load()));
@@ -241,8 +244,9 @@ TEST(RdmaHardwareTest, CompleteCmQpSendReceiveFlow)
     std::thread                              accept_thread([&] {
         for (int i = 0; i < 200 && accepted == nullptr; ++i) {
             accepted = server.accept();
-            if (accepted == nullptr)
+            if (accepted == nullptr) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
         }
     });
     auto                                     outgoing = client.connect(connect_address, port);

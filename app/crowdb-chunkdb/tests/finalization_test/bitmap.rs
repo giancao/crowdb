@@ -346,3 +346,34 @@ async fn finalizer_keeps_the_retired_unit_of_a_partial_checkpoint_clear() {
     assert_eq!(sealed.acknowledged_cursor, u64::from(2 * UNIT));
     assert_eq!(first_bitmap_byte(&sealed), 0b10);
 }
+
+/// When a broken frame forced a second comparison, a different padding byte on
+/// another strip must not mark that healthy physical segment for replacement.
+#[tokio::test]
+async fn only_encoded_differences_mark_a_segment_damaged() {
+    let mut test = TestFinalization::start_with_strips(ChunkType::S3Shared, 2).await;
+    let chunk_id = test.chunk.id.unwrap();
+    let strip_bytes = test.chunk.strips[0].capacity as usize * 1024;
+    let first = padded_shared_objects(chunk_id, &vec![(1000, 0x51); strip_bytes / UNIT as usize]);
+    let second = padded_shared_objects(chunk_id, &[(1000, 0x63)]);
+    for replica in 0..3 {
+        let mut a = first.clone();
+        if replica == 1 {
+            a[0] ^= 0x6f;
+        }
+        let mut b = second.clone();
+        b[UNIT as usize - 8..].fill(0x50 + u8::try_from(replica).unwrap());
+        test.write_strip(0, replica, a).await;
+        test.write_strip(1, replica, b).await;
+    }
+    test.checkpoint(strip_bytes as u64 + u64::from(UNIT)).await;
+    let outcome = test.run().await;
+    assert!(matches!(outcome, TaskOutcome::Complete), "{outcome:?}");
+    let sealed = test.current().await;
+    let Some(crowdb_protocol::chunkdb::rpc::Strip::MirrorStrip(mirror)) = &sealed.strips[0].strip else {
+        panic!("expected mirror");
+    };
+    assert_eq!(sealed.strips[0].unavailable_segments, [mirror.segments[1]]);
+    assert!(sealed.strips[1].unavailable_segments.is_empty());
+    assert_eq!(sealed.acknowledged_cursor, strip_bytes as u64 + u64::from(UNIT));
+}

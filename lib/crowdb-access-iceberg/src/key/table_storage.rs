@@ -117,6 +117,32 @@ impl TableStorageKey {
                 if number == 0 || number.to_string() != generation || child.is_empty() {
                     return Err(ValidationError::Key);
                 }
+                let mut fields = child.split('/');
+                let digest = fields.next().ok_or(ValidationError::Key)?;
+                // A generation may also contain named, bounded derived children.
+                if digest.len() != 64
+                    || !digest
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                {
+                    return Ok(());
+                }
+                let mut number = || {
+                    let text = fields.next().ok_or(ValidationError::Key)?;
+                    let value = text.parse::<u16>().map_err(|_| ValidationError::Key)?;
+                    (value.to_string() == text)
+                        .then_some(value)
+                        .ok_or(ValidationError::Key)
+                };
+                let (version, child, page) = (number()?, number()?, number()?);
+                if fields.next().is_some()
+                    || version == 0
+                    || child > 64
+                    || page >= 64
+                    || (child == 0 && page != 0 && !(version == 2 && page == 1))
+                {
+                    return Err(ValidationError::Key);
+                }
                 Ok(())
             }
             TableStorageScope::Multipart | TableStorageScope::Gc => {

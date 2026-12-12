@@ -25,7 +25,7 @@ impl TestFile {
                 activation_epoch: 1,
             },
             table: TableLocation {
-                storage_namespace: None,
+                storage_namespace: crowdb_access_iceberg::key::NamespaceId::from_bytes(&[3; 16]).unwrap(),
                 catalog,
                 table: TableId::random(),
             },

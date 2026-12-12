@@ -13,7 +13,7 @@
 
 namespace crowdb::tree
 {
-// One page's raw frame bytes, tagged with its logical PID (plan-tree #16
+// One page's raw frame bytes, tagged with its logical PID (the
 // native snapshot format). Unlike the portable format's `leaf_entry`
 // (decoded key/cell tuples), this is the frame verbatim -- no
 // encode/decode, no cell-by-cell rebuild on import, so a leaf/inner/

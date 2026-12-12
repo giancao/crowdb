@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crowdb_paxos_kv_client::membership_ops::executor::{self, LeaderProbe};
-use crowdb_paxos_kv_client::membership_ops::{MembershipContext, NodeDirectory};
+use crowdb_paxos_kv_client::membership_ops::{MembershipContext, MembershipTiming, NodeDirectory};
 use crowdb_paxos_kv_client::{ClientConfig, PaxosKvClient};
 
 use crate::store_registry::PaxosKvStoreRegistry;
@@ -35,15 +35,6 @@ impl Drop for MembershipOperationsHandle {
     }
 }
 
-/// How often the leader of Group 0 looks for operations to carry out: the
-/// longest an operation waits for its executor. Each look reads the
-/// operation records of Group 0 once, on the leader itself.
-const LOOK_EVERY: Duration = Duration::from_millis(250);
-
-/// How often the replicas that membership operations left behind are
-/// looked for.
-const CLEANUP_EVERY: Duration = Duration::from_secs(30);
-
 /// Whether the local replica of Group 0 leads it.
 #[must_use]
 pub fn leads_group_zero(registry: &PaxosKvStoreRegistry) -> bool {
@@ -66,14 +57,21 @@ pub fn spawn(
         seeds.insert(0, mgmt_endpoint);
     }
     let client = Arc::new(PaxosKvClient::new(ClientConfig::new(seeds)));
-    let ctx = MembershipContext::new(client, NodeDirectory::Registered);
+    let settings = &registry.config.server;
+    let ctx = MembershipContext::new(client, NodeDirectory::Registered).with_timing(MembershipTiming {
+        watch: Duration::from_millis(settings.membership_watch_interval_ms),
+        report: Duration::from_millis(settings.membership_report_interval_ms),
+        step_down_election: Duration::from_millis(settings.membership_step_down_election_ms),
+    });
+    let scan_interval = Duration::from_millis(registry.config.server.membership_scan_interval_ms);
+    let cleanup_interval = Duration::from_millis(registry.config.server.membership_cleanup_interval_ms);
     let leads: LeaderProbe = Arc::new(move || leads_group_zero(&registry));
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(executor::run(
         ctx,
         leads,
-        LOOK_EVERY,
-        Some(CLEANUP_EVERY),
+        scan_interval,
+        Some(cleanup_interval),
         stop_rx,
     ));
     MembershipOperationsHandle {

@@ -43,17 +43,31 @@ fn runtime_usage_requires_complete_represented_geometry_not_zero_or_partial_load
 }
 
 #[test]
-fn legacy_heartbeat_without_coverage_does_not_claim_known_usage() {
+fn disk_group_usage_reports_require_explicit_coverage_and_measurements() {
     use crowdb_protocol::common::DiskGroupUsageSummary;
-    let legacy = serde_json::json!({"disk_group_id":1,"capacity_bytes":0,"used_bytes":0,"free_bytes":0,
-        "disk_count":1,"allocatable_disk_count":0});
-    let mut summary: DiskGroupUsageSummary = serde_json::from_value(legacy).unwrap();
-    assert!(!summary.usage_known);
-    summary.usage_known = true;
+    let summary = DiskGroupUsageSummary {
+        disk_group_id: 1,
+        ..DiskGroupUsageSummary::default()
+    };
+    let current = serde_json::to_value(&summary).unwrap();
     assert_eq!(
-        serde_json::from_value::<DiskGroupUsageSummary>(serde_json::to_value(&summary).unwrap()).unwrap(),
+        serde_json::from_value::<DiskGroupUsageSummary>(current.clone()).unwrap(),
         summary
     );
+    for field in [
+        "usage_known",
+        "allocatable_capacity_bytes",
+        "allocatable_used_bytes",
+        "allocatable_free_bytes",
+        "sampled_at_ms",
+    ] {
+        let mut truncated = current.clone();
+        truncated.as_object_mut().unwrap().remove(field).unwrap();
+        assert!(
+            serde_json::from_value::<DiskGroupUsageSummary>(truncated).is_err(),
+            "{field}"
+        );
+    }
 }
 
 // ── HwStatus ────────────────────────────────────────────────────
@@ -318,13 +332,17 @@ fn unsupported_zone_record_is_rejected() {
 }
 
 #[test]
-fn legacy_owner_defaults_to_no_process_epoch_without_changing_its_encoding() {
-    let legacy = br#"{"instance_id":7,"lease_expiry_ms":99}"#;
-    let mut owner: crowdb_protocol::common::OwnerMapValue = serde_json::from_slice(legacy).unwrap();
-    assert_eq!(owner.process_epoch, 0);
-    assert_eq!(serde_json::to_vec(&owner).unwrap(), legacy);
-    owner.process_epoch = 42;
-    let restored: crowdb_protocol::common::OwnerMapValue =
-        serde_json::from_slice(&serde_json::to_vec(&owner).unwrap()).unwrap();
-    assert_eq!(restored.process_epoch, 42);
+fn owner_records_require_an_explicit_process_epoch() {
+    use crowdb_protocol::common::OwnerMapValue;
+    assert!(serde_json::from_slice::<OwnerMapValue>(br#"{"instance_id":7,"lease_expiry_ms":99}"#).is_err());
+    for process_epoch in [0, 42] {
+        let owner = OwnerMapValue {
+            instance_id: 7,
+            lease_expiry_ms: 99,
+            process_epoch,
+        };
+        let encoded = serde_json::to_value(&owner).unwrap();
+        assert_eq!(encoded["process_epoch"], process_epoch);
+        assert_eq!(serde_json::from_value::<OwnerMapValue>(encoded).unwrap(), owner);
+    }
 }

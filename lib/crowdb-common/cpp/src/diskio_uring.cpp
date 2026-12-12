@@ -259,10 +259,26 @@ size_t DiskIOUring::register_fd(int fd)
         CRB_LOG_ERROR("DiskIOUring::register_fd: fd {} out of range [0, {})", fd, fd_table_size_);
         return 0;
     }
-    // Auto-assign: pick pipeline with lowest in-flight count.
-    // TODO: track per-pipeline in-flight total for proper load balancing.
-    // For now, assign to pipeline 0 (single-pipeline common case).
-    size_t best = 0;
+    // Auto-assign: pick the valid pipeline with the lowest in-flight count,
+    // breaking ties by fewest registered fds so idle descriptors spread evenly.
+    size_t   best            = 0;
+    bool     found           = false;
+    uint64_t best_in_flight  = 0;
+    uint32_t best_registered = 0;
+    for (size_t i = 0; i < pipelines_.size(); ++i) {
+        const auto &p = *pipelines_[i];
+        if (!p.valid) {
+            continue;
+        }
+        const uint64_t inflight   = p.in_flight.load(std::memory_order_relaxed);
+        const uint32_t registered = p.registered_fds.load(std::memory_order_relaxed);
+        if (!found || inflight < best_in_flight || (inflight == best_in_flight && registered < best_registered)) {
+            best            = i;
+            best_in_flight  = inflight;
+            best_registered = registered;
+            found           = true;
+        }
+    }
     return register_fd(fd, best);
 }
 
@@ -276,9 +292,18 @@ size_t DiskIOUring::register_fd(int fd, size_t pipeline_index)
         CRB_LOG_ERROR("DiskIOUring::register_fd: pipeline {} out of range", pipeline_index);
         return 0;
     }
-    auto &entry      = fd_table_[fd];
+    auto &entry = fd_table_[fd];
+    if (entry.registered) {
+        if (entry.pipeline == static_cast<uint32_t>(pipeline_index)) {
+            return pipeline_index;
+        }
+        if (entry.pipeline < pipelines_.size()) {
+            pipelines_[entry.pipeline]->registered_fds.fetch_sub(1, std::memory_order_relaxed);
+        }
+    }
     entry.pipeline   = static_cast<uint32_t>(pipeline_index);
     entry.registered = true;
+    pipelines_[pipeline_index]->registered_fds.fetch_add(1, std::memory_order_relaxed);
     return pipeline_index;
 }
 
@@ -295,8 +320,13 @@ void DiskIOUring::unregister_fd(int fd)
         }
         std::this_thread::yield();
     }
-    auto &entry      = fd_table_[fd];
-    entry.registered = false;
+    auto &entry = fd_table_[fd];
+    if (entry.registered) {
+        if (entry.pipeline < pipelines_.size()) {
+            pipelines_[entry.pipeline]->registered_fds.fetch_sub(1, std::memory_order_relaxed);
+        }
+        entry.registered = false;
+    }
 }
 
 int DiskIOUring::cancel_fd(int fd)
@@ -330,6 +360,14 @@ uint32_t DiskIOUring::in_flight_count(int fd) const
         return 0;
     }
     return fd_in_flight_[fd].load(std::memory_order_acquire);
+}
+
+uint64_t DiskIOUring::pipeline_in_flight_count(size_t pipeline_index) const
+{
+    if (pipeline_index >= pipelines_.size()) {
+        return 0;
+    }
+    return pipelines_[pipeline_index]->in_flight.load(std::memory_order_relaxed);
 }
 
 void DiskIOUring::submit_read(int fd, void *buf, size_t len, off_t offset, std::function<void(int)> on_complete)
@@ -502,7 +540,7 @@ void DiskIOUring::submit_lockfree(Pipeline &p, int fd, std::function<void(int)> 
 void DiskIOUring::submit_entry(Pipeline &p, int fd, CallbackEntry *entry, const void *context,
                                void (*prepare)(const void *, struct io_uring_sqe *))
 {
-    track_submission(fd);
+    track_submission(p, fd);
     for (;;) {
         unsigned   tail = p.sq_tail.load(std::memory_order_acquire);
         unsigned   head = io_uring_load_sq_head(&p.ring);
@@ -533,11 +571,12 @@ void DiskIOUring::submit_entry(Pipeline &p, int fd, CallbackEntry *entry, const 
     }
 }
 
-void DiskIOUring::track_submission(int fd)
+void DiskIOUring::track_submission(Pipeline &pipeline, int fd)
 {
     if (fd >= 0 && fd < fd_table_size_) {
         fd_in_flight_[fd].fetch_add(1, std::memory_order_acq_rel);
     }
+    pipeline.in_flight.fetch_add(1, std::memory_order_relaxed);
     total_in_flight_.fetch_add(1, std::memory_order_relaxed);
     uring_in_flight.fetch_add(1, std::memory_order_relaxed);
 }
@@ -766,6 +805,7 @@ bool DiskIOUring::drain_cqes(Pipeline &p)
             if (entry->fd >= 0 && entry->fd < fd_table_size_) {
                 fd_in_flight_[entry->fd].fetch_sub(1, std::memory_order_acq_rel);
             }
+            p.in_flight.fetch_sub(1, std::memory_order_relaxed);
             total_in_flight_.fetch_sub(1, std::memory_order_relaxed);
             uring_in_flight.fetch_sub(1, std::memory_order_relaxed);
             const bool owned = entry->owned.callback != nullptr;

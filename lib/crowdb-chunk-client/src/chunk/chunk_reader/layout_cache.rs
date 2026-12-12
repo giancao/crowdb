@@ -38,7 +38,11 @@ impl FrameLayoutCache {
                     && layout.usable()
                     && if synchronized {
                         layout.chunk.strips.last().is_some_and(|strip| {
-                            u64::from(strip.chunk_offset + strip.capacity) * 1024 >= required_end
+                            crowdb_protocol::chunk_bitmap::strip_logical_bytes(
+                                strip,
+                                layout.chunk.bitmap_unit_bytes,
+                            )
+                            .is_some_and(|(_, end)| end >= required_end)
                         })
                     } else {
                         layout.chunk.acknowledged_cursor >= required_end

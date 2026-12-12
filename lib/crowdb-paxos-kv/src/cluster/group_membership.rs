@@ -247,10 +247,13 @@ impl PxGroup {
     }
 
     pub fn inherit_local_state_from(&mut self, prior: &Self) {
+        // The lowest term of the epoch: a replica at it has won no election
+        // and given no vote in the epoch.
+        let unelected = crate::paxos::membership_epoch_floor(self.membership_epoch());
         let elect_bootstrap = prior.quorum() == 1
             && self.quorum() > 1
             && self.local_replica.role() == crate::cluster::local_replica::PxLocalReplicaRole::Follower
-            && self.local_replica.current_term_snapshot() == 0;
+            && self.local_replica.current_term_snapshot() == unelected;
         // Inherited learners must also share admission state with requests
         // still finishing against the prior topology snapshot.
         self.owner_admission = Arc::clone(&prior.owner_admission);
@@ -273,8 +276,8 @@ impl PxGroup {
         self.flush_notify = Arc::clone(&prior.flush_notify);
         // Preserve the caller's bootstrap demotion after the last state handoff.
         // An elected tenure acquired meanwhile must always be inherited.
-        if elect_bootstrap && self.local_replica.current_term_snapshot() == 0 {
-            self.local_replica.become_follower(0);
+        if elect_bootstrap && self.local_replica.current_term_snapshot() == unelected {
+            self.local_replica.become_follower(unelected);
         }
         self.next_slot.store(
             self.next_slot
@@ -761,7 +764,7 @@ impl PxGroup {
     /// Returns an error string on any transport, decode, or engine-import
     /// failure.
     pub async fn join_via_snapshot(&self, peer_endpoint: &str) -> Result<u64, String> {
-        self.join_via_snapshot_with_config(peer_endpoint, 1024 * 1024, 3)
+        self.join_via_snapshot_with_config(peer_endpoint, 1024 * 1024, 3, None)
             .await
     }
 
@@ -779,12 +782,13 @@ impl PxGroup {
         &self,
         peer_endpoint: &str,
         slot: SlotIndex,
+        cluster_id: Option<&str>,
     ) -> Result<Option<HeldHistory>, String> {
         use crate::paxos::resolve::PxResolveAnswer;
         use crate::rpc::px_rpc_transport::ReplicaDestination;
         use crate::rpc::PxRpcTransport;
 
-        let transport = PxRpcTransport::for_recovery();
+        let transport = PxRpcTransport::for_recovery(cluster_id);
         let next = slot.saturating_add(1);
         let mut epoch = self.membership_epoch();
         // The member answers for its own epoch only; it names it once.
@@ -826,6 +830,7 @@ impl PxGroup {
         peer_endpoint: &str,
         chunk_bytes: usize,
         restart_attempts: usize,
+        cluster_id: Option<&str>,
     ) -> Result<u64, String> {
         use crate::kv::SnapshotFormat;
         use crate::rpc::px_rpc_transport::SnapshotTransferError;
@@ -835,7 +840,7 @@ impl PxGroup {
             return Err("snapshot join: invalid transfer configuration".to_string());
         }
         let import_started = std::time::Instant::now();
-        let transport = PxRpcTransport::for_recovery();
+        let transport = PxRpcTransport::for_recovery(cluster_id);
         'restart: for attempt in 0..restart_attempts {
             let begin = transport
                 .snapshot_begin(peer_endpoint, self.group_id, chunk_bytes as u32)

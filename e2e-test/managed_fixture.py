@@ -12,11 +12,16 @@ from fixture import Cluster, LABEL, request, wait
 SOURCE = Path(__file__).resolve().parents[1] / "container/oci-image"
 
 
+def test_monitor_profile():
+    # Member recovery also runs when this fixture restarts an installed node.
+    return "member_endpoint_refresh_ms = 1000\n" + (SOURCE / "node-profile.toml").read_text()
+
+
 def selected_profile(services):
     known = {"kv", "diskdb", "diskio", "chunkdb", "chunk-kv", "access", "web"}
     if len(set(services)) != len(services) or not set(services) <= known:
         raise ValueError("unknown or duplicate release service selection")
-    return (SOURCE / "node-profile.toml").read_text()
+    return test_monitor_profile()
 
 
 class ManagedCluster(Cluster):

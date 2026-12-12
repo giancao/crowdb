@@ -229,9 +229,7 @@ pub enum DomainFailurePolicy {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChunkKvRangeBalancePolicy {
-    #[serde(default = "balance::default_byte_weight_percent")]
     pub byte_weight_percent: u32,
-    #[serde(default = "balance::default_tolerance_percent")]
     pub imbalance_tolerance_percent: u32,
     pub target_partitions_per_owner: u32,
     pub target_partition_bytes: u64,
@@ -430,7 +428,6 @@ pub struct TransferTransition {
     /// Target-owned stream plus the pinned source base/tail overlay.
     pub target_artifact: PartitionArtifact,
     pub readiness_limits: TransferReadinessLimits,
-    #[serde(default)]
     pub planned_at_ms: u64,
     pub old_grant_expires_at_ms: u64,
     pub phase: TransferPhase,

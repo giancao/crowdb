@@ -37,7 +37,7 @@ impl TestMirroredFrames {
             acknowledged_cursor: 0,
             strips: (0..strips)
                 .map(|index| ChunkStrip {
-                    strip_sequence: u32::try_from(index).unwrap(),
+                    strip_sequence: u16::try_from(index).unwrap(),
                     chunk_offset: u32::try_from(index).unwrap() * 8,
                     capacity: 8,
                     unit_kb: 4,

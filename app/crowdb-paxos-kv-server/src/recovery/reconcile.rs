@@ -218,7 +218,7 @@ fn execute_reconcile(plan: &[ReconcileAction], registry: &PaxosKvStoreRegistry) 
 }
 
 /// Prefix-scan group 0 for complete membership records. If no authoritative
-/// records exist yet, retain the old projection scan for pre-R229 groups.
+/// records exist yet, retain the old projection scan for earlier groups.
 async fn scan_authoritative_records(
     store0: &crowdb_paxos_kv::cluster::px_kv_store::PxKvStore,
 ) -> Option<Vec<ReplicaRecord>> {

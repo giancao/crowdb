@@ -13,7 +13,6 @@ import {
   recalcDiskdbUsage,
   compactDiskdbZones,
   rebuildDiskdbZoneBitmap,
-  setDiskStatus,
 } from '../../api';
 import { useToast } from '../../contexts/ToastContext';
 import { useActivity } from '../../contexts/ActivityContext';
@@ -141,10 +140,6 @@ export function DiskView({
     runAction(`rebuild-${diskId}`, 'Rebuild Bitmap', diskId, () => rebuildDiskdbZoneBitmap(diskId));
   }, [runAction, diskId]);
 
-  const handleSetStatus = useCallback((status: string) => {
-    runAction(`setstatus-${diskId}-${status}`, `Set Disk ${status}`, diskId, () => setDiskStatus(diskId, status));
-  }, [runAction, diskId]);
-
   if (!disk) {
     return <div className="tw-text-sm tw-text-muted">Disk {diskId.slice(0, 12)}… not found in DG-{dgId}.</div>;
   }
@@ -196,21 +191,7 @@ export function DiskView({
             >
               {actionLoading?.startsWith(`rebuild-${diskId}`) ? '…' : 'Rebuild'}
             </button>
-            {onManageDisk ? <button onClick={onManageDisk} className="tw-px-2 tw-py-1 tw-text-xs tw-border tw-border-border tw-rounded">Manage disk</button> : <><button
-              onClick={() => handleSetStatus('Down')}
-              disabled={actionLoading?.startsWith(`setstatus-${diskId}`)}
-              className="tw-px-2 tw-py-1 tw-text-xs tw-bg-panel tw-border tw-border-border tw-rounded hover:tw-bg-bg disabled:tw-opacity-50"
-            >
-              Down
-            </button>
-            <button
-              onClick={() => handleSetStatus('Up')}
-              disabled={actionLoading?.startsWith(`setstatus-${diskId}`)}
-              className="tw-px-2 tw-py-1 tw-text-xs tw-bg-panel tw-border tw-border-border tw-rounded hover:tw-bg-bg disabled:tw-opacity-50"
-            >
-              Up
-            </button>
-            </>}
+            {onManageDisk && <button onClick={onManageDisk} className="tw-px-2 tw-py-1 tw-text-xs tw-border tw-border-border tw-rounded">Manage disk</button>}
           </div>
         )}
       </div>

@@ -52,9 +52,20 @@ impl PxLocalReplica {
     /// The term of a replica that starts in membership epoch `epoch` is at
     /// least the epoch's lowest term. The floor is not journaled: it follows
     /// from the persisted epoch.
+    ///
+    /// A replica that has been in no term has no tenure to end: it takes the
+    /// floor in the role it was created with. Any other replica below the
+    /// floor becomes a follower.
     pub fn restore_membership_epoch(&self, epoch: u64) {
         let floor = membership_epoch_floor(epoch);
-        if floor > self.current_term() {
+        let created = self.with_election_state(|state| {
+            let created = state.current_term == 0 && state.voted_for.is_none();
+            if created {
+                state.current_term = floor;
+            }
+            created
+        });
+        if !created && floor > self.current_term() {
             self.become_follower(floor);
         }
     }
@@ -309,14 +320,14 @@ impl PxLocalReplica {
         }
         if success {
             self.publish_term(term);
-            // R63: reset the election deadline first (liveness). The follower
+            // Reset the election deadline first (liveness). The follower
             // has confirmed the leader is alive (term check passed) and must
             // not time out regardless of how long the background apply takes.
             self.deadline_reset_signal.notify_one();
             // Timestamp the heartbeat so the metrics snapshot can
             // report `last_heartbeat_age_ms`.
             self.note_heartbeat_received();
-            // R63: store the leader's commit point and wake the background
+            // Store the leader's commit point and wake the background
             // apply loop. The heartbeat reply returns immediately with the
             // current `contiguous_applied` (which may lag behind
             // `known_commit_slot`). The leader's catch-up replay handles

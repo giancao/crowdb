@@ -63,7 +63,7 @@ class TestDisk : public crowdb::diskio::Disk
           fd_(::open(path.c_str(), O_RDWR)),
           engine_(engine)
     {
-        zones_.push_back({0, 0, 1 << 24});
+        zones_.push_back({.zone_index = 0, .base_offset = 0, .capacity = 1 << 24});
     }
 
     ~TestDisk() override
@@ -131,7 +131,7 @@ TEST(UringEngine, WriteReadRoundTrip)
     ASSERT_EQ(::truncate(path.c_str(), 1 << 16), 0);
 
     crowdb::diskio::UringEngine engine(256);
-    TestDisk                    disk({1, 1}, path, &engine);
+    TestDisk                    disk({.high = 1, .low = 1}, path, &engine);
     engine.uring().register_fd(disk.fd());
 
     std::vector<uint8_t> in(4096);
@@ -166,7 +166,7 @@ TEST(UringEngine, FsyncAfterWrite)
     ASSERT_EQ(::truncate(path.c_str(), 4096), 0);
 
     crowdb::diskio::UringEngine engine(64);
-    TestDisk                    disk({2, 2}, path, &engine);
+    TestDisk                    disk({.high = 2, .low = 2}, path, &engine);
     engine.uring().register_fd(disk.fd());
 
     std::vector<uint8_t> in(4096, 0xAB);
@@ -193,7 +193,7 @@ TEST(UringEngine, MultipleConcurrentWritesAllComplete)
     ASSERT_EQ(::truncate(path.c_str(), 100 * 4096), 0);
 
     crowdb::diskio::UringEngine engine(256);
-    TestDisk                    disk({3, 3}, path, &engine);
+    TestDisk                    disk({.high = 3, .low = 3}, path, &engine);
     engine.uring().register_fd(disk.fd());
 
     constexpr int        kOps = 50;
@@ -224,21 +224,21 @@ TEST(UringEngine, InFlightCountViaUringEngine)
     ASSERT_EQ(::truncate(path.c_str(), 1 << 16), 0);
 
     crowdb::diskio::UringEngine engine(256);
-    TestDisk                    disk({4, 4}, path, &engine);
+    TestDisk                    disk({.high = 4, .low = 4}, path, &engine);
     engine.uring().register_fd(disk.fd());
 
-    EXPECT_EQ(engine.uring().in_flight_count(disk.fd()), 0u);
-    EXPECT_EQ(engine.uring().total_in_flight_count(), 0u);
+    EXPECT_EQ(engine.uring().in_flight_count(disk.fd()), 0U);
+    EXPECT_EQ(engine.uring().total_in_flight_count(), 0U);
 
     std::vector<uint8_t> in(4096, 0xCD);
     std::atomic<bool>    done{false};
     engine.submit_write(&disk, 0, in.data(), in.size(), [&](int) {
-        EXPECT_EQ(engine.uring().total_in_flight_count(), 0u);
+        EXPECT_EQ(engine.uring().total_in_flight_count(), 0U);
         done.store(true, std::memory_order_release);
     });
     ASSERT_TRUE(wait_for([&] { return done.load(std::memory_order_acquire); }));
-    EXPECT_EQ(engine.uring().in_flight_count(disk.fd()), 0u);
-    EXPECT_EQ(engine.uring().total_in_flight_count(), 0u);
+    EXPECT_EQ(engine.uring().in_flight_count(disk.fd()), 0U);
+    EXPECT_EQ(engine.uring().total_in_flight_count(), 0U);
 
     std::remove(path.c_str());
 }
@@ -249,7 +249,7 @@ TEST(UringEngine, CancelFdViaUringEngine)
     ASSERT_EQ(::truncate(path.c_str(), 1 << 16), 0);
 
     crowdb::diskio::UringEngine engine(64);
-    TestDisk                    disk({5, 5}, path, &engine);
+    TestDisk                    disk({.high = 5, .low = 5}, path, &engine);
     engine.uring().register_fd(disk.fd());
 
     // Submit a write, then cancel via cancel_fd.
@@ -268,7 +268,7 @@ TEST(UringEngine, CancelFdViaUringEngine)
     // Wait for the callback to fire (either success or -ECANCELED).
     ASSERT_TRUE(wait_for([&] { return callback_fired.load(std::memory_order_acquire); }));
     // After callback, in_flight should be 0.
-    EXPECT_EQ(engine.uring().in_flight_count(disk.fd()), 0u);
+    EXPECT_EQ(engine.uring().in_flight_count(disk.fd()), 0U);
 
     std::remove(path.c_str());
 }
@@ -277,9 +277,10 @@ TEST(UringEngine, NullDiskUsesDiscardFd)
 {
     auto                              engine = std::make_shared<crowdb::diskio::UringEngine>(64);
     std::vector<crowdb::diskio::Zone> zones{
-        {0, 0, 1 << 24}
+        {.zone_index = 0, .base_offset = 0, .capacity = 1 << 24}
     };
-    auto disk = std::make_shared<crowdb::diskio::NullDisk>(crowdb::diskio::DiskId{6, 6}, engine, std::move(zones));
+    auto disk = std::make_shared<crowdb::diskio::NullDisk>(crowdb::diskio::DiskId{.high = 6, .low = 6}, engine,
+                                                           std::move(zones));
     engine->uring().register_fd(disk->fd());
 
     std::vector<uint8_t> data(4096, 0xAB);

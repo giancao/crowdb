@@ -187,7 +187,7 @@ impl PxGroup {
                     }
                     if hb.success {
                         acks += usize::from(voting);
-                        // R65: catch-up is now follower-driven (FetchGap).
+                        // catch-up is now follower-driven (FetchGap).
                         // The heartbeat round is pure liveness + lease: send
                         // heartbeats, collect replies, check higher term,
                         // renew lease, note peer applied. No catch-up.

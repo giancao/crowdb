@@ -7,6 +7,9 @@
 //! holds of the group is deleted when it answers again. The same removal
 //! is the way out of a change that is recorded and waits for a node.
 
+#[path = "unreachable_member/wal_retention.rs"]
+mod wal_retention;
+
 #[path = "common/default_metadata.rs"]
 mod default_metadata;
 #[path = "common/default_preparation.rs"]
@@ -276,10 +279,14 @@ async fn a_removal_without_the_node_needs_a_majority_that_answers() {
     add_on(ctx, 9).await;
     let three = record(ctx).await;
     consoles[1].silent.store(true, Ordering::SeqCst);
+    consoles[2].silent.store(true, Ordering::SeqCst);
     let refused = carry_out(ctx, without_node(3)).await;
     assert_eq!(refused.state, GroupOperationState::Failed, "{refused:?}");
+    assert!(consoles[1].asked.load(Ordering::SeqCst) > 0);
+    assert_eq!(consoles[2].asked.load(Ordering::SeqCst), 0);
     assert_eq!(record(ctx).await, three);
     consoles[1].silent.store(false, Ordering::SeqCst);
+    consoles[2].silent.store(false, Ordering::SeqCst);
 
     // A replica Group 0 does not name is refused before anything is recorded.
     let unknown = submission::submit(&ctx.membership_ops(), 0, 1, without_node(8)).await;
@@ -404,10 +411,17 @@ async fn waiting_for_a_node(ctx: &OpContext) -> tokio::task::JoinHandle<()> {
         async move { executor::execute(&context, &always(), 0, 1).await }
     });
     let deadline = Instant::now() + Duration::from_secs(30);
-    while !operation(ctx).await.waiting.contains("no answer") {
+    loop {
+        let current = operation(ctx).await;
+        if current.waiting.contains("no answer") {
+            break;
+        }
         assert!(
-            Instant::now() < deadline,
-            "the operation does not wait for a node"
+            matches!(
+                current.state,
+                GroupOperationState::Submitted | GroupOperationState::Running
+            ) && Instant::now() < deadline,
+            "the operation does not wait for a node: {current:?}"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -736,6 +750,8 @@ async fn two_removals_preserve_a_value_chosen_by_the_original_five() {
         .into(),
     };
     let old = accepted(term, group.local_replica().id, b"X");
+    // This leader may be one of the replicas whose Tree must close during removal.
+    drop(group);
     let chosen = accepted(term + 1, 3, b"Y");
     for (index, store) in stores.iter().enumerate() {
         let group = store.get_group(1).unwrap();

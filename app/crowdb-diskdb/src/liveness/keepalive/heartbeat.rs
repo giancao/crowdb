@@ -15,7 +15,7 @@ impl KeepAlive {
             }
         }
         // Compute per-disk-group usage summaries from the in-memory
-        // bitmap (R74 §8 keepalive piggyback). Recomputed each tick
+        // bitmap (keepalive piggyback). Recomputed each tick
         // (not cached); derived, not a source of truth.
         let owned_dg_ids: Vec<u64> = self.container.disk_group_ids();
         let group_usages: Vec<DiskGroupUsageSummary> = self

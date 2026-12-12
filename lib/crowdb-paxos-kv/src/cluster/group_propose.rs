@@ -25,7 +25,7 @@ impl PxGroup {
     /// Propose an encoded KV batch through Paxos. Returns the slot if chosen,
     /// or an error string.
     ///
-    /// When R45 coalescing is enabled (`coalesce_max_keys > 0` and the
+    /// When coalescing is enabled (`coalesce_max_keys > 0` and the
     /// self-weak is set), the first op starts a Paxos round immediately
     /// and concurrent ops arriving during the round join the next batch
     /// (one slot, one quorum round per batch); each coalesced caller
@@ -109,7 +109,7 @@ impl PxGroup {
 
         let identity = request_identity(client_id, seq);
 
-        // R45: event-driven coalescing. When `coalesce_max_keys > 0` and
+        // event-driven coalescing. When `coalesce_max_keys > 0` and
         // self-weak is set, the first op starts a round immediately (no
         // timer) and ops arriving during the round join the next batch.
         let coalesce_on = required_term.is_none()
@@ -329,7 +329,7 @@ impl PxGroup {
                 let entry_identities = if own_payload { request_identities } else { &[] };
                 match self.run_accept_phase(replica, &entry, quorum).await {
                     AcceptAttempt::Chosen => {
-                        // R17: when async_engine_apply is enabled, spawn
+                        // When async_engine_apply is enabled, spawn
                         // the engine apply as a background task and return
                         // Chosen immediately. The fan_out_chosen_notice
                         // fires immediately too (non-blocking mpsc enqueue).

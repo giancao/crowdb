@@ -73,7 +73,7 @@ struct Config
     // of frame_bytes / 4 at engine construction.
     size_t max_inline_value = 0;
 
-    // ── Key size limit (plan-tree #15) ──
+    // ── Key size limit ──
     // A key larger than this is rejected at apply() with kInvalidArgument (an
     // oversized key is assumed to be a caller bug: keys are copied into every
     // delta and inner separator, so a huge key would blow up the tree). 0 =
@@ -169,7 +169,7 @@ struct Config
 
     PageRelocationOptions page_relocation{};
 
-    // ── Block compaction (R129) ──
+    // ── Block compaction ──
     // Cadence-driven merge GC reclaims sparse array-of-blocks source blocks
     // by relocating their live extents during a snapshot. Defaults: disabled
     // cadence (interval 0), 70% free-ratio threshold, one block of relocation

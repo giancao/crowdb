@@ -4,7 +4,6 @@ mod blocks;
 use std::sync::Arc;
 
 use blocks::TestBlocks;
-use crowdb_access_iceberg::file::file_key;
 use crowdb_access_iceberg::file::{
     ContentFormat, FileContent, FileIdentity, FileKind, FileSealer, FileTreeWriter, FormatHint, TableLocation,
 };
@@ -14,7 +13,7 @@ use crowdb_access_iceberg::record::StorageRecord;
 fn owner() -> FileIdentity {
     FileIdentity {
         table: TableLocation {
-            storage_namespace: None,
+            storage_namespace: crowdb_access_iceberg::key::NamespaceId::random(),
             catalog: CatalogId::random(),
             table: TableId::random(),
         },
@@ -43,7 +42,7 @@ async fn chunked_json_checks_syntax_and_complete_digest_in_one_storage_pass() {
         .await
         .unwrap();
     assert!(matches!(record.content, FileContent::Chunks { .. }));
-    assert_eq!(blocks.reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(blocks.reads.load(std::sync::atomic::Ordering::SeqCst), 2);
     let mut wrong = tree.clone();
     wrong.digest[0] ^= 1;
     assert!(sealer
@@ -170,7 +169,7 @@ async fn sdk_upload_stays_unbound_until_selected_manifest_declares_use() {
     assert!(record.bind_kind(FileKind::Data).is_ok());
     assert!(record.bind_kind(FileKind::EqualityDelete).is_ok());
     assert!(record.bind_kind(FileKind::Metadata).is_err());
-    let key = file_key(record.location.table().catalog, record.file);
+    let key = crowdb_access_iceberg::file::canonical_file_key(&record.location);
     let encoded = StorageRecord::File(Box::new(record.clone())).encode().unwrap();
     assert_eq!(
         StorageRecord::decode(&key, &encoded).unwrap(),

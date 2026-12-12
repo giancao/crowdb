@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{info_span, trace, Instrument};
 
-/// R63: bounded batch size for the background apply loop. Limits the number
+/// Bounded batch size for the background apply loop. Limits the number
 /// of entries processed in one iteration before re-checking cancellation and
 /// `known_commit_slot` advances.
 const MAX_APPLY_PER_BATCH: u64 = 64;
@@ -59,7 +59,7 @@ impl PxLocalReplica {
         self.clear_applied_history();
     }
 
-    /// R17: defer the engine apply (`apply_entry` + applied-frontier
+    /// Defer the engine apply (`apply_entry` + applied-frontier
     /// advance) to a detached background task, while advancing the chosen
     /// frontier and recording request results **synchronously**. Used when
     /// `async_engine_apply` is enabled — the value is already Paxos-chosen,
@@ -67,7 +67,7 @@ impl PxLocalReplica {
     ///
     /// The chosen frontier (`contiguous_chosen`) and request-result cache must advance
     /// before `propose` returns so a subsequent Linearizable read's
-    /// `read_slot = contiguous_chosen` reflects this slot — the R35 apply
+    /// `read_slot = contiguous_chosen` reflects this slot — the apply
     /// fence then waits for `contiguous_applied >= read_slot` (the spawned
     /// apply) before serving the read, preserving read-your-writes. The
     /// learner's `apply_entry` is idempotent, and the frontier/cache
@@ -132,11 +132,10 @@ impl PxLocalReplica {
         )
     }
 
-    /// R63: advance `known_commit_slot` to at least `slot` via `fetch_max`.
+    /// Advance `known_commit_slot` to at least `slot` via `fetch_max`.
     /// Called by `handle_heartbeat` (with the leader's `committed_safe_slot`)
-    /// and by `handle_accept_inner` / `BatchChosen` handler (with the accepted
-    /// slot). The background apply loop reads this to know how far it can
-    /// apply.
+    /// and by `handle_accept_inner` (with the accepted slot). The background
+    /// apply loop reads this to know how far it can apply.
     pub(crate) fn advance_known_commit_slot(&self, slot: SlotIndex) {
         self.known_commit_slot.fetch_max(slot, Ordering::AcqRel);
     }
@@ -147,16 +146,15 @@ impl PxLocalReplica {
         self.known_commit_slot.load(Ordering::Acquire)
     }
 
-    /// R63: wake the background apply loop. Also ensures the loop is running
+    /// Wake the background apply loop. Also ensures the loop is running
     /// (lazily spawned on first call). Called after `advance_known_commit_slot`
-    /// from `handle_heartbeat`, `handle_accept_inner`, and the `BatchChosen`
-    /// handler.
+    /// from `handle_heartbeat` and `handle_accept_inner`.
     pub(crate) fn wake_apply_loop(&self) {
         self.ensure_apply_loop();
         self.apply_notify.notify_one();
     }
 
-    /// R63: lazily spawn the background apply loop if it hasn't been started
+    /// Lazily spawn the background apply loop if it hasn't been started
     /// yet. The loop runs for the replica's lifetime (cancelled in
     /// [`PxLocalReplica::shutdown`]); it reads `known_commit_slot`, collects entries
     /// from the acceptor, and applies them via the learner. Engines that
@@ -259,7 +257,7 @@ impl PxLocalReplica {
         }
     }
 
-    /// R63: stop and join the background apply loop. Called in
+    /// Stop and join the background apply loop. Called in
     /// [`PxLocalReplica::shutdown`]. A timeout first requests cooperative
     /// cancellation, then aborts and joins the task so shutdown never
     /// returns while the owned apply task is still detached.
@@ -370,11 +368,11 @@ impl PxLocalReplica {
         self.learner.contiguous_applied()
     }
 
-    /// R35 apply fence: wait until the local applied frontier reaches
+    /// Apply fence: wait until the local applied frontier reaches
     /// `slot`. Delegates to [`PxLearner::await_applied`]. Used by the
     /// Linearizable read path after the leadership barrier so a read does
-    /// not return a just-chosen-but-not-yet-applied value when R17
-    /// (`async_engine_apply`) is on.
+    /// not return a just-chosen-but-not-yet-applied value when
+    /// `async_engine_apply` is on.
     pub async fn await_apply_fence(&self, slot: SlotIndex) {
         self.learner.await_applied(slot).await;
     }
@@ -461,14 +459,20 @@ impl ApplyLoop {
                 if cancel.is_cancelled() {
                     return;
                 }
-                // A chosen entry taken from another member comes first: the
-                // acceptor may hold another proposal of the slot.
-                let entry = learner.staged(next).or_else(|| {
-                    learner
-                        .is_chosen(next)
-                        .then(|| acceptor.accepted_at(next))
-                        .flatten()
-                });
+                // stage_chosen publishes the payload before the proof. Observe
+                // the proof first so a stale local accept cannot win that race.
+                let chosen = learner.is_chosen(next);
+                let entry = if chosen {
+                    learner.staged(next).or_else(|| {
+                        // The staged payload can disappear once another apply
+                        // advances the frontier. Its old local accept stays stale.
+                        (next > learner.contiguous_applied())
+                            .then(|| acceptor.accepted_at(next))
+                            .flatten()
+                    })
+                } else {
+                    None
+                };
                 if let Some(entry) = entry {
                     // Only advance `contiguous_applied` if the apply succeeded.
                     if learner.apply_entry(entry.slot, &entry.payload).await.is_ok() {
@@ -477,8 +481,7 @@ impl ApplyLoop {
                 } else {
                     // Chosen with a value that is neither staged nor in the
                     // acceptor, or decided without a proven value: resolve.
-                    let chosen = learner.is_chosen(next);
-                    if chosen {
+                    if chosen && next > learner.contiguous_applied() {
                         gap_slots.lock().insert(next);
                     }
                     if chosen || next <= known.load(Ordering::Acquire) || gap_slots.lock().contains(&next) {

@@ -24,8 +24,9 @@ RdmaConfig test_config(const std::string &address)
     RdmaConfig config;
     config.use_environment = false;
     config.source_address  = address;
-    if (const char *device = std::getenv("CROWDB_RDMA_DEVICE"); device != nullptr)
+    if (const char *device = std::getenv("CROWDB_RDMA_DEVICE"); device != nullptr) {
         config.device = device;
+    }
     config.sq_depth = config.rq_depth = config.posted_receive_target = 8;
     config.wire_slot_capacity                                        = 1024;
     config.send_arena_bytes = config.receive_arena_bytes = 8192;
@@ -36,8 +37,9 @@ RdmaConfig test_config(const std::string &address)
 bool wait_for(const std::atomic<uint32_t> &count)
 {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (count.load(std::memory_order_acquire) == 0 && std::chrono::steady_clock::now() < deadline)
+    while (count.load(std::memory_order_acquire) == 0 && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     return count.load(std::memory_order_acquire) != 0;
 }
 
@@ -56,10 +58,12 @@ void test_complete(uint64_t request_id, crowdb_rpc_buffer_t control, crowdb_rpc_
     completion.valid.store(request_id == 91 && status == CROWDB_RPC_OK && data != nullptr &&
                            crowdb_rpc_buffer_len(data) == 16 &&
                            std::memcmp(crowdb_rpc_buffer_data(data), "fallback payload", 16) == 0);
-    if (control != nullptr)
+    if (control != nullptr) {
         crowdb_rpc_buffer_release(control);
-    if (data != nullptr)
+    }
+    if (data != nullptr) {
         crowdb_rpc_buffer_release(data);
+    }
     completion.callbacks.fetch_add(1, std::memory_order_release);
 }
 
@@ -68,10 +72,12 @@ bool test_send(RpcClient &client, SocketTransport &transport, Connection *connec
     auto *control = build_ping_request(transport.pool(), 91, 0);
     auto *data    = transport.pool()->alloc(16);
     if (control == nullptr || data == nullptr) {
-        if (control != nullptr)
+        if (control != nullptr) {
             control->release();
-        if (data != nullptr)
+        }
+        if (data != nullptr) {
             data->release();
+        }
         return false;
     }
     data->write("fallback payload", 16);
@@ -95,8 +101,9 @@ TEST(RdmaConnectionTest, PublicationReportsBusyBeforeInstallingConnection)
 TEST(RdmaHardwareTest, ExpiredCmEndpointFallsBackOnlyBeforePayload)
 {
     const char *address = std::getenv("CROWDB_RDMA_E2E_LISTEN_ADDR");
-    if (std::getenv("CROWDB_RDMA_E2E") == nullptr || address == nullptr)
+    if (std::getenv("CROWDB_RDMA_E2E") == nullptr || address == nullptr) {
         GTEST_SKIP() << "set CROWDB_RDMA_E2E and local HCA address";
+    }
     const auto config = test_config(address);
     RpcServer  server;
     ASSERT_TRUE(server.configure_rdma(config, true, true, false));
@@ -150,8 +157,9 @@ namespace
 void test_peer_close_after_payload(bool stop_server)
 {
     const char *address = std::getenv("CROWDB_RDMA_E2E_LISTEN_ADDR");
-    if (std::getenv("CROWDB_RDMA_E2E") == nullptr || address == nullptr)
+    if (std::getenv("CROWDB_RDMA_E2E") == nullptr || address == nullptr) {
         GTEST_SKIP() << "set CROWDB_RDMA_E2E and local HCA address";
+    }
     const auto            config = test_config(address);
     std::atomic<uint32_t> received{0};
     RpcServer             server;
@@ -160,8 +168,9 @@ void test_peer_close_after_payload(bool stop_server)
     server.register_handler(100, [&received, stop_server](Frame *frame, Connection *connection) {
         received.fetch_add(1, std::memory_order_relaxed);
         delete frame;
-        if (!stop_server)
+        if (!stop_server) {
             connection->close();
+        }
         return static_cast<OutFrame *>(nullptr);
     });
     server.start();

@@ -195,7 +195,7 @@ impl HardwareClient {
             node_id,
             disk_group_id: dg_id,
         };
-        self.legacy_delete(
+        self.delete_hierarchy_record(
             rack_id,
             &key.to_path(),
             &format!("/hw/disk-storage/{rack_id}/{node_id}/{dg_id}/"),

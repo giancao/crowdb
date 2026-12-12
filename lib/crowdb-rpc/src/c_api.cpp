@@ -491,8 +491,8 @@ try {
         return CROWDB_RPC_ERR_INVALID_ARG;
     }
     const auto connection = conn->conn;
-    const auto transport = server->server->shared_transport();
-    const auto caller    = client->client;
+    const auto transport  = server->server->shared_transport();
+    const auto caller     = client->client;
     const bool ok = caller->send_control_tail(transport.get(), connection.get(), request_id, prefix->buf->ref_clone(),
                                               tail->buf->ref_clone(), msg_type, on_complete, user_data);
     return submit_status(ok, connection.get());

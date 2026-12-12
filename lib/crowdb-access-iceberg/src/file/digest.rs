@@ -12,8 +12,7 @@ const INITIAL: [u32; 8] = [
     0x1f83_d9ab,
     0x5be0_cd19,
 ];
-const CHECKPOINT_BYTES: usize = 189;
-const CHECKSUM_OFFSET: usize = CHECKPOINT_BYTES - 32;
+const CHECKSUM_OFFSET: usize = FileDigest::CHECKPOINT_BYTES - 32;
 
 #[derive(Clone)]
 pub struct FileDigest {
@@ -24,6 +23,8 @@ pub struct FileDigest {
 }
 
 impl FileDigest {
+    pub(crate) const CHECKPOINT_BYTES: usize = 205;
+
     #[must_use]
     pub const fn new(owner: FileIdentity) -> Self {
         Self {
@@ -88,12 +89,8 @@ impl FileDigest {
 
     #[must_use]
     pub fn checkpoint(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(CHECKPOINT_BYTES);
-        bytes.extend_from_slice(if self.owner.table.storage_namespace.is_some() {
-            b"ICHS\x02"
-        } else {
-            b"ICHS\x01"
-        });
+        let mut bytes = Vec::with_capacity(Self::CHECKPOINT_BYTES);
+        bytes.extend_from_slice(b"ICHS\x02");
         bytes.extend_from_slice(self.owner.table.catalog.as_bytes());
         bytes.extend_from_slice(self.owner.table.table.as_bytes());
         bytes.extend_from_slice(self.owner.file.as_bytes());
@@ -102,9 +99,7 @@ impl FileDigest {
             bytes.extend_from_slice(&word.to_be_bytes());
         }
         bytes.extend_from_slice(&self.tail);
-        if let Some(namespace) = self.owner.table.storage_namespace {
-            bytes.extend_from_slice(namespace.as_bytes());
-        }
+        bytes.extend_from_slice(self.owner.table.storage_namespace.as_bytes());
         let checksum = Sha256::digest(&bytes);
         bytes.extend_from_slice(&checksum);
         bytes
@@ -115,23 +110,13 @@ impl FileDigest {
     /// # Errors
     /// Rejects wrong versions, identities, lengths, checksums and noncanonical tails.
     pub fn restore(owner: FileIdentity, bytes: &[u8]) -> Result<Self, FileIoError> {
-        let extra = if owner.table.storage_namespace.is_some() {
-            16
-        } else {
-            0
-        };
-        let version = if extra == 0 { b"ICHS\x01" } else { b"ICHS\x02" };
-        let checksum_offset = CHECKSUM_OFFSET + extra;
-        if bytes.len() != CHECKPOINT_BYTES + extra
-            || &bytes[..5] != version
+        if bytes.len() != Self::CHECKPOINT_BYTES
+            || &bytes[..5] != b"ICHS\x02"
             || &bytes[5..21] != owner.table.catalog.as_bytes()
             || &bytes[21..37] != owner.table.table.as_bytes()
             || &bytes[37..53] != owner.file.as_bytes()
-            || owner
-                .table
-                .storage_namespace
-                .is_some_and(|id| &bytes[CHECKSUM_OFFSET..checksum_offset] != id.as_bytes())
-            || Sha256::digest(&bytes[..checksum_offset]).as_slice() != &bytes[checksum_offset..]
+            || &bytes[CHECKSUM_OFFSET - 16..CHECKSUM_OFFSET] != owner.table.storage_namespace.as_bytes()
+            || Sha256::digest(&bytes[..CHECKSUM_OFFSET]).as_slice() != &bytes[CHECKSUM_OFFSET..]
         {
             return Err(FileIoError::Bounds);
         }

@@ -6,7 +6,7 @@
 use crowdb_protocol::{
     common::{HwStatus, RackValue},
     disk_storage::DiskStorageRecord,
-    diskdb::rpc::{DiskGroupValue, DiskValue},
+    diskdb::rpc::DiskGroupValue,
     key::{DiskGroupKey, DiskKey, RackKey, TextKey},
 };
 
@@ -32,7 +32,6 @@ impl HardwareClient {
             let (rack, revision) = self.storage_rack(record.rack_id).await?;
             let mut group = self.storage_parent(record, &rack).await?;
             if self.storage_replay(record, &group).await? {
-                self.reserve_disk_id(&disk_key(record)).await?;
                 return Ok(());
             }
             self.validate_disk_group_storage(
@@ -44,7 +43,6 @@ impl HardwareClient {
             )
             .await?;
             self.check_storage_duplicates(record, None).await?;
-            self.reserve_disk_id(&disk_key(record)).await?;
             group.disk_ids.push(record.disk_id);
             group.disk_ids.sort_unstable_by_key(|id| (id.high, id.low));
             let rack_path = RackKey {
@@ -166,18 +164,6 @@ impl HardwareClient {
             {
                 return Err(Error::Server(
                     "disk resource is already admitted or retained as removed".into(),
-                ));
-            }
-        }
-        let prefix = format!("/hw/disk/{}/{}/", record.rack_id, record.node_id);
-        let rows = super::storage_observation::bounded_inventory(&self.kv, &prefix).await?;
-        for (key, value) in rows {
-            let disk: DiskValue = decode(&String::from_utf8_lossy(&key), &value)?;
-            let key = DiskKey::from_path(&String::from_utf8_lossy(&key))
-                .map_err(|error| Error::SysdataKeyParse(error.to_string()))?;
-            if disk.device_path == record.geometry.device_path || key.disk_id == record.disk_id {
-                return Err(Error::Server(
-                    "disk path already belongs to an existing disk".into(),
                 ));
             }
         }

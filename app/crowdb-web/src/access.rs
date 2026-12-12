@@ -102,9 +102,8 @@ pub(crate) async fn connections(State(state): State<AppState>) -> Result<Json<Va
 }
 
 pub(crate) async fn client_credentials(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let root = std::env::var_os("CROWDB_CONSOLE_CREDENTIAL_ROOT")
-        .map_or_else(|| state.runtime_root.as_ref().clone(), std::path::PathBuf::from);
-    let body = crowdb_monitor::show_client_credentials(&root).map_err(|err| err_502(err.to_string()))?;
+    let body = crowdb_monitor::show_client_credentials(&state.credential_root)
+        .map_err(|err| err_502(err.to_string()))?;
     let value = |name: &str| {
         body.lines()
             .find_map(|line| line.strip_prefix(&format!("{name}=")))

@@ -4,8 +4,8 @@
 //! Classify rows in the legacy bucket interval by complete persisted identity.
 
 use crate::metadata::{
-    BucketNameRecord, MetadataKey, MetadataRecordError, MultipartPartRecord, MultipartSessionRecord,
-    ObjectRecord, TenantId,
+    BucketNameRecord, CleanupRecord, MetadataKey, MetadataRecordError, MultipartPartRecord,
+    MultipartSessionRecord, ObjectRecord, TenantId,
 };
 
 pub(super) fn decode_bucket_row(
@@ -39,7 +39,8 @@ pub(super) fn decode_bucket_row(
                 record.revision,
             )
             .is_ok_and(|expected| expected == key)
-    }) || MetadataKey::matches_multipart_index(tenant, key, value)
+    }) || CleanupRecord::decode_for_key(tenant, key, value).is_ok()
+        || MetadataKey::matches_multipart_index(tenant, key, value)
     {
         return Ok(None);
     }

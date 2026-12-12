@@ -18,6 +18,9 @@ use std::path::{Path as StdPath, PathBuf};
 ///      explaining how to run `make ui-build`. This keeps
 ///      `cargo run` usable on machines without a Node toolchain.
 pub async fn spa_fallback(State(state): State<AppState>, uri: Uri) -> Response {
+    if uri.path() == "/api" || uri.path().starts_with("/api/") {
+        return crate::error::err_404("API route not found").into_response();
+    }
     let dist = StdPath::new(state.ui_root.as_ref());
 
     // Sanitize the request path: strip leading slash, refuse `..`.

@@ -135,19 +135,22 @@ async fn seed_hardware(hw: &HardwareClient) {
         DG_ID,
         &DiskGroupValue {
             status: HwStatus::Up as i32,
-            disk_ids: disk_ids.clone(),
+            disk_ids: Vec::new(),
             name: String::new(),
         },
     )
     .await
     .unwrap();
     for disk_id in disk_ids {
-        hw.add_disk(
-            1,
-            10,
-            DG_ID,
-            &disk_id,
-            &DiskValue {
+        crowdb_paxos_kv_client::test_storage::admit_metadata_disk(
+            hw,
+            &crowdb_protocol::key::DiskKey {
+                rack_id: 1,
+                node_id: 10,
+                disk_group_id: DG_ID,
+                disk_id,
+            },
+            DiskValue {
                 disk_type: DiskType::BlockSsd as i32,
                 capacity_units: 512,
                 zone_size_units: 128,
@@ -241,7 +244,12 @@ async fn relocation_worker_resumes_after_accept_and_frees_source_only_after_publ
     let dg = container.get_disk_group(DG_ID).unwrap();
     let kv = Arc::new(cluster.make_ddb_kv_client());
     let metrics = crowdb_diskdb::metrics::DiskdbMetrics::disabled();
-    let config = Arc::new(ArcSwap::from_pointee(DdbConfig::default()));
+    // These small disks cannot keep the production 1 GiB headroom, and the
+    // case observes one cycle, so neither the headroom nor the hysteresis applies.
+    let mut settings = DdbConfig::default();
+    settings.rebalance.hysteresis_secs = 0;
+    settings.rebalance.min_target_free_bytes = 0;
+    let config = Arc::new(ArcSwap::from_pointee(settings));
     let ctx = BgCtx {
         container,
         kv: Arc::clone(&kv),
@@ -266,6 +274,33 @@ async fn relocation_worker_resumes_after_accept_and_frees_source_only_after_publ
     .unwrap()
     .remove(0);
     alloc::commit_blocks(&dg, &[source], &kv, &metrics).await.unwrap();
+    let first = source;
+    // A second block on the same disk makes moving one of them an improvement:
+    // usage 50/0/0 becomes 25/25/0, whereas moving a lone block only swaps disks.
+    let others: Vec<_> = dg
+        .disk_snapshot()
+        .iter()
+        .map(|disk| disk.disk_id)
+        .filter(|disk| Some(*disk) != source.disk_id)
+        .collect();
+    let second = alloc::allocate_blocks(
+        &dg,
+        128,
+        1,
+        &others,
+        false,
+        &ChunkId { high: 80, low: 2 },
+        UNIT_SIZE,
+        &kv,
+        100,
+        ZONE_COUNT,
+        &metrics,
+    )
+    .await
+    .unwrap()
+    .remove(0);
+    assert_eq!(second.disk_id, source.disk_id);
+    alloc::commit_blocks(&dg, &[second], &kv, &metrics).await.unwrap();
     let io = Arc::new(TestIo {
         copies: AtomicUsize::new(0),
     });
@@ -287,12 +322,15 @@ async fn relocation_worker_resumes_after_accept_and_frees_source_only_after_publ
     );
     let (key, mut journal) = journals.remove(0);
     let target = journal.target.unwrap();
+    let source = journal.source.unwrap();
+    assert!(source == first || source == second, "{source:?}");
     assert_eq!(
         RelocationJournalPhase::try_from(journal.phase),
         Ok(RelocationJournalPhase::Accepted)
     );
     assert_eq!(io.copies.load(Ordering::Relaxed), 1);
     assert_eq!(metrics.rebalance_plan_count.snapshot(), 1);
+    assert_eq!(metrics.rebalance_groups_moving.snapshot(), 1);
     assert_eq!(metrics.rebalance_planned_blocks.snapshot(), 128);
     assert_eq!(
         pacer.delays.read().unwrap().as_slice(),

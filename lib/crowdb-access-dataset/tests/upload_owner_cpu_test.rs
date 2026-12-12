@@ -112,7 +112,6 @@ async fn upload_owner_cpu_decomposition() {
          Setup is measured separately. Canned GET clones and exact before/after comparisons are timed; \
          its CAS does not persist. Counters are checked outside timing. Standalone serde excludes \
          decode_session validation; stored decoder/roundtrip and retire_owner include it. \
-         Both legacy-JSON migration and steady compact input retain identical IDs/semantics. \
          Proposed values always use the compact resource codec. Fixture CAS pairs include two mutations \
          and the existing test store's ArcSwap/BTreeMap/Vec cloning. CPU boundaries include scheduler \
          yields and proc reads; the separately measured empty boundary is not subtracted."
@@ -122,16 +121,14 @@ async fn upload_owner_cpu_decomposition() {
         overhead.push(measured(async {}).await.1);
     }
     report(0, "empty_timer_boundary", 1, 0, &overhead);
-    for compact in [false, true] {
-        for retired in [1, 64, 256, 4095] {
-            measure_profile(retired, compact).await;
-        }
+    for retired in [1, 64, 256, 4095] {
+        measure_profile(retired).await;
     }
 }
 
-async fn measure_profile(retired: u32, compact: bool) {
-    let input = if compact { "compact" } else { "legacy_json" };
-    let (case, setup) = measured(TestCpuCase::new(retired, compact)).await;
+async fn measure_profile(retired: u32) {
+    let input = "compact";
+    let (case, setup) = measured(TestCpuCase::new(retired)).await;
     report(
         retired,
         &format!("{input}:fixture_setup"),
@@ -158,11 +155,6 @@ async fn measure_profile(retired: u32, compact: bool) {
         TestMode::RetireCanned,
         TestMode::FixtureCasPair,
     ] {
-        // The public serde kernels use the same JSON bytes as the historical
-        // probe; running them again for a compact input would duplicate work.
-        if compact && matches!(mode, TestMode::Decode | TestMode::Encode | TestMode::Roundtrip) {
-            continue;
-        }
         exercise(&case, mode, WARMUP).await;
         let mut samples = Vec::new();
         for _ in 0..SAMPLES {

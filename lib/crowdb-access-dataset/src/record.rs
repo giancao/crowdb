@@ -39,13 +39,6 @@ pub struct ManifestBinding {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct ActiveReadLease {
-    pub snapshot: crate::SnapshotId,
-    pub active: u64,
-    pub deadline: u64,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ReclaimState {
     Pending,
     Completed,

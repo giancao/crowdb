@@ -239,7 +239,7 @@ async fn conversion_tasks(
     store: &crate::storage::ChunkStore,
     chunk: &Chunk,
     groups: &[StripReservationGroup],
-    previously_closed: Option<u32>,
+    previously_closed: Option<u16>,
     now_ms: u64,
 ) -> Result<Vec<crowdb_protocol::chunk_task::ChunkTaskValue>, LifecycleError> {
     let mut tasks = Vec::new();

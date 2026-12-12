@@ -227,7 +227,7 @@ async fn the_journal_a_member_holds_is_reported_to_the_replica_that_asks_for_it(
     let endpoint = responder.store.listen_addr().unwrap().to_string();
     let asking = PxGroup::new(GROUP, PxLocalReplica::new(3, PxLocalReplicaRole::Follower));
     let held = asking
-        .history_after_is_held(&endpoint, 1)
+        .history_after_is_held(&endpoint, 1, None)
         .await
         .unwrap()
         .expect("the member holds what follows slot 1");
@@ -241,13 +241,16 @@ async fn the_journal_a_member_holds_is_reported_to_the_replica_that_asks_for_it(
     }
     assert_eq!(replica.contiguous_applied(), 3);
     assert!(asking
-        .history_after_is_held(&endpoint, 1)
+        .history_after_is_held(&endpoint, 1, None)
         .await
         .unwrap()
         .is_some());
 
     // Once the member no longer answers for slot 2, it does.
     replica.acceptor.trim(10);
-    assert_eq!(asking.history_after_is_held(&endpoint, 1).await.unwrap(), None);
+    assert_eq!(
+        asking.history_after_is_held(&endpoint, 1, None).await.unwrap(),
+        None
+    );
     responder.stop().await;
 }

@@ -47,8 +47,8 @@ struct TestChunkRouteService
     std::atomic<uint32_t> allocations{0};
     std::atomic<uint32_t> queries{0};
     std::atomic<uint32_t> advances{0};
-    std::atomic<uint64_t> lease_remaining_ms{900000};
     std::atomic<uint32_t> seals{0};
+    std::atomic<uint64_t> lease_remaining_ms{900000};
     std::atomic<uint64_t> sealed_bytes{0};
     std::atomic<bool>     sealed{false};
     TestSealReply         seal_reply    = TestSealReply::Exact;
@@ -59,6 +59,7 @@ struct TestChunkRouteService
     std::atomic<uint32_t> deletes{0};
     std::atomic<bool>     fence_missing{false};
     bool                  unfinished_delete = false;
+    std::atomic<uint16_t> advance_closed{0};
     // Range deletions: the requests seen, and the record version, which each
     // accepted one moves on as ChunkDB does.
     std::atomic<uint32_t> range_deletes{0};
@@ -79,12 +80,10 @@ struct TestChunkRouteService
     std::atomic<uint32_t> placement{0};
     // Valid lengths recorded: the requests seen, the last length and version
     // asked with, and how many more to answer as made from an older record.
-    std::atomic<uint32_t> records{0};
-    std::atomic<uint64_t> record_length{0};
-    std::atomic<uint64_t> record_modify_ts{0};
-    std::atomic<uint32_t> stale_records{0};
-    // The strip a cursor advance closed, and how long a queried layout holds.
-    std::atomic<uint32_t>                      advance_closed{0};
+    std::atomic<uint32_t>                      records{0};
+    std::atomic<uint64_t>                      record_length{0};
+    std::atomic<uint64_t>                      record_modify_ts{0};
+    std::atomic<uint32_t>                      stale_records{0};
     std::atomic<uint64_t>                      layout_validity_ms{0};
     std::mutex                                 range_mutex;
     std::vector<std::pair<uint32_t, uint32_t>> ranges;

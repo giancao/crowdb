@@ -42,8 +42,6 @@ try {
                                                                     lane, std::move(bounds), FlushBatch::Maintenance{});
     operation->progress                  = progress;
     operation->metadata                  = metadata;
-    operation->frozen.base               = view;
-    operation->frozen.frontier           = catalog->floor;
     operation->report.floor              = catalog->floor;
     operation->report.frontier           = catalog->floor;
     operation->report.published_coverage = catalog->floor;

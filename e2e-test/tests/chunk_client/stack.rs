@@ -15,13 +15,12 @@ pub(super) struct TestSeeds {
 
 #[derive(Clone, Copy)]
 pub(super) struct TestChunkdbOptions {
+    pub maintenance_scan_interval_secs: u64,
     pub conversion_enabled: bool,
     pub conversion_min_seal_age_secs: u64,
-    pub conversion_scan_interval_secs: u64,
     pub conversion_max_bandwidth_mbps: u64,
     pub conversion_task_lease_secs: u64,
     pub repair_enabled: bool,
-    pub repair_scan_interval_secs: u64,
     pub repair_max_concurrency: usize,
     pub repair_memory_bytes: usize,
     pub writer_liveness_ms: u64,
@@ -29,13 +28,12 @@ pub(super) struct TestChunkdbOptions {
 impl Default for TestChunkdbOptions {
     fn default() -> Self {
         Self {
+            maintenance_scan_interval_secs: 1,
             conversion_enabled: false,
             conversion_min_seal_age_secs: 3600,
-            conversion_scan_interval_secs: 30,
             conversion_max_bandwidth_mbps: 50,
             conversion_task_lease_secs: 30,
             repair_enabled: true,
-            repair_scan_interval_secs: 1,
             repair_max_concurrency: 4,
             repair_memory_bytes: 64 * 1024 * 1024,
             writer_liveness_ms: 15 * 60 * 1_000,
@@ -45,10 +43,11 @@ impl Default for TestChunkdbOptions {
 impl TestChunkdbOptions {
     fn json(self) -> serde_json::Value {
         serde_json::json!({
+        "maintenance_scan_interval_secs": self.maintenance_scan_interval_secs,
         "conversion_enabled": self.conversion_enabled, "conversion_min_seal_age_secs": self.conversion_min_seal_age_secs,
-        "conversion_scan_interval_secs": self.conversion_scan_interval_secs, "conversion_max_bandwidth_mbps": self.conversion_max_bandwidth_mbps,
+        "conversion_max_bandwidth_mbps": self.conversion_max_bandwidth_mbps,
         "conversion_task_lease_secs": self.conversion_task_lease_secs, "repair_enabled": self.repair_enabled,
-        "repair_scan_interval_secs": self.repair_scan_interval_secs, "repair_max_concurrency": self.repair_max_concurrency,
+        "repair_max_concurrency": self.repair_max_concurrency,
         "repair_memory_bytes": self.repair_memory_bytes, "writer_liveness_ms": self.writer_liveness_ms })
     }
 }

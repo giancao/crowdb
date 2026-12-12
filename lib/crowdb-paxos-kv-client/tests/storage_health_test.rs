@@ -51,7 +51,7 @@ async fn stale_or_changed_medium_observation_cannot_close_current_membership() {
     let current = hw.get_disk_with_revision(&key).await.unwrap().unwrap();
     assert!(hw.quarantine_disk_storage(&original, old_revision).await.is_err());
     let mut wrong = original.clone();
-    wrong.backing_identity = "file:replaced".into();
+    wrong.backing_identity = "file:10:9999".into();
     assert!(hw.quarantine_disk_storage(&wrong, current.1).await.is_err());
     let mut removed = original.clone();
     removed.removed = true;

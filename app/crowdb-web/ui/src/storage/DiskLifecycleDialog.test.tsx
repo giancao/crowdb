@@ -142,8 +142,8 @@ it('rejoins only the inspected removed operation and preserves Offline membershi
   const restored = { ...excluded, rejoin_operation_id: 'rejoin/disk/99', rejoin_source_removal_operation_id: removed.operation_id };
   vi.mocked(rejoinNodeDisk).mockResolvedValue({ operation_id: 'rejoin/disk/99', source_removal_operation_id: removed.operation_id, state: restored });
   const { onClose, onCommitted } = setup();
-  await waitFor(() => expect(screen.getByRole('button', { name: 'Rejoin Offline' })).toBeEnabled());
-  fireEvent.click(screen.getByRole('button', { name: 'Rejoin Offline' }));
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Re-add Offline' })).toBeEnabled());
+  fireEvent.click(screen.getByRole('button', { name: 'Re-add Offline' }));
   await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
   expect(rejoinNodeDisk).toHaveBeenCalledWith(1, 7, 'disk', removed.operation_id);
   expect(onCommitted.mock.calls[0]).toEqual([restored, 'rejoin']);
@@ -154,8 +154,8 @@ it('reconciles a lost Rejoin response against the original removal operation', a
   const removed = { ...excluded, removed: true, disk_revision: null, operation_id: 'remove/disk/99', removed_from_revision: '99' };
   read.mockResolvedValue(removed); vi.mocked(rejoinNodeDisk).mockRejectedValue(new Error('response lost'));
   const { onClose } = setup();
-  await waitFor(() => expect(screen.getByRole('button', { name: 'Rejoin Offline' })).toBeEnabled());
-  fireEvent.click(screen.getByRole('button', { name: 'Rejoin Offline' }));
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Re-add Offline' })).toBeEnabled());
+  fireEvent.click(screen.getByRole('button', { name: 'Re-add Offline' }));
   await screen.findByRole('alert');
   expect(screen.getByRole('button', { name: 'Retry same operation' })).toBeDisabled();
   read.mockResolvedValue({ ...excluded, rejoin_source_removal_operation_id: removed.operation_id });

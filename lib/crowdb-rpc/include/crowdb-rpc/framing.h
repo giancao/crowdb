@@ -4,6 +4,7 @@
 #pragma once
 
 #include "crowdb-rpc/buffer.h"
+#include "crowdb-rpc/disk_write_layout.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -215,8 +216,11 @@ class FrameParser
     uint8_t  header_buf_[HEADER_SIZE];
     uint32_t header_offset_ = 0;
 
-    uint32_t control_offset_ = 0;
-    uint32_t data_offset_    = 0;
+    uint32_t        control_offset_  = 0;
+    uint32_t        data_offset_     = 0;
+    uint32_t        physical_offset_ = 0;
+    uint32_t        next_hole_       = 0;
+    DiskWriteLayout disk_layout_{};
 
     // Pool for data allocation.
     BufferPool *pool_ = nullptr;

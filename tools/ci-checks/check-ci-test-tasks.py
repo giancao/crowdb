@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check workspace package assignments and CI test-task reachability."""
+"""Check workspace package assignments and CI test and lint task reachability."""
 
 import json
 import subprocess
@@ -8,7 +8,7 @@ from pathlib import Path
 
 
 COMPONENT_PACKAGES = {
-    "test-cpp": {"crowdb-tree-ffi", "crowdb-rpc-ffi", "crowdb-rpc-test"},
+    "test-cpp-ffi": {"crowdb-tree-ffi", "crowdb-rpc-ffi", "crowdb-rpc-test"},
     "test-core": {
         "crowdb-common", "crowdb-test-harness", "crowdb-protocol",
         "crowdb-paxos-kv", "crowdb-paxos-kv-client",
@@ -102,6 +102,7 @@ def main() -> int:
     reachable = graph.reachable(expand_matrix(workflow))
     required = {("default", task) for task in COMPONENT_PACKAGES}
     required.update({
+        ("default", "test-cpp-tree"),
         ("default", "test-container-e2e"),
         ("default", "test-container-e2e-fixture"),
         ("default", "test-measurement-fixture"),
@@ -118,6 +119,21 @@ def main() -> int:
     unreachable = sorted(required - reachable)
     if unreachable:
         print("Test tasks not reachable from regular CI:")
+        for environment, task in unreachable:
+            print(f"  {environment}: {task}")
+        return 1
+
+    # A lint task that no CI job reaches is enforced only by whoever remembers it.
+    lint_tasks = {
+        ("default", task)
+        for task in (
+            "rs-lint", "check-production-dashmap", "check-version", "check-code-ratchets",
+            "check-tracker-refs", "tree-fmt-check", "tree-lint",
+        )
+    }
+    unreachable = sorted(lint_tasks - reachable)
+    if unreachable:
+        print("Lint tasks not reachable from regular CI:")
         for environment, task in unreachable:
             print(f"  {environment}: {task}")
         return 1

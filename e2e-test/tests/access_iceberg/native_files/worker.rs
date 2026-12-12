@@ -5,11 +5,10 @@ use std::time::Duration;
 
 use crowdb_access_iceberg::catalog::CatalogContext;
 use crowdb_access_iceberg::file::{
-    FileIdentity, FileTree, MultipartLimits, MultipartPart, MultipartPhase, MultipartRepository,
-    MultipartSession, TableLocation,
+    FileIdentity, MultipartLimits, MultipartPart, MultipartPhase, MultipartRepository, MultipartSession,
+    TableLocation,
 };
 use crowdb_access_iceberg::key::{FileId, OperationId};
-use sha2::{Digest, Sha256};
 
 use super::TestNativeStorage;
 use crate::common::control;
@@ -36,12 +35,9 @@ pub async fn verify(stack: &TestNativeStorage, context: CatalogContext, table: T
             ttl_ms: 1000,
         },
         phase: MultipartPhase::Open,
-        part_count: 0,
-        staged_bytes: 0,
+
         completion: None,
         published: None,
-        pending: None,
-        credit: None,
     };
     let repository = MultipartRepository::new(store);
     let admitted = repository.begin(&initial, 1).await.unwrap();
@@ -54,14 +50,16 @@ pub async fn verify(stack: &TestNativeStorage, context: CatalogContext, table: T
             table,
             file: FileId::random(),
         },
-        tree: Some(FileTree {
-            root: None,
+        stream: crowdb_access_iceberg::file::MultipartStreamPart {
             length: 0,
-            digest: Sha256::digest([]).into(),
-        }),
-        stream: None,
+            bytes: bincode::serialize(&Vec::<crowdb_protocol::chunkdb::rpc::Location>::new()).unwrap(),
+            etag: "d41d8cd98f00b204e9800998ecf8427e".into(),
+        },
     };
-    assert!(repository.reserve_part(&admitted, &part, 2).await.unwrap());
+    assert_eq!(
+        repository.put_stream_part(&admitted, &part, 2).await.unwrap(),
+        Some(part.clone())
+    );
     control::node("start", 13).await;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
@@ -71,9 +69,6 @@ pub async fn verify(stack: &TestNativeStorage, context: CatalogContext, table: T
             );
             let current = repository.load(context, initial.upload).await.unwrap().unwrap();
             if current.phase == MultipartPhase::Aborted {
-                assert!(current.credit.is_none());
-                assert!(current.pending.is_none());
-                assert_eq!((current.part_count, current.staged_bytes), (1, 0));
                 assert_eq!(repository.part(&current, 1).await.unwrap().as_ref(), Some(&part));
                 break;
             }

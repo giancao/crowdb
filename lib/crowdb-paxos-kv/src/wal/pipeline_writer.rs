@@ -221,17 +221,7 @@ async fn pipeline_writer_loop(
     };
 
     loop {
-        let Some(cmd) = recv_command(
-            &mut rx,
-            watchdog,
-            &mut segment,
-            &mut meta,
-            &index,
-            pipeline_idx,
-            &watchdog_wakeups,
-        )
-        .await
-        else {
+        let Some(cmd) = recv_command(&mut rx, watchdog, &watchdog_wakeups).await else {
             return;
         };
 
@@ -494,25 +484,19 @@ async fn handle_write_command(
 }
 
 /// Park until a command arrives or the watchdog fires. Returns `None` when
-/// the channel is closed (engine dropped), after sealing and flushing. On a
+/// the channel is closed (engine dropped). Clean shutdown seals explicitly via
+/// `WalEngine::seal_all`; an unsealed drop must leave the active segment
+/// unsealed so recovery sees crash semantics without racing task abort. On a
 /// watchdog wakeup with no queued command, re-parks and waits again.
 async fn recv_command(
     rx: &mut mpsc::UnboundedReceiver<WriterCommand>,
     watchdog: Duration,
-    segment: &mut WalSegment,
-    meta: &mut SegmentMetaWriter,
-    index: &Arc<ShardedSegmentIndex>,
-    pipeline_idx: usize,
     watchdog_wakeups: &Arc<AtomicU64>,
 ) -> Option<WriterCommand> {
     loop {
         match timeout(watchdog, rx.recv()).await {
             Ok(Some(cmd)) => return Some(cmd),
-            Ok(None) => {
-                let _ = seal_segment(segment, meta, index, pipeline_idx).await;
-                let _ = segment.flush().await;
-                return None;
-            }
+            Ok(None) => return None,
             Err(_) => {
                 watchdog_wakeups.fetch_add(1, Ordering::Relaxed);
                 if let Ok(cmd) = rx.try_recv() {

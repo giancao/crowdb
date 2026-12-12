@@ -9,8 +9,8 @@ use crate::metrics::ReadFlowMetrics;
 use crate::{ReadError, ReadResult};
 use crowdb_protocol::chunkdb::rpc::{ChunkState, ChunkType, Location};
 use crowdb_protocol::frame::{
-    is_repo_frame_type, parse_frame, parse_frame_views, ChunkLocation, FrameCodec, FrameLayout,
-    FRAME_FOOTER_BYTES, MAX_FRAME_BYTES,
+    is_repo_frame_type, parse_frame_content, parse_frame_content_views, ChunkLocation, FrameCodec,
+    FrameLayout, FRAME_FOOTER_BYTES, MAX_FRAME_BYTES,
 };
 use crowdb_rpc_ffi::OwnedPayload;
 use std::ops::Range;
@@ -172,18 +172,15 @@ fn decode_framed_partial(
         let views = extract_physical_views(&physical.ranges, frame_start..frame_end)?;
         let parse_started = Instant::now();
         let parsed = if views.len() == 1 {
-            parse_frame(&views[0], framed.location.chunk_id)
-                .map(|frame| (frame.header, frame.physical_length))
+            parse_frame_content(&views[0], framed.location.chunk_id).map(|frame| frame.header)
         } else {
             let slices: Vec<_> = views.iter().map(OwnedPayload::as_ref).collect();
-            parse_frame_views(&slices, framed.location.chunk_id)
-                .map(|frame| (frame.header, frame.physical_length))
+            parse_frame_content_views(&slices, framed.location.chunk_id).map(|frame| frame.header)
         };
         flow_metrics
             .frame_parse_wait_ns
             .inc_by(u64::try_from(parse_started.elapsed().as_nanos()).unwrap_or(u64::MAX));
-        let (header, physical_length) =
-            parsed.map_err(|error| ReadError::DataLoss(format!("invalid chunk frame: {error}")))?;
+        let header = parsed.map_err(|error| ReadError::DataLoss(format!("invalid chunk frame: {error}")))?;
         if !is_repo_frame_type(header.frame_type)
             || header.codec != FrameCodec::None
             || header.clear_bytes != 0
@@ -204,7 +201,7 @@ fn decode_framed_partial(
             None => magic = Some(header.frame_type),
             Some(_) => {}
         }
-        if physical_length as u64 != frame_end - frame_start {
+        if header.encoded_length() as u64 != frame_end - frame_start {
             return Err(ReadError::DataLoss("frame length disagrees with location".into()));
         }
         let payload_start = usize::try_from(wanted_start - frame_logical_start)

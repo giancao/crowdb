@@ -465,9 +465,9 @@ pub struct KvScanResponse {
     pub scan_cutoff: u64,
 }
 
-// ── Snapshot API (R59) ──────────────────────────────────────────
+// ── Snapshot API ──────────────────────────────────────────
 
-/// Snapshot versioning API (R59): pin a point-in-time-consistent L1 view
+/// Snapshot versioning API: pin a point-in-time-consistent L1 view
 /// for backup/analytics. CreateSnapshot flushes L0 -> L1 and pins the
 /// durable view at last_applied_slot; SnapshotScan iterates the frozen
 /// vector with prefix/pagination; ReleaseSnapshot drops the pin.

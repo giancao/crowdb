@@ -1785,7 +1785,20 @@ async fn relocation_handoff_claims_publishes_and_defers_source_free() {
         ChunkdbHarness::start_with_reuse_delays(&cluster, Duration::from_millis(1), SHORT_REUSE_WINDOW).await;
     let chunk = harness
         .handler
-        .allocate_chunk(None, 1, 1, StripType::Mirror, 0, 0, 3, S3_DEDICATED, 0, 0)
+        .allocate_chunk_owned(
+            None,
+            1024,
+            1,
+            StripType::Mirror,
+            0,
+            0,
+            3,
+            ChunkType::Wal,
+            0,
+            0,
+            crowdb_protocol::chunk_stream::StreamName { high: 1, low: 2 }.chunk_owner_key(),
+            0,
+        )
         .await
         .unwrap();
     let chunk_id = chunk.id.unwrap();
@@ -1795,7 +1808,7 @@ async fn relocation_handoff_claims_publishes_and_defers_source_free() {
     let source = mirror.segments[0];
     let target = harness
         .handler
-        .allocate_replacement_segment(&chunk_id, &source, &mirror.segments[1..], &[])
+        .allocate_repair_segment(&chunk_id, &source, &mirror.segments[1..], &[], false)
         .await
         .unwrap();
     let bindings = BindingCache::new();
@@ -3038,7 +3051,8 @@ async fn assert_cancelled_reservations_replay_after_restart(
         .unwrap();
     interrupted.states[1] = StripReservationState::Cancelled as i32;
     harness.store.put_reservation_group(&interrupted).await.unwrap();
-    let restarted = ChunkdbHarness::start(cluster).await;
+    let mut restarted = ChunkdbHarness::start(cluster).await;
+    let saved_topology = restarted.pause_and_clear_topology().await;
     let due = assert_consumed_reservation_waits_for_reuse_grace(&restarted, &chunk_id, &group_id).await;
     assert_mirror_free_records(cluster, &interrupted.strips, false).await;
 
@@ -3049,9 +3063,7 @@ async fn assert_cancelled_reservations_replay_after_restart(
         .unwrap_err();
     assert!(matches!(error, LifecycleError::Allocation(_)), "{error}");
     assert_mirror_free_records(cluster, &interrupted.strips, false).await;
-    restarted
-        .pool
-        .update_disk_id_lookup(&restarted.topology.snapshot().disk_groups());
+    restarted.topology.replace(saved_topology);
     let outcome = restarted
         .handler
         .recover_expired_reservation_group(&chunk_id, &group_id, due)

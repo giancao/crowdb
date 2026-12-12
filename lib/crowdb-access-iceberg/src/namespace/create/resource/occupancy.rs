@@ -45,14 +45,6 @@ impl NamespaceCreator {
                 .await?;
                 continue;
             }
-            if let Some(pending) = parent.pending_operation {
-                Box::pin(self.help_marker(context, parent.namespace, pending, budget)).await?;
-                parent = self
-                    .load_resource_parent(context, parent.namespace)
-                    .await?
-                    .ok_or(CatalogError::Conflict)?;
-                continue;
-            }
             if let Some(rename) = &parent.rename {
                 crate::table::TableRenames::from_parts(self.repository.store.clone(), self.names.clone())
                     .recover(context, rename)

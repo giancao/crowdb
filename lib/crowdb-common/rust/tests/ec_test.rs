@@ -128,7 +128,7 @@ fn ec_non_divisible_data() {
     assert_eq!(&recovered[301..], &[0u8; 3]);
 }
 
-// ── encode_parity_from_shards (R94 partial-EC gate) ──────────────
+// ── encode_parity_from_shards (partial-EC gate) ──────────────
 
 /// Full strip: 4 data shards (1 MB each), 4+1 EC. Encode parity from
 /// shards, then verify parity matches the contiguous-buffer encode.

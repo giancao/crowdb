@@ -1,3 +1,4 @@
+use crowdb_diskio_client::DiskWriteView;
 mod repair;
 
 use std::sync::Arc;
@@ -91,7 +92,7 @@ impl MirrorStripFlow {
     pub async fn write(
         &self,
         chunk: &mut Chunk,
-        strip_sequence: u32,
+        strip_sequence: u16,
         block_offset: u64,
         data: Bytes,
         full_image: Bytes,
@@ -112,18 +113,39 @@ impl MirrorStripFlow {
     pub async fn write_views(
         &self,
         chunk: &mut Chunk,
-        strip_sequence: u32,
+        strip_sequence: u16,
         block_offset: u64,
         data: Vec<Bytes>,
         full_image: &[Bytes],
         pending_advance: &mut Option<JoinHandle<Result<Chunk>>>,
     ) -> Result<()> {
-        let data_len: usize = data.iter().map(Bytes::len).sum();
+        let full: Vec<_> = full_image.iter().cloned().map(DiskWriteView::Data).collect();
+        self.write_extents(
+            chunk,
+            strip_sequence,
+            block_offset,
+            data.into_iter().map(DiskWriteView::Data).collect(),
+            &full,
+            pending_advance,
+        )
+        .await
+    }
+
+    pub(crate) async fn write_extents(
+        &self,
+        chunk: &mut Chunk,
+        strip_sequence: u16,
+        block_offset: u64,
+        data: Vec<DiskWriteView>,
+        full_image: &[DiskWriteView],
+        pending_advance: &mut Option<JoinHandle<Result<Chunk>>>,
+    ) -> Result<()> {
+        let data_len: usize = data.iter().map(DiskWriteView::len).sum();
         let expected_image_len = usize::try_from(block_offset)
             .ok()
             .and_then(|offset| offset.checked_add(data_len))
             .ok_or_else(|| IoError::WriteFailed("mirror image length overflows".into()))?;
-        if data.is_empty() || data.iter().any(Bytes::is_empty) {
+        if data.is_empty() || data.iter().any(DiskWriteView::is_empty) {
             return Err(IoError::Internal("mirror image has invalid view geometry".into()));
         }
         let strip = chunk
@@ -163,24 +185,15 @@ impl MirrorStripFlow {
                 })??;
             }
         }
-        if !failed.is_empty() && full_image.iter().map(Bytes::len).sum::<usize>() != expected_image_len {
+        if !failed.is_empty()
+            && full_image.iter().map(DiskWriteView::len).sum::<usize>() != expected_image_len
+        {
             return Err(IoError::Internal(
                 "mirror repair prefix has invalid geometry".into(),
             ));
         }
-        let repair_image = if failed.is_empty() {
-            Bytes::new()
-        } else if full_image.len() == 1 {
-            full_image[0].clone()
-        } else {
-            let mut image = bytes::BytesMut::with_capacity(expected_image_len);
-            for view in full_image {
-                image.extend_from_slice(view);
-            }
-            image.freeze()
-        };
         for segment in failed {
-            self.repair(chunk, strip_sequence, segment, repair_image.clone(), unit_bytes)
+            self.repair(chunk, strip_sequence, segment, full_image, unit_bytes)
                 .await?;
         }
         Ok(())
@@ -190,12 +203,18 @@ impl MirrorStripFlow {
     async fn write_segments(
         &self,
         chunk_id: Option<ChunkId>,
-        strip_sequence: u32,
+        strip_sequence: u16,
         segments: &[Segment],
         unit_bytes: u64,
         block_offset: u64,
-        data: Vec<Bytes>,
+        data: Vec<DiskWriteView>,
     ) -> Result<Vec<Segment>> {
+        if self
+            .writer_deadline
+            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+        {
+            return Err(IoError::WriterLeaseExpired);
+        }
         let mut writes = JoinSet::new();
         for segment in segments {
             let segment = *segment;
@@ -204,26 +223,24 @@ impl MirrorStripFlow {
             let sync = self.sync;
             let deadline = self.writer_deadline;
             writes.spawn(async move {
-                let result = if let Some(deadline) = deadline {
-                    if tokio::time::Instant::now() >= deadline {
-                        return (segment, Err(IoError::WriterLeaseExpired));
-                    }
+                let result = if sync || deadline.is_some() {
                     disk_writer
-                        .write_synchronized_views_until(
+                        .write_synchronized_extents(
                             &segment,
                             unit_bytes,
                             block_offset,
                             data,
-                            deadline.into_std(),
+                            deadline.map(tokio::time::Instant::into_std),
                         )
-                        .await
-                } else if sync {
-                    disk_writer
-                        .write_synchronized_views_at_byte_offset(&segment, unit_bytes, block_offset, data)
                         .await
                 } else {
                     disk_writer
-                        .write_views_at_byte_offset(&segment, unit_bytes, block_offset, data)
+                        .write_views_at_byte_offset(
+                            &segment,
+                            unit_bytes,
+                            block_offset,
+                            data.into_iter().map(DiskWriteView::into_bytes).collect(),
+                        )
                         .await
                 };
                 (segment, result)

@@ -1,7 +1,7 @@
 use crate::{
     error::ValidationError,
-    file::{ContentFormat, FileContent, FileKind, FileRecord, MultipartPart, MultipartSession},
-    key::{CatalogScope, FileId, IcebergKey, OperationId},
+    file::{ContentFormat, FileContent, FileKind, FileRecord, MultipartPart},
+    key::{CatalogScope, IcebergKey, OperationId},
 };
 
 use super::TreeReclaimCursor;
@@ -26,8 +26,6 @@ pub struct GcCandidate {
     pub completed_round: u64,
     pub file: FileRecord,
     pub part: Option<MultipartPart>,
-    pub assembly: Option<Box<MultipartSession>>,
-    pub next_root: u16,
     pub cursor: TreeReclaimCursor,
 }
 
@@ -49,56 +47,6 @@ impl GcCandidate {
             suffix,
         }
     }
-    pub(crate) fn assembly_claim_key(&self) -> Option<IcebergKey> {
-        let session = self.assembly.as_ref()?;
-        let mut suffix = session.owner.table.table.as_bytes().to_vec();
-        suffix.extend_from_slice(session.owner.file.as_bytes());
-        Some(IcebergKey::Catalog {
-            catalog: session.context.catalog,
-            scope: CatalogScope::GcAssemblyClaim,
-            suffix,
-        })
-    }
-
-    pub(crate) fn assembly_file(session: &MultipartSession) -> Result<FileRecord, ValidationError> {
-        session.validate()?;
-        let checkpoint = session
-            .completion
-            .as_ref()
-            .and_then(|completion| completion.progress.writer.as_ref())
-            .ok_or(ValidationError::Record)?;
-        let file = FileRecord {
-            file: FileId::from_bytes(&checkpoint.root.digest[..16])?,
-            location: session
-                .owner
-                .table
-                .file(&format!("gc-checkpoints/{}.parquet", session.upload))?,
-            kind: FileKind::Unbound,
-            format: ContentFormat::Parquet,
-            length: checkpoint.root.logical_length,
-            digest: checkpoint.root.digest,
-            content: FileContent::Chunks {
-                root: Some(checkpoint.root.clone()),
-            },
-            hint: None,
-        };
-        file.validate()?;
-        Ok(file)
-    }
-
-    pub(crate) fn initial_cursor(&self) -> Result<TreeReclaimCursor, ValidationError> {
-        if let Some(session) = &self.assembly {
-            Ok(TreeReclaimCursor {
-                owner: session.owner,
-                frames: Vec::new(),
-                pending: None,
-                next_location: 0,
-            })
-        } else {
-            TreeReclaimCursor::new(&self.file)
-        }
-    }
-
     /// # Errors
     /// Rejects an invalid part tree or synthetic location.
     pub fn part_file(part: &MultipartPart) -> Result<FileRecord, ValidationError> {
@@ -107,26 +55,17 @@ impl GcCandidate {
             .owner
             .table
             .file(&format!("gc-parts/{}/{:05}.parquet", part.upload, part.number))?;
-        let (length, digest, content) = if let Some(tree) = &part.tree {
-            (
-                tree.length,
-                tree.digest,
-                FileContent::Chunks {
-                    root: tree.root.clone(),
-                },
-            )
-        } else {
-            let stream = part.stream.as_ref().ok_or(ValidationError::Record)?;
-            (stream.length, [0; 32], stream.content.clone())
-        };
         let file = FileRecord {
             file: part.owner.file,
             location,
             kind: FileKind::Unbound,
             format: ContentFormat::Parquet,
-            length,
-            digest,
-            content,
+            length: part.stream.length,
+            digest: [0; 32],
+            content: FileContent::Locations {
+                bytes: part.stream.bytes.clone(),
+                etag: part.stream.etag.clone(),
+            },
             hint: None,
         };
         file.validate()?;
@@ -171,22 +110,7 @@ impl GcCandidate {
         } else if self.cursor.next_location != 0 {
             return Err(ValidationError::Record);
         }
-        if let Some(session) = &self.assembly {
-            if self.part.is_some()
-                || Self::assembly_file(session)? != self.file
-                || self.cursor.owner != session.owner
-                || !matches!(
-                    session.phase,
-                    crate::file::MultipartPhase::Published
-                        | crate::file::MultipartPhase::Aborted
-                        | crate::file::MultipartPhase::Conflicted
-                )
-                || (self.next_root > 9 * 255 && self.next_root != u16::MAX)
-                || (self.phase == CandidatePhase::Complete && self.next_root != u16::MAX)
-            {
-                return Err(ValidationError::Record);
-            }
-        } else if self.next_root != 0 || self.cursor.owner.file != self.file.file {
+        if self.cursor.owner.file != self.file.file {
             return Err(ValidationError::Record);
         }
         if self
@@ -201,8 +125,7 @@ impl GcCandidate {
             || self.revision == 0
             || ((self.phase == CandidatePhase::Complete) != (self.completed_round != 0))
             || self.cursor.owner.table != self.file.location.table()
-            || (self.phase == CandidatePhase::Retained
-                && (self.cursor != self.initial_cursor()? || self.next_root != 0))
+            || (self.phase == CandidatePhase::Retained && self.cursor != TreeReclaimCursor::new(&self.file)?)
             || (self.phase == CandidatePhase::Complete
                 && (!self.cursor.frames.is_empty() || self.cursor.pending.is_some()))
         {

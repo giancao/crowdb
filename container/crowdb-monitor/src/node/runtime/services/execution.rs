@@ -241,18 +241,6 @@ async fn apply(
                     .args
                     .extend(["--log-dir".into(), logs.to_string_lossy().into_owned()]);
             }
-            if intent.kind == "access" {
-                service.env.insert(
-                    "CROWDB_ACCESS_LOG_DIR".into(),
-                    logs.to_string_lossy().into_owned(),
-                );
-                let credentials = crate::ServerCredentials::load_existing(&profile.paths.data_root)?;
-                for line in credentials.server_env().lines() {
-                    if let Some((name, value)) = line.split_once('=') {
-                        service.env.insert(name.into(), value.into());
-                    }
-                }
-            }
             let pid = processes
                 .start(&service, &std::collections::BTreeMap::new())
                 .await?;

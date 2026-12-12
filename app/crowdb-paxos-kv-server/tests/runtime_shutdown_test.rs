@@ -120,6 +120,38 @@ async fn group_removal_that_names_another_replica_removes_nothing() {
     fixture.assert_retained();
 }
 
+/// A store removal that names the store as empty removes nothing of a
+/// store that holds a group: the caller gives back a store it created, and
+/// another group came to it meanwhile. Once the group is gone the same
+/// request removes the store.
+#[tokio::test(flavor = "current_thread")]
+async fn store_removal_that_names_the_store_empty_keeps_a_store_with_a_group() {
+    let mut fixture = TestRuntimeShutdown::start().await;
+    let (status, body) = fixture.request_for_empty_store(Method::DELETE, "/stores/1").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains("store 1 is not empty"), "{body}");
+    fixture.assert_retained();
+
+    let next = fixture.group().membership_epoch() + 1;
+    let (status, body) = fixture
+        .request_at_epoch(Method::DELETE, "/stores/1/groups/1", Some(next))
+        .await;
+    assert!(
+        status == StatusCode::OK || body.contains("old Tree release"),
+        "{status}: {body}"
+    );
+    drop(fixture.group.take());
+    tokio::time::timeout(DEADLINE, fixture.registry.wait_management_idle())
+        .await
+        .unwrap();
+    assert!(fixture.store.get_group(1).is_none());
+    let (status, body) = fixture.request_for_empty_store(Method::DELETE, "/stores/1").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(fixture.registry.get_store(1).is_none());
+    let (status, body) = fixture.request_for_empty_store(Method::DELETE, "/stores/1").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
 /// A voting replica holds slot 2 of a commit prefix it cannot reach: slot
 /// 1 never arrives. A membership change took it out of its group, and the
 /// removal names the epoch that change installs: what the replica accepted
@@ -180,9 +212,13 @@ async fn group_removal_waits_for_independent_block_reader_after_tree_close() {
     drop(tree);
     drop(fixture.group.take());
 
-    let (status, body) = fixture.request(Method::DELETE, "/stores/1/groups/1").await;
+    let path = "/stores/1/groups/1";
+    let (status, body) = fixture.request(Method::DELETE, path).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert!(body.contains("old Tree release"), "{body}");
+    let (status, body) = fixture.request(Method::DELETE, path).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(body.contains("a node directory operation is executing"), "{body}");
     tokio::time::timeout(DEADLINE, closed.wait())
         .await
         .unwrap()
@@ -199,6 +235,8 @@ async fn group_removal_waits_for_independent_block_reader_after_tree_close() {
         .unwrap();
     assert!(!fixture.engine_marker.exists());
     assert!(!fixture.wal_marker.exists());
+    let (status, body) = fixture.request(Method::DELETE, path).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 }
 
 #[tokio::test(flavor = "current_thread")]

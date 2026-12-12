@@ -110,6 +110,65 @@ async fn a_replica_without_a_journal_keeps_its_applied_slots_in_memory() {
     assert_eq!(replica.accepted_at(3).await, Some(entry(3)));
 }
 
+/// A vote compares the candidate's log with the replica's accepted tip.
+/// The tip is the same once the applied slots have left memory: a replica
+/// with a journal, which holds only the tip's entry, grants and refuses
+/// the same candidates as one without a journal, which holds every entry.
+#[tokio::test]
+async fn a_vote_compares_the_same_log_tip_once_applied_slots_left_memory() {
+    use crowdb_paxos_kv::cluster::replica::{ReplicaHandler, VoteRequestPayload};
+
+    let wal = WalEngine::create(
+        Arc::new(IoBackend::MemBlock(MemBlockDevice::new())),
+        WalConfig {
+            wal_disks: vec![PathBuf::from("/journal")],
+            ..WalConfig::default()
+        },
+        1,
+    )
+    .await
+    .unwrap();
+    let mut cleared = PxLocalReplica::new(2, PxLocalReplicaRole::Follower);
+    cleared.set_wal(wal);
+    let kept = PxLocalReplica::new(2, PxLocalReplicaRole::Follower);
+    for replica in [&cleared, &kept] {
+        accept_and_apply(replica, 5).await;
+        replica.clear_vote_lockout();
+    }
+    assert_eq!(cleared.acceptor.retained_slots(), 1);
+    assert_eq!(kept.acceptor.retained_slots(), 5);
+    assert_eq!(cleared.accepted_log_tip(), kept.accepted_log_tip());
+
+    // The tip of both is (term 1, slot 5).
+    let candidate = |tip_term, tip_slot| VoteRequestPayload {
+        term: 2,
+        candidate_id: 3,
+        accepted_log_tip_slot: tip_slot,
+        accepted_log_tip_term: tip_term,
+        membership_epoch: 0,
+    };
+    for (tip_term, tip_slot, up_to_date) in [(1, 4, false), (0, 9, false), (1, 5, true), (1, 6, true)] {
+        for replica in [&cleared, &kept] {
+            let reply = replica
+                .on_pre_vote(candidate(tip_term, tip_slot), 1)
+                .await
+                .unwrap();
+            assert_eq!(
+                reply.granted,
+                up_to_date,
+                "candidate tip ({tip_term}, {tip_slot}) against {:?}",
+                replica.accepted_log_tip()
+            );
+        }
+    }
+    for replica in [&cleared, &kept] {
+        let refused = replica.on_request_vote(candidate(1, 4), 1).await.unwrap();
+        assert!(!refused.granted);
+        let granted = replica.on_request_vote(candidate(1, 5), 1).await.unwrap();
+        assert!(granted.granted);
+    }
+}
+
 /// A restart does not load the journal behind the engine's coverage: the
 /// sealed segment that holds only covered slots is not read, and the
 /// covered slots of the other segments are not kept in memory. What other

@@ -41,8 +41,7 @@ impl GcRepository {
             completed_round: 0,
             file: deleted.file.clone(),
             part: None,
-            assembly: None,
-            next_root: 0,
+
             cursor: TreeReclaimCursor::new(&deleted.file)?,
         };
         self.claim_candidate(&candidate).await

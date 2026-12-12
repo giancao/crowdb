@@ -1100,7 +1100,7 @@ async fn retire_removed_replica_id(
     replica_id: u64,
     removing: Reporter<'_>,
 ) -> Result<()> {
-    super::replica_join::after_step_down(removing, || async {
+    super::replica_join::after_step_down(removing, ctx.timing.step_down_election, || async {
         ctx.membership()
             .retire_replica_id(store_id, group_id, replica_id)
             .await

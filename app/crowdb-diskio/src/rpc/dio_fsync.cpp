@@ -22,9 +22,9 @@ crowdb::rpc::OutFrame *DiskioServer::handle_fsync(crowdb::rpc::Frame *request, c
 {
     uint64_t req_id      = request->request_id;
     uint64_t create_nano = request->rpc_create_nano;
-    uint16_t msg_type    = static_cast<uint16_t>(rproto::FBMsgType_EDiskFsyncResponse);
+    auto     msg_type    = static_cast<uint16_t>(rproto::FBMsgType_EDiskFsyncResponse);
 
-    auto *fb_req = decode_disk_request<dproto::FBDiskFsyncRequest>(*request);
+    const auto *fb_req = decode_disk_request<dproto::FBDiskFsyncRequest>(*request);
     if (fb_req == nullptr) {
         delete request;
         send_error_response(conn, req_id, create_nano, msg_type, static_cast<int16_t>(dproto::FBDiskIoRetCode_IoError));

@@ -123,7 +123,7 @@ TEST(R6, PublishedSnapshotStaysConsistentAcrossInstallSnapshot)
     EXPECT_TRUE(old_root.expired());
 }
 
-// R6 scenario 3: concurrent readers + install_snapshot churn, no UAF.
+// Scenario 3: concurrent readers + install_snapshot churn, no UAF.
 // Threads do snapshot_view() and get_async() while install_snapshot()
 // repeatedly replaces the tree. The refcount + EBR composition must keep
 // every borrowed value alive until its handle drops.

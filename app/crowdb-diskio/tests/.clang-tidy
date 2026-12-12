@@ -1,0 +1,6 @@
+# Inherit every repository check; only drop diagnostics whose cause lives in
+# a third-party test-framework macro instead of CROWDB code.
+InheritParentConfig: true
+# The checker does not model gtest's ASSERT_TRUE(optional.has_value()) as the
+# guard for the access that follows it.
+Checks: '-bugprone-unchecked-optional-access'

@@ -1,6 +1,6 @@
 use super::{Error, StagedCommitRequest, TableCreationOutcome, TableCreationRequest, TableCreator};
 use crate::{
-    catalog::{check_context, CatalogStorageLayout},
+    catalog::check_context,
     commit::{evaluate_table_create_commit, CommitRequest, CommitRequestLimits, TableUpdate},
     error::ValidationError,
     file::TableLocation,
@@ -52,14 +52,12 @@ impl TableCreator {
             body: Vec::new(),
             timestamp_ms: request.timestamp_ms,
         };
-        let layout = self.storage_layout(request.context).await?;
-        let parent = self.direct_parent(&creation, layout).await?;
-        if table.catalog != request.context.catalog
-            || table.storage_namespace != (layout == CatalogStorageLayout::Native).then_some(parent.namespace)
-        {
+        self.validate_catalog(request.context).await?;
+        let parent = self.direct_parent(&creation).await?;
+        if table.catalog != request.context.catalog || table.storage_namespace != parent.namespace {
             return Err(ValidationError::IdentityMismatch.into());
         }
-        let mut target = super::super::direct::target(&creation, parent.namespace, &request.name, layout)?;
+        let mut target = super::super::direct::target(&creation, parent.namespace, &request.name)?;
         target.table = table.table;
         target.metadata_location =
             table.file(&format!("metadata/1-{}.metadata.json", target.metadata_file))?;
@@ -71,7 +69,7 @@ impl TableCreator {
         self.validate_response_size(&body)?;
         crate::commit::publication::write_metadata_file(
             self.store.clone(),
-            self.blocks.clone().ok_or(crate::catalog::CatalogError::Busy)?,
+            self.blocks.clone(),
             request.context,
             &evaluated.document,
         )

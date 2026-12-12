@@ -89,10 +89,12 @@ async fn epoch_replay_and_authority_bootstrap() {
     epoch_write(&client, &base, REMOTES, 99, &remote, 409).await;
     let rejected = request(&client, &base, Method::GET, REMOTES, Value::Null, 200).await;
     assert!(rejected["remotes"].as_array().unwrap().is_empty());
-    epoch_write(&client, &base, REMOTES, 1, &remote, 200).await;
-    epoch_write(&client, &base, REMOTES, 1, &remote, 200).await;
+    // The group holds the first epoch from its creation: its first install
+    // is epoch two, and the same epoch again is a retry of that install.
+    epoch_write(&client, &base, REMOTES, 2, &remote, 200).await;
+    epoch_write(&client, &base, REMOTES, 2, &remote, 200).await;
     let conflicting = json!([{ "replica_id": 2, "endpoint": format!("{ip}:7010"), "voting": true }]);
-    epoch_write(&client, &base, REMOTES, 1, &conflicting, 409).await;
+    epoch_write(&client, &base, REMOTES, 2, &conflicting, 409).await;
     let persisted = request(&client, &base, Method::GET, REMOTES, Value::Null, 200).await;
     assert_eq!(persisted["remotes"][0]["endpoint"], format!("{ip}:7009"));
     request(
@@ -104,6 +106,7 @@ async fn epoch_replay_and_authority_bootstrap() {
         201,
     )
     .await;
-    // A fresh local group must accept an authority already at epoch two.
+    // A fresh local group installs the epoch after its first, and no other.
+    epoch_write(&client, &base, "/stores/0/groups/2/remotes", 3, &remote, 409).await;
     epoch_write(&client, &base, "/stores/0/groups/2/remotes", 2, &remote, 200).await;
 }

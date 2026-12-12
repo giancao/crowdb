@@ -33,7 +33,27 @@ test('Dataset native: import', async ({ page, request }) => {
   const local = (await page.getByTestId('editing-resource-id').textContent())!;
   await page.getByRole('button', { name: 'Save Draft', exact: true }).click();
   await expect(page.getByText('Saved locally', { exact: true })).toBeVisible();
+  const retiredId = 'f'.repeat(32);
+  await page.evaluate(({ resource, retiredId }) => new Promise<void>((resolve, reject) => {
+    const open = indexedDB.open('crowdb-dataset-requests-v2', 1);
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      const tx = db.transaction('requests', 'readwrite');
+      const store = tx.objectStore('requests');
+      const keys = store.getAllKeys();
+      keys.onsuccess = () => {
+        const key = keys.result.find(key => typeof key === 'string' && key.endsWith(`:${resource}`));
+        if (typeof key !== 'string') { tx.abort(); return; }
+        const current = store.get(key);
+        current.onsuccess = () => store.put({ ...current.result, resource: retiredId }, key.slice(0, -33));
+      };
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onabort = () => { db.close(); reject(tx.error ?? new Error('Missing saved draft')); };
+    };
+  }), { resource: local, retiredId });
   await page.reload(); await resumeDraft(page, name, local, true);
+  await expect(page.getByTitle(retiredId, { exact: true })).toHaveCount(0);
   await expect(page.getByLabel('text for sample-1', { exact: true })).toHaveValue('native import payload');
   await step('new Field text and file stay in the selected first row', async () => {
     await addSample(page, 'sample-2');

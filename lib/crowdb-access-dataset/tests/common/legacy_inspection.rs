@@ -222,8 +222,8 @@ pub async fn fixture(
         state: PublicationState::Published,
     };
     let bytes = bincode::serialize(&TestVersioned {
-        version: 1,
-        payload: SnapshotRecord { publication },
+        version: 2,
+        payload: (SnapshotRecord { publication }, 86_400_u64),
     })
     .unwrap();
     store

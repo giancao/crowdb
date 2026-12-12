@@ -35,7 +35,6 @@ pub async fn prepare(store: Arc<RoutedCatalogStore>, context: CatalogContext) ->
         admission_fence: 1,
         mutation_revision: 1,
         lifecycle: NamespaceLifecycle::Ready,
-        pending_operation: None,
         creating_child: None,
         rename: None,
         properties: NamespaceProperties::new(BTreeMap::from([("gone".into(), "old".into())])).unwrap(),
@@ -81,7 +80,6 @@ pub async fn prepare(store: Arc<RoutedCatalogStore>, context: CatalogContext) ->
         .unwrap()
         .unwrap();
     assert_eq!(applied.property_revision, 2);
-    assert!(applied.pending_operation.is_none());
     assert!(applied.rename.is_none());
     assert!(!applied.properties.entries().contains_key("gone"));
     assert_eq!(before, super::scan::catalog_keys(&store, context).await);
@@ -106,7 +104,6 @@ pub async fn verify(store: Arc<RoutedCatalogStore>, request: &NamespacePropertyR
     assert_eq!(authority.property_revision, 2);
     assert_eq!(authority.name_epoch, 1);
     assert_eq!(authority.admission_fence, 1);
-    assert_eq!(authority.pending_operation, None);
     assert_eq!(
         authority.properties.entries().get("owner").unwrap(),
         "survives-restart"

@@ -1,26 +1,9 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-use super::{
-    super::ApiError,
-    composition_models::{CompositionSource, Schema},
-    split_models::{DraftSplit, Policy},
-    split_responses,
-};
-use crowdb_access_dataset::{
-    composition::{CompositionDraft, CompositionError, CompositionUploadStatus},
-    SnapshotReclaimError, UploadReclaimError,
-};
+use super::super::ApiError;
+use crowdb_access_dataset::{composition::CompositionError, SnapshotReclaimError, UploadReclaimError};
 use hyper::StatusCode;
-use serde_json::{json, Value};
-
-pub(super) fn draft(d: CompositionDraft, uploads: &CompositionUploadStatus) -> Value {
-    json!({"operation":d.record.operation.to_string(), "revision":d.record.revision.to_string(), "parent":d.record.parent.map(|v|v.to_string()), "source":CompositionSource::from(d.record.source),
-        "parent_split_revision":d.record.parent_split_revision.map(|v|v.to_string()), "schema":Schema::from(d.schema), "splits":d.splits.into_iter().map(DraftSplit::from).collect::<Vec<_>>(), "policy":Policy::from(d.policy),
-        "progress":split_responses::progress(&d.record.progress), "source_lease_deadline":d.record.source_lease_deadline.to_string(),
-        "preparation":d.preparation.map(|p| json!({"snapshot":p.candidate.to_string(), "split_preview":p.split_preview.map(split_responses::preview)})),
-        "uploads":{"publication_ready":uploads.publication_ready, "staged_uploads":uploads.staged_uploads.to_string(), "candidate_uploads":uploads.candidate_uploads.to_string()}})
-}
 
 impl From<CompositionError> for ApiError {
     fn from(error: CompositionError) -> Self {

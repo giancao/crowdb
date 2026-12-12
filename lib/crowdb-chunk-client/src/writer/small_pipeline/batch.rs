@@ -1,3 +1,4 @@
+use crowdb_diskio_client::DiskWriteView;
 use std::collections::VecDeque;
 
 use super::{
@@ -22,17 +23,29 @@ impl OwnedChunk {
             .id
             .ok_or_else(|| IoError::AllocationFailed("shared chunk missing id".into()))?;
         let (locations, views) = pack_batch(batch, chunk_id, start, unit_bytes)?;
+        let mut padding = 0;
         for (object, location) in batch.iter_mut().zip(&locations) {
+            padding += u64::from(location.padding_length);
             if let Some(intent) = &object.intent {
                 intent.before_write(location).await?;
             }
         }
-        let mut remaining: VecDeque<Bytes> = views.into();
+        let mut remaining: VecDeque<DiskWriteView> = views.into();
         let mut first = true;
         while !remaining.is_empty() {
             self.maintain_lease().await?;
             self.ensure_strip().await?;
-            let views = take_views(&mut remaining, self.remaining_in_strip() as usize);
+            let mut available = self.remaining_in_strip() as usize;
+            let mut views = Vec::new();
+            while available > 0 {
+                let Some(front) = remaining.front_mut() else { break };
+                let count = available.min(front.len());
+                views.push(front.split_to(count));
+                if front.is_empty() {
+                    remaining.pop_front();
+                }
+                available -= count;
+            }
             self.write_view_strip(
                 views,
                 if first {
@@ -48,18 +61,21 @@ impl OwnedChunk {
         if self.cursor != start + physical_bytes as u64 {
             return Err(IoError::Internal("shared batch physical length mismatch".into()));
         }
+        if self.policy.chunk_type.is_shared_object() {
+            metrics.record_shared_class(unit_bytes, batch.len(), physical_bytes as u64 - padding, padding);
+        }
         metrics.record_batch(batch.len(), logical_bytes);
         Ok(locations)
     }
 
     async fn write_view_strip(
         &mut self,
-        views: Vec<Bytes>,
+        views: Vec<DiskWriteView>,
         counts: (usize, usize, usize),
         metrics: &SmallWriteMetrics,
     ) -> Result<()> {
         let strip = self.current_strip()?.clone();
-        let written: usize = views.iter().map(Bytes::len).sum();
+        let written: usize = views.iter().map(DiskWriteView::len).sum();
         let end = self.cursor + written as u64;
         if self.lease.expired() {
             return Err(IoError::WriterLeaseExpired);
@@ -71,7 +87,7 @@ impl OwnedChunk {
             self.metrics
                 .shadow_bytes
                 .fetch_sub(shadow.capacity() as u64, std::sync::atomic::Ordering::Relaxed);
-            self.retained_views.push(shadow.freeze());
+            self.retained_views.push(DiskWriteView::Data(shadow.freeze()));
         }
         let retained_count = self.retained_views.len();
         self.retained_views.extend(views.iter().cloned());
@@ -87,7 +103,7 @@ impl OwnedChunk {
         );
         let result = self
             .mirror_flow
-            .write_views(
+            .write_extents(
                 &mut self.chunk,
                 strip.strip_sequence,
                 block_offset,
@@ -137,15 +153,12 @@ fn take_views(source: &mut VecDeque<Bytes>, mut length: usize) -> Vec<Bytes> {
     views
 }
 
-/// Zero bytes appended after an object's last frame to complete its bitmap unit.
-static PADDING: [u8; 4096] = [0; 4096];
-
 fn pack_batch(
     batch: &mut [PendingObject],
     chunk_id: super::ChunkId,
     start: u64,
     unit_bytes: u32,
-) -> Result<(Vec<Location>, Vec<Bytes>)> {
+) -> Result<(Vec<Location>, Vec<DiskWriteView>)> {
     let mut views = Vec::new();
     let mut copied = 0usize;
     let mut locations = Vec::with_capacity(batch.len());
@@ -157,15 +170,25 @@ fn pack_batch(
     let frame_type = crowdb_protocol::frame::chunk_frame_type(chunk_id)
         .map_err(|error| IoError::WriteFailed(error.to_string()))?;
     for object in batch {
-        let frame_length = if let Some(owner) = &mut object.framed {
+        let frame_length = super::frame_bytes(object.len)?;
+        let padding = super::allocated_bytes(object.len, unit_bytes)? - frame_length;
+        let padding_length = u16::try_from(padding)
+            .map_err(|_| IoError::WriteFailed("shared frame padding exceeds u16".into()))?;
+        if let Some(owner) = &mut object.framed {
             let mut end = 0;
-            let mut logical = 0usize;
             for index in 0..owner.frame_count() {
-                logical += owner
-                    .frame_payload_len(index)
-                    .ok_or_else(|| IoError::WriteFailed("missing frame payload".into()))?;
                 let range = owner
-                    .finalize_frame(index, frame_type, chunk_id, write_time_debug_ms)
+                    .finalize_frame_with_padding(
+                        index,
+                        frame_type,
+                        chunk_id,
+                        write_time_debug_ms,
+                        if index + 1 == owner.frame_count() {
+                            padding_length
+                        } else {
+                            0
+                        },
+                    )
                     .map_err(|error| IoError::WriteFailed(error.to_string()))?;
                 if range.start != end {
                     return Err(IoError::WriteFailed(
@@ -174,7 +197,7 @@ fn pack_batch(
                 }
                 end = range.end;
             }
-            if logical != object.len || end != super::frame_bytes(object.len)? {
+            if end != frame_length {
                 return Err(IoError::WriteFailed(
                     "small object frame geometry mismatch".into(),
                 ));
@@ -182,9 +205,10 @@ fn pack_batch(
             views.extend(
                 owner
                     .views(0..end)
-                    .map_err(|error| IoError::WriteFailed(error.to_string()))?,
+                    .map_err(|error| IoError::WriteFailed(error.to_string()))?
+                    .into_iter()
+                    .map(DiskWriteView::Data),
             );
-            end
         } else {
             let mut fragments: VecDeque<Bytes> = object.fragments.iter().cloned().collect();
             let mut remaining = object.len;
@@ -197,34 +221,31 @@ fn pack_batch(
                     ));
                 }
                 views.extend(
-                    crowdb_protocol::frame::encode_frame_views(
+                    crowdb_protocol::frame::encode_frame_views_with_padding(
                         frame_type,
                         chunk_id,
                         payload,
                         write_time_debug_ms,
+                        if remaining == length { padding_length } else { 0 },
                     )
-                    .map_err(|error| IoError::WriteFailed(error.to_string()))?,
+                    .map_err(|error| IoError::WriteFailed(error.to_string()))?
+                    .into_iter()
+                    .map(DiskWriteView::Data),
                 );
                 remaining -= length;
             }
-            super::frame_bytes(object.len)?
-        };
-        // Each object owns whole bitmap units: pad to the next unit boundary.
-        let mut padding = super::allocated_bytes(object.len, unit_bytes)? - frame_length;
+        }
         locations.push(Location {
             chunk_id: Some(chunk_id),
             offset: start + copied as u64,
             length: frame_length as u64,
             logical_offset: 0,
             logical_length: object.len as u64,
-            padding_length: u32::try_from(padding)
-                .map_err(|error| IoError::WriteFailed(error.to_string()))?,
+            padding_length: u32::from(padding_length),
         });
         copied += frame_length + padding;
-        while padding > 0 {
-            let chunk = padding.min(PADDING.len());
-            views.push(Bytes::from_static(&PADDING[..chunk]));
-            padding -= chunk;
+        if padding > 0 {
+            views.push(DiskWriteView::Padding(padding_length));
         }
     }
     Ok((locations, views))

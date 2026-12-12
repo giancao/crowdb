@@ -19,7 +19,7 @@ pub struct DdbDiskGroupContainer {
     pub(crate) instance_id: u64,
     pub(crate) degraded: AtomicBool,
     pub(crate) lifecycle: LifecycleState,
-    /// Epoch millis of the last successful keepalive sync (R74
+    /// Epoch millis of the last successful keepalive sync (the
     /// `last_sync_age_secs` gauge). Initialized to construction time
     /// so the age starts at 0.
     last_sync_at_ms: AtomicU64,
@@ -119,7 +119,7 @@ impl DdbDiskGroupContainer {
         self.last_sync_at_ms.store(now_ms(), Ordering::Release);
     }
 
-    /// Seconds since the last successful sync (R74 `last_sync_age_secs`).
+    /// Seconds since the last successful sync (`last_sync_age_secs`).
     #[must_use]
     pub fn last_sync_age_secs(&self) -> u64 {
         let last = self.last_sync_at_ms.load(Ordering::Acquire);
@@ -127,7 +127,7 @@ impl DdbDiskGroupContainer {
         (now.saturating_sub(last)) / 1000
     }
 
-    /// Number of owned disk-groups (R74 `owned_disk_group_count` gauge).
+    /// Number of owned disk-groups (`owned_disk_group_count` gauge).
     #[must_use]
     pub fn disk_group_count(&self) -> usize {
         self.disk_groups.load().len()

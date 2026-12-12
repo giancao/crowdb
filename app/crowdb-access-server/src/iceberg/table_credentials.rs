@@ -37,7 +37,7 @@ pub(super) struct TableFileConfig {
 
 #[derive(Clone, Copy)]
 pub(super) struct TableFileTarget<'a> {
-    pub(super) storage_namespace: Option<crowdb_access_iceberg::key::NamespaceId>,
+    pub(super) storage_namespace: crowdb_access_iceberg::key::NamespaceId,
     pub(super) namespace: &'a NamespaceIdentifier,
     pub(super) name: &'a str,
     pub(super) table: TableId,
@@ -63,14 +63,11 @@ impl TableFileConfig {
         let endpoint = request_host.and_then(|host| self.endpoint_for_host(host));
         let mut properties =
             self.properties(target.namespace, target.name, target.table, endpoint.as_deref());
-        if target.storage_namespace.is_some() {
-            if let Some(namespace) = target.storage_namespace {
-                let endpoint = properties
-                    .get_mut("client.refresh-credentials-endpoint")
-                    .ok_or_else(service_unavailable)?;
-                write!(endpoint, "&storage-namespace-id={namespace}").expect("string writes do not fail");
-            }
-        }
+        let refresh = properties
+            .get_mut("client.refresh-credentials-endpoint")
+            .ok_or_else(service_unavailable)?;
+        write!(refresh, "&storage-namespace-id={}", target.storage_namespace)
+            .expect("string writes do not fail");
         if target.staged {
             let endpoint = properties
                 .get_mut("client.refresh-credentials-endpoint")
@@ -227,6 +224,11 @@ impl TableCredentials {
         let (table, version, staged, storage_namespace) = if let Some(selected) =
             selected.filter(|selected| selector.map_or(true, |table| table == selected.head.table))
         {
+            if storage_namespace
+                .is_some_and(|identity| identity != selected.head.storage_location().storage_namespace)
+            {
+                return Err(missing_table());
+            }
             self.tables
                 .ensure_current(context, &selected)
                 .await
@@ -239,11 +241,13 @@ impl TableCredentials {
             )
         } else {
             let table = selector.ok_or_else(missing_table)?;
+            let storage_namespace = storage_namespace
+                .filter(|identity| *identity == parent.namespace)
+                .ok_or_else(missing_table)?;
             let version = version.ok_or_else(bad_request)?;
             if !principal.namespace_write
                 || cleanup
                 || parent.lifecycle != crowdb_access_iceberg::namespace::NamespaceLifecycle::Ready
-                || storage_namespace.is_some_and(|identity| identity != parent.namespace)
             {
                 return Err(missing_table());
             }
@@ -296,7 +300,7 @@ impl TableCredentials {
     ) -> Result<Option<FileDelegationTarget>, IcebergErrorResponse> {
         let key = storage_head_key(crowdb_access_iceberg::file::TableLocation {
             catalog: context.catalog,
-            storage_namespace: Some(namespace),
+            storage_namespace: namespace,
             table,
         });
         let Some(value) = self
@@ -321,7 +325,7 @@ impl TableCredentials {
         }
         Ok(Some(FileDelegationTarget {
             table,
-            storage_namespace: Some(namespace),
+            storage_namespace: namespace,
             format_version: head.format_version,
             staged: false,
         }))
@@ -343,11 +347,7 @@ impl TableCredentials {
         {
             return Err(service_unavailable());
         }
-        if target.storage_namespace.is_some()
-            != (authority.storage_layout == crowdb_access_iceberg::catalog::CatalogStorageLayout::Native)
-        {
-            return Err(missing_table());
-        }
+
         if !authority
             .capabilities
             .supports(target.format_version, FormatAction::Read)

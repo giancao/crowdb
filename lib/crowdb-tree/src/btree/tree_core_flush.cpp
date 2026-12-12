@@ -73,11 +73,12 @@ try {
         std::shared_ptr<FlushOperation> operation;
         status = state_->flush->prepare(preparation, &operation, &blocked);
         if (status.ok()) {
-            status = operation->wait();
-            if (!status.ok() && operation->result().admission_stale) {
+            FlushResult report;
+            status = operation->wait(&report);
+            if (!status.ok() && report.admission_stale) {
                 continue;
             }
-            if (status.ok() && operation->result().published_coverage < requested) {
+            if (status.ok() && report.published_coverage < requested) {
                 continue;
             }
             if (status.ok()) {

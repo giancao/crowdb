@@ -10,7 +10,7 @@ namespace crowdb::protocol
 {
 
 // Physical length of the frame that starts with these bytes. Only the magic,
-// type, flags and stored length are read, so a scanner can size its read.
+// type, flags, stored length and padding length are read, so a scanner can size its read.
 [[nodiscard]] inline FrameError frame_length_from_prefix(std::span<const uint8_t> bytes, size_t *length)
 {
     if (bytes.size() < kFrameHeaderPrefixBytes) {
@@ -19,15 +19,23 @@ namespace crowdb::protocol
     if (bytes[0] != kFrameMagic[0] || bytes[1] != kFrameMagic[1]) {
         return FrameError::UnknownMagic;
     }
-    if (!frame_type(bytes[2]).has_value()) {
+    const auto type = frame_type(bytes[2]);
+    if (!type.has_value()) {
         return FrameError::UnknownType;
     }
-    const uint8_t flags = bytes[3];
-    if ((flags & ~(kFrameFlagExtended | kFrameFlagContinuation)) != 0 || flags == kFrameFlagContinuation) {
+    const uint8_t flags   = bytes[3];
+    size_t        padding = 0;
+    if ((flags & kFrameFlagPadded) != 0) {
+        padding = read_u16_le(bytes.data() + 7);
+        if (flags != kFrameFlagPadded || !is_shared_object_frame(*type) || padding == 0) {
+            return FrameError::InvalidFlags;
+        }
+    }
+    else if ((flags & ~(kFrameFlagExtended | kFrameFlagContinuation)) != 0 || flags == kFrameFlagContinuation) {
         return FrameError::InvalidFlags;
     }
     const size_t header   = (flags & kFrameFlagExtended) == 0 ? kFrameHeaderBytes : kFrameExtendedHeaderBytes;
-    const size_t physical = header + read_u16_le(bytes.data() + 5) + kFrameFooterBytes;
+    const size_t physical = header + read_u16_le(bytes.data() + 5) + kFrameFooterBytes + padding;
     if (physical > kMaxFrameBytes) {
         return FrameError::FrameTooLarge;
     }
@@ -61,6 +69,10 @@ namespace crowdb::protocol
                        .stored_bytes = read_u16_le(bytes.data() + 5),
                        .clear_bytes  = read_u16_le(bytes.data() + 7),
                        .raw_bytes    = read_u16_le(bytes.data() + 9)};
+    if ((flags & kFrameFlagPadded) != 0) {
+        header.padding_length = header.clear_bytes;
+        header.clear_bytes    = 0;
+    }
     if ((flags & kFrameFlagExtended) != 0) {
         header.extension = {.kind  = (flags & kFrameFlagContinuation) == 0 ? FrameExtensionKind::First
                                                                            : FrameExtensionKind::Continuation,
@@ -78,21 +90,17 @@ namespace crowdb::protocol
 
 // Parse and verify one complete frame: header ranges, CRC, then the id and the
 // type it implies. The payload is returned as stored; nothing is decompressed.
-[[nodiscard]] inline FrameError parse_frame(std::span<const uint8_t> bytes, FrameChunkId expected_chunk_id,
-                                            ParsedFrame *out)
+[[nodiscard]] inline FrameError parse_frame_content(std::span<const uint8_t> bytes, FrameChunkId expected_chunk_id,
+                                                    ParsedFrame *out)
 {
-    size_t physical_length = 0;
-    if (const auto error = frame_length_from_prefix(bytes, &physical_length); error != FrameError::Ok) {
-        return error;
-    }
     FrameHeader header;
     if (const auto error = parse_frame_header(bytes, &header); error != FrameError::Ok) {
         return error;
     }
-    if (bytes.size() < physical_length) {
+    if (bytes.size() < header.encoded_length()) {
         return FrameError::Incomplete;
     }
-    const size_t footer_start = physical_length - kFrameFooterBytes;
+    const size_t footer_start = header.encoded_length() - kFrameFooterBytes;
     if (crowdb::common::crc32c(bytes.data(), footer_start) != read_u32_le(bytes.data() + footer_start)) {
         return FrameError::ChecksumMismatch;
     }
@@ -117,8 +125,25 @@ namespace crowdb::protocol
             .payload             = bytes.subspan(header.header_bytes(), header.stored_bytes),
             .chunk_id            = chunk_id,
             .write_time_debug_ms = write_time,
-            .physical_length     = physical_length,
+            .physical_length     = header.encoded_length() + header.padding_length,
         };
+    }
+    return FrameError::Ok;
+}
+
+// A disk scan must have the whole span before advancing to the next frame.
+[[nodiscard]] inline FrameError parse_frame(std::span<const uint8_t> bytes, FrameChunkId expected_chunk_id,
+                                            ParsedFrame *out)
+{
+    ParsedFrame parsed;
+    if (const auto error = parse_frame_content(bytes, expected_chunk_id, &parsed); error != FrameError::Ok) {
+        return error;
+    }
+    if (bytes.size() < parsed.physical_length) {
+        return FrameError::Incomplete;
+    }
+    if (out != nullptr) {
+        *out = parsed;
     }
     return FrameError::Ok;
 }
@@ -136,16 +161,17 @@ namespace crowdb::protocol
     size_t offset = 0;
     while (offset < bytes.size()) {
         ParsedFrame      frame;
-        const FrameError error = parse_frame(bytes.subspan(offset), expected_chunk_id, &frame);
+        const FrameError error = parse_frame_content(bytes.subspan(offset), expected_chunk_id, &frame);
         if (error != FrameError::Ok) {
             return error;
         }
         if (frame.header.type != expected_type || frame.header.extension.kind != FrameExtensionKind::None ||
-            frame.header.codec != FrameCodec::None || frame.physical_length > bytes.size() - offset) {
+            frame.header.codec != FrameCodec::None ||
+            (frame.header.padding_length != 0 && frame.header.encoded_length() != bytes.size() - offset)) {
             return FrameError::InvalidExtension;
         }
         payload->insert(payload->end(), frame.payload.begin(), frame.payload.end());
-        offset += frame.physical_length;
+        offset += frame.header.encoded_length();
     }
     return payload->size() == logical_length ? FrameError::Ok : FrameError::Incomplete;
 }
@@ -158,15 +184,16 @@ namespace crowdb::protocol
 {
     size_t offset = 0;
     while (offset < bytes.size()) {
-        const auto remaining       = bytes.subspan(offset);
-        size_t     physical_length = 0;
-        if (const auto error = frame_length_from_prefix(remaining, &physical_length); error != FrameError::Ok) {
+        const auto  remaining = bytes.subspan(offset);
+        FrameHeader header;
+        if (const auto error = parse_frame_header(remaining, &header); error != FrameError::Ok) {
             return error;
         }
+        const size_t physical_length = header.encoded_length() + header.padding_length;
         if (physical_length > remaining.size()) {
             return FrameError::Incomplete;
         }
-        const size_t     footer_start = physical_length - kFrameFooterBytes;
+        const size_t     footer_start = header.encoded_length() - kFrameFooterBytes;
         ParsedFrame      frame;
         const FrameError error = parse_frame(remaining.first(physical_length),
                                              {.high = read_u64_be(remaining.data() + footer_start + 4),

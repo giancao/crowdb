@@ -24,6 +24,23 @@ pub(super) fn partition_matches_entry(partition: &Partition, entry: &ChunkKvRang
         && snapshot.stream_name == entry.artifact.stream_name
 }
 
+pub(super) fn prepared_transfer_target_matches(
+    partition: &Partition,
+    entry: &ChunkKvRangeCatalogEntry,
+) -> bool {
+    let snapshot = partition.snapshot();
+    let stale_overlay = entry.artifact.tail_overlay.is_none() && partition.is_prepared_split_child();
+    !stale_overlay
+        && snapshot.lifecycle == PartitionLifecycle::Prepared
+        && partition.tree_id() == entry.artifact.tree_id
+        && snapshot.partition_id.high == entry.partition_id.high
+        && snapshot.partition_id.low == entry.partition_id.low
+        && snapshot.ownership_epoch == entry.owner_epoch
+        && snapshot.range.start.as_deref() == Some(entry.range.start.as_slice())
+        && snapshot.range.end == entry.range.end
+        && snapshot.stream_name == entry.artifact.stream_name
+}
+
 pub(super) fn local_partition_for_entry(
     partition: &Partition,
     entry: &ChunkKvRangeCatalogEntry,

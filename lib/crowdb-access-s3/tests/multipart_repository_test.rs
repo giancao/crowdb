@@ -6,11 +6,10 @@ use std::sync::atomic::Ordering;
 use crowdb_access_multipart::SelectedPart;
 use crowdb_access_s3::metadata::{
     BucketId, CompletionPart, MetadataKey, MultipartPartRecord, MultipartPhase, MultipartRepositoryError,
-    MultipartSessionRecord, ObjectRecord, PendingPartMutation, TenantId,
+    MultipartSessionRecord, ObjectRecord, TenantId,
 };
 use crowdb_protocol::chunkdb::rpc::Location;
 use crowdb_protocol::common::ChunkId;
-use sha2::{Digest as _, Sha256};
 
 #[path = "common/multipart_actor.rs"]
 mod actor;
@@ -27,8 +26,6 @@ mod expiry_discovery;
 mod expiry_sweep;
 #[path = "multipart_repository/independent.rs"]
 mod independent;
-#[path = "common/multipart_legacy.rs"]
-mod legacy;
 #[path = "common/multipart_progress.rs"]
 mod progress;
 #[path = "common/retrieval_storage.rs"]
@@ -37,7 +34,7 @@ mod retrieval_storage;
 mod unknown;
 
 fn session() -> MultipartSessionRecord {
-    let record = MultipartSessionRecord {
+    MultipartSessionRecord {
         bucket_id: BucketId::new([3; 16]),
         object_key: b"object".to_vec(),
         upload_id: [7; 16],
@@ -59,14 +56,9 @@ fn session() -> MultipartSessionRecord {
         max_staged_bytes: 1_000,
         part_count: 0,
         staged_bytes: 0,
-        pending: None,
+
         selection: None,
-        legacy_observation: None,
-    };
-    // These accounting and interrupted-reservation cases exercise historical v4 resources.
-    let mut bytes = record.encode().unwrap();
-    bytes[4] = 4;
-    MultipartSessionRecord::decode(&bytes, record.bucket_id, &record.object_key, &record.upload_id).unwrap()
+    }
 }
 
 fn part() -> MultipartPartRecord {
@@ -102,17 +94,9 @@ async fn session_cas_and_independent_part_replacement_obey_the_freeze() {
         Err(MultipartRepositoryError::Conflict)
     ));
 
-    let first = repository
-        .put_stream_part(&session, &part(), 110)
-        .await
-        .unwrap()
-        .unwrap();
+    let first = repository.put_stream_part(&session, &part(), 110).await.unwrap();
     assert_eq!(first.revision, 1);
-    let replay = repository
-        .put_stream_part(&session, &part(), 111)
-        .await
-        .unwrap()
-        .unwrap();
+    let replay = repository.put_stream_part(&session, &part(), 111).await.unwrap();
     assert_eq!(replay, first);
     let mut relocated_retry = part();
     relocated_retry.locations[0].offset += 10;
@@ -121,7 +105,7 @@ async fn session_cas_and_independent_part_replacement_obey_the_freeze() {
             .put_stream_part(&session, &relocated_retry, 111)
             .await
             .unwrap(),
-        Some(first.clone())
+        first.clone()
     );
     let mut replacement = part();
     replacement.locations[0].offset += 39;
@@ -129,7 +113,6 @@ async fn session_cas_and_independent_part_replacement_obey_the_freeze() {
     let second = repository
         .put_stream_part(&session, &replacement, 112)
         .await
-        .unwrap()
         .unwrap();
     assert_eq!(second.revision, 2);
     assert_eq!(repository.part(&session, 1).await.unwrap(), Some(second));
@@ -163,11 +146,7 @@ async fn completion_freezes_exact_part_revision_and_replays_the_same_request() {
     let (repository, _, store) = repository().await;
     let session = session();
     repository.begin(&session).await.unwrap();
-    let first = repository
-        .put_stream_part(&session, &part(), 110)
-        .await
-        .unwrap()
-        .unwrap();
+    let first = repository.put_stream_part(&session, &part(), 110).await.unwrap();
     let requested = [CompletionPart {
         number: 1,
         etag: format!("\"{}\"", "09".repeat(16)),
@@ -209,76 +188,6 @@ async fn completion_freezes_exact_part_revision_and_replays_the_same_request() {
 }
 
 #[tokio::test]
-async fn completion_settles_an_interrupted_part_reservation_before_freezing() {
-    let (repository, _, store) = repository().await;
-    let session = session();
-    repository.begin(&session).await.unwrap();
-    let first = repository
-        .put_stream_part(&session, &part(), 110)
-        .await
-        .unwrap()
-        .unwrap();
-    let mut replacement = first.clone();
-    replacement.revision += 1;
-    replacement.modified_ms = 111;
-    replacement.raw_md5 = [8; 16];
-    replacement.locations[0].offset += 39;
-    let generation_key = MetadataKey::multipart_part_generation(
-        &TenantId::new(b"tenant".to_vec()).unwrap(),
-        session.bucket_id,
-        &session.upload_id,
-        1,
-        replacement.revision,
-    )
-    .unwrap();
-    store
-        .put_if_absent(generation_key, replacement.encode().unwrap())
-        .await
-        .unwrap();
-    let current = repository.load(&session).await.unwrap().unwrap();
-    let mut reserved = current.clone();
-    reserved.revision += 1;
-    reserved.pending = Some(PendingPartMutation {
-        number: 1,
-        before_revision: Some(first.revision),
-        before_digest: Some(Sha256::digest(first.encode().unwrap()).into()),
-        after_revision: replacement.revision,
-        after_digest: Sha256::digest(replacement.encode().unwrap()).into(),
-        after_length: replacement.length,
-    });
-    assert!(repository.exchange(&current, &reserved).await.unwrap());
-    let request = [CompletionPart {
-        number: 1,
-        etag: "08".repeat(16),
-    }];
-    assert!(repository
-        .freeze_completion(&session, &request, 120)
-        .await
-        .unwrap()
-        .is_none());
-    assert_eq!(
-        repository.part(&session, 1).await.unwrap(),
-        Some(replacement.clone())
-    );
-    assert!(repository
-        .load(&session)
-        .await
-        .unwrap()
-        .unwrap()
-        .pending
-        .is_none());
-    let frozen = repository
-        .freeze_completion(&session, &request, 120)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        frozen.selection.as_ref().unwrap()[0].revision,
-        replacement.revision
-    );
-}
-
-#[tokio::test]
 async fn completion_rejects_undersized_nonfinal_and_wrong_etag() {
     let (repository, _, _) = repository().await;
     let session = session();
@@ -309,8 +218,7 @@ async fn completion_rejects_undersized_nonfinal_and_wrong_etag() {
     ));
     let current = repository.load(&session).await.unwrap().unwrap();
     assert_eq!(current.phase, MultipartPhase::Open);
-    assert_eq!(current.part_count, 2);
-    assert!(current.pending.is_none());
+    assert_eq!(current, session);
 }
 
 #[tokio::test]
@@ -361,57 +269,6 @@ async fn publication_retry_overwrites_a_competing_object_after_a_lost_reply() {
     let object = ObjectRecord::decode(&store.get(key).await.unwrap().unwrap().value).unwrap();
     assert_eq!(object.etag, completed.etag);
     assert_eq!(object.logical_length, part().length);
-}
-
-#[tokio::test]
-async fn frozen_part_generation_rejects_a_late_pointer_change() {
-    let (repository, _, store) = repository().await;
-    let session = session();
-    repository.begin(&session).await.unwrap();
-    repository.put_stream_part(&session, &part(), 110).await.unwrap();
-    let mut replacement = part();
-    replacement.locations[0].offset += 39;
-    replacement.raw_md5 = [8; 16];
-    let selected = repository
-        .put_stream_part(&session, &replacement, 111)
-        .await
-        .unwrap()
-        .unwrap();
-    let request = [CompletionPart {
-        number: 1,
-        etag: "08".repeat(16),
-    }];
-    let frozen = repository
-        .freeze_completion(&session, &request, 120)
-        .await
-        .unwrap()
-        .unwrap();
-    let pointer_key = MetadataKey::multipart_part(
-        &TenantId::new(b"tenant".to_vec()).unwrap(),
-        session.bucket_id,
-        &session.upload_id,
-        1,
-    )
-    .unwrap();
-    let mut late = selected.clone();
-    late.revision = 3;
-    late.locations[0].offset = 77;
-    let previous = store.get(pointer_key.clone()).await.unwrap().unwrap();
-    assert!(store
-        .compare_exchange(pointer_key, previous.value, late.encode().unwrap())
-        .await
-        .unwrap());
-    assert!(matches!(
-        repository.publish_completion(&frozen).await,
-        Err(MultipartRepositoryError::InvalidPart)
-    ));
-    let object_key = MetadataKey::object(
-        &TenantId::new(b"tenant".to_vec()).unwrap(),
-        session.bucket_id,
-        &session.object_key,
-    )
-    .unwrap();
-    assert!(store.get(object_key).await.unwrap().is_none());
 }
 
 fn part_for(session: &MultipartSessionRecord) -> MultipartPartRecord {

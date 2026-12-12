@@ -35,6 +35,10 @@ const MAX_ALLOC_RETRIES: usize = 3;
 /// Allocator error.
 #[derive(Debug, thiserror::Error)]
 pub enum AllocError {
+    #[error("chunk strip sequence space exhausted")]
+    StripSequenceExhausted,
+    #[error("no contiguous allocation available on disk group {0}")]
+    NoSpace(u64),
     #[error("placement failed: {0}")]
     Placement(#[from] crate::selector::PlacementError),
     #[error("diskdb allocate failed for disk_group {dg_id}: {error}")]
@@ -45,6 +49,32 @@ pub enum AllocError {
     InvalidResponse { dg_id: u64, reason: String },
     #[error("rollback failed: {0}")]
     Rollback(String),
+}
+
+impl AllocError {
+    fn disk_allocate(group: u64, error: crowdb_diskdb_client::DiskdbClientError) -> Self {
+        match error {
+            crowdb_diskdb_client::DiskdbClientError::NoSpace(_) => Self::NoSpace(group),
+            other => Self::AllocateFailed {
+                dg_id: group,
+                error: other.to_string(),
+            },
+        }
+    }
+
+    // A mixed failure must retain the uncertain or non-space outcome.
+    fn retain_error(slot: &mut Option<Self>, error: Self) {
+        if slot.is_none()
+            || matches!(
+                slot,
+                Some(
+                    Self::NoSpace(_) | Self::Placement(crate::selector::PlacementError::InsufficientCapacity)
+                )
+            )
+        {
+            *slot = Some(error);
+        }
+    }
 }
 
 /// Strip type for allocation.
@@ -59,7 +89,7 @@ pub enum StripAllocType {
 pub struct StripBatchSpec {
     pub strip_type: StripAllocType,
     pub unit_count: u32,
-    pub start_sequence: u32,
+    pub start_sequence: u16,
     pub strip_count: u32,
 }
 
@@ -67,6 +97,15 @@ pub struct ConversionGroupAllocation {
     pub mirrors: Vec<ChunkStrip>,
     pub parity_segments: Vec<Segment>,
     pub preferred_survivors: Vec<u32>,
+}
+
+/// The end is exclusive. u16::MAX is the exhausted cursor and the wire sentinel for an open strip.
+pub(crate) fn strip_sequences(start: u16, count: u32) -> Result<std::ops::Range<u16>, AllocError> {
+    let count = u16::try_from(count).map_err(|_| AllocError::StripSequenceExhausted)?;
+    let end = start
+        .checked_add(count)
+        .ok_or(AllocError::StripSequenceExhausted)?;
+    Ok(start..end)
 }
 
 /// Chunk allocator — orchestrates placement + parallel diskdb calls.
@@ -83,12 +122,14 @@ impl ChunkAllocator {
         snap: &TopologySnapshot,
         owner_chunk: &ChunkId,
         unit_count: u32,
-        start_sequence: u32,
+        start_sequence: u16,
         data_num: usize,
         code_num: usize,
         copy_count: usize,
         constraints: &PlacementConstraints,
     ) -> Result<ConversionGroupAllocation, AllocError> {
+        let count = u32::try_from(data_num).map_err(|_| AllocError::StripSequenceExhausted)?;
+        let sequences = strip_sequences(start_sequence, count)?;
         if copy_count < 1 {
             return Err(crate::selector::PlacementError::InvalidShape(
                 "conversion mirror copy count must be nonzero".into(),
@@ -137,7 +178,7 @@ impl ChunkAllocator {
         };
         let mut mirrors = Vec::with_capacity(data_num);
         let extras_start = data_num + code_num;
-        for index in 0..data_num {
+        for (index, sequence) in sequences.enumerate() {
             let mut mirror_segments = Vec::with_capacity(copy_count);
             mirror_segments.push(segments[index]);
             let start = extras_start + index * (copy_count - 1);
@@ -145,7 +186,7 @@ impl ChunkAllocator {
             mirrors.push(assemble_strip(
                 &mirror_segments,
                 StripAllocType::Mirror { copy_count },
-                start_sequence.saturating_add(u32::try_from(index).unwrap_or(u32::MAX)),
+                sequence,
                 unit_count,
                 (snap.unit_size_bytes() / 1024).max(1),
                 placement_priority(ec_plan.priority),
@@ -191,6 +232,32 @@ impl ChunkAllocator {
         &self.pool
     }
 
+    /// Check whether `strip_type` can be placed on `snap` under `constraints`
+    /// using the authoritative placement strategy without allocating blocks.
+    #[must_use]
+    pub fn can_place(
+        &self,
+        snap: &TopologySnapshot,
+        strip_type: StripAllocType,
+        unit_count: u32,
+        constraints: &PlacementConstraints,
+    ) -> bool {
+        if unit_count == 0 || snap.validate_allocation_geometry().is_err() {
+            return false;
+        }
+        let bytes_per_block = u64::from(unit_count).saturating_mul(u64::from(snap.unit_size_bytes()));
+        let planned = constraints.clone().with_planned_bytes_per_block(bytes_per_block);
+        match strip_type {
+            StripAllocType::Mirror { copy_count } => {
+                self.placement.select_mirror(snap, copy_count, &planned).is_ok()
+            }
+            StripAllocType::Ec { data_num, code_num } => self
+                .placement
+                .select_ec(snap, data_num, code_num, &planned)
+                .is_ok(),
+        }
+    }
+
     /// Allocate a single strip.
     ///
     /// # Errors
@@ -202,7 +269,7 @@ impl ChunkAllocator {
         owner_chunk: &ChunkId,
         strip_type: StripAllocType,
         unit_count: u32,
-        strip_sequence: u32,
+        strip_sequence: u16,
         constraints: &PlacementConstraints,
     ) -> Result<ChunkStrip, AllocError> {
         snap.validate_allocation_geometry()?;
@@ -302,13 +369,13 @@ impl ChunkAllocator {
         spec: StripBatchSpec,
         constraints: &PlacementConstraints,
     ) -> Result<Vec<ChunkStrip>, AllocError> {
-        let allocations = (0..spec.strip_count).map(|index| {
+        let allocations = strip_sequences(spec.start_sequence, spec.strip_count)?.map(|sequence| {
             self.allocate_strip(
                 snap,
                 owner_chunk,
                 spec.strip_type,
                 spec.unit_count,
-                spec.start_sequence.saturating_add(index),
+                sequence,
                 constraints,
             )
         });
@@ -318,8 +385,7 @@ impl ChunkAllocator {
         for result in results {
             match result {
                 Ok(strip) => strips.push(strip),
-                Err(error) if first_error.is_none() => first_error = Some(error),
-                Err(_) => {}
+                Err(error) => AllocError::retain_error(&mut first_error, error),
             }
         }
         if let Some(error) = first_error {
@@ -365,10 +431,7 @@ impl ChunkAllocator {
             .pool
             .allocate_blocks_excluding(entry.disk_group_id, 1, unit_count, owner_chunk, exclude_disk_ids)
             .await
-            .map_err(|error| AllocError::AllocateFailed {
-                dg_id: entry.disk_group_id,
-                error: error.to_string(),
-            })?;
+            .map_err(|error| AllocError::disk_allocate(entry.disk_group_id, error))?;
         if response.segments.len() != 1 {
             self.rollback_or_error(
                 &response.segments,
@@ -430,17 +493,14 @@ impl ChunkAllocator {
                     } else {
                         pool.allocate_blocks(dg, cnt, unit_count, &owner).await
                     };
-                    response.map_err(|e| AllocError::AllocateFailed {
-                        dg_id: dg,
-                        error: e.to_string(),
-                    })
+                    response.map_err(|e| AllocError::disk_allocate(dg, e))
                 });
             }
 
             let results = join_all(futures).await;
 
             // Check for hard failures and per-instance count mismatches.
-            let mut errors = Vec::new();
+            let mut failure = None;
             let mut next_pending: Vec<(u64, u32)> = Vec::new();
             for (result, (dg_id, requested)) in results.into_iter().zip(&pending) {
                 match result {
@@ -478,14 +538,13 @@ impl ChunkAllocator {
                         }
                     }
                     Err(e) => {
-                        errors.push(e);
+                        AllocError::retain_error(&mut failure, e);
                     }
                 }
             }
 
-            if !errors.is_empty() {
+            if let Some(error) = failure {
                 // Hard failure — free everything allocated so far.
-                let error = errors.into_iter().next().expect("at least one error");
                 return self.rollback_or_error(&all_segments, error).await;
             }
 
@@ -537,10 +596,7 @@ impl ChunkAllocator {
             async move {
                 pool.allocate_blocks(dg_id, count, unit_count, &owner)
                     .await
-                    .map_err(|error| AllocError::AllocateFailed {
-                        dg_id,
-                        error: error.to_string(),
-                    })
+                    .map_err(|error| AllocError::disk_allocate(dg_id, error))
             }
         });
         let results = join_all(requests).await;
@@ -570,8 +626,7 @@ impl ChunkAllocator {
                         ordered[index] = Some(segment);
                     }
                 }
-                Err(current) if error.is_none() => error = Some(current),
-                Err(_) => {}
+                Err(current) => AllocError::retain_error(&mut error, current),
             }
         }
         self.finish_ordered_allocation(plan, ordered, allocated, error)
@@ -596,10 +651,7 @@ impl ChunkAllocator {
             async move {
                 pool.allocate_blocks_reusing_disks(dg_id, count, unit_count, &owner)
                     .await
-                    .map_err(|error| AllocError::AllocateFailed {
-                        dg_id,
-                        error: error.to_string(),
-                    })
+                    .map_err(|error| AllocError::disk_allocate(dg_id, error))
             }
         });
         let results = join_all(requests).await;
@@ -629,8 +681,7 @@ impl ChunkAllocator {
                         ordered[index] = Some(segment);
                     }
                 }
-                Err(current) if error.is_none() => error = Some(current),
-                Err(_) => {}
+                Err(current) => AllocError::retain_error(&mut error, current),
             }
         }
         self.finish_ordered_allocation(plan, ordered, allocated, error)
@@ -771,7 +822,7 @@ fn extract_segments(strip: &ChunkStrip) -> Vec<Segment> {
 fn assemble_strip(
     segments: &[Segment],
     strip_type: StripAllocType,
-    strip_sequence: u32,
+    strip_sequence: u16,
     unit_count: u32,
     unit_kb: u32,
     placement_priority: PlacementPriority,
@@ -799,6 +850,8 @@ fn assemble_strip(
             placement_priority: placement_priority as i32,
             placement_repair_required: false,
             placement_assessment: Some(placement_assessment),
+            logical_unit_count: 0,
+            stored_bitmap: Vec::new(),
         },
         StripAllocType::Ec { data_num, code_num } => ChunkStrip {
             chunk_offset: 0,
@@ -823,6 +876,8 @@ fn assemble_strip(
             placement_repair_required: !placement_assessment.node_protected
                 || !placement_assessment.disk_protected,
             placement_assessment: Some(placement_assessment),
+            logical_unit_count: 0,
+            stored_bitmap: Vec::new(),
         },
     }
 }
@@ -875,9 +930,21 @@ pub(crate) fn assess_physical_placement(
 }
 
 #[cfg(test)]
-mod placement_assessment_tests {
+mod tests {
     use super::*;
     use crate::topology::{DiskLocation, TopologyCache};
+
+    #[test]
+    fn strip_ids_stop_before_the_exhausted_cursor() {
+        let last = u16::MAX - 1;
+        assert_eq!(strip_sequences(last, 1).unwrap(), last..u16::MAX);
+        for (start, count) in [(last, 2), (u16::MAX, 1), (0, u32::from(u16::MAX) + 1)] {
+            assert!(matches!(
+                strip_sequences(start, count),
+                Err(AllocError::StripSequenceExhausted)
+            ));
+        }
+    }
 
     #[test]
     fn duplicate_physical_disk_is_reported_independently() {

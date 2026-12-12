@@ -44,7 +44,7 @@ AllocationLease retain_payload(buffer &payload, const std::shared_ptr<Allocation
     return credit;
 }
 
-// Materialize a contiguous [header][value] cell from a CellVersion (R30 split
+// Materialize a contiguous [header][value] cell from a CellVersion (split
 // cell support). Contiguous: clone. Split (kExternal): build header from
 // slot/flags + copy value.
 buffer materialize_cell(const CellVersion *cv)

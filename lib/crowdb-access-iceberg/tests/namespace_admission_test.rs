@@ -80,7 +80,6 @@ async fn different_children_contend_on_admission_without_losing_either_creation(
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(selected.pending_operation, None);
     assert_eq!(selected.admission_fence, parent.admission_fence);
     assert_eq!(selected.property_revision, parent.property_revision);
 }
@@ -208,7 +207,7 @@ async fn uncertain_admission_is_helped_before_the_next_parent_writer() {
             .await
             .unwrap()
             .unwrap()
-            .pending_operation,
+            .creating_child,
         None
     );
 }

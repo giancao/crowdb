@@ -85,10 +85,13 @@ int DiskIOUring::try_submit_owned_command(int fd, const struct io_uring_sqe &com
     catch (const std::bad_alloc &) {
         return -ENOMEM;
     }
-    if (closing && tracked) {
+    if (closing && tracked && fd_table_[fd].registered) {
+        if (fd_table_[fd].pipeline < pipelines_.size()) {
+            pipelines_[fd_table_[fd].pipeline]->registered_fds.fetch_sub(1, std::memory_order_relaxed);
+        }
         fd_table_[fd].registered = false;
     }
-    track_submission(entry->fd);
+    track_submission(pipeline, entry->fd);
     queue_submission(pipeline, entry);
     return 0;
 }

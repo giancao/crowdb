@@ -30,7 +30,6 @@ async fn each_independent_mutation_unknown_stops_without_confirmation_and_fresh_
             let saved = restarted
                 .put_stream_part(&test.session, &part(), 110)
                 .await
-                .unwrap()
                 .unwrap();
             assert_eq!(
                 test.delta(before),
@@ -58,7 +57,6 @@ async fn each_independent_mutation_unknown_stops_without_confirmation_and_fresh_
                 (current.revision, current.part_count, current.staged_bytes),
                 (1, 0, 0)
             );
-            assert!(current.pending.is_none());
             assert_eq!(test.raw_upload().await.len(), 3);
         }
     }
@@ -90,7 +88,6 @@ async fn final_upload_read_failure_is_not_confirmed_and_read_only_replay_recover
         test.restart()
             .put_stream_part(&test.session, &part(), 111)
             .await
-            .unwrap()
             .unwrap()
             .raw_md5,
         part().raw_md5
@@ -130,7 +127,6 @@ async fn definite_pointer_conflicts_consume_matching_or_newer_observations_witho
             .repository
             .put_stream_part(&test.session, &incoming, 111)
             .await
-            .unwrap()
             .unwrap();
         assert_eq!(test.delta(before), (3, if same_content { 2 } else { 4 }));
         test.assert_no_upload_writes(start);
@@ -168,7 +164,6 @@ async fn absent_pointer_conflict_reuses_retained_generations_without_confirmatio
         .repository
         .put_stream_part(&test.session, &incoming, 111)
         .await
-        .unwrap()
         .unwrap();
     assert_eq!(test.delta(before), (3, 5));
     assert_eq!(saved.revision, 2);
@@ -227,7 +222,6 @@ async fn immutable_generation_collision_reuses_equal_content_or_allocates_a_fres
             .repository
             .put_stream_part(&test.session, &part(), 110)
             .await
-            .unwrap()
             .unwrap();
         assert_eq!(test.delta(before), (3, if same_content { 2 } else { 3 }));
         assert_eq!(saved.revision, if same_content { 1 } else { 2 });
@@ -258,7 +252,6 @@ async fn freeze_and_publication_unknown_keep_the_generation_selection_for_fresh_
             .repository
             .put_stream_part(&test.session, &part(), 110)
             .await
-            .unwrap()
             .unwrap();
         let frozen = if during_publication {
             Some(

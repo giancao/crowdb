@@ -83,7 +83,7 @@ async fn recover(
     peers.apply_config(&membership);
     super::member_routes::apply(&peers, &config.config_root, store)
         .map_err(|e| isolate(format!("isolated WAL peer routes unavailable: {e}"), true))?;
-    let transport = Arc::new(PxRpcTransport::for_recovery());
+    let transport = Arc::new(PxRpcTransport::for_recovery(config.node.cluster_id.as_deref()));
     for m in &membership.members {
         if let Some(r) = peers.get_remote_replica(m.replica_id) {
             r.set_rpc_transport(transport.clone());

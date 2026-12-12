@@ -52,8 +52,9 @@ class RdmaCompletionTest : public ::testing::Test
     uint64_t send(const std::shared_ptr<Connection> &owner = nullptr)
     {
         Buffer *slot = slots.alloc(32);
-        if (slot == nullptr)
+        if (slot == nullptr) {
             return 0;
+        }
         (void)slot->transition(BufferOwnership::Available, BufferOwnership::SendInFlight);
         auto *frame       = new OutFrame;
         frame->request_id = 239;
@@ -62,8 +63,9 @@ class RdmaCompletionTest : public ::testing::Test
         if (frame->control == nullptr || frame->data == nullptr) {
             (void)slot->transition(BufferOwnership::SendInFlight, BufferOwnership::Available);
             slot->release();
-            if (frame->control != nullptr)
+            if (frame->control != nullptr) {
                 frame->control->release();
+            }
             frame->release_data();
             delete frame;
             return 0;
@@ -119,8 +121,9 @@ TEST_F(RdmaCompletionTest, BoundedWorkTableRejectsExhaustionAndStaleCompletions)
     EXPECT_TRUE(connection->is_open());
     EXPECT_EQ(transport.stats().cq_errors.load(), 0U);
     TestRdmaTransport::complete(transport, replacement);
-    for (size_t index = 1; index < tokens.size(); ++index)
+    for (size_t index = 1; index < tokens.size(); ++index) {
         TestRdmaTransport::complete(transport, tokens[index]);
+    }
 }
 
 TEST_F(RdmaCompletionTest, QueueCapacityReservationRollsBackFailedSetup)
@@ -294,8 +297,9 @@ TEST_F(RdmaCompletionTest, CompletedReceiveReturnsWorkAdmissionBeforeApplication
     EXPECT_TRUE(TestRdmaTransport::pending(transport, reply));
     EXPECT_FALSE(TestRdmaTransport::pending(transport, received));
     TestRdmaTransport::complete(transport, reply);
-    for (const auto token : sends)
+    for (const auto token : sends) {
         TestRdmaTransport::complete(transport, token);
+    }
 }
 
 TEST_F(RdmaCompletionTest, FixedPollerRetainsEarlyReceiveAndWakesOnHandlerPublication)
@@ -317,8 +321,9 @@ TEST_F(RdmaCompletionTest, FixedPollerRetainsEarlyReceiveAndWakesOnHandlerPublic
     transport.register_events(&engine);
     transport.start();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-    while (transport.stats().pending_deferred_receives.load() == 0 && std::chrono::steady_clock::now() < deadline)
+    while (transport.stats().pending_deferred_receives.load() == 0 && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     ASSERT_EQ(transport.stats().pending_deferred_receives.load(), 1U);
     EXPECT_EQ(transport.handle_external_event(3), 0);
     std::array<EngineEvent, 8> events{};
@@ -331,8 +336,9 @@ TEST_F(RdmaCompletionTest, FixedPollerRetainsEarlyReceiveAndWakesOnHandlerPublic
         delete frame;
         received.store(true, std::memory_order_release);
     });
-    while (!received.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
+    while (!received.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     transport.stop();
     EXPECT_TRUE(received.load());
     EXPECT_NE(callback_thread, std::this_thread::get_id());
@@ -465,8 +471,9 @@ TEST_F(RdmaCompletionTest, AggregateViewsKeepMiddleFrameImmutableAndDelayRecycli
     ASSERT_EQ(frames.size(), 3U);
     EXPECT_NE(frames[0]->data_buf, frames[1]->data_buf);
     auto *held = frames[1]->data_buf->ref_clone();
-    for (auto *frame : frames)
+    for (auto *frame : frames) {
         delete frame;
+    }
     EXPECT_EQ(slot->ref->load(), 1);
     EXPECT_EQ(slot->ownership.load(), BufferOwnership::CallerOwned);
     EXPECT_EQ(held->payload_data()[0], 42);
@@ -624,9 +631,11 @@ TEST_F(RdmaCompletionTest, BoundedCqBatchContinuesThroughEpollUntilDrained)
         std::array<EngineEvent, 8> events{};
         const int                  count = engine.wait(events.data(), events.size(), 100);
         ASSERT_GT(count, 0);
-        for (int index = 0; index < count; ++index)
-            if (events[index].type == SocketEvent::External)
+        for (int index = 0; index < count; ++index) {
+            if (events[index].type == SocketEvent::External) {
                 drained += transport.handle_external_event(events[index].external_tag, 2);
+            }
+        }
     }
     EXPECT_EQ(drained, 8);
     EXPECT_TRUE(queue.ready.empty());

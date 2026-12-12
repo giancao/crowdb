@@ -72,7 +72,7 @@ class MemTable
     bool upsert(Slice key, uint64_t slot, buffer &&cell_payload, uint64_t bound = UINT64_MAX,
                 MutationStats *stats = nullptr, std::shared_ptr<AllocationBudget> budget = {});
 
-    // Zero-copy apply path (R30): store a split cell — the value is borrowed
+    // Zero-copy apply path: store a split cell — the value is borrowed
     // from a Rust `bytes::Bytes` via a kExternal buffer (no value memcpy), and
     // the 9-byte cell header is stored as `slot`/`flags` fields.
     bool upsert_external(Slice key, uint64_t slot, uint8_t flags, buffer &&value, uint64_t bound = UINT64_MAX,

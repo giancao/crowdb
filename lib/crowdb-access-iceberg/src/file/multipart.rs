@@ -3,10 +3,10 @@ use crate::error::ValidationError;
 use crate::key::{CatalogScope, FileId, IcebergKey, OperationId};
 use crate::operation::PayloadReference;
 use crowdb_access_multipart::MultipartBounds;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::fmt::Write;
 
-use super::{AssemblyProgress, FileContent, FileDigest, FileIdentity, FileLocation, FileTree};
+use super::{FileIdentity, FileLocation};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MultipartLimits {
@@ -38,6 +38,13 @@ impl MultipartLimits {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AssemblyProgress {
+    pub selection: [u8; 32],
+    pub next_part: u16,
+    pub completed_bytes: u64,
+}
+
 pub use crowdb_access_multipart::MultipartPhase;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -45,7 +52,6 @@ pub struct MultipartCompletion {
     pub selection: PayloadReference,
     pub selected_parts: u16,
     pub progress: AssemblyProgress,
-    pub candidate: Option<FileTree>,
     pub publication: Option<PayloadReference>,
 }
 
@@ -61,12 +67,8 @@ pub struct MultipartSession {
     pub expires_ms: u64,
     pub limits: MultipartLimits,
     pub phase: MultipartPhase,
-    pub part_count: u16,
-    pub staged_bytes: u64,
     pub completion: Option<MultipartCompletion>,
     pub published: Option<FileId>,
-    pub pending: Option<MultipartPartMutation>,
-    pub credit: Option<super::MultipartCredit>,
 }
 
 impl MultipartSession {
@@ -84,32 +86,15 @@ impl MultipartSession {
     pub fn validate(&self) -> Result<(), ValidationError> {
         self.context.validate()?;
         self.limits.validate()?;
-        if self.credit.is_some_and(|credit| {
-            credit.sequence < 2
-                || (credit.released
-                    && !matches!(
-                        self.phase,
-                        MultipartPhase::Published | MultipartPhase::Aborted | MultipartPhase::Conflicted
-                    ))
-        }) {
-            return Err(ValidationError::Record);
-        }
         if self.owner.table != self.location.table()
             || self.owner.table.catalog != self.context.catalog
             || self.revision == 0
             || self.expires_ms.checked_sub(self.created_ms) != Some(self.limits.ttl_ms)
-            || self.part_count > self.limits.max_parts
-            || self.staged_bytes > self.limits.max_staged_bytes
-            || self.staged_bytes > u64::from(self.part_count).saturating_mul(self.limits.max_part_bytes)
-            || (self.part_count == 0 && self.staged_bytes != 0)
         {
             return Err(ValidationError::Record);
         }
         if let Some(completion) = &self.completion {
             completion.validate(self)?;
-        }
-        if let Some(pending) = &self.pending {
-            pending.validate(self)?;
         }
         let completion = self.completion.as_ref();
         let valid = match self.phase {
@@ -147,47 +132,11 @@ impl MultipartCompletion {
             || self.selected_parts > session.limits.max_parts
             || progress.next_part > self.selected_parts
             || progress.completed_bytes > session.limits.max_file_bytes
-            || (session.staged_bytes != 0 && progress.completed_bytes > session.staged_bytes)
-            || progress.part_offset > progress.completed_bytes
-            || progress.active.is_some() != progress.part_digest.is_some()
-            || progress.active.is_some() != (progress.part_offset > 0)
-            || (progress.writer.is_none()
-                && self.publication.is_none()
-                && (progress.next_part != 0 || progress.completed_bytes != 0))
+            || (self.publication.is_none() && (progress.next_part != 0 || progress.completed_bytes != 0))
         {
             return Err(ValidationError::Record);
         }
-        if let Some(checkpoint) = &progress.writer {
-            checkpoint.root.validate()?;
-            if checkpoint.root.height != 0 {
-                return Err(ValidationError::Record);
-            }
-        }
-        if let (Some(part), Some(digest)) = (&progress.active, &progress.part_digest) {
-            let digest = FileDigest::restore(part.owner, digest).map_err(|_| ValidationError::Record)?;
-            if part.owner.table != session.owner.table
-                || part.owner.file == session.owner.file
-                || part.length > session.limits.max_part_bytes
-                || progress.part_offset >= part.length
-                || digest.length() != progress.part_offset
-            {
-                return Err(ValidationError::Record);
-            }
-        }
-        let done = progress.next_part == self.selected_parts;
-        if done && (progress.part_offset != 0 || progress.active.is_some()) {
-            return Err(ValidationError::Record);
-        }
-        if let Some(candidate) = &self.candidate {
-            validate_tree(candidate)?;
-            if !done || candidate.length != progress.completed_bytes {
-                return Err(ValidationError::Record);
-            }
-        }
-        if self.candidate.is_none()
-            && self.publication.is_some()
-            && (progress.writer.is_some() || progress.next_part != self.selected_parts)
-        {
+        if self.publication.is_some() && progress.next_part != self.selected_parts {
             return Err(ValidationError::Record);
         }
         if let Some(publication) = &self.publication {
@@ -211,14 +160,14 @@ pub struct MultipartPart {
     pub revision: u64,
     pub modified_ms: u64,
     pub owner: FileIdentity,
-    pub tree: Option<FileTree>,
-    pub stream: Option<MultipartStreamPart>,
+    pub stream: MultipartStreamPart,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct MultipartStreamPart {
     pub length: u64,
-    pub content: FileContent,
+    pub bytes: Vec<u8>,
+    pub etag: String,
 }
 
 impl MultipartPart {
@@ -239,58 +188,23 @@ impl MultipartPart {
         if self.number == 0 || self.number > 10_000 || self.revision == 0 || self.modified_ms == 0 {
             return Err(ValidationError::Record);
         }
-        match (&self.tree, &self.stream) {
-            (Some(tree), None) => validate_tree(tree),
-            (None, Some(stream)) => stream.content.validate(stream.length, &[0; 32]),
-            _ => Err(ValidationError::Record),
-        }
+        self.stream.locations()?;
+        Ok(())
     }
 
     #[must_use]
     pub fn length(&self) -> u64 {
-        self.tree.as_ref().map_or_else(
-            || self.stream.as_ref().map_or(0, |stream| stream.length),
-            |tree| tree.length,
-        )
+        self.stream.length
     }
 
     #[must_use]
-    pub fn etag(&self) -> String {
-        self.stream
-            .as_ref()
-            .and_then(|stream| stream.content.etag())
-            .map_or_else(
-                || {
-                    let mut etag = String::with_capacity(64);
-                    if let Some(tree) = &self.tree {
-                        for byte in tree.digest {
-                            write!(&mut etag, "{byte:02x}").expect("string write cannot fail");
-                        }
-                    }
-                    etag
-                },
-                str::to_owned,
-            )
+    pub fn etag(&self) -> &str {
+        &self.stream.etag
     }
 
     #[must_use]
-    /// # Panics
-    /// Panics if the part has neither a legacy tree nor a streamed descriptor.
     pub fn selection_digest(&self) -> [u8; 32] {
-        if let Some(tree) = &self.tree {
-            return tree.digest;
-        }
-        let stream = self
-            .stream
-            .as_ref()
-            .expect("validated multipart part has content");
-        let mut digest = Sha256::new();
-        digest.update(stream.length.to_le_bytes());
-        if let FileContent::Locations { bytes, etag } = &stream.content {
-            digest.update(bytes);
-            digest.update(etag.as_bytes());
-        }
-        digest.finalize().into()
+        self.stream.selection_digest()
     }
 
     /// # Errors
@@ -314,39 +228,19 @@ impl MultipartPart {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct MultipartPartMutation {
-    pub before: Option<MultipartPart>,
-    pub after: MultipartPart,
-}
-
-impl MultipartPartMutation {
-    fn validate(&self, session: &MultipartSession) -> Result<(), ValidationError> {
-        self.after.validate_binding(session)?;
-        if session.phase != MultipartPhase::Open
-            || session.part_count == 0
-            || session.staged_bytes < self.after.length()
-        {
+impl MultipartStreamPart {
+    pub(super) fn locations(&self) -> Result<Vec<crowdb_protocol::chunkdb::rpc::Location>, ValidationError> {
+        if self.etag.len() != 32 {
             return Err(ValidationError::Record);
         }
-        if let Some(before) = &self.before {
-            before.validate_binding(session)?;
-            if before.number != self.after.number
-                || before.revision.checked_add(1) != Some(self.after.revision)
-                || before.owner.file == self.after.owner.file
-            {
-                return Err(ValidationError::Record);
-            }
-        } else if self.after.revision != 1 {
-            return Err(ValidationError::Record);
-        }
-        Ok(())
+        super::content::decode_locations(&self.bytes, &self.etag, self.length)
     }
-}
 
-fn validate_tree(tree: &FileTree) -> Result<(), ValidationError> {
-    FileContent::Chunks {
-        root: tree.root.clone(),
+    pub(super) fn selection_digest(&self) -> [u8; 32] {
+        let mut digest = Sha256::new();
+        digest.update(self.length.to_le_bytes());
+        digest.update(&self.bytes);
+        digest.update(self.etag.as_bytes());
+        digest.finalize().into()
     }
-    .validate(tree.length, &tree.digest)
 }

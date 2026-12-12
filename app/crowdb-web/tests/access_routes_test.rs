@@ -502,9 +502,11 @@ async fn chunk_query_rejects_invalid_ids_and_unbounded_pages() {
         "/api/chunks?limit=257",
         "/api/chunks?prefix=not-hex",
         "/api/chunks?after=abc",
+        "/api/chunks?chunk_type=0",
+        "/api/chunks?chunk_type=11",
         "/api/chunks/abc",
         "/api/stores/0/groups/1/chunks?chunk_type=0",
-        "/api/stores/0/groups/1/chunks?chunk_type=7",
+        "/api/stores/0/groups/1/chunks?chunk_type=11",
     ] {
         let response = router(AppState::new(vec![]))
             .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())

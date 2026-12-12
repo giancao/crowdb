@@ -8,6 +8,8 @@
 #include "chunk_physical_registry.h"
 #include "crowdb-common/crc32c.h"
 
+#include <algorithm>
+
 namespace crowdb::tree::detail
 {
 ChunkFixedPackStore::ChunkFixedPackStore(uint64_t tree, uint64_t epoch, uint32_t mirrors,
@@ -60,7 +62,6 @@ try {
         bytes += allocated;
     }
     auto framed = std::allocate_shared<ChunkPackWindow>(MetadataAllocator<ChunkPackWindow>(budget), budget);
-    // Zero filled: what follows a member up to its unit boundary is padding.
     framed->bytes.resize(bytes);
     size_t offset = 0;
     for (const auto &item : inputs) {
@@ -69,7 +70,9 @@ try {
         if (!status.ok()) {
             return status;
         }
-        offset += chunk_allocated_length(item.input.size(), purpose);
+        const auto allocated = chunk_allocated_length(item.input.size(), purpose);
+        std::ranges::fill(std::span(framed->bytes).subspan(offset + length, allocated - length), uint8_t{0});
+        offset += allocated;
     }
     ChunkStageRecord reserved{.tree_id             = tree_,
                               .id                  = operation,

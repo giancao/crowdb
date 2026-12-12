@@ -61,7 +61,6 @@ async fn simultaneous_creators_publish_one_complete_namespace() {
         .unwrap()
         .unwrap();
     assert_eq!(selected.properties, request.properties);
-    assert_eq!(selected.pending_operation, None);
 }
 
 #[tokio::test]
@@ -85,7 +84,6 @@ async fn native_create_publishes_complete_resources_and_retries_existing_names_a
             .unwrap()
             .unwrap();
         assert_eq!(authority.properties, request.properties);
-        assert_eq!(authority.pending_operation, None);
         assert_eq!(authority.creating_child, None);
         assert_eq!(authority.name_epoch, 1);
         assert_eq!(authority.property_revision, 1);
@@ -104,7 +102,6 @@ async fn native_create_publishes_complete_resources_and_retries_existing_names_a
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(parent.pending_operation, None);
     assert_eq!(parent.property_revision, 1);
     assert_eq!(parent.admission_fence, 1);
     assert_eq!(parent.mutation_revision, 3);
@@ -194,7 +191,6 @@ async fn every_lost_create_write_is_reconciled_from_resources_on_another_instanc
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(selected.pending_operation, None);
             assert_eq!(selected.creating_child, None);
             assert_eq!(selected.property_revision, 1);
             assert_eq!(restarted.create(&request).await.unwrap().status, 409);

@@ -97,98 +97,95 @@ impl KeepAliveLoop {
         if !mgmt_seeds.contains(&rpc_endpoint) {
             mgmt_seeds.insert(0, rpc_endpoint.clone());
         }
-        let handle = tokio::spawn(async move {
-            let kv_client = PaxosKvClient::new(ClientConfig::new(mgmt_seeds.clone()));
-            if bootstrap_local {
-                kv_client.seed_leader(0, 0, ep);
-            }
-            let svc = ServiceRegistryClient::new(kv_client).with_registration_ttl(timing.ttl);
-            let mut discovered_seeds = Vec::new();
+        let handle = tokio::spawn(
+            async move {
+                let kv_client = PaxosKvClient::new(ClientConfig::new(mgmt_seeds.clone()));
+                if bootstrap_local {
+                    kv_client.seed_leader(0, 0, ep);
+                }
+                let svc = ServiceRegistryClient::new(kv_client).with_registration_ttl(timing.ttl);
+                let mut discovered_seeds = Vec::new();
+                let mut stop_rx = stop_rx;
 
-            let discovery_ready = !bootstrap_local
-                || refresh_discovery(&registry, &svc, &mgmt_seeds, &mut discovered_seeds).await;
+                let registration_started = tokio::time::Instant::now();
+                let initial = tokio::select! {
+                    biased;
+                    _ = &mut stop_rx => None,
+                    registered = initial_register(
+                        &registry,
+                        &svc,
+                        bootstrap_local,
+                        &mgmt_seeds,
+                        &mut discovered_seeds,
+                        identity,
+                        &rpc_endpoint,
+                        &data_root,
+                    ) => Some(registered),
+                };
+                let Some(mut registered) = initial else {
+                    return;
+                };
 
-            // Initial registration.
-            let (stores, groups) = hosted_summary(&registry);
-            let registration_started = tokio::time::Instant::now();
-            let mut registered = if !discovery_ready {
-                false
-            } else if let Err(e) = svc
-                .register_kv_server(identity, &rpc_endpoint, &stores, &groups, "ok", &data_root)
-                .await
-            {
-                warn!(error = %e, "keep-alive: initial register failed");
-                false
-            } else {
-                info!(instance_id, "keep-alive: registered");
-                true
-            };
+                let retry_interval = timing.retry;
+                let regular_interval = timing.interval;
+                // The value is stamped before discovery and RPC retries. Starting
+                // its interval after completion would add that latency to its age.
+                let mut ticker = tokio::time::interval_at(
+                    registration_started + if registered { regular_interval } else { retry_interval },
+                    if registered { regular_interval } else { retry_interval },
+                );
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-            let retry_interval = timing.retry;
-            let regular_interval = timing.interval;
-            // The value is stamped before discovery and RPC retries. Starting
-            // its interval after completion would add that latency to its age.
-            let mut ticker = tokio::time::interval_at(
-                registration_started + if registered { regular_interval } else { retry_interval },
-                if registered { regular_interval } else { retry_interval },
-            );
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-            let mut stop_rx = stop_rx;
-            // A missed heartbeat is retried at the short interval: waiting a
-            // regular interval would let the registration outlive its TTL.
-            let mut on_schedule = registered;
-            loop {
-                tokio::select! {
-                    _ = ticker.tick() => {
-                        let sent = if bootstrap_local
-                            && !refresh_discovery(&registry, &svc, &mgmt_seeds, &mut discovered_seeds).await
-                        {
-                            None
-                        } else {
-                            heartbeat(&registry, &svc, identity, &rpc_endpoint, &data_root, registered).await
-                        };
-                        if sent.is_some() && !registered {
-                            registered = true;
-                            info!(instance_id, "keep-alive: registered");
+                // A missed heartbeat is retried at the short interval: waiting a
+                // regular interval would let the registration outlive its TTL.
+                let mut on_schedule = registered;
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = &mut stop_rx => {
+                            unregister_best_effort(&svc, instance_id, registered).await;
+                            break;
                         }
-                        if sent.is_some() != on_schedule {
-                            on_schedule = sent.is_some();
-                            ticker = match sent {
-                                Some(started) => tokio::time::interval_at(started + regular_interval, regular_interval),
-                                None => {
-                                    tokio::time::interval_at(tokio::time::Instant::now() + retry_interval, retry_interval)
-                                }
+                        _ = ticker.tick() => {
+                            let attempt = tokio::select! {
+                                biased;
+                                _ = &mut stop_rx => None,
+                                sent = send_heartbeat(
+                                    &registry,
+                                    &svc,
+                                    bootstrap_local,
+                                    &mgmt_seeds,
+                                    &mut discovered_seeds,
+                                    identity,
+                                    &rpc_endpoint,
+                                    &data_root,
+                                    registered,
+                                ) => Some(sent),
                             };
-                            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                        }
-                    }
-                    _ = &mut stop_rx => {
-                        info!(instance_id, "keep-alive: shutting down; unregistering");
-                        // Best-effort unregister: if group-0 is unreachable
-                        // (e.g. this server hosts group-0 and is shutting down
-                        // its own RPC stack), the registry entry expires via
-                        // heartbeat TTL anyway. Keep the timeout short so
-                        // shutdown isn't blocked by a dead RPC endpoint.
-                        match tokio::time::timeout(
-                            tokio::time::Duration::from_millis(100),
-                            svc.unregister("kv-server", instance_id),
-                        )
-                        .await
-                        {
-                            Ok(Ok(())) => {}
-                            Ok(Err(e)) => {
-                                warn!(error = %e, "keep-alive: unregister failed");
+                            let Some(sent) = attempt else {
+                                unregister_best_effort(&svc, instance_id, registered).await;
+                                break;
+                            };
+                            if sent.is_some() && !registered {
+                                registered = true;
+                                info!(instance_id, "keep-alive: registered");
                             }
-                            Err(_) => {
-                                warn!(instance_id, "keep-alive: unregister timed out");
+                            if sent.is_some() != on_schedule {
+                                on_schedule = sent.is_some();
+                                ticker = match sent {
+                                    Some(started) => tokio::time::interval_at(started + regular_interval, regular_interval),
+                                    None => {
+                                        tokio::time::interval_at(tokio::time::Instant::now() + retry_interval, retry_interval)
+                                    }
+                                };
+                                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                             }
                         }
-                        break;
                     }
                 }
             }
-        }.instrument(info_span!("keepalive", instance_id)));
+            .instrument(info_span!("keepalive", instance_id)),
+        );
         Self {
             handle: Some(handle),
             stop_tx: Some(stop_tx),
@@ -202,6 +199,77 @@ impl KeepAliveLoop {
         }
         if let Some(h) = self.handle.take() {
             let _ = h.await;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn initial_register(
+    registry: &PaxosKvStoreRegistry,
+    svc: &ServiceRegistryClient,
+    bootstrap_local: bool,
+    mgmt_seeds: &[String],
+    discovered_seeds: &mut Vec<String>,
+    identity: crowdb_protocol::common::KvServerIdentity,
+    rpc_endpoint: &str,
+    data_root: &str,
+) -> bool {
+    let discovery_ready =
+        !bootstrap_local || refresh_discovery(registry, svc, mgmt_seeds, discovered_seeds).await;
+    let (stores, groups) = hosted_summary(registry);
+    if !discovery_ready {
+        false
+    } else if let Err(e) = svc
+        .register_kv_server(identity, rpc_endpoint, &stores, &groups, "ok", data_root)
+        .await
+    {
+        warn!(error = %e, "keep-alive: initial register failed");
+        false
+    } else {
+        info!(instance_id = identity.instance_id, "keep-alive: registered");
+        true
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_heartbeat(
+    registry: &PaxosKvStoreRegistry,
+    svc: &ServiceRegistryClient,
+    bootstrap_local: bool,
+    mgmt_seeds: &[String],
+    discovered_seeds: &mut Vec<String>,
+    identity: crowdb_protocol::common::KvServerIdentity,
+    rpc_endpoint: &str,
+    data_root: &str,
+    registered: bool,
+) -> Option<tokio::time::Instant> {
+    if bootstrap_local && !refresh_discovery(registry, svc, mgmt_seeds, discovered_seeds).await {
+        return None;
+    }
+    heartbeat(registry, svc, identity, rpc_endpoint, data_root, registered).await
+}
+
+async fn unregister_best_effort(svc: &ServiceRegistryClient, instance_id: u64, registered: bool) {
+    if !registered {
+        return;
+    }
+    info!(instance_id, "keep-alive: shutting down; unregistering");
+    // Best-effort unregister: if group-0 is unreachable (e.g. this server
+    // hosts group-0 and is shutting down its own RPC stack), the registry
+    // entry expires via heartbeat TTL anyway. Keep the timeout short so
+    // shutdown isn't blocked by a dead RPC endpoint.
+    match tokio::time::timeout(
+        tokio::time::Duration::from_millis(100),
+        svc.unregister("kv-server", instance_id),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            warn!(error = %e, "keep-alive: unregister failed");
+        }
+        Err(_) => {
+            warn!(instance_id, "keep-alive: unregister timed out");
         }
     }
 }

@@ -28,7 +28,7 @@ use crate::negative_list::FailedDiskList;
 use crate::traits::ChunkAllocator;
 use crate::{IoError, Result};
 use crowdb_common::ec::EcScheme;
-use crowdb_protocol::chunkdb::rpc::{Chunk, Location as ProtoLocation};
+use crowdb_protocol::chunkdb::rpc::{Chunk, DeleteChunkRequest, Location as ProtoLocation};
 
 /// Large-object writer — non-blocking stream. Owns the chunk-level
 /// drive loop; strip-level rotation is in `ChunkWriter::push`.
@@ -193,6 +193,7 @@ impl LargeObjectWriter {
                 Ok(location) => location,
                 Err(error) => {
                     let _ = cw.abort().await;
+                    self.stop_chunk_prefetch().await;
                     return Err(error);
                 }
             };
@@ -207,9 +208,7 @@ impl LargeObjectWriter {
                 self.logical_bytes_in_chunk = 0;
             }
         }
-        if let Some(handle) = self.chunk_prefetch_handle.take() {
-            handle.abort();
-        }
+        self.stop_chunk_prefetch().await;
         Ok(std::mem::take(&mut self.locations))
     }
 
@@ -218,10 +217,68 @@ impl LargeObjectWriter {
         if let Some(mut cw) = self.chunk_writer.take() {
             let _ = cw.abort().await;
         }
-        if let Some(handle) = self.chunk_prefetch_handle.take() {
-            handle.abort();
-        }
+        self.stop_chunk_prefetch().await;
         Ok(std::mem::take(&mut self.locations))
+    }
+
+    async fn stop_chunk_prefetch(&mut self) {
+        let mut pending = self.chunk_prefetch_rx.take();
+        if let Some(rx) = pending.as_mut() {
+            rx.close();
+            while let Some(result) = rx.recv().await {
+                if let Ok(chunk) = result {
+                    discard_prepared(self.allocator.as_ref(), chunk).await;
+                }
+            }
+        }
+        if let Some(handle) = self.chunk_prefetch_handle.take() {
+            let _ = handle.await;
+        }
+    }
+}
+
+async fn discard_prepared(allocator: &dyn ChunkAllocator, chunk: Chunk) {
+    if let Some(chunk_id) = chunk.id {
+        let _ = allocator
+            .delete_chunk(DeleteChunkRequest {
+                chunk_id: Some(chunk_id),
+            })
+            .await;
+    }
+}
+
+impl Drop for LargeObjectWriter {
+    fn drop(&mut self) {
+        if self.chunk_writer.is_none() && self.chunk_prefetch_rx.is_none() && self.locations.is_empty() {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let mut active = self.chunk_writer.take();
+        let mut pending = self.chunk_prefetch_rx.take();
+        if let Some(rx) = pending.as_mut() {
+            rx.close();
+        }
+        let handle = self.chunk_prefetch_handle.take();
+        let sealed = std::mem::take(&mut self.locations);
+        let allocator = self.allocator.clone();
+        runtime.spawn(async move {
+            if let Some(cw) = active.as_mut() {
+                let _ = cw.abort().await;
+            }
+            if let Some(rx) = pending.as_mut() {
+                while let Some(result) = rx.recv().await {
+                    if let Ok(chunk) = result {
+                        discard_prepared(allocator.as_ref(), chunk).await;
+                    }
+                }
+            }
+            if let Some(handle) = handle {
+                let _ = handle.await;
+            }
+            crate::reclamation::discard_locations(allocator.as_ref(), &sealed).await;
+        });
     }
 }
 

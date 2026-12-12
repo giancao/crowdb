@@ -6,7 +6,7 @@ use hyper::Method;
 
 fn table() -> TableLocation {
     TableLocation {
-        storage_namespace: None,
+        storage_namespace: crowdb_access_iceberg::key::NamespaceId::random(),
         catalog: CatalogId::random(),
         table: TableId::random(),
     }
@@ -15,7 +15,7 @@ fn table() -> TableLocation {
 #[test]
 fn put_rejects_the_removed_native_upload_query() {
     let mut table = table();
-    table.storage_namespace = Some(crowdb_access_iceberg::key::NamespaceId::random());
+    table.storage_namespace = crowdb_access_iceberg::key::NamespaceId::random();
     let identity = "0199aabc-0000-7000-8000-000000000001";
     assert!(FileRequest::parse(&Method::PUT, &path(table, "data/part.parquet")).is_ok());
     assert!(FileRequest::parse(
@@ -53,7 +53,7 @@ fn bucket_probes_are_distinct_from_unscoped_object_lists() {
 #[test]
 fn three_id_http_paths_and_list_prefixes_use_the_fixed_bucket() {
     let table = TableLocation {
-        storage_namespace: Some(crowdb_access_iceberg::key::NamespaceId::random()),
+        storage_namespace: crowdb_access_iceberg::key::NamespaceId::random(),
         ..table()
     };
     let object = format!("/iceberg/{}metadata/v1.json", table.object_prefix());
@@ -70,7 +70,7 @@ fn three_id_http_paths_and_list_prefixes_use_the_fixed_bucket() {
     for prefix in [
         String::new(),
         format!("{}/", table.catalog),
-        format!("{}/{}/", table.catalog, table.storage_namespace.unwrap()),
+        format!("{}/{}/", table.catalog, table.storage_namespace),
     ] {
         assert!(parse_file_list(
             &Method::GET,

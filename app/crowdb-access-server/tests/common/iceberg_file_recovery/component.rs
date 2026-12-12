@@ -129,14 +129,9 @@ async fn interrupt(
 }
 
 async fn no_global_admission(stack: &TestCommitFixture, published: &MultipartSession) {
-    use crowdb_access_iceberg::key::{CatalogScope, IcebergKey};
-    assert!(published.credit.is_none());
-    let key = IcebergKey::Catalog {
-        catalog: published.context.catalog,
-        scope: CatalogScope::MultipartAdmission,
-        suffix: Vec::new(),
-    };
-    assert!(stack.store().get(&key.encode().unwrap()).await.unwrap().is_none());
+    let mut key = crowdb_access_iceberg::key::IcebergKey::catalog_range(published.context.catalog).start;
+    key.push(13); // Retired catalog-wide multipart admission scope.
+    assert!(stack.store().get(&key).await.unwrap().is_none());
 }
 
 struct TestFileCase {

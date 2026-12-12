@@ -17,7 +17,7 @@
 #include <vector>
 
 // Forward-declare metric types for TestBufferPool handles. The metrics core
-// moved to crowdb-common::metrics (R12); bridge the moved types into
+// moved to crowdb-common::metrics; bridge the moved types into
 // `crowdb-tree` with per-type using-declarations so existing
 // `Counter*`/`Gauge*` references compile unchanged. (Not a `namespace
 // crowdb::tree = crowdb::common::metrics;` alias — only the specific types are

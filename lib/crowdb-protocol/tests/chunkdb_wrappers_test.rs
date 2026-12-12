@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 
 //! Zero-copy wrapper round-trip tests for chunkdb response types
-//! (R116). Build each response flatbuffer → parse via the `Ref`
+//!. Build each response flatbuffer → parse via the `Ref`
 //! wrapper → verify every accessor. Malformed buffer → `valid() ==
 //! false`.
 
@@ -120,7 +120,7 @@ macro_rules! build_mirror_chunk {
                 chunk_type: $ctype,
                 writer_epoch: 0,
                 acknowledged_cursor: 0,
-                closed_strip_sequence: u32::MAX,
+                closed_strip_sequence: u16::MAX,
                 writer_lease_deadline_ms: 0,
                 next_strip_sequence: 1,
                 cleanup_intents: None,
@@ -298,7 +298,7 @@ fn ec_strip_union_variant() {
             chunk_type: FBChunkType::Wal,
             writer_epoch: 0,
             acknowledged_cursor: 0,
-            closed_strip_sequence: u32::MAX,
+            closed_strip_sequence: u16::MAX,
             writer_lease_deadline_ms: 0,
             next_strip_sequence: 2,
             cleanup_intents: None,

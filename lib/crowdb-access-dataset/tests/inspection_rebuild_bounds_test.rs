@@ -46,8 +46,8 @@ async fn oversized_embedded_manifest_is_rejected_before_decoding_or_writes() {
         },
     };
     let bytes = bincode::serialize(&legacy::TestVersioned {
-        version: 1,
-        payload: record,
+        version: 2,
+        payload: (record, 86_400_u64),
     })
     .unwrap();
     assert!(bytes.len() < 9 * 1024 * 1024);
@@ -91,5 +91,29 @@ async fn marked_snapshot_rejects_a_new_rebuild_without_reading_its_source() {
         Err(InspectionError::Authority(AuthorityError::SnapshotNotFound))
     ));
     assert_eq!(store.source_reads.load(Ordering::Relaxed), reads);
+    assert_eq!(store.mutations.load(Ordering::Relaxed), writes);
+}
+
+#[tokio::test]
+async fn both_manifest_writers_require_exact_bytes_before_candidate_creation() {
+    let (store, authority, identity, snapshot, _) = legacy::fixture(false).await;
+    let manifest = legacy::manifest(snapshot);
+    let writes = store.mutations.load(Ordering::Relaxed);
+    for mut encoded in [
+        bincode::serialize(&manifest).unwrap(),
+        bincode::serialize(&legacy::TestVersioned {
+            version: 1,
+            payload: &manifest,
+        })
+        .unwrap(),
+    ] {
+        encoded.push(0);
+        assert!(matches!(
+            authority
+                .prepare_snapshot_candidate(&identity, None, encoded, OperationId::random())
+                .await,
+            Err(AuthorityError::Invalid(DatasetError::InvalidManifest))
+        ));
+    }
     assert_eq!(store.mutations.load(Ordering::Relaxed), writes);
 }

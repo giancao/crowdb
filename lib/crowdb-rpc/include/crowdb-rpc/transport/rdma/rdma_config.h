@@ -75,8 +75,9 @@ struct RdmaConfig
 
     [[nodiscard]] uint64_t connection_send_arena_bytes() const
     {
-        if (wire_layout != RdmaWireLayout::ControlData)
+        if (wire_layout != RdmaWireLayout::ControlData) {
             return send_arena_bytes;
+        }
         return std::min(send_arena_bytes, uint64_t{sq_depth} * RDMA_CONTROL_CAPACITY);
     }
 };

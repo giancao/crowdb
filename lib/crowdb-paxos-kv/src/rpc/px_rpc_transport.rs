@@ -23,14 +23,13 @@ use crowdb_protocol::fb_wrappers::kv_consensus::{
     FBSnapshotReadResponseRef, FBStepDownResponseRef,
 };
 use crowdb_protocol::kv_consensus_fb::{
-    FBAcceptRequest, FBAcceptRequestArgs, FBAcceptedValue, FBAcceptedValueArgs, FBBatchChosenNotification,
-    FBBatchChosenNotificationArgs, FBChosenNotification, FBChosenNotificationArgs, FBKvRetCode,
-    FBPreVoteRequest, FBPreVoteRequestArgs, FBPrepareRequest, FBPrepareRequestArgs, FBRequestVoteRequest,
-    FBRequestVoteRequestArgs, FBResolveFetchRequest, FBResolveFetchRequestArgs, FBResolveFetchResponse,
-    FBResolveQueryRequest, FBResolveQueryRequestArgs, FBResolveQueryResponse, FBResolveSlot,
-    FBSnapshotAbortRequest, FBSnapshotAbortRequestArgs, FBSnapshotBeginRequest, FBSnapshotBeginRequestArgs,
-    FBSnapshotFinishRequest, FBSnapshotFinishRequestArgs, FBSnapshotReadRequest, FBSnapshotReadRequestArgs,
-    FBStepDownRequest, FBStepDownRequestArgs,
+    FBAcceptRequest, FBAcceptRequestArgs, FBAcceptedValue, FBAcceptedValueArgs, FBChosenNotification,
+    FBChosenNotificationArgs, FBKvRetCode, FBPreVoteRequest, FBPreVoteRequestArgs, FBPrepareRequest,
+    FBPrepareRequestArgs, FBRequestVoteRequest, FBRequestVoteRequestArgs, FBResolveFetchRequest,
+    FBResolveFetchRequestArgs, FBResolveFetchResponse, FBResolveQueryRequest, FBResolveQueryRequestArgs,
+    FBResolveQueryResponse, FBResolveSlot, FBSnapshotAbortRequest, FBSnapshotAbortRequestArgs,
+    FBSnapshotBeginRequest, FBSnapshotBeginRequestArgs, FBSnapshotFinishRequest, FBSnapshotFinishRequestArgs,
+    FBSnapshotReadRequest, FBSnapshotReadRequestArgs, FBStepDownRequest, FBStepDownRequestArgs,
 };
 use crowdb_rpc_ffi::{
     Buffer, ConnectionPoolError, ConnectionPoolIndex, RpcClient, RpcError, RpcServer, SelectedConnection,
@@ -115,6 +114,26 @@ impl PxRpcTransport {
         send_queue_capacity: u32,
         workers: u32,
     ) -> Self {
+        Self::standalone(
+            pool_size,
+            enable_nagle,
+            quickack,
+            event_write,
+            send_queue_capacity,
+            workers,
+            None,
+        )
+    }
+
+    fn standalone(
+        pool_size: usize,
+        enable_nagle: bool,
+        quickack: bool,
+        event_write: bool,
+        send_queue_capacity: u32,
+        workers: u32,
+        cluster_id: Option<&str>,
+    ) -> Self {
         let server = Arc::new(RpcServer::with_engines(None, 1, workers));
         server.set_tcp_nodelay(!enable_nagle);
         server.set_quickack(quickack);
@@ -122,21 +141,21 @@ impl PxRpcTransport {
         server.set_send_queue_capacity(send_queue_capacity);
         server.start();
         server.register_conn_count_gauge("rpc.consensus.connections");
-        Self::with_server(server, pool_size, None)
+        Self::with_server(server, pool_size, None, cluster_id)
     }
 
-    fn with_server(server: Arc<RpcServer>, pool_size: usize, peer_store: Option<Weak<PxKvStore>>) -> Self {
+    fn with_server(
+        server: Arc<RpcServer>,
+        pool_size: usize,
+        peer_store: Option<Weak<PxKvStore>>,
+        cluster_id: Option<&str>,
+    ) -> Self {
         let rpc = Arc::new(RpcClient::new());
         rpc.set_completion_pool_size(1024);
         rpc.start_reaper(3_000_000_000, 500_000_000);
-        let cluster_id = std::env::var("CROWDB_PAXOS_KV_CLUSTER_ID").ok();
         let mut builder = FlatBufferBuilder::new();
         builder.force_defaults(true);
-        finish_accept_prefix(
-            &mut builder,
-            cluster_id.as_deref(),
-            FBAcceptRequestArgs::default(),
-        );
+        finish_accept_prefix(&mut builder, cluster_id, FBAcceptRequestArgs::default());
         let rdma_accept_prefix_bytes = builder.finished_data().len();
         Self {
             server,
@@ -146,7 +165,7 @@ impl PxRpcTransport {
             peer_store,
             discover_peer_listener: false,
             next_req_id: AtomicU64::new(1),
-            cluster_id,
+            cluster_id: cluster_id.map(str::to_owned),
             rdma_accept_prefix_bytes,
         }
     }
@@ -756,44 +775,6 @@ impl PxRpcTransport {
             .map_err(|e| self.map_rpc_err(e, rpc_endpoint, conn.generation()))
     }
 
-    /// Send a fire-and-forget `BatchChosenNotification` via crowdb-rpc: the
-    /// proposals of number `chosen` at `start_slot..=end_slot`.
-    pub fn send_batch_chosen(
-        &self,
-        destination: ReplicaDestination<'_>,
-        group_id: u64,
-        start_slot: u64,
-        end_slot: u64,
-        chosen: PxProposalNumber,
-    ) -> Result<(), PxReplicaError> {
-        let rpc_endpoint = destination.endpoint;
-        let target_replica_id = destination.replica_id;
-        let req_id = self.next_id();
-        let conn = self.notification_connection(rpc_endpoint)?;
-        let mut builder = FlatBufferBuilder::new();
-        let target_cluster_id = self.cluster_id.as_deref().map(|id| builder.create_string(id));
-        let args = FBBatchChosenNotificationArgs {
-            id: req_id,
-            rpc_create_nano: 0,
-            version: 1,
-            group_id,
-            start_slot,
-            end_slot,
-            term: chosen.term,
-            leader_id: chosen.ballot.leader_id,
-            ballot_round: chosen.ballot.round,
-            target_replica_id,
-            target_cluster_id,
-        };
-        let fb_req = FBBatchChosenNotification::create(&mut builder, &args);
-        builder.finish(fb_req, None);
-        let control = Buffer::from_bytes(builder.finished_data());
-        let msg_type = FBMsgType::EBatchChosenNotification.0 as u16;
-        self.rpc
-            .send_one_way(&self.server, &conn, req_id, control, None, msg_type)
-            .map_err(|e| self.map_rpc_err(e, rpc_endpoint, conn.generation()))
-    }
-
     pub(crate) async fn snapshot_begin(
         &self,
         rpc_endpoint: &str,
@@ -1016,7 +997,7 @@ impl PxRpcTransport {
     /// Test-only: send a frame with arbitrary control bytes and a
     /// caller-chosen `msg_type`, bypassing the flatbuffer build step.
     /// Returns the raw `Response` so the test can inspect the control
-    /// buffer. Used by R120 to verify the server's deserialization
+    /// buffer. Used to verify the server's deserialization
     /// guard rejects malformed `EAcceptRequest` frames.
     #[cfg(feature = "test-util")]
     pub async fn send_raw_request(

@@ -69,7 +69,7 @@ pub async fn record(
     cardinality: u64,
 ) -> (FileRecord, DeletionVectorReference) {
     let table = TableLocation {
-        storage_namespace: None,
+        storage_namespace: crowdb_access_iceberg::key::NamespaceId::random(),
         catalog: CatalogId::random(),
         table: TableId::random(),
     };

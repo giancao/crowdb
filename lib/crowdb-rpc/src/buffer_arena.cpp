@@ -27,8 +27,9 @@ BufferArena::BufferArena(std::shared_ptr<BufferRegion> allocation, uint32_t coun
       capacity(count),
       large_alignment_(large_alignment)
 {
-    if (region != nullptr && region->data != nullptr && count != 0 && count != UINT32_MAX)
+    if (region != nullptr && region->data != nullptr && count != 0 && count != UINT32_MAX) {
         entries_ = std::make_unique<Entry[]>(count);
+    }
 }
 
 BufferArena::~BufferArena()
@@ -46,14 +47,16 @@ BufferArena::~BufferArena()
 
 Buffer *BufferArena::fresh(uint32_t size)
 {
-    if (entries_ == nullptr)
+    if (entries_ == nullptr) {
         return nullptr;
+    }
     uint32_t index = pop_entry(unused_entries_);
     if (index == UINT32_MAX) {
         index = next_entry_.load(std::memory_order_relaxed);
         do {
-            if (index >= capacity)
+            if (index >= capacity) {
                 return nullptr;
+            }
         } while (!next_entry_.compare_exchange_weak(index, index + 1, std::memory_order_relaxed));
     }
     uint64_t       offset = next_offset.load(std::memory_order_relaxed);
@@ -99,8 +102,9 @@ uint32_t BufferArena::pop_entry(std::atomic<uint64_t> &head)
         const auto index       = static_cast<uint32_t>(current) - 1;
         const auto next        = entries_[index].next.load(std::memory_order_relaxed);
         const auto replacement = ((current + (uint64_t{1} << 32)) & 0xffffffff00000000ULL) | next;
-        if (head.compare_exchange_weak(current, replacement, std::memory_order_acq_rel))
+        if (head.compare_exchange_weak(current, replacement, std::memory_order_acq_rel)) {
             return index;
+        }
     }
     return UINT32_MAX;
 }
@@ -125,17 +129,21 @@ Buffer *BufferArena::alloc(uint32_t requested)
 {
     BufferCapacityClass cls;
     uint32_t            size;
-    if (!classify_rdma_capacity(requested, &cls, &size))
+    if (!classify_rdma_capacity(requested, &cls, &size)) {
         return nullptr;
-    auto *buffer = pop(static_cast<size_t>(cls));
-    if (buffer == nullptr)
-        buffer = fresh(size);
-    if (buffer == nullptr) {
-        for (size_t bucket = static_cast<size_t>(cls) + 1; bucket < free_heads_.size() && buffer == nullptr; ++bucket)
-            buffer = pop(bucket);
     }
-    if (buffer == nullptr)
+    auto *buffer = pop(static_cast<size_t>(cls));
+    if (buffer == nullptr) {
+        buffer = fresh(size);
+    }
+    if (buffer == nullptr) {
+        for (size_t bucket = static_cast<size_t>(cls) + 1; bucket < free_heads_.size() && buffer == nullptr; ++bucket) {
+            buffer = pop(bucket);
+        }
+    }
+    if (buffer == nullptr) {
         return nullptr;
+    }
     (void)classify_rdma_capacity(buffer->capacity, &cls, &size);
     buffer->reset_view();
     buffer->len = 0;
@@ -154,8 +162,9 @@ void BufferArena::recycle(Buffer *buffer)
     const auto owner = std::move(buffer->pool_owner);
     buffer->reset_view();
     const auto state = buffer->ownership.load(std::memory_order_acquire);
-    if (state != BufferOwnership::Available && state != BufferOwnership::Quarantined)
+    if (state != BufferOwnership::Available && state != BufferOwnership::Quarantined) {
         (void)buffer->quarantine();
+    }
     outstanding.fetch_sub(1, std::memory_order_release);
     if (buffer->ownership.load(std::memory_order_acquire) == BufferOwnership::Quarantined) {
         quarantined.fetch_add(buffer->capacity, std::memory_order_relaxed);
@@ -167,26 +176,31 @@ void BufferArena::recycle(Buffer *buffer)
 
 void BufferArena::quarantine_inflight()
 {
-    if (entries_ == nullptr)
+    if (entries_ == nullptr) {
         return;
+    }
     for (uint32_t index = 0; index < capacity; ++index) {
         auto *buffer = entries_[index].buffer.load(std::memory_order_acquire);
-        if (buffer == nullptr)
+        if (buffer == nullptr) {
             continue;
+        }
         const auto state = buffer->ownership.load(std::memory_order_acquire);
-        if (state != BufferOwnership::Available && state != BufferOwnership::Quarantined)
+        if (state != BufferOwnership::Available && state != BufferOwnership::Quarantined) {
             (void)buffer->quarantine();
+        }
     }
 }
 
 bool BufferArena::detach(Buffer *buffer)
 {
     if (buffer == nullptr || buffer->pool != this || buffer->last_release_cb != nullptr || buffer->ref == nullptr ||
-        buffer->ref->load(std::memory_order_acquire) != 1)
+        buffer->ref->load(std::memory_order_acquire) != 1) {
         return false;
+    }
     const auto state = buffer->ownership.load(std::memory_order_acquire);
-    if (state != BufferOwnership::Available && state != BufferOwnership::CallerOwned)
+    if (state != BufferOwnership::Available && state != BufferOwnership::CallerOwned) {
         return false;
+    }
     entries_[buffer->pool_index].buffer.store(nullptr, std::memory_order_release);
     buffer->pool             = nullptr;
     buffer->last_release_ctx = this;
@@ -202,8 +216,9 @@ void BufferArena::release_detached(void *context, Buffer *buffer)
     const auto owner = std::move(buffer->pool_owner);
     const auto index = buffer->pool_index;
     const auto state = buffer->ownership.load(std::memory_order_acquire);
-    if (state != BufferOwnership::Available && state != BufferOwnership::CallerOwned)
+    if (state != BufferOwnership::Available && state != BufferOwnership::CallerOwned) {
         arena->quarantined.fetch_add(buffer->allocation_capacity, std::memory_order_relaxed);
+    }
     const auto allocator = buffer->control_allocator;
     allocator.destroy(buffer->ref);
     allocator.destroy(buffer);

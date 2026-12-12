@@ -221,3 +221,9 @@ pub struct ConfigWatcher {
     _debouncer: Box<dyn Any + Send>,
     _thread: std::thread::JoinHandle<()>,
 }
+
+/// Default age of a cached storage route in a service process.
+#[must_use]
+pub fn default_route_refresh_interval_ms() -> std::num::NonZeroU64 {
+    std::num::NonZeroU64::new(10_000).unwrap_or(std::num::NonZeroU64::MIN)
+}

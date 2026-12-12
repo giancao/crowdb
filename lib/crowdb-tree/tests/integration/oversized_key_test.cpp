@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-// plan-tree #15: apply() rejects oversized keys with kInvalidArgument.
+// apply() rejects oversized keys with kInvalidArgument.
 #include "crowdb-tree/crowdb-tree.h"
 
 #include <gtest/gtest.h>

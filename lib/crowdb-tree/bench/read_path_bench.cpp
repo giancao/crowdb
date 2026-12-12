@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-// R6 perf gate: sync get/scan microbenchmark. Verifies the per-page
+// Perf gate: sync get/scan microbenchmark. Verifies the per-page
 // refcount field (pin_state_ on PageBase) does not regress the sync hot
 // path (which uses EBR only, no refcount). The gate catches accidental
 // cacheline-padding regression from the new atomic field on PageBase.
@@ -56,7 +56,7 @@ void build_tree(benchmark::State &state, std::unique_ptr<Crowdbtree> *t, std::ve
 }
 } // namespace
 
-// Sync point get on a resident L1 hit — the hot path R6 must not regress.
+// Sync point get on a resident L1 hit — a hot path that must not regress.
 static void bm_read_path_get_hit(benchmark::State &state)
 {
     std::unique_ptr<Crowdbtree> t;
@@ -75,7 +75,7 @@ static void bm_read_path_get_hit(benchmark::State &state)
 
 BENCHMARK(bm_read_path_get_hit)->Name("BM_ReadPath_GetHit")->Arg(1000)->Arg(10000);
 
-// Sync scan over the whole keyspace — the other hot path R6 must not regress.
+// Sync scan over the whole keyspace — the other hot path that must not regress.
 static void bm_read_path_scan(benchmark::State &state)
 {
     std::unique_ptr<Crowdbtree> t;

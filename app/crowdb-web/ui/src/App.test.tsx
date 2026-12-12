@@ -5,6 +5,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import App from './App';
 import { Domain } from './types';
 import * as api from './api';
+const polling = { topology_poll_ms: 1700, capacity_poll_ms: 2700, inactive_poll_ms: 3300 };
 const capacityRequests = vi.hoisted(() => vi.fn());
 const diskdbInstances = vi.hoisted(() => []);
 vi.mock('./shell/NodeCandidatesContext', () => ({ CandidateProvider: ({ children }: { children: import('react').ReactNode }) => children,
@@ -42,7 +43,7 @@ it('updates service health without waiting for a capacity observation or browser
   vi.useFakeTimers();
   vi.mocked(api.nodeDeploymentStatus).mockResolvedValue({ available: true, phase: 'active' });
   vi.mocked(api.listServers).mockResolvedValue([{ id: 'access-server-1', service_type: 'access-server', health: 'down' }]);
-  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ mode: 'node' }))));
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ mode: 'node', polling }))));
   render(<App initialDomain={Domain.Cluster} />);
   await act(async () => {});
   expect(screen.getByRole('banner')).toHaveTextContent('Failed');
@@ -54,7 +55,7 @@ it('updates service health without waiting for a capacity observation or browser
 it('waits for initial node authority before offering store actions', async () => {
   let resolve!: (status: api.NodeDeploymentStatus) => void;
   vi.mocked(api.nodeDeploymentStatus).mockReturnValue(new Promise(done => { resolve = done; }));
-  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ mode: 'node' }))));
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ mode: 'node', polling }))));
   render(<App initialDomain={Domain.KV} />);
   await act(async () => {});
   expect(screen.queryByRole('button', { name: 'Add Store' })).not.toBeInTheDocument();
@@ -66,7 +67,7 @@ it('waits for initial node authority before offering store actions', async () =>
 
 it('shows a read-only console when the initial authority check fails', async () => {
   vi.mocked(api.nodeDeploymentStatus).mockRejectedValue(new Error('authority offline'));
-  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ mode: 'node' }))));
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ mode: 'node', polling }))));
   render(<App initialDomain={Domain.KV} />);
   await act(async () => {});
   expect(screen.queryByText('Loading cluster authority…')).not.toBeInTheDocument();
@@ -83,7 +84,7 @@ it('accepts only the node mode and has no Reset control', async () => {
   await act(async () => {});
   expect(screen.getByRole('alert')).toHaveTextContent('Console mode unavailable.');
   other.unmount();
-  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ mode: 'node', readonly: true }))));
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ mode: 'node', polling, readonly: true }))));
   render(<App initialDomain={Domain.KV} />);
   await act(async () => {});
   expect(screen.queryByRole('button', { name: /Reset/ })).not.toBeInTheDocument();
@@ -94,10 +95,10 @@ it('accepts only the node mode and has no Reset control', async () => {
 it('automatically observes runtime capacity after selecting a Datacenter', async () => {
   vi.mocked(api.listServers).mockResolvedValue([]);
   vi.mocked(api.nodeDeploymentStatus).mockResolvedValue({ available: true, phase: 'active' });
-  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ mode: 'node' }))));
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ mode: 'node', polling }))));
   render(<App initialDomain={Domain.Cluster} />);
   await act(async () => {});
-  expect(capacityRequests).toHaveBeenLastCalledWith(expect.objectContaining({ observeRuntime: false }));
+  expect(capacityRequests).toHaveBeenLastCalledWith(expect.objectContaining({ observeRuntime: false, pollIntervalActive: 2700, pollIntervalInactive: 3300 }));
   fireEvent.click(screen.getByRole('button', { name: /^datacenter$/ }));
   await act(async () => {});
   expect(capacityRequests).toHaveBeenLastCalledWith(expect.objectContaining({ observeRuntime: true, diskGroupId: undefined, diskId: undefined }));

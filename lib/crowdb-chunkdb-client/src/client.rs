@@ -42,7 +42,7 @@ mod native_routes;
 mod retry;
 pub use native_routes::NativeChunkRoutes;
 
-const REGISTRY_REFRESH_INTERVAL_MS: u64 = 5_000;
+const DEFAULT_REGISTRY_REFRESH_MS: u64 = 5_000;
 
 fn unix_time_ms() -> u64 {
     SystemTime::now()
@@ -81,6 +81,7 @@ pub struct ChunkdbClient {
     /// crowdb-rpc transport.
     rpc_transport: Arc<ChunkdbRpcTransport>,
     /// Last successful (or in-flight) Group-0 endpoint refresh.
+    registry_refresh_interval_ms: u64,
     last_registry_refresh_ms: AtomicU64,
 }
 
@@ -105,6 +106,7 @@ impl ChunkdbClient {
             retry: RetryConfig::default(),
             range_binding,
             rpc_transport,
+            registry_refresh_interval_ms: DEFAULT_REGISTRY_REFRESH_MS,
             last_registry_refresh_ms: AtomicU64::new(0),
         }
     }
@@ -123,6 +125,7 @@ impl ChunkdbClient {
             retry,
             range_binding,
             rpc_transport,
+            registry_refresh_interval_ms: DEFAULT_REGISTRY_REFRESH_MS,
             last_registry_refresh_ms: AtomicU64::new(0),
         }
     }
@@ -131,6 +134,13 @@ impl ChunkdbClient {
     #[must_use]
     pub fn with_range_binding(mut self, binding: RangeBindingClient) -> Self {
         self.range_binding = binding;
+        self
+    }
+
+    /// Age at which a cached registry observation should be refreshed.
+    #[must_use]
+    pub fn with_registry_refresh_interval(mut self, interval_ms: std::num::NonZeroU64) -> Self {
+        self.registry_refresh_interval_ms = interval_ms.get();
         self
     }
 
@@ -154,7 +164,7 @@ impl ChunkdbClient {
     async fn refresh_endpoints_if_due(&self) {
         let observed = self.last_registry_refresh_ms.load(Ordering::Acquire);
         let now = unix_time_ms();
-        if now.saturating_sub(observed) < REGISTRY_REFRESH_INTERVAL_MS
+        if now.saturating_sub(observed) < self.registry_refresh_interval_ms
             || self
                 .last_registry_refresh_ms
                 .compare_exchange(observed, now, Ordering::AcqRel, Ordering::Acquire)

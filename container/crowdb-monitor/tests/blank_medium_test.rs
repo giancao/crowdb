@@ -47,11 +47,11 @@ impl TestMedium {
             disk_id: DiskId { high: 4, low: 5 },
             backend: DiskBackend::File,
             backing_identity: identity.clone(),
-            physical_backing: Some(PhysicalBacking {
+            physical_backing: PhysicalBacking {
                 physical_host_id: "owned-host".into(),
                 resource_identity: identity,
                 capacity_bytes: metadata.len(),
-            }),
+            },
             media_type: None,
             sparse: false,
             removed: false,
@@ -161,7 +161,7 @@ fn replacement_during_the_scan_does_not_gain_a_verified_descriptor() {
 fn unlisted_files_and_changed_lineage_are_never_adopted() {
     let mut test = TestMedium::new(0);
     assert!(verify_blank_medium_for_tests(test.root.path(), &[], &test.record, |_| Ok(())).is_err());
-    test.record.physical_backing.as_mut().unwrap().resource_identity = "file:1:2".into();
+    test.record.physical_backing.resource_identity = "file:1:2".into();
     assert!(test.verify(|_| Ok(())).is_err());
     assert_eq!(test.file().metadata().unwrap().len(), 64 * 1024 * 1024);
 }
@@ -397,7 +397,7 @@ async fn missing_target_group_fails_before_blank_scan_and_global_resource_claim(
         .await
         .unwrap();
     assert!(matches!(resources, crowdb_paxos_kv_client::GetOutcome::NotFound));
-    let physical = record.physical_backing.as_ref().unwrap();
+    let physical = &record.physical_backing;
     let encode = |text: &str| {
         text.as_bytes().iter().fold(String::new(), |mut encoded, byte| {
             write!(&mut encoded, "{byte:02x}").unwrap();

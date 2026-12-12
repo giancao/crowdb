@@ -5,6 +5,9 @@
 mod common;
 #[path = "group_creation/damaged_system_quorum.rs"]
 mod damaged_system_quorum;
+#[cfg(target_os = "linux")]
+#[path = "group_creation/install_durability.rs"]
+mod install_durability;
 #[path = "common/system_bootstrap.rs"]
 mod system_bootstrap;
 #[path = "group_creation/system_install_requests.rs"]
@@ -308,7 +311,7 @@ async fn wiring_a_fresh_multireplica_group_requires_an_elected_leader() {
     assert_eq!(
         group.leader_id(),
         0,
-        "a bootstrap role at term zero is not a quorum-elected leader"
+        "a bootstrap role that won no election is not a quorum-elected leader"
     );
     assert_ne!(group.local_replica().role(), PxLocalReplicaRole::Leader);
 }
@@ -332,9 +335,12 @@ async fn an_install_carries_the_membership_boundary() {
             .send()
     };
 
-    assert_eq!(install(8, 1, 7).await.unwrap().status(), StatusCode::OK);
+    // The group holds the first epoch from its creation: its first install
+    // is the next one.
+    assert_eq!(fixture.store.get_group(1).unwrap().membership_epoch(), 1);
+    assert_eq!(install(8, 2, 7).await.unwrap().status(), StatusCode::OK);
     let group = fixture.store.get_group(1).unwrap();
-    assert_eq!(group.membership_epoch(), 1);
+    assert_eq!(group.membership_epoch(), 2);
     assert_eq!(group.membership_boundary_slot(), 7);
     let persisted =
         std::fs::read_to_string(fixture.registry.config.config_root.join("node-config.json")).unwrap();
@@ -343,11 +349,39 @@ async fn an_install_carries_the_membership_boundary() {
         "{persisted}"
     );
 
-    assert_eq!(install(9, 2, 6).await.unwrap().status(), StatusCode::CONFLICT);
+    assert_eq!(install(9, 3, 6).await.unwrap().status(), StatusCode::CONFLICT);
+    let base = format!("{}/stores/0/groups/1/remotes", fixture.origin);
+    let mut topology = fixture.store.status();
+    topology.listen_addr = Some("127.0.0.1:8".into());
+    topology.groups[0].local_replica_id = 8;
+    let batch = json!({"stores": [topology]});
+    for (boundary, expected) in [
+        (7, StatusCode::OK),
+        (6, StatusCode::CONFLICT),
+        (8, StatusCode::CONFLICT),
+    ] {
+        assert_eq!(install(8, 2, boundary).await.unwrap().status(), expected);
+        for request in [
+            client.post(format!("{base}/batch")).json(&batch),
+            client.delete(format!("{base}/9")),
+        ] {
+            let reply = request
+                .header("x-crowdb-membership-epoch", 2)
+                .header("x-crowdb-membership-boundary-slot", boundary)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(reply.status(), expected, "{}", reply.text().await.unwrap());
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(fixture.registry.config.config_root.join("node-config.json")).unwrap(),
+        persisted
+    );
     let group = fixture.store.get_group(1).unwrap();
     assert_eq!(
         (group.membership_epoch(), group.membership_boundary_slot()),
-        (1, 7)
+        (2, 7)
     );
 
     let (status, bytes) = fixture
@@ -361,6 +395,12 @@ async fn an_install_carries_the_membership_boundary() {
     let result: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(result["leader"], false);
     assert_eq!(result["done"], false);
+    assert_eq!(install(9, 3, 8).await.unwrap().status(), StatusCode::OK);
+    let group = fixture.store.get_group(1).unwrap();
+    assert_eq!(
+        (group.membership_epoch(), group.membership_boundary_slot()),
+        (3, 8)
+    );
 }
 
 fn encode_put_payload(key: &[u8], value: &[u8]) -> Vec<u8> {
@@ -559,6 +599,39 @@ async fn assert_promoted_after_restart(config: &PaxosKvConfig) {
         crowdb_paxos_kv::paxos::roles::PxPrepareReply::Decided { slot: 2 }
     );
     store.shutdown(Duration::from_secs(5)).await;
+}
+
+/// The request names a membership boundary above what the source member
+/// holds: the replica would start below the boundary of the epoch it
+/// catches up in, where it judges no slot. The join is refused and no
+/// group is published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_that_starts_below_the_membership_boundary_is_refused() {
+    let fixture = TestGroupCreation::start(false).await;
+    let source = source_member().await;
+    let source_endpoint = source.listen_addr().unwrap().to_string();
+    // The source has two slots chosen.
+    let join = json!({"replica_id": 8, "peer_endpoint": source_endpoint, "membership_boundary_slot": 3});
+    let (status, bytes) = fixture
+        .request(Method::POST, "/stores/0/groups/1/join", Some(&join))
+        .await;
+    let body = String::from_utf8_lossy(&bytes);
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert!(
+        body.contains("starts at slot 2, below the membership boundary 3"),
+        "{body}"
+    );
+    assert!(fixture.store.get_group(1).is_none());
+
+    // At the boundary the source holds the same request is accepted.
+    let join = json!({"replica_id": 8, "peer_endpoint": source_endpoint, "membership_boundary_slot": 2});
+    let (status, bytes) = fixture
+        .request(Method::POST, "/stores/0/groups/1/join", Some(&join))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&bytes));
+    assert_eq!(identity(&fixture.store), (false, 2, 2));
+    fixture.store.shutdown(Duration::from_secs(5)).await;
+    source.shutdown(Duration::from_secs(5)).await;
 }
 
 /// A join that stops before the replica is published leaves an identity

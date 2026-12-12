@@ -598,7 +598,7 @@ fn response_schedule_histogram() -> &'static metrics::LatencyHistogram {
     HISTOGRAM.get_or_init(|| metrics::global_histogram("rpc.response.schedule.lh"))
 }
 
-// ── Client-side request handler dispatch (R114) ────────────────────
+// ── Client-side request handler dispatch ────────────────────
 
 /// An incoming client-side request (server→client direction) that owns
 /// its C++ Frame, passed to a handler registered via

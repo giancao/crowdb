@@ -1,21 +1,21 @@
 #[path = "common/iceberg_file_blocks.rs"]
 mod blocks;
+#[path = "../../../lib/crowdb-access-iceberg/tests/common/multipart_stream.rs"]
+mod stream;
 
 use crowdb_access_iceberg::catalog::CatalogContext;
 use crowdb_access_iceberg::file::{
-    AssemblyProgress, ContentFormat, FileContent, FileIdentity, FileKind, FileTree, FileWriterCheckpoint,
-    MultipartCompletion, MultipartLimits, MultipartPart, MultipartPartPage, MultipartPhase, MultipartSession,
-    TableLocation,
+    AssemblyProgress, ContentFormat, FileContent, FileIdentity, FileKind, MultipartCompletion,
+    MultipartLimits, MultipartPart, MultipartPartPage, MultipartPhase, MultipartSession, TableLocation,
 };
 use crowdb_access_iceberg::key::{CatalogId, FileId, OperationId, TableId};
 use crowdb_access_iceberg::operation::PayloadReference;
 use crowdb_access_server::iceberg::{FileS3ErrorCode, MultipartResponses};
 use hyper::StatusCode;
-use sha2::{Digest, Sha256};
 
 fn session() -> MultipartSession {
     let table = TableLocation {
-        storage_namespace: None,
+        storage_namespace: crowdb_access_iceberg::key::NamespaceId::random(),
         catalog: CatalogId::random(),
         table: TableId::random(),
     };
@@ -42,12 +42,9 @@ fn session() -> MultipartSession {
             ttl_ms: 100_000,
         },
         phase: MultipartPhase::Open,
-        part_count: 0,
-        staged_bytes: 0,
+
         completion: None,
         published: None,
-        pending: None,
-        credit: None,
     }
 }
 
@@ -61,12 +58,7 @@ fn part(session: &MultipartSession, number: u16, modified_ms: u64) -> MultipartP
             file: FileId::random(),
             ..session.owner
         },
-        tree: Some(FileTree {
-            root: None,
-            length: 0,
-            digest: Sha256::digest([]).into(),
-        }),
-        stream: None,
+        stream: stream::descriptor(b"", 1),
     }
 }
 
@@ -77,14 +69,14 @@ fn create_list_and_abort_emit_s3_shaped_xml_and_stable_page_markers() {
     assert_eq!(create.status(), StatusCode::OK);
     let body = String::from_utf8(create.into_body()).unwrap();
     assert!(body.contains("<InitiateMultipartUploadResult"));
-    assert!(body.contains("<Key>t/"));
+    assert!(body.contains(&format!("<Key>{}", session.owner.table.object_prefix())));
     assert!(body.contains("a&amp;&lt;b&gt;.json</Key>"));
     assert!(body.contains(&format!("<UploadId>{}</UploadId>", session.upload)));
     let first = part(&session, 1, session.created_ms);
     let third = part(&session, 3, session.created_ms + 1234);
     let response = MultipartResponses::upload_part(&third).unwrap();
     let tag = response.headers().get("etag").unwrap().to_str().unwrap();
-    assert_eq!(tag.len(), 66);
+    assert_eq!(tag, "\"d41d8cd98f00b204e9800998ecf8427e\"");
     let page = MultipartPartPage {
         parts: vec![first, third],
         next_marker: Some(3),
@@ -132,10 +124,6 @@ fn malformed_pages_timestamps_and_escape_input_fail_before_success() {
     let body = String::from_utf8(response.into_body()).unwrap();
     assert!(body.contains("<Code>InvalidPart</Code>"));
     assert!(body.contains("<Resource>/x&amp;&lt;y&gt;</Resource>"));
-    let restart = MultipartResponses::error(FileS3ErrorCode::RestartMultipart, "/file", "req").unwrap();
-    let restart = String::from_utf8(restart.into_body()).unwrap();
-    assert!(restart.contains("<Code>InvalidRequest</Code>"));
-    assert!(restart.contains("abort and create a new multipart upload"));
     assert!(MultipartResponses::error(FileS3ErrorCode::InternalError, &"x".repeat(2049), "req").is_err());
     for (code, status) in [
         (FileS3ErrorCode::AccessDenied, StatusCode::FORBIDDEN),
@@ -143,7 +131,6 @@ fn malformed_pages_timestamps_and_escape_input_fail_before_success() {
         (FileS3ErrorCode::InvalidPart, StatusCode::BAD_REQUEST),
         (FileS3ErrorCode::EntityTooLarge, StatusCode::BAD_REQUEST),
         (FileS3ErrorCode::InvalidRequest, StatusCode::BAD_REQUEST),
-        (FileS3ErrorCode::RestartMultipart, StatusCode::BAD_REQUEST),
         (FileS3ErrorCode::InternalError, StatusCode::INTERNAL_SERVER_ERROR),
     ] {
         assert_eq!(
@@ -165,13 +152,11 @@ fn complete_uses_only_a_published_matching_record() {
     record.location = session.location.clone();
     record.kind = FileKind::Metadata;
     record.format = ContentFormat::Json;
-    let candidate = FileTree {
-        root: match &record.content {
-            FileContent::Chunks { root } => root.clone(),
-            FileContent::Inline { .. } | FileContent::Locations { .. } => None,
-        },
-        length: record.length,
-        digest: record.digest,
+    let stream = stream::descriptor(b"bytes", 1);
+    record.digest = [0; 32];
+    record.content = FileContent::Locations {
+        bytes: stream.bytes,
+        etag: stream.etag,
     };
     let selection = PayloadReference {
         catalog: session.context.catalog,
@@ -179,8 +164,7 @@ fn complete_uses_only_a_published_matching_record() {
         digest: [3; 32],
         length: 8,
     };
-    session.part_count = 1;
-    session.staged_bytes = 5;
+
     session.phase = MultipartPhase::Published;
     session.published = Some(session.owner.file);
     session.completion = Some(MultipartCompletion {
@@ -189,15 +173,8 @@ fn complete_uses_only_a_published_matching_record() {
         progress: AssemblyProgress {
             selection: selection.digest,
             next_part: 1,
-            part_offset: 0,
             completed_bytes: 5,
-            writer: Some(FileWriterCheckpoint {
-                root: candidate.root.clone().unwrap(),
-            }),
-            active: None,
-            part_digest: None,
         },
-        candidate: Some(candidate.clone()),
         publication: Some(selection),
     });
     let complete = MultipartResponses::complete(&session, &record, "https://storage.example/a&b").unwrap();

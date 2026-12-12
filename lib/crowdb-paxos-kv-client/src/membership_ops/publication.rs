@@ -133,7 +133,10 @@ pub async fn initial_membership(
                     GroupMembershipState::Ready => true,
                     GroupMembershipState::Installing { previous_members } => previous_members.is_empty(),
                 };
-                if snapshot.record().epoch == 1 && initial && snapshot.record().members == members {
+                if snapshot.record().epoch == crowdb_protocol::kv_membership::FIRST_MEMBERSHIP_EPOCH
+                    && initial
+                    && snapshot.record().members == members
+                {
                     return Ok(snapshot);
                 }
             }

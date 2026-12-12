@@ -10,6 +10,7 @@ from allocation import create_network, node_data, start_node
 from console_cli_client import CliClient
 from console_node_web_fixture import NodeWebCluster
 import console_cli_operations
+import console_system_takeover
 from fixture import Cluster, LABEL, request
 
 
@@ -137,6 +138,7 @@ class CliAttachedCluster(CliClient, Cluster):
                          "hardware": console_cli_operations.hardware,
                          "logical": console_cli_operations.logical,
                          "disk": console_cli_operations.disks,
+                         "chunk": console_cli_operations.chunks,
                          "data": console_cli_operations.data}[checkpoint]
             operation(self)
             self.check_ready()
@@ -195,6 +197,8 @@ class CliMembershipCluster(NodeWebCluster, CliClient):
     def replay(self, checkpoint):
         operations = {"unreachable": console_cli_operations.unreachable_member,
                       "group-zero-survivor": console_cli_operations.group_zero_survivor,
+                      "readable-install": console_system_takeover.readable_install,
+                      "web-controls": lambda fixture: console_cli_operations.recorded_install(fixture, web_controls=True),
                       "healthy-migration": console_cli_operations.healthy_migration,
                       "frozen-leader": lambda fixture: console_cli_operations.system_member_fault(fixture, leader=True),
                       "stopped-follower": lambda fixture: console_cli_operations.system_member_fault(fixture, leader=False),

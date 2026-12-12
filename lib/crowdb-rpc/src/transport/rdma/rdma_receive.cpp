@@ -15,10 +15,12 @@ bool RdmaTransport::release_completed_receive(WorkRequest *work, const ibv_wc &w
         return release_completed_direct_receive(work, wc);
     }
     auto fail = [&] {
-        if (wc.status != IBV_WC_SUCCESS)
+        if (wc.status != IBV_WC_SUCCESS) {
             record_completion_error(wc, !work->conn->is_open());
-        else if (work->conn->is_open())
+        }
+        else if (work->conn->is_open()) {
             stats_.protocol_errors.fetch_add(1, std::memory_order_relaxed);
+        }
         auto  connection = work->conn;
         auto *slot       = work->slot;
         (void)slot->quarantine();
@@ -48,11 +50,12 @@ bool RdmaTransport::release_completed_receive(WorkRequest *work, const ibv_wc &w
     queue.charge_receive(wc.byte_len, aggregate.count);
     work->slot->len = wc.byte_len;
 
-    auto  connection       = std::move(work->conn);
-    auto  pools            = std::move(work->pools);
-    auto *slot             = work->slot;
-    slot->last_release_cb  = &RdmaTransport::repost_frame_release;
-    slot->last_release_ctx = new RepostContext{repost_state_, connection, std::move(pools)};
+    auto  connection      = std::move(work->conn);
+    auto  pools           = std::move(work->pools);
+    auto *slot            = work->slot;
+    slot->last_release_cb = &RdmaTransport::repost_frame_release;
+    slot->last_release_ctx =
+        new RepostContext{.state = repost_state_, .connection = connection, .pools = std::move(pools)};
     release_work(work);
     stats_.receives.fetch_add(1, std::memory_order_relaxed);
     stats_.rpc_frames_received.fetch_add(aggregate.count, std::memory_order_relaxed);
@@ -69,11 +72,24 @@ bool RdmaTransport::release_completed_receive(WorkRequest *work, const ibv_wc &w
             extract_control_fields(control, view.header.msg_size, frame->request_id, frame->rpc_create_nano,
                                    frame->response_create_nano);
         }
-        frame->data_buf = slot->slice(view.data_offset, view.header.data_size);
-        if (connection->is_open())
+        const auto layout =
+            disk_write_layout(view.header.msg_type, frame->control, view.header.data_size, slot->capacity);
+        if (aggregate.count == 1 && (layout.physical != 0U)) {
+            // The control was copied above. The entire registered slot now
+            // belongs to this disk write until its completion releases the lease.
+            std::memmove(slot->data, slot->data + view.data_offset, view.header.data_size);
+            layout.expand(slot->data);
+            frame->data_buf = slot->slice(0, layout.physical);
+        }
+        else {
+            frame->data_buf = slot->slice(view.data_offset, view.header.data_size);
+        }
+        if (connection->is_open()) {
             connection->on_frame(frame);
-        else
+        }
+        else {
             delete frame;
+        }
     }
     slot->release();
     return true;
@@ -83,8 +99,9 @@ void RdmaTransport::repost_frame_release(void *context, Buffer *slot)
 {
     auto repost = std::unique_ptr<RepostContext>(static_cast<RepostContext *>(context));
     slot->reset_view();
-    if (!slot->transition(BufferOwnership::CallerOwned, BufferOwnership::Available))
+    if (!slot->transition(BufferOwnership::CallerOwned, BufferOwnership::Available)) {
         (void)slot->quarantine();
+    }
     {
         Operation operation(repost->state);
         if (operation && repost->connection->is_open() &&

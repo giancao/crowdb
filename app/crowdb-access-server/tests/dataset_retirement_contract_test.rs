@@ -137,11 +137,15 @@ async fn retirement_respects_retention_and_finishes_split_and_composition_cleanu
 }
 
 #[tokio::test]
-async fn legacy_reclaim_marks_deletion_without_bypassing_payload_owner_cleanup() {
+async fn json_v1_reclaim_marks_deletion_without_bypassing_payload_owner_cleanup() {
     let store = Arc::new(TestStore::default());
     let test = TestDatasetHttp::start_payload(store.clone()).await;
-    let client = DatasetHttpClient::new(&test.origin, Some("secret".into()));
-    client.create().await.unwrap();
+    let client = Client::new();
+    let dataset = format!(
+        "{}/api/dataset/v1/namespaces/dataset-ns/datasets/legacy",
+        test.origin
+    );
+    response(client.put(&dataset), 200).await;
     let identity = DatasetIdentity::new(NamespacePath::root(), "legacy").unwrap();
     let location = DatasetUploads::location(&identity, OperationId::random()).unwrap();
     let digest = [
@@ -191,11 +195,12 @@ async fn legacy_reclaim_marks_deletion_without_bypassing_payload_owner_cleanup()
         )
         .await
         .unwrap();
-    assert!(!client.reclaim(snapshot).await.unwrap().reclaimed);
+    let reclaim = format!("{dataset}/snapshots/{snapshot}/reclaim");
+    assert_eq!(response(client.post(&reclaim), 200).await["state"], "pending");
     test.clock.store(2200, std::sync::atomic::Ordering::Release);
     let writes = store.mutations.load(std::sync::atomic::Ordering::Relaxed);
     for _ in 0..3 {
-        assert!(!client.reclaim(snapshot).await.unwrap().reclaimed);
+        assert_eq!(response(client.post(&reclaim), 200).await["state"], "pending");
     }
     assert_eq!(store.mutations.load(std::sync::atomic::Ordering::Relaxed), writes);
     assert_eq!(
@@ -208,7 +213,7 @@ async fn legacy_reclaim_marks_deletion_without_bypassing_payload_owner_cleanup()
             .reclaim_due_page(&test.uploads, &mut cursor, &ReadCancellation::new())
             .await
             .unwrap();
-        if client.reclaim(snapshot).await.unwrap().reclaimed {
+        if response(client.post(&reclaim), 200).await["state"] == "completed" {
             assert_eq!(
                 test.uploads.metadata(&location).await.unwrap().state,
                 UploadState::Complete
@@ -217,5 +222,5 @@ async fn legacy_reclaim_marks_deletion_without_bypassing_payload_owner_cleanup()
             return;
         }
     }
-    panic!("legacy deletion did not observe background completion");
+    panic!("JSON v1 reclaim did not observe background completion");
 }

@@ -6,13 +6,10 @@ mod complete;
 #[path = "common/composition.rs"]
 #[allow(dead_code)]
 mod composition;
-#[path = "common/legacy_drafts.rs"]
-#[allow(dead_code)]
-mod legacy;
 #[path = "common/publication.rs"]
 mod publication;
 
-use complete::{candidate, finish_cleanup, fixture, key};
+use complete::{candidate, fixture};
 use crowdb_access_dataset::*;
 use std::{
     sync::{atomic::Ordering, Arc},
@@ -23,7 +20,6 @@ use std::{
 async fn lost_final_reply_keeps_the_complete_result_without_confirmation_or_draft_pointer() {
     let (store, authority, identity, parent) = fixture().await;
     let operation = OperationId::random();
-    legacy::editing_composition(store.storage(), &authority, &identity, operation, parent).await;
     store.lose_final_reply.store(true, Ordering::Relaxed);
     assert!(matches!(
         authority
@@ -44,11 +40,6 @@ async fn lost_final_reply_keeps_the_complete_result_without_confirmation_or_draf
         .unwrap()
         .publication
         .snapshot;
-    authority
-        .abandon_composition(&identity, operation, 1)
-        .await
-        .unwrap();
-    finish_cleanup(&authority, &identity, operation).await;
     let restarted = DatasetAuthority::new(store.clone());
     store.reads_only.store(true, Ordering::Relaxed);
     let before = store.bounded_reads.load(Ordering::Relaxed);
@@ -73,100 +64,6 @@ async fn lost_final_reply_keeps_the_complete_result_without_confirmation_or_draf
             .values["marker"],
         [2]
     );
-}
-
-#[tokio::test]
-async fn cleanup_seals_the_same_root_before_a_delayed_finalizer_can_publish() {
-    let (store, authority, identity, parent) = fixture().await;
-    let operation = OperationId::random();
-    legacy::editing_composition(store.storage(), &authority, &identity, operation, parent).await;
-    store.gate.store(1, Ordering::Relaxed);
-    let client = authority.clone();
-    let scope = identity.clone();
-    let pending = tokio::spawn(async move {
-        client
-            .prepare_snapshot_candidate(
-                &scope,
-                Some(parent),
-                publication::publication_manifest(2),
-                candidate(operation),
-            )
-            .await
-    });
-    tokio::time::timeout(Duration::from_secs(2), store.started.notified())
-        .await
-        .unwrap();
-    let snapshot = authority
-        .publication_status(&identity, candidate(operation))
-        .await
-        .unwrap()
-        .publication
-        .snapshot;
-    assert!(authority.get_snapshot(&identity, snapshot).await.is_err());
-    authority
-        .abandon_composition(&identity, operation, 1)
-        .await
-        .unwrap();
-    finish_cleanup(&authority, &identity, operation).await;
-    store.release.notify_one();
-    assert!(matches!(
-        pending.await.unwrap(),
-        Err(AuthorityError::SnapshotProtected)
-    ));
-    assert_eq!(
-        store
-            .storage()
-            .get(&key(b"DS\0CB\0", &identity, snapshot))
-            .await
-            .unwrap()
-            .unwrap()
-            .bytes,
-        complete::RETIRED
-    );
-    let restarted = DatasetAuthority::new(store);
-    assert!(restarted.get_snapshot(&identity, snapshot).await.is_err());
-    assert!(restarted
-        .complete_snapshot_candidate(&identity, snapshot)
-        .await
-        .is_err());
-}
-
-#[tokio::test]
-async fn cleanup_uses_a_completed_cas_winner_without_reloading_or_retiring_content() {
-    let (store, authority, identity, parent) = fixture().await;
-    let operation = OperationId::random();
-    legacy::editing_composition(store.storage(), &authority, &identity, operation, parent).await;
-    let snapshot = authority
-        .prepare_snapshot_candidate(
-            &identity,
-            Some(parent),
-            publication::publication_manifest(2),
-            candidate(operation),
-        )
-        .await
-        .unwrap();
-    let cb = key(b"DS\0CB\0", &identity, snapshot);
-    let complete = store.storage().get(&cb).await.unwrap().unwrap();
-    let mut staged: serde_json::Value = serde_json::from_slice(&complete.bytes).unwrap();
-    staged["version"] = 3.into();
-    assert!(matches!(
-        store
-            .storage()
-            .compare_exchange(&cb, Some(&complete.bytes), &serde_json::to_vec(&staged).unwrap())
-            .await
-            .unwrap(),
-        CasOutcome::Applied(_)
-    ));
-    store.seal_winner.store(Some(Arc::new(complete.bytes)));
-    authority
-        .abandon_composition(&identity, operation, 1)
-        .await
-        .unwrap();
-    finish_cleanup(&authority, &identity, operation).await;
-    assert!(store.seal_conflicted.load(Ordering::Relaxed));
-    assert_eq!(store.cb_reads_after_conflict.load(Ordering::Relaxed), 0);
-    assert!(authority.get_snapshot(&identity, snapshot).await.is_ok());
-    assert!(authority.get_manifest(&identity, snapshot).await.is_ok());
 }
 
 async fn off_head_parent(authority: &DatasetAuthority, identity: &DatasetIdentity) {

@@ -21,12 +21,31 @@ pub enum NodeDirectory {
     Fixed(Vec<(u64, String)>),
 }
 
+/// Timing used while the coordinator owns a recorded operation.
+#[derive(Clone, Copy)]
+pub struct MembershipTiming {
+    pub watch: std::time::Duration,
+    pub report: std::time::Duration,
+    pub step_down_election: std::time::Duration,
+}
+
+impl Default for MembershipTiming {
+    fn default() -> Self {
+        Self {
+            watch: std::time::Duration::from_millis(200),
+            report: std::time::Duration::from_secs(2),
+            step_down_election: std::time::Duration::from_secs(15),
+        }
+    }
+}
+
 /// Group 0 and the nodes, as the membership operations use them.
 #[derive(Clone)]
 pub struct MembershipContext {
     kv: Arc<PaxosKvClient>,
     sysmd: CrowdbSysmdClient,
     nodes: NodeDirectory,
+    pub(super) timing: MembershipTiming,
 }
 
 impl MembershipContext {
@@ -36,7 +55,14 @@ impl MembershipContext {
             sysmd: CrowdbSysmdClient::from_shared(Arc::clone(&kv)),
             kv,
             nodes,
+            timing: MembershipTiming::default(),
         }
+    }
+
+    #[must_use]
+    pub fn with_timing(mut self, timing: MembershipTiming) -> Self {
+        self.timing = timing;
+        self
     }
 
     /// The system metadata in Group 0.

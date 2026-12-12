@@ -18,7 +18,6 @@ pub struct TestExpiryStore {
     pub resume: tokio::sync::Notify,
     pub lose_mark: AtomicBool,
     pub lose_owner_retirement: AtomicBool,
-    pub lose_deadline: AtomicBool,
     pub resource_pages: AtomicUsize,
     pub scan_peak_bytes: AtomicUsize,
     pub scan_peak_items: AtomicUsize,
@@ -104,15 +103,6 @@ impl DatasetStore for TestExpiryStore {
             self.resume.notified().await;
         }
         let result = self.inner.compare_exchange(key, expected, value).await?;
-        if key.starts_with(b"DS\0S\0")
-            && expected.is_some_and(|bytes| bytes.starts_with(&1_u16.to_le_bytes()))
-            && value.starts_with(&2_u16.to_le_bytes())
-            && matches!(result, CasOutcome::Applied(_))
-            && self.lose_deadline.swap(false, Ordering::Relaxed)
-        {
-            self.unknown.store(true, Ordering::Relaxed);
-            return Err(StoreError::Rejected);
-        }
         if key.starts_with(b"DS\0L\0")
             && matches!(result, CasOutcome::Applied(_))
             && self.lose_mark.swap(false, Ordering::Relaxed)

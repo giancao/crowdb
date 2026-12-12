@@ -9,7 +9,7 @@ use crowdb_chunkdb_client::{ChunkdbClient, ChunkdbRpcTransport};
 use crowdb_common::ec::{encode_parity_from_shards, EcScheme};
 use crowdb_paxos_kv_client::{HardwareClient, ServiceRegistryClient};
 use crowdb_protocol::chunkdb::rpc::{
-    AllocateChunkRequest, Chunk, ChunkType, QueryChunkRequest, SealChunkRequest, Strip, StripType,
+    AllocateChunkRequest, Chunk, ChunkStrip, ChunkType, QueryChunkRequest, SealChunkRequest, Strip, StripType,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -101,12 +101,18 @@ pub(super) async fn prepare_partial(
         .chunk
         .unwrap();
     assert_eq!(chunk.strips.len(), 8);
-    let shard = usize::try_from(chunk.strips[0].capacity).unwrap() * 1024;
+    let (expected, length) = write_partial(io, &chunk.strips).await;
+    (chunk, expected, length)
+}
+
+pub(super) async fn write_partial(io: &ConversionDiskIo, strips: &[ChunkStrip]) -> (Vec<Vec<u8>>, u64) {
+    assert_eq!(strips.len(), 8);
+    let shard = usize::try_from(strips[0].capacity).unwrap() * 1024;
     let payload: Vec<u8> = (0..7 * shard + 17)
         .map(|index| u8::try_from(index % 251).unwrap())
         .collect();
     let expected: Vec<Vec<u8>> = payload.chunks(shard).map(<[u8]>::to_vec).collect();
-    for (strip, data) in chunk.strips.iter().zip(&expected) {
+    for (strip, data) in strips.iter().zip(&expected) {
         let Strip::MirrorStrip(mirror) = strip.strip.as_ref().unwrap() else {
             panic!("expected mirror")
         };
@@ -126,10 +132,10 @@ pub(super) async fn prepare_partial(
             }
         }
     }
-    (chunk, expected, payload.len() as u64)
+    (expected, payload.len() as u64)
 }
 
-async fn trigger(id: &crowdb_protocol::common::ChunkId) {
+pub(super) async fn trigger(id: &crowdb_protocol::common::ChunkId) {
     let path = std::path::PathBuf::from(std::env::var("CROWDB_E2E_ARTIFACTS").unwrap())
         .join("chunkdb-endpoints.json");
     let endpoint: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
@@ -160,6 +166,15 @@ pub(super) async fn assert_shards(io: &ConversionDiskIo, converted: &Chunk, expe
 pub(super) async fn assert_shards_with_tail(
     io: &ConversionDiskIo,
     converted: &Chunk,
+    expected: Vec<Vec<u8>>,
+    tail: u8,
+) {
+    assert_ec_shards(io, &converted.strips[0], expected, tail).await;
+}
+
+pub(super) async fn assert_ec_shards(
+    io: &ConversionDiskIo,
+    strip: &ChunkStrip,
     mut expected: Vec<Vec<u8>>,
     tail: u8,
 ) {
@@ -170,7 +185,6 @@ pub(super) async fn assert_shards_with_tail(
     }
     let refs: Vec<_> = padded.iter().map(Vec::as_slice).collect();
     expected.extend(encode_parity_from_shards(EcScheme::new(8, 4), &refs).unwrap());
-    let strip = &converted.strips[0];
     let Strip::EcStrip(ec) = strip.strip.as_ref().unwrap() else {
         panic!("expected EC")
     };
@@ -188,6 +202,14 @@ pub(super) async fn assert_shards_with_tail(
 }
 
 pub(super) async fn wait_converted(client: &ChunkdbClient, id: &crowdb_protocol::common::ChunkId) -> Chunk {
+    wait_converted_at(client, id, 0).await
+}
+
+pub(super) async fn wait_converted_at(
+    client: &ChunkdbClient,
+    id: &crowdb_protocol::common::ChunkId,
+    index: usize,
+) -> Chunk {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let chunk = client
@@ -196,8 +218,8 @@ pub(super) async fn wait_converted(client: &ChunkdbClient, id: &crowdb_protocol:
             .unwrap()
             .chunk
             .unwrap();
-        if chunk.strips.len() == 1
-            && matches!(&chunk.strips[0].strip, Some(Strip::EcStrip(ec)) if ec.ec_state == crowdb_protocol::chunkdb::rpc::EcState::Parity as i32)
+        if chunk.strips.len() == index + 1
+            && matches!(&chunk.strips[index].strip, Some(Strip::EcStrip(ec)) if ec.ec_state == crowdb_protocol::chunkdb::rpc::EcState::Parity as i32)
         {
             return chunk;
         }

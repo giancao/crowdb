@@ -6,7 +6,7 @@ use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
 use crate::file::{FileRecord, TableLocation};
-use crate::key::{CatalogScope, IcebergKey, TableStorageKey, TableStorageScope};
+use crate::key::{TableStorageKey, TableStorageScope};
 
 pub const PROJECTION_VERSION: u16 = 2;
 pub const PROJECTION_PAGE_BYTES: usize = 32 * 1024;
@@ -33,29 +33,14 @@ impl ProjectionIdentity {
     }
 
     pub(super) fn key(self, child: u16, page: u16) -> Option<Vec<u8>> {
-        if let Some(table) = self.table.storage_path() {
-            let mut digest = String::with_capacity(64);
-            for byte in self.digest {
-                write!(digest, "{byte:02x}").expect("string writes do not fail");
-            }
-            return TableStorageKey {
-                table,
-                scope: TableStorageScope::Projection,
-                suffix: format!("{}/{digest}/{}/{child}/{page}", self.generation, self.version),
-            }
-            .encode()
-            .ok();
+        let mut digest = String::with_capacity(64);
+        for byte in self.digest {
+            write!(digest, "{byte:02x}").expect("string writes do not fail");
         }
-        let mut suffix = self.table.table.as_bytes().to_vec();
-        suffix.extend_from_slice(&self.generation.to_be_bytes());
-        suffix.extend_from_slice(&self.digest);
-        suffix.extend_from_slice(&self.version.to_be_bytes());
-        suffix.extend_from_slice(&child.to_be_bytes());
-        suffix.extend_from_slice(&page.to_be_bytes());
-        IcebergKey::Catalog {
-            catalog: self.table.catalog,
-            scope: CatalogScope::MetadataProjection,
-            suffix,
+        TableStorageKey {
+            table: self.table.storage_path(),
+            scope: TableStorageScope::Projection,
+            suffix: format!("{}/{digest}/{}/{child}/{page}", self.generation, self.version),
         }
         .encode()
         .ok()

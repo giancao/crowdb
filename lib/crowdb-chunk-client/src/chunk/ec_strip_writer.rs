@@ -147,7 +147,7 @@ impl EcStripWriter {
     }
 
     /// Get the disk_id for segment `i`.
-    #[allow(dead_code)] // used by the read path (R107) + accessor tests
+    #[allow(dead_code)] // used by the read path + accessor tests
     fn disk_id(&self, i: usize) -> Result<DiskId> {
         let seg = self.segment(i)?;
         let did = seg
@@ -158,7 +158,7 @@ impl EcStripWriter {
     }
 
     /// Get the byte zone offset for segment `i` = unit_offset * unit_bytes.
-    #[allow(dead_code)] // used by the read path (R107) + accessor tests
+    #[allow(dead_code)] // used by the read path + accessor tests
     fn zone_offset(&self, i: usize) -> Result<u64> {
         let seg = self.segment(i)?;
         Ok(seg.unit_offset * self.unit_bytes())

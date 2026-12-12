@@ -86,15 +86,15 @@ async function addDisks({ page, request }: UIContext) {
         { timeout: 5_000, intervals: [100], message: `Disk group DG-${id} appears in the refreshed tree` },
       ).toBeGreaterThan(0);
       await sidebar.getByRole('button', { name: `DG-${id}`, exact: true }).click({ button: 'right' });
-      await page.getByRole('menuitem', { name: 'Create File Disk', exact: true }).click();
-      const disks = page.getByRole('dialog', { name: 'Create File Disk', exact: true });
+      await page.getByRole('menuitem', { name: 'Add Disk', exact: true }).click();
+      const disks = page.getByRole('dialog', { name: 'Add Disk', exact: true });
       await expect(disks.getByLabel('Disk group')).toHaveValue(String(id));
       await disks.getByLabel('Capacity (GiB)').fill('4096');
       await disks.getByText('Advanced allocation', { exact: true }).click();
       await disks.getByLabel('Sparse file').check();
       const pending = page.waitForResponse(response => response.request().method() === 'POST'
         && new URL(response.url()).pathname === `/api/nodes/${id}/disk-files`);
-      await disks.getByRole('button', { name: 'Create and Join', exact: true }).click();
+      await disks.getByRole('button', { name: 'Add Disk', exact: true }).click();
       const accepted = await pending;
       expect(accepted.status(), await accepted.text()).toBe(202);
       const operation = await accepted.json();

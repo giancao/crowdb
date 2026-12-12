@@ -145,7 +145,14 @@ async fn reclaim_range(
     if published {
         if let Ok(kind) = ChunkType::try_from(i32::from(chunk_id.high.to_be_bytes()[0])) {
             if kind.is_shared_object() {
-                request.valid_length = crowdb_protocol::chunk_bitmap::align_up(end, kind.bitmap_unit_bytes());
+                // The final frame declares the synchronized allocation tail. Older
+                // 4 KiB locations may omit padding.
+                request.valid_length = if location.padding_length == 0 {
+                    crowdb_protocol::chunk_bitmap::align_up(end, kind.bitmap_unit_bytes())
+                } else {
+                    end.checked_add(u64::from(location.padding_length))
+                        .ok_or_else(|| IoError::MetadataConflict("allocation end exceeds protocol".into()))?
+                };
             }
         }
     }

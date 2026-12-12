@@ -11,7 +11,10 @@ use crowdb_protocol::mgmt::node::storage::DiskBackend;
 use serde::Serialize;
 
 use super::Failure;
-use crate::{error::err_502, state::AppState};
+use crate::{
+    error::{err_404, err_502},
+    state::AppState,
+};
 
 #[derive(Serialize)]
 pub(crate) struct DiskBackingInfo {
@@ -30,8 +33,7 @@ pub(crate) struct DiskBackingInfo {
     owner: Option<String>,
     binding: Option<String>,
     observed_at_ms: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    physical_backing: Option<PhysicalBackingInfo>,
+    physical_backing: PhysicalBackingInfo,
 }
 
 #[derive(Serialize)]
@@ -46,38 +48,31 @@ struct PhysicalBackingInfo {
 pub(crate) async fn get(
     State(state): State<AppState>,
     Path((node_id, group, disk)): Path<(u64, u64, String)>,
-) -> Result<Json<Option<DiskBackingInfo>>, Failure> {
+) -> Result<Json<DiskBackingInfo>, Failure> {
     let (hardware, key) = super::disk_at(&state, node_id, group, &disk).await?;
     let rack_id = key.rack_id;
-    let Some(record) = hardware
+    let record = hardware
         .disk_storage(&key)
         .await
         .map_err(|error| err_502(error.to_string()))?
-    else {
-        return Ok(Json(None));
-    };
+        .ok_or_else(|| err_404("Disk backing not found"))?;
     let usable = record
         .geometry
         .capacity_units
         .checked_mul(u64::from(record.geometry.unit_size_bytes))
         .ok_or_else(|| err_502("Logical disk capacity overflow"))?;
-    let physical_backing = record
-        .physical_backing
-        .as_ref()
-        .map(|backing| {
-            Ok::<_, Failure>(PhysicalBackingInfo {
-                host_id: backing.physical_host_id.clone(),
-                resource_identity: backing.resource_identity.clone(),
-                capacity_bytes: backing.capacity_bytes.to_string(),
-                usable_bytes: usable.to_string(),
-                tail_bytes: backing
-                    .capacity_bytes
-                    .checked_sub(usable)
-                    .ok_or_else(|| err_502("Physical capacity is smaller than usable geometry"))?
-                    .to_string(),
-            })
-        })
-        .transpose()?;
+    let backing = record.physical_backing;
+    let physical_backing = PhysicalBackingInfo {
+        host_id: backing.physical_host_id,
+        resource_identity: backing.resource_identity,
+        capacity_bytes: backing.capacity_bytes.to_string(),
+        usable_bytes: usable.to_string(),
+        tail_bytes: backing
+            .capacity_bytes
+            .checked_sub(usable)
+            .ok_or_else(|| err_502("Physical capacity is smaller than usable geometry"))?
+            .to_string(),
+    };
     let owner = hardware
         .get_owner(rack_id, node_id, group)
         .await
@@ -86,7 +81,7 @@ pub(crate) async fn get(
         .get_bind(rack_id, node_id, group)
         .await
         .map_err(|error| err_502(error.to_string()))?;
-    Ok(Json(Some(DiskBackingInfo {
+    Ok(Json(DiskBackingInfo {
         physical_backing,
         version: record.version,
         operation_id: record.operation_id,
@@ -108,5 +103,5 @@ pub(crate) async fn get(
             .as_millis()
             .try_into()
             .unwrap_or(u64::MAX),
-    })))
+    }))
 }

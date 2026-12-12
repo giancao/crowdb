@@ -35,7 +35,6 @@ Status encode_commit_record_into(const CommitRecord &record, std::span<uint8_t> 
     if (slot.size() < kCommitRecordSlotBytes) {
         return Status::invalid_argument();
     }
-    std::ranges::fill(slot, uint8_t{0});
     // The fields are written at their place inside the frame.
     auto *output = slot.data() + crowdb::protocol::kFrameHeaderBytes;
     put(output, kCommitRecordMagic);
@@ -44,9 +43,10 @@ Status encode_commit_record_into(const CommitRecord &record, std::span<uint8_t> 
     put(output + 16, record.catalog_addr);
     put(output + 24, record.catalog_len);
     put(output + 28, record.catalog_crc);
-    (void)write_metadata_frame({output, kCommitRecordContentBytes},
-                               metadata_frame_id(MetadataKind::kCommitRecord, commit_record_slot(record.commit_seq)),
-                               slot);
+    const auto framed = write_metadata_frame(
+        {output, kCommitRecordContentBytes},
+        metadata_frame_id(MetadataKind::kCommitRecord, commit_record_slot(record.commit_seq)), slot);
+    std::ranges::fill(slot.subspan(framed), uint8_t{0});
     return Status::Ok();
 }
 
@@ -93,7 +93,6 @@ bool decode_root_catalog_header(std::span<const uint8_t, kRootCatalogHeaderBytes
 
 void encode_root_record(const RootRecord &root, std::span<uint8_t, kRootRecordBytes> output)
 {
-    std::ranges::fill(output, uint8_t{0});
     auto *p = output.data();
     put(p, root.snapshot_seq);
     put(p + 8, root.root_page_id);
@@ -111,6 +110,10 @@ void encode_root_record(const RootRecord &root, std::span<uint8_t, kRootRecordBy
     put(p + 88, root.segment_slots);
     if (root.root_summary) {
         encode_index_summary(p + 92, 1, *root.root_summary);
+        put(p + 124, uint32_t{0});
+    }
+    else {
+        std::ranges::fill(output.subspan<92>(), uint8_t{0});
     }
 }
 

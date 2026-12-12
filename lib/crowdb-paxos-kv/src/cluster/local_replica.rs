@@ -241,20 +241,20 @@ pub struct PxLocalReplica {
     /// Replication flow counters + gauges. Set via
     /// [`Self::set_metrics_registry`] when a registry is wired.
     pub(crate) replication_handles: OnceLock<ReplicationRegistryHandles>,
-    /// R63: latest commit point from heartbeat / batch-chosen / accept.
+    /// Latest commit point from heartbeat / accept.
     /// Advanced via `fetch_max` by `handle_heartbeat` and
     /// `handle_accept_inner`. The background apply loop reads this to know
     /// how far it can apply. `Arc`-wrapped so the spawned apply task can
     /// hold a `'static` clone.
     pub(super) known_commit_slot: Arc<AtomicU64>,
-    /// R63: wakes the background apply loop when `known_commit_slot`
+    /// Wakes the background apply loop when `known_commit_slot`
     /// advances. `Arc`-wrapped so the spawned apply task can hold a
     /// `'static` clone.
     pub(crate) apply_notify: Arc<tokio::sync::Notify>,
-    /// R63: cancellation token for the learner's background apply loop.
+    /// Cancellation token for the learner's background apply loop.
     /// The loop survives role changes and membership rebuilds.
     pub(super) apply_loop_cancel: tokio_util::sync::CancellationToken,
-    /// R63: join handle for the background apply loop. `None` until the
+    /// Join handle for the background apply loop. `None` until the
     /// loop is lazily spawned by `ensure_apply_loop`.
     pub(super) apply_loop_handle: Arc<parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     /// Slots a notice named chosen for which this replica has no proven
@@ -280,7 +280,7 @@ pub(crate) struct ElectionRegistryHandles {
     pub(crate) inflight_slots: Arc<Gauge>,
 }
 
-/// R65: Registry-based metric handles for replication flow counters and
+/// Registry-based metric handles for replication flow counters and
 /// gauges. Created by [`PxLocalReplica::set_metrics_registry`] and stored
 /// in `OnceLock` for lock-free hot-path reads.
 pub(crate) struct ReplicationRegistryHandles {
@@ -605,7 +605,7 @@ impl PxLocalReplica {
             return report;
         }
 
-        // R63: stop and join the background apply loop before flushing the
+        // Stop and join the background apply loop before flushing the
         // engine. A timed abort is still joined so the report reflects the
         // owned task's terminal state before shutdown proceeds.
         let mut report = self.stop_apply_loop(per_layer_timeout).await;
@@ -793,7 +793,7 @@ impl PxLocalReplica {
             inflight_slots: r.register_gauge(format!("{prefix}.paxos.inflight_slots.g")),
         };
         let _ = self.election_handles.set(handles);
-        // R65: replication flow metrics.
+        // Replication flow metrics.
         let repl_handles = ReplicationRegistryHandles {
             chosen_notice_stale_ballot: r
                 .register_counter(format!("{prefix}.paxos.chosen_notice.stale_ballot.c")),

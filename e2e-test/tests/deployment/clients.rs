@@ -121,7 +121,10 @@ async fn verify_public_services(address: &str) {
         .json()
         .await
         .unwrap();
-    assert_eq!(mode, serde_json::json!({"mode":"node"}));
+    assert_eq!(
+        mode,
+        serde_json::json!({"mode":"node","polling":{"topology_poll_ms":1000,"capacity_poll_ms":2000,"inactive_poll_ms":3000}})
+    );
     for (path, expected) in [
         ("/api/stores", 422),
         ("/api/racks", 400),
@@ -142,7 +145,7 @@ async fn verify_public_services(address: &str) {
     assert_eq!(
         client
             .get(format!(
-                "http://{address}:{ACCESS_SERVER_DATASET_HTTP_BASE}/v1/dataset/open"
+                "http://{address}:{ACCESS_SERVER_DATASET_HTTP_BASE}/api/dataset/v2/capabilities"
             ))
             .send()
             .await

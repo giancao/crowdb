@@ -25,16 +25,41 @@ pub struct MemberRecoveryIdentity {
     pub endpoint: MemberEndpoint,
 }
 
+/// A route and the instant its pinned identity was actually verified.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifiedMemberEndpoint {
+    pub endpoint: MemberEndpoint,
+    pub verified_at_unix_ms: u64,
+}
+
+impl VerifiedMemberEndpoint {
+    #[must_use]
+    pub fn is_fresh(&self, now_ms: u64) -> bool {
+        self.verified_at_unix_ms <= now_ms.saturating_add(1000)
+            && now_ms.saturating_sub(self.verified_at_unix_ms) <= 15_000
+    }
+}
+
 /// Local monitor-owned snapshot, scoped to one live observer incarnation.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemberEndpoints {
     pub version: u32,
     pub bootstrap: SystemBootstrapIdentity,
-    pub observer_boot_id: String,
-    pub observed_at_unix_ms: u64,
-    pub members: Vec<MemberEndpoint>,
+    /// Local identity checked at publication, independent of SSH address proofs.
+    pub observer: VerifiedMemberEndpoint,
+    pub members: Vec<VerifiedMemberEndpoint>,
     pub conflicts: Vec<String>,
+}
+
+impl MemberEndpoints {
+    #[must_use]
+    pub fn member(&self, node_id: u64) -> Option<&VerifiedMemberEndpoint> {
+        self.members
+            .iter()
+            .find(|proof| proof.endpoint.node_id == node_id)
+    }
 }
 
 /// Physical owners captured from accepted bootstrap or committed topology.

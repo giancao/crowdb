@@ -62,7 +62,7 @@ pub(super) fn begin(state: &RegistryArc) -> Result<BootstrapExecution, Managemen
         .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
         .map_err(|_| {
             err_json(
-                StatusCode::CONFLICT,
+                StatusCode::SERVICE_UNAVAILABLE,
                 "a node directory operation is executing, retry the same operation",
             )
         })?;

@@ -291,3 +291,103 @@ fn container_preflight_returns_retained_production_mode_without_a_local_fallback
     assert_eq!(output.stdout, b"production\n");
     assert_eq!(fs::read_dir(root.path().join("install/data")).unwrap().count(), 1);
 }
+
+#[test]
+fn sigterm_stops_children_even_when_management_peer_connection_remains_open() {
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let root = tempfile::Builder::new().prefix("cm-stop-").tempdir().unwrap();
+    let install = root.path().join("i");
+    fs::create_dir_all(install.join("bin")).unwrap();
+    fs::create_dir_all(install.join("data")).unwrap();
+    let started = root.path().join("web-started");
+    let termed = root.path().join("web-termed");
+    let web_bin = install.join("bin/crowdb-web");
+    fs::write(
+        &web_bin,
+        format!(
+            "#!/bin/sh\nsleep 60 &\npid=$!\ntrap 'kill $pid 2>/dev/null; wait $pid 2>/dev/null; touch \"{}\"; exit 0' TERM\ntouch \"{}\"\nwait $pid\n",
+            termed.display(),
+            started.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&web_bin, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let template = Path::new(env!("CARGO_MANIFEST_DIR")).join("../oci-image/node-profile.toml");
+    let text = fs::read_to_string(template)
+        .unwrap()
+        .replace("/opt/crowdb", install.to_str().unwrap());
+    let profile_path = root.path().join("profile.toml");
+    fs::write(&profile_path, text).unwrap();
+
+    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = reservation.local_addr().unwrap().port();
+    assert!(port >= 9095, "ephemeral port {port} below monitor base 9095");
+    drop(reservation);
+    let offset = port - 9095;
+
+    let mut child = command(&profile_path)
+        .args(["--interface", "lo"])
+        .env("TOKIO_WORKER_THREADS", "1")
+        .env("CROWDB_PORT_OFFSET", offset.to_string())
+        .env("CROWDB_PHYSICAL_HOST_ID", "shutdown-test-host")
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut held_conn = None;
+    while Instant::now() < deadline {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "monitor exited before SIGTERM"
+        );
+        if started.exists() && held_conn.is_none() {
+            if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+                stream.write_all(b"GET /node ").unwrap();
+                held_conn = Some(stream);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let Some(_held_conn) = held_conn else {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("monitor management listener never became reachable");
+    };
+
+    let pid = child.id().to_string();
+    let sent = Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+    if !sent.success() {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("failed to send SIGTERM to monitor");
+    }
+
+    let stop_deadline = Instant::now() + Duration::from_secs(5);
+    let mut exit = None;
+    while Instant::now() < stop_deadline {
+        if let Some(status) = child.try_wait().unwrap() {
+            exit = Some(status);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let Some(status) = exit else {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!(
+            "monitor hung on SIGTERM while management connection remained open (child termed={})",
+            termed.exists()
+        );
+    };
+    assert!(
+        termed.exists(),
+        "managed child never received SIGTERM while management connection remained open"
+    );
+    assert!(status.success(), "monitor exited unsuccessfully: {status}");
+}

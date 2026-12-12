@@ -15,6 +15,7 @@ use crowdb_paxos_kv::cluster::node_config::NodeConfigStore;
 use crowdb_paxos_kv::common::config::PaxosKvConfig;
 use crowdb_paxos_kv::kv::{CrowdbTreeConfig, CrowdbTreeEngine, CrowdbTreeStoreKind, KVEngine};
 use crowdb_paxos_kv::wal::{IoBackend, WalEngine};
+use crowdb_protocol::kv_membership::FIRST_MEMBERSHIP_EPOCH;
 
 /// Load persisted group config and apply it to the group.
 ///
@@ -62,6 +63,10 @@ async fn persist_creation_identity(
             endpoint: String::new(),
             voting,
         }],
+        // A voting replica is created in its group's first configuration and
+        // holds the epoch Group 0 records for it. A joining replica is in no
+        // configuration yet: it takes the epoch of the member it joins from.
+        membership_epoch: if voting { FIRST_MEMBERSHIP_EPOCH } else { 0 },
         ..PxGroupConfig::default()
     };
     // A WAL directory makes the group discoverable after a crash. Persist its

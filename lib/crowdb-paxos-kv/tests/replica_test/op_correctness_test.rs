@@ -318,10 +318,10 @@ async fn multiple_slots_mixed_ops_correctness() {
     assert_eq!(replica.contiguous_applied(), 3);
 }
 
-// ── R30: zero-copy apply with large values ─────────────────────
+// ── zero-copy apply with large values ─────────────────────
 
 /// A 64 KiB-value batch through the full Paxos commit → apply → read path.
-/// This is the workload R30 targets: the value bytes are borrowed by the
+/// This is the targeted workload: the value bytes are borrowed by the
 /// crowdb-tree engine via kExternal buffers (no value memcpy on the apply
 /// critical path), and the copy is deferred to flush. The test verifies
 /// correctness end-to-end — the values must round-trip exactly.

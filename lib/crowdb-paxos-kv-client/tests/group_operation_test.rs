@@ -221,3 +221,31 @@ async fn the_first_membership_submission_and_deletion_have_one_winner() {
         );
     }
 }
+
+#[tokio::test]
+async fn stored_operations_require_the_submission_identity_and_the_set_of_unconfirmed_replicas() {
+    let fixture = Fixture::start().await;
+    let kv = PaxosKvClient::new(ClientConfig::new(vec![]));
+    kv.seed_leader(0, 0, fixture.store.listen_addr().unwrap().to_string());
+    let key = b"/kv/operation/1/2";
+    fixture.operations.submit(1, 2, ADD).await.unwrap();
+    let crowdb_paxos_kv_client::GetOutcome::Found { value, .. } = kv
+        .get(0, 0, key, crowdb_paxos_kv_client::ReadMode::Linearizable, None)
+        .await
+        .unwrap()
+    else {
+        panic!("submitted operation missing")
+    };
+    let saved: serde_json::Value = serde_json::from_slice(&value).unwrap();
+    for field in ["submission_id", "unconfirmed_replicas"] {
+        let mut old = saved.clone();
+        assert!(old.as_object_mut().unwrap().remove(field).is_some());
+        kv.put(0, 0, key, &serde_json::to_vec(&old).unwrap(), None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            fixture.operations.read(1, 2).await,
+            Err(Error::SysdataDecode { .. })
+        ));
+    }
+}

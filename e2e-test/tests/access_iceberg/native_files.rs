@@ -144,7 +144,7 @@ async fn abandon_attempts_then_restart(stack: &mut TestNativeStorage, owner: Fil
 fn owner(context: CatalogContext) -> FileIdentity {
     FileIdentity {
         table: TableLocation {
-            storage_namespace: Some(crowdb_access_iceberg::key::NamespaceId::random()),
+            storage_namespace: crowdb_access_iceberg::key::NamespaceId::random(),
             catalog: context.catalog,
             table: TableId::random(),
         },

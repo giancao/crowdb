@@ -1,13 +1,14 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! Grow physical allocation only after initializing every newly attached strip.
+//! Admit added capacity after validating the published mirror layout.
 
 use super::{
     chunk_capacity, io_error, update_state, write_cursor, ActiveChunkDescriptor, ChunkId, ChunkStateView,
     Ordering, ProductionStreamChunkStore, Result, StreamError, StreamName,
 };
 use crate::perf::{perf, PhaseTimer};
+use crate::StreamWriteContext;
 use crowdb_chunk_client::{IoError, STREAM_STRIP_BYTES};
 use crowdb_protocol::chunkdb::rpc::{
     AppendChunkRequest, AppendChunkResponse, Chunk, QueryChunkRequest, Strip, StripType,
@@ -21,7 +22,7 @@ impl ProductionStreamChunkStore {
         chunk_id: ChunkId,
         required_capacity: u64,
     ) -> Result<Option<ActiveChunkDescriptor>> {
-        self.owner_context(stream_name, writer_epoch)?;
+        let context = self.owner_context(stream_name, writer_epoch)?;
         if required_capacity > self.chunk_capacity_bytes {
             return Ok(None);
         }
@@ -33,10 +34,10 @@ impl ProductionStreamChunkStore {
             }
             let capacity = chunk_capacity(&chunk)?;
             if StreamName::from_chunk_owner_key(&chunk.owner_key) != Some(stream_name)
-                || state.initialized_capacity.load(Ordering::Acquire) != capacity
+                || state.validated_capacity.load(Ordering::Acquire) != capacity
             {
                 return Err(StreamError::InvalidRequest(
-                    "stream growth requires initialized owned capacity".into(),
+                    "stream growth requires validated owned capacity".into(),
                 ));
             }
             if capacity >= required_capacity {
@@ -64,7 +65,10 @@ impl ProductionStreamChunkStore {
                 }
                 return Err(StreamError::WriteStalled);
             }
-            return self.finish_growth(&state, &chunk, response).await.map(Some);
+            return self
+                .finish_growth(&state, &chunk, response, context.as_ref())
+                .await
+                .map(Some);
         }
         unreachable!("two append attempts either return or fail")
     }
@@ -74,6 +78,7 @@ impl ProductionStreamChunkStore {
         state: &ChunkStateView,
         chunk: &Chunk,
         response: AppendChunkResponse,
+        context: Option<&StreamWriteContext>,
     ) -> Result<ActiveChunkDescriptor> {
         if response.strips.is_empty() {
             return Err(StreamError::Corruption(
@@ -101,15 +106,18 @@ impl ProductionStreamChunkStore {
             || updated.strips.get(chunk.strips.len()..) != Some(added.as_slice())
         {
             return Err(StreamError::Corruption(
-                "grown layout changed before initialization".into(),
+                "grown layout differs from the allocated strips".into(),
             ));
         }
         let capacity = chunk_capacity(&updated)?;
-        update_state(state, updated.clone());
-        self.initialize_strips(&updated, &added).await.map_err(|error| {
-            StreamError::InvalidRequest(format!("stream growth initialization is uncertain: {error}"))
-        })?;
-        state.initialized_capacity.store(capacity, Ordering::Release);
+        for strip in &added {
+            super::allocation::validate_mirror_segments(&updated, strip, self.mirror_copies)?;
+        }
+        if let Some(context) = context {
+            context.check_io()?;
+        }
+        update_state(state, updated);
+        state.validated_capacity.store(capacity, Ordering::Release);
         Ok(ActiveChunkDescriptor {
             chunk_id: chunk.id.expect("owned chunk has an identity"),
             physical_start: write_cursor(state),

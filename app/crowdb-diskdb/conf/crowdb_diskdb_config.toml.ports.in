@@ -64,6 +64,8 @@ plan_interval_secs = 300
 imbalance_threshold_pct = 20
 max_jobs_per_cycle = 1
 zone_delay_secs = 3
+hysteresis_secs = 600
+min_target_free_bytes = 1073741824
 
 [allocator]
 load_aware = true

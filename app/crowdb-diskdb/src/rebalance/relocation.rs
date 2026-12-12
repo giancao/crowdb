@@ -401,6 +401,7 @@ impl RelocationWorker {
 }
 
 pub struct DiskioRelocationIo {
+    config: DiskioClientConfig,
     client: ArcSwapOption<DiskioClient>,
     service: ServiceRegistryClient,
     hardware: HardwareClient,
@@ -408,8 +409,9 @@ pub struct DiskioRelocationIo {
 
 impl DiskioRelocationIo {
     #[must_use]
-    pub fn new(service: ServiceRegistryClient, hardware: HardwareClient) -> Self {
+    pub fn new(service: ServiceRegistryClient, hardware: HardwareClient, config: DiskioClientConfig) -> Self {
         Self {
+            config,
             client: ArcSwapOption::empty(),
             service,
             hardware,
@@ -432,7 +434,7 @@ impl DiskioRelocationIo {
             DiskioClient::connect_with_clients(
                 self.service.clone(),
                 self.hardware.clone(),
-                DiskioClientConfig::default(),
+                self.config.clone(),
             )
             .await
             .map_err(|error| RelocationWorkerError::Io(error.to_string()))?,

@@ -56,21 +56,21 @@ TEST(DiskSet, AddAndFindDisk)
 
     auto                              engine = std::make_shared<crowdb::diskio::BlockingEngine>(2);
     std::vector<crowdb::diskio::Zone> zones;
-    zones.push_back({0, 0, 1 << 24});
-    auto disk = std::make_shared<crowdb::diskio::BlockDisk>(crowdb::diskio::DiskId{1, 1}, path, engine,
+    zones.push_back({.zone_index = 0, .base_offset = 0, .capacity = 1 << 24});
+    auto disk = std::make_shared<crowdb::diskio::BlockDisk>(crowdb::diskio::DiskId{.high = 1, .low = 1}, path, engine,
                                                             std::move(zones), false);
 
     crowdb::diskio::DiskSet set;
     set.add(disk);
-    EXPECT_EQ(set.size(), 1u);
+    EXPECT_EQ(set.size(), 1U);
 
-    auto found = set.find_disk({1, 1});
+    auto found = set.find_disk({.high = 1, .low = 1});
     ASSERT_NE(found, nullptr);
     EXPECT_EQ(found->id(), (crowdb::diskio::DiskId{1, 1}));
     EXPECT_EQ(found->type(), crowdb::diskio::DiskType::File);
 
     set.shutdown();
-    EXPECT_EQ(set.size(), 0u);
+    EXPECT_EQ(set.size(), 0U);
     std::remove(path.c_str());
 }
 
@@ -78,7 +78,7 @@ TEST(DiskSet, UnknownDiskReturnsNullptr)
 {
     crowdb::diskio::DiskSet set;
     EXPECT_EQ(set.find_disk({99, 99}), nullptr);
-    EXPECT_EQ(set.size(), 0u);
+    EXPECT_EQ(set.size(), 0U);
 }
 
 TEST(DiskSet, MultipleDisksAllFindable)
@@ -91,17 +91,17 @@ TEST(DiskSet, MultipleDisksAllFindable)
     auto                              engine1 = std::make_shared<crowdb::diskio::BlockingEngine>(2);
     auto                              engine2 = std::make_shared<crowdb::diskio::BlockingEngine>(2);
     std::vector<crowdb::diskio::Zone> zones;
-    zones.push_back({0, 0, 1 << 24});
+    zones.push_back({.zone_index = 0, .base_offset = 0, .capacity = 1 << 24});
 
-    auto disk1 =
-        std::make_shared<crowdb::diskio::BlockDisk>(crowdb::diskio::DiskId{1, 1}, path1, engine1, zones, false);
-    auto disk2 =
-        std::make_shared<crowdb::diskio::BlockDisk>(crowdb::diskio::DiskId{2, 2}, path2, engine2, zones, false);
+    auto disk1 = std::make_shared<crowdb::diskio::BlockDisk>(crowdb::diskio::DiskId{.high = 1, .low = 1}, path1,
+                                                             engine1, zones, false);
+    auto disk2 = std::make_shared<crowdb::diskio::BlockDisk>(crowdb::diskio::DiskId{.high = 2, .low = 2}, path2,
+                                                             engine2, zones, false);
 
     crowdb::diskio::DiskSet set;
     set.add(disk1);
     set.add(disk2);
-    EXPECT_EQ(set.size(), 2u);
+    EXPECT_EQ(set.size(), 2U);
 
     EXPECT_NE(set.find_disk({1, 1}), nullptr);
     EXPECT_NE(set.find_disk({2, 2}), nullptr);
@@ -120,8 +120,8 @@ TEST(BlockDisk, WriteReadRoundTripViaEngine)
     auto                              engine     = std::make_shared<crowdb::diskio::BlockingEngine>(4);
     auto                             *engine_ptr = engine.get();
     std::vector<crowdb::diskio::Zone> zones;
-    zones.push_back({0, 0, 1 << 24});
-    auto disk = std::make_shared<crowdb::diskio::BlockDisk>(crowdb::diskio::DiskId{5, 5}, path, engine,
+    zones.push_back({.zone_index = 0, .base_offset = 0, .capacity = 1 << 24});
+    auto disk = std::make_shared<crowdb::diskio::BlockDisk>(crowdb::diskio::DiskId{.high = 5, .low = 5}, path, engine,
                                                             std::move(zones), false);
 
     std::vector<uint8_t> in(4096);
@@ -157,11 +157,11 @@ TEST(BlockDisk, FindZoneReturnsCorrectZone)
 
     auto                              engine = std::make_shared<crowdb::diskio::BlockingEngine>(1);
     std::vector<crowdb::diskio::Zone> zones;
-    zones.push_back({0, 0, 4096});
-    zones.push_back({1, 4096, 4096});
-    zones.push_back({2, 8192, 4096});
+    zones.push_back({.zone_index = 0, .base_offset = 0, .capacity = 4096});
+    zones.push_back({.zone_index = 1, .base_offset = 4096, .capacity = 4096});
+    zones.push_back({.zone_index = 2, .base_offset = 8192, .capacity = 4096});
 
-    auto disk = std::make_shared<crowdb::diskio::BlockDisk>(crowdb::diskio::DiskId{6, 6}, path, engine,
+    auto disk = std::make_shared<crowdb::diskio::BlockDisk>(crowdb::diskio::DiskId{.high = 6, .low = 6}, path, engine,
                                                             std::move(zones), false);
 
     auto *z0 = disk->find_zone(0);

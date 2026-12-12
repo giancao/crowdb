@@ -14,7 +14,7 @@ pub(super) async fn seed_gc_workspace_task(
 ) {
     let store = stack.store().await;
     let table = TableLocation {
-        storage_namespace: Some(crowdb_access_iceberg::key::NamespaceId::random()),
+        storage_namespace: crowdb_access_iceberg::key::NamespaceId::random(),
         catalog: context.catalog,
         table: TableId::random(),
     };

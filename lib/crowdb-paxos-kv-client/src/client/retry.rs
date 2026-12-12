@@ -138,10 +138,14 @@ impl PaxosKvClient {
         // A newly discovered route can make progress immediately. Backoff
         // belongs to another attempt against the same failed endpoint.
         if !no_seeds && endpoint == current {
-            tokio::time::sleep(*backoff).await;
-            *backoff = (*backoff * 2).min(self.retry.backoff_max);
+            self.wait_for_backoff(backoff).await;
         }
         endpoint
+    }
+
+    pub(crate) async fn wait_for_backoff(&self, backoff: &mut Duration) {
+        tokio::time::sleep(*backoff).await;
+        *backoff = backoff.saturating_mul(2).min(self.retry.backoff_max);
     }
 
     /// Count one non-`NotLeaderHint` retryable outcome; errors once the

@@ -466,7 +466,7 @@ impl Connection {
     }
 
     /// Construct a `Connection` wrapper from a raw `conn_handle`
-    /// obtained from `ServerRequest` (R32: unblocks R117's server→
+    /// obtained from `ServerRequest` (unblocks the server→
     /// client send path). The connection is owned by the transport;
     /// this wrapper is a borrow (no-op `Drop`). Safe to use for the
     /// duration of the handler's async work (the transport keeps the
@@ -526,7 +526,7 @@ impl RpcError {
     }
 
     // Transport-level retryable classification shared by all service
-    // migrations (R115/R116/R117/R32). Returns true for transient
+    // migrations. Returns true for transient
     // failures where retrying on a fresh connection is reasonable;
     // false for configuration/registration errors that won't recover
     // by retrying the same call. `ConnectionError` is retryable (a
@@ -562,7 +562,7 @@ impl std::fmt::Display for RpcError {
 
 impl std::error::Error for RpcError {}
 
-// ── Custom Rust dispatch handlers (R115: Rust server handlers) ──────
+// ── Custom Rust dispatch handlers (Rust server handlers) ──────
 
 /// An incoming server request that owns its C++ Frame. Passed to a
 /// handler registered via `RpcServer::register_handler`. The control

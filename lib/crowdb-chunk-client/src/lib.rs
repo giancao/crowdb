@@ -4,13 +4,13 @@
 //! Client library for the CROWDB chunk data path.
 //!
 //! Owns the chunk data IO layer: the `Location` type, the
-//! `ChunkIoWriter` async interface, the large-object writers (R94,
-//! refactored into OO stage classes), and the writer pool. Calls into
+//! `ChunkIoWriter` async interface, the large-object writers (built
+//! from stage classes), and the writer pool. Calls into
 //! `crowdb-chunkdb-client` (management RPCs) and `crowdb-diskio-client`
 //! (block IO).
 //!
-//! R106 (small-object writer) and R107 (read flow) will add their
-//! modules here too.
+//! The small-object writer and the read flow add their modules here
+//! too.
 
 #![allow(
     clippy::module_name_repetitions,

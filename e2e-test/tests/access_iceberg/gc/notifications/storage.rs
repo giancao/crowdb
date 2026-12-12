@@ -124,7 +124,7 @@ fn table(context: CatalogContext, table: TableId) -> TableLocation {
     TableLocation {
         catalog: context.catalog,
         table,
-        storage_namespace: Some(NamespaceId::from_bytes(table.as_bytes()).unwrap()),
+        storage_namespace: NamespaceId::from_bytes(table.as_bytes()).unwrap(),
     }
 }
 

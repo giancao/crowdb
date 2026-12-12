@@ -13,8 +13,6 @@ mod completion;
 mod parts;
 mod publication;
 
-pub use completion::MultipartWorkError;
-
 pub struct MultipartRepository {
     store: Arc<dyn CatalogStore>,
 }
@@ -60,12 +58,7 @@ impl MultipartRepository {
         now_ms: u64,
     ) -> Result<MultipartSession, CatalogError> {
         session.validate()?;
-        if session.phase != MultipartPhase::Open
-            || session.revision != 1
-            || session.part_count != 0
-            || session.pending.is_some()
-            || session.credit.is_some()
-        {
+        if session.phase != MultipartPhase::Open || session.revision != 1 {
             return Err(ValidationError::Record.into());
         }
         check_context(self.store.as_ref(), session.context).await?;
@@ -121,9 +114,6 @@ impl MultipartRepository {
     /// Rejects unresolved part mutations and publication that already won its fence.
     pub async fn abort(&self, session: &MultipartSession) -> Result<bool, CatalogError> {
         session.validate()?;
-        if session.pending.is_some() {
-            return Err(CatalogError::Busy);
-        }
         if !matches!(session.phase, MultipartPhase::Open | MultipartPhase::Completing) {
             return Err(CatalogError::Conflict);
         }

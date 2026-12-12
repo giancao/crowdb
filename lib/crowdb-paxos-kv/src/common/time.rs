@@ -4,6 +4,6 @@
 //! Re-export of the monotonic-time helpers now living in `crowdb-common`.
 //! The module path `crowdb_paxos_kv::common::time::*` is preserved so existing
 //! call sites compile unchanged; the implementation moved to
-//! `crowdb_common::time` (R12).
+//! `crowdb_common::time`.
 
 pub(crate) use crowdb_common::time::{anchor_ms_to_instant, instant_to_anchor_ms};

@@ -8,7 +8,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use tracing::{debug, info};
 
-use crowdb_paxos_kv::cluster::paxos_kv_server::PaxosKvServer;
+use crowdb_paxos_kv::cluster::{group::PxGroup, paxos_kv_server::PaxosKvServer};
 use crowdb_paxos_kv::paxos::MAX_MEMBERSHIP_EPOCH;
 use crowdb_protocol::mgmt::{RemoteListResponse, RemoteReplicaInfo, TopologyResponse};
 
@@ -132,8 +132,7 @@ async fn apply_add(
             format!("group {gid} not found in store {sid}"),
         )
     })?;
-    let expected_epoch = check_expected_epoch(&headers, group.membership_epoch())?;
-    let boundary = check_boundary_slot(&headers, group.membership_boundary_slot())?;
+    let (expected_epoch, boundary) = install_headers(&headers, &group)?;
 
     // The local replica's own entry belongs to one request only: the install
     // that promotes a joining replica. It votes from the membership epoch
@@ -250,8 +249,7 @@ pub(super) async fn remove_remote_replica(
             format!("group {gid} not found in store {sid}"),
         )
     })?;
-    let expected_epoch = check_expected_epoch(&headers, group.membership_epoch())?;
-    let boundary = check_boundary_slot(&headers, group.membership_boundary_slot())?;
+    let (expected_epoch, boundary) = install_headers(&headers, &group)?;
 
     let local_id = group.local_replica().id;
     if rid == local_id {
@@ -359,8 +357,7 @@ pub(super) async fn batch_add_remote_replicas(
             format!("group {gid} not found in store {sid}"),
         )
     })?;
-    let expected_epoch = check_expected_epoch(&headers, group.membership_epoch())?;
-    let boundary = check_boundary_slot(&headers, group.membership_boundary_slot())?;
+    let (expected_epoch, boundary) = install_headers(&headers, &group)?;
 
     let local_id = group.local_replica().id;
     let mut new_remotes = Vec::new();
@@ -471,16 +468,10 @@ pub(super) fn check_expected_epoch(
             format!("membership epoch {expected} exceeds {MAX_MEMBERSHIP_EPOCH}"),
         ));
     }
-    // A freshly-created replacement replica has no persisted peers yet, so
-    // it can legitimately join an already-advanced authority epoch. The
-    // endpoint callers pass the complete successor from Group 0; retain a
-    // narrow bootstrap allowance for a newly-created replica (the supported
-    // membership size is at most seven voters) while still rejecting
-    // arbitrary jumps such as stale requests with epoch 99.
-    if expected != actual
-        && expected != actual.saturating_add(1)
-        && !(actual == 0 && (2..=8).contains(&expected))
-    {
+    // The same epoch is a retry, the next one the install of the authorized
+    // successor. A replica holds the epoch of the configuration it is in
+    // from its creation or its join, so nothing else is an install.
+    if expected != actual && expected != actual.saturating_add(1) {
         return Err(err_json(
             StatusCode::CONFLICT,
             format!("membership epoch conflict: expected {expected}, actual {actual}"),
@@ -518,6 +509,23 @@ pub(super) fn check_named_replica(
 
 const MEMBERSHIP_BOUNDARY_HEADER: &str = "x-crowdb-membership-boundary-slot";
 
+fn install_headers(
+    headers: &HeaderMap,
+    group: &PxGroup,
+) -> Result<(Option<u64>, Option<u64>), super::system_bootstrap::ManagementError> {
+    let epoch = group.membership_epoch();
+    let current = group.membership_boundary_slot();
+    let expected = check_expected_epoch(headers, epoch)?;
+    let boundary = check_boundary_slot(headers, current)?;
+    if expected == Some(epoch) && boundary.is_some_and(|slot| slot != current) {
+        return Err(err_json(
+            StatusCode::CONFLICT,
+            format!("membership epoch {epoch} is already installed with boundary {current}"),
+        ));
+    }
+    Ok((expected, boundary))
+}
+
 /// The boundary that comes with the epoch being installed: the highest slot
 /// an earlier configuration may have decided. It never moves back.
 fn check_boundary_slot(
@@ -541,10 +549,7 @@ fn check_boundary_slot(
     Ok(Some(boundary))
 }
 
-fn remotes_match_existing(
-    group: &crowdb_paxos_kv::cluster::group::PxGroup,
-    remotes: &[RemoteReplicaInfo],
-) -> bool {
+fn remotes_match_existing(group: &PxGroup, remotes: &[RemoteReplicaInfo]) -> bool {
     let existing = group.remote_replica_info();
     remotes.iter().all(|requested| {
         existing.iter().any(|(id, endpoint, voting)| {

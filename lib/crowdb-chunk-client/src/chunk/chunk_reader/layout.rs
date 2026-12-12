@@ -10,8 +10,9 @@ use crowdb_protocol::common::ChunkId;
 use crowdb_protocol::diskdb::rpc::Segment;
 
 pub(super) struct StripFailureObservation {
-    pub(super) strip_sequence: u32,
+    pub(super) strip_sequence: u16,
     pub(super) range_start: u64,
+    pub(super) phys_offset: u64,
     pub(super) failed_segments: Vec<Segment>,
     pub(super) served_segments: Vec<Segment>,
 }
@@ -94,10 +95,15 @@ pub(super) fn normalize_locations(locations: &[Location]) -> ReadResult<(Vec<Loc
 
 pub(super) fn validate_strip_layout(chunk: &Chunk) -> ReadResult<()> {
     let mut previous_end = 0;
+    let unit_bytes = chunk.bitmap_unit_bytes;
     for (index, strip) in chunk.strips.iter().enumerate() {
-        let start = u64::from(strip.chunk_offset) * KIB;
-        let end = strip_end(strip)?;
-        if strip.capacity == 0 || strip.unit_kb == 0 || end <= start || (index > 0 && start < previous_end) {
+        let (start, end) = strip_logical_bounds(strip, unit_bytes)?;
+        if strip.capacity == 0
+            || strip.unit_kb == 0
+            || end <= start
+            || (index > 0 && start < previous_end)
+            || !crowdb_protocol::chunk_bitmap::is_compacted_strip_well_formed(strip, unit_bytes)
+        {
             return Err(ReadError::InvalidLocations(format!(
                 "chunk strip {} has invalid or overlapping geometry",
                 strip.strip_sequence
@@ -108,20 +114,30 @@ pub(super) fn validate_strip_layout(chunk: &Chunk) -> ReadResult<()> {
     Ok(())
 }
 
-pub(super) fn strip_end(strip: &crowdb_protocol::chunkdb::rpc::ChunkStrip) -> ReadResult<u64> {
-    u64::from(strip.chunk_offset)
-        .checked_add(u64::from(strip.capacity))
-        .and_then(|kib| kib.checked_mul(KIB))
-        .ok_or_else(|| ReadError::InvalidLocations("strip interval overflows".into()))
+pub(super) fn strip_logical_bounds(
+    strip: &crowdb_protocol::chunkdb::rpc::ChunkStrip,
+    unit_bytes: u32,
+) -> ReadResult<(u64, u64)> {
+    crowdb_protocol::chunk_bitmap::strip_logical_bytes(strip, unit_bytes)
+        .ok_or_else(|| ReadError::InvalidLocations("strip logical interval overflows or is invalid".into()))
 }
 
+pub(super) fn strip_end(
+    strip: &crowdb_protocol::chunkdb::rpc::ChunkStrip,
+    unit_bytes: u32,
+) -> ReadResult<u64> {
+    strip_logical_bounds(strip, unit_bytes).map(|(_, end)| end)
+}
+
+/// Splits a strip-local physical byte interval `[phys_start, phys_end)` on EC
+/// shard boundaries.
 pub(super) fn strip_read_parts(
     strip: &crowdb_protocol::chunkdb::rpc::ChunkStrip,
-    start: u64,
-    end: u64,
+    phys_start: u64,
+    phys_end: u64,
 ) -> ReadResult<Vec<(u64, u64)>> {
     let Some(crowdb_protocol::chunkdb::rpc::Strip::EcStrip(ec)) = strip.strip.as_ref() else {
-        return Ok(vec![(start, end)]);
+        return Ok(vec![(phys_start, phys_end)]);
     };
     let first = ec
         .segments
@@ -134,17 +150,13 @@ pub(super) fn strip_read_parts(
     if shard_bytes == 0 {
         return Err(ReadError::InvalidLocations("EC shard size is zero".into()));
     }
-    let strip_start = u64::from(strip.chunk_offset) * KIB;
     let mut parts = Vec::new();
-    let mut cursor = start;
-    while cursor < end {
-        let local = cursor - strip_start;
-        let next_boundary = strip_start.saturating_add(
-            (local / shard_bytes)
-                .saturating_add(1)
-                .saturating_mul(shard_bytes),
-        );
-        let part_end = end.min(next_boundary);
+    let mut cursor = phys_start;
+    while cursor < phys_end {
+        let next_boundary = (cursor / shard_bytes)
+            .saturating_add(1)
+            .saturating_mul(shard_bytes);
+        let part_end = phys_end.min(next_boundary);
         parts.push((cursor, part_end));
         cursor = part_end;
     }

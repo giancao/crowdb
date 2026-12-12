@@ -9,7 +9,7 @@
 //              on destruction calls a caller-supplied drop callback that
 //              decrements the Rust refcount, so the borrowed allocation stays
 //              alive until every EXTERNAL buffer referencing it is freed. Used
-//              by the zero-copy apply path (R30) to let the MemTable borrow
+//              by the zero-copy apply path to let the MemTable borrow
 //              value bytes straight from the Paxos payload `Bytes`.
 //
 // Layout of an OWNED allocation created by alloc(capacity, header_reserve):
@@ -109,7 +109,7 @@ class buffer
         return b;
     }
 
-    // External view over Rust-owned bytes (zero-copy apply path, R30). `owner`
+    // External view over Rust-owned bytes (zero-copy apply path). `owner`
     // is an opaque handle (e.g. a boxed `Arc<Bytes>`); `drop_fn(owner)` is
     // called exactly once when this buffer is destroyed or moved-from, so the
     // Rust allocation stays alive until every EXTERNAL buffer referencing it
@@ -343,7 +343,7 @@ class buffer
     mode     mode_           = mode::kOwned;
 
     // SBO storage (owned-inline) overlaps the EXTERNAL drop-control fields
-    // (R30). The two are mutually exclusive: kExternal never uses inline
+    //. The two are mutually exclusive: kExternal never uses inline
     // storage, so the union adds zero size overhead. Both variants are trivial
     // types, so the union needs no explicit destructor.
     union {

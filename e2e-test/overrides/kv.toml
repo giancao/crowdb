@@ -9,3 +9,9 @@ election_profile = "e2e"
 [server]
 keepalive_interval_secs = 2
 keepalive_ttl_secs = 10
+membership_scan_interval_ms = 1_000
+membership_cleanup_interval_ms = 3_000
+membership_watch_interval_ms = 1_000
+membership_report_interval_ms = 2_000
+# The e2e election lease and maximum timeout total 1400 ms.
+membership_step_down_election_ms = 3_000

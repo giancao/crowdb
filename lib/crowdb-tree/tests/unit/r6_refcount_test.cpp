@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-// R6: per-page refcount state machine tests. Verifies the no-double-free
+// Per-page refcount state machine tests. Verifies the no-double-free
 // protocol between pin() / unpin() / retire_with_pins() on PageBase.
 #include "crowdb-tree/maptable/page_types.h"
 
@@ -67,7 +67,7 @@ TEST(R6Refcount, UnpinBeforeRetireDoesNotFree)
 
 TEST(R6Refcount, ConcurrentPinsThenRetireFreesOnce)
 {
-    // Test the scenario that matters for R6: multiple threads hold pins
+    // Test the scenario that matters: multiple threads hold pins
     // concurrently, then all unpin, then retire frees exactly once. This
     // matches the real usage (PinnedSnapshot holds pins, drops them, retire
     // deleter runs). The concurrent pin-after-retire race is prevented by the

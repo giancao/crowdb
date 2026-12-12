@@ -19,7 +19,6 @@ fn authority() -> NamespaceAuthority {
         admission_fence: 1,
         mutation_revision: 1,
         lifecycle: NamespaceLifecycle::Ready,
-        pending_operation: None,
         creating_child: None,
         rename: None,
         properties: NamespaceProperties::new(BTreeMap::from([(
@@ -77,18 +76,15 @@ fn mapping_validation_uses_identity_and_name_epoch_not_property_revision_or_fenc
     authority.admission_fence += 1;
     authority.mutation_revision += 2;
     authority.lifecycle = NamespaceLifecycle::Dropping;
-    authority.pending_operation = Some(OperationId::random());
     assert!(mapping.resolves(&authority));
     authority.lifecycle = NamespaceLifecycle::Ready;
     authority.admission_fence += 1;
     assert!(mapping.resolves(&authority));
-    authority.lifecycle = NamespaceLifecycle::Tombstone;
-    assert!(!mapping.resolves(&authority));
     authority.lifecycle = NamespaceLifecycle::Ready;
     authority.namespace = NamespaceId::random();
     assert!(!mapping.resolves(&authority));
     mapping.namespace = authority.namespace;
-    mapping.state = NamespaceMappingState::Reserved;
+    mapping.state = NamespaceMappingState::ReservedResource;
     assert!(!mapping.resolves(&authority));
     mapping.state = NamespaceMappingState::Published;
     mapping.name_epoch += 1;
@@ -123,7 +119,6 @@ fn namespace_authority_bounds_include_flatbuffer_overhead() {
     );
     authority.lifecycle = NamespaceLifecycle::Dropping;
     assert!(authority.validate().is_ok());
-    authority.pending_operation = Some(OperationId::random());
     assert!(authority.validate().is_ok());
 }
 
@@ -161,18 +156,13 @@ fn child_ranges_are_parent_scoped_and_separate_namespace_and_table_indexes() {
 }
 
 #[test]
-fn lifecycle_and_operation_markers_preserve_authority_encoding_capacity() {
+fn lifecycle_tags_preserve_authority_encoding_capacity() {
     let mut authority = authority();
     let ready_bytes = StorageRecord::NamespaceAuthority(Box::new(authority.clone()))
         .encode()
         .unwrap();
-    for lifecycle in [
-        NamespaceLifecycle::Ready,
-        NamespaceLifecycle::Dropping,
-        NamespaceLifecycle::Tombstone,
-    ] {
+    for lifecycle in [NamespaceLifecycle::Ready, NamespaceLifecycle::Dropping] {
         authority.lifecycle = lifecycle;
-        authority.pending_operation = Some(OperationId::random());
         authority.admission_fence += 1;
         authority.mutation_revision += 1;
         let record = StorageRecord::NamespaceAuthority(Box::new(authority.clone()));
@@ -262,9 +252,6 @@ fn typed_child_occupancy_uses_a_fail_closed_wire_state_and_excludes_other_mutati
     let mut wrong = bytes;
     wrong[lifecycle] = 0;
     assert!(StorageRecord::decode(&key, &wrong).is_err());
-    authority.pending_operation = Some(OperationId::random());
-    assert!(authority.validate().is_err());
-    authority.pending_operation = None;
     authority.lifecycle = NamespaceLifecycle::Dropping;
     assert!(authority.validate().is_err());
     authority.lifecycle = NamespaceLifecycle::Ready;
@@ -277,7 +264,7 @@ fn resource_reservation_and_retirement_are_distinct_from_legacy_journal_reservat
     use crowdb_protocol::iceberg_fb::root_as_fbiceberg_record;
     let authority = authority();
     for (state, tag) in [
-        (NamespaceMappingState::Reserved, 0),
+        (NamespaceMappingState::Published, 1),
         (NamespaceMappingState::ReservedResource, 2),
     ] {
         let mapping = NamespaceMapping {
@@ -291,22 +278,22 @@ fn resource_reservation_and_retirement_are_distinct_from_legacy_journal_reservat
         };
         let record = StorageRecord::NamespaceMapping(mapping.clone());
         let bytes = record.encode().unwrap();
-        assert_eq!(
-            root_as_fbiceberg_record(&bytes)
-                .unwrap()
-                .value_as_fbnamespace_mapping()
-                .unwrap()
-                .state(),
-            tag
-        );
-        assert_eq!(
-            StorageRecord::decode(
-                &name_key(mapping.catalog, mapping.parent, &mapping.name).unwrap(),
-                &bytes
-            )
-            .unwrap(),
-            record
-        );
+        let mapping_key = name_key(mapping.catalog, mapping.parent, &mapping.name).unwrap();
+        let wire = root_as_fbiceberg_record(&bytes)
+            .unwrap()
+            .value_as_fbnamespace_mapping()
+            .unwrap();
+        assert_eq!(wire.state(), tag);
+        assert_eq!(StorageRecord::decode(&mapping_key, &bytes).unwrap(), record);
+        let table = wire._tab;
+        let state_field = table
+            .vtable()
+            .get(crowdb_protocol::iceberg_fb::FBNamespaceMapping::VT_STATE);
+        assert_ne!(state_field, 0);
+        let offset = table.loc() + usize::from(state_field);
+        let mut retired = bytes;
+        retired[offset] = 0;
+        assert!(StorageRecord::decode(&mapping_key, &retired).is_err());
     }
     let retired = StorageRecord::RetiredNamespace {
         catalog: authority.catalog,
@@ -321,7 +308,7 @@ fn resource_reservation_and_retirement_are_distinct_from_legacy_journal_reservat
 }
 
 #[test]
-fn resource_dropping_has_its_own_fail_closed_wire_tag_and_legacy_owners_stay_required() {
+fn resource_dropping_has_its_own_fail_closed_wire_tag_and_rejects_old_owners() {
     use crowdb_protocol::iceberg_fb::{root_as_fbiceberg_record, FBNamespaceAuthority};
     let mut authority = authority();
     authority.lifecycle = NamespaceLifecycle::Dropping;
@@ -343,16 +330,8 @@ fn resource_dropping_has_its_own_fail_closed_wire_tag_and_legacy_owners_stay_req
         wrong[offset] = legacy_tag;
         assert!(StorageRecord::decode(&key, &wrong).is_err());
     }
-    authority.pending_operation = Some(OperationId::random());
-    let legacy = StorageRecord::NamespaceAuthority(Box::new(authority))
-        .encode()
-        .unwrap();
-    let envelope = root_as_fbiceberg_record(&legacy).unwrap();
-    let value = envelope.value_as_fbnamespace_authority().unwrap();
-    assert_eq!(value.lifecycle(), 1);
-    let table = value._tab;
-    let offset = table.loc() + usize::from(table.vtable().get(FBNamespaceAuthority::VT_LIFECYCLE));
-    let mut wrong = legacy;
-    wrong[offset] = 4;
-    assert!(StorageRecord::decode(&key, &wrong).is_err());
+    let marker_offset = value.pending_operation().bytes().as_ptr() as usize - bytes.as_ptr() as usize;
+    let mut owned = bytes;
+    owned[marker_offset] = 1;
+    assert!(StorageRecord::decode(&key, &owned).is_err());
 }

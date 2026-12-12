@@ -155,12 +155,6 @@ impl FileRecord {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FileMapping {
-    pub location: FileLocation,
-    pub file: FileId,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeletedFile {
     pub file: FileRecord,
     pub deleted_ms: u64,

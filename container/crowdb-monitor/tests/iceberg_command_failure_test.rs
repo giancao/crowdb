@@ -18,6 +18,7 @@ async fn command_failure_reports_action_exit_status_and_redacts_every_server_cre
     let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("iceberg-command-failure");
     let credentials = ServerCredentials::load_or_create(root.path()).unwrap();
     let script = r#"#!/bin/sh
+. "$(dirname "$0")/secrets/server.env"
 printf 'catalog owner unavailable\n%s\n%s\n%s\n%s\n%s\n' \
   "$CROWDB_S3_MASTER_KEY" "$CROWDB_ICEBERG_READ_TOKEN" "$CROWDB_ICEBERG_WRITE_TOKEN" \
   "$CROWDB_ICEBERG_MANAGE_TOKEN" "$CROWDB_ICEBERG_CLEAR_TOKEN" >&2
@@ -81,7 +82,7 @@ async fn a_credential_crossing_the_diagnostic_bound_is_redacted_before_truncatio
     let credentials = ServerCredentials::load_or_create(root.path()).unwrap();
     let padding = "x".repeat(1020);
     let script =
-        format!("#!/bin/sh\nprintf '%s%s' '{padding}' \"$CROWDB_ICEBERG_MANAGE_TOKEN\" >&2\nexit 1\n");
+        format!("#!/bin/sh\n. \"$(dirname \"$0\")/secrets/server.env\"\nprintf '%s%s' '{padding}' \"$CROWDB_ICEBERG_MANAGE_TOKEN\" >&2\nexit 1\n");
     let error = failure(root.path(), &script, &credentials).await;
     let IcebergBootstrapError::CommandExit { diagnostic, .. } = error else {
         panic!("expected a command exit diagnostic");

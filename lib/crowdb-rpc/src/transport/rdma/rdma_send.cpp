@@ -7,6 +7,8 @@
 #include "rdma_direct_frame.h"
 #include "rdma_packed_frame.h"
 
+#include <msg_type_generated.h>
+
 #ifdef CROWDB_RPC_HAVE_RDMA
 #    include <algorithm>
 
@@ -17,8 +19,9 @@ RdmaTransport::ConnectionPools::~ConnectionPools()
     release_rdma_frames(pending_frame);
     release_rdma_frames(lookahead_frame);
     OutFrame *frame = nullptr;
-    while (send_queue.drain(&frame, 1) != 0)
+    while (send_queue.drain(&frame, 1) != 0) {
         release_rdma_frames(frame);
+    }
     Buffer *slot = nullptr;
     while (receive_reposts.drain(&slot, 1) != 0) {
         slot->release();
@@ -33,11 +36,13 @@ bool RdmaTransport::submit(Connection *connection, OutFrame *frame)
     };
     Operation operation(repost_state_);
     if (!operation || connection == nullptr || frame == nullptr || !connection->is_open() ||
-        frame->header.msg_type == RPC_CONTROL_FRAGMENT_MSG_TYPE || frame->header.msg_type == RDMA_PACKED_MSG_TYPE)
+        frame->header.msg_type == RPC_CONTROL_FRAGMENT_MSG_TYPE || frame->header.msg_type == RDMA_PACKED_MSG_TYPE) {
         return reject();
+    }
     auto *pools = pools_for(connection);
-    if (pools == nullptr || pools->send == nullptr || pools->cq_index >= completion_queues_.size())
+    if (pools == nullptr || pools->send == nullptr || pools->cq_index >= completion_queues_.size()) {
         return reject();
+    }
     Operation  posting(pools->posting_state);
     uint32_t   bytes  = 0;
     const bool direct = config_.wire_layout == RdmaWireLayout::ControlData;
@@ -45,10 +50,11 @@ bool RdmaTransport::submit(Connection *connection, OutFrame *frame)
         direct
             ? std::min(config_.wire_slot_capacity, pools->peer_receive_slot_capacity)
             : std::min({config_.wire_slot_capacity, pools->peer_receive_slot_capacity, config_.aggregation_max_bytes});
-    if (!posting || !connection->is_open())
+    if (!posting || !connection->is_open()) {
         return reject();
+    }
     const bool stream           = direct && frame->control_size() > RDMA_CONTROL_CAPACITY - HEADER_SIZE;
-    Buffer *original_control = frame->control;
+    Buffer    *original_control = frame->control;
     if (stream) {
         auto *charged = admit_control_frame(*frame, *pools);
         if (charged == nullptr) {
@@ -75,8 +81,9 @@ bool RdmaTransport::submit(Connection *connection, OutFrame *frame)
     };
     uint32_t queued = pools->queued_frames.load(std::memory_order_relaxed);
     do {
-        if (queued >= config_.send_queue_capacity)
+        if (queued >= config_.send_queue_capacity) {
             return restore();
+        }
     } while (!pools->queued_frames.compare_exchange_weak(queued, queued + 1, std::memory_order_acq_rel));
     if (!pools->send_queue.try_push(frame)) {
         pools->queued_frames.fetch_sub(1, std::memory_order_release);
@@ -92,8 +99,9 @@ bool RdmaTransport::submit(Connection *connection, OutFrame *frame)
 
 uint32_t RdmaTransport::flush_connection(Connection *connection, ConnectionPools &pools, uint32_t budget)
 {
-    if (config_.wire_layout == RdmaWireLayout::ControlData)
+    if (config_.wire_layout == RdmaWireLayout::ControlData) {
         return flush_direct_connection(connection, pools, budget);
+    }
     const auto byte_limit =
         std::min({config_.wire_slot_capacity, pools.peer_receive_slot_capacity, config_.aggregation_max_bytes});
     const auto frame_limit =
@@ -101,16 +109,18 @@ uint32_t RdmaTransport::flush_connection(Connection *connection, ConnectionPools
     auto    &queue = *completion_queues_[pools.cq_index];
     uint32_t sent  = 0;
     while (sent < budget && connection->is_open() && send_window_available(pools)) {
-        if (pools.pending_frame == nullptr && pools.send_queue.drain(&pools.pending_frame, 1) == 0)
+        if (pools.pending_frame == nullptr && pools.send_queue.drain(&pools.pending_frame, 1) == 0) {
             break;
+        }
         uint32_t next_bytes = 0;
         if (!rdma_frame_size(*pools.pending_frame, byte_limit, next_bytes) ||
             !send_window_available(pools, next_bytes) || !queue.can_prepare(next_bytes)) {
             break;
         }
         auto *slot = pools.send->alloc(config_.wire_slot_capacity);
-        if (slot == nullptr)
+        if (slot == nullptr) {
             break;
+        }
         slot->len        = 0;
         OutFrame  *first = nullptr;
         OutFrame **tail  = &first;
@@ -123,9 +133,18 @@ uint32_t RdmaTransport::flush_connection(Connection *connection, ConnectionPools
                 connection->close();
                 break;
             }
-            if (bytes > byte_limit - slot->len || !send_window_available(pools, slot->len + bytes) ||
-                !queue.can_prepare(bytes))
+            const bool disk_write =
+                frame->header.msg_type == proto::FBMsgType_EDiskWriteRequest && (frame->control != nullptr) &&
+                disk_write_layout(frame->header.msg_type, {frame->control->payload_data(), frame->control->len},
+                                  bytes - HEADER_SIZE - frame->control->len, pools.peer_receive_slot_capacity)
+                        .physical != 0;
+            if (disk_write && count != 0) {
                 break;
+            }
+            if (bytes > byte_limit - slot->len || !send_window_available(pools, slot->len + bytes) ||
+                !queue.can_prepare(bytes)) {
+                break;
+            }
             copy_rdma_frame(slot->data + slot->len, *frame);
             queue.charge_preparation(bytes);
             completion_queues_[pools.cq_index]->copied_payload_bytes.fetch_add(
@@ -141,16 +160,21 @@ uint32_t RdmaTransport::flush_connection(Connection *connection, ConnectionPools
             pools.pending_frame   = nullptr;
             pools.queued_frames.fetch_sub(1, std::memory_order_release);
             ++count;
-            if (count < frame_limit)
+            if (disk_write) {
+                break;
+            }
+            if (count < frame_limit) {
                 (void)pools.send_queue.drain(&pools.pending_frame, 1);
+            }
         }
         if (count == 0 || !connection->is_open()) {
             release_rdma_frames(first);
             slot->release();
             break;
         }
-        if (!post_aggregate(connection, pools, slot, first, count))
+        if (!post_aggregate(connection, pools, slot, first, count)) {
             break;
+        }
         ++sent;
     }
     return sent;
@@ -181,8 +205,9 @@ uint32_t RdmaTransport::flush_sends(CompletionQueue &queue, uint32_t budget)
     // Closed producers finish publishing before their bounded queue retires.
     for (size_t index = 0; index < queue.connections.size();) {
         auto &entry = queue.connections[index];
-        if (!entry.connection->is_open())
+        if (!entry.connection->is_open()) {
             request_disconnect(*entry.pools);
+        }
         if (!entry.connection->is_open() &&
             (entry.pools->posting_state->users.fetch_or(RepostState::STOPPED, std::memory_order_acq_rel) &
              ~RepostState::STOPPED) == 0) {
@@ -198,8 +223,9 @@ uint32_t RdmaTransport::flush_sends(CompletionQueue &queue, uint32_t budget)
 void RdmaTransport::retire_sends(CompletionQueue &queue, Connection *connection)
 {
     std::erase_if(queue.connections, [&](const auto &entry) {
-        if (connection != nullptr && entry.connection.get() != connection)
+        if (connection != nullptr && entry.connection.get() != connection) {
             return false;
+        }
         auto &pools = *entry.pools;
         pools.control_send.reset();
         if (pools.control_receive != nullptr) {
@@ -208,8 +234,9 @@ void RdmaTransport::retire_sends(CompletionQueue &queue, Connection *connection)
         release_rdma_frames(std::exchange(pools.pending_frame, nullptr));
         release_rdma_frames(std::exchange(pools.lookahead_frame, nullptr));
         OutFrame *frame = nullptr;
-        while (pools.send_queue.drain(&frame, 1) != 0)
+        while (pools.send_queue.drain(&frame, 1) != 0) {
             release_rdma_frames(frame);
+        }
         pools.queued_frames.store(0, std::memory_order_release);
         return true;
     });

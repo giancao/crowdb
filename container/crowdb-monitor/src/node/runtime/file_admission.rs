@@ -71,44 +71,6 @@ pub(super) async fn publish(root: &Path, state: &FilePreparation) -> Result<()> 
 }
 
 async fn verified_record(hardware: &HardwareClient, state: &FilePreparation) -> Result<DiskStorageRecord> {
-    let mut record = record(state)?;
-    let key = crowdb_protocol::key::DiskKey {
-        rack_id: record.rack_id,
-        node_id: record.node_id,
-        disk_group_id: record.disk_group_id,
-        disk_id: record.disk_id,
-    };
-    if hardware
-        .disk_storage(&key)
-        .await?
-        .is_some_and(|existing| existing.version == 1)
-    {
-        return Ok(record);
-    }
-    let (registry, _) = crowdb_console_shared::deployment::registry::read(hardware.kv())
-        .await?
-        .ok_or("managed file is waiting for node host authority")?;
-    let node = registry
-        .nodes
-        .iter()
-        .find(|node| {
-            node.node_id == record.node_id
-                && node.rack_id == record.rack_id
-                && node.confirmed
-                && !node.cancelled
-        })
-        .ok_or("managed file is waiting for confirmed node host")?;
-    record.version = 2;
-    record.physical_backing = Some(PhysicalBacking {
-        physical_host_id: node.physical_host_id.clone(),
-        resource_identity: record.backing_identity.clone(),
-        capacity_bytes: state.request.capacity_bytes,
-    });
-    record.validate()?;
-    Ok(record)
-}
-
-fn record(state: &FilePreparation) -> Result<DiskStorageRecord> {
     let request = &state.request;
     let placement = request
         .admission
@@ -117,21 +79,39 @@ fn record(state: &FilePreparation) -> Result<DiskStorageRecord> {
     if !state.preparation_complete {
         return Err("file admission requires completed preparation".into());
     }
+    let (registry, _) = crowdb_console_shared::deployment::registry::read(hardware.kv())
+        .await?
+        .ok_or("managed file is waiting for node host authority")?;
+    let node = registry
+        .nodes
+        .iter()
+        .find(|node| {
+            node.node_id == request.node_id
+                && node.rack_id == placement.rack_id
+                && node.confirmed
+                && !node.cancelled
+        })
+        .ok_or("managed file is waiting for confirmed node host")?;
+    let identity = state
+        .backing_identity
+        .as_ref()
+        .ok_or("prepared file backing identity missing")?;
     let (high, low) = uuid::Uuid::parse_str(&request.operation_id)?.as_u64_pair();
     let unit = u64::from(placement.unit_size_bytes);
     let record = DiskStorageRecord {
-        version: 1,
-        physical_backing: None,
+        version: 2,
+        physical_backing: PhysicalBacking {
+            physical_host_id: node.physical_host_id.clone(),
+            resource_identity: identity.clone(),
+            capacity_bytes: request.capacity_bytes,
+        },
         operation_id: request.operation_id.clone(),
         rack_id: placement.rack_id,
         node_id: request.node_id,
         disk_group_id: placement.disk_group_id,
         disk_id: DiskId { high, low },
         backend: DiskBackend::File,
-        backing_identity: state
-            .backing_identity
-            .clone()
-            .ok_or("prepared file backing identity missing")?,
+        backing_identity: identity.clone(),
         media_type: placement.media_type,
         sparse: request.sparse,
         geometry: DiskValue {

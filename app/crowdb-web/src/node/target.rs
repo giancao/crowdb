@@ -5,7 +5,7 @@
 
 use axum::{extract::State, http::StatusCode, Json};
 use crowdb_console_shared::deployment::{registry, PreparedBootstrap, CLUSTER_KEY};
-use crowdb_paxos_kv_client::{ClientConfig, GetOutcome, PaxosKvClient, ReadMode};
+use crowdb_paxos_kv_client::{GetOutcome, PaxosKvClient, ReadMode};
 use crowdb_protocol::mgmt::cluster::ClusterTargetIdentity;
 use futures::FutureExt;
 use std::sync::Arc;
@@ -35,7 +35,7 @@ async fn observe(state: &AppState) -> Result<ClusterTargetIdentity, Failure> {
         let transport = state.kv_rpc_transport().await;
         let probes = binding.management_seeds.iter().map(|seed| {
             let kv = Arc::new(PaxosKvClient::new_with_rpc_transport(
-                ClientConfig::new(vec![seed.clone()]),
+                state.kv_config(vec![seed.clone()]),
                 Arc::clone(&transport),
             ));
             async move {

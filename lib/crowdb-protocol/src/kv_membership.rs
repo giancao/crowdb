@@ -22,6 +22,10 @@ pub enum GroupMembershipState {
     Ready,
 }
 
+/// The membership epoch of a group's first configuration: the record of it
+/// carries this epoch, and its replicas hold it from their creation.
+pub const FIRST_MEMBERSHIP_EPOCH: u64 = 1;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupMembership {
     pub store_id: u64,
@@ -34,7 +38,7 @@ pub struct GroupMembership {
     /// The next change begins only once every member of the next
     /// configuration holds the slots up to it. While installing: the
     /// boundary of the change before, which this epoch is installed with.
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub boundary_slot: Option<u64>,
 }
 
@@ -212,7 +216,6 @@ pub struct GroupOperation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<ChangeStep>,
     /// What the step waits for, with the values last read.
-    #[serde(default)]
     pub waiting: String,
     /// The replica the operation adds, once its id is taken, or removes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -223,13 +226,11 @@ pub struct GroupOperation {
     pub node_id: Option<u64>,
     /// The executor that holds the operation: the number it drew when it
     /// took the record. Zero while none has taken it.
-    #[serde(default)]
     pub executor: u64,
     /// Why the operation failed or stopped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// The submitter asks for the operation to be cancelled.
-    #[serde(default)]
     pub cancel_requested: bool,
     pub submitted_unix_ms: u64,
     pub updated_unix_ms: u64,

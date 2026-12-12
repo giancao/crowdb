@@ -15,50 +15,6 @@ fn sized_part(number: u16, length: u64) -> MultipartPartRecord {
 }
 
 #[tokio::test]
-async fn tight_staged_quota_keeps_concurrent_accounting_and_never_admits_both_parts() {
-    let mut session = modern_session();
-    session.max_parts = 2;
-    session.max_part_bytes = 6;
-    session.max_object_bytes = 10;
-    session.max_staged_bytes = 10;
-    assert!(session.encode().unwrap().starts_with(b"S3MS\x04"));
-    let test = TestIndependent::with_session(session).await;
-    let mut writes = tokio::task::JoinSet::new();
-    for number in 1..=2 {
-        let repository = test.repository.clone();
-        let session = test.session.clone();
-        writes.spawn(async move {
-            repository
-                .put_stream_part(&session, &sized_part(number, 6), 110)
-                .await
-        });
-    }
-    let mut admitted = 0;
-    let mut rejected = 0;
-    while let Some(result) = writes.join_next().await {
-        match result.unwrap() {
-            Ok(Some(_)) => admitted += 1,
-            Err(MultipartRepositoryError::InvalidPart) => rejected += 1,
-            other => panic!("unexpected strict-quota result: {other:?}"),
-        }
-    }
-    assert_eq!((admitted, rejected), (1, 1));
-    let current = test.repository.load(&test.session).await.unwrap().unwrap();
-    assert_eq!((current.part_count, current.staged_bytes), (1, 6));
-    assert!(current.pending.is_none());
-    assert_eq!(
-        test.repository
-            .list_parts(&test.session, 0, 10)
-            .await
-            .unwrap()
-            .parts
-            .len(),
-        1
-    );
-    assert!(current.encode().unwrap().starts_with(b"S3MS\x04"));
-}
-
-#[tokio::test]
 async fn exact_product_bound_allows_independent_parts_but_still_enforces_completion_object_limit() {
     let mut session = modern_session();
     session.max_parts = 2;
@@ -75,7 +31,6 @@ async fn exact_product_bound_allows_independent_parts_but_still_enforces_complet
         test.repository
             .put_stream_part(&test.session, &value, 110)
             .await
-            .unwrap()
             .unwrap();
         assert_eq!(test.delta(before), (3, 2));
         test.assert_no_upload_writes(start);
@@ -94,16 +49,6 @@ async fn exact_product_bound_allows_independent_parts_but_still_enforces_complet
         Some(test.session.clone())
     );
     assert_eq!(test.raw_upload().await.len(), 5);
-}
-
-#[test]
-fn overflowing_quota_product_stays_strict_instead_of_wrapping_into_independent_mode() {
-    let mut session = modern_session();
-    session.max_parts = 2;
-    session.max_part_bytes = u64::MAX / 2 + 1;
-    session.max_object_bytes = session.max_part_bytes;
-    session.max_staged_bytes = u64::MAX;
-    assert!(session.encode().unwrap().starts_with(b"S3MS\x04"));
 }
 
 #[tokio::test]
@@ -125,4 +70,25 @@ async fn independent_number_and_size_limits_fail_before_generation_or_pointer_wr
         assert_eq!(test.delta(before), (1, 0));
     }
     assert_eq!(test.raw_upload().await.len(), 1);
+}
+
+#[tokio::test]
+async fn impossible_or_overflowing_part_bounds_fail_before_begin_writes() {
+    let (repository, probe, _) = super::super::repository_with_probe().await;
+    for (parts, bytes, staged) in [(2, 8, 15), (2, u64::MAX / 2 + 1, u64::MAX)] {
+        let mut session = modern_session();
+        session.max_parts = parts;
+        session.max_part_bytes = bytes;
+        session.max_object_bytes = bytes;
+        session.max_staged_bytes = staged;
+        let invalid = crowdb_access_s3::metadata::MultipartRecordError::Invalid;
+        assert_eq!(session.encode(), Err(invalid));
+        assert!(matches!(
+            repository.begin(&session).await,
+            Err(MultipartRepositoryError::Record(
+                crowdb_access_s3::metadata::MultipartRecordError::Invalid
+            ))
+        ));
+        assert_eq!(probe.counts(), (0, 0));
+    }
 }

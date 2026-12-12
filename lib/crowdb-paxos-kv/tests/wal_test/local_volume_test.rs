@@ -58,7 +58,7 @@ fn count_io(disk: &LocalDiskRange) -> impl Fn(&str) {
     })));
     move |name| {
         let (writes, bytes, barriers) = std::mem::take(&mut *counts.lock().unwrap());
-        eprintln!("R273 {name}: {writes} writes, {bytes} bytes, {barriers} barriers");
+        eprintln!("{name}: {writes} writes, {bytes} bytes, {barriers} barriers");
     }
 }
 
@@ -524,5 +524,51 @@ async fn a_full_shared_interval_can_gc_and_accept_wal_again_while_preserving_the
     .await?;
     assert_eq!(cold.get(b"stable")?, Some((1, b"root at capacity".to_vec())));
     cold.begin_close().map_err(|(e, _)| e)?.wait().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_wal_after_flush_leaves_active_segment_unsealed() -> io::Result<()> {
+    let temp = crowdb_test_harness::test_dirs::tempdir_in_test_data("wal-local-drop-unsealed");
+    for iter in 0..20u64 {
+        let path = temp.path().join(format!("disk-{iter}"));
+        fs::File::create(&path)?.set_len(SIZE)?;
+        let m = medium(&path)?;
+        let v = LocalVolume::format(m.clone(), [u8::try_from(iter + 1).unwrap(); 16], 16384)?;
+        let disk_dir = temp.path().join(format!("pipeline-{iter}"));
+        let disks = vec![(disk_dir.clone(), Arc::new(Mutex::new(v)))];
+        let id = InstanceId {
+            store: 19,
+            group: 17,
+            replica: 3,
+            creation: [u8::try_from(iter + 100).unwrap(); 16],
+        };
+        let cfg = WalConfig {
+            wal_disks: vec![disk_dir],
+            wal_segment_size: 8192,
+            ..Default::default()
+        };
+        let backend = Arc::new(IoBackend::LocalVolumes(LocalWalSet::create(id, &disks, 8192)?));
+        let wal = WalEngine::create(backend.clone(), cfg.clone(), 17).await?;
+        wal.append(&WALRecord::from_promised(17, 1, 1, PxBallot::new(0, 3)))
+            .await?;
+        wal.flush_all().await?;
+        drop(wal);
+        drop(backend);
+        drop(m);
+        drop(disks);
+        let range = cold_medium(&path, SIZE).await?;
+        let cold_disks = vec![(
+            cfg.wal_disks[0].clone(),
+            Arc::new(Mutex::new(LocalVolume::open(range)?)),
+        )];
+        let backend = Arc::new(IoBackend::LocalVolumes(LocalWalSet::open(id, &cold_disks, 8192)?));
+        let replay = replay_group(&backend, &cfg.wal_disks, 17).await?;
+        assert_eq!(replay.records.len(), 1);
+        assert!(
+            replay.pending_entries.iter().any(|e| e.unsealed),
+            "iteration {iter}: dropping WAL after flush unexpectedly sealed active segment"
+        );
+    }
     Ok(())
 }

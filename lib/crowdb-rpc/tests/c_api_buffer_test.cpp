@@ -13,9 +13,9 @@
 TEST(CApiBufferTest, ClonedHandlesReleaseIndependently)
 {
     const uint8_t bytes[]  = {4, 8, 16};
-    auto          original = crowdb_rpc_buffer_create(bytes, sizeof(bytes));
+    auto         *original = crowdb_rpc_buffer_create(bytes, sizeof(bytes));
     ASSERT_NE(original, nullptr);
-    auto clone = crowdb_rpc_buffer_ref(original);
+    auto *clone = crowdb_rpc_buffer_ref(original);
     ASSERT_NE(clone, nullptr);
     ASSERT_NE(original, clone);
     EXPECT_EQ(crowdb_rpc_buffer_data(original), crowdb_rpc_buffer_data(clone));
@@ -29,10 +29,10 @@ TEST(CApiBufferTest, ExternalOwnerReleasesOnlyAfterLastIndependentHandle)
 {
     uint32_t      releases = 0;
     const uint8_t bytes[]  = {3, 5, 7};
-    auto          original = crowdb_rpc_buffer_create_external(
+    auto         *original = crowdb_rpc_buffer_create_external(
         bytes, sizeof(bytes), [](void *context) { ++*static_cast<uint32_t *>(context); }, &releases);
     ASSERT_NE(original, nullptr);
-    auto clone = crowdb_rpc_buffer_ref(original);
+    auto *clone = crowdb_rpc_buffer_ref(original);
     ASSERT_NE(original, clone);
     crowdb_rpc_buffer_release(clone);
     EXPECT_EQ(releases, 0U);
@@ -56,7 +56,7 @@ TEST(CApiBufferTest, LogicalControlRetainsAdmissionAndOriginalStorageThroughClon
     EXPECT_EQ(crowdb_rpc_buffer_data(control), original);
     EXPECT_EQ(crowdb_rpc_buffer_len(control), 32U);
     EXPECT_EQ(budget.used(), 32U);
-    auto clone = crowdb_rpc_buffer_ref(control);
+    auto *clone = crowdb_rpc_buffer_ref(control);
     ASSERT_NE(clone, nullptr);
     crowdb_rpc_buffer_release(control);
     EXPECT_EQ(budget.used(), 32U);

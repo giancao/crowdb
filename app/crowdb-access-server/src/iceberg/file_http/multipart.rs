@@ -3,8 +3,8 @@ use std::time::Instant;
 
 use crowdb_access_iceberg::catalog::CatalogContext;
 use crowdb_access_iceberg::file::{
-    FileIdentity, FileOperation, FileSealError, FileSealer, MultipartMutation, MultipartPart, MultipartPhase,
-    MultipartSelection, MultipartSession, MultipartWorkError,
+    FileIdentity, FileOperation, FileSealError, MultipartMutation, MultipartPhase, MultipartSelection,
+    MultipartSession,
 };
 use crowdb_access_iceberg::key::{FileId, OperationId};
 use crowdb_access_s3::auth::StreamingPayloadVerifier;
@@ -94,13 +94,8 @@ impl FileHttp {
                 self.abort(session.ok_or(FileS3ErrorCode::NoSuchUpload)?).await
             }
             (Some(MultipartRequest::Complete { .. }), FileOperation::CompleteMultipart) => {
-                self.complete(
-                    session.ok_or(FileS3ErrorCode::NoSuchUpload)?,
-                    request,
-                    admission,
-                    now_ms,
-                )
-                .await
+                self.complete(session.ok_or(FileS3ErrorCode::NoSuchUpload)?, request, now_ms)
+                    .await
             }
             _ => Err(FileS3ErrorCode::InvalidRequest),
         }
@@ -129,12 +124,8 @@ impl FileHttp {
                 .ok_or(FileS3ErrorCode::InternalError)?,
             limits,
             phase: MultipartPhase::Open,
-            part_count: 0,
-            staged_bytes: 0,
             completion: None,
             published: None,
-            pending: None,
-            credit: None,
         };
         admission.check_create(&session).map_err(admission_error)?;
         let durable = self
@@ -164,7 +155,7 @@ impl FileHttp {
             signed_digest(request.headers().get("x-amz-content-sha256"))?
         };
         let (parts, body) = request.into_parts();
-        let mut body = UploadBody::for_request(body, &parts, streaming, admission.request_byte_limit())
+        let body = UploadBody::for_request(body, &parts, streaming, admission.request_byte_limit())
             .map_err(encoding_error)?
             .with_metrics(super::super::metrics::record_request_bytes);
         let length = body.decoded_length();
@@ -172,78 +163,30 @@ impl FileHttp {
             table: session.owner.table,
             file: FileId::random(),
         };
-        if self.blocks.supports_stream_io() {
-            let published = super::stream::upload(
-                self.blocks.as_ref(),
-                &self.uploads,
-                admission,
-                body,
-                owner,
-                session.location.clone(),
-                length,
-                digest,
-                native_receiver,
-                self.small_threshold_exclusive,
-                &self.large_write,
-                &self.upload_metrics,
-                super::stream::Publication::Part {
-                    repository: &self.multipart,
-                    session: &session,
-                    number: part_number,
-                    now_ms,
-                },
-            )
-            .await?;
-            let super::stream::UploadedObject::Part(part) = published else {
-                return Err(FileS3ErrorCode::InternalError);
-            };
-            return MultipartResponses::upload_part(&part)
-                .map(|response| response.map(IcebergBody::new))
-                .map_err(|_| FileS3ErrorCode::InternalError);
-        }
-        let tree = admission
-            .receive(
-                &self.uploads,
-                &mut body,
-                self.blocks.clone(),
-                owner,
-                length,
-                digest,
-            )
-            .await
-            .map_err(|error| {
-                body.failure()
-                    .map_or_else(|| admission_error(error), encoding_error)
-            })?;
-        let mut part = MultipartPart {
-            upload: session.upload,
-            number: part_number,
-            revision: 1,
-            modified_ms: now_ms,
+        let published = super::stream::upload(
+            self.blocks.as_ref(),
+            &self.uploads,
+            admission,
+            body,
             owner,
-            tree: Some(tree),
-            stream: None,
+            session.location.clone(),
+            length,
+            digest,
+            native_receiver,
+            self.small_threshold_exclusive,
+            &self.large_write,
+            &self.upload_metrics,
+            super::stream::Publication::Part {
+                repository: &self.multipart,
+                session: &session,
+                number: part_number,
+                now_ms,
+            },
+        )
+        .await?;
+        let super::stream::UploadedObject::Part(part) = published else {
+            return Err(FileS3ErrorCode::InternalError);
         };
-        let before = self
-            .multipart
-            .part_for_upload(&session, part_number)
-            .await
-            .map_err(catalog_error)?;
-        part.revision = before.map_or(1, |part| part.revision.checked_add(1).unwrap_or(0));
-        let pending = self
-            .multipart
-            .reserve_part_state(&session, &part, now_ms)
-            .await
-            .map_err(catalog_error)?
-            .ok_or(FileS3ErrorCode::SlowDown)?;
-        if !self
-            .multipart
-            .settle_part(&pending)
-            .await
-            .map_err(catalog_error)?
-        {
-            return Err(FileS3ErrorCode::SlowDown);
-        }
         MultipartResponses::upload_part(&part)
             .map(|response| response.map(IcebergBody::new))
             .map_err(|_| FileS3ErrorCode::InternalError)
@@ -260,7 +203,6 @@ impl FileHttp {
         self: &Arc<Self>,
         mut session: MultipartSession,
         request: Request<Incoming>,
-        admission: &FileTransferAdmission,
         now_ms: u64,
     ) -> Result<Response<IcebergBody>, FileS3ErrorCode> {
         let host = request
@@ -297,15 +239,12 @@ impl FileHttp {
                 MultipartMutation::Conflict(_) => return Err(FileS3ErrorCode::SlowDown),
             }
         }
-        let max_copy_bytes = admission.copy_byte_limit();
         let service = Arc::clone(self);
         let resource = session.location.object_key();
         let body = crate::iceberg::FileCompleteBody::new(
             async move {
                 let started = Instant::now();
-                let result = service
-                    .drive_complete(session, &selection, max_copy_bytes, now_ms, &url)
-                    .await;
+                let result = service.drive_complete(session, &selection, now_ms, &url).await;
                 service.upload_metrics.multipart_complete(started.elapsed());
                 result.map(Response::into_body)
             },
@@ -326,7 +265,6 @@ impl FileHttp {
         &self,
         mut session: MultipartSession,
         selection: &MultipartSelection,
-        max_copy_bytes: u64,
         now_ms: u64,
         url: &str,
     ) -> Result<Response<Vec<u8>>, FileS3ErrorCode> {
@@ -338,41 +276,9 @@ impl FileHttp {
         loop {
             match session.phase {
                 MultipartPhase::Completing => {
-                    let completion = session
-                        .completion
-                        .as_ref()
-                        .ok_or(FileS3ErrorCode::InternalError)?;
-                    if completion.progress.next_part == 0 {
-                        if let Some(update) = self
-                            .multipart
-                            .prepare_stream_publication(&session, selection, now_ms)
-                            .await
-                            .map_err(catalog_error)?
-                        {
-                            session = completion_state(update)?;
-                            continue;
-                        }
-                    }
-                    let _permit = self.uploads.acquire().map_err(|_| FileS3ErrorCode::SlowDown)?;
-                    let tree = self
-                        .multipart
-                        .assemble(
-                            &session,
-                            selection,
-                            self.blocks.clone(),
-                            max_copy_bytes,
-                            crowdb_access_iceberg::file::NATIVE_FILE_BLOCK_BYTES,
-                        )
-                        .await
-                        .map_err(work_error)?;
-                    let sealed = FileSealer::new(self.blocks.clone(), max_copy_bytes)
-                        .map_err(seal_error)?
-                        .seal_uploaded(session.owner, session.location.clone(), tree.clone())
-                        .await
-                        .map_err(seal_error)?;
                     session = completion_state(
                         self.multipart
-                            .prepare_publication(&session, &tree, &sealed, now_ms)
+                            .prepare_stream_publication(&session, selection, now_ms)
                             .await
                             .map_err(catalog_error)?,
                     )?;
@@ -420,15 +326,6 @@ async fn read_complete_body(mut body: Incoming) -> Result<Vec<u8>, FileS3ErrorCo
         bytes.extend_from_slice(&data);
     }
     Ok(bytes)
-}
-
-fn work_error(error: MultipartWorkError) -> FileS3ErrorCode {
-    match error {
-        MultipartWorkError::LegacyProgress => FileS3ErrorCode::RestartMultipart,
-        MultipartWorkError::Catalog(error) => catalog_error(error),
-        MultipartWorkError::CopyLimit => FileS3ErrorCode::EntityTooLarge,
-        MultipartWorkError::File(_) | MultipartWorkError::Invalid(_) => FileS3ErrorCode::InternalError,
-    }
 }
 
 #[allow(clippy::needless_pass_by_value)]

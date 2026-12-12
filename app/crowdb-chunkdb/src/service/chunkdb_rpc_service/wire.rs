@@ -49,6 +49,14 @@ fn map_error_with_policy(
         LifecycleError::ChunkNotFound => (FBChunkdbRetCode::NotFound, e.to_string(), 0, 0),
         LifecycleError::ChunkAlreadyExists => (FBChunkdbRetCode::AlreadyExists, e.to_string(), 0, 0),
         LifecycleError::StateConflict => (FBChunkdbRetCode::Aborted, e.to_string(), 0, 0),
+        LifecycleError::Allocation(
+            crate::allocator::AllocError::NoSpace(_)
+            | crate::allocator::AllocError::Placement(crate::selector::PlacementError::InsufficientCapacity),
+        ) => (FBChunkdbRetCode::NoSpace, e.to_string(), 0, 0),
+        LifecycleError::InvalidRequest(_)
+        | LifecycleError::Allocation(crate::allocator::AllocError::StripSequenceExhausted) => {
+            (FBChunkdbRetCode::InvalidArgument, e.to_string(), 0, 0)
+        }
         LifecycleError::Allocation(_) | LifecycleError::Commit(_) | LifecycleError::Cleanup(_) => {
             (FBChunkdbRetCode::Internal, e.to_string(), 0, 0)
         }
@@ -66,7 +74,6 @@ fn map_error_with_policy(
             (FBChunkdbRetCode::Unavailable, e.to_string(), 0, 0)
         }
         LifecycleError::Storage(_) => (FBChunkdbRetCode::Internal, e.to_string(), 0, 0),
-        LifecycleError::InvalidRequest(_) => (FBChunkdbRetCode::InvalidArgument, e.to_string(), 0, 0),
         LifecycleError::LockBusy
         | LifecycleError::LockTimeout
         | LifecycleError::ReservationLimit
@@ -363,6 +370,11 @@ pub(super) fn parse_fb_chunk_strip(fb: &FBChunkStrip<'_>) -> Option<ChunkStrip> 
             usage_fresh: assessment.usage_fresh(),
         }),
         placement_repair_required: fb.placement_repair_required(),
+        logical_unit_count: fb.logical_unit_count(),
+        stored_bitmap: fb
+            .stored_bitmap()
+            .map(|v| v.iter().collect::<Vec<u8>>())
+            .unwrap_or_default(),
     })
 }
 
@@ -800,7 +812,7 @@ pub(super) fn build_chunk_offset<'a>(
             chunk_type,
             writer_epoch: chunk.writer_epoch,
             acknowledged_cursor: chunk.acknowledged_cursor,
-            closed_strip_sequence: chunk.closed_strip_sequence.unwrap_or(u32::MAX),
+            closed_strip_sequence: chunk.closed_strip_sequence.unwrap_or(u16::MAX),
             writer_lease_deadline_ms: chunk.writer_lease_deadline_ms,
             next_strip_sequence: chunk.next_strip_sequence,
             cleanup_intents,
@@ -898,6 +910,11 @@ pub(super) fn build_chunk_strip_offset<'a>(
     } else {
         Some(fbb.create_vector(&strip.usage_bitmap))
     };
+    let stored_bitmap_off = if strip.stored_bitmap.is_empty() {
+        None
+    } else {
+        Some(fbb.create_vector(&strip.stored_bitmap))
+    };
     let unavailable_values: Vec<_> = strip
         .unavailable_segments
         .iter()
@@ -954,6 +971,8 @@ pub(super) fn build_chunk_strip_offset<'a>(
             },
             placement_assessment,
             placement_repair_required: strip.placement_repair_required,
+            logical_unit_count: strip.logical_unit_count,
+            stored_bitmap: stored_bitmap_off,
         },
     )
 }

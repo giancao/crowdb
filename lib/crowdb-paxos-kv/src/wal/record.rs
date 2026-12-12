@@ -366,6 +366,7 @@ impl WALRecord {
             codec: FrameCodec::None,
             stored_bytes: u16::try_from(stored).expect("frame payload fits one frame"),
             clear_bytes: u16::try_from(clear_bytes).expect("clear part fits one frame"),
+            padding_length: 0,
             raw_bytes: u16::try_from(stored - clear_bytes).expect("frame payload fits one frame"),
         };
         if payload_len <= MAX_SINGLE_FRAME_PAYLOAD {

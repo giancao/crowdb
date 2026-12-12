@@ -1,3 +1,4 @@
+use crowdb_access_iceberg::record::StorageRecord;
 #[path = "common/store.rs"]
 mod common;
 #[path = "common/namespace.rs"]
@@ -14,7 +15,6 @@ use std::sync::{atomic::Ordering, Arc};
 
 use crowdb_access_iceberg::catalog::{CatalogError, RootState};
 use crowdb_access_iceberg::error::ValidationError;
-use crowdb_access_iceberg::key::OperationId;
 use crowdb_access_iceberg::namespace::{
     NamespaceAuthority, NamespaceLifecycle, NamespaceProperties, NamespacePropertyRequest,
     NamespaceRepository, PropertyChanges,
@@ -63,7 +63,6 @@ async fn property_publication_is_atomic_and_does_not_change_identity_or_admissio
     assert_eq!(selected.admission_fence, original.admission_fence);
     assert_eq!(selected.property_revision, original.property_revision + 1);
     assert_eq!(selected.mutation_revision, original.mutation_revision + 1);
-    assert_eq!(selected.pending_operation, None);
     assert_eq!(
         selected.properties.entries(),
         &BTreeMap::from([
@@ -127,7 +126,6 @@ async fn independent_requests_apply_changes_to_current_properties_without_a_ledg
         "\u{6570}\u{636e}\u{5e93}"
     );
     assert_eq!(selected.property_revision, authority.property_revision + 3);
-    assert!(selected.pending_operation.is_none());
 }
 
 #[tokio::test]
@@ -199,7 +197,6 @@ async fn concurrent_property_writers_rebase_only_after_a_definitive_cas_loss() {
     );
     assert_eq!(selected.properties.entries().get("second").unwrap(), "retained");
     assert_eq!(selected.properties.entries().get("keep").unwrap(), "value");
-    assert_eq!(selected.pending_operation, None);
 }
 
 #[tokio::test]
@@ -210,9 +207,17 @@ async fn absent_dropping_and_retired_namespaces_do_not_accept_property_writes() 
     let request = request(&fixture, &authority);
     assert!(repository.update_properties(&request).await.unwrap().is_none());
     authority.lifecycle = NamespaceLifecycle::Dropping;
-    authority.pending_operation = Some(OperationId::random());
     fixture.publish(&authority).await;
-    assert!(repository.update_properties(&request).await.is_err());
+    assert!(repository.update_properties(&request).await.unwrap().is_none());
+    let key = crowdb_access_iceberg::namespace::authority_key(authority.catalog, authority.namespace);
+    let stored = fixture.store.values.load()[&key.encode().unwrap()].bytes.clone();
+    assert_eq!(
+        StorageRecord::decode(&key, &stored).unwrap(),
+        StorageRecord::RetiredNamespace {
+            catalog: authority.catalog,
+            namespace: authority.namespace
+        }
+    );
     fixture.root(fixture.context, RootState::Fencing).await;
     assert!(matches!(
         repository.update_properties(&request).await,
@@ -244,74 +249,6 @@ async fn normal_property_write_is_one_resource_cas_and_no_new_records() {
     repository.update_properties(&request).await.unwrap().unwrap();
     assert_eq!(fixture.store.reads.load(Ordering::Relaxed) - reads, 8);
     assert_eq!(fixture.store.cas_attempts.load(Ordering::Relaxed) - attempts, 1);
-}
-
-#[tokio::test]
-async fn legacy_property_journal_can_finish_before_a_new_stateless_update() {
-    use crowdb_access_iceberg::{
-        namespace::{
-            NamespaceAction, NamespaceJournal, NamespaceOperation, NamespacePhase, NamespaceRecovery,
-        },
-        operation::{PayloadStore, RequestIdentity},
-    };
-    let (fixture, original) = setup().await;
-    let request = request(&fixture, &original);
-    let operation = OperationId::random();
-    let input = PayloadStore::new(fixture.store.clone())
-        .put(
-            fixture.context.catalog,
-            operation,
-            &serde_json::to_vec(&request.changes).unwrap(),
-        )
-        .await
-        .unwrap();
-    NamespaceJournal::new(fixture.store.clone())
-        .begin(NamespaceOperation {
-            context: fixture.context,
-            identity: RequestIdentity {
-                operation,
-                issued_ms: 100,
-            },
-            principal: "legacy-writer".into(),
-            action: NamespaceAction::Update,
-            identifier: original.identifier.clone(),
-            namespace: original.namespace,
-            parent: original.parent,
-            phase: NamespacePhase::Prepared,
-            revision: 1,
-            input,
-            mutation: None,
-            scan_after: Vec::new(),
-            scan_generation: 0,
-            outcome: None,
-        })
-        .await
-        .unwrap();
-    let recovery = NamespaceRecovery::new(fixture.store.clone());
-    for _ in 0..4 {
-        let page = recovery.recover_page(fixture.context, None).await.unwrap();
-        assert!(page.failures.is_empty(), "{:?}", page.failures);
-        if NamespaceJournal::new(fixture.store.clone())
-            .load(fixture.context, operation)
-            .await
-            .unwrap()
-            .unwrap()
-            .phase
-            == NamespacePhase::Complete
-        {
-            break;
-        }
-    }
-    let records = fixture.store.values.load().len();
-    let writes = fixture.store.writes.load(Ordering::Relaxed);
-    let result = NamespaceRepository::new(fixture.store.clone())
-        .update_properties(&request)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(result.removed.is_empty());
-    assert_eq!(fixture.store.values.load().len(), records);
-    assert_eq!(fixture.store.writes.load(Ordering::Relaxed), writes);
 }
 
 #[tokio::test]
@@ -366,7 +303,6 @@ async fn observed_deletion_stops_property_writes_without_helping_or_reloading() 
     let (fixture, original) = setup().await;
     let mut dropping = original.clone();
     dropping.lifecycle = NamespaceLifecycle::Dropping;
-    dropping.pending_operation = Some(OperationId::random());
     dropping.mutation_revision += 1;
     let key = crowdb_access_iceberg::namespace::authority_key(original.catalog, original.namespace)
         .encode()
@@ -380,26 +316,4 @@ async fn observed_deletion_stops_property_writes_without_helping_or_reloading() 
     ));
     assert_eq!(store.reads.load(Ordering::Relaxed), 3);
     assert_eq!(store.attempts.load(Ordering::Relaxed), 1);
-}
-
-#[tokio::test]
-async fn foreign_property_marker_is_rejected_without_helping_its_owner() {
-    let (fixture, _) = setup().await;
-    let repository = NamespaceRepository::new(fixture.store.clone());
-    let mut foreign = fixture.authority(None, &["foreign"]);
-    foreign.pending_operation = Some(OperationId::random());
-    fixture.publish(&foreign).await;
-    let writes = fixture.store.writes.load(Ordering::SeqCst);
-    assert!(matches!(
-        repository.update_properties(&request(&fixture, &foreign)).await,
-        Err(CatalogError::Invalid(_))
-    ));
-    assert_eq!(fixture.store.writes.load(Ordering::SeqCst), writes);
-    assert_eq!(
-        repository
-            .load(fixture.context, &foreign.identifier)
-            .await
-            .unwrap(),
-        Some(foreign)
-    );
 }

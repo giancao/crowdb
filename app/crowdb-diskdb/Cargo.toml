@@ -55,6 +55,7 @@ rand = "0.9.5"
 futures = "0.3"
 
 [dev-dependencies]
+crowdb-paxos-kv-client = { path = "../../lib/crowdb-paxos-kv-client", features = ["test-util"] }
 crowdb-paxos-kv = { path = "../../lib/crowdb-paxos-kv" }
 crowdb-rpc-ffi = { path = "../../lib/crowdb-rpc/ffi", features = ["test-util"] }
 crowdb-test-harness = { path = "../../lib/crowdb-test-harness" }
@@ -148,6 +149,10 @@ path = "tests/free_batch_test.rs"
 [[test]]
 name = "relocation_journal_test"
 path = "tests/relocation_journal_test.rs"
+
+[[test]]
+name = "rebalance_planner_test"
+path = "tests/rebalance_planner_test.rs"
 
 [[test]]
 name = "ownership_fence_test"

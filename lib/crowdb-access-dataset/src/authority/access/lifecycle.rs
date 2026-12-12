@@ -28,7 +28,6 @@ pub enum SnapshotReclaimError {
 pub enum SnapshotReclaimPhase {
     GracePeriod,
     UploadOwners,
-    SplitDrafts,
     IndexFences,
     Metadata,
     Complete,
@@ -48,7 +47,6 @@ pub struct SnapshotReclaimCursor {
     pub(super) snapshot: SnapshotId,
     uploads: SnapshotUploadCleanup,
     metadata: super::MetadataCleanupProgress,
-    splits: crate::split::SnapshotSplitCleanup,
     indexes: crate::inspection::CandidateRetirementCursor,
 }
 impl SnapshotReclaimCursor {
@@ -59,7 +57,6 @@ impl SnapshotReclaimCursor {
             snapshot,
             uploads: SnapshotUploadCleanup::default(),
             metadata: super::MetadataCleanupProgress::new(snapshot),
-            splits: crate::split::SnapshotSplitCleanup::new(snapshot),
             indexes: crate::inspection::CandidateRetirementCursor::default(),
         }
     }
@@ -129,14 +126,6 @@ impl DatasetAuthority {
         }
         if !self
             .reclaim_snapshot_uploads_step(identity, snapshot, uploads, &mut cursor.uploads)
-            .await?
-            .complete
-        {
-            return Ok(status);
-        }
-        status.phase = SnapshotReclaimPhase::SplitDrafts;
-        if !self
-            .cleanup_snapshot_split_drafts_step(identity, snapshot, &mut cursor.splits, cancel)
             .await?
             .complete
         {

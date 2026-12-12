@@ -35,9 +35,10 @@ TEST(ControlStreamTest, ClassesReassembleExactBytesAndRetainAdmissionThroughFina
     for (const uint32_t capacity : {RDMA_METADATA_CAPACITY, RDMA_AGGREGATE_CAPACITY, RDMA_DATAPATH_CAPACITY}) {
         ControlStreamBudget   budget(4 << 20);
         ControlStreamReceiver receiver(budget, capacity, 7, 4 << 20, 10ms);
-        std::vector<uint8_t>  original(2 * capacity + 13);
-        for (size_t index = 0; index < original.size(); ++index)
+        std::vector<uint8_t>  original((2 * capacity) + 13);
+        for (size_t index = 0; index < original.size(); ++index) {
             original[index] = static_cast<uint8_t>(index * 131U);
+        }
         std::unique_ptr<Frame> completed;
         for (size_t offset = 0; offset < original.size(); offset += capacity) {
             const auto part = std::span(original).subspan(offset, std::min<size_t>(capacity, original.size() - offset));
@@ -247,18 +248,22 @@ TEST(ControlStreamTest, ConcurrentByteReservationsNeverExceedTheHardBound)
     ControlStreamBudget        budget(4096);
     std::array<std::thread, 8> workers;
     std::atomic<bool>          valid{true};
-    for (auto &worker : workers)
+    for (auto &worker : workers) {
         worker = std::thread([&] {
             for (uint64_t index = 0; index < 2000; ++index) {
-                auto lease = budget.try_reserve(1 + index % 128);
-                if (budget.used() > budget.limit())
+                auto lease = budget.try_reserve(1 + (index % 128));
+                if (budget.used() > budget.limit()) {
                     valid.store(false);
-                if (lease == nullptr)
+                }
+                if (lease == nullptr) {
                     std::this_thread::yield();
+                }
             }
         });
-    for (auto &worker : workers)
+    }
+    for (auto &worker : workers) {
         worker.join();
+    }
     EXPECT_TRUE(valid.load());
     EXPECT_EQ(budget.used(), 0U);
     EXPECT_LE(budget.high_water(), budget.limit());

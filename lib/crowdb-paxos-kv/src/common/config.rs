@@ -38,7 +38,7 @@ pub struct PaxosConfig {
     /// `ProposeResult::Busy` (test-only). When `false` (default), the
     /// caller blocks on `acquire().await` until a permit is freed.
     pub reject_on_inflight_window_full: bool,
-    /// static: R45 max ops per coalesced batch. `0` disables coalescing
+    /// static: max ops per coalesced batch. `0` disables coalescing
     /// (one proposal per key). Default 32.
     pub coalesce_max_keys: usize,
     /// static: R45b drain threshold — skip draining the pending batch in
@@ -84,7 +84,7 @@ pub struct ServerConfig {
     /// proto framing under the default 4 MiB limit
     /// `max_decoding_message_size`; tune down for low-latency
     /// interactive scans or up for bulk-export workloads (stay below
-    /// the RPC frame ceiling). Post-R32 (custom Rust RPC) the ceiling
+    /// the RPC frame ceiling). With the custom Rust RPC the ceiling
     /// may change — only this default's constraint value needs
     /// revisiting, not the knob itself.
     pub scan_byte_budget: usize,
@@ -133,6 +133,16 @@ pub struct ServerConfig {
     /// monitor descriptors. 0 runs no domain monitor. Drivers tick at the
     /// interval of their own descriptor.
     pub binding_monitor_interval_secs: u64,
+    /// Time between Group 0 scans for submitted membership operations.
+    pub membership_scan_interval_ms: u64,
+    /// Minimum time between scans for replicas left behind by removals.
+    pub membership_cleanup_interval_ms: u64,
+    /// Interval for checking leadership and current operation progress.
+    pub membership_watch_interval_ms: u64,
+    /// Minimum time between same-step progress reports and cancellation checks.
+    pub membership_report_interval_ms: u64,
+    /// Time to elect a replacement leader after stepping down during removal.
+    pub membership_step_down_election_ms: u64,
 }
 
 impl ServerConfig {
@@ -153,6 +163,11 @@ impl ServerConfig {
         keepalive_retry_interval_secs: 1,
         keepalive_ttl_secs: 20,
         binding_monitor_interval_secs: 1,
+        membership_scan_interval_ms: 250,
+        membership_cleanup_interval_ms: 30_000,
+        membership_watch_interval_ms: 200,
+        membership_report_interval_ms: 2_000,
+        membership_step_down_election_ms: 15_000,
     };
 }
 
@@ -205,7 +220,7 @@ pub struct WalConfig {
     /// static: skip the durable `fdatasync` on every write batch.
     /// Records are still written to the segment file, but the flush is
     /// not durable. Unsafe for production — only for benchmark
-    /// path-overhead isolation (R10). Default `false`.
+    /// path-overhead isolation. Default `false`.
     pub wal_skip_fsync: bool,
 }
 
@@ -316,7 +331,7 @@ pub struct PxElectionConfig {
     /// peer cannot stall proposal, election, or recovery indefinitely.
     #[serde(alias = "learner_stream_rpc_timeout_ms")]
     pub peer_rpc_timeout_ms: u64,
-    /// Cadence for block-level merge GC (R129): wall-clock interval
+    /// Cadence for block-level merge GC: wall-clock interval
     /// between `compact_sparse_blocks` passes in the maintenance loop.
     /// `0` disables the cadence (snapshot folding still runs). The
     /// per-pass byte budget and sparse-block threshold are wired into
@@ -437,6 +452,9 @@ pub struct LocalIntervalConfig {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct NodeConfig {
+    /// Accepted cluster identity used on every consensus RPC. Standalone test clusters may omit it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cluster_id: Option<String>,
     /// Stable node identity published with the service-registry record.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node_id: Option<u64>,
@@ -482,6 +500,7 @@ pub struct NodeConfig {
 impl Default for NodeConfig {
     fn default() -> Self {
         Self {
+            cluster_id: None,
             node_id: None,
             instance_id: None,
             root: PathBuf::new(),
@@ -504,6 +523,13 @@ impl Default for NodeConfig {
 
 impl NodeConfig {
     fn validate(&self) -> Result<(), String> {
+        if self
+            .cluster_id
+            .as_ref()
+            .is_some_and(|id| id.is_empty() || id.len() > 256 || id.trim() != id || id.contains('\0'))
+        {
+            return Err("node.cluster_id must be a nonempty cluster identity of at most 256 bytes".into());
+        }
         if !["block", "mem-block"].contains(&self.kv_backend.as_str()) {
             return Err(format!(
                 "node.kv_backend {:?} is not block or mem-block",
@@ -590,7 +616,7 @@ pub struct PaxosKvConfig {
     /// static: force classic paxos path (no pipelining).
     #[serde(default)]
     pub force_classic: bool,
-    /// static: async engine apply (R35).
+    /// static: async engine apply.
     #[serde(default = "default_true")]
     pub async_engine_apply: bool,
     /// static: WAL root directory. `#[serde(skip)]`, `node.root`/waldata.
@@ -641,11 +667,25 @@ impl BaseConfig for PaxosKvConfig {
         if self.server.rpc_workers == 0 {
             return Err("server.rpc_workers must be > 0".to_string());
         }
+        if self.server.membership_scan_interval_ms == 0 || self.server.membership_cleanup_interval_ms == 0 {
+            return Err("server membership scan and cleanup intervals must be > 0".to_owned());
+        }
         if self.server.shutdown_timeout_ms == 0 {
             return Err("server.shutdown_timeout_ms must be > 0".to_string());
         }
         if self.server.scan_byte_budget == 0 {
             return Err("server.scan_byte_budget must be > 0".to_string());
+        }
+        if self.server.membership_watch_interval_ms == 0 || self.server.membership_report_interval_ms == 0 {
+            return Err("server membership watch and report intervals must be positive".into());
+        }
+        if self.server.membership_step_down_election_ms
+            <= self
+                .election
+                .lease_duration_ms
+                .saturating_add(self.election.election_max_ms)
+        {
+            return Err("server.membership_step_down_election_ms must exceed the leader lease plus the maximum election timeout".into());
         }
         if self.server.peer_pool_size == 0 {
             return Err("server.peer_pool_size must be > 0".to_string());
@@ -712,7 +752,7 @@ impl Default for PaxosKvConfig {
             metrics: crowdb_common::config::MetricsConfig::default(),
             node: NodeConfig::default(),
             force_classic: false,
-            // R35: async engine apply on by default — the Linearizable
+            // Async engine apply on by default — the Linearizable
             // read path's apply fence (`PxLearner::await_applied`) preserves
             // read-your-writes, so moving `learn_chosen` off the write
             // critical path is safe. Test profiles (`for_tests`) and the
@@ -766,8 +806,8 @@ impl PaxosKvConfig {
     pub fn for_tests() -> Self {
         Self {
             election: PxElectionConfig::for_tests(),
-            // Keep tests synchronous/deterministic — R17's spawned apply
-            // introduces timing nondeterminism. Tests that exercise R17 opt
+            // Keep tests synchronous/deterministic — the spawned apply
+            // introduces timing nondeterminism. Tests that exercise it opt
             // in via `set_async_engine_apply(true)`.
             async_engine_apply: false,
             ..Self::default()

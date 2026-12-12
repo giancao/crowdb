@@ -36,7 +36,7 @@ struct ChunkStateView {
     synchronized_cursor: AtomicU64,
     writer_started: AtomicBool,
     fresh_grouped_allocation: AtomicBool,
-    initialized_capacity: AtomicU64,
+    validated_capacity: AtomicU64,
     sealed: AtomicBool,
 }
 
@@ -156,7 +156,7 @@ impl ProductionStreamChunkStore {
             synchronized_cursor: AtomicU64::new(chunk.acknowledged_cursor),
             writer_started: AtomicBool::new(false),
             fresh_grouped_allocation: AtomicBool::new(false),
-            initialized_capacity: AtomicU64::new(0),
+            validated_capacity: AtomicU64::new(0),
             sealed: AtomicBool::new(chunk.state == ChunkState::Sealed as i32),
             chunk: ArcSwap::from_pointee(chunk),
         });

@@ -29,8 +29,9 @@ bool RdmaConfig::apply_environment()
 {
     auto read = []<typename T>(const char *name, T &destination) {
         const char *value = std::getenv(name);
-        if (value == nullptr)
+        if (value == nullptr) {
             return true;
+        }
         const std::string_view input(value);
         uint64_t               parsed = 0;
         const auto             result = std::from_chars(input.data(), input.data() + input.size(), parsed);
@@ -43,8 +44,9 @@ bool RdmaConfig::apply_environment()
         return true;
     };
     auto layout = static_cast<uint32_t>(wire_layout);
-    if (!read("CROWDB_RDMA_WIRE_LAYOUT", layout) || layout > static_cast<uint32_t>(RdmaWireLayout::ControlData))
+    if (!read("CROWDB_RDMA_WIRE_LAYOUT", layout) || layout > static_cast<uint32_t>(RdmaWireLayout::ControlData)) {
         return false;
+    }
     wire_layout = static_cast<RdmaWireLayout>(layout);
     return (port != 1 || read("CROWDB_RDMA_PORT", port)) && read("CROWDB_RDMA_SQ_DEPTH", sq_depth) &&
            read("CROWDB_RDMA_SEND_BATCH_SIZE", send_batch_size) &&
@@ -98,18 +100,22 @@ uint64_t RdmaConfig::registration_budget() const
     const uint64_t maximum               = std::numeric_limits<uint64_t>::max();
     const auto     connection_send_bytes = connection_send_arena_bytes();
     if (entries == 0 || cq_depth < entries || send_arena_bytes > maximum / 2 ||
-        receive_arena_bytes > maximum - connection_send_bytes)
+        receive_arena_bytes > maximum - connection_send_bytes) {
         return 0;
+    }
     const uint64_t compatibility = 2 * send_arena_bytes;
     const uint64_t per_qp        = connection_send_bytes + receive_arena_bytes;
-    if (per_qp == 0 || per_qp > maximum - compatibility)
+    if (per_qp == 0 || per_qp > maximum - compatibility) {
         return 0;
-    if (registered_memory_budget_bytes != 0)
+    }
+    if (registered_memory_budget_bytes != 0) {
         return registered_memory_budget_bytes >= compatibility + per_qp ? registered_memory_budget_bytes : 0;
+    }
     const uint64_t connections = (cq_depth / entries) * cq_count;
-    if (connections == 0 || connections > (maximum - compatibility) / per_qp)
+    if (connections == 0 || connections > (maximum - compatibility) / per_qp) {
         return 0;
-    return compatibility + connections * per_qp;
+    }
+    return compatibility + (connections * per_qp);
 }
 
 } // namespace crowdb::rpc

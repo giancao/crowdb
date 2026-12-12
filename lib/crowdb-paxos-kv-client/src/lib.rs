@@ -29,6 +29,8 @@ mod metrics;
 pub mod mgmt;
 mod operation;
 mod service;
+#[cfg(feature = "test-util")]
+pub mod test_storage;
 mod transport;
 
 // FFI module — only compiled with the `ffi` feature. Produces C ABI
@@ -37,9 +39,8 @@ mod transport;
 pub mod ffi;
 
 pub use binding::{
-    compute_sub_range_assignment, BindingMonitor, BindingStrategy, ChunkHashSlotMapClient,
-    ChunkServiceHandoffSnapshot, ChunkServiceSnapshot, ChunkdbRangeBinding, ChunkdbRangeStrategy,
-    MonitorTickResult, RangeBindingClient, RangeRouteError, DEFAULT_SUB_RANGE_COUNT,
+    BindingMonitor, BindingStrategy, ChunkHashSlotMapClient, ChunkServiceHandoffSnapshot,
+    ChunkServiceSnapshot, ChunkdbRangeBinding, MonitorTickResult, RangeBindingClient, RangeRouteError,
 };
 pub use client::{
     new_client_id, BatchOp, GetOutcome, JournalOp, JournalScanOutcome, PaxosKvClient, ScanDirection,

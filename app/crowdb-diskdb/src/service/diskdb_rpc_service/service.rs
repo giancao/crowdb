@@ -7,7 +7,7 @@
 // by the C++ transport). Confined to `submit_response` calls.
 #![allow(unsafe_code)]
 
-//! crowdb-rpc handler set for `DiskdbService` (R115 migration).
+//! crowdb-rpc handler set for `DiskdbService` (migration).
 //!
 //! Each handler dispatches by `msg_type` to the existing diskdb logic
 //! (allocator, scanner, zone management) — the same logic bodies as the

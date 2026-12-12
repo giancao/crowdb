@@ -33,10 +33,10 @@ impl TestAllocator {
         }
     }
 
-    fn strip(&self, id: ChunkId, sequence: u32) -> ChunkStrip {
+    fn strip(&self, id: ChunkId, sequence: u16) -> ChunkStrip {
         let unit_offset = self.next_segment.fetch_add(256, Ordering::Relaxed);
         ChunkStrip {
-            chunk_offset: sequence * 1024,
+            chunk_offset: u32::from(sequence) * 1024,
             strip_sequence: sequence,
             unit_kb: 4,
             capacity: 1024,
@@ -63,15 +63,14 @@ impl ChunkAllocator for TestAllocator {
         assert_eq!(req.strip_type, StripType::Mirror as i32);
         assert_eq!(req.copy_count, 2);
         let id = req.chunk_id.unwrap();
-        let strips: Vec<_> = (0..req.strip_count.max(1))
-            .map(|sequence| self.strip(id, sequence))
-            .collect();
+        let count = u16::try_from(req.strip_count.max(1)).unwrap();
+        let strips: Vec<_> = (0..count).map(|sequence| self.strip(id, sequence)).collect();
         let chunk = Chunk {
             id: Some(id),
             modify_ts: 1,
             state: ChunkState::Active as i32,
             capacity: strips.iter().map(|strip| strip.capacity).sum(),
-            next_strip_sequence: u32::try_from(strips.len()).unwrap(),
+            next_strip_sequence: u16::try_from(strips.len()).unwrap(),
             strips,
             chunk_type: req.chunk_type,
             writer_epoch: req.writer_epoch,
@@ -90,11 +89,10 @@ impl ChunkAllocator for TestAllocator {
             let chunk = chunks.get_mut(&(id.high, id.low)).unwrap();
             assert_eq!(chunk.modify_ts, req.modify_ts);
             let first = chunk.next_strip_sequence;
-            let strips: Vec<_> = (0..req.strip_count.max(1))
-                .map(|offset| self.strip(id, first + offset))
-                .collect();
+            let count = u16::try_from(req.strip_count.max(1)).unwrap();
+            let strips: Vec<_> = (0..count).map(|offset| self.strip(id, first + offset)).collect();
             chunk.capacity += strips.iter().map(|strip| strip.capacity).sum::<u32>();
-            chunk.next_strip_sequence += u32::try_from(strips.len()).unwrap();
+            chunk.next_strip_sequence += u16::try_from(strips.len()).unwrap();
             chunk.modify_ts += 1;
             chunk.strips.extend(strips.iter().cloned());
             Ok(AppendChunkResponse {

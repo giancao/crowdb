@@ -104,6 +104,26 @@ async fn direct_block_replay_recovers_sealed_and_unsealed_records() {
 }
 
 #[tokio::test]
+async fn full_unit_direct_writes_accept_aligned_and_unaligned_sources() {
+    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("wal-full-unit");
+    let backend = IoBackend::BlockDevice(BlockDevice::ssd());
+    let path = root.path().join("segment");
+    let mut file = backend.open(&path, OpenOptions::create_rw()).await.unwrap();
+    let bytes: Vec<u8> = (0_u8..251).cycle().take(8192).collect();
+    let start = bytes.as_ptr().align_offset(4096);
+    for (unit, src) in [start, start + 1].into_iter().enumerate() {
+        file.write_at(&bytes[src..src + 4096], (unit * 4096) as u64)
+            .await
+            .unwrap();
+    }
+    file.fdatasync().await.unwrap();
+    drop(file);
+    let stored = std::fs::read(path).unwrap();
+    assert_eq!(&stored[..4096], &bytes[start..start + 4096]);
+    assert_eq!(&stored[4096..], &bytes[start + 1..start + 4097]);
+}
+
+#[tokio::test]
 async fn direct_block_reads_unaligned_ranges_and_eof() {
     let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("block-wal-read");
     let backend = IoBackend::block_device();

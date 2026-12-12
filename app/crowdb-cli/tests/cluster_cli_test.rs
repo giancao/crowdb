@@ -63,11 +63,23 @@ fn benchmark_replaces_its_previous_log_directory() {
 #[test]
 fn retired_storage_process_commands_are_absent_and_measurements_remain() {
     let cli = crowdb_cli_bin();
-    for arguments in [vec!["chunk", "--help"], vec!["bench", "rpc", "--help"]] {
+    for arguments in [vec!["chunk", "diskdb", "--help"], vec!["bench", "rpc", "--help"]] {
         let output = Command::new(&cli).args(&arguments).output().unwrap();
         assert_eq!(output.status.code(), Some(2), "{arguments:?}: {output:?}");
         assert!(String::from_utf8_lossy(&output.stderr).contains("unrecognized subcommand"));
     }
+    // `chunk` now holds only the read-only queries.
+    let output = Command::new(&cli).args(["chunk", "--help"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let help = String::from_utf8_lossy(&output.stdout);
+    let commands: Vec<_> = help
+        .lines()
+        .skip_while(|line| *line != "Commands:")
+        .skip(1)
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    assert_eq!(commands, ["list", "get", "hash-slots", "help"], "{help}");
     for family in ["paxos-kv", "diskdb", "chunkdb", "chunkio", "s3"] {
         let output = Command::new(&cli)
             .args(["bench", family, "--help"])

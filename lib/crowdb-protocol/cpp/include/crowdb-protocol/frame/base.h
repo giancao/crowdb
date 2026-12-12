@@ -16,10 +16,10 @@
 namespace crowdb::protocol
 {
 
-// Fixed signature of every frame; a format change replaces the value.
+// Fixed signature at the start of every write frame.
 inline constexpr std::array<uint8_t, 2> kFrameMagic{0xC3, 0xCA};
 // Bytes that determine a frame's physical length.
-inline constexpr size_t kFrameHeaderPrefixBytes   = 7;
+inline constexpr size_t kFrameHeaderPrefixBytes   = 9;
 inline constexpr size_t kFrameHeaderBytes         = 11;
 inline constexpr size_t kFrameExtensionBytes      = 12;
 inline constexpr size_t kFrameExtendedHeaderBytes = kFrameHeaderBytes + kFrameExtensionBytes;
@@ -31,6 +31,7 @@ inline constexpr size_t  kMaxFramePayloadBytes         = kMaxFrameBytes - kFrame
 inline constexpr size_t  kMaxFrameExtendedPayloadBytes = kMaxFrameBytes - kFrameExtendedHeaderBytes - kFrameFooterBytes;
 inline constexpr uint8_t kFrameFlagExtended            = 1U << 0U;
 inline constexpr uint8_t kFrameFlagContinuation        = 1U << 1U;
+inline constexpr uint8_t kFrameFlagPadded              = 1U << 2U;
 // Highest byte of a footer id that does not name a chunk. No chunk has this type.
 inline constexpr uint8_t kLocalFrameIdType = 0xFF;
 
@@ -47,6 +48,11 @@ enum class FrameType : uint8_t {
     DatasetDedicated      = 9,
     DatasetShared         = 10,
 };
+
+[[nodiscard]] constexpr bool is_shared_object_frame(FrameType type)
+{
+    return type == FrameType::S3Shared || type == FrameType::IcebergTableShared || type == FrameType::DatasetShared;
+}
 
 // Transformation of the payload after its clear part.
 enum class FrameCodec : uint8_t { None = 0, Lz4 = 1 };
@@ -82,7 +88,13 @@ struct FrameHeader
     // Leading payload bytes stored as written.
     uint16_t clear_bytes = 0;
     // Length of the remaining payload before its transformation.
-    uint16_t raw_bytes = 0;
+    uint16_t raw_bytes      = 0;
+    uint16_t padding_length = 0;
+
+    [[nodiscard]] size_t encoded_length() const
+    {
+        return header_bytes() + stored_bytes + kFrameFooterBytes;
+    }
 
     [[nodiscard]] size_t header_bytes() const
     {
@@ -160,7 +172,11 @@ struct ParsedFrame
     const size_t stored   = header.stored_bytes;
     const size_t clear    = header.clear_bytes;
     const size_t raw      = header.raw_bytes;
-    if (stored > capacity) {
+    if (header.padding_length != 0 &&
+        (!is_shared_object_frame(header.type) || header.extension.kind != FrameExtensionKind::None || clear != 0)) {
+        return FrameError::InvalidExtension;
+    }
+    if (stored + header.padding_length > capacity) {
         return FrameError::FrameTooLarge;
     }
     if (clear > stored) {

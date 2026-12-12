@@ -53,6 +53,7 @@ test('native diagnostics: Chunk default ownership and Node type pagination stay 
   await page.getByRole('navigation', { name: 'Chunk hierarchy' }).getByRole('button', { name: 'N-1', exact: true }).click();
   const kind = page.getByRole('combobox', { name: 'Chunk type' });
   await expect(kind).toBeVisible();
+  expect(await kind.locator('option').evaluateAll(options => options.map(option => (option as HTMLOptionElement).value))).toEqual(['', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10']);
   const rows = page.getByRole('table', { name: 'Pxgroup chunks', exact: true }).getByRole('button');
   const pages = page.getByRole('navigation', { name: 'Pxgroup chunk pages' });
   const next = pages.getByRole('button', { name: 'Next', exact: true });
@@ -80,6 +81,14 @@ test('native diagnostics: Chunk default ownership and Node type pagination stay 
     expect((await rows.allTextContents()).every(id => id.startsWith('01'))).toBe(true);
     await expect(kind).toHaveValue('1');
   }
+  // Filtering by a type above the old 1–6 range must succeed instead of 400.
+  const datasetTypeResponse = page.waitForResponse(response => {
+    const url = new URL(response.url());
+    return url.pathname.endsWith('/chunks') && url.searchParams.get('chunk_type') === '10';
+  });
+  await kind.selectOption('10');
+  expect((await datasetTypeResponse).status()).toBe(200);
+  await expect(kind).toHaveValue('10');
   await kind.selectOption('');
   await expect(pages).toContainText('Page 1 ·');
   await expect.poll(() => rows.allTextContents(), { intervals: [100] }).toEqual(first);

@@ -39,9 +39,6 @@ pub(super) async fn load_maps(
     let mut heads = HashMap::new();
     for record in records {
         let key = std::str::from_utf8(&record.key).map_err(|error| error.to_string())?;
-        if key.starts_with("/chunkdb/range_") {
-            return Err("legacy range layout is unsupported".into());
-        }
         if key.starts_with("/chunkdb/hash_slot_head/") {
             heads.insert(key.to_owned(), decode::<ChunkHashSlotMapHead>(&record.value)?);
         } else if key.starts_with(&ChunkServiceHashSlotsKey::prefix_all()) {

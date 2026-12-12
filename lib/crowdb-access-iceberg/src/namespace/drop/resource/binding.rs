@@ -5,8 +5,8 @@ use crate::{
     catalog::{CatalogContext, CatalogError},
     error::ValidationError,
     namespace::{
-        authority_key, name_key, NamespaceAuthority, NamespaceDropper, NamespaceIdentifier,
-        NamespaceLifecycle, NamespaceMapping, NamespaceMappingState,
+        authority_key, name_key, NamespaceAuthority, NamespaceDropper, NamespaceIdentifier, NamespaceMapping,
+        NamespaceMappingState,
     },
     record::StorageRecord,
 };
@@ -118,9 +118,6 @@ impl NamespaceDropper {
             if leaf {
                 return DropBinding::new(identifier.clone(), mapping, mapping_value.bytes, value.bytes)
                     .map(Some);
-            }
-            if authority.lifecycle == NamespaceLifecycle::Tombstone {
-                return Ok(None);
             }
             parent = Some(authority.namespace);
         }

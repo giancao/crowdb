@@ -57,7 +57,7 @@ struct MergeSource
     }
 };
 
-// R58: loser tree for k-way merge (k > 2). O(log k) compares per merge step
+// Loser tree for k-way merge (k > 2). O(log k) compares per merge step
 // instead of the 2-pass O(2k) scan. The match function: lower key wins; on
 // key tie, higher slot wins; on key+slot tie, lower source index wins
 // (deterministic, matching the original iteration order). Exhausted sources

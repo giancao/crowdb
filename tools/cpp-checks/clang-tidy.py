@@ -46,6 +46,11 @@ DEFAULT_JOBS = 10
 EXCLUDE_HEADER_FILTER = r"(^|.*/)(\.pixi|usr/include|usr/local/include|third-party)/.*"
 TEST_PATH_MARKER = "/tests/"
 DIAGNOSTIC_RE = re.compile(r"^.*:\d+:\d+: (?:fatal error|error|warning|remark):")
+FINDING_RE = re.compile(r"^(?P<path>[^\s:][^:\n]*):\d+:\d+: (?:fatal error|error|warning):", re.MULTILINE)
+# Files with diagnostics that predate enforcement. With
+# CT_LINT_WARNINGS_AS_ERRORS=1 their warnings do not fail the run; every other
+# file is strict. A listed file that lints clean must leave the list.
+DEBT_LIST = Path("tools/cpp-checks/tree-lint-debt.txt")
 
 # Files that are Linux-only (guarded by CROWDB_TREE_HAVE_LIBURING). clang-tidy
 # cannot process them on macOS (reactor.h has a #error when liburing is
@@ -131,7 +136,14 @@ def collect_files(selected: set[str] | None = None) -> list[tuple[str, str]]:
     return files
 
 
-def run_batch(batch: list[tuple[str, str]]) -> subprocess.CompletedProcess[str]:
+def debt_files() -> set[str]:
+    if not DEBT_LIST.exists():
+        return set()
+    lines = (line.strip() for line in DEBT_LIST.read_text().splitlines())
+    return {line for line in lines if line and not line.startswith("#")}
+
+
+def run_batch(batch: list[tuple[str, str]], strict: bool) -> subprocess.CompletedProcess[str]:
     # All files in a batch share the same build dir (grouped by caller).
     build_dir = batch[0][1]
     filepaths = [f for f, _ in batch]
@@ -141,8 +153,14 @@ def run_batch(batch: list[tuple[str, str]]) -> subprocess.CompletedProcess[str]:
     # its own batch.
     batch_header_filter = r"^(?:" + "|".join(re.escape(str(Path(f).resolve())) for f in filepaths) + r")$"
     extra_args = ["--extra-arg=-Wno-unknown-warning-option"]
-    if os.environ.get("CT_LINT_WARNINGS_AS_ERRORS") == "1":
+    if strict:
         extra_args.append("--warnings-as-errors=*")
+    fix_checks = os.environ.get("CT_LINT_FIX_CHECKS")
+    if fix_checks:
+        # Apply the fix-its of the named checks only. -w keeps compiler fix-its
+        # out. Run headers before sources, one job at a time, so no translation
+        # unit reads a header while another run rewrites it.
+        extra_args += [f"--checks=-*,{fix_checks}", "--fix", "--extra-arg=-w"]
     if any(TEST_PATH_MARKER in f"/{filepath}/" for filepath in filepaths):
         # GoogleTest assertions expand into several nested macros. Keep the
         # test source diagnostic, but avoid dumping the whole third-party
@@ -203,14 +221,37 @@ def format_output(output: str, compact_tests: bool) -> str:
     return "".join(compacted)
 
 
+def changed_files(arguments: list[str]) -> set[str] | None:
+    """Resolve `--staged` or `--since REV` to the changed files in the linted trees."""
+    if arguments == ["--staged"]:
+        command = ["git", "diff", "--cached", "--name-only", "--diff-filter=ACMR"]
+    elif len(arguments) == 2 and arguments[0] == "--since":
+        command = ["git", "diff", "--name-only", "--diff-filter=ACMR", arguments[1], "HEAD"]
+    else:
+        return None
+    names = subprocess.run(command, check=True, capture_output=True, text=True).stdout.splitlines()
+    roots = [root for dirs, _ in SOURCE_TREES for root in dirs]
+    return {
+        name
+        for name in names
+        if Path(name).suffix in EXTENSIONS and any(Path(name).is_relative_to(root) for root in roots)
+    }
+
+
 def main() -> int:
     batch_size = max(1, int(os.environ.get("CT_LINT_BATCH_SIZE", str(DEFAULT_BATCH_SIZE))))
-    jobs = max(1, int(os.environ.get("CT_LINT_JOBS", str(DEFAULT_JOBS))))
-    selected = {str(Path(path)) for path in sys.argv[1:]} or None
+    default_jobs = min(DEFAULT_JOBS, os.cpu_count() or DEFAULT_JOBS)
+    jobs = max(1, int(os.environ.get("CT_LINT_JOBS", str(default_jobs))))
+    changed = changed_files(sys.argv[1:])
+    selected = changed if changed is not None else {str(Path(path)) for path in sys.argv[1:]} or None
+    if changed is not None and not changed:
+        return 0
     files = collect_files(selected)
-    if selected is not None:
+    if selected is not None and changed is None:
         found = {path for path, _ in files}
-        missing = sorted(selected - found)
+        # A file gated off this platform is skipped, not unsupported.
+        gated = LIBURING_GATED_FILES | RDMA_GATED_FILES | KQUEUE_GATED_FILES | EPOLL_GATED_FILES
+        missing = sorted(selected - found - gated)
         if missing:
             sys.stderr.write(f"tree-lint: unsupported or missing files: {', '.join(missing)}\n")
             return 2
@@ -221,26 +262,64 @@ def main() -> int:
     by_build: dict[str, list[tuple[str, str]]] = {}
     for f in files:
         by_build.setdefault(f[1], []).append(f)
+    for build_dir in by_build:
+        if not (Path(build_dir) / "compile_commands.json").exists():
+            sys.stderr.write(
+                f"tree-lint: {build_dir}/compile_commands.json is missing; "
+                "run `pixi run build-native` first\n"
+            )
+            return 2
 
-    batches: list[list[tuple[str, str]]] = []
+    strict = os.environ.get("CT_LINT_WARNINGS_AS_ERRORS") == "1"
+    debt = debt_files() if strict else set()
+    # Each batch is (files, enforced): listed debt files run apart from the strict ones.
+    batches: list[tuple[list[tuple[str, str]], bool]] = []
     for file_list in by_build.values():
-        for i in range(0, len(file_list), batch_size):
-            batches.append(file_list[i : i + batch_size])
+        for enforced in (True, False):
+            group = [f for f in file_list if (f[0] not in debt) == enforced]
+            for i in range(0, len(group), batch_size):
+                batches.append((group[i : i + batch_size], enforced))
 
     exit_code = 0
+    root = Path.cwd().resolve()
+    debt_warnings = 0
+    debt_with_findings: set[str] = set()
+    debt_linted: set[str] = set()
 
     with ThreadPoolExecutor(max_workers=jobs) as executor:
-        futures = [executor.submit(run_batch, batch) for batch in batches]
+        futures = [executor.submit(run_batch, batch, strict and enforced) for batch, enforced in batches]
         future_batches = dict(zip(futures, batches))
         for future in as_completed(futures):
             result = future.result()
-            compact_tests = any(TEST_PATH_MARKER in f"/{filepath}/" for filepath, _ in future_batches[future])
+            batch, enforced = future_batches[future]
+            if strict and not enforced and result.returncode == 0:
+                # Unenforced warnings are counted, not printed.
+                debt_linted.update(path for path, _ in batch)
+                for finding in FINDING_RE.finditer(result.stdout):
+                    path = Path(finding["path"]).resolve()
+                    if path.is_relative_to(root):
+                        debt_with_findings.add(path.relative_to(root).as_posix())
+                        debt_warnings += 1
+                continue
+            compact_tests = any(TEST_PATH_MARKER in f"/{filepath}/" for filepath, _ in batch)
             if result.stdout:
                 sys.stdout.write(format_output(result.stdout, compact_tests))
             if result.stderr:
                 sys.stderr.write(format_output(result.stderr, compact_tests))
             if result.returncode != 0 and exit_code == 0:
                 exit_code = result.returncode
+
+    if debt_warnings:
+        print(
+            f"tree-lint: {debt_warnings} warnings in {len(debt_with_findings)} files listed in "
+            f"{DEBT_LIST} are not enforced"
+        )
+    clean = sorted(debt_linted - debt_with_findings)
+    if clean:
+        sys.stderr.write(f"tree-lint: these files lint clean; remove them from {DEBT_LIST}:\n")
+        for path in clean:
+            sys.stderr.write(f"  {path}\n")
+        exit_code = exit_code or 1
 
     return exit_code
 

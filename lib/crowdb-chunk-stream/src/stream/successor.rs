@@ -145,7 +145,7 @@ impl SuccessorRequest {
             };
             if active.physical_start != 0 || active.acknowledged_cursor != 0 || active.capacity == 0 {
                 return Err(StreamError::Corruption(
-                    "prepared successor is not an initialized empty chunk".into(),
+                    "prepared successor is not a prepared empty chunk".into(),
                 ));
             }
             self.register(&active).await?;
@@ -191,14 +191,14 @@ async fn allocate(
                 let error = result.err().unwrap_or_else(|| {
                     StreamError::Corruption("successor growth changed its identity".into())
                 });
-                // No user data was admitted. Initialization has drained, so the
+                // No user data was admitted. Allocation has finished, so the
                 // failed candidate can be sealed empty and reclaimed safely.
                 reclaim(chunks, epoch, &active).await?;
                 return Err(match error {
                     StreamError::StaleWriter | StreamError::Corruption(_) => error,
-                    other => StreamError::ReadUnavailable(format!(
-                        "unused successor initialization failed: {other}"
-                    )),
+                    other => {
+                        StreamError::ReadUnavailable(format!("unused successor preparation failed: {other}"))
+                    }
                 });
             }
         }
@@ -251,8 +251,8 @@ pub(super) async fn discard(state: &mut WorkerState) -> Result<()> {
     let Some(preparation) = state.successor.take() else {
         return Ok(());
     };
-    // Drain initialization before sealing or releasing owner authority. Never
-    // abort submitted IO: a late initializer must not overwrite a later writer.
+    // Drain preparation before sealing or releasing owner authority: the
+    // candidate may still be registering its allocation.
     let active = match join(preparation, false).await {
         Ok(active) => active,
         Err(error) => {
@@ -277,7 +277,7 @@ pub(super) async fn discard(state: &mut WorkerState) -> Result<()> {
         ) {
             return Err(error);
         }
-        // The task has drained initialization and this detached candidate never
+        // The task has drained preparation and this detached candidate never
         // admitted data. Keep its allocation for chunk expiry; cleanup cannot
         // invalidate the attached stream's acknowledged prefix or release proof.
         tracing::warn!(?active.chunk_id, %error, "unused candidate cleanup deferred to chunk expiry");

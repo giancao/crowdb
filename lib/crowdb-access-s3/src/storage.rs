@@ -52,6 +52,7 @@ pub struct S3LargeWriteSettings {
     pub max_chunk_size: Option<u64>,
     pub memory_budget_bytes: Option<usize>,
     pub prefetch_strips_per_chunk: Option<usize>,
+    pub known_member_bytes: Option<usize>,
     pub prefetch_max_strips_per_batch: Option<usize>,
     pub parallel_strip_writes: Option<usize>,
     pub held_buffers: Option<usize>,
@@ -84,6 +85,7 @@ impl S3WriteSettings {
         small.validate().map_err(|error| error.to_string())?;
         let mut client = ChunkClientConfig {
             chunk_type: ChunkType::S3Dedicated,
+            large_known_member_bytes: self.large.known_member_bytes,
             large_mirror_copies: self.large.mirror_copies,
             read_buffer_size: self.disk_block_bytes,
             ..ChunkClientConfig::new(crowdb_protocol::chunkdb::rpc::ChunkType::S3Dedicated)
@@ -174,13 +176,39 @@ impl S3StorageClients {
         management_seeds: Vec<String>,
         diskio_connections_per_endpoint: usize,
         diskio_rpc_workers: u32,
-        mut small_write: SmallWritePolicy,
+        small_write: SmallWritePolicy,
         read_policy: ChunkReadPolicy,
         chunk_kv_rpc: &ChunkKvRpcTransportConfig,
     ) -> Result<Self, StorageConnectError> {
-        small_write.chunk_type = ChunkType::S3Shared;
-        let kv = Arc::new(PaxosKvClient::new(KvConfig::new(management_seeds.clone())));
-        let config = ChunkKvConfig::default();
+        Self::connect_configured(
+            ChunkIoClientConfig {
+                management_seeds,
+                diskio_connections_per_endpoint,
+                diskio_rpc_workers,
+                small_write,
+            },
+            read_policy,
+            chunk_kv_rpc,
+            std::num::NonZeroU64::new(5_000).unwrap_or(std::num::NonZeroU64::MIN),
+        )
+        .await
+    }
+
+    /// Connect with the host process's route refresh interval.
+    /// # Errors
+    /// Returns a transport, discovery or storage configuration failure.
+    pub async fn connect_configured(
+        mut io: ChunkIoClientConfig,
+        read_policy: ChunkReadPolicy,
+        chunk_kv_rpc: &ChunkKvRpcTransportConfig,
+        refresh_ms: std::num::NonZeroU64,
+    ) -> Result<Self, StorageConnectError> {
+        io.small_write.chunk_type = ChunkType::S3Shared;
+        let kv = Arc::new(PaxosKvClient::new(KvConfig::new(io.management_seeds.clone())));
+        let config = ChunkKvConfig {
+            catalog_refresh_interval_ms: refresh_ms,
+            ..Default::default()
+        };
         let catalog = Arc::new(Group0ChunkKvRangeCatalogSource::from_shared(Arc::clone(&kv)));
         let transport = Arc::new(
             ChunkKvRpcTransport::with_config(config.max_owner_connections, 1, 2, chunk_kv_rpc)
@@ -192,18 +220,10 @@ impl S3StorageClients {
             .refresh_catalog()
             .await
             .map_err(|error| StorageConnectError::ChunkKv(error.to_string()))?;
-        let chunks = ChunkIoClient::connect_with_kv_read_policy(
-            ChunkIoClientConfig {
-                management_seeds,
-                diskio_connections_per_endpoint,
-                diskio_rpc_workers,
-                small_write,
-            },
-            Arc::clone(&kv),
-            read_policy,
-        )
-        .await
-        .map_err(|error| StorageConnectError::ChunkIo(error.to_string()))?;
+        let chunks =
+            ChunkIoClient::connect_with_route_refresh(io, Arc::clone(&kv), read_policy, None, refresh_ms)
+                .await
+                .map_err(|error| StorageConnectError::ChunkIo(error.to_string()))?;
         Ok(Self {
             control: kv,
             metadata: Arc::new(ChunkKvMetadataStore::new(Arc::new(metadata))),

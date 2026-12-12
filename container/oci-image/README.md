@@ -5,6 +5,16 @@
 
 Build one Linux amd64 image for Docker and containerd. Ubuntu 24.04 is pinned by digest; the common recipe packages the existing release binaries, UI and SSH. Construction requires Pixi and Linux kernel privileges, with no Docker or containerd service. The `oci-build` shortcut also loads the result into local Docker by default; use `--no-load` for Docker-free archive construction. Running the image is a separate operation.
 
+## Node service configuration
+
+The node monitor generates a TOML file for each KV server and Web console and starts the executable with `--config <file>`. The KV example shows the node identity, data root and listeners. The Web example shows the runtime directory, UI assets and local monitor endpoint. Use the node's service overrides for tunable settings. Keys supplied by the monitor cannot be overridden. [KV server example](../../app/crowdb-paxos-kv-server/conf/crowdb_paxos_kv_server_config.toml) · [Web console example](../../app/crowdb-web/conf/crowdb_web_config.toml)
+
+The monitor reads `member_endpoint_refresh_ms` from the top level of its node profile. It refreshes installed member endpoints immediately at startup and then every 10 seconds by default. Set a positive interval in milliseconds before the first TOML table to override it.
+
+For standalone Access, set `common.management_seeds`, `common.log_dir` and `common.credentials_file` in the service TOML. Set the enabled protocol's `listen` address. Start Iceberg with `crowdb-access-server iceberg --config /path/to/access.toml serve`. Store one `KEY=VALUE` per line in a private regular file readable by the service owner (mode 0600). S3 needs `CROWDB_S3_MASTER_KEY`. Iceberg needs four distinct bearer tokens for the READ, WRITE, MANAGE and CLEAR roles. Dataset accepts `CROWDB_DATASET_READ_TOKEN` or derives a token from the master key. Standalone Iceberg management commands read the caller's role token from `iceberg.command_token_file`. [Access configuration example](../../app/crowdb-access-server/conf/crowdb_access_server_config.toml)
+
+Set `node.cluster_id` in a standalone KV server's TOML when the deployment has an assigned cluster ID. The monitor supplies the accepted bootstrap identity to managed servers. The Web console uses `server.ssh_known_hosts` for SSH node admission. The standalone CLI accepts `--ssh-known-hosts <path>`.
+
 ## Build and import
 
 ```bash

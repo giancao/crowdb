@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! `DiskDB` instance deploy / restart / stop / delete handlers (R77). The
+//! `DiskDB` instance deploy / restart / stop / delete handlers. The
 //! node's monitor owns the `crowdb-diskdb` process; these handlers send it the
 //! request (`super::remote`, `crate::services::remote`). The runtime REST
 //! proxy (`/api/diskdb/*`) lives in `crate::diskdb`.

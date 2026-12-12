@@ -7,9 +7,6 @@ use super::{
     MAX_DIRECTORY_ENTRIES, MAX_FILE_BLOCK_BYTES,
 };
 
-mod checkpoint;
-pub use checkpoint::FileWriterCheckpoint;
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FileTree {
     pub root: Option<ChunkRoot>,
@@ -104,7 +101,7 @@ impl FileTreeWriter {
                 continue;
             }
             if self.levels[level].len() == 1 && self.levels[level + 1..].iter().all(Vec::is_empty) {
-                if level == 0 && self.owner.table.storage_namespace.is_some() {
+                if level == 0 {
                     let entry = self.flush_directory(level).await?;
                     self.append(entry).await?;
                     continue;

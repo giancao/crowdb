@@ -122,12 +122,13 @@ impl FramedWriteBuffer for TestFramedOwner {
         self.payload_lengths.get(index).copied()
     }
 
-    fn finalize_frame(
+    fn finalize_frame_with_padding(
         &mut self,
         index: usize,
         magic: FrameType,
         chunk_id: ChunkId,
         write_time_debug_ms: u64,
+        padding_length: u16,
     ) -> std::result::Result<Range<usize>, FrameError> {
         let frame_start = index * MAX_FRAME_BYTES;
         let payload_len = self.payload_lengths[index];
@@ -136,6 +137,7 @@ impl FramedWriteBuffer for TestFramedOwner {
         let (header, remainder) = frame.split_at_mut(FRAME_HEADER_BYTES);
         let (payload, footer) = remainder.split_at_mut(payload_len);
         encode_frame_regions(magic, chunk_id, payload, write_time_debug_ms, header, footer)?;
+        crowdb_protocol::frame::set_prepared_frame_padding(header, footer, padding_length)?;
         self.finalized_chunks.lock().unwrap().push(chunk_id);
         Ok(frame_start..frame_end)
     }
@@ -202,6 +204,7 @@ fn test_config(max_chunk_size: u64) -> Arc<ChunkClientConfig> {
         large_mirror_copies: None,
         max_chunk_size,
         prefetch_strips_per_chunk: 2,
+        large_known_member_bytes: None,
         large_prefetch_max_strips_per_batch: 32,
         large_parallel_strip_writes: 4,
         large_held_buffers: 4,
@@ -585,6 +588,74 @@ fn block(value: u8, size: usize) -> Bytes {
 }
 
 #[tokio::test]
+async fn preframed_shared_writes_declare_the_coarse_tail_on_both_mirrors() {
+    let tmp = test_dirs::tempdir_in_test_data("chunk-client");
+    let disk = LocalFileDiskWriter::new(tmp.path());
+    let allocator = MockChunkAllocator::new();
+    let client = ChunkIoClient::from_parts(
+        Arc::new(allocator.clone()),
+        Arc::new(disk.clone()),
+        crowdb_protocol::chunkdb::rpc::ChunkType::S3Shared,
+    );
+    let mut owner = TestFramedOwner::full_frames(2);
+    owner.payload_lengths[1] = 901;
+    let size = MAX_FRAME_PAYLOAD_BYTES + 901;
+    let mut writer = client
+        .prepare_shared_object_write_for_key(size, b"prepared")
+        .await
+        .unwrap();
+    writer.on_framed_data(Box::new(owner)).await.unwrap();
+    let loc = writer.on_finish().await.unwrap().remove(0);
+    let id = loc.chunk_id.unwrap();
+    let allocated = 3 * 32_768;
+    assert_eq!(loc.length + u64::from(loc.padding_length), allocated);
+    let strip = allocator.snapshot().chunks[&(id.high, id.low)].0[0].clone();
+    let Some(StripOneof::MirrorStrip(mirror)) = strip.strip else {
+        panic!("expected mirror");
+    };
+    for segment in mirror.segments {
+        let disk_id = segment.disk_id.unwrap();
+        let data = disk
+            .read_block(
+                DiskId::new(disk_id.high, disk_id.low),
+                segment.unit_offset * u64::from(strip.unit_kb) * 1024,
+                allocated as usize,
+            )
+            .unwrap();
+        let first = parse_frame(&data, id).unwrap();
+        assert_eq!(first.header.padding_length, 0);
+        assert_eq!(first.payload, vec![1; MAX_FRAME_PAYLOAD_BYTES]);
+        let tail = parse_frame(&data[first.physical_length..], id).unwrap();
+        assert_eq!(u32::from(tail.header.padding_length), loc.padding_length);
+        assert_eq!(tail.payload, vec![2; 901]);
+    }
+    client.shutdown_small_writes().await.unwrap();
+}
+
+#[tokio::test]
+async fn shared_writer_rejects_a_short_interior_frame_before_batching() {
+    let tmp = test_dirs::tempdir_in_test_data("chunk-client");
+    let client = ChunkIoClient::from_parts(
+        Arc::new(MockChunkAllocator::new()),
+        Arc::new(LocalFileDiskWriter::new(tmp.path())),
+        crowdb_protocol::chunkdb::rpc::ChunkType::S3Shared,
+    );
+    let mut owner = TestFramedOwner::full_frames(2);
+    owner.payload_lengths[0] -= 1;
+    let mut writer = client
+        .prepare_shared_object_write_for_key(owner.payload_lengths.iter().sum(), b"framed")
+        .await
+        .unwrap();
+    assert!(matches!(
+        writer.on_framed_data(Box::new(owner)).await,
+        Err(IoError::WriteFailed(_))
+    ));
+    assert!(matches!(writer.on_finish().await, Err(IoError::Finished)));
+    assert_eq!(client.small_write_metrics().reserved_bytes, 0);
+    client.shutdown_small_writes().await.unwrap();
+}
+
+#[tokio::test]
 async fn framed_owner_at_full_chunk_still_accepts_the_next_owner() {
     let chunkdb = MockChunkAllocator::new();
     let tmp = test_dirs::tempdir_in_test_data("chunk-client");
@@ -773,6 +844,7 @@ async fn push_mode_backpressure() {
         large_mirror_copies: None,
         max_chunk_size: 1024 * 1024,
         prefetch_strips_per_chunk: 2,
+        large_known_member_bytes: None,
         large_prefetch_max_strips_per_batch: 32,
         large_parallel_strip_writes: 4,
         large_held_buffers: 4,
@@ -868,6 +940,7 @@ async fn write_stream_bounded_prealloc() {
         large_mirror_copies: None,
         max_chunk_size: 1024 * 1024 * 1024,
         prefetch_strips_per_chunk: 2,
+        large_known_member_bytes: None,
         large_prefetch_max_strips_per_batch: 32,
         large_parallel_strip_writes: 4,
         large_held_buffers: 4,
@@ -898,23 +971,33 @@ async fn write_stream_bounded_prealloc() {
 
 #[tokio::test]
 async fn push_mode_drop_mid_write_deletes_partial() {
-    // The new LargeObjectWriter doesn't have a Drop impl that deletes
-    // partial chunks (the old pipeline task handled this). This test
-    // verifies the API is sound — drop doesn't panic. Full drop-cleanup
-    // is a future task.
     let chunkdb = MockChunkAllocator::new();
     let tmp = test_dirs::tempdir_in_test_data("chunk-client");
     let diskio = LocalFileDiskWriter::new(tmp.path());
     let ec = ec_4_1();
-    let mut writer = make_push_writer(chunkdb, diskio, ec, test_config(1024 * 1024));
+    let mut writer = make_push_writer(chunkdb.clone(), diskio, ec, test_config(1024 * 1024));
 
-    for i in 0..6u8 {
+    for i in 0..20u8 {
         writer.on_data(block(i, 4096)).await.unwrap();
     }
 
     drop(writer);
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    // No assertion on delete_calls — drop cleanup is not yet implemented.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        let done = {
+            let snap = chunkdb.snapshot();
+            snap.allocate_calls >= 1 && snap.delete_calls >= snap.allocate_calls
+        };
+        if done {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let snap = chunkdb.snapshot();
+    assert!(
+        snap.allocate_calls >= 1 && snap.delete_calls >= snap.allocate_calls,
+        "dropping LargeObjectWriter mid-write must delete every allocated chunk: {snap:?}"
+    );
 }
 
 // ── WriterPool budget tests ──────────────────────────────────────
@@ -930,6 +1013,7 @@ async fn writer_pool_budget_rejects_over_budget() {
         large_mirror_copies: None,
         max_chunk_size: 1024 * 1024 * 1024,
         prefetch_strips_per_chunk: 2,
+        large_known_member_bytes: None,
         large_prefetch_max_strips_per_batch: 32,
         large_parallel_strip_writes: 4,
         large_held_buffers: 4,
@@ -965,6 +1049,7 @@ async fn writer_pool_per_writer_memory() {
         large_mirror_copies: None,
         max_chunk_size: 1024 * 1024 * 1024,
         prefetch_strips_per_chunk: 2,
+        large_known_member_bytes: None,
         large_prefetch_max_strips_per_batch: 32,
         large_parallel_strip_writes: 4,
         large_held_buffers: 4,

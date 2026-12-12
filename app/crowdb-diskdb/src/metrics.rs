@@ -3,8 +3,8 @@
 
 //! diskdb metrics — registered in the `crowdb-common` `MetricsRegistry`.
 //!
-//! R72 counters (kept): `zone.allocate.retry.cms.bit`,
-//! `disk.bad.impacted_blocks`. R74 §11 extends the set with gauges
+//! Counters (kept): `zone.allocate.retry.cms.bit`,
+//! `disk.bad.impacted_blocks`. The set also has gauges
 //! (derived from the bitmap on the reporting tick), counters
 //! (allocate/free totals + errors + sync/compaction), and the latency
 //! hierarchy (histograms for hot paths, summaries for cold paths).
@@ -138,11 +138,11 @@ impl Drop for RequestGuard {
     }
 }
 
-/// Handles for the diskdb metric set (R72 counters + R74 §11 set).
+/// Handles for the diskdb metric set.
 #[derive(Clone)]
 pub struct DiskdbMetrics {
     pub requests: Arc<RequestMetrics>,
-    // ── R72 counters ──────────────────────────────────────────────
+    // ── Counters ──────────────────────────────────────────────
     /// `zone.allocate.retry.cms.bit` — CAS retry counter.
     pub allocate_retry_cas_bit: Arc<Counter>,
     /// `disk.bad.impacted_blocks` — bad-disk impacted block gauge
@@ -150,7 +150,7 @@ pub struct DiskdbMetrics {
     /// recovery scan task).
     pub disk_bad_impacted_blocks: Arc<Gauge>,
 
-    // ── R74 §11 gauges (derived from the bitmap on the reporting tick) ──
+    // ── Gauges (derived from the bitmap on the reporting tick) ──
     pub disk_capacity_bytes: Arc<Gauge>,
     pub disk_busy_bytes: Arc<Gauge>,
     pub disk_free_bytes: Arc<Gauge>,
@@ -163,7 +163,7 @@ pub struct DiskdbMetrics {
     pub degraded: Arc<Gauge>,
     pub last_sync_age_secs: Arc<Gauge>,
 
-    // ── R74 §11 counters ──────────────────────────────────────────
+    // ── Counters ──────────────────────────────────────────
     pub allocate_total: Arc<Counter>,
     pub free_total: Arc<Counter>,
     pub allocate_errors_total: Arc<Counter>,
@@ -178,7 +178,7 @@ pub struct DiskdbMetrics {
     pub sync_failure_total: Arc<Counter>,
     pub compaction_records_deleted_total: Arc<Counter>,
 
-    // ── R74 §11 kv-client metrics ────────────────────────────────
+    // ── Kv-client metrics ────────────────────────────────
     pub kv_client_batch_write_ops: Arc<Counter>,
     pub kv_client_inflight: Arc<Gauge>,
     pub kv_client_errors: Arc<Counter>,
@@ -194,7 +194,7 @@ pub struct DiskdbMetrics {
     pub free_batch_coalescing_ratio_x1000: Arc<Gauge>,
     pub free_batch_drain_latency: Arc<LatencySummary>,
 
-    // ── R74 §11 latency summaries (cold paths) ───────────────────
+    // ── Latency summaries (cold paths) ───────────────────
     pub allocate_zone_rotate_latency: Arc<LatencySummary>,
     pub sync_latency: Arc<LatencySummary>,
     pub sync_read_group0_latency: Arc<LatencySummary>,
@@ -224,18 +224,23 @@ pub struct DiskdbMetrics {
     pub rebalance_planned_blocks: Arc<Gauge>,
     pub rebalance_moves_total: Arc<Counter>,
     pub rebalance_errors_total: Arc<Counter>,
+    /// Owned disk-groups by planner state, recounted every cycle.
+    pub rebalance_groups_observing: Arc<Gauge>,
+    pub rebalance_groups_moving: Arc<Gauge>,
+    pub rebalance_groups_balanced: Arc<Gauge>,
+    pub rebalance_groups_stalled: Arc<Gauge>,
 }
 
 impl DiskdbMetrics {
-    /// Register the full metric set (R72 + R74 §11) in the given
+    /// Register the full metric set in the given
     /// registry.
     pub fn register(registry: &mut MetricsRegistry) -> Self {
         Self {
             requests: Arc::new(RequestMetrics::register(registry)),
-            // R72 counters.
+            // Counters.
             allocate_retry_cas_bit: registry.register_counter("zone.allocate.retry.cms.bit"),
             disk_bad_impacted_blocks: registry.register_gauge("disk.bad.impacted_blocks"),
-            // R74 gauges.
+            // Gauges.
             disk_capacity_bytes: registry.register_gauge("disk.capacity_bytes"),
             disk_busy_bytes: registry.register_gauge("disk.busy_bytes"),
             disk_free_bytes: registry.register_gauge("disk.free_bytes"),
@@ -247,7 +252,7 @@ impl DiskdbMetrics {
             owned_disk_group_count: registry.register_gauge("owned_disk_group_count"),
             degraded: registry.register_gauge("degraded"),
             last_sync_age_secs: registry.register_gauge("last_sync_age_secs"),
-            // R74 counters.
+            // Counters.
             allocate_total: registry.register_counter("allocate.total"),
             free_total: registry.register_counter("free.total"),
             allocate_errors_total: registry.register_counter("allocate.errors.total"),
@@ -261,7 +266,7 @@ impl DiskdbMetrics {
             sync_success_total: registry.register_counter("sync.success.total"),
             sync_failure_total: registry.register_counter("sync.failure.total"),
             compaction_records_deleted_total: registry.register_counter("compaction.records_deleted.total"),
-            // R74 kv-client metrics.
+            // Kv-client metrics.
             kv_client_batch_write_ops: registry.register_counter("kv_client.batch_write.ops.c"),
             kv_client_inflight: registry.register_gauge("kv_client.inflight.g"),
             kv_client_errors: registry.register_counter("kv_client.errors.c"),
@@ -274,7 +279,7 @@ impl DiskdbMetrics {
             free_batch_failures: registry.register_counter("free_batch.failures.c"),
             free_batch_coalescing_ratio_x1000: registry.register_gauge("free_batch.coalescing_ratio_x1000.g"),
             free_batch_drain_latency: registry.register_summary("free_batch.drain.l"),
-            // R74 latency summaries (cold paths).
+            // Latency summaries (cold paths).
             allocate_zone_rotate_latency: registry.register_summary("allocate.zone_rotate.latency_us"),
             sync_latency: registry.register_summary("sync.latency_us"),
             sync_read_group0_latency: registry.register_summary("sync.read_group0.latency_us"),
@@ -303,6 +308,10 @@ impl DiskdbMetrics {
             rebalance_planned_blocks: registry.register_gauge("rebalance.planned_blocks"),
             rebalance_moves_total: registry.register_counter("rebalance.moves.total"),
             rebalance_errors_total: registry.register_counter("rebalance.errors.total"),
+            rebalance_groups_observing: registry.register_gauge("rebalance.groups.observing"),
+            rebalance_groups_moving: registry.register_gauge("rebalance.groups.moving"),
+            rebalance_groups_balanced: registry.register_gauge("rebalance.groups.balanced"),
+            rebalance_groups_stalled: registry.register_gauge("rebalance.groups.stalled"),
         }
     }
 

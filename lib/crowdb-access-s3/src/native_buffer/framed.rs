@@ -71,12 +71,13 @@ impl FramedWriteBuffer for NativeFramedOwner {
         Ok(())
     }
 
-    fn finalize_frame(
+    fn finalize_frame_with_padding(
         &mut self,
         index: usize,
         magic: FrameType,
         chunk_id: ChunkId,
         write_time_debug_ms: u64,
+        padding_length: u16,
     ) -> Result<Range<usize>, FrameError> {
         if !is_repo_frame_type(magic) {
             return Err(FrameError::InvalidExtension);
@@ -90,7 +91,7 @@ impl FramedWriteBuffer for NativeFramedOwner {
         let payload_offset = frame_offset + FRAME_HEADER_BYTES;
         let frame_len = FRAME_HEADER_BYTES + payload_len + FRAME_FOOTER_BYTES;
         if let Some(previous) = self.finalized_chunks[index] {
-            if previous == chunk_id && self.magic == magic {
+            if previous == (chunk_id, padding_length) && self.magic == magic {
                 return Ok(frame_offset..frame_offset + frame_len);
             }
             return Err(FrameError::InvalidLocationRange);
@@ -117,8 +118,11 @@ impl FramedWriteBuffer for NativeFramedOwner {
             } else {
                 encode_frame_regions(magic, chunk_id, payload, write_time_debug_ms, header, footer)?;
             }
+            if padding_length != 0 {
+                crowdb_protocol::frame::set_prepared_frame_padding(header, footer, padding_length)?;
+            }
         }
-        self.finalized_chunks[index] = Some(chunk_id);
+        self.finalized_chunks[index] = Some((chunk_id, padding_length));
         Ok(frame_offset..frame_offset + frame_len)
     }
 

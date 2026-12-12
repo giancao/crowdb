@@ -1,7 +1,6 @@
 use async_trait::async_trait;
 use crowdb_access_iceberg::{
     catalog::{CasOutcome, CatalogStore, StoreError, StoredValue},
-    key::IcebergKey,
     namespace::{ChildScan, NamespaceStore},
     operation::mutation_identity,
     record::StorageRecord,
@@ -47,7 +46,7 @@ impl CatalogStore for TestRenameConflicts {
         value: &[u8],
         identity: ClientRequestId,
     ) -> Result<CasOutcome, StoreError> {
-        let decoded = IcebergKey::decode(key)?;
+        let decoded = crowdb_access_iceberg::key::StorageKey::decode(key)?;
         if let (Some(expected), StorageRecord::NamespaceAuthority(candidate)) =
             (expected, StorageRecord::decode(&decoded, value)?)
         {

@@ -192,7 +192,7 @@ async fn reclaim_reuses_four_split_head_observations_without_reloading_or_helpin
 }
 
 #[tokio::test]
-async fn legacy_head_attempts_remain_readable_without_creating_receipts() {
+async fn obsolete_wrapped_head_cannot_confirm_a_commit() {
     let (store, authority, identity, snapshot) = split_store::fixture().await;
     let record = split_store::prepared(&authority, &identity, snapshot, None).await;
     let attempt = split_store::attempt(&authority, &identity, &record).await;
@@ -221,20 +221,10 @@ async fn legacy_head_attempts_remain_readable_without_creating_receipts() {
         .await
         .unwrap();
     let before = counts(&store);
-    let receipt = authority
-        .commit_status(&identity, attempt.id)
-        .await
-        .unwrap()
-        .unwrap();
+    assert!(matches!(
+        authority.commit_status(&identity, attempt.id).await,
+        Err(AuthorityError::Corrupt)
+    ));
+    assert!(authority.inspect_split_head(&identity, snapshot).await.is_err());
     assert_eq!(delta(&store, before).1, 0);
-    assert_eq!(receipt.attempt, attempt);
-    assert_eq!(receipt.committed_head, CommitGeneration::from_head(&legacy));
-    assert_eq!(
-        authority
-            .inspect_split_head(&identity, snapshot)
-            .await
-            .unwrap()
-            .revision,
-        Some(record.revision)
-    );
 }

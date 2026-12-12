@@ -25,6 +25,7 @@ crowdb-access-server = { path = "../app/crowdb-access-server" }
 crowdb-access-iceberg = { path = "../lib/crowdb-access-iceberg", features = ["test-util"] }
 crowdb-access-dataset = { path = "../lib/crowdb-access-dataset" }
 crowdb-access-s3 = { path = "../lib/crowdb-access-s3" }
+crowdb-sdk-dataset = { path = "../sdk/crates/crowdb-sdk-dataset" }
 crowdb-sdk-native = { path = "../lib/crowdb-sdk-native" }
 async-trait = "0.1"
 axum = "0.7"
@@ -42,7 +43,7 @@ crowdb-diskio-client = { path = "../lib/crowdb-diskio-client", features = ["test
 crowdb-rpc-ffi = { path = "../lib/crowdb-rpc/ffi" }
 crowdb-diskdb-client = { path = "../lib/crowdb-diskdb-client" }
 crowdb-paxos-kv = { path = "../lib/crowdb-paxos-kv" }
-crowdb-paxos-kv-client = { path = "../lib/crowdb-paxos-kv-client" }
+crowdb-paxos-kv-client = { path = "../lib/crowdb-paxos-kv-client", features = ["test-util"] }
 crowdb-protocol = { path = "../lib/crowdb-protocol" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 reqwest = { version = "0.12", features = ["json", "stream"] }

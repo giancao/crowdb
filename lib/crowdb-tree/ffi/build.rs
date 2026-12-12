@@ -34,7 +34,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .to_path_buf();
     let src = engine.join("src");
     let include = engine.join("include");
-    // crowdb-common shared utils (R12): crc32c, log, compressing_sink, gzip,
+    // crowdb-common shared utils: crc32c, log, compressing_sink, gzip,
     // metrics moved out of crowdb-tree into a sibling `crowdb-common/cpp` project.
     // The FFI build globs both source trees into one `cc::Build` so the moved
     // TUs compile with the same flags as the remaining crowdb-tree sources.
@@ -127,6 +127,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut files = Vec::new();
     collect_cc(&src, &mut files)?;
     collect_cc(&common_src, &mut files)?;
+
+    println!("cargo:rerun-if-env-changed=CMAKE_CXX_COMPILER_LAUNCHER");
+    if let Ok(launcher) = std::env::var("CMAKE_CXX_COMPILER_LAUNCHER") {
+        let launcher = launcher.trim();
+        if !launcher.is_empty() {
+            let cxx = std::env::var("CXX").unwrap_or_else(|_| "c++".to_owned());
+            if cxx.split_whitespace().next() != Some(launcher) {
+                std::env::set_var("CXX", format!("{launcher} {cxx}"));
+            }
+        }
+    }
 
     let mut build = cc::Build::new();
     build

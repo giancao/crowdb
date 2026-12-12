@@ -17,7 +17,13 @@ use crowdb_console_shared::{
 use crowdb_protocol::{port::namespace::assign_process_ports, ServicePort};
 use std::{collections::HashMap, path::Path, time::Duration};
 
-fn configuration(node: &NodeEntry, rpc: u16, seed: &str, options: &TestSetup) -> TestResult<String> {
+async fn configuration(
+    ctx: &OpContext,
+    node: &NodeEntry,
+    rpc: u16,
+    seed: &str,
+    options: &TestSetup,
+) -> TestResult<String> {
     let generated = diskio_config(
         &DiskioDeployRequest {
             instance_id: 30_000 + node.id,
@@ -31,13 +37,46 @@ fn configuration(node: &NodeEntry, rpc: u16, seed: &str, options: &TestSetup) ->
         },
         node,
     );
-    with_tunables(
+    let configured = with_tunables(
         &generated,
         &[
             ("server", "rpc_workers", options.diskio_rpc_workers),
             ("metrics", "interval_secs", options.metrics_interval),
         ],
-    )
+    )?;
+    let mut profile: toml::Table = toml::from_str(&configured)?;
+    profile
+        .get_mut("group0")
+        .and_then(toml::Value::as_table_mut)
+        .ok_or("generated DiskIO configuration lacks group0")?
+        .insert("auto_discover_disks".into(), false.into());
+    let mut disks = Vec::new();
+    for (id, geometry) in ctx
+        .sysmd()
+        .list_disks_in_group(node.rack_id, node.id, node.id * 100 + 1)
+        .await?
+    {
+        let capacity = geometry
+            .zone_size_units
+            .checked_mul(u64::from(geometry.unit_size_bytes))
+            .ok_or("zone capacity overflow")?;
+        let mut disk = toml::Table::new();
+        disk.insert("id".into(), format!("{:x}:{:x}", id.high, id.low).into());
+        disk.insert("path".into(), "".into());
+        disk.insert(
+            "zone_capacities".into(),
+            toml::Value::Array(vec![
+                i64::try_from(capacity)?.into();
+                usize::try_from(geometry.zone_count)?
+            ]),
+        );
+        disks.push(toml::Value::Table(disk));
+    }
+    if disks.is_empty() {
+        return Err("DiskIO measurement requires admitted disks".into());
+    }
+    profile.insert("disk".into(), disks.into());
+    Ok(toml::to_string(&profile)?)
 }
 
 /// Start one instance per node and wait until Group 0 lists each with the
@@ -57,7 +96,7 @@ pub async fn start(ctx: &OpContext, workspace: &Path, options: &TestSetup) -> Te
         std::fs::create_dir_all(&logs)?;
         std::fs::create_dir_all(directory.join("conf"))?;
         let config = directory.join("conf/crowdb_diskio_config.toml");
-        std::fs::write(&config, configuration(node, rpc, &seed, options)?)?;
+        std::fs::write(&config, configuration(ctx, node, rpc, &seed, options).await?)?;
         // Readiness is the registration below: it proves the synchronization
         // with KV and the published ownership.
         let launch = service::launch(

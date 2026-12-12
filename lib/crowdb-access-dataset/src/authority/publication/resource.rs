@@ -5,12 +5,12 @@ use super::{candidate, identity::PublicationIdentity, retirement, PublicationMod
 use crate::{
     authority::snapshot_resource::{encode_snapshot, SnapshotResource, CANDIDATE_LIFETIME_SECONDS},
     key, AuthorityError, CasOutcome, DatasetAuthority, DatasetError, DatasetIdentity, PublicationState,
-    SnapshotId, SnapshotPublication, SnapshotRecord,
+    SnapshotId, SnapshotPublication,
 };
 
 pub(super) struct PublicationResource {
     pub reused: Option<SnapshotId>,
-    pub gc_after: Option<u64>,
+    pub gc_after: u64,
 }
 
 impl DatasetAuthority {
@@ -30,7 +30,7 @@ impl DatasetAuthority {
             let stored = SnapshotResource::decode(&value.bytes)?;
             return Ok(PublicationResource {
                 reused: self
-                    .reuse_publication_resource(identity, prepared, &stored.record, mode)
+                    .reuse_publication_resource(identity, prepared, &stored, mode)
                     .await?,
                 gc_after: stored.gc_after,
             });
@@ -38,12 +38,7 @@ impl DatasetAuthority {
         if resolved.retired {
             return Err(DatasetError::InvalidPublicationState.into());
         }
-        if !resolved.legacy
-            && matches!(
-                mode,
-                PublicationMode::LegacyPrepare | PublicationMode::LegacyPublish
-            )
-        {
+        if matches!(mode, PublicationMode::V1Prepare | PublicationMode::V1Publish) {
             let current = self.store.get(&key::head(identity)?).await?;
             let observed = super::super::head::reference(current.as_ref())?;
             if observed.latest != prepared.parent {
@@ -52,7 +47,7 @@ impl DatasetAuthority {
                 });
             }
         }
-        let gc_after = Some(self.reclaim_time().saturating_add(CANDIDATE_LIFETIME_SECONDS));
+        let gc_after = self.reclaim_time().saturating_add(CANDIDATE_LIFETIME_SECONDS);
         let bytes = encode_snapshot(prepared, gc_after)?;
         self.reserve_dataset_resource(identity, snapshot_key.clone())
             .await?;
@@ -69,10 +64,11 @@ impl DatasetAuthority {
         &self,
         identity: &DatasetIdentity,
         prepared: &SnapshotPublication,
-        existing: &SnapshotRecord,
+        resource: &SnapshotResource,
         mode: PublicationMode,
     ) -> Result<Option<SnapshotId>, AuthorityError> {
         let snapshot = prepared.snapshot;
+        let existing = &resource.record;
         let parent = prepared.parent;
         let operation = prepared.operation;
         let manifest_bytes = &prepared.manifest;
@@ -88,16 +84,20 @@ impl DatasetAuthority {
         }
         if let PublicationMode::Resource(initial) = mode {
             if let Some(content) = self.snapshot_candidate(identity, snapshot).await? {
-                let reusable = matches!(content.version, 2 | 3);
-                let expected = candidate::binding(snapshot, parent, operation, manifest_bytes, initial);
+                let expected = candidate::binding(
+                    snapshot,
+                    parent,
+                    operation,
+                    manifest_bytes,
+                    initial,
+                    resource.gc_after,
+                );
                 if !content.same_content(&expected) {
                     return Err(AuthorityError::AlreadyExists);
                 }
                 // The content binding follows all immutable Manifest and inspection rows.
                 // Initial membership and payload owners are checked by final completion.
-                if reusable {
-                    return Ok(Some(snapshot));
-                }
+                return Ok(Some(snapshot));
             }
         } else {
             if existing.publication.state == PublicationState::Published
@@ -107,7 +107,7 @@ impl DatasetAuthority {
                     .is_some_and(|c| c.version == 2)
                     || self.snapshot_commit(identity, snapshot).await?.is_some())
             {
-                if matches!(mode, PublicationMode::LegacyPublish) {
+                if matches!(mode, PublicationMode::V1Publish) {
                     return self
                         .advance_head(identity, None, parent, snapshot)
                         .await

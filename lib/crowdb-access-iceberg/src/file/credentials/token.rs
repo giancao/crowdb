@@ -11,9 +11,10 @@ use crate::key::{CatalogId, NamespaceId, OperationId, TableId};
 
 use super::{FileCredentials, FileGrant, FileGrantError, FileOperations};
 
-const CLAIM_BYTES: usize = 123;
+const NAMESPACE_OFFSET: usize = 123;
+const CLAIM_BYTES: usize = NAMESPACE_OFFSET + 16;
 const TOKEN_BYTES: usize = CLAIM_BYTES + 32;
-const TOKEN_CHARACTERS: usize = 207;
+const TOKEN_CHARACTERS: usize = 228;
 type Signer = Hmac<Sha256>;
 
 pub struct FileGrantIssuer {
@@ -90,7 +91,7 @@ impl FileGrantIssuer {
         context: CatalogContext,
         now_ms: u64,
     ) -> Result<FileCredentials, FileGrantError> {
-        if ![TOKEN_CHARACTERS, 228].contains(&session_token.len()) {
+        if session_token.len() != TOKEN_CHARACTERS {
             return Err(FileGrantError::Invalid);
         }
         if let Some(cached) = self.validated.load().get(session_token) {
@@ -100,7 +101,7 @@ impl FileGrantIssuer {
         let bytes = URL_SAFE_NO_PAD
             .decode(session_token)
             .map_err(|_| FileGrantError::Invalid)?;
-        if ![TOKEN_BYTES, TOKEN_BYTES + 16].contains(&bytes.len()) {
+        if bytes.len() != TOKEN_BYTES {
             return Err(FileGrantError::Invalid);
         }
         let claim_bytes = bytes.len() - 32;
@@ -164,7 +165,7 @@ fn validate_request(grant: &FileGrant, context: CatalogContext, now_ms: u64) -> 
 
 fn encode(grant: &FileGrant) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(TOKEN_BYTES);
-    bytes.push(if grant.storage_namespace.is_some() { 2 } else { 1 });
+    bytes.push(2);
     bytes.extend_from_slice(grant.context.catalog.as_bytes());
     bytes.extend_from_slice(&grant.context.activation_epoch.to_be_bytes());
     bytes.extend_from_slice(grant.table.as_bytes());
@@ -175,15 +176,12 @@ fn encode(grant: &FileGrant) -> Vec<u8> {
     bytes.extend_from_slice(&grant.operations.0.to_be_bytes());
     bytes.extend_from_slice(&grant.max_request_bytes.to_be_bytes());
     bytes.extend_from_slice(&grant.max_file_bytes.to_be_bytes());
-    if let Some(namespace) = grant.storage_namespace {
-        bytes.extend_from_slice(namespace.as_bytes());
-    }
+    bytes.extend_from_slice(grant.storage_namespace.as_bytes());
     bytes
 }
 
 fn decode(bytes: &[u8]) -> Result<FileGrant, FileGrantError> {
-    if !((bytes.len() == CLAIM_BYTES && bytes[0] == 1) || (bytes.len() == CLAIM_BYTES + 16 && bytes[0] == 2))
-    {
+    if bytes.len() != CLAIM_BYTES || bytes[0] != 2 {
         return Err(FileGrantError::Invalid);
     }
     let array = |start, end| bytes.get(start..end).ok_or(FileGrantError::Invalid);
@@ -195,11 +193,8 @@ fn decode(bytes: &[u8]) -> Result<FileGrant, FileGrantError> {
         ))
     };
     Ok(FileGrant {
-        storage_namespace: if bytes[0] == 2 {
-            Some(NamespaceId::from_bytes(&bytes[CLAIM_BYTES..]).map_err(|_| FileGrantError::Invalid)?)
-        } else {
-            None
-        },
+        storage_namespace: NamespaceId::from_bytes(&bytes[NAMESPACE_OFFSET..])
+            .map_err(|_| FileGrantError::Invalid)?,
         context: CatalogContext {
             catalog: CatalogId::from_bytes(array(1, 17)?).map_err(|_| FileGrantError::Invalid)?,
             activation_epoch: number(17)?,

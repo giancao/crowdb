@@ -62,6 +62,64 @@ impl TestMetadata {
     }
 }
 
+/// Create the parents of a single admitted online disk in a fresh metadata store.
+#[allow(dead_code)]
+pub async fn admit_single_disk(hardware: &HardwareClient, key: &crowdb_protocol::key::DiskKey) {
+    use crowdb_protocol::{
+        common::{HwStatus, NodeValue, RackValue},
+        diskdb::rpc::{DiskGroupValue, DiskValue},
+    };
+    hardware
+        .add_rack(
+            key.rack_id,
+            &RackValue {
+                status: HwStatus::Up as i32,
+                node_ids: vec![key.node_id],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    hardware
+        .add_node(
+            key.rack_id,
+            key.node_id,
+            &NodeValue {
+                status: HwStatus::Up as i32,
+                disk_group_ids: vec![key.disk_group_id],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    hardware
+        .add_disk_group(
+            key.rack_id,
+            key.node_id,
+            key.disk_group_id,
+            &DiskGroupValue {
+                status: HwStatus::Up as i32,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    crowdb_paxos_kv_client::test_storage::admit_metadata_disk(
+        hardware,
+        key,
+        DiskValue {
+            status: HwStatus::Up as i32,
+            capacity_units: 128,
+            zone_size_units: 128,
+            zone_count: 1,
+            unit_size_bytes: 4096,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+}
+
 impl Drop for TestMetadata {
     fn drop(&mut self) {
         self.store.stop();

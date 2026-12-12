@@ -114,7 +114,7 @@ struct TestRdmaTransport
         pools->effective_capacity.max_send_wr = transport.config_.sq_depth;
         RdmaTransport::set_connection_pools(connection.get(), pools);
         connection->transport_handle = reinterpret_cast<uint64_t>(qp);
-        transport.completion_queues_[0]->connections.push_back({connection, std::move(pools)});
+        transport.completion_queues_[0]->connections.push_back({.connection = connection, .pools = std::move(pools)});
     }
 
     static void install_device_for_tests(RdmaTransport &transport, const std::shared_ptr<RdmaDevice> &device)
@@ -192,16 +192,19 @@ struct TestRdmaTransport
     static void set_cq(RdmaTransport &transport, ibv_cq *cq, uint32_t index = 0)
     {
         transport.completion_queues_[index]->cq = cq;
-        if (cq == nullptr)
+        if (cq == nullptr) {
             transport.event_engine_ = nullptr;
+        }
     }
 
     static void set_cq_polling(RdmaTransport &transport, bool polling, uint32_t index = 0)
     {
-        if (polling)
+        if (polling) {
             transport.completion_queues_[index]->polling.test_and_set(std::memory_order_acquire);
-        else
+        }
+        else {
             transport.completion_queues_[index]->polling.clear(std::memory_order_release);
+        }
     }
 
     static std::shared_ptr<void> bind_cq(const std::shared_ptr<Connection> &connection, uint32_t index)

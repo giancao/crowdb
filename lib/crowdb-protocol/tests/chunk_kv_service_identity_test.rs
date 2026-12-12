@@ -13,7 +13,7 @@ fn current_owner_registration_requires_its_process_and_load_fields() {
     };
     let encoded = serde_json::to_vec(&current).unwrap();
     assert_eq!(serde_json::from_slice::<ChunkKvExtra>(&encoded).unwrap(), current);
-    for field in ["process_epoch", "partition_loads"] {
+    for field in ["process_epoch", "partition_loads", "max_hosted_partitions"] {
         let mut partial = serde_json::to_value(&current).unwrap();
         partial.as_object_mut().unwrap().remove(field);
         assert!(

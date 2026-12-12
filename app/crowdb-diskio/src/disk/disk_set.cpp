@@ -25,7 +25,7 @@ void DiskSet::add(std::shared_ptr<Disk> disk)
 bool DiskSet::remove_disk(DiskId disk_id)
 {
     auto current = disk_map_.load(std::memory_order_acquire);
-    if (current->find(disk_id) == current->end()) {
+    if (!current->contains(disk_id)) {
         return false;
     }
     auto next    = std::make_shared<DiskMap>(*current);

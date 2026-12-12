@@ -36,8 +36,7 @@ pub struct DiskStorageRecord {
     pub backend: DiskBackend,
     pub backing_identity: String,
     /// Verified physical resource, separate from logical usable geometry.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub physical_backing: Option<PhysicalBacking>,
+    pub physical_backing: PhysicalBacking,
     /// None means the medium class has not been established.
     pub media_type: Option<i32>,
     pub sparse: bool,
@@ -88,19 +87,6 @@ fn canonical_backing_identity(identity: &str) -> bool {
 }
 
 impl DiskStorageRecord {
-    /// Physical bytes include any tail excluded from whole-zone allocation.
-    #[must_use]
-    pub fn physical_capacity_bytes(&self) -> Option<u64> {
-        self.physical_backing
-            .as_ref()
-            .map(|backing| backing.capacity_bytes)
-            .or_else(|| {
-                self.geometry
-                    .capacity_units
-                    .checked_mul(u64::from(self.geometry.unit_size_bytes))
-            })
-    }
-
     /// One retained identity survives removal from active disk membership.
     #[must_use]
     pub fn key(&self) -> String {
@@ -129,7 +115,7 @@ impl DiskStorageRecord {
     /// # Errors
     /// Returns the invalid field category without interpreting another version.
     pub fn validate(&self) -> Result<(), &'static str> {
-        if !matches!(self.version, 1 | 2) {
+        if self.version != 2 {
             return Err("unsupported disk storage version");
         }
         if self.operation_id.is_empty() || self.backing_identity.is_empty() {
@@ -144,25 +130,19 @@ impl DiskStorageRecord {
         {
             return Err("invalid disk storage media type");
         }
-        match (self.version, &self.physical_backing) {
-            (1, None) => {}
-            (2, Some(backing)) => {
-                backing.validate()?;
-                let logical = self
-                    .geometry
-                    .capacity_units
-                    .checked_mul(u64::from(self.geometry.unit_size_bytes))
-                    .ok_or("logical disk capacity overflows")?;
-                if backing.capacity_bytes < logical
-                    || !canonical_backing_identity(&self.backing_identity)
-                    || (self.backend == DiskBackend::File && !self.backing_identity.starts_with("file:"))
-                    || (self.backend == DiskBackend::BlockDevice
-                        && !self.backing_identity.starts_with("device:"))
-                {
-                    return Err("physical backing differs from disk geometry or backend");
-                }
-            }
-            _ => return Err("disk storage version and physical backing differ"),
+        let backing = &self.physical_backing;
+        backing.validate()?;
+        let logical = self
+            .geometry
+            .capacity_units
+            .checked_mul(u64::from(self.geometry.unit_size_bytes))
+            .ok_or("logical disk capacity overflows")?;
+        if backing.capacity_bytes < logical
+            || !canonical_backing_identity(&self.backing_identity)
+            || (self.backend == DiskBackend::File && !self.backing_identity.starts_with("file:"))
+            || (self.backend == DiskBackend::BlockDevice && !self.backing_identity.starts_with("device:"))
+        {
+            return Err("physical backing differs from disk geometry or backend");
         }
         let geometry = &self.geometry;
         if crate::diskdb::rpc::DiskType::try_from(geometry.disk_type).is_err()

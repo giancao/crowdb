@@ -7,6 +7,7 @@ const BUCKET_NAME_KIND: u8 = 1;
 const OBJECT_KIND: u8 = 2;
 const MULTIPART_INDEX_KIND: u8 = 3;
 const MULTIPART_UPLOAD_KIND: u8 = 4;
+const CLEANUP_RECORD_KIND: u8 = 5;
 const MULTIPART_SESSION_ENTRY: u8 = 0;
 const MULTIPART_PART_ENTRY: u8 = 1;
 const MULTIPART_GENERATION_ENTRY: u8 = 2;
@@ -66,11 +67,18 @@ impl MetadataKey {
         end
     }
 
+    /// Starts every raw metadata key sharing one immutable bucket identity.
+    #[must_use]
+    pub fn bucket_prefix(tenant: &TenantId, bucket: BucketId) -> Vec<u8> {
+        let mut key = namespace_prefix(tenant);
+        key.extend_from_slice(bucket.as_bytes());
+        key
+    }
+
     /// Ends every raw metadata key sharing one immutable bucket identity.
     #[must_use]
-    pub(crate) fn bucket_end(tenant: &TenantId, bucket: BucketId) -> Vec<u8> {
-        let mut end = namespace_prefix(tenant);
-        end.extend_from_slice(bucket.as_bytes());
+    pub fn bucket_end(tenant: &TenantId, bucket: BucketId) -> Vec<u8> {
+        let mut end = Self::bucket_prefix(tenant, bucket);
         increment_lexicographic(&mut end);
         end
     }
@@ -321,6 +329,22 @@ impl MetadataKey {
         Ok(key)
     }
 
+    /// Starts the retained part-generation interval of one upload.
+    #[must_use]
+    pub fn multipart_generation_prefix(tenant: &TenantId, bucket: BucketId, upload_id: &[u8; 16]) -> Vec<u8> {
+        let mut key = Self::multipart_upload_prefix(tenant, bucket, upload_id);
+        key.push(MULTIPART_GENERATION_ENTRY);
+        key
+    }
+
+    /// Ends the retained part-generation interval of one upload.
+    #[must_use]
+    pub fn multipart_generation_end(tenant: &TenantId, bucket: BucketId, upload_id: &[u8; 16]) -> Vec<u8> {
+        let mut key = Self::multipart_generation_prefix(tenant, bucket, upload_id);
+        increment_lexicographic(&mut key);
+        key
+    }
+
     /// Identifies an immutable generation retained after part-number replacement.
     ///
     /// # Errors
@@ -340,6 +364,32 @@ impl MetadataKey {
         key.extend_from_slice(&number.to_be_bytes());
         key.extend_from_slice(&revision.to_be_bytes());
         Ok(key)
+    }
+
+    /// Starts the deleted-object cleanup record interval for one bucket.
+    #[must_use]
+    pub fn cleanup_prefix(tenant: &TenantId, bucket: BucketId) -> Vec<u8> {
+        let mut key = namespace_prefix(tenant);
+        key.extend_from_slice(bucket.as_bytes());
+        key.push(CLEANUP_RECORD_KIND);
+        key
+    }
+
+    /// Ends the deleted-object cleanup record interval for one bucket.
+    #[must_use]
+    pub fn cleanup_end(tenant: &TenantId, bucket: BucketId) -> Vec<u8> {
+        let mut key = namespace_prefix(tenant);
+        key.extend_from_slice(bucket.as_bytes());
+        key.push(CLEANUP_RECORD_KIND + 1);
+        key
+    }
+
+    /// Identifies one durable deleted-object cleanup record inside one bucket.
+    #[must_use]
+    pub fn cleanup_record(tenant: &TenantId, bucket: BucketId, cleanup_id: &[u8; 16]) -> Vec<u8> {
+        let mut key = Self::cleanup_prefix(tenant, bucket);
+        key.extend_from_slice(cleanup_id);
+        key
     }
 
     pub(crate) fn matches_multipart_index(tenant: &TenantId, key: &[u8], value: &[u8]) -> bool {

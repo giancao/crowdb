@@ -3,12 +3,15 @@
 
 //! Independent lifecycle and task execution runtimes for each maintenance domain.
 
+use super::scanner::ChunkMaintenanceScanner;
 use super::{unix_time_ms, RuntimeContext};
+use crate::compaction::CompactionCoordinator;
 use crate::conversion::ConversionCoordinator;
 use crate::lifecycle::LifecycleHandler;
 use crate::placement_rebalance::PlacementRebalancePlanner;
 use crate::placement_repair::PlacementRepairCoordinator;
 use crate::repair::RepairCoordinator;
+use crowdb_protocol::chunk_domain::ChunkDomain;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{info, warn};
@@ -79,49 +82,19 @@ impl RuntimeContext {
                 }
             })
         };
-        let conversion_scan_handle = config.conversion.enabled.then(|| {
-            let conversion = Arc::clone(conversion);
-            let authority = Arc::clone(&range_guard);
-            let mut stop = stop_rx.clone();
-            let interval = Duration::from_secs(config.conversion.scan_interval_secs);
-            tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(interval);
-                loop {
-                    tokio::select! {
-                        _ = ticker.tick() => {
-                            match authority.capture().scope(conversion.trigger_configured_batch(false, 256, unix_time_ms())).await {
-                                Ok(accepted_chunks) if accepted_chunks > 0 => {
-                                    info!(accepted_chunks, "automatic mirror-to-EC scan admitted chunks");
-                                }
-                                Ok(_) => {}
-                                Err(error) => warn!(%error, "automatic mirror-to-EC scan failed"),
-                            }
-                        }
-                        changed = stop.changed() => {
-                            if changed.is_err() || *stop.borrow() {
-                                return;
-                            }
-                        }
-                    }
-                }
-            })
-        });
-        [
-            Some(reservation_reconcile_handle),
-            Some(reservation_admission_handle),
-            conversion_scan_handle,
-        ]
-        .into_iter()
-        .flatten()
-        .collect()
+        vec![reservation_reconcile_handle, reservation_admission_handle]
     }
 
-    pub(super) fn start_repair_workers(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start_maintenance_scanner(
         &self,
+        domain: ChunkDomain,
         handler: &Arc<LifecycleHandler>,
+        conversion: &Arc<ConversionCoordinator>,
+        compaction: Option<&Arc<CompactionCoordinator>>,
         repair: &Arc<RepairCoordinator>,
         placement_repair: &Arc<PlacementRepairCoordinator>,
-    ) -> Vec<tokio::task::JoinHandle<()>> {
+    ) -> Option<tokio::task::JoinHandle<()>> {
         let Self {
             config,
             pool,
@@ -129,51 +102,72 @@ impl RuntimeContext {
             stop_rx,
             ..
         } = self.clone();
-        let placement_repair_scan_handle = config.placement_repair.enabled.then(|| {
-            let placement_repair = Arc::clone(placement_repair);
-            let authority = Arc::clone(&range_guard);
-            let mut stop = stop_rx.clone();
-            let interval = Duration::from_secs(config.placement_repair.scan_interval_secs);
-            tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(interval);
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                loop {
-                    tokio::select! {
-                        _ = ticker.tick() => {
-                            if let Err(error) = authority.capture().scope(placement_repair.scan_batch(256, unix_time_ms())).await {
-                                warn!(%error, "placement repair reconciliation failed");
-                            }
-                        }
-                        changed = stop.changed() => {
-                            if changed.is_err() || *stop.borrow() {
-                                return;
-                            }
-                        }
-                    }
-                }
-            })
-        });
-        let placement_rebalance_handle = config.placement_rebalance.enabled.then(|| {
-        let planner = Arc::new(PlacementRebalancePlanner::new(
-            Arc::clone(handler),
-            Arc::clone(&pool),
-            config.placement_rebalance.clone(),
-        ));
+        let mut scanner =
+            ChunkMaintenanceScanner::new(Arc::clone(handler), config.maintenance_scan.batch_size);
+
+        if config.repair.enabled {
+            scanner = scanner.with_repair(Arc::clone(repair));
+        }
+        if config.placement_repair.enabled {
+            scanner = scanner.with_placement_repair(Arc::clone(placement_repair));
+        }
+        if config.placement_rebalance.enabled {
+            let planner = Arc::new(PlacementRebalancePlanner::new(
+                Arc::clone(handler),
+                Arc::clone(&pool),
+                config.placement_rebalance.clone(),
+            ));
+            scanner = scanner.with_placement_rebalance(
+                planner,
+                config
+                    .placement_rebalance
+                    .scan_interval_secs
+                    .saturating_mul(1_000),
+            );
+        }
+        if domain == ChunkDomain::UserData && config.conversion.enabled {
+            scanner = scanner.with_conversion(Arc::clone(conversion));
+        }
+        if let Some(compaction) =
+            compaction.filter(|_| domain == ChunkDomain::UserData && config.compaction.enabled)
+        {
+            scanner = scanner.with_compaction(Arc::clone(compaction));
+        }
+        if !scanner.has_any_checker() {
+            return None;
+        }
+        let interval = Duration::from_secs(config.maintenance_scan.interval_secs.max(1));
         let authority = Arc::clone(&range_guard);
         let mut stop = stop_rx.clone();
-        let interval = Duration::from_secs(config.placement_rebalance.scan_interval_secs);
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        Some(tokio::spawn(async move {
             loop {
-                tokio::select! {
-                    _ = ticker.tick() => {
-                        match authority.capture().scope(planner.run_once(unix_time_ms())).await {
-                            Ok(moved) if moved > 0 => info!(moved, "cross-domain rebalance moves handed to DiskDB"),
-                            Ok(_) => {}
-                            Err(error) => warn!(%error, "cross-domain rebalance planning failed"),
-                        }
+                if *stop.borrow() {
+                    return;
+                }
+                match authority.capture().scope(scanner.scan_once(unix_time_ms())).await {
+                    Ok(stats)
+                        if stats.conversion_admitted > 0
+                            || stats.compaction_admitted > 0
+                            || stats.repair_admitted > 0
+                            || stats.placement_repair_admitted > 0
+                            || stats.rebalance_moves > 0 =>
+                    {
+                        info!(
+                            ?domain,
+                            chunks = stats.chunks_scanned,
+                            conversion = stats.conversion_admitted,
+                            compaction = stats.compaction_admitted,
+                            repair = stats.repair_admitted,
+                            placement_repair = stats.placement_repair_admitted,
+                            rebalance = stats.rebalance_moves,
+                            "unified chunk maintenance scan admitted work"
+                        );
                     }
+                    Ok(_) => {}
+                    Err(error) => warn!(?domain, %error, "unified chunk maintenance scan failed"),
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(interval) => {}
                     changed = stop.changed() => {
                         if changed.is_err() || *stop.borrow() {
                             return;
@@ -181,43 +175,6 @@ impl RuntimeContext {
                     }
                 }
             }
-        })
-    });
-        let repair_scan_handle = config.repair.enabled.then(|| {
-            let repair = Arc::clone(repair);
-            let authority = Arc::clone(&range_guard);
-            let mut stop = stop_rx.clone();
-            let interval = Duration::from_secs(config.repair.scan_interval_secs);
-            tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(interval);
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                loop {
-                    tokio::select! {
-                        _ = ticker.tick() => {
-                            match authority.capture().scope(repair.scan_batch(256, unix_time_ms())).await {
-                                Ok(accepted) if accepted > 0 => {
-                                    info!(accepted, "read-repair scan admitted tasks");
-                                }
-                                Ok(_) => {}
-                                Err(error) => warn!(%error, "read-repair scan failed"),
-                            }
-                        }
-                        changed = stop.changed() => {
-                            if changed.is_err() || *stop.borrow() {
-                                return;
-                            }
-                        }
-                    }
-                }
-            })
-        });
-        [
-            placement_repair_scan_handle,
-            placement_rebalance_handle,
-            repair_scan_handle,
-        ]
-        .into_iter()
-        .flatten()
-        .collect()
+        }))
     }
 }

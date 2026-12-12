@@ -103,9 +103,12 @@ async fn create_retries_resolve_by_name_and_updates_enforce_independent_writer()
     let other = value(fixture.post(TABLES, "w", Some(&identity), &changed).await, 200).await;
     assert_ne!(other["metadata"]["table-uuid"], created["metadata"]["table-uuid"]);
     let operation: crowdb_access_iceberg::key::OperationId = identity.parse().unwrap();
+    let mut retired_key =
+        crowdb_access_iceberg::key::IcebergKey::catalog_range(fixture.context.catalog).start;
+    retired_key.push(16);
+    retired_key.extend_from_slice(operation.as_bytes());
     assert!(
-        crowdb_access_iceberg::commit::TableCreateJournal::new(fixture.store.clone())
-            .load(fixture.context, operation)
+        crowdb_access_iceberg::catalog::CatalogStore::get(fixture.store.as_ref(), &retired_key)
             .await
             .unwrap()
             .is_none()
@@ -160,9 +163,12 @@ async fn failed_requirement_does_not_publish_or_write_a_phase_journal() {
         value(fixture.request(Method::GET, TABLE, "r", None).await, 200).await,
         before
     );
-    let operation: crowdb_access_iceberg::key::OperationId = identity.parse().unwrap();
-    let journal = crowdb_access_iceberg::commit::TableCommitJournal::new(fixture.store.clone());
-    assert!(journal.load(fixture.context, operation).await.unwrap().is_none());
+    assert!(fixture
+        .store
+        .values
+        .load()
+        .keys()
+        .all(|key| crowdb_access_iceberg::key::StorageKey::decode(key).is_ok()));
     fixture.finish().await;
 }
 

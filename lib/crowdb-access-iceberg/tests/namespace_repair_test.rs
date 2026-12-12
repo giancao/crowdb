@@ -14,7 +14,7 @@ use crowdb_access_iceberg::record::StorageRecord;
 use fixture::TestNamespace;
 
 #[tokio::test]
-async fn repair_removes_stale_mappings_but_preserves_live_and_unresolved_reservations() {
+async fn repair_removes_stale_mappings_but_publishes_matching_resource_reservations() {
     let fixture = TestNamespace::new().await;
     let live = fixture.authority(None, &["live"]);
     fixture.publish(&live).await;
@@ -27,7 +27,7 @@ async fn repair_removes_stale_mappings_but_preserves_live_and_unresolved_reserva
         .await;
     let reserved = fixture.authority(None, &["reserved"]);
     let mut mapping = fixture.publish(&reserved).await;
-    mapping.state = NamespaceMappingState::Reserved;
+    mapping.state = NamespaceMappingState::ReservedResource;
     mapping.operation = OperationId::random();
     let reserved_key = name_key(mapping.catalog, mapping.parent, &mapping.name).unwrap();
     fixture
@@ -37,8 +37,8 @@ async fn repair_removes_stale_mappings_but_preserves_live_and_unresolved_reserva
         .repair_page(fixture.context, None)
         .await
         .unwrap();
-    assert_eq!(page.completed, 2);
-    assert_eq!(page.failures.len(), 1);
+    assert_eq!(page.completed, 3);
+    assert!(page.failures.is_empty());
     assert!(page.continuation.is_none());
     assert!(fixture
         .store

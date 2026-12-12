@@ -24,6 +24,11 @@ impl DiskioClient {
         durability: Durability,
         options: OperationOptions,
     ) -> DiskioResult<()> {
+        if data.len() > crate::DISKIO_DATA_CAPACITY as usize {
+            return self
+                .write_views(target, offset, vec![data], durability, options)
+                .await;
+        }
         self.write_payload(
             target,
             offset,
@@ -158,6 +163,18 @@ impl DiskioClient {
                 self.wire
                     .write_segment_bytes(&self.server, connection, target, data.clone())
             }
+            WritePayload::Padded {
+                views,
+                padding,
+                physical,
+            } => self.wire.write_padded_views(
+                &self.server,
+                connection,
+                target,
+                views.to_vec(),
+                padding,
+                u32::try_from(*physical).expect("bounded physical frame"),
+            ),
             WritePayload::Views(views) => self.wire.write_segment_views(
                 &self.server,
                 connection,

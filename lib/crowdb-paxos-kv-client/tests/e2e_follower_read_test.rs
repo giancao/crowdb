@@ -1,9 +1,9 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! Acceptance tests for R26 + R29: `read_endpoint_policy = AnyReplica`
+//! Acceptance tests for follower reads: `read_endpoint_policy = AnyReplica`
 //! distributes `MinSlot` reads across replicas, leaves linearizable reads
-//! on the leader, preserves the default `Leader` policy, and — via R29's
+//! on the leader, preserves the default `Leader` policy, and — on a
 //! 3-node cluster — exercises the `NotLeader`-hint fallback end-to-end
 //! when a follower lags behind the client's `min_slot`.
 //!
@@ -372,7 +372,7 @@ async fn any_replica_linearizable_still_targets_leader() {
 }
 
 /// Default `Leader` policy: `MinSlot` reads route to the leader just like
-/// before R26. `read_endpoint_distributed` stays at zero (the selector
+/// before follower reads existed. `read_endpoint_distributed` stays at zero (the selector
 /// never fires).
 #[tokio::test]
 async fn leader_policy_unchanged_for_minslot() {
@@ -561,7 +561,7 @@ async fn follow_scan_not_leader_parser_extracts_endpoint() {
     assert_eq!(parse("not leader; retry scan  http://x"), None);
 }
 
-// ─── R39: LeastConnections / Latency policies ───────────────────────
+// ─── LeastConnections / Latency policies ───────────────────────
 
 fn least_connections_config(seed: String) -> ClientConfig {
     let mut cfg = ClientConfig::new(vec![seed]);

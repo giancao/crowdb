@@ -1,6 +1,6 @@
 use sha2::{Digest, Sha256};
 
-use crate::catalog::{Capabilities, CatalogAuthority, ClearBounds};
+use crate::catalog::{validate_display_name, Capabilities, ClearBounds};
 use crate::error::ValidationError;
 use crate::key::{CatalogId, OperationId};
 
@@ -42,14 +42,8 @@ impl ManagementRequest {
         if self.principal.is_empty() || self.principal.len() > 256 || self.principal.contains('\0') {
             return Err(ValidationError::Text);
         }
-        if self.display_name.is_empty() || self.display_name.len() > 1024 || self.display_name.contains('\0')
-        {
-            return Err(ValidationError::Text);
-        }
-        CatalogAuthority::new(
-            CatalogId::from_bytes(self.identity.operation.as_bytes())?,
-            self.display_name.clone(),
-        )?;
+        validate_display_name(&self.display_name)?;
+        CatalogId::from_bytes(self.identity.operation.as_bytes())?;
         if (self.action == ManagementAction::Initialize) != (self.expected_epoch == 0)
             || (self.action == ManagementAction::Clear) != self.confirmation.is_some()
             || (self.action == ManagementAction::Activate) != self.capabilities.is_some()

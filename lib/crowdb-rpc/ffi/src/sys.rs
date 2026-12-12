@@ -135,7 +135,7 @@ pub type crowdb_rpc_on_complete = Option<
     ),
 >;
 
-// ── Custom server handler dispatch (R115: Rust server handlers) ──
+// ── Custom server handler dispatch (Rust server handlers) ──
 pub type crowdb_rpc_handler_fn = Option<
     unsafe extern "C" fn(
         request_id: u64,
@@ -473,7 +473,7 @@ extern "C" {
         msg_type: u16,
     ) -> crowdb_rpc_status;
 
-    // ── Client-side request handler dispatch (R114) ───────────────
+    // ── Client-side request handler dispatch ───────────────
     pub fn crowdb_rpc_client_register_handler(
         client: crowdb_rpc_client_t,
         msg_type: u16,
@@ -485,7 +485,7 @@ extern "C" {
 
     pub fn crowdb_rpc_client_set_transport(client: crowdb_rpc_client_t, server: crowdb_rpc_server_t);
 
-    // ── Server-side request-response correlation (R114) ───────────
+    // ── Server-side request-response correlation ───────────
     pub fn crowdb_rpc_server_set_request_client(server: crowdb_rpc_server_t, client: crowdb_rpc_client_t);
     pub fn crowdb_rpc_server_route_connection(server: crowdb_rpc_server_t, conn: crowdb_rpc_conn_t);
 

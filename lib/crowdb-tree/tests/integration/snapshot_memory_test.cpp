@@ -26,6 +26,15 @@
 #    include <malloc.h>
 #    include <unistd.h>
 
+#    ifdef __has_feature
+#        if __has_feature(thread_sanitizer)
+#            define CROWDB_TEST_TSAN_ALLOCATOR
+#        endif
+#    endif
+#    ifdef CROWDB_TEST_TSAN_ALLOCATOR
+#        include <sanitizer/allocator_interface.h>
+#    endif
+
 namespace crowdb::tree
 {
 namespace
@@ -40,11 +49,26 @@ size_t resident_bytes()
     return resident_pages * static_cast<size_t>(sysconf(_SC_PAGESIZE));
 }
 
+size_t snapshot_memory_bytes()
+{
+#    ifdef CROWDB_TEST_TSAN_ALLOCATOR
+    // TSan retains shadow pages after free. Measure live application allocations
+    // so the same bound still detects retained encoded pages.
+    return __sanitizer_get_current_allocated_bytes();
+#    else
+    return resident_bytes();
+#    endif
+}
+
 // Reserve the device before sampling allocations. Page store growth must not be
 // confused with encoded snapshot pages retained after their writes complete.
 class TestSnapshotBufferStore final : public PageStore, public AsyncPageStore
 {
   public:
+    using PageStore::submit_fsync;
+    using PageStore::submit_read;
+    using PageStore::submit_write;
+
     TestSnapshotBufferStore() : bytes_(96 * 1024 * 1024)
     {
     }
@@ -57,7 +81,7 @@ class TestSnapshotBufferStore final : public PageStore, public AsyncPageStore
     Status write_at(uint64_t off, const uint8_t *buf, size_t len) override
     {
         if (baseline > 0 && !prepared_bytes.has_value()) {
-            const auto current = resident_bytes();
+            const auto current = snapshot_memory_bytes();
             prepared_bytes     = current > baseline ? current - baseline : 0;
         }
         if (off > bytes_.size() || len > bytes_.size() - off) {
@@ -71,7 +95,7 @@ class TestSnapshotBufferStore final : public PageStore, public AsyncPageStore
     Status write_typed_at(PagePurpose purpose, uint64_t off, const uint8_t *buf, size_t len) override
     {
         if (purpose == PagePurpose::kPageIndex && prepared_bytes.has_value() && !retained_bytes.has_value()) {
-            const auto current = resident_bytes();
+            const auto current = snapshot_memory_bytes();
             retained_bytes     = current > baseline ? current - baseline : 0;
         }
         return write_at(off, buf, len);
@@ -201,7 +225,7 @@ TEST_P(SnapshotMemoryTest, ReleasesCompletedPageBuffersBeforeWritingMetadata)
             ASSERT_TRUE(tree.apply(i + 1, batch).ok());
         }
         ASSERT_TRUE(tree.flush().ok());
-        store.baseline = resident_bytes();
+        store.baseline = snapshot_memory_bytes();
         ASSERT_GT(store.baseline, 0U);
         if (GetParam()) {
             std::atomic<bool> complete{false};
@@ -223,10 +247,10 @@ TEST_P(SnapshotMemoryTest, ReleasesCompletedPageBuffersBeforeWritingMetadata)
         ASSERT_TRUE(store.retained_bytes.has_value());
         ASSERT_TRUE(store.prepared_bytes.has_value());
         const auto prepared_bytes = store.prepared_bytes.value_or(std::numeric_limits<size_t>::max());
-        std::cout << "Snapshot prepared RSS growth: " << prepared_bytes << " bytes\n";
+        std::cout << "Snapshot prepared memory growth: " << prepared_bytes << " bytes\n";
         EXPECT_LT(prepared_bytes, 48U * 1024 * 1024) << "snapshot preparation retained device padding for every page";
         const auto retained_bytes = store.retained_bytes.value_or(std::numeric_limits<size_t>::max());
-        std::cout << "Snapshot retained RSS growth: " << retained_bytes << " bytes\n";
+        std::cout << "Snapshot retained memory growth: " << retained_bytes << " bytes\n";
         EXPECT_LT(retained_bytes, 8U * 1024 * 1024) << "completed page writes still retain their encoded buffers";
     }
     config.async_page_store = nullptr;

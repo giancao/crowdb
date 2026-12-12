@@ -73,7 +73,7 @@ pub struct FileDelegationLimits {
 
 #[derive(Clone, Copy, Debug)]
 pub struct FileDelegationTarget {
-    pub storage_namespace: Option<crate::key::NamespaceId>,
+    pub storage_namespace: crate::key::NamespaceId,
     pub table: TableId,
     pub format_version: u8,
     pub staged: bool,

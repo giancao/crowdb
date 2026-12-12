@@ -133,6 +133,7 @@ impl Drop for RequestGuard {
 pub struct ChunkdbMetrics {
     pub requests: Arc<RequestMetrics>,
     pub conversion: Arc<ConversionMetrics>,
+    pub compaction: Arc<CompactionMetrics>,
     pub repair: Arc<RepairMetrics>,
     pub placement: Arc<PlacementMetrics>,
     pub allocate_inflight: Arc<Gauge>,
@@ -155,6 +156,7 @@ impl ChunkdbMetrics {
         Self {
             requests: Arc::new(RequestMetrics::register(registry)),
             conversion: Arc::new(ConversionMetrics::register(registry)),
+            compaction: Arc::new(CompactionMetrics::register(registry)),
             repair: Arc::new(RepairMetrics::register(registry)),
             placement: Arc::new(PlacementMetrics::register(registry)),
             allocate_inflight: registry.register_gauge("allocate.inflight.g"),
@@ -449,6 +451,100 @@ impl ConversionMetrics {
             mirror_segments_retired: self.mirror_segments_retired.snapshot().total,
             active: self.active.snapshot(),
             peak_active: self.peak_active.snapshot(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactionMetricsSnapshot {
+    pub tasks_admitted: u64,
+    pub attempts_started: u64,
+    pub attempts_completed: u64,
+    pub attempts_failed: u64,
+    pub strips_compacted: u64,
+    pub bytes_read: u64,
+    pub bytes_written: u64,
+    pub segments_retired: u64,
+    pub crc_failures: u64,
+    pub active: u64,
+}
+
+/// Metrics for background sealed shared-chunk compaction.
+pub struct CompactionMetrics {
+    tasks_admitted: Arc<Counter>,
+    attempts_started: Arc<Counter>,
+    attempts_completed: Arc<Counter>,
+    attempts_failed: Arc<Counter>,
+    strips_compacted: Arc<Counter>,
+    bytes_read: Arc<Counter>,
+    bytes_written: Arc<Counter>,
+    segments_retired: Arc<Counter>,
+    crc_failures: Arc<Counter>,
+    active: Arc<Gauge>,
+}
+
+impl CompactionMetrics {
+    fn register(registry: &mut MetricsRegistry) -> Self {
+        Self {
+            tasks_admitted: registry.register_counter("compaction.tasks_admitted.c"),
+            attempts_started: registry.register_counter("compaction.attempts_started.c"),
+            attempts_completed: registry.register_counter("compaction.attempts_completed.c"),
+            attempts_failed: registry.register_counter("compaction.attempts_failed.c"),
+            strips_compacted: registry.register_counter("compaction.strips_compacted.c"),
+            bytes_read: registry.register_counter("compaction.bytes_read.c"),
+            bytes_written: registry.register_counter("compaction.bytes_written.c"),
+            segments_retired: registry.register_counter("compaction.segments_retired.c"),
+            crc_failures: registry.register_counter("compaction.crc_failures.c"),
+            active: registry.register_gauge("compaction.active.g"),
+        }
+    }
+
+    pub(crate) fn admit(&self) {
+        self.tasks_admitted.inc();
+    }
+
+    pub(crate) fn start_attempt(&self) {
+        self.attempts_started.inc();
+        self.active.inc();
+    }
+
+    pub(crate) fn record_crc_failure(&self) {
+        self.crc_failures.inc();
+    }
+
+    pub(crate) fn finish_attempt(
+        &self,
+        success: bool,
+        strips_compacted: u64,
+        bytes_read: u64,
+        bytes_written: u64,
+        segments_retired: u64,
+    ) {
+        if success {
+            self.attempts_completed.inc();
+            self.strips_compacted.inc_by(strips_compacted);
+            self.bytes_read.inc_by(bytes_read);
+            self.bytes_written.inc_by(bytes_written);
+            self.segments_retired.inc_by(segments_retired);
+        } else {
+            self.attempts_failed.inc();
+        }
+        self.active.dec();
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> CompactionMetricsSnapshot {
+        CompactionMetricsSnapshot {
+            tasks_admitted: self.tasks_admitted.snapshot().total,
+            attempts_started: self.attempts_started.snapshot().total,
+            attempts_completed: self.attempts_completed.snapshot().total,
+            attempts_failed: self.attempts_failed.snapshot().total,
+            strips_compacted: self.strips_compacted.snapshot().total,
+            bytes_read: self.bytes_read.snapshot().total,
+            bytes_written: self.bytes_written.snapshot().total,
+            segments_retired: self.segments_retired.snapshot().total,
+            crc_failures: self.crc_failures.snapshot().total,
+            active: self.active.snapshot(),
         }
     }
 }

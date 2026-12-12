@@ -4,16 +4,39 @@
 
 #include "btree/flush_operation.h"
 
-#include <array>
-#include <functional>
+#include <atomic>
+#include <memory>
+#include <optional>
 
 namespace crowdb::tree
 {
-class PublishedReadViewContext;
+namespace detail
+{
+// Holds a tree's split administration for one scope when it was free.
+class SplitGate
+{
+  public:
+    explicit SplitGate(std::atomic_flag &flag) : flag_(flag), held_(!flag.test_and_set(std::memory_order_acquire))
+    {
+    }
 
-#ifdef CROWDB_TREE_TEST_UTIL
-void set_between_split_captures_for_tests(std::function<void()> callback);
-#endif
+    ~SplitGate()
+    {
+        if (held_) {
+            flag_.clear(std::memory_order_release);
+        }
+    }
+
+    [[nodiscard]] bool held() const noexcept
+    {
+        return held_;
+    }
+
+  private:
+    std::atomic_flag &flag_;
+    bool              held_;
+};
+} // namespace detail
 
 struct SplitGeneration
 {
@@ -23,26 +46,20 @@ struct SplitGeneration
 
 struct SplitSourceSession
 {
-    static constexpr size_t kMaxSources = 64;
-
     struct Interval
     {
         uint64_t floor    = 0;
         uint64_t frontier = 0;
     };
 
-    std::array<std::shared_ptr<MemTable>, kMaxSources> tables;
-    std::array<Interval, kMaxSources>                  intervals;
-    size_t                                             table_count    = 0;
-    size_t                                             interval_count = 0;
-    SourceWriteOptions                                 limits;
-    std::shared_ptr<PublishedReadViewContext>          baseline;
-    uint64_t                                           generation = 0;
-    uint64_t                                           session    = 0;
-    uint64_t                                           frontier   = 0;
-    bool                                               active     = false;
+    // The prepared tail and the slots it carries, set when it is installed.
+    std::shared_ptr<MemTable> table;
+    std::optional<Interval>   interval;
+    SourceWriteOptions        limits;
+    uint64_t                  session  = 0;
+    uint64_t                  frontier = 0;
+    bool                      active   = false;
 
-    Status             retain(const FrozenSourceView &frozen);
     [[nodiscard]] bool covers(uint64_t floor, uint64_t end) const noexcept;
 };
 

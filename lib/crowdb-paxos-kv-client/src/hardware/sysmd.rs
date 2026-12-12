@@ -48,19 +48,6 @@ pub struct CrowdbSysmdClient {
 }
 
 impl CrowdbSysmdClient {
-    /// Reserve one global disk ID without admitting or opening its medium.
-    pub async fn reserve_disk_id(&self, key: &crowdb_protocol::key::DiskKey) -> Result<()> {
-        self.hw.reserve_disk_id(key).await
-    }
-
-    /// Read retained medium identity without treating it as active membership.
-    pub async fn disk_storage(
-        &self,
-        key: &crowdb_protocol::key::DiskKey,
-    ) -> Result<Option<crowdb_protocol::disk_storage::DiskStorageRecord>> {
-        self.hw.disk_storage(key).await
-    }
-
     /// Retained media prevent parent deletion even after membership removal.
     pub async fn has_retained_disk_storage(
         &self,
@@ -216,16 +203,6 @@ impl CrowdbSysmdClient {
         self.hw.reserve_disk_group_id(key).await
     }
 
-    pub async fn add_disk(
-        &self,
-        rack_id: RackId,
-        node_id: NodeId,
-        dg_id: DiskGroupId,
-        disk_id: &DiskId,
-        value: &DiskValue,
-    ) -> Result<()> {
-        self.hw.add_disk(rack_id, node_id, dg_id, disk_id, value).await
-    }
     pub async fn get_disk(
         &self,
         rack_id: RackId,
@@ -245,38 +222,6 @@ impl CrowdbSysmdClient {
     }
     pub async fn list_all_disks(&self) -> Result<Vec<DiskRecord>> {
         self.hw.list_all_disks().await
-    }
-    pub async fn remove_disk(
-        &self,
-        rack_id: RackId,
-        node_id: NodeId,
-        dg_id: DiskGroupId,
-        disk_id: &DiskId,
-    ) -> Result<()> {
-        self.hw.remove_disk(rack_id, node_id, dg_id, disk_id).await
-    }
-    pub async fn remove_disk_cascade(
-        &self,
-        rack_id: RackId,
-        node_id: NodeId,
-        dg_id: DiskGroupId,
-        disk_id: &DiskId,
-    ) -> Result<()> {
-        self.hw
-            .remove_disk_cascade(rack_id, node_id, dg_id, disk_id)
-            .await
-    }
-    pub async fn set_disk_status(
-        &self,
-        rack_id: RackId,
-        node_id: NodeId,
-        dg_id: DiskGroupId,
-        disk_id: &DiskId,
-        status: HwStatus,
-    ) -> Result<()> {
-        self.hw
-            .set_disk_status(rack_id, node_id, dg_id, disk_id, status)
-            .await
     }
 
     // ── hardware: owner/bind maps + capacity ────────────────────

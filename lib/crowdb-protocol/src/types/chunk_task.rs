@@ -17,20 +17,24 @@ pub const TASK_KIND_FINALIZE_CHUNK: u16 = 5;
 /// Frees what the due cleanup intents of a chunk retired. A chunk has at
 /// most one, under its own id.
 pub const TASK_KIND_CLEANUP_CHUNK: u16 = 6;
+/// Compacts sparse strips of a sealed shared data chunk in place while
+/// preserving logical locations. A chunk has at most one, under its own id.
+pub const TASK_KIND_COMPACT_CHUNK: u16 = 7;
 pub const FINALIZE_CHUNK_KIND_VERSION: u16 = 1;
 pub const CLEANUP_CHUNK_KIND_VERSION: u16 = 1;
+pub const COMPACT_CHUNK_KIND_VERSION: u16 = 1;
 pub const PLACEMENT_REPAIR_KIND_VERSION: u16 = 1;
 pub const RELOCATE_SEGMENT_KIND_VERSION: u16 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlacementRepairTaskPayload {
     pub chunk_id: ChunkId,
-    pub strip_sequence: u32,
+    pub strip_sequence: u16,
     pub placement_priority: i32,
     pub repair_rack: bool,
     pub repair_node: bool,
     pub repair_disk: bool,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub target: Option<RepairTargetCheckpoint>,
 }
 
@@ -67,11 +71,10 @@ pub struct RelocateSegmentTaskPayload {
     pub source: crate::diskdb::rpc::Segment,
     pub target: crate::diskdb::rpc::Segment,
     pub disposition: RelocateSegmentTaskDisposition,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub expected_modify_ts: Option<u64>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub strip_index: Option<u32>,
-    #[serde(default)]
     pub source_free_not_before_ms: u64,
 }
 

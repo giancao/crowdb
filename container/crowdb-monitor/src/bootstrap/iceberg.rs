@@ -127,15 +127,25 @@ impl ManagementCommand<'_> {
     }
 
     async fn execute(&self, arguments: &[&str]) -> Result<Vec<u8>, IcebergBootstrapError> {
-        let server_env = self.credentials.server_env();
+        use std::io::Write;
+        let directory = self.credentials.directory();
+        let mut token = tempfile::NamedTempFile::new_in(directory)?;
+        token.write_all(self.credentials.iceberg_manage_token().as_bytes())?;
+        let seeds = self
+            .seeds
+            .split(',')
+            .map(|seed| seed.trim().to_owned())
+            .collect::<Vec<_>>();
+        let config = self
+            .credentials
+            .access_command_config(&seeds, Some(token.path()))?;
         let output = tokio::time::timeout(
             COMMAND_TIMEOUT,
             Command::new(self.program)
                 .arg("iceberg")
                 .args(arguments)
-                .env("CROWDB_MANAGEMENT_SEEDS", self.seeds)
-                .env("CROWDB_ICEBERG_TOKEN", self.credentials.iceberg_manage_token())
-                .envs(server_env.lines().filter_map(|line| line.split_once('=')))
+                .arg("--config")
+                .arg(config.path())
                 .kill_on_drop(true)
                 .output(),
         )

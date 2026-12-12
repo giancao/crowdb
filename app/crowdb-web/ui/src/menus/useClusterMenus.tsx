@@ -4,7 +4,7 @@ import { serviceLifecycle } from './serviceLifecycle';
 import { storageLifecycleMenu } from './storage';
 import { useCallback } from 'react';
 import { Server, Database, Plus, Trash2, Activity, RotateCw, Square, HardDrive, XCircle } from 'lucide-react';
-import { removeRack, removeNode, removeStore, removeGroup, removeReplica, cancelMembershipChange, retryMembershipChange, stopServer, restartServer, pingNode, setDiskStatus, setDiskGroupStatus, restartDiskdb, stopDiskdb, removeServer, kvServerDeletionWarning, removeDiskdb, removeDiskGroup, removeDisk } from '../api';
+import { removeRack, removeNode, removeStore, removeGroup, removeReplica, cancelMembershipChange, retryMembershipChange, stopServer, restartServer, pingNode, setDiskGroupStatus, restartDiskdb, stopDiskdb, removeDiskdb, removeDiskGroup } from '../api';
 import { Domain } from '../types';
 import type { MenuTarget } from '../topology/TopologyCanvas';
 import type { MenuItemOrSeparator } from '../components/ContextMenu';
@@ -26,7 +26,7 @@ export function useClusterMenus({ onAddNodeCandidate, onManageNodeStorage, manag
       const p = t.parentIds || {};
       if (physicalActive && t.type === 'Server' && isAuxiliaryKind(t.serviceType)) {
         const id = String(t.rawId ?? t.id);
-        return serviceLifecycle(allServers?.find(server => server.id === id) ?? { id, node_id: Number(p.node_id), service_type: t.serviceType, health: 'unknown' }, runMutation, requestDelete);
+        return serviceLifecycle(allServers?.find(server => server.id === id) ?? { id, node_id: Number(p.node_id), service_type: t.serviceType, health: 'unknown' }, runMutation, requestDelete, setDialog);
       }
 
       if (domain === Domain.KV && t.type === 'Datacenter') {
@@ -84,7 +84,7 @@ export function useClusterMenus({ onAddNodeCandidate, onManageNodeStorage, manag
           }
           for (const server of allServers?.filter(server => server.node_id === nodeId) ?? []) {
             if (!server.id) continue;
-            items.push({ id: `manage-${server.id}`, label: serviceInstanceLabel(server.service_type, server.id), hint: server.pid ? 'Running' : 'Stopped', submenu: serviceLifecycle(server, runMutation, requestDelete) });
+            items.push({ id: `manage-${server.id}`, label: serviceInstanceLabel(server.service_type, server.id), hint: server.pid ? 'Running' : 'Stopped', submenu: serviceLifecycle(server, runMutation, requestDelete, setDialog) });
           }
           items.push({
             id: 'ping',
@@ -125,16 +125,10 @@ export function useClusterMenus({ onAddNodeCandidate, onManageNodeStorage, manag
           const dgId = Number(t.rawId);
           const nodeId = Number(p.node_id);
           const rackId = Number(p.rack_id);
-          items.push({ id: 'add-disk', label: 'Create File Disk', icon: <HardDrive className="tw-h-4 tw-w-4" />, onSelect: () => setDialog((d) => ({ ...d, addDisk: { nodeId, dgId } })) });
+          items.push({ id: 'add-disk', label: 'Add Disk', icon: <HardDrive className="tw-h-4 tw-w-4" />, onSelect: () => { onManageNodeStorage(nodeId); setDialog((d) => ({ ...d, addDisk: { nodeId, dgId } })); } });
           items.push({ id: 'dg-status', label: 'Change Status', icon: <Activity className="tw-h-4 tw-w-4" />, submenu: buildStatusSubmenu((status) => runMutation(`Set DG ${status}`, t.label || t.id, () => setDiskGroupStatus(rackId, nodeId, dgId, status))) });
           items.push({ id: 'assign-dg', label: 'Assign to DiskDB', icon: <Server className="tw-h-4 tw-w-4" />, onSelect: () => setDialog((d) => ({ ...d, assignDiskGroup: { rackId, nodeId, dgId, dgName: t.label } })) });
           items.push({ id: 'del-dg', label: 'Delete Disk Group', icon: <Trash2 className="tw-h-4 tw-w-4" />, destructive: true, onSelect: () => requestDelete('Disk Group', dgId, async () => { await runMutation('Delete Disk Group', t.label || t.id, () => removeDiskGroup(nodeId, dgId)); }, 'Only unassigned disk groups without retained media can be deleted. Removed disks still retain their group.') });
-        } else if (t.type === 'Disk') {
-          const diskId = String(p.disk_id || t.rawId || t.id);
-          const nodeId = Number(p.node_id);
-          const dgId = Number(p.disk_group_id);
-          items.push({ id: 'disk-status', label: 'Change Status', icon: <Activity className="tw-h-4 tw-w-4" />, submenu: buildStatusSubmenu((status) => runMutation(`Set Disk ${status}`, t.label || t.id, () => setDiskStatus(diskId, status))) });
-          items.push({ id: 'del-disk', label: 'Delete Disk', icon: <Trash2 className="tw-h-4 tw-w-4" />, destructive: true, onSelect: () => requestDelete('Disk', diskId, async () => { await runMutation('Delete Disk', diskId, () => removeDisk(nodeId, dgId, diskId)); }) });
         } else if (t.type === 'Server') {
           // Server context menu: dispatch on serviceType (KV vs DiskDB).
           const nodeId = Number(p.node_id);
@@ -181,9 +175,7 @@ export function useClusterMenus({ onAddNodeCandidate, onManageNodeStorage, manag
               label: 'Delete CrowDB Storage',
               icon: <Trash2 className="tw-h-4 tw-w-4" />,
               destructive: true,
-              onSelect: () => requestDelete('CrowDB Storage', t.label || t.id, async () => {
-                await runMutation('Delete CrowDB Storage', t.label || t.id, () => removeServer(nodeId));
-              }, kvServerDeletionWarning),
+              onSelect: () => setDialog({ deleteKv: { nodeId, label: 'CrowDB Storage' } }),
             });
           }
         }
@@ -233,9 +225,7 @@ export function useClusterMenus({ onAddNodeCandidate, onManageNodeStorage, manag
               label: 'Delete CrowDB Storage',
               icon: <Trash2 className="tw-h-4 tw-w-4" />,
               destructive: true,
-              onSelect: () => requestDelete('CrowDB Storage', t.label || t.id, async () => {
-                await runMutation('Delete CrowDB Storage', t.label || t.id, () => removeServer(nodeId));
-              }, kvServerDeletionWarning),
+              onSelect: () => setDialog({ deleteKv: { nodeId, label: 'CrowDB Storage' } }),
             });
           }
         } else if (t.type === 'Store' && modules?.groups !== false) {

@@ -2,6 +2,7 @@
 // Licensed under the Apache License, Version 2.0.
 import { test, expect } from '../fixtures/realBackend';
 import type { Page, APIRequestContext } from '@playwright/test';
+import { randomUUID } from 'node:crypto';
 import { step } from '../fixtures/stepTimer';
 import { diskBranch, diskMenu } from '../fixtures/capacity';
 
@@ -36,15 +37,19 @@ test('native diagnostics: hardware capacity aggregates disks and dashed status u
     data: { id: 591, name: 'test-dg-hwcap', store_id: 1, group_id: 1 },
   });
   expect(group.status(), await group.text()).toBe(201);
-  const ids = ['0000000000000591-0000000000000001', '0000000000000591-0000000000000002'];
-  const diskCapacity = 4096 * 1000;
-  const created = await request.post('/api/nodes/1/disk-groups/591/disks/batch', {
-    data: { disks: ids.map(disk_id => ({
-      disk_id, disk_type: 'Hdd', capacity_bytes: diskCapacity,
-      unit_size_bytes: 4096, zone_size_bytes: 1024 * 1024,
-    })) },
-  });
-  expect(created.status(), await created.text()).toBe(201);
+  const diskCapacity = 64 * 1024 ** 2;
+  for (let index = 0; index < 2; index++) {
+    const operation = randomUUID();
+    const created = await request.post('/api/nodes/1/disk-files', {
+      data: { operation_id: operation, disk_group_id: 591, capacity_bytes: diskCapacity, sparse: true },
+    });
+    expect(created.status(), await created.text()).toBe(202);
+    await expect.poll(async () => {
+      const observed = await request.get(`/api/nodes/1/disk-files/${operation}`);
+      expect(observed.ok(), await observed.text()).toBe(true);
+      return (await observed.json()).phase;
+    }, { intervals: [100], timeout: 10000 }).toBe('registered');
+  }
   const response = await request.get('/api/hardware/capacity');
   expect(response.ok(), await response.text()).toBe(true);
   const summary = await response.json();
@@ -52,7 +57,7 @@ test('native diagnostics: hardware capacity aggregates disks and dashed status u
   expect(dg).toMatchObject({ capacity_bytes: diskCapacity * 2, disk_count: 2, rack_id: 1, node_id: 1 });
   expect(dg.disks).toHaveLength(2);
   for (const disk of dg.disks) {
-    expect(disk).toMatchObject({ capacity_bytes: diskCapacity, unit_size_bytes: 4096 });
+    expect(disk).toMatchObject({ capacity_bytes: diskCapacity, unit_size_bytes: 1024 ** 2 });
   }
   const rack = summary.racks.find((row: { rack_id: number }) => row.rack_id === 1);
   const node = summary.nodes.find((row: { node_id: number }) => row.node_id === 1);
@@ -86,11 +91,16 @@ test('native diagnostics: hardware capacity aggregates disks and dashed status u
   const inspector = page.getByRole('complementary', { name: 'Entity inspector' });
   await expect(inspector.getByText('Total Capacity', { exact: true })).toBeVisible();
   await expect(inspector.getByText('Disks (2)', { exact: true })).toBeVisible();
-  for (const status of ['Suspect', 'Up', 'Offline']) {
-    const updated = await request.put(`/api/disks/${ids[0]}/status`, { data: { status } });
-    expect(updated.status(), await updated.text()).toBe(204);
-  }
-  const disks = page.getByRole('main').getByRole('article', { name: `Disk ${ids[0]}`, exact: true });
+  const id = dg.disks[0].disk_id;
+  const path = `/api/nodes/1/disk-groups/591/disks/${id}`;
+  const current = await request.get(`${path}/lifecycle`);
+  expect(current.ok(), await current.text()).toBe(true);
+  const offline = await request.post(`${path}/offline`, {
+    data: { expected_revision: (await current.json()).disk_revision },
+  });
+  expect(offline.status(), await offline.text()).toBe(200);
+  expect((await offline.json()).offline).toBe(true);
+  const disks = page.getByRole('main').getByRole('article', { name: `Disk ${id}`, exact: true });
   await expect(disks).toBeVisible();
   const capacitySummary = page.getByTestId('capacity-summary');
   const beforeFailure = await capacitySummary.innerText();
@@ -117,8 +127,8 @@ async function verifyNodeFileWorkspace(page: Page, request: APIRequestContext) {
   const sidebar = page.getByRole('complementary', { name: 'Cluster tree sidebar' });
   const workspace = page.getByLabel('Node 1 storage', { exact: true });
   await step('group menu uses verified file provisioning', async () => {
-    await diskMenu(page, sidebar.getByTestId('tree-node-CH-DG-1-591').locator(':scope > [role="treeitem"]'), 'Create File Disk');
-    const create = page.getByRole('dialog', { name: 'Create File Disk', exact: true });
+    await diskMenu(page, sidebar.getByTestId('tree-node-CH-DG-1-591').locator(':scope > [role="treeitem"]'), 'Add Disk');
+    const create = page.getByRole('dialog', { name: 'Add Disk', exact: true });
     await expect(create.getByLabel('Disk group')).toHaveValue('591');
     await expect(create.getByLabel('Device path', { exact: true })).toHaveCount(0);
     await create.getByRole('button', { name: 'Close dialog', exact: true }).click();
@@ -126,17 +136,17 @@ async function verifyNodeFileWorkspace(page: Page, request: APIRequestContext) {
   await step('open Node storage workspace', async () => {
     await sidebar.getByTestId('tree-node-STORAGE-1').getByRole('button', { name: 'Storage', exact: true }).click();
     await expect(workspace).toBeVisible();
-    await expect(workspace.getByRole('button', { name: 'Create File Disk', exact: true })).toBeEnabled();
-    await workspace.getByRole('button', { name: 'Create File Disk', exact: true }).click();
+    await expect(workspace.locator('header').getByRole('button', { name: 'Add Disk', exact: true })).toBeEnabled();
+    await workspace.locator('header').getByRole('button', { name: 'Add Disk', exact: true }).click();
   });
-  const dialog = page.getByRole('dialog', { name: 'Create File Disk', exact: true });
+  const dialog = page.getByRole('dialog', { name: 'Add Disk', exact: true });
   await expect(dialog.getByLabel('Capacity (GiB)')).toHaveValue('16');
   await expect(dialog.getByLabel('Sparse file')).not.toBeChecked();
   await dialog.getByLabel('Capacity (GiB)').fill('0.0625');
   await dialog.getByLabel('Disk group').selectOption('592');
   const accepted = await step('accept durable file operation', async () => {
     const response = page.waitForResponse(response => new URL(response.url()).pathname === '/api/nodes/1/disk-files' && response.request().method() === 'POST');
-    await dialog.getByRole('button', { name: 'Create and Join', exact: true }).click();
+    await dialog.getByRole('button', { name: 'Add Disk', exact: true }).click();
     const result = await response;
     expect(result.status(), await result.text()).toBe(202);
     return await result.json() as { request: { operation_id: string }; path: string };
@@ -181,21 +191,21 @@ async function verifySuppliedCandidates(page: Page, request: APIRequestContext) 
   const sidebar = page.getByRole('complementary', { name: 'Cluster tree sidebar' });
   const workspace = page.getByLabel('Node 1 storage', { exact: true });
   await sidebar.getByTestId('tree-node-STORAGE-1').getByRole('button', { name: 'Storage', exact: true }).click();
-  await workspace.getByRole('button', { name: 'Join Candidates', exact: true }).click();
-  const dialog = page.getByRole('dialog', { name: 'Join Candidates', exact: true });
+  await workspace.getByRole('region', { name: 'Candidate disks' }).getByRole('button', { name: 'Add Disk', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Add Disk', exact: true });
   await step('review supplied media and seal bulk Join', async () => {
     for (const path of paths) {
       await dialog.getByRole('checkbox', { name: `Join ${path}`, exact: true }).check();
       await dialog.getByLabel(`Disk group for ${path}`, { exact: true }).selectOption('592');
     }
-    await expect(dialog.getByRole('button', { name: 'Join selected disks', exact: true })).toBeDisabled();
+    await expect(dialog.getByRole('button', { name: 'Add selected disks', exact: true })).toBeDisabled();
     await dialog.getByRole('checkbox', { name: 'Initialize the selected blank media and register them in Group 0', exact: true }).check();
   });
   await page.screenshot({ path: test.info().outputPath('join-candidates.png') });
   const accepted = await step('accept each durable supplied disk operation', async () => {
     const replies = paths.map(path => page.waitForResponse(response => new URL(response.url()).pathname === '/api/nodes/1/disk-candidates'
       && response.request().method() === 'POST' && response.request().postDataJSON().medium.path === path));
-    await dialog.getByRole('button', { name: 'Join selected disks', exact: true }).click();
+    await dialog.getByRole('button', { name: 'Add selected disks', exact: true }).click();
     return Promise.all(replies.map(async pending => {
       const response = await pending;
       expect(response.status(), await response.text()).toBe(202);
@@ -215,10 +225,13 @@ async function verifySuppliedCandidates(page: Page, request: APIRequestContext) 
       const row = workspace.getByRole('article', { name: `Supplied operation ${operation.operation_id}`, exact: true });
       await expect(row.getByRole('status')).toContainText(index === 2 ? 'failed' : 'registered');
       const backing = await request.get(`/api/nodes/1/disk-groups/592/disks/${operation.disk_id}/backing`);
-      expect(backing.ok(), await backing.text()).toBe(true);
-      const value = await backing.json();
-      if (index === 2) { expect(value).toBeNull(); await expect(row).toContainText('not blank'); }
-      else {
+      if (index === 2) {
+        expect(backing.status()).toBe(404);
+        expect(await backing.json()).toEqual({ error: 'Disk backing not found' });
+        await expect(row).toContainText('not blank');
+      } else {
+        expect(backing.status(), await backing.text()).toBe(200);
+        const value = await backing.json();
         await expect(workspace.getByRole('article', { name: `Registered disk ${operation.disk_id}`, exact: true })).toContainText('Media Unknown');
         expect(value).toMatchObject({ version: 2, container_path: operation.medium.path, capacity_units: '64', sparse: true,
           physical_backing: { capacity_bytes: String(65 * 1024 ** 2 + 512), usable_bytes: String(64 * 1024 ** 2), tail_bytes: String(1024 ** 2 + 512) } });
@@ -288,11 +301,11 @@ async function verifyDiskLifecycle(page: Page, request: APIRequestContext, diskI
   });
   await step('explicit Rejoin restores the original Offline membership', async () => {
     const candidate = workspace.getByRole('article', { name: `Removed disk ${diskId}`, exact: true });
-    await candidate.getByRole('button', { name: 'Rejoin disk', exact: true }).click();
-    await expect(dialog.getByRole('button', { name: 'Rejoin Offline', exact: true })).toBeEnabled();
+    await candidate.getByRole('button', { name: 'Re-add disk', exact: true }).click();
+    await expect(dialog.getByRole('button', { name: 'Re-add Offline', exact: true })).toBeEnabled();
     await expect(dialog).toContainText('same ID and allocation metadata');
     const response = page.waitForResponse(response => response.url().endsWith(`/disks/${diskId}/rejoin`) && response.request().method() === 'POST');
-    await dialog.getByRole('button', { name: 'Rejoin Offline', exact: true }).click();
+    await dialog.getByRole('button', { name: 'Re-add Offline', exact: true }).click();
     const result = await response;
     expect(result.status(), await result.text()).toBe(200);
     const restored = await result.json();
@@ -335,7 +348,7 @@ async function verifyDiskLifecycle(page: Page, request: APIRequestContext, diskI
 }
 
 // Baseline: 6.8s (2026-10-12).
-test('native diagnostics: disk maintenance menus route to owners and retain every hardware badge', async ({ page, request }) => {
+test('native diagnostics: disk maintenance menus route to owners', async ({ page, request }) => {
   await page.goto('/?domain=Capacity');
   await page.getByRole('complementary', { name: 'Cluster tree sidebar' }).getByRole('button', { name: 'datacenter', exact: true }).click();
   const first = await diskBranch(page, 1, 1);
@@ -391,47 +404,14 @@ test('native diagnostics: disk maintenance menus route to owners and retain ever
   const groupOffline = await request.put('/api/disk-groups/1/2/2/status', { data: { status: 'Offline' } });
   expect(groupOffline.status(), await groupOffline.text()).toBe(204);
 
-  const paused: string[] = [];
-  try {
-    // Another allocator can take over after an owner stops. Keep every
-    // allocator paused while observing deliberately selected hardware states.
-    for (const node of [1, 2, 3]) {
-      const id = `diskdb-${node}`;
-      const response = await request.post(`/api/services/${id}/stop`, { data: {} });
-      expect(response.ok(), await response.text()).toBe(true);
-      paused.push(id);
-    }
-    await hardwareBadges(page, request, first.id);
-  } finally {
-    for (const id of paused) {
-      const resumed = await request.post(`/api/services/${id}/restart`, { data: {} });
-      expect(resumed.ok(), await resumed.text()).toBe(true);
-    }
-  }
 });
 
-
-async function hardwareBadges(page: Page, request: APIRequestContext, firstId: string) {
+test('native diagnostics: hardware tree retains every reported disk and group status', async ({ page, request }) => {
+  await page.goto('/?domain=Capacity');
+  await page.getByRole('complementary', { name: 'Cluster tree sidebar' }).getByRole('button', { name: 'datacenter', exact: true }).click();
   const statuses = ['Init', 'Maintenance', 'Suspect', 'Missing', 'Bad', 'Offline'];
-  const records = [{ group: 1, node: 1, disk: firstId, status: 'Up' }];
-  for (const [index, status] of statuses.entries()) {
-    const group = 554 + index;
-    const id = `${group.toString(16).padStart(16, '0')}-0000000000000001`;
-    const createdGroup = await request.post('/api/nodes/1/disk-groups', {
-      data: { id: group, store_id: 1, group_id: 1 },
-    });
-    expect(createdGroup.status(), await createdGroup.text()).toBe(201);
-    const createdDisk = await request.post(`/api/nodes/1/disk-groups/${group}/disks`, {
-      data: { disk_id: id, disk_type: 'Hdd', capacity_bytes: 1024 ** 3,
-        zone_size_bytes: 1024 ** 2, unit_size_bytes: 128 * 1024 },
-    });
-    expect(createdDisk.status(), await createdDisk.text()).toBe(201);
-    const changedGroup = await request.put(`/api/disk-groups/1/1/${group}/status`, { data: { status } });
-    expect(changedGroup.status(), await changedGroup.text()).toBe(204);
-    const changedDisk = await request.put(`/api/disks/${id}/status`, { data: { status } });
-    expect(changedDisk.status(), await changedDisk.text()).toBe(204);
-    records.push({ group, node: 1, disk: id, status });
-  }
+  const records = [{ node: 1, group: 1, status: 'Up' },
+    ...statuses.map((status, index) => ({ node: 1, group: 554 + index, status }))];
   const empty = await request.post('/api/nodes/1/disk-groups', {
     data: { id: 548, store_id: 1, group_id: 1 },
   });
@@ -439,7 +419,6 @@ async function hardwareBadges(page: Page, request: APIRequestContext, firstId: s
   await page.reload();
   for (const record of records) {
     const branch = await diskBranch(page, record.node, record.group);
-    expect(branch.id).toBe(record.disk);
     await expect(branch.group.getByTitle(record.status, { exact: true })).toBeVisible();
     await expect(branch.disk.getByTitle(record.status, { exact: true })).toBeVisible();
   }
@@ -450,4 +429,4 @@ async function hardwareBadges(page: Page, request: APIRequestContext, firstId: s
   expect(changed.status(), await changed.text()).toBe(204);
   await page.locator('header').getByRole('button', { name: 'Refresh', exact: true }).click();
   await expect(emptyRow.getByTitle('Offline', { exact: true })).toBeVisible();
-}
+});

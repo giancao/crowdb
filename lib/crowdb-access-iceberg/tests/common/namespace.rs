@@ -45,8 +45,11 @@ impl TestNamespace {
             self.put(
                 authority_key,
                 StorageRecord::Authority(
-                    crowdb_access_iceberg::catalog::CatalogAuthority::new(context.catalog, "test".into())
-                        .unwrap(),
+                    crowdb_access_iceberg::catalog::CatalogAuthority::new_native(
+                        context.catalog,
+                        "test".into(),
+                    )
+                    .unwrap(),
                 ),
             )
             .await;
@@ -65,12 +68,16 @@ impl TestNamespace {
         .await;
     }
 
-    pub async fn put(&self, key: IcebergKey, record: StorageRecord) {
+    pub async fn put(
+        &self,
+        key: impl crowdb_access_iceberg::record::StorageRecordKey,
+        record: StorageRecord,
+    ) {
         self.bytes(key, &record.encode().unwrap()).await;
     }
 
-    pub async fn bytes(&self, key: IcebergKey, bytes: &[u8]) {
-        let key = key.encode().unwrap();
+    pub async fn bytes(&self, key: impl crowdb_access_iceberg::record::StorageRecordKey, bytes: &[u8]) {
+        let key = key.storage_bytes().unwrap();
         let previous = self.store.get(&key).await.unwrap();
         let expected = previous.as_ref().map(|value| value.bytes.as_slice());
         self.store
@@ -90,7 +97,6 @@ impl TestNamespace {
             admission_fence: 1,
             mutation_revision: 1,
             lifecycle: NamespaceLifecycle::Ready,
-            pending_operation: None,
             creating_child: None,
             rename: None,
             properties: NamespaceProperties::default(),

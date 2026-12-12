@@ -30,10 +30,11 @@ export function useUploads(draft: ReturnType<typeof useDraft>) {
         await draft.saving.current;
         try {
           const op = draft.current.current!;
-          const value = await upload(op.dataset, file, setProgress, request.signal, async (id, key) => {
+          if (!op.datasetId) throw new Error('Reopen the Dataset to obtain its ID before uploading.');
+          const value = await upload(op.dataset, op.datasetId, file, setProgress, request.signal, async (id, key) => {
             draft.change(current => ({ ...current, uploads: { ...current.uploads, [token]: { ...current.uploads![token], id, md5: key.slice(-32) } } }));
             await draft.saving.current;
-          }, op.datasetId);
+          });
           const status = await checkUpload(op.dataset, op.datasetId, value.id, value.length, value.md5, request.signal);
           draft.change(current => {
             const selected = cell(current, id, field);

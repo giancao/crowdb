@@ -36,8 +36,18 @@ fn conversion_policy_rejects_invalid_bounds() {
     assert!(config.validate().unwrap_err().contains("max_bandwidth_mbps"));
 
     let mut config = ChunkdbConfig::default();
-    config.conversion.scan_interval_secs = 0;
-    assert!(config.validate().unwrap_err().contains("scan_interval_secs"));
+    config.maintenance_scan.interval_secs = 0;
+    assert!(config
+        .validate()
+        .unwrap_err()
+        .contains("maintenance_scan.interval_secs"));
+
+    let mut config = ChunkdbConfig::default();
+    config.maintenance_scan.batch_size = 0;
+    assert!(config
+        .validate()
+        .unwrap_err()
+        .contains("maintenance_scan.batch_size"));
 
     let mut config = ChunkdbConfig::default();
     config.conversion.task_lease_secs = 0;
@@ -51,7 +61,6 @@ fn repair_policy_has_bounded_defaults_and_rejects_zero_limits() {
     assert_eq!(config.repair.max_concurrency, 32);
     assert_eq!(config.repair.ad_hoc_max_concurrency, 32);
     assert_eq!(config.repair.memory_bytes, 512 * 1024 * 1024);
-    assert_eq!(config.repair.scan_interval_secs, 1);
 
     let mut config = ChunkdbConfig::default();
     config.repair.max_concurrency = 0;
@@ -60,10 +69,6 @@ fn repair_policy_has_bounded_defaults_and_rejects_zero_limits() {
     let mut config = ChunkdbConfig::default();
     config.repair.memory_bytes = 0;
     assert!(config.validate().unwrap_err().contains("memory_bytes"));
-
-    let mut config = ChunkdbConfig::default();
-    config.repair.scan_interval_secs = 0;
-    assert!(config.validate().unwrap_err().contains("scan_interval_secs"));
 }
 
 #[test]

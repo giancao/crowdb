@@ -7,6 +7,7 @@ use crate::{ClientError, Result};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClientConfig {
+    pub catalog_refresh_interval_ms: std::num::NonZeroU64,
     pub operation_timeout: Duration,
     pub retry_backoff: Duration,
     pub max_attempts: u32,
@@ -21,6 +22,7 @@ pub struct ClientConfig {
 impl Default for ClientConfig {
     fn default() -> Self {
         Self {
+            catalog_refresh_interval_ms: std::num::NonZeroU64::new(5_000).unwrap(),
             operation_timeout: Duration::from_secs(5),
             retry_backoff: Duration::from_millis(20),
             max_attempts: 256,

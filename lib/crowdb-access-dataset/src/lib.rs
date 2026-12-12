@@ -61,11 +61,7 @@ pub use shuffle::{
 };
 pub use surface::ReadSurface;
 pub use transport::{DatasetReadService, ReadTransportError};
-pub use wire::{
-    DatasetManifestResponse, DatasetPublishRequest, DatasetPublishResponse, DatasetReadRequest,
-    DatasetReadResponse, DatasetReclaimResponse, DatasetRetentionResponse, DatasetScanRequest,
-    DatasetScanResponse, DatasetSnapshotRequest, DatasetSnapshotResponse, DatasetSnapshotsResponse,
-};
+pub use wire::{DatasetReadRequest, DatasetReadResponse, DatasetScanRequest, DatasetScanResponse};
 
 pub use adapter::{BoundedPrefetch, WorkerPartition};
 pub use authority::{
@@ -77,11 +73,8 @@ pub use authority::{
 pub use chunk_store::{
     unavailable_chunk_reader, ChunkKvDatasetStore, ChunkReadError, ChunkReader, ReadCancellation,
 };
-pub use client::{DatasetClientError, DatasetDirectClient, DatasetHttpClient};
-pub use record::{
-    ActiveReadLease, DatasetRecord, HeadRecord, ManifestBinding, ReclaimProgress, ReclaimState,
-    SnapshotRecord,
-};
+pub use client::{DatasetClientError, DatasetDirectClient};
+pub use record::{DatasetRecord, HeadRecord, ManifestBinding, ReclaimProgress, ReclaimState, SnapshotRecord};
 pub use retention::{RetentionPlan, RetentionPlanner};
 pub use store::{
     CasOutcome, DatasetStore, MetadataPage, MetadataScan, MetadataScanBudget, StoreError, StoredValue,

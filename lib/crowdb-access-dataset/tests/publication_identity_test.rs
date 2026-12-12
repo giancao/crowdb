@@ -6,7 +6,7 @@ mod publication;
 #[path = "common/split_store.rs"]
 mod split_store;
 use crowdb_access_dataset::{
-    CasOutcome, DatasetAuthority, DatasetIdentity, DatasetStore, OperationId, SnapshotId,
+    AuthorityError, CasOutcome, DatasetAuthority, DatasetIdentity, DatasetStore, OperationId, SnapshotId,
 };
 use publication::publication_manifest;
 use std::sync::atomic::Ordering;
@@ -69,7 +69,7 @@ async fn caller_tokens_are_resource_identities_without_new_operation_mappings() 
 }
 
 #[tokio::test]
-async fn existing_random_snapshot_mappings_are_reused_without_rewriting_the_ledger() {
+async fn retired_operation_mappings_cannot_redirect_publication_or_status() {
     let (store, authority, identity, parent) = split_store::fixture().await;
     let operation = OperationId::random();
     let snapshot = SnapshotId::random();
@@ -82,29 +82,25 @@ async fn existing_random_snapshot_mappings_are_reused_without_rewriting_the_ledg
         CasOutcome::Applied(_)
     ));
     store.reject_workflow_writes.store(true, Ordering::Relaxed);
-    let manifest = publication_manifest(17);
-    assert_eq!(
+    let writes = store.mutations.load(Ordering::Relaxed);
+    assert!(matches!(
         authority
-            .prepare_snapshot_with_operation(&identity, Some(parent), manifest.clone(), operation)
-            .await
-            .unwrap(),
-        snapshot
-    );
-    assert_eq!(
+            .prepare_snapshot_with_operation(&identity, Some(parent), publication_manifest(17), operation)
+            .await,
+        Err(AuthorityError::Corrupt)
+    ));
+    assert!(matches!(
         authority
-            .publish_snapshot_with_operation(&identity, Some(parent), manifest, operation)
-            .await
-            .unwrap(),
-        snapshot
-    );
-    assert_eq!(store.get(&key).await.unwrap().unwrap().bytes, snapshot.as_bytes());
-    assert_eq!(
-        DatasetAuthority::new(store)
+            .publish_snapshot_with_operation(&identity, Some(parent), b"opaque-reference".to_vec(), operation)
+            .await,
+        Err(AuthorityError::Corrupt)
+    ));
+    assert!(matches!(
+        DatasetAuthority::new(store.clone())
             .publication_status(&identity, operation)
-            .await
-            .unwrap()
-            .publication
-            .snapshot,
-        snapshot
-    );
+            .await,
+        Err(AuthorityError::Corrupt)
+    ));
+    assert_eq!(store.mutations.load(Ordering::Relaxed), writes);
+    assert_eq!(store.get(&key).await.unwrap().unwrap().bytes, snapshot.as_bytes());
 }

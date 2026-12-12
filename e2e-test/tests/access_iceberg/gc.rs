@@ -14,9 +14,8 @@ use crowdb_access_iceberg::{
 };
 use seed::{seed_files, seed_head, seed_purge_marker, seed_table, tombstone_head};
 
-fn command(stack: &TestNativeStorage, token: char, arguments: &[&str]) -> std::process::Output {
-    frontend::command(&stack.seeds)
-        .env("CROWDB_ICEBERG_TOKEN", token.to_string().repeat(32))
+fn command(_stack: &TestNativeStorage, token: char, arguments: &[&str]) -> std::process::Output {
+    frontend::command(token)
         .arg("gc")
         .args(arguments)
         .output()

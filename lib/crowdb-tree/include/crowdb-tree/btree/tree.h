@@ -110,16 +110,9 @@ class Crowdbtree
 
     Status flush();
 
-    Status begin_split_memtable_view(uint64_t *out_generation, uint64_t *out_journal_frontier);
-
-    Status install_split_memtable_overlay(Crowdbtree &source, uint64_t journal_frontier);
-
     Status clear_split_memtable_overlay(Crowdbtree &source);
 
     Status release_split_memtable_view(uint64_t generation);
-
-    Status publish_split_memtable_view(uint64_t generation, uint64_t journal_frontier, Crowdbtree &destination,
-                                       const KeyRange &range);
 
     void flush_async(std::function<void(Status)> on_done);
 

@@ -7,8 +7,8 @@ use crate::operation::mutation_identity;
 use crate::record::StorageRecord;
 
 use super::{
-    authority_key, NamespaceAction, NamespaceJournal, NamespaceMapping, NamespaceMappingState,
-    NamespaceRecovery, NamespaceRecoveryPage, NamespaceRecoveryScan,
+    authority_key, NamespaceMapping, NamespaceMappingState, NamespaceRecovery, NamespaceRecoveryPage,
+    NamespaceRecoveryScan,
 };
 
 impl NamespaceRecovery {
@@ -94,23 +94,6 @@ impl NamespaceRecovery {
                 .await?;
             return Ok(());
         }
-        if mapping.state == NamespaceMappingState::Reserved {
-            let owner = NamespaceJournal::new(self.creator.repository.store.clone())
-                .load(context, mapping.operation)
-                .await?
-                .ok_or(ValidationError::Record)?;
-            if owner.action != NamespaceAction::Create
-                || owner.namespace != mapping.namespace
-                || owner.parent != mapping.parent
-                || owner.identifier.name() != mapping.name
-            {
-                return Err(ValidationError::IdentityMismatch.into());
-            }
-            self.creator
-                .resume_with_budget(context, mapping.operation, &mut 16)
-                .await?;
-            return Ok(());
-        }
         let authority_key = authority_key(context.catalog, mapping.namespace);
         if let Some(value) = self.store.get(&authority_key.encode()?).await? {
             let authority = match StorageRecord::decode(&authority_key, &value.bytes)? {
@@ -119,9 +102,7 @@ impl NamespaceRecovery {
                 _ => return Err(ValidationError::Record.into()),
             };
             if let Some(authority) = authority.filter(|authority| mapping.resolves(authority)) {
-                if authority.lifecycle == super::NamespaceLifecycle::Dropping
-                    && authority.pending_operation.is_none()
-                {
+                if authority.lifecycle == super::NamespaceLifecycle::Dropping {
                     return Box::pin(
                         super::NamespaceDropper {
                             creator: self.creator.clone(),

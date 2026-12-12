@@ -3,7 +3,10 @@
 
 //! Startup configuration shared by the S3 and Iceberg access processes.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+mod secrets;
+pub use secrets::AccessSecrets;
 
 use crowdb_access_iceberg::file::{FILE_GRANT_TTL_MS, MIN_FILE_GRANT_TTL_MS};
 use crowdb_chunk_client::{ChunkReadPolicy, SmallWritePolicy};
@@ -56,6 +59,11 @@ impl Default for DeploymentConfig {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct CommonConfig {
+    pub route_refresh_interval_ms: std::num::NonZeroU64,
+    /// Private file containing listener credentials.
+    pub credentials_file: Option<PathBuf>,
+    /// Access RPC log directory. Unset sends diagnostics to stderr.
+    pub log_dir: Option<String>,
     pub management_seeds: Vec<String>,
     pub diskio_connections_per_endpoint: usize,
     pub diskio_rpc_workers: u32,
@@ -65,6 +73,9 @@ pub struct CommonConfig {
 impl Default for CommonConfig {
     fn default() -> Self {
         Self {
+            route_refresh_interval_ms: crowdb_common::config::default_route_refresh_interval_ms(),
+            credentials_file: None,
+            log_dir: None,
             management_seeds: Vec::new(),
             diskio_connections_per_endpoint: 2,
             diskio_rpc_workers: 2,
@@ -182,11 +193,14 @@ pub struct S3Config {
     pub continuation_ttl_seconds: Option<u64>,
     pub native_budget_bytes: Option<usize>,
     pub cleanup_backlog_limit: Option<u64>,
+    pub cleanup_grace_ms: Option<u64>,
+    pub cleanup_max_items_per_step: Option<usize>,
     pub ec_data: Option<usize>,
     pub ec_code: Option<usize>,
     pub max_chunk_size: Option<u64>,
     pub large_memory_budget_bytes: Option<usize>,
     pub large_prefetch_strips_per_chunk: Option<usize>,
+    pub large_known_member_bytes: Option<usize>,
     pub large_prefetch_max_strips_per_batch: Option<usize>,
     pub large_parallel_strip_writes: Option<usize>,
     pub large_held_buffers: Option<usize>,
@@ -197,6 +211,8 @@ pub struct S3Config {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct IcebergConfig {
+    /// Caller credential for authenticated local management commands.
+    pub command_token_file: Option<PathBuf>,
     /// Overrides the legacy shared small-write policy for Iceberg only.
     pub small_write: Option<SmallWriteConfig>,
     pub listen: Option<String>,
@@ -206,6 +222,7 @@ pub struct IcebergConfig {
     pub max_chunk_size: Option<u64>,
     pub large_memory_budget_bytes: Option<usize>,
     pub large_prefetch_strips_per_chunk: Option<usize>,
+    pub large_known_member_bytes: Option<usize>,
     pub large_prefetch_max_strips_per_batch: Option<usize>,
     pub large_parallel_strip_writes: Option<usize>,
     pub large_held_buffers: Option<usize>,
@@ -246,6 +263,20 @@ impl Default for DatasetConfig {
 }
 
 impl AccessConfig {
+    #[must_use]
+    pub fn chunk_io_config(
+        &self,
+        seeds: Vec<String>,
+        small_write: crowdb_chunk_client::SmallWritePolicy,
+    ) -> crowdb_chunk_client::ChunkIoClientConfig {
+        crowdb_chunk_client::ChunkIoClientConfig {
+            management_seeds: seeds,
+            diskio_connections_per_endpoint: self.common.diskio_connections_per_endpoint,
+            diskio_rpc_workers: self.common.diskio_rpc_workers,
+            small_write,
+        }
+    }
+
     #[must_use]
     pub fn dataset_large_write(&self) -> crowdb_chunk_client::LargeWritePolicy {
         let mut large = crowdb_access_dataset::ChunkPayloadStorage::large_policy(
@@ -304,6 +335,7 @@ impl AccessConfig {
             max_chunk_size: self.iceberg.max_chunk_size,
             memory_budget_bytes: self.iceberg.large_memory_budget_bytes,
             prefetch_strips_per_chunk: self.iceberg.large_prefetch_strips_per_chunk,
+            known_member_bytes: self.iceberg.large_known_member_bytes,
             prefetch_max_strips_per_batch: self.iceberg.large_prefetch_max_strips_per_batch,
             parallel_strip_writes: self.iceberg.large_parallel_strip_writes,
             held_buffers: self.iceberg.large_held_buffers,
@@ -447,8 +479,9 @@ impl BaseConfig for AccessConfig {
         if self.s3.list_scan_items == Some(0)
             || self.s3.list_scan_bytes == Some(0)
             || self.s3.continuation_ttl_seconds == Some(0)
+            || self.s3.cleanup_max_items_per_step == Some(0)
         {
-            return Err("S3 object and listing limits must be nonzero".into());
+            return Err("S3 object, listing, and cleanup limits must be nonzero".into());
         }
         let listeners = [
             self.s3.listen.as_deref(),

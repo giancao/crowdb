@@ -10,14 +10,16 @@ mod file;
 mod fixtures;
 #[path = "common/multipart_recovery_store.rs"]
 mod scan;
+#[path = "common/multipart_stream.rs"]
+mod stream;
 
 use std::sync::{atomic::Ordering, Arc};
 
 use crowdb_access_iceberg::{
     catalog::RootState,
     file::{
-        FileIdentity, FileTreeWriter, MultipartPart, MultipartPhase, MultipartRecovery, MultipartRepository,
-        MultipartSelection, MultipartSession, SelectedPart,
+        FileIdentity, MultipartPart, MultipartPhase, MultipartRecovery, MultipartRepository,
+        MultipartSelection, MultipartSession,
     },
     key::FileId,
 };
@@ -33,35 +35,30 @@ async fn completing(fixture: &file::TestFile, blocks: Arc<blocks::TestBlocks>) -
         file: FileId::random(),
         ..session.owner
     };
-    let mut writer = FileTreeWriter::new(blocks, owner, 8).unwrap();
-    writer.push(b"0123456789").await.unwrap();
+    let descriptor = stream::stored(blocks.as_ref(), owner, b"0123456789").await;
     let part = MultipartPart {
         upload: session.upload,
         number: 1,
         revision: 1,
         modified_ms: 101,
         owner,
-        tree: Some(writer.finish().await.unwrap()),
-        stream: None,
+        stream: descriptor,
     };
-    repository.reserve_part(&session, &part, 101).await.unwrap();
+    assert_eq!(
+        repository.put_stream_part(&session, &part, 101).await.unwrap(),
+        Some(part.clone())
+    );
     session = repository
         .load(session.context, session.upload)
         .await
         .unwrap()
         .unwrap();
-    repository.settle_part(&session).await.unwrap();
     session = repository
         .load(session.context, session.upload)
         .await
         .unwrap()
         .unwrap();
-    let selection = MultipartSelection::new(vec![SelectedPart {
-        number: 1,
-        revision: 1,
-        digest: part.selection_digest(),
-    }])
-    .unwrap();
+    let selection = MultipartSelection::with_stream_parts(std::slice::from_ref(&part)).unwrap();
     repository
         .freeze_completion(&session, &selection, 102)
         .await

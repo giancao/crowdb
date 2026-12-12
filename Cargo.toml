@@ -34,7 +34,7 @@ members = [
     "lib/crowdb-sdk-native-python",
 ]
 exclude = ["third-party/hyper", "third-party/bytes", "sdk"]
-# : crowdb-tree/ffi moved from `exclude` into `members` now that
+# crowdb-tree/ffi moved from `exclude` into `members` now that
 # crowdb-paxos-kv depends on it (CrowdbTreeEngine) -- building crowdb-paxos-kv already triggers
 # the C++ build step via crowdb-tree-ffi's build.rs regardless of workspace
 # membership, so the original "keep the C build out of the main workspace"
@@ -77,7 +77,7 @@ unused_must_use = "deny"
 all = { level = "deny", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 # Coding-style rules. "warn" until existing violations are worked down;
-# bump to "deny" per crate as splits land. See /coding workflow.
+# bump to "deny" per crate as splits land.
 mod_module_files = "warn"     # foo.rs + foo/, no mod.rs
 too_many_lines = "warn"       # default threshold 100 (no clippy.toml)
 items_after_statements = "warn" # items after statements

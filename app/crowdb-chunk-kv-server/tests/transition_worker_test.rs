@@ -855,7 +855,7 @@ async fn processor_persists_target_preparing_before_readiness() {
         store.persist_transfer_transition(&transition, 0).await.unwrap(),
         1
     );
-    let recovered = partition(id(1), KeyRange::default(), 4, &artifact(11), true).await;
+    let recovered = partition(id(1), KeyRange::default(), 4, &transition.target_artifact, true).await;
     let service = Arc::new(ChunkKvService::new(test_process::TestProcess::authority(2), 4).unwrap());
     let executor = Arc::new(
         TransitionExecutor::with_storage(
@@ -895,7 +895,7 @@ async fn processor_recovers_durable_prepared_target_and_cleans_authoritative_abo
             durable_tail: 0,
         });
         store.persist_transfer_transition(&transition, 0).await.unwrap();
-        let recovered = partition(id(1), KeyRange::default(), 4, &artifact(11), true).await;
+        let recovered = partition(id(1), KeyRange::default(), 4, &transition.target_artifact, true).await;
         let service = Arc::new(ChunkKvService::new(test_process::TestProcess::authority(2), 4).unwrap());
         let storage = Arc::new(LiveCatchupStorage {
             recovered: recovered.clone(),
@@ -1244,4 +1244,122 @@ async fn the_current_host_releases_the_pins_of_a_split_whose_owner_is_gone() {
     let pin = transition_pin(committed.transition_id);
     assert_eq!(parent_tree.unpinned_for_tests(), (1, pin));
     assert_eq!(child_tree.unpinned_for_tests(), (1, pin));
+}
+
+struct RecordingTransferStorage {
+    recovered_streams: Mutex<Vec<StreamName>>,
+}
+
+#[async_trait]
+impl TransitionStorage for RecordingTransferStorage {
+    async fn recover_split_parent(
+        &self,
+        _: &ChunkKvRangeCatalogEntry,
+        _: Id128,
+    ) -> Result<Partition, MonitorError> {
+        panic!("unexpected reassignment")
+    }
+    async fn recover_handoff_child(&self, _: &SplitTransition) -> Result<Partition, MonitorError> {
+        panic!("unexpected reassignment")
+    }
+    async fn release_aborted_child_pin(&self, _: &SplitTransition) -> Result<(), MonitorError> {
+        panic!("unexpected split abort")
+    }
+
+    async fn recover_partition(&self, entry: &ChunkKvRangeCatalogEntry) -> Result<Partition, MonitorError> {
+        self.recovered_streams
+            .lock()
+            .await
+            .push(entry.artifact.stream_name);
+        Ok(partition(
+            entry.partition_id,
+            entry.range.clone(),
+            entry.owner_epoch,
+            &entry.artifact,
+            true,
+        )
+        .await)
+    }
+
+    async fn catch_up_transfer_target(
+        &self,
+        _: &Partition,
+        _: &ChunkKvRangeCatalogEntry,
+    ) -> Result<(), MonitorError> {
+        Ok(())
+    }
+
+    async fn prepare_transfer_source(
+        &self,
+        _: &Partition,
+        transition: &TransferTransition,
+    ) -> Result<PartitionArtifact, MonitorError> {
+        Ok(transition.target_artifact.clone())
+    }
+
+    async fn prepare_split(
+        &self,
+        _: &Partition,
+        _: &SplitTransition,
+        _: u64,
+    ) -> Result<PreparedLocalSplit, MonitorError> {
+        Err(MonitorError::PlanFailed("split is not used".into()))
+    }
+}
+
+#[tokio::test]
+async fn lease_expired_transfer_replaces_stale_prepared_overlay_target() {
+    let mut transition = transfer(TransferPhase::TargetPreparing);
+    let overlay_stream = transition.target_artifact.stream_name;
+    let original_stream = transition.artifact.stream_name;
+    assert_ne!(overlay_stream, original_stream);
+
+    let service = Arc::new(ChunkKvService::new(test_process::TestProcess::authority(2), 4).unwrap());
+    let storage = Arc::new(RecordingTransferStorage {
+        recovered_streams: Mutex::new(Vec::new()),
+    });
+    let worker = TransitionExecutor::with_storage(2, Arc::clone(&service), storage.clone(), 8).unwrap();
+
+    // First preparation stages the live-transfer target on its new stream.
+    let first = worker.prepare_transfer_target(&transition).await.unwrap();
+    assert_eq!(first.artifact.stream_name, overlay_stream);
+
+    // Source lease exclusion discards the unpublished overlay and switches the
+    // same transfer back to the original stream at the same target epoch.
+    transition.target_artifact = transition.artifact.clone();
+    transition.readiness_proof = None;
+    transition.catchup_proof = None;
+    transition.release_proof = Some(AuthorityReleaseProof::LeaseExpired {
+        activation_not_before_ms: 105,
+    });
+    transition.phase = TransferPhase::TargetPreparing;
+    transition.validate().unwrap();
+
+    let second = worker.prepare_transfer_target(&transition).await.unwrap();
+    assert_eq!(second.artifact.stream_name, original_stream);
+    assert_eq!(
+        *storage.recovered_streams.lock().await,
+        vec![overlay_stream, original_stream]
+    );
+    let serving = ChunkKvRangeCatalogEntry {
+        partition_id: transition.partition_id,
+        range: transition.range.clone(),
+        owner: transition.target.clone(),
+        owner_epoch: transition.target_epoch,
+        state: ChunkKvRangeCatalogPartitionState::Serving,
+        artifact: transition.target_artifact.clone(),
+        transition_id: Some(transition.transition_id),
+    };
+    assert!(service.hosts_catalog_assignment(&serving));
+    service
+        .reconcile_partitions(
+            &[ChunkKvRangeCatalogPage {
+                generation: 4,
+                page_index: 0,
+                checksum: [0; 32],
+                entries: vec![serving],
+            }],
+            &[],
+        )
+        .unwrap();
 }

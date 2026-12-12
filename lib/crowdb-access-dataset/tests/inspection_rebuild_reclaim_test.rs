@@ -51,8 +51,8 @@ async fn use_single_row_source(
             &key,
             Some(&old.bytes),
             &bincode::serialize(&legacy::TestVersioned {
-                version: 1,
-                payload: record,
+                version: 2,
+                payload: (record, 86_400_u64),
             })
             .unwrap(),
         )

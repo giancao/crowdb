@@ -1,0 +1,17 @@
+#!/bin/bash
+# A commit message is one subject line without tracker identifiers.
+
+cd "$(git rev-parse --show-toplevel)" || exit 1
+
+message=$(sed -e '/^# -\{24\} >8 -\{24\}$/,$d' -e '/^#/d' "$1")
+subject=$(printf '%s\n' "$message" | sed -n '/[^[:space:]]/{p;q;}')
+case "$subject" in
+"Merge "* | "Revert "* | "fixup! "* | "squash! "* | "amend! "*) exit 0 ;;
+esac
+
+if [ "$(printf '%s\n' "$message" | grep -c '[^[:space:]]')" -ne 1 ]; then
+    echo "commit-msg: write a single subject line, without a body or trailers." >&2
+    exit 1
+fi
+
+pixi run check-tracker-refs --message "$1" || exit 1

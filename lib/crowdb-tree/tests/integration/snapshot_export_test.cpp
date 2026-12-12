@@ -360,7 +360,7 @@ TEST(SnapshotExport, PortableImportRejectsTrailingDataWithoutChangingPriorTree)
     EXPECT_FALSE(target.get(Slice("new"), &slot, &value));
 }
 
-// plan-tree #16: native format (raw frame images, no cell decode/tuple
+// Native format (raw frame images, no cell decode/tuple
 // encode) must round-trip identically to portable -- same live keys/values,
 // same structural compare via snapshot_view().
 TEST(SnapshotExport, NativeExportImportRoundTrip)

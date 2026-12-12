@@ -34,7 +34,6 @@ struct NamespaceManifest {
     owner_pid: u32,
     owner_start: String,
     assignments: BTreeMap<String, u16>,
-    #[serde(default)]
     processes: Vec<ProcessOwner>,
 }
 

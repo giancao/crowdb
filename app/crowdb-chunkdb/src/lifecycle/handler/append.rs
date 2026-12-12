@@ -8,6 +8,39 @@ use super::{
     LifecycleError, LifecycleHandler, LockPolicy, ProtoStripType, StripAllocType, StripBatchSpec,
 };
 
+fn validate_shared_append_limit(
+    chunk: &super::Chunk,
+    unit_kb: u32,
+    unit_count: u32,
+    strip_alloc_type: StripAllocType,
+    strip_count: u32,
+) -> Result<(), LifecycleError> {
+    if !crowdb_protocol::chunkdb::rpc::ChunkType::try_from(chunk.chunk_type)
+        .is_ok_and(crowdb_protocol::chunkdb::rpc::ChunkType::is_shared_object)
+        || chunk.bitmap_unit_bytes == 0
+        || strip_count == 0
+    {
+        return Ok(());
+    }
+    let data_shards = match strip_alloc_type {
+        StripAllocType::Mirror { .. } => 1_u64,
+        StripAllocType::Ec { data_num, .. } => data_num as u64,
+    };
+    let added_kb = u64::from(unit_kb)
+        .saturating_mul(u64::from(unit_count))
+        .saturating_mul(data_shards)
+        .saturating_mul(u64::from(strip_count));
+    let max_kb = u64::from(crowdb_protocol::chunk_bitmap::max_shared_chunk_kb(
+        chunk.bitmap_unit_bytes,
+    ));
+    if u64::from(chunk.capacity).saturating_add(added_kb) > max_kb {
+        return Err(LifecycleError::InvalidRequest(
+            "shared chunk append exceeds bitmap unit limit".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl LifecycleHandler {
     #[allow(clippy::too_many_arguments)]
     pub async fn append_chunk(
@@ -77,10 +110,22 @@ impl LifecycleHandler {
         } else {
             chunk.next_strip_sequence
         };
-        let next_strip_sequence = start_seq
-            .checked_add(strip_count)
-            .ok_or_else(|| LifecycleError::InvalidRequest("chunk strip sequence space exhausted".into()))?;
+        let next_strip_sequence = crate::allocator::strip_sequences(start_seq, strip_count)?.end;
 
+        super::validate_batch_capacity(
+            chunk.capacity,
+            snap.unit_size_bytes() / 1024,
+            unit_count,
+            strip_alloc_type,
+            strip_count,
+        )?;
+        validate_shared_append_limit(
+            &chunk,
+            snap.unit_size_bytes() / 1024,
+            unit_count,
+            strip_alloc_type,
+            strip_count,
+        )?;
         drop(guard);
         let appended = self
             .allocator
@@ -105,7 +150,7 @@ impl LifecycleHandler {
         chunk_id: &ChunkId,
         mut chunk: super::Chunk,
         mut appended: Vec<super::ChunkStrip>,
-        next_strip_sequence: u32,
+        next_strip_sequence: u16,
     ) -> Result<AppendChunkOutcome, LifecycleError> {
         let publication = async {
             let guard = if let Some(locks) = &self.locks {

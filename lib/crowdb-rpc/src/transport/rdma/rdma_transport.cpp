@@ -61,39 +61,44 @@ RdmaTransport::RdmaTransport(RdmaConfig config, BufferPool *application_pool)
     control_send_budget_    = std::make_shared<ControlStreamBudget>(config_.control_send_budget_bytes);
     control_receive_totals_ = std::make_shared<ControlStreamBudget>(0);
     if (config_.use_environment && config_.device.empty()) {
-        if (const char *requested_device = std::getenv("CROWDB_RDMA_DEVICE"); requested_device != nullptr)
+        if (const char *requested_device = std::getenv("CROWDB_RDMA_DEVICE"); requested_device != nullptr) {
             config_.device = requested_device;
+        }
     }
     requested_device_ = config_.device;
     port_             = config_.port;
     if (config_.use_environment && config_.source_address.empty()) {
-        if (const char *source = std::getenv("CROWDB_RDMA_SOURCE_ADDR"); source != nullptr)
+        if (const char *source = std::getenv("CROWDB_RDMA_SOURCE_ADDR"); source != nullptr) {
             config_.source_address = source;
+        }
     }
     if (config_.use_environment && config_.gid.empty()) {
-        if (const char *gid = std::getenv("CROWDB_RDMA_GID"); gid != nullptr)
+        if (const char *gid = std::getenv("CROWDB_RDMA_GID"); gid != nullptr) {
             config_.gid = gid;
+        }
     }
     std::random_device random;
     local_capability_.protocol_version = RDMA_PROTOCOL_VERSION;
     local_capability_.generation       = (static_cast<uint64_t>(random()) << 32) | random();
-    if (local_capability_.generation == 0)
+    if (local_capability_.generation == 0) {
         local_capability_.generation = 1;
+    }
     local_capability_.data_classes          = {RDMA_CONTROL_CAPACITY, RDMA_METADATA_CAPACITY, RDMA_AGGREGATE_CAPACITY,
                                                RDMA_DATAPATH_CAPACITY};
     local_capability_.receive_slot_capacity = config_.wire_slot_capacity;
     local_capability_.wire_layout           = config_.wire_layout;
     local_capability_.max_control_message_bytes = config_.max_control_message_bytes;
-    local_capability_.receive_frame_limit       = config_.wire_layout == RdmaWireLayout::ControlData
-                                                    ? (config_.aggregation_enabled ? config_.aggregation_max_frames : 1)
-                                                    : RDMA_MAX_AGGREGATE_FRAMES;
-    local_capability_.cm_address                = config_.source_address;
+    const auto control_data_frames              = config_.aggregation_enabled ? config_.aggregation_max_frames : 1;
+    local_capability_.receive_frame_limit =
+        config_.wire_layout == RdmaWireLayout::ControlData ? control_data_frames : RDMA_MAX_AGGREGATE_FRAMES;
+    local_capability_.cm_address = config_.source_address;
 
     int          device_count = 0;
     ibv_device **devices      = ibv_get_device_list(&device_count);
     if (devices == nullptr || device_count == 0) {
-        if (devices != nullptr)
+        if (devices != nullptr) {
             ibv_free_device_list(devices);
+        }
         return;
     }
     ibv_device *selected = nullptr;
@@ -114,8 +119,9 @@ RdmaTransport::RdmaTransport(RdmaConfig config, BufferPool *application_pool)
                 ibv_gid gid{};
                 char    text[INET6_ADDRSTRLEN]{};
                 if (ibv_query_gid(probe, port_, 0, &gid) == 0 &&
-                    ::inet_ntop(AF_INET6, &gid, text, sizeof(text)) != nullptr)
+                    ::inet_ntop(AF_INET6, &gid, text, sizeof(text)) != nullptr) {
                     local_capability_.gid = text;
+                }
             }
             ibv_close_device(probe);
         }
@@ -137,8 +143,9 @@ RdmaTransport::~RdmaTransport()
     source_pool_.reset();
     destroy_completion_queues();
     for (const auto &queue : completion_queues_) {
-        if (queue->continuation_fd >= 0)
+        if (queue->continuation_fd >= 0) {
             ::close(queue->continuation_fd);
+        }
     }
     device_.reset();
     pd_      = nullptr;
@@ -163,13 +170,16 @@ RdmaTransport::CmContext RdmaTransport::adopt_cm_context(struct ibv_context *con
 
     // A transport uses one device context for its CQ pool and registered
     // arenas. Do not replace live QPs/registrations when another HCA appears.
-    if (context_ != nullptr)
+    if (context_ != nullptr) {
         return CmContext::kFailed;
-    if (local_capability_.device != ibv_get_device_name(context->device))
+    }
+    if (local_capability_.device != ibv_get_device_name(context->device)) {
         return CmContext::kFailed;
+    }
     auto device = RdmaDevice::retain(context, memory_stats_);
-    if (device == nullptr)
+    if (device == nullptr) {
         return CmContext::kFailed;
+    }
     if (!create_completion_queues(context)) {
         return CmContext::kFailed;
     }
@@ -192,8 +202,9 @@ RdmaTransport::CmContext RdmaTransport::adopt_cm_context(struct ibv_context *con
 std::unique_ptr<RdmaBufferPool> RdmaTransport::make_pool(uint64_t bytes, uint32_t buffers)
 {
     auto reservation = device_->reserve_bytes(bytes);
-    if (reservation == nullptr)
+    if (reservation == nullptr) {
         return nullptr;
+    }
     auto pool = std::make_unique<RdmaBufferPool>(pd_, bytes, buffers, std::move(reservation));
     if (!pool->ready()) {
         memory_stats_->failures.fetch_add(1, std::memory_order_relaxed);
@@ -204,21 +215,25 @@ std::unique_ptr<RdmaBufferPool> RdmaTransport::make_pool(uint64_t bytes, uint32_
 
 bool RdmaTransport::post_receive(Connection *conn, Buffer *slot)
 {
-    if (config_.wire_layout == RdmaWireLayout::ControlData)
+    if (config_.wire_layout == RdmaWireLayout::ControlData) {
         return post_direct_receive(conn, slot);
+    }
     Operation operation(repost_state_);
-    if (!operation)
+    if (!operation) {
         return false;
+    }
     if (conn == nullptr || !conn->is_open() || slot == nullptr || slot->data == nullptr ||
         slot->capacity < config_.wire_slot_capacity) {
         return false;
     }
     auto *pools = pools_for(conn);
-    if (pools == nullptr)
+    if (pools == nullptr) {
         return false;
+    }
     Operation posting(pools->posting_state);
-    if (!posting || !conn->is_open() || conn->transport_handle == 0)
+    if (!posting || !conn->is_open() || conn->transport_handle == 0) {
         return false;
+    }
     ibv_sge sge{};
     sge.addr               = reinterpret_cast<uintptr_t>(slot->data);
     sge.length             = slot->capacity;
@@ -249,14 +264,16 @@ bool RdmaTransport::post_receive(Connection *conn, Buffer *slot)
     ibv_recv_wr *bad     = nullptr;
     int          post_rc = -1;
     stats_.receive_post_calls.fetch_add(1, std::memory_order_relaxed);
-    if (slot_posted)
+    if (slot_posted) {
         post_rc = ibv_post_recv(reinterpret_cast<ibv_qp *>(conn->transport_handle), &wr, &bad);
+    }
     if (!slot_posted || post_rc != 0) {
         release_work(work);
         CRB_LOG_WARN("rdma receive: post failed rc={} slot_state={}", post_rc,
                      static_cast<unsigned>(slot->ownership.load(std::memory_order_relaxed)));
-        if (!slot->transition(BufferOwnership::PostedReceive, BufferOwnership::Available))
+        if (!slot->transition(BufferOwnership::PostedReceive, BufferOwnership::Available)) {
             (void)slot->quarantine();
+        }
         slot->release(); // drop the completion's retained reference
         return false;
     }
@@ -268,8 +285,9 @@ bool RdmaTransport::post_receive(Connection *conn, Buffer *slot)
 Buffer *RdmaTransport::register_buffer(Buffer *buf)
 {
     Operation operation(repost_state_);
-    if (!operation)
+    if (!operation) {
         return nullptr;
+    }
     if (buf == nullptr || buf->type == BufferType::Registered) {
         return buf; // already registered
     }
@@ -293,8 +311,9 @@ void RdmaTransport::shutdown()
 {
     listen_active_.store(false, std::memory_order_release);
     repost_state_->users.fetch_or(RepostState::STOPPED, std::memory_order_acq_rel);
-    while ((repost_state_->users.load(std::memory_order_acquire) & ~RepostState::STOPPED) != 0)
+    while ((repost_state_->users.load(std::memory_order_acquire) & ~RepostState::STOPPED) != 0) {
         std::this_thread::yield();
+    }
     stop();
     retire_passive_accepts_at_shutdown();
     if (cm_retirement_.event != nullptr) {
@@ -315,15 +334,17 @@ void RdmaTransport::shutdown()
                 pending_sends |= token != 0 && token != WORK_RESERVED && work.kind == WorkKind::Send;
             }
         }
-        if (!pending_sends || std::chrono::steady_clock::now() >= deadline)
+        if (!pending_sends || std::chrono::steady_clock::now() >= deadline) {
             break;
+        }
         (void)drain_cq(config_.poll_batch);
         std::this_thread::yield();
     }
     for (const auto &[id, connection] : cm_connections_) {
         (void)id;
-        if (auto *pools = pools_for(connection.get()); pools != nullptr)
+        if (auto *pools = pools_for(connection.get()); pools != nullptr) {
             request_disconnect(*pools);
+        }
         connection->close();
     }
     {
@@ -334,10 +355,12 @@ void RdmaTransport::shutdown()
                 it->second->recv->quarantine_inflight();
                 cm_pools_.erase(it);
             }
-            if (id->qp != nullptr)
+            if (id->qp != nullptr) {
                 rdma_destroy_qp(id);
-            if (auto it = cm_connections_.find(id); it != cm_connections_.end())
+            }
+            if (auto it = cm_connections_.find(id); it != cm_connections_.end()) {
                 it->second->transport_handle = 0;
+            }
             rdma_destroy_id(id);
         }
         cm_ids_.clear();
@@ -346,11 +369,13 @@ void RdmaTransport::shutdown()
     while (drain_cq(config_.poll_batch) > 0) {
     }
     cancel_work();
-    for (const auto &queue : completion_queues_)
+    for (const auto &queue : completion_queues_) {
         queue->reserved_capacity.store(0, std::memory_order_release);
+    }
     if (listen_id_ != nullptr) {
-        if (listen_id_->qp != nullptr)
+        if (listen_id_->qp != nullptr) {
             rdma_destroy_qp(listen_id_);
+        }
         rdma_destroy_id(listen_id_);
         listen_id_ = nullptr;
     }
@@ -362,8 +387,9 @@ void RdmaTransport::shutdown()
 
 void RdmaTransport::start()
 {
-    if (running_.exchange(true, std::memory_order_acq_rel))
+    if (running_.exchange(true, std::memory_order_acq_rel)) {
         return;
+    }
     if ((repost_state_->users.load(std::memory_order_acquire) & RepostState::STOPPED) != 0) {
         repost_state_            = std::make_shared<RepostState>();
         repost_state_->transport = this;
@@ -375,22 +401,27 @@ void RdmaTransport::start()
 void RdmaTransport::stop()
 {
     running_.store(false, std::memory_order_release);
-    for (const auto &queue : completion_queues_)
-        if (queue->engine != nullptr)
-            queue->engine->notify_worker();
     for (const auto &queue : completion_queues_) {
-        if (queue->worker.joinable())
+        if (queue->engine != nullptr) {
+            queue->engine->notify_worker();
+        }
+    }
+    for (const auto &queue : completion_queues_) {
+        if (queue->worker.joinable()) {
             queue->worker.join();
+        }
         queue->managed.store(false, std::memory_order_release);
     }
-    if (event_engine_ != nullptr)
+    if (event_engine_ != nullptr) {
         event_engine_->notify_worker();
+    }
 }
 
 int RdmaTransport::completion_fd(uint32_t index) const
 {
-    if (index >= completion_queues_.size() || completion_queues_[index]->channel == nullptr)
+    if (index >= completion_queues_.size() || completion_queues_[index]->channel == nullptr) {
         return -1;
+    }
     return completion_queues_[index]->channel->fd;
 }
 

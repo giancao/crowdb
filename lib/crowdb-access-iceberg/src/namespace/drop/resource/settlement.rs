@@ -43,7 +43,7 @@ impl NamespaceDropper {
         proof: DropProbe,
     ) -> Result<bool, CatalogError> {
         let authority = binding.authority.as_ref().ok_or(ValidationError::Record)?;
-        if authority.lifecycle != NamespaceLifecycle::Dropping || authority.pending_operation.is_some() {
+        if authority.lifecycle != NamespaceLifecycle::Dropping {
             return Err(ValidationError::Record.into());
         }
         let after = match proof {
@@ -69,13 +69,7 @@ impl NamespaceDropper {
         };
         self.creator.repository.check_context(context).await?;
         let committed = self.exchange_drop_authority(binding, after).await?;
-        if binding.authority.is_none()
-            || binding
-                .authority
-                .as_ref()
-                .is_some_and(|authority| authority.lifecycle == NamespaceLifecycle::Tombstone)
-        {
-            binding.authority = None;
+        if binding.authority.is_none() {
             self.finish_resource_drop(context, binding).await?;
             return Ok(true);
         }

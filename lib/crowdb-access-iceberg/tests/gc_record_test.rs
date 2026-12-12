@@ -67,7 +67,7 @@ fn mark_pages_are_bounded_sorted_and_catalog_scoped() {
     let task = task();
     let key = IcebergKey::Catalog {
         catalog: task.context.catalog,
-        scope: CatalogScope::File,
+        scope: CatalogScope::NamespaceAuthority,
         suffix: FileId::random().as_bytes().to_vec(),
     }
     .encode()

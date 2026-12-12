@@ -8,13 +8,15 @@ mod file;
 mod fixtures;
 #[path = "common/multipart_recovery_store.rs"]
 mod scan;
+#[path = "common/multipart_stream.rs"]
+mod stream;
 
 use std::sync::{atomic::Ordering, Arc};
 
 use crowdb_access_iceberg::catalog::{CatalogStore, RootState};
 use crowdb_access_iceberg::file::{
-    FileIdentity, FileTreeWriter, MultipartPart, MultipartPhase, MultipartRecovery, MultipartRecoveryScan,
-    MultipartRepository, MultipartSelection, MultipartSession, SelectedPart,
+    FileIdentity, MultipartPart, MultipartPhase, MultipartRecovery, MultipartRecoveryScan,
+    MultipartRepository, MultipartSelection, MultipartSession,
 };
 use crowdb_access_iceberg::key::{CatalogId, FileId, OperationId};
 use crowdb_access_iceberg::operation::mutation_identity;
@@ -31,7 +33,7 @@ fn session(fixture: &file::TestFile) -> MultipartSession {
 }
 
 #[tokio::test]
-async fn bounded_sweeps_settle_abandoned_part_mutations_then_expire_without_deleting_bytes() {
+async fn bounded_sweeps_expire_open_sessions_without_deleting_part_bytes() {
     let fixture = file::TestFile::new(common::TestStore::default()).await;
     let blocks = Arc::new(blocks::TestBlocks::default());
     let repository = MultipartRepository::new(fixture.store.clone());
@@ -43,22 +45,23 @@ async fn bounded_sweeps_settle_abandoned_part_mutations_then_expire_without_dele
             file: FileId::random(),
             ..session.owner
         };
-        let mut writer = FileTreeWriter::new(blocks.clone(), owner, 8).unwrap();
-        writer.push(b"retained").await.unwrap();
+        let descriptor = stream::stored(blocks.as_ref(), owner, b"retained").await;
         let part = MultipartPart {
             upload: session.upload,
             number: 1,
             revision: 1,
             modified_ms: 101,
             owner,
-            tree: Some(writer.finish().await.unwrap()),
-            stream: None,
+            stream: descriptor,
         };
-        assert!(repository.reserve_part(&session, &part, 101).await.unwrap());
+        assert_eq!(
+            repository.put_stream_part(&session, &part, 101).await.unwrap(),
+            Some(part.clone())
+        );
         uploads.push((session, part));
     }
     let physical = blocks.values.load_full();
-    for _ in 0..2 {
+    {
         let recovery = MultipartRecovery::new(fixture.store.clone());
         let mut cursor = None;
         let mut progressed = 0;
@@ -69,7 +72,7 @@ async fn bounded_sweeps_settle_abandoned_part_mutations_then_expire_without_dele
                 .unwrap();
             assert!(report.failures.is_empty(), "{:?}", report.failures);
             assert!(report.progressed <= 4);
-            assert_eq!(report.retained + report.deferred + report.awaiting_seal.len(), 0);
+            assert_eq!(report.retained + report.deferred, 0);
             progressed += report.progressed;
             cursor = report.continuation;
             if cursor.is_none() {
@@ -86,8 +89,6 @@ async fn bounded_sweeps_settle_abandoned_part_mutations_then_expire_without_dele
             .unwrap()
             .unwrap();
         assert_eq!(current.phase, MultipartPhase::Aborted);
-        assert!(current.pending.is_none());
-        assert_eq!((current.part_count, current.staged_bytes), (1, 8));
         assert_eq!(repository.part(&current, 1).await.unwrap(), Some(part));
     }
 }
@@ -103,35 +104,25 @@ async fn recovery_waits_for_client_completion_without_touching_payload_and_expir
         file: FileId::random(),
         ..initial.owner
     };
-    let mut writer = FileTreeWriter::new(blocks.clone(), owner, 8).unwrap();
-    writer.push(b"0123456789").await.unwrap();
+    let descriptor = stream::stored(blocks.as_ref(), owner, b"0123456789").await;
     let part = MultipartPart {
         upload: initial.upload,
         number: 1,
         revision: 1,
         modified_ms: 101,
         owner,
-        tree: Some(writer.finish().await.unwrap()),
-        stream: None,
+        stream: descriptor,
     };
-    repository.reserve_part(&initial, &part, 101).await.unwrap();
-    let pending = repository
-        .load(initial.context, initial.upload)
-        .await
-        .unwrap()
-        .unwrap();
-    repository.settle_part(&pending).await.unwrap();
+    assert_eq!(
+        repository.put_stream_part(&initial, &part, 101).await.unwrap(),
+        Some(part.clone())
+    );
     let current = repository
         .load(initial.context, initial.upload)
         .await
         .unwrap()
         .unwrap();
-    let selection = MultipartSelection::new(vec![SelectedPart {
-        number: 1,
-        revision: 1,
-        digest: part.selection_digest(),
-    }])
-    .unwrap();
+    let selection = MultipartSelection::with_stream_parts(std::slice::from_ref(&part)).unwrap();
     repository
         .freeze_completion(&current, &selection, 102)
         .await

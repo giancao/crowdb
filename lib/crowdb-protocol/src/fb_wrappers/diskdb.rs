@@ -3,12 +3,12 @@
 #![allow(clippy::must_use_candidate)]
 
 //! Zero-copy `FB<Type>Ref` wrappers for diskdb response types
-//! (design-crowdb-rpc.md §6, R115 retrofit).
+//! (design-crowdb-rpc.md §6, retrofit).
 //!
 //! Each wrapper holds a `&[u8]` reference to the control buffer,
 //! parses the root on construction, and exposes typed accessor methods
 //! that read through the root pointer — no per-field copy, no owned
-//! intermediate struct. Mirrors R117's `kv_client.rs` pattern.
+//! intermediate struct. Mirrors the `kv_client.rs` pattern.
 
 use crate::diskdb_fb::{
     FBAllocateResponse, FBCommitBlocksResponse, FBCompactZoneResponse, FBDiskGroupInfo,

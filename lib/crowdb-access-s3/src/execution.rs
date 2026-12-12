@@ -31,12 +31,31 @@ use crate::storage::S3StorageClients;
 pub struct S3Executor {
     pub(crate) storage: S3StorageClients,
     tenant: TenantId,
+    cleanup_grace_ms: u64,
+    metrics: Option<Arc<crate::metrics::S3Metrics>>,
 }
 
 impl S3Executor {
     #[must_use]
     pub fn new(storage: S3StorageClients, tenant: TenantId) -> Self {
-        Self { storage, tenant }
+        Self {
+            storage,
+            tenant,
+            cleanup_grace_ms: crate::cleanup::DEFAULT_CLEANUP_GRACE_MS,
+            metrics: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_cleanup_grace_ms(mut self, grace_ms: u64) -> Self {
+        self.cleanup_grace_ms = grace_ms;
+        self
+    }
+
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Arc<crate::metrics::S3Metrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
     }
 
     #[must_use]
@@ -141,9 +160,15 @@ impl S3Executor {
             .resolve_bucket(bucket)
             .await
             .map_err(DeleteObjectFailure::Error)?;
-        object::delete(&self.storage.metadata, &self.tenant, bucket_id, key)
-            .await
-            .map_err(|error| namespace::delete_failure(&error))
+        crate::cleanup::delete_object_with_cleanup(
+            &self.storage.metadata,
+            &self.tenant,
+            bucket_id,
+            key,
+            self.cleanup_grace_ms,
+            self.metrics.as_deref(),
+        )
+        .await
     }
 
     /// # Errors

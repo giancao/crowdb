@@ -189,6 +189,38 @@ bool read_group0(const toml::table &root, DioConfig &config, std::string &err)
     return true;
 }
 
+bool read_zones(const toml::table &disk, std::vector<Zone> &zones, std::string &err)
+{
+    const auto list = disk["zone_capacities"];
+    if (!list) {
+        int64_t capacity = 1LL << 40;
+        if (!read_value(disk, "zone_capacity", capacity, err) || capacity <= 0) {
+            err = "disk.zone_capacity must be a positive integer";
+            return false;
+        }
+        zones.push_back(Zone{.zone_index = 0, .base_offset = 0, .capacity = capacity});
+        return true;
+    }
+    const auto *capacities = list.as_array();
+    if (disk["zone_capacity"] || capacities == nullptr || capacities->empty() ||
+        capacities->size() > std::numeric_limits<uint32_t>::max()) {
+        err = "disk.zone_capacities requires a nonempty array and excludes zone_capacity";
+        return false;
+    }
+    int64_t offset = 0;
+    for (const auto &node : *capacities) {
+        const auto capacity = node.value_exact<int64_t>();
+        if (!capacity || *capacity <= 0 || *capacity > std::numeric_limits<int64_t>::max() - offset) {
+            err = "invalid disk.zone_capacities entry or total capacity";
+            return false;
+        }
+        zones.push_back(
+            Zone{.zone_index = static_cast<uint32_t>(zones.size()), .base_offset = offset, .capacity = *capacity});
+        offset += *capacity;
+    }
+    return true;
+}
+
 bool read_disks(const toml::table &root, DioConfig &config, std::string &err)
 {
     const auto disks = root["disk"];
@@ -209,16 +241,11 @@ bool read_disks(const toml::table &root, DioConfig &config, std::string &err)
         }
         std::string id;
         std::string path;
-        int64_t     capacity = 1LL << 40;
         if (!read_value(*disk, "id", id, err) || !(*disk)["id"] || !read_value(*disk, "path", path, err) ||
-            !(*disk)["path"] || !read_value(*disk, "zone_capacity", capacity, err)) {
+            !(*disk)["path"]) {
             if (err.empty()) {
                 err = "disk.id and disk.path are required";
             }
-            return false;
-        }
-        if (capacity <= 0) {
-            err = "disk.zone_capacity must be > 0";
             return false;
         }
         DiskEntry entry;
@@ -227,7 +254,9 @@ bool read_disks(const toml::table &root, DioConfig &config, std::string &err)
             return false;
         }
         entry.path = std::move(path);
-        entry.zones.push_back(Zone{.zone_index = 0, .base_offset = 0, .capacity = capacity});
+        if (!read_zones(*disk, entry.zones, err)) {
+            return false;
+        }
         config.disks.push_back(std::move(entry));
     }
     return true;

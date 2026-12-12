@@ -95,17 +95,8 @@ impl GcWorker {
         let mut next = task.progress()?;
         for item in &page.items {
             let key = IcebergKey::decode(&item.key)?;
-            if matches!(
-                key,
-                IcebergKey::Catalog {
-                    scope: crate::key::CatalogScope::MetadataProjection,
-                    ..
-                }
-            ) {
-                continue;
-            }
             let record = StorageRecord::decode(&key, &item.value)?;
-            if self.record_protected(task, &record, now_ms, grace_ms).await? {
+            if super::inactive::protects(task, &record, now_ms, grace_ms) {
                 next.stalled = GcStalledReason::Protected;
                 next.scan_after.clear();
                 if task.fenced {

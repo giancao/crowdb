@@ -10,7 +10,9 @@ use reqwest::Method;
 use serde_json::{json, Value};
 use std::time::Duration;
 
+mod health_badges;
 mod media;
+pub(super) use health_badges::prepare_health_badges;
 
 /// The whole stack on three nodes with the Chunk-KV count balance finished:
 /// no split or move is left that could change the catalog under a client or

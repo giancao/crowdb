@@ -246,7 +246,9 @@ async fn configured_intervals_restore_sealed_wal_and_quarantine_an_active_vote(
         }]
     );
     let wal = first.local_replica().wal().unwrap();
-    wal.append(&WALRecord::from_vote_granted(11, 7, 28)).await?;
+    // A term of the group's first membership epoch.
+    let term = crowdb_paxos_kv::paxos::membership_epoch_floor(1) + 7;
+    wal.append(&WALRecord::from_vote_granted(11, term, 28)).await?;
     wal.seal_all().await?;
     drop(first);
     drop(registry);
@@ -261,7 +263,7 @@ async fn configured_intervals_restore_sealed_wal_and_quarantine_an_active_vote(
     })
     .await??;
     let restored = start(&registry).await?;
-    assert_eq!(restored.local_replica().current_term_snapshot(), 7);
+    assert_eq!(restored.local_replica().current_term_snapshot(), term);
     assert_eq!(restored.local_replica().voted_for(), Some(28));
     let wal = restored.local_replica().wal().unwrap();
     wal.append(&WALRecord::from_vote_granted(11, 8, 29)).await?;

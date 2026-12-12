@@ -131,7 +131,7 @@ pub(super) async fn prepare_credentials(
     let credential_environment = value["environment"]
         .as_str()
         .ok_or_else(|| err_502("Cluster service credentials unavailable"))?;
-    crowdb_monitor::ServerCredentials::import(state.runtime_root.as_ref(), credential_environment)
+    crowdb_monitor::ServerCredentials::import(state.credential_root.as_ref(), credential_environment)
         .map_err(|error| err_502(error.to_string()))?;
     let spec = crowdb_console_shared::config::LocalLaunchSpec {
         program: "/opt/crowdb/bin/crowdb-access-server".into(),
@@ -142,7 +142,7 @@ pub(super) async fn prepare_credentials(
         readiness_url: None,
     };
     super::credentials::prepare(
-        state.runtime_root.as_ref(),
+        state.credential_root.as_ref(),
         &spec,
         &binding.management_seeds,
         state.kv_client().await.as_ref(),

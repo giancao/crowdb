@@ -5,7 +5,7 @@ use crowdb_access_iceberg::{
     file::{ContentFormat, FileContent, FileKind, FileRecord, FileRepository},
     manifest::SnapshotValidationInput,
     record::StorageRecord,
-    table::{head_key, SelectedTable, TableMetadataDocument},
+    table::{SelectedTable, TableMetadataDocument},
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -53,7 +53,7 @@ impl TestPrior {
         fixture
             .namespace
             .put(
-                head_key(head.catalog, head.table),
+                crowdb_access_iceberg::table::storage_head_key(head.storage_location()),
                 StorageRecord::TableHead(Box::new(head.clone())),
             )
             .await;
@@ -166,7 +166,7 @@ impl TestPrior {
         files.publish(namespace.context, &record).await.unwrap();
         namespace
             .put(
-                head_key(head.catalog, head.table),
+                crowdb_access_iceberg::table::storage_head_key(head.storage_location()),
                 StorageRecord::TableHead(Box::new(head.clone())),
             )
             .await;

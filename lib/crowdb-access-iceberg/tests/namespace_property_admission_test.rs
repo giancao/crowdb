@@ -171,7 +171,6 @@ async fn a_dropping_leaf_observation_stops_the_exact_property_cas_without_a_relo
         let key = authority_key(leaf.catalog, leaf.namespace);
         let mut dropping = leaf.clone();
         dropping.lifecycle = NamespaceLifecycle::Dropping;
-        dropping.pending_operation = Some(OperationId::random());
         dropping.mutation_revision += 1;
         let interruption = TestInterruption::new(
             &fixture.store,

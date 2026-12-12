@@ -7,14 +7,12 @@ use crate::{key, AuthorityError, DatasetAuthority, DatasetIdentity, OperationId,
 pub(super) struct PublicationIdentity {
     pub snapshot: SnapshotId,
     pub retired: bool,
-    pub legacy: bool,
 }
 impl PublicationIdentity {
     pub(super) fn direct(operation: OperationId) -> Result<Self, AuthorityError> {
         Ok(Self {
             snapshot: SnapshotId::from_bytes(operation.as_bytes())?,
             retired: false,
-            legacy: false,
         })
     }
 }
@@ -29,8 +27,7 @@ impl DatasetAuthority {
             if stored.bytes == retirement::RETIRED {
                 result.retired = true;
             } else {
-                result.snapshot = SnapshotId::from_bytes(&stored.bytes)?;
-                result.legacy = true;
+                return Err(AuthorityError::Corrupt);
             }
         }
         Ok(result)

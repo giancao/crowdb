@@ -25,7 +25,7 @@ pub(super) fn recover(state: &AppState) -> Result<(), (StatusCode, Json<ErrorBod
     let operation = PreparedBootstrap::load(&source).map_err(map_config_err)?;
     let credentials =
         crowdb_monitor::ServerCredentials::load_existing(root).map_err(|error| err_502(error.to_string()))?;
-    crowdb_monitor::ServerCredentials::import(state.runtime_root.as_ref(), &credentials.server_env())
+    crowdb_monitor::ServerCredentials::import(state.credential_root.as_ref(), &credentials.server_env())
         .map_err(|error| err_502(error.to_string()))?;
     super::save(&state.runtime_root.join("prepared-bootstrap.json"), &operation)
 }

@@ -11,8 +11,9 @@ namespace crowdb::rpc
 
 bool classify_rdma_capacity(uint32_t requested, BufferCapacityClass *out, uint32_t *capacity)
 {
-    if (requested == 0 || out == nullptr || capacity == nullptr)
+    if (requested == 0 || out == nullptr || capacity == nullptr) {
         return false;
+    }
     if (requested <= RDMA_CONTROL_CAPACITY) {
         *out      = BufferCapacityClass::Control;
         *capacity = RDMA_CONTROL_CAPACITY;
@@ -29,8 +30,11 @@ bool classify_rdma_capacity(uint32_t requested, BufferCapacityClass *out, uint32
         *out      = BufferCapacityClass::Datapath;
         *capacity = RDMA_DATAPATH_CAPACITY;
     }
-    else
-        return false;
+    else {
+        {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -53,21 +57,24 @@ Buffer *Buffer::ref_clone()
     while (count > 0 &&
            !ref->compare_exchange_weak(count, count + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
     }
-    if (count <= 0)
+    if (count <= 0) {
         return nullptr;
+    }
     return this;
 }
 
 void Buffer::release()
 {
-    if (ref == nullptr)
+    if (ref == nullptr) {
         return;
+    }
     int32_t count = ref->load(std::memory_order_acquire);
     while (count > 0 &&
            !ref->compare_exchange_weak(count, count - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
     }
-    if (count == 0 || count < 0)
+    if (count == 0 || count < 0) {
         return;
+    }
     if (count == 1) {
         if (last_release_cb != nullptr) {
             auto  callback   = last_release_cb;
@@ -110,8 +117,9 @@ void Buffer::release()
 
 Buffer *Buffer::slice(uint32_t offset, uint32_t size)
 {
-    if (offset > capacity || size > capacity - offset || data == nullptr || ref_clone() == nullptr)
+    if (offset > capacity || size > capacity - offset || data == nullptr || ref_clone() == nullptr) {
         return nullptr;
+    }
     const auto allocator  = control_allocator;
     auto      *view       = allocator.create<Buffer>();
     auto      *references = view == nullptr ? nullptr : allocator.create<std::atomic<int32_t>>(1);
@@ -145,13 +153,15 @@ bool Buffer::transition(BufferOwnership from, BufferOwnership to)
 
 bool Buffer::quarantine()
 {
-    if (allocation_owner != nullptr)
+    if (allocation_owner != nullptr) {
         (void)allocation_owner->quarantine();
+    }
     BufferOwnership state = ownership.load(std::memory_order_acquire);
     while (state != BufferOwnership::Quarantined) {
         if (ownership.compare_exchange_weak(state, BufferOwnership::Quarantined, std::memory_order_acq_rel,
-                                            std::memory_order_acquire))
+                                            std::memory_order_acquire)) {
             return true;
+        }
     }
     return false;
 }

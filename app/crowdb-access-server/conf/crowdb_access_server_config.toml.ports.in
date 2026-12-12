@@ -1,14 +1,19 @@
-# Canonical configuration for the S3 and Iceberg access processes.
-# Credentials and bearer tokens are supplied through environment variables.
+# Startup configuration for the Access protocols.
+# Set common.credentials_file to the provisioned server credential file.
 
 [deployment]
 mode = "production"
 max_node_failures = 1
 
 [common]
+# Provide the stored server credentials when enabling a protocol listener.
+# The credential file must be a mode-0600 regular file.
+# credentials_file = "/opt/crowdb/data/secrets/server.env"
+# log_dir = "/opt/crowdb/data/log/access"
 management_seeds = ["http://127.0.0.1:@PAXOS_KV_SERVER_MGMT_BASE@"]
 diskio_connections_per_endpoint = 2
 diskio_rpc_workers = 2
+route_refresh_interval_ms = 10000
 
 [read]
 stream_window_bytes = 1048576
@@ -45,6 +50,8 @@ ec_code = 4
 max_chunk_size = 1073741824
 
 [iceberg]
+# For an independent management command, use a mode-0600 file containing its role token.
+# command_token_file = "/run/crowdb/iceberg-command.token"
 listen = "127.0.0.1:@ACCESS_SERVER_ICEBERG_HTTP_BASE@"
 native_budget_bytes = 268435456
 max_chunk_size = 1073741824

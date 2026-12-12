@@ -36,8 +36,9 @@ class StatusJson
 
     void raw(std::string_view key, std::string_view value)
     {
-        if (text_.size() != 1)
+        if (text_.size() != 1) {
             text_ += ',';
+        }
         text_ += quote(key);
         text_ += ':';
         text_ += value;

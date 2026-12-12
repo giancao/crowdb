@@ -42,7 +42,7 @@ mod allocation;
 mod cleanup;
 mod deletion;
 
-use super::replacement::validate_replacement_geometry;
+use super::replacement::{validate_replacement_geometry, validate_stream_mirror_replacement};
 use super::state::{ChunkState, StateTransitionError};
 
 /// Default lock wait time for `LockPolicy::default()`.
@@ -138,6 +138,7 @@ pub enum CacheHint {
 
 mod admission;
 mod append;
+mod compaction;
 #[path = "lock_map.rs"]
 mod lock_map;
 mod range_retirement;
@@ -145,6 +146,7 @@ mod recovery;
 mod reservation;
 mod seal;
 
+pub(crate) use compaction::segments_referenced_in_chunk;
 pub use lock_map::{ChunkGuard, ChunkLockMap};
 pub use reservation::{
     ReservationFence, ReservationMutation, ReservationRecovery, ReservationUpdate, ReserveGroupSpec,
@@ -157,12 +159,13 @@ pub struct LifecycleHandler {
     allocator: Arc<ChunkAllocator>,
     topology: TopologyCache,
     /// Range guard — enforces chunkdb instance sharding. `None` for
-    /// v1 single-instance mode (no binding table); `Some` for R99
+    /// v1 single-instance mode (no binding table); `Some` for
     /// sharded mode.
     range_guard: Option<Arc<RangeGuard>>,
-    /// Per-chunk lock map + payload cache. `None` when R100 is not
-    /// configured (no lifecycle section in config).
+    /// Per-chunk lock map + payload cache. `None` when the lifecycle
+    /// section is not configured.
     locks: Option<Arc<ChunkLockMap>>,
+    max_node_failures: u32,
     allow_unsafe_ec: bool,
     allow_degraded_failure_domains: bool,
     failure_domain_priority: crate::selector::FailureDomainPriority,
@@ -172,6 +175,9 @@ pub struct LifecycleHandler {
     writer_liveness_ms: u64,
     reservation_admission: Arc<admission::ReservationAdmission>,
     placement_tasks: Option<Arc<TaskStore>>,
+    compaction_config: Option<crate::chunkdb_config::CompactionConfig>,
+    compaction_ec_scheme: (u32, u32),
+    compaction_wake: Option<Arc<tokio::sync::Notify>>,
     liveness_windows: Cache<ChunkId, (u64, u64)>,
 }
 
@@ -241,6 +247,7 @@ impl LifecycleHandler {
             topology,
             range_guard: None,
             locks: None,
+            max_node_failures: 1,
             allow_unsafe_ec: false,
             allow_degraded_failure_domains: false,
             failure_domain_priority: crate::selector::FailureDomainPriority::default(),
@@ -250,6 +257,9 @@ impl LifecycleHandler {
             writer_liveness_ms: DEFAULT_WRITER_LIVENESS_MS,
             reservation_admission: Arc::new(admission::ReservationAdmission::new(u64::MAX, u64::MAX, None)),
             placement_tasks: None,
+            compaction_config: None,
+            compaction_ec_scheme: (8, 4),
+            compaction_wake: None,
             liveness_windows: Cache::new(4_096),
         }
     }
@@ -286,14 +296,14 @@ impl LifecycleHandler {
         self
     }
 
-    /// Attach a range guard for R99 sharded mode.
+    /// Attach a range guard for sharded mode.
     #[must_use]
     pub fn with_range_guard(mut self, guard: Arc<RangeGuard>) -> Self {
         self.range_guard = Some(guard);
         self
     }
 
-    /// Attach a per-chunk lock map (R100).
+    /// Attach a per-chunk lock map.
     #[must_use]
     pub fn with_locks(mut self, locks: Arc<ChunkLockMap>) -> Self {
         self.locks = Some(locks);
@@ -310,6 +320,15 @@ impl LifecycleHandler {
     #[must_use]
     pub fn with_deployment_mode(mut self, mode: crate::chunkdb_config::DeploymentMode) -> Self {
         self.deployment_mode = Some(mode);
+        if mode == crate::chunkdb_config::DeploymentMode::Local {
+            self.max_node_failures = 0;
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn with_max_node_failures(mut self, max_node_failures: u32) -> Self {
+        self.max_node_failures = max_node_failures;
         self
     }
 
@@ -329,14 +348,18 @@ impl LifecycleHandler {
         }
         match self.deployment_mode {
             Some(DeploymentMode::Local) => {
+                let unit_kb = self.topology.snapshot().unit_size_bytes() / 1024;
                 if strip_type != ProtoStripType::Mirror
                     || !matches!(copy_count, 1 | 2)
                     || data_num != 0
                     || code_num != 0
-                    || capacity_kb != 1024
+                    || capacity_kb == 0
+                    || unit_kb == 0
+                    || capacity_kb % unit_kb != 0
                 {
                     return Err(LifecycleError::InvalidRequest(
-                        "local requires 1 MiB mirror strips with one or two copies".into(),
+                        "local requires whole allocation units in mirror strips with one or two copies"
+                            .into(),
                     ));
                 }
             }
@@ -404,6 +427,21 @@ impl LifecycleHandler {
     #[must_use]
     pub fn with_placement_tasks(mut self, tasks: Arc<TaskStore>) -> Self {
         self.placement_tasks = Some(tasks);
+        self
+    }
+
+    /// Attach background sealed shared-chunk compaction admission policy.
+    #[must_use]
+    pub fn with_compaction(
+        mut self,
+        config: crate::chunkdb_config::CompactionConfig,
+        default_ec_data: u32,
+        default_ec_code: u32,
+        wake: Option<Arc<tokio::sync::Notify>>,
+    ) -> Self {
+        self.compaction_config = Some(config);
+        self.compaction_ec_scheme = (default_ec_data.max(1), default_ec_code.max(1));
+        self.compaction_wake = wake;
         self
     }
 
@@ -570,7 +608,7 @@ impl LifecycleHandler {
         writer_epoch: u64,
         expected_modify_ts: u64,
         acknowledged_cursor: u64,
-        closed_strip_sequence: Option<u32>,
+        closed_strip_sequence: Option<u16>,
         writer_lease_ms: u64,
     ) -> Result<Chunk, LifecycleError> {
         self.advance_chunk_write_with_grant(
@@ -591,7 +629,7 @@ impl LifecycleHandler {
         writer_epoch: u64,
         expected_modify_ts: u64,
         acknowledged_cursor: u64,
-        closed_strip_sequence: Option<u32>,
+        closed_strip_sequence: Option<u16>,
         writer_lease_ms: u64,
     ) -> Result<(Chunk, u64), LifecycleError> {
         self.check_range(chunk_id)?;
@@ -644,7 +682,7 @@ impl LifecycleHandler {
                     .iter()
                     .find(|strip| strip.strip_sequence == sequence)
                     .ok_or(LifecycleError::StripIndexOutOfRange {
-                        index: sequence,
+                        index: u32::from(sequence),
                         len: chunk.strips.len(),
                     })?;
                 let strip_end = u64::from(strip.chunk_offset.saturating_add(strip.capacity)) * 1024;
@@ -950,6 +988,7 @@ impl LifecycleHandler {
         if chunk.modify_ts != expected_modify_ts || chunk.strips[start..end] != *old_strips {
             return Err(LifecycleError::StateConflict);
         }
+        validate_stream_mirror_replacement(chunk.chunk_type, old_strips, replacement_strips)?;
         validate_replacement_geometry(old_strips, replacement_strips, chunk_id)?;
         let next_strip_sequence = validate_replacement_sequences(&chunk, start..end, replacement_strips)?;
 
@@ -1504,7 +1543,7 @@ fn validate_replacement_sequences(
     chunk: &Chunk,
     replaced: std::ops::Range<usize>,
     replacement: &[ChunkStrip],
-) -> Result<u32, LifecycleError> {
+) -> Result<u16, LifecycleError> {
     let retained: HashSet<_> = chunk
         .strips
         .iter()
@@ -1517,7 +1556,8 @@ fn validate_replacement_sequences(
         let sequence_is_invalid = index > 0
             && (strip.strip_sequence < chunk.next_strip_sequence
                 || strip.strip_sequence <= replacement[index - 1].strip_sequence);
-        if !seen.insert(strip.strip_sequence)
+        if strip.strip_sequence == u16::MAX
+            || !seen.insert(strip.strip_sequence)
             || retained.contains(&strip.strip_sequence)
             || sequence_is_invalid
         {
@@ -1538,6 +1578,30 @@ fn validate_replacement_sequences(
                     LifecycleError::InvalidRequest("replacement strip sequence space exhausted".into())
                 })
         })
+}
+
+fn validate_batch_capacity(
+    base_kb: u32,
+    unit_kb: u32,
+    units: u32,
+    shape: StripAllocType,
+    strips: u32,
+) -> Result<(), LifecycleError> {
+    if strips == 0 {
+        return Ok(());
+    }
+    let data = match shape {
+        StripAllocType::Mirror { .. } => Some(1),
+        StripAllocType::Ec { data_num, .. } => u32::try_from(data_num).ok(),
+    };
+    data.and_then(|n| n.checked_mul(units))
+        .and_then(|n| n.checked_mul(unit_kb))
+        .and_then(|n| n.checked_mul(strips))
+        .and_then(|n| n.checked_add(base_kb))
+        .ok_or_else(|| {
+            LifecycleError::InvalidRequest("chunk capacity exceeds the KiB address space".into())
+        })?;
+    Ok(())
 }
 
 fn assign_strip_offsets(strips: &mut [ChunkStrip], mut chunk_offset: u32) {

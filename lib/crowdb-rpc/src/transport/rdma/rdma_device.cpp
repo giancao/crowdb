@@ -17,16 +17,18 @@ std::shared_ptr<RdmaDevice> RdmaDevice::retain(ibv_context *context, std::shared
     int count      = 0;
     owner->devices = rdma_get_devices(&count);
     if (owner->devices == nullptr ||
-        std::find(owner->devices, owner->devices + count, context) == owner->devices + count)
+        std::find(owner->devices, owner->devices + count, context) == owner->devices + count) {
         return nullptr;
+    }
     owner->pd = ibv_alloc_pd(context);
     return owner->pd == nullptr ? nullptr : owner;
 }
 
 std::shared_ptr<void> RdmaDevice::reserve_bytes(uint64_t bytes)
 {
-    if (memory == nullptr)
+    if (memory == nullptr) {
         return nullptr;
+    }
     auto reservation    = std::make_shared<Reservation>();
     reservation->device = shared_from_this();
     uint64_t current    = memory->current.load(std::memory_order_relaxed);
@@ -46,19 +48,22 @@ std::shared_ptr<void> RdmaDevice::reserve_bytes(uint64_t bytes)
 
 RdmaDevice::Reservation::~Reservation()
 {
-    if (bytes != 0)
+    if (bytes != 0) {
         device->memory->current.fetch_sub(bytes, std::memory_order_release);
+    }
 }
 
 RdmaDevice::~RdmaDevice()
 {
     if (pd != nullptr) {
         const int error = ibv_dealloc_pd(pd);
-        if (error != 0)
+        if (error != 0) {
             CRB_LOG_ERROR("rdma PD release failed error={}", error);
+        }
     }
-    if (devices != nullptr)
+    if (devices != nullptr) {
         rdma_free_devices(devices);
+    }
 }
 } // namespace crowdb::rpc
 #endif

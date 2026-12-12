@@ -33,29 +33,15 @@ impl GcRepository {
                 .await?;
             selected_candidate(&claim_key, outcome, proposed)?
         };
-        if selected.file != proposed.file
-            || selected.part != proposed.part
-            || selected.assembly != proposed.assembly
-        {
+        if selected.file != proposed.file || selected.part != proposed.part {
             return Err(ValidationError::IdentityMismatch.into());
-        }
-        if let Some(key) = selected.assembly_claim_key() {
-            self.change(
-                &key,
-                None,
-                &StorageRecord::GcCandidate(Box::new(selected.clone())),
-            )
-            .await?;
         }
         let key = selected.key();
         if let Some(value) = self.store.get(&key.encode()?).await? {
             let StorageRecord::GcCandidate(current) = StorageRecord::decode(&key, &value.bytes)? else {
                 return Err(ValidationError::Record.into());
             };
-            if current.file != selected.file
-                || current.part != selected.part
-                || current.assembly != selected.assembly
-            {
+            if current.file != selected.file || current.part != selected.part {
                 return Err(ValidationError::IdentityMismatch.into());
             }
             return Ok(*current);
@@ -68,10 +54,7 @@ impl GcRepository {
             )
             .await?;
         let current = selected_candidate(&key, outcome, &selected)?;
-        if current.file != selected.file
-            || current.part != selected.part
-            || current.assembly != selected.assembly
-        {
+        if current.file != selected.file || current.part != selected.part {
             return Err(ValidationError::IdentityMismatch.into());
         }
         Ok(current)
@@ -87,11 +70,7 @@ impl GcRepository {
         let StorageRecord::GcCandidate(claim) = StorageRecord::decode(&key, &value.bytes)? else {
             return Err(ValidationError::Record.into());
         };
-        if claim.key() != candidate.key()
-            || claim.file != candidate.file
-            || claim.part != candidate.part
-            || claim.assembly != candidate.assembly
-        {
+        if claim.key() != candidate.key() || claim.file != candidate.file || claim.part != candidate.part {
             return Err(ValidationError::IdentityMismatch.into());
         }
         Ok(())
@@ -110,8 +89,7 @@ impl GcRepository {
         let retained_initial = previous.kind == GcTaskKind::MultipartCleanup
             && previous.phase == GcPhase::Complete
             && GcCandidate::is_initial_metadata(&candidate.file)
-            && candidate.part.is_none()
-            && candidate.assembly.is_none();
+            && candidate.part.is_none();
         if previous.context != task.context
             || previous.paused
             || previous.phase == GcPhase::Quarantined

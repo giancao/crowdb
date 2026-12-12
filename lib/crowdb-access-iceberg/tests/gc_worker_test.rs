@@ -1,10 +1,10 @@
-#[path = "common/legacy_checkpoint.rs"]
-mod legacy_checkpoint;
+#[path = "common/multipart_stream.rs"]
+mod stream;
 use std::sync::{atomic::Ordering, Arc};
 
 use crowdb_access_iceberg::{
-    catalog::{CatalogAuthority, CatalogLifecycle, CatalogStore, RootState},
-    file::{file_key, ContentFormat, FileContent, FileIdentity, FileKind, FileRepository, FileTreeWriter},
+    catalog::{CasOutcome, CatalogAuthority, CatalogLifecycle, CatalogStore, RootState},
+    file::{ContentFormat, FileContent, FileIdentity, FileKind, FileRepository, FileTreeWriter},
     gc::{GcLimits, GcPhase, GcRepository, GcStalledReason, GcTask, GcWorker},
     key::{CatalogId, CatalogScope, FileId, IcebergKey, OperationId},
     operation::mutation_identity,
@@ -40,23 +40,7 @@ async fn fixture(
     GcLimits,
     FileId,
 ) {
-    fixture_at(retire, false).await
-}
-
-async fn fixture_at(
-    retire: bool,
-    native: bool,
-) -> (
-    common::file::TestFile,
-    Arc<gc_blocks::TestReclaimBlocks>,
-    GcTask,
-    GcLimits,
-    FileId,
-) {
-    let mut fixture = common::file::TestFile::new(common::TestStore::default()).await;
-    if native {
-        fixture.table.storage_namespace = Some(crowdb_access_iceberg::key::NamespaceId::random());
-    }
+    let fixture = common::file::TestFile::new(common::TestStore::default()).await;
     let blocks = Arc::new(gc_blocks::TestReclaimBlocks::default());
     let owner = FileIdentity {
         table: fixture.table,
@@ -79,11 +63,7 @@ async fn fixture_at(
         .publish(fixture.context, &file)
         .await
         .unwrap();
-    let mut retired = if native {
-        CatalogAuthority::new_native(fixture.context.catalog, "retired".into()).unwrap()
-    } else {
-        CatalogAuthority::new(fixture.context.catalog, "retired".into()).unwrap()
-    };
+    let mut retired = CatalogAuthority::new_native(fixture.context.catalog, "retired".into()).unwrap();
     if retire {
         retired.lifecycle = CatalogLifecycle::Retired;
     }
@@ -121,7 +101,8 @@ async fn fixture_at(
 }
 
 async fn published_file_exists(fixture: &common::file::TestFile, file: FileId) -> bool {
-    let key = crowdb_access_iceberg::file::location_key(&fixture.table.file("data/object.parquet").unwrap());
+    let key =
+        crowdb_access_iceberg::file::canonical_file_key(&fixture.table.file("data/object.parquet").unwrap());
     fixture.store.get(&key.encode().unwrap()).await.unwrap().is_some_and(|value| {
         matches!(StorageRecord::decode(&key, &value.bytes), Ok(StorageRecord::File(record)) if record.file == file)
     })
@@ -205,12 +186,12 @@ async fn retired_file_reclamation_survives_worker_restart_at_every_step() {
 async fn native_retirement_discovers_and_reclaims_single_filename_records_after_restart() {
     use crowdb_access_iceberg::file::canonical_file_key;
     use crowdb_access_iceberg::key::{StorageKey, TableStorageKey, TableStorageScope};
-    let (fixture, blocks, mut task, limits, _) = fixture_at(true, true).await;
+    let (fixture, blocks, mut task, limits, _) = fixture(true).await;
     let file = canonical_file_key(&fixture.table.file("data/object.parquet").unwrap())
         .encode()
         .unwrap();
     let projection = TableStorageKey {
-        table: fixture.table.storage_path().unwrap(),
+        table: fixture.table.storage_path(),
         scope: TableStorageScope::Projection,
         suffix: "1/derived/1/0".into(),
     }
@@ -281,28 +262,15 @@ async fn retired_streamed_file_reclaims_location_after_worker_restart() {
             .unwrap(),
         hint: None,
     };
-    let mapping = crowdb_access_iceberg::file::FileMapping {
-        file: file.file,
-        location: file.location.clone(),
-    };
-    for (key, record) in [
-        (
-            file_key(fixture.context.catalog, file.file),
-            StorageRecord::File(Box::new(file.clone())),
-        ),
-        (
-            crowdb_access_iceberg::file::location_key(&file.location),
-            StorageRecord::FileMapping(mapping),
-        ),
-    ] {
-        let key = key.encode().unwrap();
-        let bytes = record.encode().unwrap();
-        fixture
-            .store
-            .compare_exchange(&key, None, &bytes, mutation_identity(&key, None, &bytes))
-            .await
-            .unwrap();
-    }
+    let key = crowdb_access_iceberg::file::canonical_file_key(&file.location)
+        .encode()
+        .unwrap();
+    let bytes = StorageRecord::File(Box::new(file.clone())).encode().unwrap();
+    fixture
+        .store
+        .compare_exchange(&key, None, &bytes, mutation_identity(&key, None, &bytes))
+        .await
+        .unwrap();
     for _ in 0..300 {
         let repository = GcRepository::new(fixture.store.clone());
         let worker = GcWorker::new(repository.clone(), blocks.clone(), limits).unwrap();
@@ -323,7 +291,11 @@ async fn retired_streamed_file_reclaims_location_after_worker_restart() {
     assert!(blocks.blocks.values.load().is_empty());
     assert!(fixture
         .store
-        .get(&file_key(fixture.context.catalog, file.file).encode().unwrap())
+        .get(
+            &crowdb_access_iceberg::file::canonical_file_key(&file.location)
+                .encode()
+                .unwrap()
+        )
         .await
         .unwrap()
         .is_none());
@@ -362,7 +334,7 @@ async fn inactive_discovery_preserves_file_when_gc_workspace_is_unavailable() {
 }
 
 #[tokio::test]
-async fn expired_aborted_multipart_part_reclaims_tree_before_session_record() {
+async fn expired_aborted_multipart_part_reclaims_locations_before_session_record() {
     use crowdb_access_iceberg::file::{MultipartPart, MultipartPhase};
     let (fixture, blocks, mut task, limits, _) = fixture(true).await;
     let mut session = multipart_fixtures::session();
@@ -373,22 +345,19 @@ async fn expired_aborted_multipart_part_reclaims_tree_before_session_record() {
     session.limits.max_part_bytes = 8192;
     session.limits.max_file_bytes = 8192;
     session.limits.max_staged_bytes = 8192;
-    session.part_count = 1;
-    session.staged_bytes = 4096;
+
     let owner = FileIdentity {
         table: fixture.table,
         file: FileId::random(),
     };
-    let mut writer = FileTreeWriter::new(blocks.clone(), owner, 128).unwrap();
-    writer.push(&vec![9; 4096]).await.unwrap();
+    let descriptor = stream::stored(blocks.as_ref(), owner, &vec![9; 4096]).await;
     let part = MultipartPart {
         upload: session.upload,
         number: 1,
         revision: 1,
         modified_ms: 100,
         owner,
-        tree: Some(writer.finish().await.unwrap()),
-        stream: None,
+        stream: descriptor,
     };
     for (key, record) in [
         (
@@ -435,9 +404,9 @@ async fn expired_aborted_multipart_part_reclaims_tree_before_session_record() {
 }
 
 #[tokio::test]
-async fn retired_cleanup_removes_expired_primary_binding_and_projection_without_touching_collision() {
+async fn retired_cleanup_removes_orphan_projection() {
     let (fixture, blocks, mut task, limits, _) = fixture(true).await;
-    let (slot, overflow, new, result_key, projection) = prepare_retry_collision(&fixture).await;
+    let projection = insert_orphan_projection(&fixture).await;
     let worker = GcWorker::new(GcRepository::new(fixture.store.clone()), blocks, limits).unwrap();
     for _ in 0..500 {
         task = worker
@@ -449,65 +418,7 @@ async fn retired_cleanup_removes_expired_primary_binding_and_projection_without_
         }
     }
     assert_eq!(task.phase, GcPhase::Complete, "{task:?}");
-    assert!(fixture
-        .store
-        .get(&slot.encode().unwrap())
-        .await
-        .unwrap()
-        .is_none());
-    assert!(fixture.store.get(&result_key).await.unwrap().is_none());
     assert!(fixture.store.get(&projection).await.unwrap().is_none());
-    let value = fixture
-        .store
-        .get(&overflow.encode().unwrap())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        StorageRecord::decode(&overflow, &value.bytes).unwrap(),
-        StorageRecord::Retry(Box::new(new.clone()))
-    );
-}
-
-#[tokio::test]
-async fn retired_cleanup_retains_aborted_assembly_checkpoint_until_its_chunks_are_reclaimed() {
-    use crowdb_access_iceberg::file::MultipartPhase;
-    let (fixture, blocks, mut task, limits, _) = fixture(true).await;
-    let mut session = multipart_fixtures::session();
-    session.context = fixture.context;
-    session.owner.table = fixture.table;
-    session.location = fixture.table.file("multipart/checkpoint.parquet").unwrap();
-    session.phase = MultipartPhase::Aborted;
-    session.part_count = 1;
-    session.staged_bytes = 1;
-    session.completion = Some(multipart_fixtures::completion(&session));
-    let (checkpoint, _) =
-        legacy_checkpoint::TestLegacyCheckpoint::create(blocks.clone(), session.owner, b"x", 1).await;
-    let progress = &mut session.completion.as_mut().unwrap().progress;
-    progress.writer = Some(checkpoint);
-    progress.completed_bytes = 1;
-    let key = session.key().encode().unwrap();
-    let bytes = StorageRecord::MultipartSession(Box::new(session))
-        .encode()
-        .unwrap();
-    fixture
-        .store
-        .compare_exchange(&key, None, &bytes, mutation_identity(&key, None, &bytes))
-        .await
-        .unwrap();
-    let worker = GcWorker::new(GcRepository::new(fixture.store.clone()), blocks.clone(), limits).unwrap();
-    for _ in 0..300 {
-        task = worker
-            .run(&task, 1_000_000_u64.max(task.retry_at_ms))
-            .await
-            .unwrap();
-        if task.phase == GcPhase::Complete {
-            break;
-        }
-    }
-    assert_eq!(task.phase, GcPhase::Complete, "{task:?}");
-    assert!(fixture.store.get(&key).await.unwrap().is_none());
-    assert!(blocks.blocks.values.load().is_empty());
 }
 
 #[tokio::test]
@@ -546,92 +457,7 @@ async fn retired_cleanup_preserves_active_root_management_replay_and_removes_exp
 }
 
 #[tokio::test]
-async fn pending_retired_retry_binding_blocks_physical_deletion_until_result_expires() {
-    use crowdb_access_iceberg::{
-        key::SystemScope,
-        operation::{ledger_key, RequestIdentity, RetryRecord},
-    };
-    let (fixture, blocks, mut task, limits, file) = fixture(true).await;
-    let identity = OperationId::random();
-    let mut binding = RetryRecord {
-        identity: RequestIdentity {
-            operation: identity,
-            issued_ms: 100,
-        },
-        principal: "writer".into(),
-        route: "POST /tables".into(),
-        digest: [7; 32],
-        context: fixture.context,
-        retained_until_ms: 2_000_000,
-        status: 0,
-        body: Vec::new(),
-    };
-    let key = ledger_key(SystemScope::RetryBinding, identity).unwrap();
-    let encoded = key.encode().unwrap();
-    let before = StorageRecord::Retry(Box::new(binding.clone())).encode().unwrap();
-    fixture
-        .store
-        .compare_exchange(
-            &encoded,
-            None,
-            &before,
-            mutation_identity(&encoded, None, &before),
-        )
-        .await
-        .unwrap();
-    let worker = GcWorker::new(GcRepository::new(fixture.store.clone()), blocks.clone(), limits).unwrap();
-    for _ in 0..100 {
-        task = worker
-            .run(&task, 1_000_000_u64.max(task.retry_at_ms))
-            .await
-            .unwrap();
-        if task.phase == GcPhase::Waiting {
-            break;
-        }
-    }
-    assert_eq!(task.phase, GcPhase::Waiting, "{task:?}");
-    assert_eq!(blocks.deletes.load(Ordering::Relaxed), 0);
-    assert!(published_file_exists(&fixture, file).await);
-    binding.status = 409;
-    let mut result = binding.clone();
-    result.body = b"conflict".to_vec();
-    insert_record(
-        &fixture,
-        result.result_key(),
-        StorageRecord::Retry(Box::new(result)),
-    )
-    .await;
-    let after = StorageRecord::Retry(Box::new(binding)).encode().unwrap();
-    fixture
-        .store
-        .compare_exchange(
-            &encoded,
-            Some(&before),
-            &after,
-            mutation_identity(&encoded, Some(&before), &after),
-        )
-        .await
-        .unwrap();
-    for _ in 0..500 {
-        task = worker
-            .run(&task, 3_000_000_u64.max(task.retry_at_ms))
-            .await
-            .unwrap();
-        if task.phase == GcPhase::Complete {
-            break;
-        }
-    }
-    assert_eq!(task.phase, GcPhase::Complete, "{task:?}");
-    assert!(fixture.store.get(&encoded).await.unwrap().is_none());
-    assert!(blocks.blocks.values.load().is_empty());
-}
-
-#[tokio::test]
-async fn final_system_scan_catches_binding_arriving_after_initial_protection() {
-    use crowdb_access_iceberg::{
-        key::SystemScope,
-        operation::{ledger_key, RequestIdentity, RetryRecord},
-    };
+async fn final_system_scan_catches_management_record_arriving_after_initial_protection() {
     let (fixture, blocks, mut task, limits, file) = fixture(true).await;
     let worker = GcWorker::new(GcRepository::new(fixture.store.clone()), blocks.clone(), limits).unwrap();
     for _ in 0..100 {
@@ -641,26 +467,34 @@ async fn final_system_scan_catches_binding_arriving_after_initial_protection() {
         }
     }
     assert_eq!(task.phase, GcPhase::Rescan);
-    let operation = OperationId::random();
-    let key = ledger_key(SystemScope::RetryBinding, operation).unwrap();
-    insert_record(
-        &fixture,
-        key,
-        StorageRecord::Retry(Box::new(RetryRecord {
-            identity: RequestIdentity {
-                operation,
-                issued_ms: 100,
-            },
-            principal: "writer".into(),
-            route: "POST /tables".into(),
-            digest: [8; 32],
-            context: fixture.context,
-            retained_until_ms: 2_000_000,
-            status: 0,
-            body: Vec::new(),
-        })),
-    )
-    .await;
+    let (_, protected_key, _) = prepare_management_records(&fixture).await;
+    let stored = fixture
+        .store
+        .get(&protected_key.encode().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let StorageRecord::Management(mut operation) =
+        StorageRecord::decode(&protected_key, &stored.bytes).unwrap()
+    else {
+        panic!("management operation expected")
+    };
+    operation.retained_until_ms = 2_000_000;
+    let key = protected_key.encode().unwrap();
+    let bytes = StorageRecord::Management(operation).encode().unwrap();
+    assert!(matches!(
+        fixture
+            .store
+            .compare_exchange(
+                &key,
+                Some(&stored.bytes),
+                &bytes,
+                mutation_identity(&key, Some(&stored.bytes), &bytes),
+            )
+            .await
+            .unwrap(),
+        CasOutcome::Applied(_)
+    ));
     for _ in 0..100 {
         task = worker.step(&task, 1_000_000).await.unwrap();
         if task.phase == GcPhase::Waiting {
@@ -672,87 +506,11 @@ async fn final_system_scan_catches_binding_arriving_after_initial_protection() {
     assert!(published_file_exists(&fixture, file).await);
 }
 
-fn old_id_result_key(catalog: CatalogId, operation: OperationId) -> Vec<u8> {
-    IcebergKey::Catalog {
-        catalog,
-        scope: CatalogScope::Operation,
-        suffix: operation.as_bytes().to_vec(),
-    }
-    .encode()
-    .unwrap()
-}
-
-async fn prepare_retry_collision(
-    fixture: &common::file::TestFile,
-) -> (
-    IcebergKey,
-    IcebergKey,
-    crowdb_access_iceberg::operation::RetryRecord,
-    Vec<u8>,
-    Vec<u8>,
-) {
-    use crowdb_access_iceberg::{
-        key::SystemScope,
-        operation::{ledger_key, RequestIdentity, RetryRecord},
-    };
-    let old_id = OperationId::random();
-    let slot = ledger_key(SystemScope::RetryBinding, old_id).unwrap();
-    let active_id = (0..100_000)
-        .map(|_| OperationId::random())
-        .find(|identity| {
-            *identity != old_id && ledger_key(SystemScope::RetryBinding, *identity).unwrap() == slot
-        })
-        .unwrap();
-    let binding = |identity, context, status| RetryRecord {
-        identity: RequestIdentity {
-            operation: identity,
-            issued_ms: 100,
-        },
-        principal: "reader".into(),
-        route: "POST /namespaces".into(),
-        digest: [1; 32],
-        context,
-        retained_until_ms: 2000,
-        status,
-        body: Vec::new(),
-    };
-    let old = binding(old_id, fixture.context, 409);
-    let root_key = IcebergKey::System {
-        scope: SystemScope::ActiveRoot,
-        suffix: Vec::new(),
-    };
-    let root_value = fixture
-        .store
-        .get(&root_key.encode().unwrap())
-        .await
-        .unwrap()
-        .unwrap();
-    let StorageRecord::Active(root) = StorageRecord::decode(&root_key, &root_value.bytes).unwrap() else {
-        panic!("active root")
-    };
-    let mut new = binding(active_id, root.context, 0);
-    new.retained_until_ms = 2_000_000;
-    let overflow = IcebergKey::System {
-        scope: SystemScope::RetryOverflow,
-        suffix: active_id.as_bytes().to_vec(),
-    };
-    for (key, record) in [
-        (slot.clone(), StorageRecord::Retry(Box::new(old.clone()))),
-        (old.result_key(), StorageRecord::Retry(Box::new(old))),
-        (overflow.clone(), StorageRecord::Retry(Box::new(new.clone()))),
-    ] {
-        insert_record(fixture, key, record).await;
-    }
-    let mut suffix = fixture.table.table.as_bytes().to_vec();
-    suffix.extend_from_slice(&1_u64.to_be_bytes());
-    suffix.extend_from_slice(&[1; 32]);
-    suffix.extend_from_slice(&2_u16.to_be_bytes());
-    suffix.extend_from_slice(&0_u16.to_be_bytes());
-    suffix.extend_from_slice(&0_u16.to_be_bytes());
-    let projection = IcebergKey::Catalog {
-        catalog: fixture.context.catalog,
-        scope: CatalogScope::MetadataProjection,
-        suffix,
+async fn insert_orphan_projection(fixture: &common::file::TestFile) -> Vec<u8> {
+    let projection = crowdb_access_iceberg::key::TableStorageKey {
+        table: fixture.table.storage_path(),
+        scope: crowdb_access_iceberg::key::TableStorageScope::Projection,
+        suffix: format!("1/{}/2/0/0", "01".repeat(32)),
     }
     .encode()
     .unwrap();
@@ -766,13 +524,7 @@ async fn prepare_retry_collision(
         )
         .await
         .unwrap();
-    (
-        slot,
-        overflow,
-        new,
-        old_id_result_key(fixture.context.catalog, old_id),
-        projection,
-    )
+    projection
 }
 
 async fn prepare_management_records(
@@ -801,7 +553,7 @@ async fn prepare_management_records(
     };
     let make_operation = |identity: OperationId| {
         let candidate = CatalogId::random();
-        let authority = CatalogAuthority::new(candidate, "replacement".into()).unwrap();
+        let authority = CatalogAuthority::new_native(candidate, "replacement".into()).unwrap();
         ManagementOperation {
             request: ManagementRequest {
                 identity: RequestIdentity {
@@ -849,8 +601,12 @@ async fn prepare_management_records(
     (retained_key, expired_key, audit_key)
 }
 
-async fn insert_record(fixture: &common::file::TestFile, key: IcebergKey, record: StorageRecord) {
-    let key = key.encode().unwrap();
+async fn insert_record(
+    fixture: &common::file::TestFile,
+    key: impl crowdb_access_iceberg::record::StorageRecordKey,
+    record: StorageRecord,
+) {
+    let key = key.storage_bytes().unwrap();
     let bytes = record.encode().unwrap();
     fixture
         .store
@@ -872,7 +628,9 @@ async fn files_arriving_after_initial_discovery_are_rescanned_before_sweep() {
     }
     assert_eq!(task.phase, GcPhase::Roots);
     let file = fixture.record("metadata/late.json", b"{}");
-    let key = file_key(fixture.context.catalog, file.file).encode().unwrap();
+    let key = crowdb_access_iceberg::file::canonical_file_key(&file.location)
+        .encode()
+        .unwrap();
     let bytes = StorageRecord::File(Box::new(file)).encode().unwrap();
     fixture
         .store
@@ -1056,7 +814,9 @@ async fn unsupported_shared_ranges_keep_durable_work_and_never_claim_reclaimed_b
 async fn deferred_rounds_do_not_count_completed_files_more_than_once() {
     let (fixture, blocks, mut task, limits, _) = fixture(true).await;
     let inline = fixture.record("metadata/orphan.json", b"{}");
-    let key = file_key(fixture.context.catalog, inline.file).encode().unwrap();
+    let key = crowdb_access_iceberg::file::canonical_file_key(&inline.location)
+        .encode()
+        .unwrap();
     let bytes = StorageRecord::File(Box::new(inline)).encode().unwrap();
     fixture
         .store

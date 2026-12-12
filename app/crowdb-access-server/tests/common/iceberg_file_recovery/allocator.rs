@@ -49,7 +49,8 @@ impl ChunkAllocator for TestAllocator {
             high: u64::try_from(req.chunk_type).unwrap() << 56,
             low,
         });
-        let strips: Vec<_> = (0..req.strip_count.max(1))
+        let count = u16::try_from(req.strip_count.max(1)).unwrap();
+        let strips: Vec<_> = (0..count)
             .map(|sequence| make_strip(chunk_id, sequence, req.copy_count.max(1)))
             .collect();
         let chunk = Chunk {
@@ -66,11 +67,11 @@ impl ChunkAllocator for TestAllocator {
             acknowledged_cursor: 0,
             closed_strip_sequence: None,
             writer_lease_deadline_ms: req.writer_lease_ms,
-            next_strip_sequence: req.strip_count.max(1),
+            next_strip_sequence: count,
             cleanup_intents: vec![],
             last_strip_replacement: None,
             owner_key: req.owner_key.clone(),
-            bitmap_unit_bytes: 0,
+            bitmap_unit_bytes: req.bitmap_unit_bytes,
         };
         self.update(|state| {
             state.chunks.insert((chunk_id.high, chunk_id.low), chunk.clone());
@@ -92,14 +93,15 @@ impl ChunkAllocator for TestAllocator {
                     chunk: Some(chunk.clone()),
                 });
             }
-            let sequence = u32::try_from(chunk.strips.len()).unwrap();
-            let strips: Vec<_> = (0..req.strip_count.max(1))
+            let sequence = u16::try_from(chunk.strips.len()).unwrap();
+            let count = u16::try_from(req.strip_count.max(1)).unwrap();
+            let strips: Vec<_> = (0..count)
                 .map(|offset| make_strip(id, sequence + offset, req.copy_count.max(1)))
                 .collect();
             chunk.capacity += strips.iter().map(|strip| strip.capacity).sum::<u32>();
             chunk.modify_ts += 1;
             chunk.strips.extend(strips.iter().cloned());
-            chunk.next_strip_sequence = sequence + req.strip_count.max(1);
+            chunk.next_strip_sequence = sequence + count;
             Ok(AppendChunkResponse {
                 modify_ts: chunk.modify_ts,
                 strips,
@@ -123,7 +125,8 @@ impl ChunkAllocator for TestAllocator {
                 return Err(IoError::MetadataConflict("stale reservation revision".into()));
             }
             let start_sequence = chunk.next_strip_sequence;
-            let mut strips: Vec<_> = (0..req.strip_count)
+            let count = u16::try_from(req.strip_count).unwrap();
+            let mut strips: Vec<_> = (0..count)
                 .map(|offset| make_strip(chunk_id, start_sequence + offset, req.copy_count.max(1)))
                 .collect();
             let mut chunk_offset = req.reservation_offset_kb.unwrap_or(chunk.capacity);
@@ -131,7 +134,7 @@ impl ChunkAllocator for TestAllocator {
                 strip.chunk_offset = chunk_offset;
                 chunk_offset += strip.capacity;
             }
-            chunk.next_strip_sequence += req.strip_count;
+            chunk.next_strip_sequence += count;
             chunk.modify_ts += 1;
             let chunk = chunk.clone();
             let group = StripReservationGroup {
@@ -148,7 +151,7 @@ impl ChunkAllocator for TestAllocator {
                 data_num: 0,
                 code_num: 0,
                 planned_cursors: vec![0; req.strip_count as usize],
-                planned_closed_sequences: vec![u32::MAX; req.strip_count as usize],
+                planned_closed_sequences: vec![u16::MAX; req.strip_count as usize],
             };
             state
                 .reservations
@@ -261,7 +264,7 @@ impl ChunkAllocator for TestAllocator {
     }
 }
 
-fn make_strip(chunk_id: ChunkId, sequence: u32, copies: u32) -> ChunkStrip {
+fn make_strip(chunk_id: ChunkId, sequence: u16, copies: u32) -> ChunkStrip {
     let segments = (0..copies)
         .map(|copy| Segment {
             disk_id: Some(DiskId {
@@ -276,7 +279,7 @@ fn make_strip(chunk_id: ChunkId, sequence: u32, copies: u32) -> ChunkStrip {
         })
         .collect();
     ChunkStrip {
-        chunk_offset: sequence * 1024,
+        chunk_offset: u32::from(sequence) * 1024,
         strip_sequence: sequence,
         unit_kb: 4,
         capacity: 1024,
@@ -290,5 +293,6 @@ fn make_strip(chunk_id: ChunkId, sequence: u32, copies: u32) -> ChunkStrip {
         placement_priority: 0,
         placement_assessment: None,
         placement_repair_required: false,
+        ..ChunkStrip::default()
     }
 }

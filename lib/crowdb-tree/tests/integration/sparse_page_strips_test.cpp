@@ -13,9 +13,11 @@ constexpr ChunkId kPage{uint64_t{2} << 56, 19};
 
 struct StripSample
 {
-    uint32_t             index;
-    uint64_t             born = 5;
-    std::vector<uint8_t> bits = {1, 0};
+    uint32_t                index;
+    uint64_t                born        = 5;
+    std::vector<uint8_t>    bits        = {1, 0};
+    uint32_t                capacity_kb = 40;
+    std::optional<uint32_t> offset_kb   = std::nullopt;
 };
 
 // Ten 4 KiB units let three set bits exercise the exact 30% boundary.
@@ -28,8 +30,8 @@ void reply(SparsePageStrips &hints, std::initializer_list<StripSample> samples, 
     for (const auto &sample : samples) {
         const auto          bits = fb.CreateVector(sample.bits);
         FBChunkStripBuilder strip(fb);
-        strip.add_chunk_offset(sample.index * 40);
-        strip.add_capacity(40);
+        strip.add_chunk_offset(sample.offset_kb.value_or(sample.index * 40));
+        strip.add_capacity(sample.capacity_kb);
         strip.add_create_ts_ms(sample.born);
         strip.add_strip_sequence(sample.index);
         strip.add_usage_bitmap(bits);
@@ -89,6 +91,31 @@ TEST(SparsePageStrips, TestsOnlyClosedTouchedStripsAndUsesStripAgeAndActualBitma
     EXPECT_EQ(selected->ranges.front().range.offset, 40960U);
     reply(hints, {{.index = 0}}, second);
     EXPECT_FALSE(hints.select(152));
+}
+
+TEST(SparsePageStrips, MixedWidthsSelectTheActualClosedRangeAtTheBoundary)
+{
+    constexpr uint32_t   mib    = 1024;
+    auto                 budget = std::make_shared<test_chunk::TestPhysicalBudget>();
+    SparsePageStrips     hints({.min_age_ms = 10, .interval_ms = 0}, budget, 0);
+    std::vector<uint8_t> standard(32, 0xff);
+    std::vector<uint8_t> four(128, 0);
+    std::vector<uint8_t> twelve(384, 0);
+    four.back()    = 0x80;
+    twelve.front() = 1;
+    const std::array<FBChunkRange, 1> touched{FBChunkRange((5U * mib * mib) - 4096, 8192)};
+    reply(hints,
+          {
+              {.index = 0, .bits = standard, .capacity_kb = mib, .offset_kb = 0},
+              {.index = 1, .born = 1, .bits = four, .capacity_kb = 4 * mib, .offset_kb = mib},
+              {.index = 2, .born = 99, .bits = twelve, .capacity_kb = 12 * mib, .offset_kb = 5 * mib}
+    },
+          touched, 100, 2, 17U * mib * mib);
+    auto selected = hints.select(100);
+    ASSERT_TRUE(selected);
+    ASSERT_EQ(selected->ranges.size(), 1U);
+    EXPECT_EQ(selected->ranges.front().range.offset, mib * mib);
+    EXPECT_EQ(selected->ranges.front().range.length, 4U * mib * mib);
 }
 
 TEST(SparsePageStrips, SortsOldestTouchedPrefixAndKeepsLaterRepliesAcrossCheckpoint)

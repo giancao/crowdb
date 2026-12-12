@@ -16,7 +16,7 @@ use crowdb_diskio_client::{
     SegmentTarget, TestWireDiskioClient as DiskioClient, TestWireDiskioError as DiskioError,
 };
 use crowdb_protocol::common::HwStatus;
-use crowdb_protocol::diskdb::rpc::{DiskGroupValue, DiskType, DiskValue};
+use crowdb_protocol::diskdb::rpc::{DiskType, DiskValue};
 
 /// Verify group-0 periodic sync: (a) heartbeat registers the diskio
 /// instance in the service registry, and (b) disk-list reconciliation
@@ -112,43 +112,26 @@ async fn disk_io_e2e_group0_sync() {
 
     eprintln!("=== group0-sync: adding new disk to group-0 ===");
     let new_disk_id = make_disk_id(0, 42);
-    hw.add_disk(
-        RACK_ID,
-        NODE_ID,
-        DG_ID,
-        &new_disk_id,
-        &DiskValue {
-            disk_type: DiskType::BlockSsd as i32,
-            capacity_units: CAPACITY_UNITS,
-            zone_size_units: ZONE_SIZE_UNITS,
-            unit_size_bytes: UNIT_SIZE_BYTES,
-            zone_count: ZONE_COUNT,
-            status: HwStatus::Up as i32,
-            device_path: String::new(),
-        },
-    )
-    .await
-    .expect("add new disk");
-
-    let all_disk_ids = vec![
-        make_disk_id(0, 1),
-        make_disk_id(0, 2),
-        make_disk_id(0, 3),
-        make_disk_id(0xAB, 4),
-        new_disk_id,
-    ];
-    hw.add_disk_group(
-        RACK_ID,
-        NODE_ID,
-        DG_ID,
-        &DiskGroupValue {
-            status: HwStatus::Up as i32,
-            disk_ids: all_disk_ids,
-            name: String::new(),
-        },
-    )
-    .await
-    .expect("update disk-group");
+    crate::common::hardware::FixtureMedia::File
+        .install(
+            &hw,
+            crowdb_protocol::key::DiskKey {
+                rack_id: RACK_ID,
+                node_id: NODE_ID,
+                disk_group_id: DG_ID,
+                disk_id: new_disk_id,
+            },
+            DiskValue {
+                disk_type: DiskType::BlockSsd as i32,
+                capacity_units: CAPACITY_UNITS,
+                zone_size_units: ZONE_SIZE_UNITS,
+                unit_size_bytes: UNIT_SIZE_BYTES,
+                zone_count: ZONE_COUNT,
+                status: HwStatus::Up as i32,
+                device_path: String::new(),
+            },
+        )
+        .await;
     eprintln!("  added disk {new_disk_id:?} to group-0");
 
     eprintln!("=== group0-sync: waiting for reconciliation ===");

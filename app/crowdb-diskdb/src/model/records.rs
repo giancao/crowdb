@@ -3,7 +3,7 @@
 
 //! Domain record read-models — the in-memory view of the durable
 //! `BusyBlockKey`/`FreeBlockKey`/`ZoneKey` records from `crowdb-protocol`.
-//! Used by R73 recovery (strategy 1 full scan + strategy 2 journal
+//! Used by recovery (strategy 1 full scan + strategy 2 journal
 //! replay).
 
 use crowdb_protocol::diskdb::rpc::{BusyBlockValue, FreeBlockValue, ZoneValue};
@@ -25,7 +25,7 @@ pub struct FreeRecord {
     pub commit_slot: u64,
 }
 
-/// All records for one zone (used by R73 recovery).
+/// All records for one zone (used by recovery).
 #[derive(Debug, Clone, Default)]
 pub struct ZoneRecords {
     pub zone_value: Option<ZoneValue>,

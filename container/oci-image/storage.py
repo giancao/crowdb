@@ -68,17 +68,13 @@ def validate_retained_inputs(root, disks):
     for previous in retained["disks"]:
         if not isinstance(previous, dict) or not all(
                 isinstance(previous.get(key), str) and previous[key]
-                for key in ("backend", "source", "path", "backing_identity")):
+                for key in ("backend", "source", "path", "backing_identity", "resource_identity")):
             raise ValueError("retained disk mapping has no verified backing identity")
         target = previous["path"]
         if target in seen:
             raise ValueError("duplicate retained disk mapping")
         seen.add(target)
         expected = current.get(target)
-        # Old declarations retain exact source/type/opened identity. Only add the
-        # newly verified lineage; never adopt a changed medium as an upgrade.
-        if expected is not None and "resource_identity" not in previous:
-            expected = {key: value for key, value in expected.items() if key != "resource_identity"}
         if expected != previous:
             raise ValueError(f"{target}: missing or changed retained disk mapping; restore the original input")
 

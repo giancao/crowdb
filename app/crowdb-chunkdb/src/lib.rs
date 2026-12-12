@@ -15,6 +15,7 @@ pub mod ad_hoc;
 pub mod allocator;
 pub mod chunkdb_config;
 pub mod cleanup;
+pub mod compaction;
 pub mod conversion;
 pub mod finalize;
 pub mod lifecycle;

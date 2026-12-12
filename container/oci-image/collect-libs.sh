@@ -83,7 +83,9 @@ rm "$output/dependencies.txt"
 if [[ "$debug_info" == stripped ]]; then
     for artifact in "$output"/bin/* "$output"/lib/* "$output"/lib/libibverbs/*.so; do
         [[ -f "$artifact" ]] || continue
-        strip --strip-debug "$artifact"
+        # Keep function symbols for profiling. The assembler's local table
+        # labels are redundant once the exception tables have been linked.
+        strip --strip-debug --wildcard --strip-symbol='GCC_except_table[0-9]*' "$artifact"
     done
 fi
 printf '%s\n' "$debug_info" > "$output/DEBUG_INFO"

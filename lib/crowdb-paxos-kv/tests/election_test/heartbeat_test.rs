@@ -213,7 +213,7 @@ async fn heartbeat_does_not_apply_beyond_accepted_log() {
     let _ = <PxLocalReplica as ReplicaHandler>::on_heartbeat(&replica, heartbeat(1, 2, 5), 1)
         .await
         .expect("reply");
-    // R63: apply is async — wait for the background loop to apply slot 1.
+    // Apply is async — wait for the background loop to apply slot 1.
     replica.await_apply_fence(1).await;
 
     assert_eq!(
@@ -234,7 +234,7 @@ async fn heartbeat_idempotent_for_repeated_commit_slot() {
     let _ = <PxLocalReplica as ReplicaHandler>::on_heartbeat(&replica, heartbeat(1, 2, 1), 1)
         .await
         .expect("reply");
-    // R63: apply is async — wait for the background loop to apply slot 1.
+    // Apply is async — wait for the background loop to apply slot 1.
     replica.await_apply_fence(1).await;
     assert_eq!(replica.contiguous_applied(), 1);
 

@@ -5,10 +5,10 @@ use bytes::Bytes;
 use crowdb_protocol::common::ChunkId;
 use crowdb_protocol::frame::{
     encode_append_group_views, encode_frame, encode_frame_group_views, encode_frame_parts,
-    encode_frame_regions, encode_frame_views, local_frame_id, parse_append_group, parse_frame,
-    parse_frame_views, AppendGroupValidator, ChunkLocation, FrameCodec, FrameError, FrameExtension,
-    FrameLayout, FrameType, FRAME_EXTENDED_HEADER_BYTES, FRAME_FOOTER_BYTES, FRAME_HEADER_BYTES,
-    MAX_FRAME_BYTES, MAX_FRAME_EXTENDED_PAYLOAD_BYTES, MAX_FRAME_PAYLOAD_BYTES,
+    encode_frame_regions, encode_frame_views, encode_stored_frame, local_frame_id, parse_append_group,
+    parse_frame, parse_frame_views, AppendGroupValidator, ChunkLocation, FrameCodec, FrameError,
+    FrameExtension, FrameHeader, FrameLayout, FrameType, FRAME_EXTENDED_HEADER_BYTES, FRAME_FOOTER_BYTES,
+    FRAME_HEADER_BYTES, MAX_FRAME_BYTES, MAX_FRAME_EXTENDED_PAYLOAD_BYTES, MAX_FRAME_PAYLOAD_BYTES,
 };
 
 const fn chunk(frame_type: FrameType) -> ChunkId {
@@ -41,12 +41,77 @@ fn vector_type(name: &str) -> FrameType {
         "btree-page" | "clear" => FrameType::BtreePage,
         "page-index" => FrameType::PageIndex,
         "s3-dedicated" => FrameType::S3Dedicated,
-        "s3-shared" => FrameType::S3Shared,
+        "s3-shared" | "s3-shared-padded" => FrameType::S3Shared,
         "iceberg-dedicated" => FrameType::IcebergTableDedicated,
         "iceberg-shared" => FrameType::IcebergTableShared,
         "dataset-dedicated" => FrameType::DatasetDedicated,
         "dataset-shared" => FrameType::DatasetShared,
         _ => FrameType::Stream,
+    }
+}
+
+fn padded_shared_vector() -> Vec<u8> {
+    let kind = FrameType::S3Shared;
+    let mut header = FrameHeader::plain(kind, FrameExtension::None, 3).unwrap();
+    header.padding_length = 1;
+    encode_stored_frame(header, chunk(kind), &[], &[1, 2, 3], 42).unwrap()
+}
+
+#[test]
+fn padded_frame_checks_length_bounds_and_authenticates_only_through_the_footer() {
+    use crowdb_protocol::frame::{parse_frame_content, parse_frame_content_views};
+    let id = chunk(FrameType::S3Shared);
+    let mut bytes = padded_shared_vector();
+    let end = bytes.len() - 1;
+    bytes[end] = 0xc3;
+    let parsed = parse_frame(&bytes, id).unwrap();
+    assert_eq!(parsed.payload, &[1, 2, 3]);
+    assert_eq!(parsed.physical_length, bytes.len());
+    assert_eq!(
+        parse_frame_content(&bytes[..end], id).unwrap().header,
+        parsed.header
+    );
+    assert_eq!(
+        parse_frame_content_views(&[&bytes[..9], &bytes[9..end]], id)
+            .unwrap()
+            .header,
+        parsed.header
+    );
+    let incomplete = FrameError::Incomplete {
+        required_bytes: bytes.len(),
+    };
+    assert_eq!(parse_frame(&bytes[..end], id).err(), Some(incomplete.clone()));
+    assert_eq!(parse_frame_views(&[&bytes[..end]], id).err(), Some(incomplete));
+    bytes.push(0);
+    bytes[7] = 2;
+    assert_eq!(parse_frame(&bytes, id).err(), Some(FrameError::ChecksumMismatch));
+    bytes[7] = 0;
+    assert_eq!(parse_frame(&bytes, id).err(), Some(FrameError::InvalidFlags(4)));
+    bytes[7..9].copy_from_slice(&u16::MAX.to_le_bytes());
+    assert_eq!(parse_frame(&bytes, id).err(), Some(FrameError::FrameTooLarge));
+}
+
+#[test]
+fn prepared_padding_updates_match_a_fresh_encoding() {
+    use crowdb_protocol::frame::set_prepared_frame_padding;
+    let kind = FrameType::DatasetShared;
+    let id = chunk(kind);
+    for size in [0, 3, 5000, MAX_FRAME_PAYLOAD_BYTES - 1] {
+        let payload = vec![0x71; size];
+        let mut header = [0; FRAME_HEADER_BYTES];
+        let mut footer = [0; FRAME_FOOTER_BYTES];
+        encode_frame_regions(kind, id, &payload, 42, &mut header, &mut footer).unwrap();
+        for padding in [1, 0] {
+            set_prepared_frame_padding(&mut header, &mut footer, padding).unwrap();
+            let mut fields = FrameHeader::plain(kind, FrameExtension::None, size).unwrap();
+            fields.padding_length = padding;
+            let expected = encode_stored_frame(fields, id, &[], &payload, 42).unwrap();
+            assert_eq!(&expected[..FRAME_HEADER_BYTES], header);
+            assert_eq!(
+                &expected[FRAME_HEADER_BYTES + size..fields.encoded_length()],
+                footer
+            );
+        }
     }
 }
 
@@ -57,7 +122,7 @@ fn both_languages_read_all_shared_vectors_and_emit_the_same_bytes() {
     let vectors: Vec<_> = vectors()
         .filter(|(name, _)| !name.starts_with("tree-page-"))
         .collect();
-    assert_eq!(vectors.len(), 13);
+    assert_eq!(vectors.len(), 14);
     for (name, bytes) in vectors {
         let frame_type = vector_type(name);
         let id = if name == "local" {
@@ -69,6 +134,10 @@ fn both_languages_read_all_shared_vectors_and_emit_the_same_bytes() {
         assert_eq!(parsed.header.frame_type, frame_type, "{name}");
         assert_eq!(parsed.write_time_debug_ms, 42);
         let encoded = match name {
+            "s3-shared-padded" => {
+                assert_eq!(parsed.header.padding_length, 1);
+                padded_shared_vector()
+            }
             "first" => encode_append_group_views(id, 4096, &Bytes::from_static(&[1, 2, 3]), 42)
                 .unwrap()
                 .concat(),
@@ -448,6 +517,7 @@ fn print_shared_vectors() {
             hex(&encode_frame(frame_type, chunk(frame_type), &[1, 2, 3], 42).unwrap())
         );
     }
+    println!("s3-shared-padded {}", hex(&padded_shared_vector()));
     println!(
         "local {}",
         hex(&encode_frame(FrameType::Wal, local_frame_id(7, 11), &[1, 2, 3], 42).unwrap())

@@ -53,7 +53,7 @@ pub(super) async fn run_with_inputs(
         }
         None => {
             if hardware.get_disk_with_revision(&key).await?.is_some() {
-                return Err("supplied medium has legacy membership; explicit migration is required".into());
+                return Err("supplied disk membership is missing its backing receipt".into());
             }
             let mut medium = verify_medium(root, &state, inputs, &retirement).await?;
             // Keep the claimed descriptor through the authority write. DiskIO

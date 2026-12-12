@@ -24,7 +24,7 @@ fn consumed_reservation_metadata_requires_explicit_planned_progress() {
         strips: vec![ChunkStrip::default()],
         states: vec![StripReservationState::Consumed as i32],
         planned_cursors: vec![1024],
-        planned_closed_sequences: vec![u32::MAX],
+        planned_closed_sequences: vec![u16::MAX],
         ..Default::default()
     };
     let value = serde_json::to_value(&group).unwrap();

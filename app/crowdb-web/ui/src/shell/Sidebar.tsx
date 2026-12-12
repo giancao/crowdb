@@ -80,7 +80,7 @@ interface SidebarProps {
   onAdd?: () => void;
   onLoadNodeDisks?: (nodeId: number) => Promise<void>;
   onLoadGroupDisks?: (nodeId: number, groupId: number) => Promise<void>;
-  // Capacity view props (R77)
+  // Capacity view props
   diskdbInstances?: DiskdbInstanceInfo[];
   capacityUsage?: CapacityUsageResponse | null;
   hardwareCapacity?: HardwareCapacitySummary | null;

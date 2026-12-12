@@ -20,7 +20,7 @@ async fn a_small_cold_stream_does_not_initialize_megabytes_of_unused_spares() {
         .filter(|(_, _, _, bytes)| bytes.len() == 1024 * 1024)
         .map(|(_, _, _, bytes)| bytes.len())
         .sum();
-    assert_eq!(initialized, 2 * 1024 * 1024);
+    assert_eq!(initialized, 0);
     assert_eq!(
         stream.read_at(0, 8).await.unwrap(),
         Bytes::from_static(b"retained")
@@ -99,7 +99,7 @@ async fn growth_publication_preserves_cursor_progress_committed_during_allocatio
 async fn temporary_allocation_failure_does_not_poison_later_capacity() {
     let allocator = Arc::new(Allocator::new());
     allocator.pause_growth.store(true, Ordering::Release);
-    allocator.fail_growth_once.store(true, Ordering::Release);
+    allocator.fail_growth_for.store(8, Ordering::Release);
     let stream = test_stream(allocator.clone(), Arc::new(Disks::default())).await;
     let retained = Bytes::from(vec![0x51; 512 * 1024]);
     stream.append(std::slice::from_ref(&retained)).await.unwrap();
@@ -119,12 +119,11 @@ async fn temporary_allocation_failure_does_not_poison_later_capacity() {
 }
 
 #[tokio::test]
-async fn uncertain_unused_candidate_is_reclaimed_and_replaced_without_reinitialization() {
+async fn unused_candidate_is_reclaimed_after_failed_growth_without_disk_writes() {
     let allocator = Arc::new(Allocator::new());
     let disks = Arc::new(Disks::default());
-    // The primary chunk uses disks 1/2, 11/12, ...; its first candidate
-    // has distinct disks 1001/1002, 1011/1012, ... . Fail candidate growth.
-    disks.fail_fsync_once.store(1011, Ordering::Release);
+    // Refuse the first successor's growth after its initial allocation.
+    allocator.fail_growth_for.store(9, Ordering::Release);
     let stream = test_stream_with_capacity(allocator.clone(), disks.clone(), 2 * 1024 * 1024).await;
     let retained = Bytes::from(vec![0x51; 1536 * 1024]);
     stream.append(std::slice::from_ref(&retained)).await.unwrap();
@@ -151,8 +150,8 @@ async fn uncertain_unused_candidate_is_reclaimed_and_replaced_without_reinitiali
             .iter()
             .filter(|(segment, ..)| segment.disk_id.unwrap().high == 1011)
             .count(),
-        1,
-        "uncertain initialization must never repeat on that candidate"
+        0,
+        "unused candidate growth must not write to the disk"
     );
     assert_eq!(stream.metrics().failed, 0);
     assert_eq!(stream.metrics().rollovers, 0);
@@ -227,14 +226,14 @@ async fn allocation_in_flight_does_not_block_writes_in_ready_capacity() {
 }
 
 #[tokio::test]
-async fn only_a_write_reaching_uninitialized_capacity_waits() {
+async fn only_a_write_reaching_unallocated_capacity_waits() {
     let allocator = Arc::new(Allocator::new());
     let disks = Arc::new(Disks::default());
-    disks.pause_initialization.store(true, Ordering::Release);
+    allocator.pause_growth.store(true, Ordering::Release);
     let stream = test_stream(allocator.clone(), disks.clone()).await;
     let retained = Bytes::from(vec![0x31; 512 * 1024]);
     stream.append(std::slice::from_ref(&retained)).await.unwrap();
-    timeout(Duration::from_secs(1), disks.initialization_started.notified())
+    timeout(Duration::from_secs(1), allocator.growth_started.notified())
         .await
         .unwrap();
     timeout(
@@ -250,7 +249,7 @@ async fn only_a_write_reaching_uninitialized_capacity_waits() {
     let mut pending = tokio::spawn(async move { writer.append(&[data]).await });
     assert!(timeout(Duration::from_millis(20), &mut pending).await.is_err());
     assert_eq!(stream.tail(), retained.len() as u64 + 4096);
-    disks.initialization_resume.notify_one();
+    allocator.growth_resume.notify_one();
     let range = timeout(Duration::from_secs(1), pending)
         .await
         .unwrap()
@@ -265,13 +264,13 @@ async fn only_a_write_reaching_uninitialized_capacity_waits() {
 async fn close_drains_preparation_before_sealing() {
     let allocator = Arc::new(Allocator::new());
     let disks = Arc::new(Disks::default());
-    disks.pause_initialization.store(true, Ordering::Release);
+    allocator.pause_growth.store(true, Ordering::Release);
     let stream = test_stream(allocator.clone(), disks.clone()).await;
     stream
         .append(&[Bytes::from(vec![0x51; 512 * 1024])])
         .await
         .unwrap();
-    timeout(Duration::from_secs(1), disks.initialization_started.notified())
+    timeout(Duration::from_secs(1), allocator.growth_started.notified())
         .await
         .unwrap();
     let mut closing = tokio::spawn(async move { stream.close().await });
@@ -280,7 +279,7 @@ async fn close_drains_preparation_before_sealing() {
         allocator.chunk.lock().unwrap().as_ref().unwrap().state,
         ChunkState::Active as i32
     );
-    disks.initialization_resume.notify_one();
+    allocator.growth_resume.notify_one();
     timeout(Duration::from_secs(1), closing)
         .await
         .unwrap()
@@ -293,10 +292,10 @@ async fn close_drains_preparation_before_sealing() {
 }
 
 #[tokio::test]
-async fn failed_preparation_never_exposes_or_reinitializes_the_new_suffix() {
+async fn invalid_mirror_layout_is_rejected_before_writing_the_new_suffix() {
     let allocator = Arc::new(Allocator::new());
     let disks = Arc::new(Disks::default());
-    disks.fail_fsync_once.store(11, Ordering::Release);
+    allocator.invalid_growth.store(true, Ordering::Release);
     let stream = test_stream(allocator, disks.clone()).await;
     stream.append(&[Bytes::from_static(b"retained")]).await.unwrap();
     assert!(stream

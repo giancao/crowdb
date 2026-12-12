@@ -42,7 +42,7 @@ struct ct_future_impl
     crowdb::tree::GetView get_result;
     uint64_t              slot = 0; // kSnapshot only (last_applied_slot)
     // kScan only: packed record buffer (same format ct_scan produces),
-    // received directly from the engine via ScanPackedBuf (R57: zero-copy
+    // received directly from the engine via ScanPackedBuf (zero-copy
     // staging — no re-pack loop, no make_buf). Ownership is transferred
     // to the caller via release() in ct_future_poll.
     crowdb::tree::ScanPackedBuf scan_packed;

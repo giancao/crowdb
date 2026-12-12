@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! Reserve an unwritten header inside initialized physical capacity.
+//! Reserve an unwritten header inside allocated physical capacity.
 use crowdb_protocol::frame::FRAME_HEADER_PREFIX_BYTES;
 
 use super::StreamMirrorWrite;

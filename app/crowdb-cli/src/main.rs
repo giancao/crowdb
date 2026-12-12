@@ -33,14 +33,18 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 use commands::{
-    run_bench_verb, run_cluster_verb, run_group_verb, run_paxos_kv_data_verb, run_port_alloc,
-    run_replica_verb, run_s3_verb, run_store_verb, BenchVerb, ClusterVerb, GroupVerb, PaxosKvDataVerb,
-    PortAllocArgs, ReplicaVerb, S3Verb, StoreVerb,
+    run_bench_verb, run_chunk_verb, run_cluster_verb, run_group_verb, run_paxos_kv_data_verb, run_port_alloc,
+    run_replica_verb, run_s3_verb, run_store_verb, BenchVerb, ChunkVerb, ClusterVerb, GroupVerb,
+    PaxosKvDataVerb, PortAllocArgs, ReplicaVerb, S3Verb, StoreVerb,
 };
 
 #[derive(Parser, Debug)]
 #[command(name = "crowdb-cli", version, about = "CrowDB cluster console (CLI)")]
 struct Cli {
+    /// Address-based SSH trust file for node admission. Defaults to the user's `known_hosts` store.
+    #[arg(long, global = true)]
+    ssh_known_hosts: Option<PathBuf>,
+
     /// Select a saved application cluster binding.
     #[arg(long, global = true, env = "CROWDB_CLUSTER")]
     cluster: Option<String>,
@@ -90,6 +94,11 @@ enum Domain {
         #[command(subcommand)]
         verb: PaxosKvVerb,
     },
+    /// Read-only chunk and hash slot queries.
+    Chunk {
+        #[command(subcommand)]
+        verb: ChunkVerb,
+    },
     /// Load injection only.
     Bench {
         #[command(subcommand)]
@@ -132,6 +141,12 @@ enum PaxosKvVerb {
 
 fn main() -> ExitCode {
     let mut cli = Cli::parse();
+    if let Some(path) = cli.ssh_known_hosts.take() {
+        if let Err(error) = crowdb_console_shared::ssh::configure_known_hosts(path) {
+            eprintln!("{error}");
+            return ExitCode::FAILURE;
+        }
+    }
     print_command();
 
     // Port-alloc is a synchronous bootstrap tool: no tokio runtime,
@@ -242,6 +257,12 @@ async fn dispatch(mut cli: Cli) -> ExitCode {
             return ExitCode::from(1);
         }
     }
+    if let Domain::Chunk { verb } = &cli.command {
+        if let Some(usage) = verb.usage_error() {
+            eprintln!("error: {usage}");
+            return ExitCode::from(1);
+        }
+    }
     cli.target = match commands::cluster::target::resolve(&cli).await {
         Ok(target) => target,
         Err(code) => return code,
@@ -285,6 +306,7 @@ async fn dispatch(mut cli: Cli) -> ExitCode {
             PaxosKvVerb::Replica(rv) => run_replica_verb(&cli, rv).await,
             PaxosKvVerb::Data(dv) => run_paxos_kv_data_verb(&cli, dv).await,
         },
+        Domain::Chunk { verb } => run_chunk_verb(&cli, verb).await,
         Domain::Bench { verb } => run_bench_verb(&cli, verb).await,
         Domain::S3 { verb } => run_s3_verb(&cli, verb).await,
         Domain::PortAlloc { args } => run_port_alloc(&args),

@@ -77,14 +77,14 @@ target_include_directories(crowdb-tree SYSTEM PRIVATE ${CROWDB_STDEXEC_OVERLAY}/
 find_package(Threads REQUIRED)
 target_link_libraries(crowdb-tree PUBLIC Threads::Threads crowdbcommon PRIVATE crowdb-rpc)
 
-# ── Abseil (MemTable ordered map: absl::btree_map, plan-tree #9) ───
+# ── Abseil (MemTable ordered map: absl::btree_map) ───
 find_package(absl REQUIRED)
 target_link_libraries(crowdb-tree PUBLIC absl::btree)
 
 # ── spdlog logging ────────────────────────────────────────────────
 # spdlog, zlib, and the CROWDB_HAVE_SPDLOG gate now come from `crowdbcommon`
 # (linked PUBLIC above) — the logging facade, compressing sink, gzip
-# helper, and metrics core moved there (R12). crowdb-tree's remaining
+# helper, and metrics core moved there. crowdb-tree's remaining
 # sources include crowdb-common/log.h and use CRB_LOG_*; the spdlog/fmt/zlib
 # link requirement propagates transitively to final executables through
 # crowdbcommon's PRIVATE link. Keep the SPDLOG_ACTIVE_LEVEL floor on
@@ -141,7 +141,7 @@ endif()
 # cleanly; the suite is then run via `setarch -R` (see Makefile).
 gtest_discover_tests(crowdb_tree_tests DISCOVERY_MODE PRE_TEST DISCOVERY_TIMEOUT 60)
 
-# ── Microbenchmarks (opt-in: -DCROWDB_TREE_BENCH=ON, plan-tree #9/Q2) ──
+# ── Microbenchmarks (opt-in: -DCROWDB_TREE_BENCH=ON) ──
 # Compares MemTable ordered containers (std::map / absl::btree_map / folly skip
 # list). Off by default so the normal build/test path needs no Google Benchmark.
 option(CROWDB_TREE_BENCH "Build crowdb-tree microbenchmarks" OFF)

@@ -29,7 +29,7 @@ fn empty_set_revision_is_distinct_from_no_revision() {
         record
     );
     let absent = SplitHead {
-        version: 1,
+        version: 3,
         snapshot: record.snapshot,
         revision: None,
         fence: record.operation,

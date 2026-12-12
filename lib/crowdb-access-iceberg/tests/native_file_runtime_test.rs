@@ -74,7 +74,7 @@ async fn native_publication_has_one_filename_record_and_conflicts_preserve_bytes
         StorageRecord::File(Box::new(candidate.clone()))
     );
     let mut foreign = candidate.location.table();
-    foreign.storage_namespace = Some(NamespaceId::random());
+    foreign.storage_namespace = NamespaceId::random();
     let foreign = canonical_file_key(&foreign.file(candidate.location.relative_key()).unwrap());
     assert!(StorageRecord::decode_storage(&foreign, &snapshot[&key.encode().unwrap()].bytes).is_err());
 }
@@ -141,7 +141,7 @@ async fn many_metadata_files_page_by_public_prefix_without_file_resolution_gets(
     let page = repository.list(&grant, &request, &tokens, 200).await.unwrap();
     assert_eq!(page.files.len(), 10);
     let mut foreign_grant = grant.clone();
-    foreign_grant.storage_namespace = Some(NamespaceId::random());
+    foreign_grant.storage_namespace = NamespaceId::random();
     assert!(repository
         .list(&foreign_grant, &request, &tokens, 200)
         .await
@@ -169,7 +169,7 @@ async fn native_grants_and_digest_checkpoints_bind_the_storage_namespace() {
         .authorize(FileOperation::Get, &location, 0, 2)
         .unwrap();
     let mut foreign = fixture.table;
-    foreign.storage_namespace = Some(NamespaceId::random());
+    foreign.storage_namespace = NamespaceId::random();
     assert!(verified
         .grant()
         .authorize(
@@ -197,7 +197,7 @@ async fn native_grants_and_digest_checkpoints_bind_the_storage_namespace() {
     )
     .is_err());
     let legacy: TableLocation = TableLocation {
-        storage_namespace: None,
+        storage_namespace: crowdb_access_iceberg::key::NamespaceId::from_bytes(&[3; 16]).unwrap(),
         ..fixture.table
     };
     assert!(FileDigest::restore(

@@ -82,6 +82,47 @@ impl PlacementRebalancePlanner {
         } else if let Some(last) = chunks.last().and_then(|chunk| chunk.id) {
             self.scan_cursor.store(Some(Arc::new(last)));
         }
+        self.plan_on_chunks(&snapshot, source_dg, target_dg, &chunks)
+            .await
+    }
+
+    /// Evaluate rebalance eligibility over an already-fetched batch of chunks
+    /// supplied by the unified chunk maintenance scanner.
+    pub async fn plan_batch(
+        &self,
+        chunks: &[crowdb_protocol::chunkdb::rpc::Chunk],
+        now_ms: u64,
+    ) -> Result<u32, String> {
+        if let Some(pending) = self.pending.load_full() {
+            self.deliver(&pending).await?;
+            self.pending.store(None);
+            return Ok(1);
+        }
+        let snapshot = self.lifecycle.topology_snapshot();
+        let Some((source_dg, target_dg)) = select_skewed_pair(&snapshot, &self.policy) else {
+            self.skew_observed_since_ms.store(0, Ordering::Release);
+            return Ok(0);
+        };
+        let observed = self.skew_observed_since_ms.load(Ordering::Acquire);
+        if observed == 0 {
+            self.skew_observed_since_ms
+                .store(now_ms.max(1), Ordering::Release);
+            if self.policy.hysteresis_secs != 0 {
+                return Ok(0);
+            }
+        } else if now_ms.saturating_sub(observed) < self.policy.hysteresis_secs.saturating_mul(1_000) {
+            return Ok(0);
+        }
+        self.plan_on_chunks(&snapshot, source_dg, target_dg, chunks).await
+    }
+
+    async fn plan_on_chunks(
+        &self,
+        snapshot: &crate::topology::TopologySnapshot,
+        source_dg: u64,
+        target_dg: u64,
+        chunks: &[crowdb_protocol::chunkdb::rpc::Chunk],
+    ) -> Result<u32, String> {
         for chunk in chunks {
             let Some(chunk_id) = chunk.id else {
                 continue;
@@ -115,7 +156,7 @@ impl PlacementRebalancePlanner {
                 let Some(target) = response.segments.into_iter().next() else {
                     continue;
                 };
-                if weakens_strip(&snapshot, strip, source, target)? {
+                if weakens_strip(snapshot, strip, source, target)? {
                     self.pool.free_blocks(vec![target]).await?;
                     continue;
                 }

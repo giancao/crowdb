@@ -153,7 +153,14 @@ impl PxGroup {
         }
         let learner = &replica.learner;
         let proven = learner.contiguous_chosen();
-        let first_gap = replica.gap_slots.lock().first().copied();
+        let first_gap = {
+            let applied = learner.contiguous_applied();
+            let mut gaps = replica.gap_slots.lock();
+            while gaps.first().is_some_and(|slot| *slot <= applied) {
+                gaps.pop_first();
+            }
+            gaps.first().copied()
+        };
         let start = first_gap.map_or(proven + 1, |gap| gap.min(proven + 1));
         let known = replica.known_commit_slot();
         let target = known

@@ -29,7 +29,7 @@ async fn legacy_binding(store: &dyn DatasetStore, identity: &DatasetIdentity, sn
 }
 
 #[tokio::test]
-async fn stored_legacy_receipts_remain_readable_but_do_not_control_new_publication() {
+async fn retired_receipts_are_rejected_and_cannot_control_new_publication() {
     let (store, authority, identity, snapshot) = split_store::fixture().await;
     let old = common::attempt(&authority, &identity, snapshot).await;
     let receipt = SuccessfulCommit {
@@ -48,14 +48,14 @@ async fn stored_legacy_receipts_remain_readable_but_do_not_control_new_publicati
     }
     store.reject_publishing_ledgers.store(true, Ordering::Relaxed);
     let writes = store.mutations.load(Ordering::Relaxed);
-    assert_eq!(
-        authority.commit_status(&identity, old.id).await.unwrap(),
-        Some(receipt.clone())
-    );
-    assert_eq!(
-        authority.snapshot_commit(&identity, snapshot).await.unwrap(),
-        Some(receipt)
-    );
+    assert!(matches!(
+        authority.commit_status(&identity, old.id).await,
+        Err(AuthorityError::Corrupt)
+    ));
+    assert!(matches!(
+        authority.snapshot_commit(&identity, snapshot).await,
+        Err(AuthorityError::Corrupt)
+    ));
     assert_eq!(store.mutations.load(Ordering::Relaxed), writes);
     let next = authority
         .prepare_snapshot_candidate(
@@ -78,102 +78,53 @@ async fn stored_legacy_receipts_remain_readable_but_do_not_control_new_publicati
 }
 
 #[tokio::test]
-async fn a_legacy_head_marker_is_observed_without_backfill_and_its_complete_resource_survives_replacement() {
+async fn retired_snapshot_heads_cannot_be_read_or_replaced() {
     let (store, authority, identity, snapshot) = split_store::fixture().await;
-    legacy_binding(store.as_ref(), &identity, snapshot).await;
-    let old = CommitAttempt {
-        version: 1,
-        id: OperationId::random(),
-        target: CommitTarget::Snapshot { snapshot },
-        expected_head: None,
-    };
+    let attempt = common::attempt(&authority, &identity, snapshot).await;
     let head_key = key(b"DS\0H\0", &identity, &[]);
-    let current = store.get(&head_key).await.unwrap().unwrap();
-    let bytes = bincode::serialize(&(
-        3u16,
-        (
-            HeadRecord {
-                latest: Some(snapshot),
-                stable: None,
-            },
-            OperationId::random(),
-            old.clone(),
-        ),
-    ))
-    .unwrap();
-    store
-        .compare_exchange(&head_key, Some(&current.bytes), &bytes)
-        .await
-        .unwrap();
-    let generation = CommitGeneration::from_head(&bytes);
-    store.reject_publishing_ledgers.store(true, Ordering::Relaxed);
-    let writes = store.mutations.load(Ordering::Relaxed);
-    assert_eq!(
-        authority
-            .commit_status(&identity, old.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .committed_head,
-        generation
-    );
-    assert_eq!(
-        authority
-            .snapshot_commit(&identity, snapshot)
-            .await
-            .unwrap()
-            .unwrap()
-            .attempt,
-        old
-    );
-    assert_eq!(store.mutations.load(Ordering::Relaxed), writes);
-    let next = authority
-        .prepare_snapshot_candidate(
-            &identity,
-            None,
-            publication::publication_manifest(2),
-            OperationId::random(),
-        )
-        .await
-        .unwrap();
-    authority
-        .update_snapshot_head(
-            &identity,
-            &SnapshotHeadUpdate {
-                snapshot: next,
-                expected_head: Some(generation),
-            },
-        )
-        .await
-        .unwrap();
-    let writes = store.mutations.load(Ordering::Relaxed);
-    assert!(authority.get_snapshot(&identity, snapshot).await.is_ok());
-    assert!(authority
-        .snapshot_inspection_summary(&identity, snapshot, common::budget(), &ReadCancellation::new())
-        .await
-        .is_ok());
-    assert!(authority
-        .commit_status(&identity, old.id)
-        .await
-        .unwrap()
-        .is_none());
-    assert_eq!(store.mutations.load(Ordering::Relaxed), writes);
-    for (prefix, suffix) in [
-        (b"DS\0CR\0".as_slice(), old.id.as_bytes()),
-        (b"DS\0SC\0", snapshot.as_bytes()),
+    let head = HeadRecord {
+        latest: Some(snapshot),
+        stable: None,
+    };
+    let fence = OperationId::random();
+    for bytes in [
+        bincode::serialize(&(1u16, &head)).unwrap(),
+        bincode::serialize(&(2u16, &head, fence)).unwrap(),
+        bincode::serialize(&(3u16, &head, fence, &attempt)).unwrap(),
     ] {
-        assert!(store
-            .get(&key(prefix, &identity, suffix))
+        let previous = store.get(&head_key).await.unwrap().unwrap();
+        assert!(matches!(
+            store
+                .compare_exchange(&head_key, Some(&previous.bytes), &bytes)
+                .await
+                .unwrap(),
+            CasOutcome::Applied(_)
+        ));
+        let writes = store.mutations.load(Ordering::Relaxed);
+        assert!(matches!(
+            authority.inspect_head(&identity).await,
+            Err(AuthorityError::Corrupt)
+        ));
+        let update = SnapshotHeadUpdate {
+            snapshot,
+            expected_head: Some(CommitGeneration::from_head(&bytes)),
+        };
+        assert!(matches!(
+            authority.update_snapshot_head(&identity, &update).await,
+            Err(AuthorityError::Corrupt)
+        ));
+        assert!(authority
+            .commit_status(&identity, attempt.id)
             .await
             .unwrap()
             .is_none());
+        assert_eq!(store.get(&head_key).await.unwrap().unwrap().bytes, bytes);
+        assert_eq!(store.mutations.load(Ordering::Relaxed), writes);
     }
-    authority.set_stable(&identity, snapshot).await.unwrap();
-    assert_eq!(store.mutations.load(Ordering::Relaxed), writes + 1);
 }
 
 #[tokio::test]
-async fn legacy_preparation_and_missing_initial_split_are_not_complete_resources() {
+async fn retired_candidate_bindings_are_rejected_for_prepared_and_published_snapshots() {
     let (store, authority, identity, parent) = split_store::fixture().await;
     let incomplete = authority
         .prepare_snapshot_with_operation(
@@ -187,7 +138,7 @@ async fn legacy_preparation_and_missing_initial_split_are_not_complete_resources
     legacy_binding(store.as_ref(), &identity, incomplete).await;
     assert!(matches!(
         authority.require_committed_snapshot(&identity, incomplete).await,
-        Err(AuthorityError::SnapshotNotFound)
+        Err(AuthorityError::Corrupt)
     ));
     let binding_key = key(b"DS\0CB\0", &identity, parent.as_bytes());
     let stored = store.get(&binding_key).await.unwrap().unwrap();
@@ -205,7 +156,7 @@ async fn legacy_preparation_and_missing_initial_split_are_not_complete_resources
         .unwrap();
     assert!(matches!(
         authority.require_committed_snapshot(&identity, parent).await,
-        Err(AuthorityError::SnapshotNotFound)
+        Err(AuthorityError::Corrupt)
     ));
     assert!(matches!(
         authority
@@ -217,6 +168,92 @@ async fn legacy_preparation_and_missing_initial_split_are_not_complete_resources
                 }
             )
             .await,
+        Err(AuthorityError::Corrupt)
+    ));
+}
+
+#[tokio::test]
+async fn a_retired_anchor_cannot_grant_visibility_or_authorize_reclamation() {
+    let (store, authority, identity, parent) = split_store::fixture().await;
+    let snapshot = authority
+        .prepare_snapshot_candidate(
+            &identity,
+            Some(parent),
+            publication::publication_manifest(2),
+            OperationId::random(),
+        )
+        .await
+        .unwrap();
+    let anchor = serde_json::to_vec(&serde_json::json!({
+        "version": 1, "head": { "latest": snapshot, "stable": null }
+    }))
+    .unwrap();
+    assert!(matches!(
+        store
+            .compare_exchange(&key(b"DS\0LA\0", &identity, &[]), None, &anchor)
+            .await
+            .unwrap(),
+        CasOutcome::Applied(_)
+    ));
+    let cb = key(b"DS\0CB\0", &identity, snapshot.as_bytes());
+    store.delete(&cb).await.unwrap();
+    let writes = store.mutations.load(Ordering::Relaxed);
+    assert!(matches!(
+        authority.require_committed_snapshot(&identity, snapshot).await,
         Err(AuthorityError::SnapshotNotFound)
     ));
+    assert!(matches!(
+        authority.begin_reclaim(&identity, snapshot).await,
+        Err(AuthorityError::Corrupt)
+    ));
+    assert_eq!(store.mutations.load(Ordering::Relaxed), writes);
+    let visibility = serde_json::to_vec(&serde_json::json!({"version": 1, "snapshot": snapshot})).unwrap();
+    assert!(matches!(
+        store
+            .compare_exchange(
+                &key(b"DS\0LC\0", &identity, snapshot.as_bytes()),
+                None,
+                &visibility
+            )
+            .await
+            .unwrap(),
+        CasOutcome::Applied(_)
+    ));
+    assert!(matches!(
+        authority.require_committed_snapshot(&identity, snapshot).await,
+        Err(AuthorityError::Corrupt)
+    ));
+}
+
+#[tokio::test]
+async fn completed_binding_requires_its_retained_deadline() {
+    let (store, authority, identity, snapshot) = split_store::fixture().await;
+    let binding = key(b"DS\0CB\0", &identity, snapshot.as_bytes());
+    let stored = store.get(&binding).await.unwrap().unwrap().bytes;
+    for deadline in [None, Some(serde_json::json!(0))] {
+        let mut partial: serde_json::Value = serde_json::from_slice(&stored).unwrap();
+        partial.as_object_mut().unwrap().remove("expires_at");
+        if let Some(deadline) = deadline {
+            partial["expires_at"] = deadline;
+        }
+        let partial = serde_json::to_vec(&partial).unwrap();
+        assert!(matches!(
+            store
+                .compare_exchange(&binding, Some(&stored), &partial)
+                .await
+                .unwrap(),
+            CasOutcome::Applied(_)
+        ));
+        assert!(matches!(
+            authority.require_committed_snapshot(&identity, snapshot).await,
+            Err(AuthorityError::Corrupt)
+        ));
+        assert!(matches!(
+            store
+                .compare_exchange(&binding, Some(&partial), &stored)
+                .await
+                .unwrap(),
+            CasOutcome::Applied(_)
+        ));
+    }
 }

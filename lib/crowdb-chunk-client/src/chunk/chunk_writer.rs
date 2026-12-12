@@ -37,7 +37,7 @@ use crowdb_protocol::common::ChunkId;
 mod prefetch;
 mod recovery;
 
-use prefetch::{append_strips, compute_strips_remaining};
+use prefetch::append_strips;
 
 /// Chunk wrapper + write ability. Owns `Arc<Chunk>`; the strip-level
 /// drive loop is in `push` (auto-rotates strips). Collects write
@@ -54,7 +54,6 @@ pub struct ChunkWriter {
     pub(crate) write_cursor: u32,
     pub(crate) bytes_in_chunk: u64,
     pub(crate) object_size: Option<u64>,
-    pub(crate) strips_remaining: Option<usize>,
     pub(crate) current_strip: Option<StripWriter>,
     pub(crate) completion_handles: VecDeque<JoinHandle<Result<Vec<FailedSegmentWrite>>>>,
     mirror_completions: VecDeque<MirrorPending>,
@@ -107,7 +106,7 @@ impl MirrorPending {
 
 #[derive(Clone, Copy)]
 pub(crate) struct StripPrefetchPlan {
-    pub total_strips: u32,
+    pub physical_bytes: u64,
     pub batch_max: u32,
 }
 
@@ -150,7 +149,6 @@ impl ChunkWriter {
             write_cursor: 0,
             bytes_in_chunk: 0,
             object_size: None,
-            strips_remaining: None,
             current_strip: None,
             completion_handles: VecDeque::new(),
             mirror_completions: VecDeque::new(),
@@ -201,10 +199,6 @@ impl ChunkWriter {
             return Err(IoError::AllocationFailed("open: chunk has no strips".into()));
         }
         self.object_size = object_size;
-        self.strips_remaining = plan.map_or_else(
-            || compute_strips_remaining(object_size, &chunk),
-            |plan| Some((plan.total_strips as usize).saturating_sub(chunk.strips.len())),
-        );
         self.prefetch_plan = plan;
         self.prefetch_trigger_index = None;
         let chunk = Arc::new(chunk);
@@ -445,11 +439,9 @@ impl ChunkWriter {
     /// it (blocking) — this avoids a race where both the prefetch task
     /// and an inline `append_chunk` RPC append the same strip. Falls
     /// back to inline `append_chunk` only if the channel is closed
-    /// (prefetch task finished or errored).
+    /// after all delivered results have been consumed.
     async fn open_next_strip(&mut self) -> Result<()> {
         let next_index = self.write_cursor + 1;
-        // Drain prefetch channel (non-blocking) — pick up latest chunk.
-        self.drain_prefetch();
         loop {
             let ready = {
                 let chunk = self
@@ -504,22 +496,6 @@ impl ChunkWriter {
         }
     }
 
-    /// Drain the prefetch channel (non-blocking) and Arc-swap to the
-    /// latest cumulative `Chunk` from the prefetch task.
-    fn drain_prefetch(&mut self) {
-        loop {
-            let result = self.prefetch_rx.as_mut().and_then(|rx| rx.try_recv().ok());
-            match result {
-                Some(Ok(new_chunk)) => self.accept_prefetched_chunk(new_chunk),
-                Some(Err(error)) => {
-                    warn!("strip prefetch error: {error}");
-                    break;
-                }
-                None => break,
-            }
-        }
-    }
-
     fn accept_prefetched_chunk(&mut self, chunk: Chunk) {
         if self.prefetch_plan.is_some() {
             let previous = self.chunk.as_ref().map_or(0, |current| current.strips.len());
@@ -556,10 +532,9 @@ impl ChunkWriter {
 
     /// Start the internal strip-prefetch background task. Appends
     /// strips to the chunk ahead of `write_cursor`, bounded by
-    /// `prefetch_strips_per_chunk`. Known-size objects stop when
-    /// `strips_remaining` hits 0; unknown-size objects pre-append up
-    /// to `strips_per_chunk`. Sends cumulative `Chunk` values via a
-    /// channel; `drain_prefetch` picks them up.
+    /// `prefetch_strips_per_chunk`, the known physical size and the chunk
+    /// capacity limit. Sends cumulative `Chunk` values via a
+    /// channel consumed by `open_next_strip`.
     fn start_strip_prefetch(&mut self) {
         let Some(mut chunk) = self.chunk.as_deref().cloned() else {
             return;
@@ -575,62 +550,28 @@ impl ChunkWriter {
         let (trigger_tx, mut trigger_rx) = mpsc::channel::<()>(1);
         self.prefetch_trigger = plan.map(|_| trigger_tx);
         let allocator = Arc::clone(&self.allocator);
-        let ec_scheme = self.ec_scheme;
-        let config = Arc::clone(&self.config);
-        let max_chunk_size = config.max_chunk_size;
-        let unit_bytes = u64::from((config.read_buffer_size / 1024) as u32) * 1024;
-        let strip_data_bytes = chunk
-            .strips
-            .first()
-            .map_or(ec_scheme.data_num as u64 * unit_bytes, |strip| {
-                u64::from(strip.capacity) * 1024
-            })
-            .max(1);
-        let strips_per_chunk = (max_chunk_size / strip_data_bytes) as u32;
-        let mut strips_remaining = self.strips_remaining;
-        let mut next_strip_index = chunk.strips.len() as u32;
+        let max_chunk_size = self.config.max_chunk_size;
+        let mut member_limit = self.config.large_known_member_bytes;
+        let target = plan.map(|plan| plan.physical_bytes).or(self.object_size);
         let handle: JoinHandle<()> = tokio::spawn(async move {
             loop {
-                // Stop conditions:
-                // - known-size and all strips allocated
-                if let Some(remaining) = strips_remaining {
-                    if remaining == 0 {
-                        break;
-                    }
-                }
-                // - chunk full (enough strips for max_chunk_size)
-                if next_strip_index >= strips_per_chunk {
-                    break;
-                }
                 let Ok(permit) = tx.reserve().await else {
                     break;
                 };
-                let runway = strips_per_chunk.saturating_sub(next_strip_index);
-                let remaining =
-                    strips_remaining.map_or(u32::MAX, |value| u32::try_from(value).unwrap_or(u32::MAX));
-                // For larger objects (more strips to allocate), batch 2
-                // strips per append to reduce RPC count. For smaller objects,
-                // allocate 1 at a time so the first strip is ready sooner.
-                let batch = plan.map_or_else(
-                    || match strips_remaining.as_ref() {
-                        Some(total) if *total > 4 => 2u32,
-                        _ => 1u32,
-                    },
-                    |plan| plan.batch_max,
-                );
-                let strip_count = batch.min(runway).min(remaining);
-                if strip_count == 0 {
-                    break;
-                }
-                let result = append_strips(&*allocator, chunk, strip_count).await;
+                let result = append_strips(
+                    &*allocator,
+                    chunk,
+                    target,
+                    max_chunk_size,
+                    plan.map(|p| p.batch_max),
+                    &mut member_limit,
+                )
+                .await;
                 match result {
-                    Ok(new_chunk) => {
+                    Ok(None) => break,
+                    Ok(Some(new_chunk)) => {
                         chunk = new_chunk.clone();
                         permit.send(Ok(new_chunk));
-                        next_strip_index = next_strip_index.saturating_add(strip_count);
-                        if let Some(remaining) = strips_remaining.as_mut() {
-                            *remaining = remaining.saturating_sub(strip_count as usize);
-                        }
                         if plan.is_some() && trigger_rx.recv().await.is_none() {
                             break;
                         }
@@ -758,7 +699,9 @@ impl ChunkWriter {
             .as_deref()
             .cloned()
             .ok_or_else(|| IoError::Internal("append_strip with no open chunk".into()))?;
-        append_strips(&*self.allocator, chunk, 1).await
+        append_strips(&*self.allocator, chunk, None, u64::MAX, Some(1), &mut None)
+            .await?
+            .ok_or_else(|| IoError::AllocationFailed("append_chunk: full chunk".into()))
     }
 
     /// Seal the chunk: finish the current strip (if open with data),

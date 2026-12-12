@@ -15,7 +15,7 @@ pub(super) async fn initialize(
     ctx: &OpContext,
     nodes: &[u64],
     single: bool,
-    bootstrap: Option<&SystemBootstrapIdentity>,
+    bootstrap: &SystemBootstrapIdentity,
 ) -> Result<Vec<(u64, u64)>> {
     let results = futures::future::join_all(
         nodes
@@ -35,7 +35,7 @@ async fn initialize_node(
     node: u64,
     replica: u64,
     single: bool,
-    bootstrap: Option<&SystemBootstrapIdentity>,
+    bootstrap: &SystemBootstrapIdentity,
 ) -> Result<(u64, u64)> {
     let client = server_client(ctx, node)?;
     client.health().await.map_err(|error| Error::NodeUnreachable {
@@ -46,7 +46,7 @@ async fn initialize_node(
         .system_init(&SystemInitRequest {
             replica_id: replica,
             start_election: single,
-            bootstrap: bootstrap.cloned(),
+            bootstrap: Some(bootstrap.clone()),
         })
         .await;
     match result {
@@ -54,21 +54,7 @@ async fn initialize_node(
             Ok((node, replica))
         }
         Ok(_) => Err(identity_conflict(node, replica)),
-        Err(error) if bootstrap.is_some() => Err(error),
-        Err(error) => {
-            // A conflict or lost reply is not proof of the intended identity.
-            // Read the actual process topology before accepting the retry.
-            let topology = client.topology().await?;
-            let actual = topology
-                .iter()
-                .find(|store| store.store_id == 0)
-                .and_then(|store| store.groups.iter().find(|group| group.group_id == 0));
-            match actual {
-                Some(group) if group.local_replica_id == replica => Ok((node, replica)),
-                Some(_) => Err(identity_conflict(node, replica)),
-                None => Err(error),
-            }
-        }
+        Err(error) => Err(error),
     }
 }
 

@@ -52,7 +52,7 @@ def main():
         return
     for label, command in (
         ("Refresh build prerequisites", ["sudo", "apt-get", "update"]),
-        ("Install protobuf", ["sudo", "apt-get", "install", "-y", "protobuf-compiler"]),
+        ("Install protobuf and ccache", ["sudo", "apt-get", "install", "-y", "protobuf-compiler", "ccache"]),
         ("Stop preinstalled container services", ["sudo", "systemctl", "stop",
             "docker.service", "docker.socket", "containerd.service"]),
         ("Remove preinstalled Docker packages", ["sudo", "apt-get", "purge", "-y",

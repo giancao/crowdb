@@ -14,6 +14,8 @@ pub async fn healthz() -> &'static str {
 }
 
 /// The Web runs under a node monitor.
-pub async fn mode() -> axum::Json<serde_json::Value> {
-    axum::Json(serde_json::json!({"mode": "node"}))
+pub async fn mode(
+    axum::extract::State(state): axum::extract::State<crate::AppState>,
+) -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({"mode": "node", "polling": state.browser}))
 }

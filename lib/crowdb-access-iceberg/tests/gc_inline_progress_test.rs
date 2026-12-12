@@ -78,7 +78,7 @@ async fn unknown_resource_or_progress_results_stop_without_confirmation_reads_an
                 u64::from(stage == TestStage::Task && fault == TestFault::UnknownAfter)
             );
             assert!(test
-                .record(&StorageKey::Legacy(test.candidate.claim_key()))
+                .record(&StorageKey::CatalogOrSystem(test.candidate.claim_key()))
                 .is_some());
             test.assert_no_block_io();
             test.store.reset();
@@ -231,7 +231,7 @@ async fn changed_head_and_missing_or_wrong_claim_reject_before_canonical_deletio
             let mut claim = test.candidate.clone();
             claim.file = changed(&claim.file, true);
             test.install(
-                &StorageKey::Legacy(claim.claim_key()),
+                &StorageKey::CatalogOrSystem(claim.claim_key()),
                 &StorageRecord::GcCandidate(Box::new(claim)),
             )
             .await;
@@ -263,7 +263,7 @@ async fn both_fixed_deadlines_still_prevent_early_inline_deletion() {
         if task_deadline {
             test.task.not_before_ms = NOW + 1;
             test.install(
-                &StorageKey::Legacy(test.task.key()),
+                &StorageKey::CatalogOrSystem(test.task.key()),
                 &StorageRecord::GcTask(Box::new(test.task.clone())),
             )
             .await;
@@ -276,7 +276,7 @@ async fn both_fixed_deadlines_still_prevent_early_inline_deletion() {
             let mut candidate = test.candidate.clone();
             candidate.not_before_ms = NOW + 1;
             test.install(
-                &StorageKey::Legacy(candidate.key()),
+                &StorageKey::CatalogOrSystem(candidate.key()),
                 &StorageRecord::GcCandidate(Box::new(candidate)),
             )
             .await;
@@ -303,7 +303,7 @@ async fn active_resource_cleanup_cannot_delete_a_published_inline_file() {
     test.task.head = None;
     test.task.fenced = false;
     test.install(
-        &StorageKey::Legacy(test.task.key()),
+        &StorageKey::CatalogOrSystem(test.task.key()),
         &StorageRecord::GcTask(Box::new(test.task.clone())),
     )
     .await;
@@ -327,7 +327,7 @@ async fn even_empty_chunk_descriptors_keep_the_existing_deleting_checkpoint() {
     candidate.cursor = TreeReclaimCursor::new(&candidate.file).unwrap();
     for key in [candidate.claim_key(), candidate.key()] {
         test.install(
-            &StorageKey::Legacy(key),
+            &StorageKey::CatalogOrSystem(key),
             &StorageRecord::GcCandidate(Box::new(candidate.clone())),
         )
         .await;

@@ -270,11 +270,15 @@ async fn main() {
     let range_refresh_handle = Arc::clone(&readiness).start(Arc::clone(&kv), instance_id, stop_rx.clone());
 
     // Diskdb client pool + chunk allocator.
-    let pool = Arc::new(DiskdbClientPool::with_transport(
-        svc,
-        config.server.diskdb_pool_size,
-        config.server.diskdb_rpc_workers,
-    ));
+    let pool = Arc::new(
+        DiskdbClientPool::with_transport(
+            svc,
+            config.server.diskdb_pool_size,
+            config.server.diskdb_rpc_workers,
+        )
+        .with_registry_refresh_interval(config.server.route_refresh_interval_ms)
+        .with_topology(cache.clone()),
+    );
     if let Err(error) = pool.refresh_endpoints().await {
         error!(%error, "initial diskdb discovery failed; refusing readiness");
         return;
@@ -292,7 +296,7 @@ async fn main() {
             .with_metrics(Arc::clone(&workflow_metrics)),
     );
 
-    // Per-chunk lock map + payload cache (R100).
+    // Per-chunk lock map + payload cache.
     let lifecycle_metrics = Arc::new(LifecycleMetrics::new());
     let hold_warn_threshold = Duration::from_millis(config.lifecycle.lock_hold_warn_threshold_ms);
     let lock_map = Arc::new(ChunkLockMap::new(

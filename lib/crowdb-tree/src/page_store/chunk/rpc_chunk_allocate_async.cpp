@@ -12,10 +12,10 @@ try {
         completion.complete(Status::invalid_argument("invalid fixed Chunk allocation"));
         return;
     }
-    const auto geometry =
-        rpc_chunk_allocation(capacity, impl_->options.strip_capacity_bytes, impl_->options.mirror_copies);
-    const auto                     request_id = impl_->next_request_id();
-    const FBInt128                 fixed(id.high, id.low);
+    const auto     strip_bytes = purpose == PagePurpose::kBtreePage ? impl_->options.strip_capacity_bytes : 0U;
+    const auto     geometry    = rpc_chunk_allocation(capacity, strip_bytes, impl_->options.mirror_copies);
+    const auto     request_id  = impl_->next_request_id();
+    const FBInt128 fixed(id.high, id.low);
     flatbuffers::FlatBufferBuilder builder;
     builder.Finish(crowdb::chunkdb::proto::CreateFBAllocateChunkRequest(
         builder, request_id, monotonic_nanos(), &fixed, geometry.granularity_kb, geometry.strip_count,

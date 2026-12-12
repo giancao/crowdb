@@ -179,6 +179,7 @@ fn configuration(
         .ok_or("Paxos KV RPC listener has no health port")?;
     let node_id = i64::try_from(accepted.node_id)?;
     let mut node = toml::Table::new();
+    node.insert("cluster_id".into(), accepted.bootstrap.cluster_id.clone().into());
     node.insert("node_id".into(), node_id.into());
     node.insert("instance_id".into(), node_id.into());
     node.insert("root".into(), root.to_string_lossy().into_owned().into());
@@ -219,10 +220,6 @@ async fn spawn(
     }
     let mut kv = service(profile, "kv")?;
     let advertise = kv.env.remove(ADVERTISE_ADDRESS);
-    kv.env.insert(
-        "CROWDB_PAXOS_KV_CLUSTER_ID".into(),
-        accepted.bootstrap.cluster_id.clone(),
-    );
     let root = profile
         .paths
         .data_root

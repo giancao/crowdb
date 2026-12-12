@@ -2,6 +2,7 @@
 // Licensed under the Apache License, Version 2.0.
 #include "btree/allocation_reservation.h"
 #include "crowdb-common/log.h"
+#include "crowdb-rpc/buffer.h"
 #include "rpc_chunk_transport_internal.h"
 
 namespace crowdb::tree::detail
@@ -100,8 +101,9 @@ struct RpcChunkTransport::Impl::AsyncWrite : std::enable_shared_from_this<AsyncW
             finish(Status::invalid_argument("tree chunk mirror index exceeds layout"));
             return;
         }
-        const size_t bytes   = std::min<uint64_t>(length - consumed, strip->chunk_offset + strip->capacity - cursor);
-        const auto  &segment = strip->mirrors[mirror_index];
+        const auto bytes = std::min<uint64_t>(
+            {length - consumed, strip->chunk_offset + strip->capacity - cursor, crowdb::rpc::RDMA_DATAPATH_CAPACITY});
+        const auto        &segment = strip->mirrors[mirror_index];
         RpcChunkRouteLease route;
         auto               status = owner->resolve_route(segment, &route);
         if (!status.ok()) {

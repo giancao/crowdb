@@ -17,18 +17,9 @@ pub struct NamespaceRecoveryScan {
 
 impl NamespaceRecoveryScan {
     /// # Errors
-    /// Rejects foreign, backward or malformed continuations.
-    pub fn request(&self) -> Result<MultiScanRequest, ValidationError> {
-        self.scoped_request(CatalogScope::NamespaceOperation)
-    }
-
-    /// # Errors
     /// Rejects continuations outside the namespace mapping index.
     pub fn mappings_request(&self) -> Result<MultiScanRequest, ValidationError> {
-        self.scoped_request(CatalogScope::NamespaceName)
-    }
-
-    fn scoped_request(&self, scope: CatalogScope) -> Result<MultiScanRequest, ValidationError> {
+        let scope = CatalogScope::NamespaceName;
         let mut start = IcebergKey::catalog_range(self.catalog).start;
         let mut end = start.clone();
         start.push(scope as u8);
@@ -59,10 +50,6 @@ impl NamespaceRecoveryScan {
 pub trait NamespaceRecoveryStore: NamespaceStore {
     async fn scan_namespace_mappings(&self, scan: NamespaceRecoveryScan)
         -> Result<MultiScanPage, StoreError>;
-    async fn scan_namespace_operations(
-        &self,
-        scan: NamespaceRecoveryScan,
-    ) -> Result<MultiScanPage, StoreError>;
 }
 
 #[async_trait]
@@ -72,11 +59,5 @@ impl NamespaceRecoveryStore for RoutedCatalogStore {
         scan: NamespaceRecoveryScan,
     ) -> Result<MultiScanPage, StoreError> {
         self.scan(scan.mappings_request()?).await
-    }
-    async fn scan_namespace_operations(
-        &self,
-        scan: NamespaceRecoveryScan,
-    ) -> Result<MultiScanPage, StoreError> {
-        self.scan(scan.request()?).await
     }
 }

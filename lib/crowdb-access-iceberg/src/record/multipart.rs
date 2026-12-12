@@ -1,19 +1,15 @@
 use crowdb_protocol::iceberg_fb::{
-    FBMultipartLimits, FBMultipartLimitsArgs, FBMultipartPart, FBMultipartPartArgs, FBMultipartPartMutation,
-    FBMultipartPartMutationArgs, FBMultipartSession, FBMultipartSessionArgs,
+    FBMultipartLimits, FBMultipartLimitsArgs, FBMultipartPart, FBMultipartPartArgs, FBMultipartSession,
+    FBMultipartSessionArgs,
 };
 use flatbuffers::{FlatBufferBuilder, WIPOffset};
 
 use crate::catalog::CatalogContext;
 use crate::error::ValidationError;
-use crate::file::{
-    FileContent, MultipartLimits, MultipartPart, MultipartPartMutation, MultipartPhase, MultipartSession,
-    MultipartStreamPart,
-};
+use crate::file::{MultipartLimits, MultipartPart, MultipartPhase, MultipartSession, MultipartStreamPart};
 use crate::key::{FileId, OperationId};
 
 mod completion;
-mod credit;
 mod fields;
 
 pub(super) fn encode_session<'buffer>(
@@ -43,26 +39,6 @@ pub(super) fn encode_session<'buffer>(
     let published = session
         .published
         .map(|file| builder.create_vector(file.as_bytes()));
-    let pending = session
-        .pending
-        .as_ref()
-        .map(|pending| {
-            let before = pending
-                .before
-                .as_ref()
-                .map(|part| encode_part(builder, part))
-                .transpose()?;
-            let after = encode_part(builder, &pending.after)?;
-            Ok::<_, ValidationError>(FBMultipartPartMutation::create(
-                builder,
-                &FBMultipartPartMutationArgs {
-                    before,
-                    after: Some(after),
-                },
-            ))
-        })
-        .transpose()?;
-    let credit = session.credit.map(|value| credit::encode(builder, value));
     Ok(FBMultipartSession::create(
         builder,
         &FBMultipartSessionArgs {
@@ -83,17 +59,24 @@ pub(super) fn encode_session<'buffer>(
                 MultipartPhase::Aborted => 4,
                 MultipartPhase::Conflicted => 5,
             },
-            part_count: session.part_count,
-            staged_bytes: session.staged_bytes,
+            part_count: 0,
+            staged_bytes: 0,
             completion,
             published,
-            pending,
-            credit,
+            pending: None,
+            retired_credit: None,
         },
     ))
 }
 
 pub(super) fn decode_session(value: FBMultipartSession<'_>) -> Result<MultipartSession, ValidationError> {
+    if value.retired_credit().is_some()
+        || value.pending().is_some()
+        || value.part_count() != 0
+        || value.staged_bytes() != 0
+    {
+        return Err(ValidationError::Record);
+    }
     let owner = fields::decode_owner(value.owner())?;
     let limits = value.limits();
     let session = MultipartSession {
@@ -110,7 +93,6 @@ pub(super) fn decode_session(value: FBMultipartSession<'_>) -> Result<MultipartS
             .try_into()
             .map_err(|_| ValidationError::Record)?,
         revision: value.revision(),
-        credit: value.credit().map(credit::decode).transpose()?,
         created_ms: value.created_ms(),
         expires_ms: value.expires_ms(),
         limits: MultipartLimits {
@@ -129,21 +111,10 @@ pub(super) fn decode_session(value: FBMultipartSession<'_>) -> Result<MultipartS
             5 => MultipartPhase::Conflicted,
             _ => return Err(ValidationError::Record),
         },
-        part_count: value.part_count(),
-        staged_bytes: value.staged_bytes(),
         completion: value.completion().map(completion::decode).transpose()?,
         published: value
             .published()
             .map(|bytes| FileId::from_bytes(bytes.bytes()))
-            .transpose()?,
-        pending: value
-            .pending()
-            .map(|pending| {
-                Ok::<_, ValidationError>(MultipartPartMutation {
-                    before: pending.before().map(decode_part).transpose()?,
-                    after: decode_part(pending.after())?,
-                })
-            })
             .transpose()?,
     };
     session.validate()?;
@@ -157,19 +128,8 @@ pub(super) fn encode_part<'buffer>(
     part.validate()?;
     let upload = builder.create_vector(part.upload.as_bytes());
     let owner = fields::encode_owner(builder, part.owner);
-    let tree = part.tree.as_ref().map(|tree| fields::encode_tree(builder, tree));
-    let (locations, etag, stream_length) = if let Some(stream) = &part.stream {
-        let FileContent::Locations { bytes, etag } = &stream.content else {
-            return Err(ValidationError::Record);
-        };
-        (
-            Some(builder.create_vector(bytes)),
-            Some(builder.create_string(etag)),
-            stream.length,
-        )
-    } else {
-        (None, None, 0)
-    };
+    let locations = Some(builder.create_vector(&part.stream.bytes));
+    let etag = Some(builder.create_string(&part.stream.etag));
     Ok(FBMultipartPart::create(
         builder,
         &FBMultipartPartArgs {
@@ -177,33 +137,29 @@ pub(super) fn encode_part<'buffer>(
             number: part.number,
             revision: part.revision,
             owner: Some(owner),
-            tree,
+            tree: None,
             modified_ms: part.modified_ms,
             locations,
             etag,
-            stream_length,
+            stream_length: part.stream.length,
         },
     ))
 }
 
 pub(super) fn decode_part(value: FBMultipartPart<'_>) -> Result<MultipartPart, ValidationError> {
+    if value.tree().is_some() {
+        return Err(ValidationError::Record);
+    }
     let part = MultipartPart {
         upload: OperationId::from_bytes(value.upload().bytes())?,
         number: value.number(),
         revision: value.revision(),
         modified_ms: value.modified_ms(),
         owner: fields::decode_owner(value.owner())?,
-        tree: value.tree().map(fields::decode_tree).transpose()?,
-        stream: match (value.locations(), value.etag()) {
-            (Some(locations), Some(etag)) => Some(MultipartStreamPart {
-                length: value.stream_length(),
-                content: FileContent::Locations {
-                    bytes: locations.bytes().to_vec(),
-                    etag: etag.to_owned(),
-                },
-            }),
-            (None, None) => None,
-            _ => return Err(ValidationError::Record),
+        stream: MultipartStreamPart {
+            length: value.stream_length(),
+            bytes: value.locations().ok_or(ValidationError::Record)?.bytes().to_vec(),
+            etag: value.etag().ok_or(ValidationError::Record)?.to_owned(),
         },
     };
     part.validate()?;

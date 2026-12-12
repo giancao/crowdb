@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-// plan-tree #11: DiskIOUring (io_uring event loop) + AsyncPageDiskStore.
+// DiskIOUring (io_uring event loop) + AsyncPageDiskStore.
 // Only built when CMake found liburing (see CMakeLists.txt's
 // CROWDB_HAVE_LIBURING gate) -- io_uring is Linux-only.
 #include "async_completion_adapter.h"

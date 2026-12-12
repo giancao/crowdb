@@ -3,8 +3,8 @@
 
 use super::{
     key,
-    preparation::{budget, decode_preparation, summary_progress},
-    InspectionError, InspectionPreparation, PreparationState, SnapshotSummary,
+    preparation::{budget, summary_progress},
+    InspectionError, InspectionPreparation, SnapshotSummary,
 };
 use crate::{AuthorityError, DatasetAuthority, DatasetIdentity, ReadCancellation, SnapshotId};
 
@@ -40,7 +40,7 @@ impl DatasetAuthority {
         if let Some(summary) = self.read_inspection_summary(identity, snapshot, cancel).await? {
             return Ok(summary_progress(&summary));
         }
-        let stored = self
+        if self
             .store
             .get_bounded(
                 &key::scope(identity, snapshot, b'P').map_err(AuthorityError::from)?,
@@ -48,12 +48,11 @@ impl DatasetAuthority {
                 cancel,
             )
             .await?
-            .ok_or(InspectionError::NotPrepared)?;
-        let record = decode_preparation(&stored.bytes, snapshot)?;
-        if record.progress.state == PreparationState::Ready {
+            .is_some()
+        {
             return Err(InspectionError::Corrupt);
         }
-        Ok(record.progress)
+        Err(InspectionError::NotPrepared)
     }
 
     pub(super) async fn read_inspection_summary(

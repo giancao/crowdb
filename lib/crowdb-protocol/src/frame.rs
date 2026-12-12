@@ -15,10 +15,10 @@ pub use scan::{
 /// The origin of a write, with the same values as the chunk type.
 pub type FrameType = crate::chunkdb::rpc::ChunkType;
 
-/// Fixed signature of every frame; a format change replaces the value.
+/// Fixed signature at the start of every write frame.
 pub const FRAME_MAGIC: [u8; 2] = [0xC3, 0xCA];
 /// Bytes that determine a frame's physical length.
-pub const FRAME_HEADER_PREFIX_BYTES: usize = 7;
+pub const FRAME_HEADER_PREFIX_BYTES: usize = 9;
 pub const FRAME_HEADER_BYTES: usize = 11;
 pub const FRAME_EXTENSION_BYTES: usize = 12;
 pub const FRAME_EXTENDED_HEADER_BYTES: usize = FRAME_HEADER_BYTES + FRAME_EXTENSION_BYTES;
@@ -31,6 +31,8 @@ pub const MAX_FRAME_EXTENDED_PAYLOAD_BYTES: usize =
     MAX_FRAME_BYTES - FRAME_EXTENDED_HEADER_BYTES - FRAME_FOOTER_BYTES;
 pub const FRAME_FLAG_EXTENDED: u8 = 1 << 0;
 pub const FRAME_FLAG_CONTINUATION: u8 = 1 << 1;
+/// A Shared object's tail uses the clear-length word for its trailing padding.
+pub const FRAME_FLAG_PADDED: u8 = 1 << 2;
 /// Highest byte of a footer id that does not name a chunk. No chunk has this type.
 pub const LOCAL_FRAME_ID_TYPE: u8 = 0xFF;
 pub(crate) const WRITE_TIME_MASK: u64 = (1 << 48) - 1;
@@ -70,6 +72,8 @@ pub struct FrameHeader {
     pub clear_bytes: u16,
     /// Length of the remaining payload before its transformation.
     pub raw_bytes: u16,
+    /// Bytes following the footer on disk, outside the CRC.
+    pub padding_length: u16,
 }
 
 impl FrameHeader {
@@ -90,6 +94,7 @@ impl FrameHeader {
             stored_bytes,
             clear_bytes: 0,
             raw_bytes: stored_bytes,
+            padding_length: 0,
         })
     }
 
@@ -99,6 +104,12 @@ impl FrameHeader {
             FrameExtension::None => FRAME_HEADER_BYTES,
             _ => FRAME_EXTENDED_HEADER_BYTES,
         }
+    }
+
+    /// Bytes through the end of the footer, excluding allocation padding.
+    #[must_use]
+    pub const fn encoded_length(&self) -> usize {
+        self.header_bytes() + self.stored_bytes as usize + FRAME_FOOTER_BYTES
     }
 
     /// Payload length once the transformed part is decoded.

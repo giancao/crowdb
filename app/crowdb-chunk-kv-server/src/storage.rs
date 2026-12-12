@@ -106,7 +106,7 @@ impl ChunkKvStorage {
         let kv = Arc::new(PaxosKvClient::new(ClientConfig::new(
             config.group0_mgmt_seeds.clone(),
         )));
-        let chunk_io = ChunkIoClient::connect_with_kv(
+        let chunk_io = ChunkIoClient::connect_with_route_refresh(
             ChunkIoClientConfig {
                 management_seeds: config.group0_mgmt_seeds.clone(),
                 diskio_connections_per_endpoint: config.storage.diskio_connections_per_endpoint,
@@ -114,6 +114,9 @@ impl ChunkKvStorage {
                 small_write: SmallWritePolicy::new(crowdb_protocol::chunkdb::rpc::ChunkType::Wal),
             },
             Arc::clone(&kv),
+            ChunkReadPolicy::default(),
+            None,
+            config.storage.route_refresh_interval_ms,
         )
         .await
         .map_err(|error| StorageRuntimeError::ChunkIo(error.to_string()))?;
@@ -288,7 +291,7 @@ impl ChunkKvStorage {
         &self.streams
     }
 
-    /// Open the R140 page store with the process-owned native RPC transport.
+    /// Open the page store with the process-owned native RPC transport.
     /// The supplied catalog determines durable generation publication and
     /// ownership fencing for this tree identity.
     ///
@@ -677,7 +680,7 @@ impl ChunkKvStorage {
     /// # Errors
     ///
     /// Returns an error for conflicting Stream records, stale tree authority,
-    /// invalid transition identity, or an incomplete R142 split preparation.
+    /// invalid transition identity, or an incomplete split preparation.
     pub async fn prepare_split(
         &self,
         parent: &Partition,

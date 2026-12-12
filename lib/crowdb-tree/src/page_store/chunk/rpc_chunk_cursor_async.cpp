@@ -41,7 +41,7 @@ struct RpcChunkTransport::Impl::Renewal : std::enable_shared_from_this<Renewal>
         flatbuffers::FlatBufferBuilder builder;
         builder.Finish(CreateFBAdvanceChunkWriteRequest(
             builder, request_id, monotonic_nanos(), &wire_id, chunk.owner_epoch, chunk.modify_ts,
-            chunk.layout.acknowledged_bytes, UINT32_MAX, owner->options.writer_lease_ms));
+            chunk.layout.acknowledged_bytes, UINT16_MAX, owner->options.writer_lease_ms));
         const auto sent = monotonic_millis();
         owner->submit_chunkdb<FBAdvanceChunkWriteResponse>(
             id, request_id, crowdb::rpc::proto::FBMsgType_EAdvanceChunkWriteRequest,

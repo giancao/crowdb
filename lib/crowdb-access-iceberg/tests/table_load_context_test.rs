@@ -240,7 +240,7 @@ async fn unavailable_contexts_fail_before_any_namespace_or_table_read() {
 async fn monotonic_capability_expansion_during_a_read_keeps_the_original_permission() {
     let table = TestTable::new().await;
     let profile = Capabilities::from_bits(0x0300).unwrap();
-    let authority = CatalogAuthority::new(table.fixture.context.catalog, "test".into())
+    let authority = CatalogAuthority::new_native(table.fixture.context.catalog, "test".into())
         .unwrap()
         .activated(profile)
         .unwrap();

@@ -6,8 +6,9 @@ import ipaddress
 import json
 import socket
 
+from access_startup import node_config
 from allocation import node_data, start_node
-from diskio_config import WRITE_REQUEST_AGE_MS, diskio_arguments
+from diskio_config import WRITE_REQUEST_AGE_MS, diskio_arguments, file_host_id, prepare_file_disk
 from fixture import Cluster, HTTP, wait
 from timeout_budget import scaled_timeout
 
@@ -28,6 +29,8 @@ class S3NodeCluster(Cluster):
             self.diskdb(logical)
         # Publish bound groups only after every intended owner is live. Otherwise
         # the placement monitor replaces not-yet-started owners during bootstrap.
+        for logical in range(3):
+            prepare_file_disk(self, 9 + logical, logical + 1, 0, logical + 1, "disk.dat", 5120 << 20)
         self.client(self.bundle, "storage-seed", "access_s3::node_failure::seed")
         for logical in range(3):
             self.diskio(logical)
@@ -116,16 +119,13 @@ max_write_request_age_ms = {WRITE_REQUEST_AGE_MS}
         address = str(ipaddress.ip_address(self.addresses[0]) + index)
         data = node_data(self, index)
         capacity = 5120 * 1024 * 1024
-        path = data / "disk.dat"
-        with path.open("wb") as output:
-            output.truncate(capacity)
-        path.chmod(0o666)
         self.launch_service(index, diskio_arguments(
-            data, address, o_direct=False, disks=((f"{logical + 1:x}", "/opt/crowdb/data/disk.dat", capacity),),
+            data, address, o_direct=False, disks=((f"{logical + 1:x}", "/opt/crowdb/data/media/disk.dat", capacity),),
             log=True, group0={"kv_seeds": list(self.origins), "instance_id": 11001 + logical,
                               "rack_id": logical + 1, "node_id": logical + 1, "disk_group_id": logical + 1,
                               "sync_interval_ms": 200, "registration_ttl_ms": 10000,
-                              "auto_discover_disks": True}), preserve_network=True, data=data)
+                              "auto_discover_disks": True}), preserve_network=True, data=data,
+            environment=(f"CROWDB_PHYSICAL_HOST_ID={file_host_id(logical + 1)}",))
         wait(lambda: socket.create_connection((address, 7200), timeout=1).close() or True,
              bool, "three-node DiskIO endpoint", seconds=scaled_timeout(90))
 
@@ -168,10 +168,10 @@ metadata_group_id = 1
 
     def access(self):
         address = str(ipaddress.ip_address(self.addresses[0]) + 13)
-        environment = (f"CROWDB_S3_LISTEN={address}:7500", "CROWDB_ACCESS_HEALTH_LISTEN=0.0.0.0:7501",
-                       "CROWDB_MANAGEMENT_SEEDS=" + ",".join(self.origins), "CROWDB_S3_TENANT=local",
-                       "CROWDB_S3_MASTER_KEY=" + "11" * 32, "CROWDB_S3_TRUSTED_NETWORK=true", "CROWDB_S3_EC_DATA=2", "CROWDB_S3_EC_CODE=1",
-                       "CROWDB_ACCESS_LOG_DIR=/opt/crowdb/data/log/access")
-        self.launch_service(13, ("server", "access", "s3"), environment=environment)
+        data = node_data(self, 13)
+        config = node_config(self, data, {"s3": {"listen": f"{address}:7500", "tenant": "local", "trusted_network": True,
+                                                 "ec_data": 2, "ec_code": 1}, "health": {"listen": "0.0.0.0:7501"}},
+                             {"CROWDB_S3_MASTER_KEY": "11" * 32})
+        self.launch_service(13, ("server", "access", "s3", "--config", config), data=data)
         wait(lambda: HTTP.open(f"http://{address}:7501/_crowdb/health/ready", timeout=5).status,
              lambda code: code == 200, "three-node S3 readiness", seconds=scaled_timeout(90))

@@ -240,13 +240,14 @@ async fn real_write_parts(stack: &E2eStack) -> (Arc<ChunkdbClient>, Arc<RoutedDi
 }
 
 async fn assert_mirror_data(stack: &E2eStack, chunk: &Chunk, location: &Location, expected: &[u8]) {
+    let physical_length = location.length + u64::from(location.padding_length);
     let strip = chunk
         .strips
         .iter()
         .find(|strip| {
             let start = u64::from(strip.chunk_offset) * KIB as u64;
             let end = start + u64::from(strip.capacity) * KIB as u64;
-            start <= location.offset && location.offset + location.length <= end
+            start <= location.offset && location.offset + physical_length <= end
         })
         .expect("location strip");
     let Strip::MirrorStrip(mirror) = strip.strip.as_ref().expect("strip body") else {
@@ -261,7 +262,7 @@ async fn assert_mirror_data(stack: &E2eStack, chunk: &Chunk, location: &Location
                 segment,
                 unit_bytes,
                 location.offset - strip_start,
-                u32::try_from(location.length).unwrap(),
+                u32::try_from(physical_length).unwrap(),
             )
             .await;
         let chunk_id = location.chunk_id.expect("location chunk");
@@ -325,5 +326,6 @@ mod replica_repair;
 mod repair_exhaustion;
 
 mod reclamation;
+mod size_classes;
 
 mod interrupted_writer;

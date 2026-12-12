@@ -40,7 +40,7 @@ pub struct DdbDisk {
     pub pos_v_zone_ctx: AtomicU64,
     /// Effective `HwStatus` for this disk (node/group/disk combined).
     effective_status: AtomicI32,
-    /// R74 per-disk hot-path counters. `None` in tests that don't
+    /// Per-disk hot-path counters. `None` in tests that don't
     /// track metrics; attached during `disk_add_init` and
     /// `load_disk_group`.
     pub metrics: Option<Arc<DiskMetrics>>,
@@ -254,7 +254,7 @@ impl DdbDisk {
 
     /// Build the initial active zone set with the first
     /// `zone_rotate_count` allocatable zones. Called by disk-add init
-    /// (§3.5) and recovery (R73).
+    /// (§3.5) and recovery.
     pub fn rebuild_active_zones(&self, zone_rotate_count: u32) {
         let zones = self.zones.load();
         let mut new_ctx: Vec<Arc<DdbZone>> = Vec::with_capacity(zone_rotate_count as usize);
@@ -269,14 +269,14 @@ impl DdbDisk {
         self.active_zone_context.store(Arc::new(new_ctx));
     }
 
-    // ── R74 space-metrics accessors ───────────────────────────────
+    // ── Space-metrics accessors ───────────────────────────────
 
     /// The disk's `unit_size_bytes` (from `disk_value`).
     fn unit_size_bytes(&self) -> u32 {
         self.disk_value.unit_size_bytes
     }
 
-    /// Aggregated usage across all zones (R74 §2). Reads `disk_value`
+    /// Aggregated usage across all zones. Reads `disk_value`
     /// and `zones` under their read locks; `active_zone_count` is the
     /// RCU active-set size. A `Bad` disk is still summed (its zones
     /// carry their last-known `used_count`); it is excluded from
@@ -315,7 +315,7 @@ impl DdbDisk {
 
     /// Build a list of brief per-zone `ZoneUsage` entries (counts only
     /// — no bitmap bytes). Used by the disk-level `QueryCapacityStats`
-    /// shape (R74 §4).
+    /// shape.
     #[must_use]
     pub fn zone_usages(&self) -> Vec<ZoneUsage> {
         let unit_size_bytes = self.unit_size_bytes();
@@ -327,7 +327,7 @@ impl DdbDisk {
     }
 }
 
-/// Per-disk usage (aggregated across zones, R74 §2).
+/// Per-disk usage (aggregated across zones).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskUsage {
     pub disk_id: DiskId,

@@ -8,7 +8,7 @@ use crowdb_access_iceberg::{
     key::OperationId,
     namespace::NamespaceAuthority,
     record::StorageRecord,
-    table::{head_key, name_key, TableHead, TableLoader, TableMapping, TableMappingState},
+    table::{name_key, TableHead, TableLoader, TableMapping, TableMappingState},
 };
 use serde_json::json;
 
@@ -37,7 +37,7 @@ impl TestTable {
         head.catalog = fixture.context.catalog;
         head.namespace = parent.namespace;
         let location = TableLocation {
-            storage_namespace: None,
+            storage_namespace: head.storage_location().storage_namespace,
             catalog: head.catalog,
             table: head.table,
         };
@@ -86,7 +86,7 @@ impl TestTable {
             .await
             .unwrap();
         let mapping = TableMapping {
-            storage_namespace: None,
+            storage_namespace: head.storage_location().storage_namespace,
             catalog: head.catalog,
             namespace: head.namespace,
             name: head.name.clone(),
@@ -111,7 +111,7 @@ impl TestTable {
     pub async fn publish_head(&self) {
         self.fixture
             .put(
-                head_key(self.head.catalog, self.head.table),
+                crowdb_access_iceberg::table::storage_head_key(self.head.storage_location()),
                 StorageRecord::TableHead(Box::new(self.head.clone())),
             )
             .await;

@@ -2,6 +2,7 @@
 // Licensed under the Apache License, Version 2.0.
 
 #include "memtable_access.h"
+#include "split_overlay_test_support.h"
 
 #include <gtest/gtest.h>
 
@@ -75,7 +76,6 @@ TEST(MemTableHandoff, AcknowledgedResidualNeverRelocatesOrLeaksIntoL1)
     ASSERT_TRUE(closed);
     old_table->set_hook_for_tests(nullptr, nullptr);
     auto borrowed = tree.get_view("x");
-    ASSERT_EQ(boundary.frontier, 852U);
     expect_value(tree, 853, "cursor24040");
     MemTableAccess_for_tests::publish(tree, boundary);
     expect_value(tree, 853, "cursor24040");
@@ -107,7 +107,7 @@ TEST(MemTableHandoff, CapturedPrefixSurvivesOverwriteInEitherOrder)
         }
         tree.force_advance_slot(100);
         auto boundary = MemTableAccess_for_tests::capture(tree);
-        ASSERT_EQ(boundary.frontier, 100U);
+        ASSERT_TRUE(boundary.waiting());
         auto prefix = boundary.tables.back()->prefix_cursor(100);
         ASSERT_TRUE(prefix.valid());
         EXPECT_EQ(prefix.cell_version()->slot, 2U);
@@ -160,7 +160,6 @@ TEST(MemTableHandoff, EmptyAdmittedWriterSurvivesCloseAndSuccessorProgresses)
     release.set_value();
     EXPECT_TRUE(writer.get().ok());
     auto boundary = capture.get();
-    EXPECT_EQ(boundary.frontier, 1U);
     old->set_hook_for_tests(nullptr, nullptr);
     MemTableAccess_for_tests::publish(tree, boundary);
     EXPECT_EQ(tree.last_applied_slot(), 1U);
@@ -176,6 +175,7 @@ TEST(MemTableHandoff, SuccessorCompletionCannotWidenCapturedFrontier)
     ASSERT_TRUE(tree.apply(100, put("x", "100")).ok());
     tree.force_advance_slot(100);
     auto boundary = MemTableAccess_for_tests::capture(tree);
+    ASSERT_TRUE(boundary.waiting());
     ASSERT_TRUE(tree.apply(101, put("x", "101")).ok());
     MemTableAccess_for_tests::publish(tree, boundary);
     EXPECT_EQ(tree.last_applied_slot(), 100U);
@@ -256,22 +256,25 @@ TEST(MemTableHandoff, RejectedImportPreservesVisibleGeneration)
 
 TEST(MemTableHandoff, OverlayJournalCutoverDoesNotCreditL1Coverage)
 {
-    Crowdbtree source;
-    Crowdbtree destination;
+    Crowdbtree                   source;
+    Crowdbtree                   destination;
+    test_split::TestSplitOverlay overlay;
+    ASSERT_TRUE(overlay.arm(source, destination).ok());
     ASSERT_TRUE(source.apply(1, put("x", "inherited")).ok());
-    ASSERT_TRUE(destination.install_split_memtable_overlay(source, 1).ok());
+    ASSERT_TRUE(overlay.install(0, 1).ok());
     EXPECT_EQ(destination.last_applied_slot(), 0U);
     EXPECT_FALSE(destination.flush().ok());
     EXPECT_FALSE(destination.clear_split_memtable_overlay(source).ok());
     expect_value(destination, 1, "inherited");
-    uint64_t generation = 0;
-    uint64_t frontier   = 0;
-    ASSERT_TRUE(source.begin_split_memtable_view(&generation, &frontier).ok());
+    const auto generation = overlay.installed.generation;
+    const auto frontier   = overlay.installed.frontier;
     ASSERT_TRUE(source.flush().ok());
     // Source L1 publication is not destination L1 coverage.
     expect_value(destination, 1, "inherited");
-    EXPECT_FALSE(source.publish_split_memtable_view(generation, frontier + 1, destination, KeyRange::unbounded()).ok());
-    ASSERT_TRUE(source.publish_split_memtable_view(generation, frontier, destination, KeyRange::unbounded()).ok());
+    EXPECT_FALSE(
+        test_split::publish_installed_split(source, generation, frontier + 1, destination, KeyRange::unbounded()).ok());
+    ASSERT_TRUE(
+        test_split::publish_installed_split(source, generation, frontier, destination, KeyRange::unbounded()).ok());
     ASSERT_TRUE(destination.clear_split_memtable_overlay(source).ok());
     EXPECT_EQ(destination.last_applied_slot(), 1U);
     expect_value(destination, 1, "inherited");
@@ -280,19 +283,18 @@ TEST(MemTableHandoff, OverlayJournalCutoverDoesNotCreditL1Coverage)
 TEST(MemTableHandoff, ContinuingParentDoesNotAdvanceChildPastInheritedFrontier)
 {
     Crowdbtree source;
+    Config     child_config;
+    child_config.key_range = KeyRange::bounded(std::string("m"), std::nullopt);
+    Crowdbtree                   child(child_config);
+    test_split::TestSplitOverlay overlay;
+    ASSERT_TRUE(overlay.arm(source, child).ok());
     ASSERT_TRUE(source.apply(1, put("apple", "left")).ok());
     ASSERT_TRUE(source.apply(2, put("zebra", "inherited")).ok());
-    Config child_config;
-    child_config.key_range = KeyRange::bounded(std::string("m"), std::nullopt);
-    Crowdbtree child(child_config);
-    ASSERT_TRUE(child.install_split_memtable_overlay(source, 2).ok());
+    ASSERT_TRUE(overlay.install(0, 2).ok());
     ASSERT_TRUE(child.apply(3, put("zebra", "child-newer")).ok());
     ASSERT_TRUE(source.apply(3, put("banana", "parent-after-handoff")).ok());
-    uint64_t generation = 0;
-    uint64_t captured   = 0;
-    ASSERT_TRUE(source.begin_split_memtable_view(&generation, &captured).ok());
-    ASSERT_EQ(captured, 3U);
-    ASSERT_TRUE(source.publish_split_memtable_view(generation, 2, child, child_config.key_range).ok());
+    const auto generation = overlay.installed.generation;
+    ASSERT_TRUE(test_split::publish_installed_split(source, generation, 2, child, child_config.key_range).ok());
     ASSERT_TRUE(child.clear_split_memtable_overlay(source).ok());
     ASSERT_EQ(child.last_applied_slot(), 2U);
     uint64_t    slot = 0;

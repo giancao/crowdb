@@ -36,7 +36,7 @@ async fn empty_drop_uses_only_final_resources_and_four_catalog_checks() {
         assert!(fixture.store.values.load().keys().all(|encoded| !matches!(
             IcebergKey::decode(encoded),
             Ok(IcebergKey::Catalog {
-                scope: CatalogScope::NamespaceOperation | CatalogScope::OperationPayload,
+                scope: CatalogScope::OperationPayload,
                 ..
             })
         )));
@@ -95,7 +95,6 @@ async fn fresh_retry_can_delete_recreated_empty_b_but_cannot_delete_nonempty_b()
             let current = current.unwrap();
             assert_eq!(current.namespace, replacement.namespace);
             assert_eq!(current.lifecycle, NamespaceLifecycle::Ready);
-            assert_eq!(current.pending_operation, None);
             assert_eq!(current.properties, replacement.properties);
             assert_eq!(store.counts(), (7, 2, 0, 1));
         } else {
@@ -107,6 +106,3 @@ async fn fresh_retry_can_delete_recreated_empty_b_but_cannot_delete_nonempty_b()
 
 #[path = "namespace_drop_resource_test/races.rs"]
 mod races;
-
-#[path = "namespace_drop_resource_test/legacy.rs"]
-mod legacy;

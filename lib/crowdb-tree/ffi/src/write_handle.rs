@@ -5,7 +5,7 @@ use crate::error::{check, CtError};
 use crate::sys;
 use crate::tree::Crowdbtree;
 
-/// RAII wrapper over a crowdb-tree-owned zero-copy write handle (R3).
+/// RAII wrapper over a crowdb-tree-owned zero-copy write handle.
 /// The caller writes key and value bytes directly into crowdb-tree-owned
 /// memory via [`WriteHandle::key_mut`] / [`WriteHandle::value_mut`],
 /// then [`WriteHandle::apply`] consumes the handle with zero value
@@ -80,7 +80,7 @@ impl Drop for WriteHandle<'_> {
 }
 
 impl Crowdbtree {
-    /// Allocate crowdb-tree-owned memory for a zero-copy put (R3). Returns a
+    /// Allocate crowdb-tree-owned memory for a zero-copy put. Returns a
     /// [`WriteHandle`] whose `key_mut`/`value_mut` slices the caller writes
     /// into directly, then [`WriteHandle::apply`] consumes with zero value
     /// memcpy.

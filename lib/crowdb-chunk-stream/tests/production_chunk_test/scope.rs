@@ -76,7 +76,7 @@ async fn another_stream_cannot_write_an_attributed_chunk() {
             .await,
         Err(crowdb_chunk_stream::StreamError::StaleWriter)
     ));
-    assert_eq!(disks.fsyncs.load(Ordering::Acquire), 2);
+    assert_eq!(disks.fsyncs.load(Ordering::Acquire), 0);
     store
         .write_mirrors(
             name,
@@ -92,5 +92,5 @@ async fn another_stream_cannot_write_an_attributed_chunk() {
         .await
         .unwrap();
     assert_eq!(store.durable_cursor(active.chunk_id, 9).await.unwrap().offset, 0);
-    assert_eq!(disks.fsyncs.load(Ordering::Acquire), 4);
+    assert_eq!(disks.fsyncs.load(Ordering::Acquire), 2);
 }

@@ -11,13 +11,12 @@ use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
 use crowdb_access_iceberg::catalog::CatalogError;
-use crowdb_access_iceberg::key::{NamespaceId, OperationId};
+use crowdb_access_iceberg::key::OperationId;
 use crowdb_access_iceberg::namespace::{
-    NamespaceAction, NamespaceCreateRequest, NamespaceCreator, NamespaceDropRequest, NamespaceDropper,
-    NamespaceIdentifier, NamespaceJournal, NamespaceOperation, NamespacePhase, NamespaceProperties,
-    NamespacePropertyRequest, NamespaceRepository, PropertyChanges,
+    NamespaceCreateRequest, NamespaceCreator, NamespaceDropRequest, NamespaceDropper, NamespaceIdentifier,
+    NamespaceProperties, NamespacePropertyRequest, NamespaceRepository, PropertyChanges,
 };
-use crowdb_access_iceberg::operation::{PayloadStore, RequestIdentity};
+use crowdb_access_iceberg::operation::RequestIdentity;
 use fixture::TestNamespace;
 
 fn identity() -> RequestIdentity {
@@ -28,86 +27,8 @@ fn identity() -> RequestIdentity {
 }
 
 #[tokio::test]
-async fn bounded_sweep_recovers_operations_without_client_retries() {
-    use crowdb_access_iceberg::namespace::NamespaceRecovery;
-    let (fixture, _) = setup().await;
-    let mut identities = Vec::new();
-    for index in 0..9 {
-        let mut request = creation(&fixture);
-        request.identifier = NamespaceIdentifier::new(vec!["parent".into(), index.to_string()]).unwrap();
-        let parent = NamespaceRepository::new(fixture.store.clone())
-            .load(fixture.context, &request.identifier.parent().unwrap())
-            .await
-            .unwrap()
-            .unwrap();
-        let input = PayloadStore::new(fixture.store.clone())
-            .put(fixture.context.catalog, request.identity.operation, b"{}")
-            .await
-            .unwrap();
-        NamespaceJournal::new(fixture.store.clone())
-            .begin(NamespaceOperation {
-                context: fixture.context,
-                identity: request.identity,
-                principal: request.principal,
-                action: NamespaceAction::Create,
-                identifier: request.identifier,
-                namespace: NamespaceId::random(),
-                parent: Some(parent.namespace),
-                phase: NamespacePhase::Prepared,
-                revision: 1,
-                input,
-                mutation: None,
-                scan_after: Vec::new(),
-                scan_generation: 0,
-                outcome: None,
-            })
-            .await
-            .unwrap();
-        identities.push(request.identity.operation);
-    }
-    let recovery = NamespaceRecovery::new(fixture.store.clone());
-    let mut cursor = None;
-    let mut visited = 0;
-    for _ in 0..4 {
-        let page = recovery.recover_page(fixture.context, cursor).await.unwrap();
-        assert!(page.failures.is_empty(), "{:?}", page.failures);
-        assert_eq!(page.deferred, 0);
-        assert!(page.completed <= 4);
-        visited += page.completed;
-        cursor = page.continuation;
-        if cursor.is_none() {
-            break;
-        }
-    }
-    assert!(cursor.is_none());
-    assert_eq!(visited, 9);
-    let writes = fixture.store.writes.load(Ordering::SeqCst);
-    loop {
-        let page = recovery.recover_page(fixture.context, cursor).await.unwrap();
-        assert!(page.failures.is_empty());
-        cursor = page.continuation;
-        if cursor.is_none() {
-            break;
-        }
-    }
-    assert_eq!(fixture.store.writes.load(Ordering::SeqCst), writes);
-    let journal = NamespaceJournal::new(fixture.store.clone());
-    for identity in identities {
-        assert_eq!(
-            journal
-                .load(fixture.context, identity)
-                .await
-                .unwrap()
-                .unwrap()
-                .phase,
-            NamespacePhase::Complete
-        );
-    }
-}
-
-#[tokio::test]
 async fn recovery_cursor_rejects_foreign_catalog_and_retired_context() {
-    use crowdb_access_iceberg::key::{CatalogId, CatalogScope, IcebergKey};
+    use crowdb_access_iceberg::key::CatalogId;
     use crowdb_access_iceberg::namespace::{NamespaceRecovery, NamespaceRecoveryScan};
     use crowdb_chunk_kv_client::MultiScanContinuation;
     let (fixture, _) = setup().await;
@@ -115,32 +36,29 @@ async fn recovery_cursor_rejects_foreign_catalog_and_retired_context() {
         catalog: fixture.context.catalog,
         continuation: None,
     }
-    .request()
+    .mappings_request()
     .unwrap();
     let cursor = MultiScanContinuation {
         direction: scan.direction,
         original_start: scan.start,
         original_end: scan.end,
-        last_key: IcebergKey::Catalog {
-            catalog: fixture.context.catalog,
-            scope: CatalogScope::NamespaceOperation,
-            suffix: OperationId::random().as_bytes().to_vec(),
-        }
-        .encode()
-        .unwrap(),
+        last_key: crowdb_access_iceberg::namespace::name_key(fixture.context.catalog, None, "a")
+            .unwrap()
+            .encode()
+            .unwrap(),
         catalog_generation: 1,
     };
     assert!(NamespaceRecoveryScan {
         catalog: CatalogId::random(),
         continuation: Some(cursor)
     }
-    .request()
+    .mappings_request()
     .is_err());
     let mut retired = fixture.context;
     retired.activation_epoch += 1;
     assert!(matches!(
         NamespaceRecovery::new(fixture.store.clone())
-            .recover_page(retired, None)
+            .repair_page(retired, None)
             .await,
         Err(CatalogError::Conflict)
     ));
@@ -172,7 +90,6 @@ async fn update(fixture: &TestNamespace, identifier: NamespaceIdentifier) {
                     .await
                     .unwrap()
                     .unwrap();
-                assert_eq!(authority.pending_operation, None);
                 assert_eq!(authority.properties.entries().get("updated").unwrap(), "yes");
                 return;
             }

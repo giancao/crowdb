@@ -66,21 +66,10 @@ impl DatasetStore for TestCodecStore {
                 .unwrap();
         }
         if fault == 4 {
-            let previous = current.as_ref().unwrap();
-            let mut legacy: Value = serde_json::from_slice(&previous.bytes).unwrap();
-            let mut owners: Vec<OperationId> = serde_json::from_value(legacy["owners"].clone()).unwrap();
-            owners.push(owner(0xc0));
-            owners.sort();
-            legacy["owners"] = json!(owners);
-            legacy["state"] = json!("claimed");
-            let record: UploadRecord = serde_json::from_value(legacy).unwrap();
-            let legacy = serde_json::to_vec(&record).unwrap();
-            assert!(matches!(
-                self.inner
-                    .compare_exchange(key, Some(&previous.bytes), &legacy)
-                    .await?,
-                CasOutcome::Applied(_)
-            ));
+            DatasetUploads::new(self.inner.clone(), self.payloads.clone())
+                .claim(key, owner(0xc0), 5)
+                .await
+                .unwrap();
         }
         if fault == 5 {
             DatasetUploads::new(self.inner.clone(), self.payloads.clone())
@@ -101,13 +90,13 @@ pub struct TestCodecFixture {
     pub store: Arc<TestCodecStore>,
     pub uploads: DatasetUploads,
     pub key: Vec<u8>,
-    pub legacy: Value,
+    pub original: Value,
 }
 impl TestCodecFixture {
     pub async fn new(version: u16, retired: u16) -> Self {
         let inner = Arc::new(TestStore::default());
         let payloads = Arc::new(TestPayload::default());
-        let legacy = json!({
+        let original = json!({
             "version": version,
             "length": 4,
             "part_size": 4,
@@ -129,9 +118,9 @@ impl TestCodecFixture {
             uploads: DatasetUploads::new(store.clone(), payloads),
             store,
             key: b"DS\0U\0codec".to_vec(),
-            legacy,
+            original,
         };
-        fixture.install_json(&fixture.legacy).await;
+        fixture.install_record(&fixture.original).await;
         fixture
     }
     pub fn restart(&self) -> DatasetUploads {
@@ -151,9 +140,9 @@ impl TestCodecFixture {
             CasOutcome::Applied(_)
         ));
     }
-    pub async fn install_json(&self, value: &Value) {
+    pub async fn install_record(&self, value: &Value) {
         let record: UploadRecord = serde_json::from_value(value.clone()).unwrap();
-        self.install(&serde_json::to_vec(&record).unwrap()).await;
+        self.install(&record.encode_stored_for_tests().unwrap()).await;
     }
     pub async fn public(&self) -> Value {
         serde_json::to_value(self.restart().metadata(&self.key).await.unwrap()).unwrap()

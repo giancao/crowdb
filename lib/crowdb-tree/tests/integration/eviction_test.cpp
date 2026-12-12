@@ -55,8 +55,8 @@ void warm_cache(Crowdbtree &tree, const std::map<std::string, std::string> &orac
 }
 
 // Counts read_at calls so a test can observe whether a specific page was
-// demand-loaded (evicted, then reloaded) vs. still resident (plan-tree #17
-// recency-ranked eviction).
+// demand-loaded (evicted, then reloaded) vs. still resident (recency-ranked
+// eviction).
 class CountingPageStore : public PageMemStore
 {
   public:
@@ -192,7 +192,7 @@ TEST(Eviction, ConcurrentReadersWhileEvicting)
     EXPECT_FALSE(fail.load());
 }
 
-// plan-tree #17: evict_clean_leaves ranks its candidates by real access
+// evict_clean_leaves ranks its candidates by real access
 // recency (PageBase::last_touch_tick, stamped on every resident() touch)
 // instead of arbitrary DFS order.
 TEST(Eviction, RecentlyTouchedLeafSurvivesEvictionOverColderOnes)
@@ -234,7 +234,7 @@ TEST(Eviction, RecentlyTouchedLeafSurvivesEvictionOverColderOnes)
     EXPECT_GT(store.reads.load(), reads_before) << "a colder leaf should have been evicted and reloaded";
 }
 
-// plan-tree #17 D3: evict_clean_inner is a genuinely separate pass/budget
+// evict_clean_inner is a genuinely separate pass/budget
 // from evict_clean_leaves -- never touches a leaf, ranked independently.
 TEST(Eviction, EvictCleanInnerNeverTouchesLeaves)
 {
@@ -280,7 +280,7 @@ TEST(Eviction, EvictCleanInnerNeverTouchesLeaves)
     EXPECT_EQ(t.evict_clean_inner(300), 0U) << "budget already satisfied for a tree this small";
 }
 
-// plan-tree #17 D3's whole reason for a *separate* pass: recency-ranking
+// The whole reason for a *separate* pass: recency-ranking
 // leaves and inner bases together would let some unrelated leaf's ranking
 // evict a just-touched key's own ancestor chain, forcing extra reads on the
 // very next access -- see evict_clean_inner_locked's doc comment

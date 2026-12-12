@@ -1,7 +1,20 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! Tests for restore mode (R104): local-disk scan + restart rebuild.
+//! Tests for restore mode: local-disk scan + restart rebuild.
+
+#[cfg(target_os = "linux")]
+#[path = "restore/cold_history.rs"]
+mod cold_history;
+#[cfg(target_os = "linux")]
+#[path = "restore/proposal_identity.rs"]
+mod proposal_identity;
+#[cfg(target_os = "linux")]
+#[path = "restore/recovery_cost.rs"]
+mod recovery_cost;
+#[cfg(target_os = "linux")]
+#[path = "restore/voters.rs"]
+mod voters;
 
 use crowdb_paxos_kv_server::recovery::restore::{group0_exists, scan_local_groups};
 
@@ -189,6 +202,43 @@ mod local_groups {
             .collect())
     }
 
+    #[tokio::test]
+    async fn server_exits_with_the_missing_voters_identity_and_journal_path() {
+        let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("restore-process");
+        let config = node(root.path());
+        entry(&config, 1, 3, true).await;
+        let path = root.path().join("service.toml");
+        let contents = format!(
+            "[node]\nroot = {:?}\nwal_backend = 'file'\nkv_backend = 'mem-block'\n",
+            root.path()
+        );
+        std::fs::write(&path, contents).unwrap();
+        let output = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::process::Command::new(env!("CARGO_BIN_EXE_crowdb-paxos-kv-server"))
+                .arg("--config")
+                .arg(&path)
+                .arg("--log")
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("server should refuse to start")
+        .unwrap();
+        let log = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.status.code(), Some(1), "{log}");
+        assert!(log.contains("store 1 group 3 replica 7"), "{log}");
+        assert!(
+            log.contains(&root.path().join("waldata/store1/group3").display().to_string()),
+            "{log}"
+        );
+        assert!(recorded(&config, 1, 3).await);
+    }
+
     /// An entry that names other members without its journal directory is a
     /// replica that lost what it promised and accepted: the node does not
     /// start and changes nothing. With the directory back it starts as the
@@ -344,6 +394,15 @@ mod local_groups {
     /// left is a leftover the next start deletes, not a missing journal.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_removal_that_cannot_delete_the_journal_has_removed_the_group_entry() {
+        removal_order(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_store_removal_forgets_its_entry_before_removing_its_wal() {
+        removal_order(true).await;
+    }
+
+    async fn removal_order(remove_store: bool) {
         let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("restore-removal-order");
         let config = PaxosKvConfig {
             wal_backend: "mem-block".into(),
@@ -374,14 +433,27 @@ mod local_groups {
         };
         device.controller().inject_io_error(true);
         let removed = http
-            .delete(format!("{origin}/stores/1/groups/1"))
+            .delete(if remove_store {
+                format!("{origin}/stores/1")
+            } else {
+                format!("{origin}/stores/1/groups/1")
+            })
             .send()
             .await
             .unwrap();
         let status = removed.status();
         let answer = removed.text().await.unwrap();
         assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR, "{answer}");
-        assert!(answer.contains("failed to delete WAL dir"), "{answer}");
+        let failed = if remove_store {
+            "failed to delete WAL store dir"
+        } else {
+            "failed to delete WAL dir"
+        };
+        assert!(answer.contains(failed), "{answer}");
+        if remove_store {
+            let node = NodeConfigStore::new(&config.config_root).load().await.unwrap();
+            assert!(node.store(1).is_none());
+        }
         assert!(
             !recorded(&config, 1, 1).await,
             "the entry outlived the failed removal"

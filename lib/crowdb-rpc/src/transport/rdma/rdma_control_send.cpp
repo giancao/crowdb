@@ -73,7 +73,9 @@ Buffer *RdmaTransport::admit_control_frame(const OutFrame &frame, const Connecti
     if (actual != total) {
         return nullptr;
     }
-    uint64_t id = 0, created = 0, response = 0;
+    uint64_t id       = 0;
+    uint64_t created  = 0;
+    uint64_t response = 0;
     extract_control_fields(control->payload_data(), control->len, id, created, response);
     if (id != frame.request_id) {
         return nullptr;
@@ -144,8 +146,9 @@ bool RdmaTransport::flush_control_fragment(Connection *connection, ConnectionPoo
         connection->close();
         return false;
     }
-    if (prefix != nullptr)
+    if (prefix != nullptr) {
         prefix->len = RDMA_CONTROL_CAPACITY;
+    }
     copy_control_fragment(data->data + data_offset, *state->frame, static_cast<uint32_t>(f.offset), length);
     queue.charge_preparation(RDMA_CONTROL_CAPACITY + length);
     data->len = data_offset + length;

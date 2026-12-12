@@ -8,6 +8,8 @@ import time
 import uuid
 from pathlib import Path
 
+from access_startup import iceberg_credentials, write_credentials
+from allocation import toml_text
 from fixture import LABEL, docker
 
 
@@ -106,20 +108,25 @@ def check_startup(image, artifacts):
             docker("rm", "-f", name)
 
     check("unknown-service", ["server", "unknown"], "Unknown server service")
-    check("iceberg-missing-environment", ["iceberg"], "Error: NotPresent",
+    check("iceberg-missing-credentials", ["iceberg"], "common.credentials_file is required",
+          environment=("CROWDB_MANAGEMENT_SEEDS=127.0.0.1:1",),
           entrypoint="/opt/crowdb/bin/crowdb-access-server")
     for case, writer in (("missing", None), ("short", "short"),
                          ("reader", "r" * 32), ("manager", "m" * 32), ("clearer", "c" * 32)):
-        environment = ("CROWDB_MANAGEMENT_SEEDS=127.0.0.1:1",
-                       "CROWDB_ICEBERG_READ_TOKEN=" + "r" * 32,
-                       "CROWDB_ICEBERG_MANAGE_TOKEN=" + "m" * 32,
-                       "CROWDB_ICEBERG_CLEAR_TOKEN=" + "c" * 32)
-        if writer is not None:
-            environment += ("CROWDB_ICEBERG_WRITE_TOKEN=" + writer,)
-        expected = ("CROWDB_ICEBERG_WRITE_TOKEN must be set" if writer is None else
-                    "invalid or oversized text field")
-        check("iceberg-writer-" + case, ["iceberg", "serve"], expected,
-              environment=environment, entrypoint="/opt/crowdb/bin/crowdb-access-server")
+        values = iceberg_credentials()
+        if writer is None:
+            del values["CROWDB_ICEBERG_WRITE_TOKEN"]
+        else:
+            values["CROWDB_ICEBERG_WRITE_TOKEN"] = writer
+        private = root / f"writer-{case}.credentials"
+        write_credentials(private, values)
+        config = root / f"writer-{case}.toml"
+        config.write_text(toml_text({"common": {"credentials_file": "/credentials", "management_seeds": ["127.0.0.1:1"]}}))
+        expected = ("missing credential CROWDB_ICEBERG_WRITE_TOKEN" if writer is None else "invalid or oversized text field")
+        check("iceberg-writer-" + case, ["iceberg", "--config", "/access.toml", "serve"], expected,
+              mounts=(f"type=bind,source={private.resolve()},target=/credentials,readonly",
+                      f"type=bind,source={config.resolve()},target=/access.toml,readonly"),
+              entrypoint="/opt/crowdb/bin/crowdb-access-server")
     check("chunk-kv-missing-config", ["server", "chunk-kv", "--config", "/opt/crowdb/etc/missing.toml",
           "--log-dir", "/opt/crowdb/data/log/chunk-kv", "--log"], "failed to load configuration")
     check("managed-root", ["server", "paxos-kv"], "requires a separate data root")

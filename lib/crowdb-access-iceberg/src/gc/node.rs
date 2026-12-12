@@ -62,7 +62,8 @@ impl GcNode {
                 return Err(ValidationError::Record);
             }
         }
-        if !self.cursor.checkpoint.is_empty() && self.cursor.checkpoint.len() != 189
+        if !self.cursor.checkpoint.is_empty()
+            && self.cursor.checkpoint.len() != crate::file::FileDigest::CHECKPOINT_BYTES
             || self.cursor.record_offset > 1_000_000
             || self.kind == ReachableKind::File && !self.complete
             || self.kind == ReachableKind::Metadata && !self.cursor.checkpoint.is_empty()

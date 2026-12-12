@@ -276,8 +276,10 @@ void Worker::run_loop()
         CRB_LOG_INFO("worker {} event loop exited", id_);
     }
     catch (const std::exception &e) {
+        CRB_LOG_ERROR("worker {} event loop stopped by an exception: {}", id_, e.what());
     }
     catch (...) {
+        CRB_LOG_ERROR("worker {} event loop stopped by an unknown exception", id_);
     }
 }
 
@@ -529,8 +531,9 @@ static bool on_readable_impl(Connection *conn, int fd, uint8_t *recv_buf, size_t
         }
         const bool direct =
             parser.state() == ParseState::ReadingData || parser.control_remaining() >= direct_control_min;
-        const auto target = direct ? parser.next_read_target()
-                                   : FrameParser::ReadTarget{recv_buf, static_cast<uint32_t>(recv_buf_size)};
+        const auto target = direct
+                              ? parser.next_read_target()
+                              : FrameParser::ReadTarget{.ptr = recv_buf, .len = static_cast<uint32_t>(recv_buf_size)};
         if (target.len == 0) {
             break;
         }
@@ -626,8 +629,9 @@ SocketTransport::SocketTransport(uint32_t io_engines, uint32_t io_workers, Buffe
             workers_.push_back(std::move(worker));
         }
 #ifdef CROWDB_RPC_HAVE_RDMA
-        if (rdma_transport_ != nullptr)
+        if (rdma_transport_ != nullptr) {
             rdma_transport_->register_events(engine_ptr);
+        }
 #endif
     }
 #ifdef CROWDB_RPC_HAVE_RDMA
@@ -635,8 +639,9 @@ SocketTransport::SocketTransport(uint32_t io_engines, uint32_t io_workers, Buffe
         rdma_transport_->socket_transport_ = this;
         rdma_transport_->set_connection_handler([this](const std::shared_ptr<Connection> &conn) {
             attach_rdma_connection(conn);
-            if (rdma_accept_handler_)
+            if (rdma_accept_handler_) {
                 rdma_accept_handler_(conn);
+            }
         });
         set_external_handler([this](uint64_t tag) { rdma_transport_->handle_external_event(tag); });
     }
@@ -660,8 +665,9 @@ void SocketTransport::start()
 {
     started_.store(true, std::memory_order_release);
 #ifdef CROWDB_RPC_HAVE_RDMA
-    if (rdma_transport_ != nullptr)
+    if (rdma_transport_ != nullptr) {
         rdma_transport_->start();
+    }
 #endif
     for (auto &w : workers_) {
         w->start();
@@ -684,8 +690,9 @@ void SocketTransport::stop()
         w->close_connections();
     }
 #ifdef CROWDB_RPC_HAVE_RDMA
-    if (rdma_transport_ != nullptr)
+    if (rdma_transport_ != nullptr) {
         rdma_transport_->shutdown();
+    }
 #endif
     started_.store(false, std::memory_order_release);
 }
@@ -758,9 +765,7 @@ bool SocketTransport::submit(Connection *conn, OutFrame *frame)
 {
 #ifdef CROWDB_RPC_HAVE_RDMA
     if (conn != nullptr && conn->path() == ConnectionPath::Rdma && rdma_transport_ != nullptr) {
-        if (!rdma_transport_->submit(conn, frame))
-            return false;
-        return true;
+        return rdma_transport_->submit(conn, frame);
     }
 #endif
     if (workers_.empty()) {
@@ -852,8 +857,9 @@ bool SocketTransport::submit(Connection *conn, OutFrame *frame)
 bool SocketTransport::submit_inline(Connection *conn, OutFrame *frame)
 {
 #ifdef CROWDB_RPC_HAVE_RDMA
-    if (conn != nullptr && conn->path() == ConnectionPath::Rdma && rdma_transport_ != nullptr)
+    if (conn->path() == ConnectionPath::Rdma && rdma_transport_ != nullptr) {
         return rdma_transport_->submit(conn, frame);
+    }
 #endif
     frame->create_nano = now_nano();
     // Both paths: enqueue only. The post-event flush drains the queue
@@ -968,17 +974,20 @@ size_t SocketTransport::connection_count() const
 void SocketTransport::attach_rdma_connection(const std::shared_ptr<Connection> &conn,
                                              Connection::OnFrameCallback on_frame, Connection::OnCloseCallback on_close)
 {
-    if (conn == nullptr || !conn->is_open())
+    if (conn == nullptr || !conn->is_open()) {
         return;
+    }
     conn->set_on_frame(std::move(on_frame));
     conn->set_on_close([this, on_close = std::move(on_close)](Connection *connection) {
-        if (on_close)
+        if (on_close) {
             on_close(connection);
+        }
         unregister_conn(connection);
     });
     register_conn(conn);
-    if (!conn->is_open())
+    if (!conn->is_open()) {
         unregister_conn(conn.get());
+    }
     if (!workers_.empty()) {
         Worker *worker  = get_worker();
         conn->io_worker = worker;
@@ -994,8 +1003,9 @@ void SocketTransport::set_rdma_accept_handler(RdmaAcceptHandler handler)
 RdmaEndpointCapability SocketTransport::local_rdma_capability() const
 {
 #ifdef CROWDB_RPC_HAVE_RDMA
-    if (rdma_transport_ != nullptr)
+    if (rdma_transport_ != nullptr) {
         return rdma_transport_->local_capability();
+    }
 #endif
     RdmaEndpointCapability capability;
     capability.protocol_version = RDMA_PROTOCOL_VERSION;
@@ -1006,13 +1016,15 @@ RdmaEndpointCapability SocketTransport::local_rdma_capability() const
 
 bool SocketTransport::send_rdma_handshake(const std::shared_ptr<Connection> &conn)
 {
-    if (!conn || pool_ == nullptr)
+    if (!conn || pool_ == nullptr) {
         return false;
+    }
     const auto capability = local_rdma_capability();
     const auto wire       = serialize_rdma_handshake(capability);
     Buffer    *control    = build_raw_control(pool_, wire.data(), static_cast<uint32_t>(wire.size()));
-    if (control == nullptr)
+    if (control == nullptr) {
         return false;
+    }
     OutFrame *frame = build_out_frame(0, RDMA_HANDSHAKE_MSG_TYPE, control, nullptr, FLAG_ONE_WAY);
     if (frame == nullptr) {
         control->release();
@@ -1029,10 +1041,12 @@ bool SocketTransport::send_rdma_handshake(const std::shared_ptr<Connection> &con
 bool SocketTransport::listen_rdma(const std::string &addr, int port)
 {
 #ifdef CROWDB_RPC_HAVE_RDMA
-    if (rdma_transport_ == nullptr || !rdma_transport_->listen(addr, port))
+    if (rdma_transport_ == nullptr || !rdma_transport_->listen(addr, port)) {
         return false;
-    for (auto &engine : engines_)
+    }
+    for (auto &engine : engines_) {
         rdma_transport_->register_events(engine.get());
+    }
     return true;
 #else
     (void)addr;

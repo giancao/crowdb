@@ -109,7 +109,7 @@ struct TreeSummary
     bool     exact                         = true;
 };
 
-// Result of a cadence-driven compact_sparse_blocks() pass (R129). Snapshot
+// Result of a cadence-driven compact_sparse_blocks() pass. Snapshot
 // folding drops eligible tombstones during every snapshot; this struct
 // reports the block-level relocation and deletion outcome of one compaction
 // pass.

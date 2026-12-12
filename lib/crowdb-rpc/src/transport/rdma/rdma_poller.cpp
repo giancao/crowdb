@@ -18,8 +18,9 @@ void RdmaTransport::start_pollers()
 {
     for (const auto &owner : completion_queues_) {
         auto &queue = *owner;
-        if (queue.cq == nullptr || queue.worker.joinable())
+        if (queue.cq == nullptr || queue.worker.joinable()) {
             continue;
+        }
         auto engine = std::make_unique<EpollEngine>();
         if (engine->init() != 0) {
             capability_available_.store(false, std::memory_order_release);
@@ -28,12 +29,14 @@ void RdmaTransport::start_pollers()
             return;
         }
         if (event_engine_ != nullptr) {
-            if (queue.channel != nullptr)
+            if (queue.channel != nullptr) {
                 event_engine_->remove_external_fd(queue.channel->fd);
+            }
             event_engine_->remove_external_fd(queue.continuation_fd);
         }
-        if (queue.channel != nullptr)
+        if (queue.channel != nullptr) {
             engine->add_external_fd(queue.channel->fd, 1);
+        }
         engine->add_external_fd(queue.continuation_fd, 2);
         queue.engine = std::move(engine);
         queue.managed.store(true, std::memory_order_release);
@@ -59,8 +62,9 @@ void RdmaTransport::run_poller(CompletionQueue *queue)
     std::array<EngineEvent, 8> events{};
     while (running_.load(std::memory_order_acquire)) {
         queue->wake_state.exchange(0, std::memory_order_acq_rel);
-        if (drain_queue(queue->index, config_.poll_batch) > 0)
+        if (drain_queue(queue->index, config_.poll_batch) > 0) {
             continue;
+        }
         const auto pending = queue->wake_state.fetch_or(CompletionQueue::IDLE, std::memory_order_acq_rel);
         if ((pending & CompletionQueue::PENDING) != 0) {
             queue->wake_state.fetch_and(~CompletionQueue::IDLE, std::memory_order_acq_rel);
@@ -79,8 +83,9 @@ void RdmaTransport::notify_queue(uint32_t index)
 {
     auto      &queue    = *completion_queues_[index];
     const auto previous = queue.wake_state.exchange(CompletionQueue::PENDING, std::memory_order_acq_rel);
-    if (queue.managed.load(std::memory_order_acquire) && (previous & CompletionQueue::IDLE) == 0)
+    if (queue.managed.load(std::memory_order_acquire) && (previous & CompletionQueue::IDLE) == 0) {
         return;
+    }
     const uint64_t value = 1;
     (void)::write(queue.continuation_fd, &value, sizeof(value));
 }
@@ -89,8 +94,9 @@ void RdmaTransport::install_connection_notifiers(const std::shared_ptr<Connectio
 {
     auto notify = [state = repost_state_, index] {
         Operation operation(state);
-        if (operation)
+        if (operation) {
             state->transport->notify_queue(index);
+        }
     };
     connection->set_frame_ready_notifier(notify);
     connection->on_transport_close_.set(std::move(notify));
@@ -109,8 +115,9 @@ uint32_t RdmaTransport::process_deferred(CompletionQueue &queue, uint32_t max_co
             (!pending.work->conn->is_open() ||
              (!queue.receive_budget_exhausted && pending.work->conn->has_frame_handler() &&
               (pools == nullptr || pools->deferred_blocked_epoch != queue.deferred_epoch)))) {
-            if (!pending.work->conn->is_open())
+            if (!pending.work->conn->is_open()) {
                 pending.completion.status = IBV_WC_WR_FLUSH_ERR;
+            }
             if (release_completed_receive(pending.work, pending.completion)) {
                 if (pools != nullptr) {
                     --pools->deferred_receives;
@@ -164,7 +171,7 @@ void RdmaTransport::check_control_deadlines(CompletionQueue &queue)
         if (receiver->expired(now)) {
             stats_.control_stream_timeouts.fetch_add(1, std::memory_order_relaxed);
             binding.connection->close();
-            receiver->reset();
+            (*receiver).reset();
         }
         else {
             wait_ms = std::min(wait_ms, receiver->wait_ms(now));

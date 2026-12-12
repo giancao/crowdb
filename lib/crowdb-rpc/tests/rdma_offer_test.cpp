@@ -67,8 +67,9 @@ void test_echo_round_trip(SocketTransport &transport, const std::shared_ptr<Conn
     }
     ASSERT_TRUE(accepted);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (!result->complete.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
+    while (!result->complete.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     EXPECT_TRUE(result->complete.load());
     EXPECT_TRUE(result->valid.load());
 }
@@ -193,8 +194,9 @@ TEST(RdmaOfferTest, MissingPreflightAndMalformedAdmissionFailClosed)
     ASSERT_TRUE(parse_rdma_offer(wire, &decoded));
     EXPECT_TRUE(validate_rdma_offer(decoded, server, nullptr, false));
     EXPECT_FALSE(validate_rdma_offer(decoded, server, nullptr, true));
-    for (size_t size = 0; size < RDMA_CM_OFFER_SIZE; ++size)
+    for (size_t size = 0; size < RDMA_CM_OFFER_SIZE; ++size) {
         EXPECT_FALSE(parse_rdma_offer(std::span(wire).first(size), &decoded));
+    }
     wire[8] = 1;
     EXPECT_FALSE(parse_rdma_offer(wire, &decoded));
     wire     = serialize_rdma_offer(client);
@@ -312,8 +314,9 @@ TEST(RdmaOfferTest, PreflightReturnsReadInterestBetweenPartialHeaderAndBody)
 TEST(RdmaHardwareTest, TcpOnlyPeerSkipsCmAndHonorsFallbackPolicy)
 {
     const char *address_env = std::getenv("CROWDB_RDMA_E2E_LISTEN_ADDR");
-    if (std::getenv("CROWDB_RDMA_E2E") == nullptr || address_env == nullptr)
+    if (std::getenv("CROWDB_RDMA_E2E") == nullptr || address_env == nullptr) {
         GTEST_SKIP() << "set CROWDB_RDMA_E2E and local HCA address";
+    }
     const std::string     address(address_env);
     const TestEnvironment disabled("CROWDB_RDMA_ENABLED", "0");
     RpcServer             server;
@@ -380,19 +383,22 @@ TEST(RdmaOfferTest, TruncatedAndStalledControlRepliesFailWithinOneDeadline)
         ASSERT_EQ(::getsockname(listener, reinterpret_cast<sockaddr *>(&address), &length), 0);
         std::atomic<bool> done{false};
         std::thread       peer([&] {
-            pollfd descriptor{listener, POLLIN, 0};
-            if (::poll(&descriptor, 1, 1000) <= 0)
+            pollfd descriptor{.fd = listener, .events = POLLIN, .revents = 0};
+            if (::poll(&descriptor, 1, 1000) <= 0) {
                 return;
+            }
             const int fd = ::accept(listener, nullptr, nullptr);
-            if (fd < 0)
+            if (fd < 0) {
                 return;
+            }
             if (truncated) {
                 const uint8_t partial[] = {0x01, 0x02};
                 (void)::send(fd, partial, sizeof(partial), 0);
                 (void)::shutdown(fd, SHUT_WR);
             }
-            while (!done.load(std::memory_order_acquire))
+            while (!done.load(std::memory_order_acquire)) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
             ::close(fd);
         });
         const auto        begin = std::chrono::steady_clock::now();

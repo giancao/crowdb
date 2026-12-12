@@ -59,14 +59,6 @@ impl GcWorker {
                     }
                     related && operation.id() != root.operation
                 }
-                StorageRecord::Retry(binding) => {
-                    if binding.context == task.context
-                        && (binding.status == 0 || now_ms < binding.retained_until_ms)
-                    {
-                        return Err(CatalogError::Busy.into());
-                    }
-                    binding.context == task.context
-                }
                 _ => return Err(ValidationError::Record.into()),
             };
             if remove {
@@ -191,9 +183,6 @@ impl GcWorker {
         let IcebergKey::Catalog { scope, suffix, .. } = key else {
             return Err(ValidationError::Key.into());
         };
-        if *scope == CatalogScope::MetadataProjection {
-            return Ok(true);
-        }
         if matches!(
             scope,
             CatalogScope::Authority
@@ -204,13 +193,12 @@ impl GcWorker {
                 | CatalogScope::GcNode
                 | CatalogScope::GcPending
                 | CatalogScope::FileWriteFence
-                | CatalogScope::GcAssemblyClaim
                 | CatalogScope::GcRetirement
         ) {
             return Ok(false);
         }
         let record = StorageRecord::decode(key, bytes)?;
-        if self.record_protected(task, &record, now_ms, grace_ms).await? {
+        if super::inactive::protects(task, &record, now_ms, grace_ms) {
             return Err(CatalogError::Busy.into());
         }
         if let Some(remove) = self.cleanup_namespace_record(&record, bytes).await? {
@@ -236,16 +224,6 @@ impl GcWorker {
                     session.phase,
                     MultipartPhase::Published | MultipartPhase::Aborted | MultipartPhase::Conflicted
                 ) || now_ms < session.expires_ms.saturating_add(grace_ms)
-                    || session.pending.is_some()
-                {
-                    return Err(CatalogError::Busy.into());
-                }
-                if session
-                    .completion
-                    .as_ref()
-                    .and_then(|completion| completion.progress.writer.as_ref())
-                    .is_some()
-                    && !self.assembly_reclaimed(session).await?
                 {
                     return Err(CatalogError::Busy.into());
                 }
@@ -288,7 +266,7 @@ impl GcWorker {
         record: &StorageRecord,
         bytes: &[u8],
     ) -> Result<Option<bool>, GcWorkError> {
-        use crate::namespace::{authority_key, retire_namespace_slot, NamespaceAction};
+        use crate::namespace::{authority_key, retire_namespace_slot};
         let (catalog, namespace, expected, remove) = match record {
             StorageRecord::RetiredNamespace { .. } => return Ok(Some(false)),
             StorageRecord::NamespaceAuthority(authority) => (
@@ -306,16 +284,6 @@ impl GcWorker {
                 self.repository
                     .store
                     .get(&authority_key(mapping.catalog, mapping.namespace).encode()?)
-                    .await
-                    .map_err(CatalogError::from)?,
-                true,
-            ),
-            StorageRecord::NamespaceOperation(operation) if operation.action == NamespaceAction::Create => (
-                operation.context.catalog,
-                operation.namespace,
-                self.repository
-                    .store
-                    .get(&authority_key(operation.context.catalog, operation.namespace).encode()?)
                     .await
                     .map_err(CatalogError::from)?,
                 true,

@@ -30,7 +30,7 @@ pub struct FrameScanConfig {
     pub logical_start: u64,
     pub max_append_bytes: u64,
     /// Bitmap unit of the chunk. In ordinary mode each object starts on a unit
-    /// boundary and zero padding fills the tail of its last unit; zero disables it.
+    /// boundary. Zero disables alignment.
     pub align: u32,
 }
 
@@ -38,7 +38,6 @@ pub struct FrameScanConfig {
 pub enum FrameScanStop {
     Running,
     Failed,
-    Unwritten,
     /// What follows the prefix is not a frame of this chunk: its checksum or
     /// its chunk id does not match, or it is no frame at all. A block keeps
     /// what its previous owner wrote until the new one writes over it, so
@@ -105,11 +104,13 @@ struct PendingGroup {
 /// A caller must finish the observation before treating its summary as healthy.
 pub struct FramePrefixScanner {
     config: FrameScanConfig,
+    external_alignment: u64,
     input_end: u64,
     physical_end: u64,
     logical_end: u64,
     complete_extents: u64,
     frames_parsed: u64,
+    buffer_start: u64,
     buffer: Vec<u8>,
     group: Option<PendingGroup>,
     hash: Sha256,
@@ -131,12 +132,22 @@ impl FramePrefixScanner {
         {
             return Err(FrameScanError::InvalidBounds);
         }
+        let external_alignment = match super::chunk_frame_type(config.chunk_id) {
+            Ok(super::FrameType::BtreePage | super::FrameType::PageIndex)
+                if config.mode == FrameScanMode::Ordinary =>
+            {
+                u64::from(config.align)
+            }
+            _ => 0,
+        };
         Ok(Self {
+            external_alignment,
             input_end: config.physical_start,
             physical_end: config.physical_start,
             logical_end: config.logical_start,
             complete_extents: 0,
             frames_parsed: 0,
+            buffer_start: config.physical_start,
             buffer: Vec::with_capacity(MAX_FRAME_BYTES),
             group: None,
             hash: Sha256::new(),

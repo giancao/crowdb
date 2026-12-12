@@ -73,7 +73,7 @@ pub struct TestDeletion {
 }
 
 impl TestDeletion {
-    pub async fn new(native: bool) -> Self {
+    pub async fn new() -> Self {
         let store = Arc::new(TestStore::default());
         let context = CatalogContext {
             catalog: CatalogId::random(),
@@ -82,7 +82,7 @@ impl TestDeletion {
         let table = TableLocation {
             catalog: context.catalog,
             table: TableId::random(),
-            storage_namespace: native.then(NamespaceId::random),
+            storage_namespace: NamespaceId::random(),
         };
         let root = ChunkRoot {
             chunk: ChunkId { high: 1, low: 7 },
@@ -104,11 +104,7 @@ impl TestDeletion {
             content: FileContent::Chunks { root: Some(root) },
             hint: None,
         };
-        let authority = if native {
-            CatalogAuthority::new_native(context.catalog, "current".into()).unwrap()
-        } else {
-            CatalogAuthority::new(context.catalog, "current".into()).unwrap()
-        };
+        let authority = CatalogAuthority::new_native(context.catalog, "current".into()).unwrap();
         for (key, record) in [
             (
                 IcebergKey::System {

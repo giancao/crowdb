@@ -5,7 +5,7 @@ mod fixture;
 
 use crowdb_access_iceberg::catalog::{CatalogError, CatalogStore, RootState};
 use crowdb_access_iceberg::file::{
-    file_key, FileGrant, FileListRequest, FileListTokens, FileOperation, FileOperations, FileRepository,
+    FileGrant, FileListRequest, FileListTokens, FileOperation, FileOperations, FileRepository,
 };
 use crowdb_access_iceberg::key::{CatalogId, OperationId, TableId};
 use crowdb_access_iceberg::operation::mutation_identity;
@@ -14,7 +14,7 @@ use fixture::TestFile;
 
 fn grant(fixture: &TestFile) -> FileGrant {
     FileGrant {
-        storage_namespace: None,
+        storage_namespace: fixture.table.storage_namespace,
         context: fixture.context,
         table: fixture.table.table,
         principal: [7; 32],
@@ -48,9 +48,10 @@ async fn selected_published_files_are_visible_but_candidates_and_deleted_files_a
     let losing = fixture.record("metadata/selected.json", b"{\"different\":true}");
     assert!(repository.publish(fixture.context, &losing).await.is_err());
     let candidate = fixture.record("metadata/draft.json", b"{}");
-    let key = file_key(fixture.context.catalog, candidate.file)
-        .encode()
-        .unwrap();
+    let mut key = b"ICE\0\x01\x01".to_vec();
+    key.extend_from_slice(fixture.context.catalog.as_bytes());
+    key.push(5);
+    key.extend_from_slice(candidate.file.as_bytes());
     let bytes = StorageRecord::File(Box::new(candidate)).encode().unwrap();
     fixture
         .store
@@ -81,7 +82,7 @@ async fn two_table_principals_cannot_discover_each_others_published_names() {
     let selected = fixture.record("data/own.json", b"{}");
     repository.publish(fixture.context, &selected).await.unwrap();
     let other_table = crowdb_access_iceberg::file::TableLocation {
-        storage_namespace: None,
+        storage_namespace: crowdb_access_iceberg::key::NamespaceId::random(),
         catalog: fixture.context.catalog,
         table: TableId::random(),
     };
@@ -96,6 +97,7 @@ async fn two_table_principals_cannot_discover_each_others_published_names() {
     other_request.prefix = other_table.object_prefix();
     let mut other_grant = own_grant.clone();
     other_grant.table = other_table.table;
+    other_grant.storage_namespace = other_table.storage_namespace;
     other_grant.principal = [9; 32];
     for (grant, request, expected) in [
         (&own_grant, &own_request, selected),

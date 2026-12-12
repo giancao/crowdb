@@ -30,6 +30,7 @@ fn only_shared_and_tree_types_select_a_bitmap_unit() {
         assert_eq!(kind.bitmap_unit_bytes(), 0);
     }
     assert!(is_supported_unit(4096));
+    assert!(is_supported_unit(32768));
     for unit in [0, 1024, 8192, 16384] {
         assert!(!is_supported_unit(unit));
     }
@@ -87,8 +88,8 @@ fn set_range_marks_exact_units_and_rejects_unaligned_or_out_of_range_input() {
 }
 
 fn bitmap_chunk(unit_bytes: u32) -> Chunk {
-    let strip = |sequence: u32| ChunkStrip {
-        chunk_offset: sequence * 1024,
+    let strip = |sequence: u16| ChunkStrip {
+        chunk_offset: u32::from(sequence) * 1024,
         strip_sequence: sequence,
         capacity: 1024,
         usage_bitmap: if unit_bytes == 0 {

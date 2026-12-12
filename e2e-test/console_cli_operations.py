@@ -59,8 +59,6 @@ def disks(cluster):
     secret = cluster.root / "ssh-password"
     secret.write_text("crowdb\n")
     secret.chmod(0o600)
-    # Host keys of this run only: addresses are used again by later runs.
-    cluster.extra_environment = {"CROWDB_PAXOS_KV_KNOWN_HOSTS": str(cluster.root / "known_hosts")}
     ssh = ("--password-file", str(secret))
     target = ("--node", node, "--group", group)
     before = listed()
@@ -294,6 +292,91 @@ def data(cluster):
                                              "--key", prefix + suffix, endpoint=cluster.endpoint(1))
 
 
+
+def chunks(cluster):
+    """The four read-only chunk queries agree with the Web console and report an owner that cannot answer."""
+    cluster.invoke("s3", "bucket", "put", "cli-chunks")
+    cluster.invoke("s3", "object", "put", "cli-chunks", "witness", "--text", "chunk-query-" + cluster.run_id)
+
+    listed, after = [], None
+    while True:
+        page = json.loads(cluster.invoke("chunk", "list", "--json", "--limit", "256",
+                                         *(("--after", after) if after else ())))
+        assert not page["failures"] and page["owners"] == 3, page
+        listed += page["chunks"]
+        after = page["next"]
+        if not after:
+            break
+    # Wal, BtreePage, PageIndex and Stream chunks belong to the services; 5 and 6 hold S3 objects.
+    s3 = [chunk["id_hex"] for chunk in listed if chunk["chunk_type"] in (5, 6)]
+    assert s3, [(chunk["id_hex"], chunk["chunk_type"]) for chunk in listed]
+    target = s3[0]
+    shown = cluster.invoke("chunk", "list", "--limit", "256")
+    assert "owners 3, next" in shown and target in shown or len(listed) > 256, shown
+
+    detail = json.loads(cluster.invoke("chunk", "get", target, "--json"))
+    web = request(cluster.endpoint(1), f"/api/chunks/{target}")
+    assert detail["chunk"]["id_hex"] == target and detail["chunk"]["strips"] == web["chunk"]["strips"], (detail, web)
+    shown = cluster.invoke("chunk", "get", target, endpoint=cluster.endpoint(2))
+    assert shown.startswith("chunk " + target) and "\nstrip " in shown and " disk " in shown, shown
+
+    owners = {}
+    for layer in ("service", "storage"):
+        owners[layer] = json.loads(cluster.invoke("chunk", "hash-slots", "--layer", layer, "--view", "bitmap",
+                                                  "--json"))["owners"]
+        assert len(owners[layer]) == 1024, (layer, len(owners[layer]))
+        assert ": 1024 hash slots" in cluster.invoke("chunk", "hash-slots", "--layer", layer, "--view", "bitmap")
+    instance = owners["service"][0]
+    window = json.loads(cluster.invoke("chunk", "hash-slots", "--layer", "service", "--instance-id", instance,
+                                       "--limit", "100", "--json"))
+    assert window["assigned"] and window["owned_count"] == owners["service"].count(instance), window
+    assert window["hash_slots"][0] == 0, window
+
+    # The chunk record lives in the storage group that owns its hash slot and decodes its CCHK v3 metadata.
+    matched, owner_group = None, None
+    for owner in sorted(set(owners["storage"])):
+        store, group = owner.split("/")
+        start = None
+        while matched is None:
+            page = json.loads(cluster.invoke("chunk", "list", "--store", store, "--group", group, "--json",
+                                             "--limit", "256", *(("--start-after", start) if start else ())))
+            matched = next((item for item in page["items"] if item["chunk_id"] == target), None)
+            if matched is not None:
+                owner_group = (store, group)
+                break
+            start = page["next_start_after"]
+            if not start:
+                break
+    assert matched is not None, ("no storage group lists the chunk record", target, sorted(set(owners["storage"])))
+    assert matched["chunk_type"] in (5, 6), matched
+    assert matched["state"] is not None and matched["capacity"] and matched["strip_count"] >= 1, matched
+    group_text = cluster.invoke("chunk", "list", "--store", owner_group[0], "--group", owner_group[1], "--limit", "256")
+    assert target in group_text and "(undecodable record" not in group_text, group_text
+
+    # A frozen ChunkDB keeps its registration but cannot answer within the owner deadline.
+    victim = cluster.servers[0]
+    node = json.loads(cluster.command("exec", victim, "cat", "/opt/crowdb/data/node-binding.json"))["node_id"]
+    service = next(item["id"] for item in request(cluster.endpoint(0), "/api/servers")
+                   if item["node_id"] == node and item["service_type"] == "chunkdb")
+    status = json.loads(cluster.command("exec", victim, "cat", "/opt/crowdb/run/status/monitor.json"))
+    pid = str(status["services"][service]["pid"])
+    cluster.command("exec", victim, "sh", "-c", 'kill -STOP "$1"', "freeze", pid)
+    try:
+        partial = json.loads(cluster.invoke("chunk", "list", "--json", "--limit", "1", expected_exit=2))
+    finally:
+        cluster.command("exec", victim, "sh", "-c", 'kill -CONT "$1"', "thaw", pid)
+    assert partial["next"] is None and len(partial["failures"]) == 1, partial
+    assert partial["failures"][0]["owner"] and partial["failures"][0]["error"], partial
+    assert "the list is partial" in cluster.last_stderr, cluster.last_stderr
+
+    def answered():
+        try:
+            return not json.loads(cluster.invoke("chunk", "list", "--json", "--limit", "1"))["failures"]
+        except AssertionError:
+            return False
+    wait(answered, bool, "the thawed ChunkDB answers the list again", seconds=60)
+
+
 def unreachable_member(cluster):
     """Freeze one voter, remove it by CLI, and observe cleanup when its node returns."""
     store, group = "9", "90"
@@ -370,7 +453,7 @@ def group_deletion(cluster):
                            for g in store.get(field, [])), (origin, store)
 
 
-def recorded_install(cluster):
+def recorded_install(cluster, *, web_controls=False):
     """Resume ordinary Add/Remove through CLI from a durable Installing record with no operation."""
     group = ("--store", "9", "--group", "91")
     system = ("--store", "0", "--group", "0")
@@ -387,31 +470,109 @@ def recorded_install(cluster):
     remove = ("paxos-kv", "replica", "remove", *group, "--replica-id", str(joined["replica_id"]))
     target = cluster.origins[3]
 
-    def check_resume(before, members, wrong, matching):
+    def web_control(verb, conflict=None):
+        url = f"http://{cluster.addresses[0]}:6135/api/stores/9/groups/91/change/{verb}"
+        try:
+            with HTTP.open(urllib.request.Request(url, method="POST"), timeout=10) as reply:
+                assert conflict is None and reply.status == 204 and not reply.read()
+        except urllib.error.HTTPError as error:
+            detail = json.load(error)["error"]
+            assert conflict and error.code == 409 and conflict in detail, (error.code, detail)
+
+    def write_membership(record):
+        cluster.invoke("paxos-kv", "data", "put", *system, "--key", membership_key,
+                       "--value", json.dumps(record, separators=(",", ":")))
+
+    def check_resume(before, members, wrong, matching, *, refuse=False):
         # Recreate the coordinator's durable cut in this private fixture.
         # The Add has physically installed everywhere; Remove has not installed yet.
         cluster.invoke("paxos-kv", "data", "delete", *system, "--key", operation_key)
         installing = dict(before, epoch=before["epoch"] + 1, members=members,
                           installation={"state": "installing", "previous_members": before["members"]})
-        cluster.invoke("paxos-kv", "data", "put", *system, "--key", membership_key,
-                       "--value", json.dumps(installing, separators=(",", ":")))
+        write_membership(installing)
         cluster.invoke(*wrong, expected_exit=2)
         assert group_zero(cluster, membership_key) == [installing]
         assert not group_zero(cluster, operation_key)
-        cluster.invoke(*matching)
+        if refuse:
+            # The members already installed this epoch. A different explicit boundary
+            # gets a real 409 from the node and stops the original operation.
+            write_membership(dict(installing, boundary_slot=(installing.get("boundary_slot") or 0) + 1))
+            cluster.invoke(*matching, expected_exit=2)
+            [stopped] = group_zero(cluster, operation_key)
+            assert stopped["state"] == "stopped" and "409" in stopped["error"], stopped
+            if web_controls:
+                web_control("cancel", "recorded and can only be completed")
+            else:
+                cluster.invoke("paxos-kv", "replica", "cancel", *group, expected_exit=2)
+            assert group_zero(cluster, operation_key) == [stopped]
+            write_membership(installing)
+            if web_controls:
+                web_control("retry")
+                wait(lambda: group_zero(cluster, operation_key),
+                     lambda rows: rows and rows[0]["state"] == "succeeded", "retried Web operation")
+            else:
+                cluster.invoke("paxos-kv", "replica", "retry", *group)
+        else:
+            cluster.invoke(*matching)
         [ready] = group_zero(cluster, membership_key)
         assert ready["members"] == members and ready["epoch"] == installing["epoch"], ready
         assert ready["installation"]["state"] == "ready", ready
         [operation] = group_zero(cluster, operation_key)
         assert operation["state"] == "succeeded", operation
+        if refuse:
+            assert (operation["id"], operation["replica_id"]) == (stopped["id"], joined["replica_id"]), operation
         cluster.invoke(*matching, expected_exit=2)
         assert group_zero(cluster, membership_key) == [ready]
         return ready
 
     cluster.invoke("paxos-kv", "data", "delete", *system, "--key", f"/kv/replica/9/91/{joined['replica_id']}")
-    grown = check_resume(pair, trio["members"], ("paxos-kv", "replica", "add", *group, "--node", "3"), add)
+    grown = check_resume(pair, trio["members"], ("paxos-kv", "replica", "add", *group, "--node", "3"), add, refuse=True)
     request(target, "/stores/9/groups/91/step-down", {"reason": "resume removal at the Installing cut"})
-    check_resume(grown, pair["members"], ("paxos-kv", "replica", "remove", *group, "--replica-id", "910"), remove)
+    shrunk = check_resume(grown, pair["members"], ("paxos-kv", "replica", "remove", *group, "--replica-id", "910"), remove)
+    # Hold the target before the change can enter Installing. Release it only
+    # after Group 0 has accepted the cancellation, so rollback can reach it.
+    processes = []
+    def start_command(*arguments):
+        process = subprocess.Popen(cluster.arguments(*arguments), env=cluster.environment(),
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        processes.append(process)
+        return process
+
+    target_index = cluster.node_ids.index(4)
+    cluster.control({"action": "pause", "node": target_index})
+    try:
+        try:
+            addition = start_command(*add)
+            [pending] = wait(lambda: group_zero(cluster, operation_key),
+                             lambda rows: rows and rows[0]["state"] in ("submitted", "running"),
+                             "the CLI addition is in progress before Installing")
+            assert group_zero(cluster, membership_key) == [shrunk]
+            if web_controls:
+                web_control("retry", "the operation is not stopped")
+                web_control("cancel")
+            else:
+                cancellation = start_command("paxos-kv", "replica", "cancel", *group)
+            wait(lambda: group_zero(cluster, operation_key),
+                 lambda rows: rows and rows[0]["id"] == pending["id"]
+                 and (rows[0]["state"] == "cancelled"
+                      or rows[0].get("waiting", "").startswith("cancelling")),
+                 "Group 0 executor observes cancellation before Installing")
+        finally:
+            cluster.control({"action": "unpause", "node": target_index})
+        completed = [(addition, 2)] if web_controls else [(cancellation, 0), (addition, 2)]
+        for command, code in completed:
+            out, err = command.communicate(timeout=45)
+            assert command.returncode == code, (out, err)
+        [cancelled] = group_zero(cluster, operation_key)
+        assert (cancelled["id"], cancelled["state"]) == (pending["id"], "cancelled"), cancelled
+        assert group_zero(cluster, membership_key) == [shrunk]
+        if web_controls:
+            web_control("retry", "no operation is in progress")
+            web_control("cancel", "no operation is in progress")
+    finally:
+        for process in processes:
+            process.kill()
+            process.wait()
     local = [g for s in request(target, "/topology")["stores"] if s["store_id"] == 9
              for g in s.get("groups", []) if g["group_id"] == 91]
     assert not local, local
@@ -470,7 +631,8 @@ def system_member_fault(cluster, *, leader):
     victim = next(i for i, g in enumerate(system) if g["leader_id"] and (g["local_replica_id"] == g["leader_id"]) == leader)
     replica = local(victim, 9, 94)["local_replica_id"]
     live = [i for i in range(3) if i != victim]
-    web = [f"http://{cluster.addresses[i]}:6135" for i in live]
+    web_by_node = [f"http://{address}:6135" for address in cluster.addresses]
+    web = [web_by_node[i] for i in live]
     identity = request(web[0], "/api/cluster/target")["cluster_id"]
     witness_path = "/api/stores/9/groups/94/kv/get?key=witness"
     witness = request(web[0], witness_path)
@@ -497,8 +659,13 @@ def system_member_fault(cluster, *, leader):
             cluster.control({"action": "unpause", "node": victim})
         else:
             cluster.command("start", cluster.servers[victim])
-        wait(lambda: request(cluster.origins[victim], "/topology"), lambda row: bool(row["stores"]),
-             "restored former voter", seconds=60)
+        def restored_member_ready():
+            if not request(cluster.origins[victim], "/topology")["stores"]:
+                return False
+            membership = "/api/stores/0/groups/0/kv/get?key=%2Fkv%2Fmembers%2F9%2F94"
+            return request(web_by_node[victim], membership)["found"]
+
+        wait(restored_member_ready, bool, "restored voter serves a linearizable Group 0 read", seconds=60)
     [ready] = group_zero(cluster, "/kv/members/9/94")
     assert ready["installation"]["state"] == "ready" and len(ready["members"]) == 2, ready
     assert all(m["replica_id"] != replica for m in ready["members"]), ready

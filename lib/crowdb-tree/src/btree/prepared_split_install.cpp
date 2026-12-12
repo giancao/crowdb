@@ -167,10 +167,8 @@ Status PreparedSplitOverlay::try_install(uint64_t frontier, InstalledSplitOverla
         self.phase.store(State::Failed, std::memory_order_release);
         return status;
     }
-    self.session->tables[0]            = self.tail->table();
-    self.session->table_count          = 1;
-    self.session->intervals[0]         = {.floor = self.replayed, .frontier = frontier};
-    self.session->interval_count       = 1;
+    self.session->table                = self.tail->table();
+    self.session->interval             = {.floor = self.replayed, .frontier = frontier};
     self.session->frontier             = frontier;
     self.session->active               = true;
     self.previous_session              = std::move(self.source->state_->split_sources);

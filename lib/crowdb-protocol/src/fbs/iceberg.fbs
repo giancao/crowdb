@@ -62,19 +62,6 @@ table FBManagementOperation {
     capability_bits:ushort;
 }
 
-table FBRetryRecord {
-    operation:[ubyte] (required);
-    issued_ms:ulong;
-    principal:string (required);
-    route:string (required);
-    digest:[ubyte] (required);
-    catalog:[ubyte] (required);
-    activation_epoch:ulong;
-    retained_until_ms:ulong;
-    status:ushort;
-    body:[ubyte] (required);
-}
-
 table FBNamespaceProperty {
     key:string (required);
     value:string (required);
@@ -133,37 +120,6 @@ table FBPayloadPage {
     bytes:[ubyte] (required);
 }
 
-table FBRetryResult {
-    binding:FBRetryRecord (required);
-    body:FBPayloadReference (required);
-}
-
-table FBNamespaceMutation {
-    key:[ubyte] (required);
-    before:FBPayloadReference;
-    after:FBPayloadReference (required);
-}
-
-table FBNamespaceOperation {
-    catalog:[ubyte] (required);
-    activation_epoch:ulong;
-    operation:[ubyte] (required);
-    issued_ms:ulong;
-    principal:string (required);
-    action:ubyte;
-    identifier:[ubyte] (required);
-    namespace_id:[ubyte] (required);
-    parent:[ubyte];
-    phase:ubyte;
-    revision:ulong;
-    input:FBPayloadReference (required);
-    mutation:FBNamespaceMutation;
-    scan_after:[ubyte] (required);
-    scan_generation:ulong;
-    outcome_status:ushort;
-    outcome_body:FBPayloadReference;
-}
-
 table FBFileChunkRoot {
     chunk_high:ulong;
     chunk_low:ulong;
@@ -193,10 +149,7 @@ table FBFileRecord {
     etag:string;
 }
 
-table FBFileMapping {
-    location:string (required);
-    file_id:[ubyte] (required);
-}
+
 
 table FBDeletedFile {
     file:FBFileRecord (required);
@@ -216,12 +169,6 @@ table FBFileTree {
     root:FBFileChunkRoot;
 }
 
-table FBPartFingerprint {
-    owner:FBFileIdentity (required);
-    length:ulong;
-    digest:[ubyte] (required);
-}
-
 table FBMultipartLimits {
     max_parts:ushort;
     max_part_bytes:ulong;
@@ -234,11 +181,11 @@ table FBMultipartCompletion {
     selection:FBPayloadReference (required);
     selected_parts:ushort;
     next_part:ushort;
-    part_offset:ulong;
+    retired_part_offset:ulong;
     completed_bytes:ulong;
-    writer:FBFileChunkRoot;
-    active:FBPartFingerprint;
-    part_digest:[ubyte];
+    retired_writer:FBReserved;
+    retired_active:FBReserved;
+    retired_part_digest:[ubyte];
     candidate:FBFileTree;
     publication:FBPayloadReference;
 }
@@ -259,14 +206,11 @@ table FBMultipartSession {
     completion:FBMultipartCompletion;
     published:[ubyte];
     pending:FBMultipartPartMutation;
-    credit:FBMultipartCredit;
+    retired_credit:FBReserved;
 }
 
-table FBMultipartCredit {
-    policy:[ubyte] (required);
-    sequence:ulong;
-    released:bool;
-}
+// Keeps the retired session field and union discriminator 14 readable for rejection.
+table FBReserved {}
 
 table FBMultipartPartMutation {
     before:FBMultipartPart;
@@ -283,26 +227,6 @@ table FBMultipartPart {
     locations:[ubyte];
     etag:string;
     stream_length:ulong;
-}
-
-table FBMultipartCreditMutation {
-    action:ubyte;
-    upload:[ubyte] (required);
-    reservation_bytes:ulong;
-    before:FBPayloadReference;
-    after:FBPayloadReference (required);
-}
-
-table FBMultipartAdmission {
-    catalog:[ubyte] (required);
-    activation_epoch:ulong;
-    policy:[ubyte] (required);
-    revision:ulong;
-    max_sessions:uint;
-    max_reserved_bytes:ulong;
-    sessions:uint;
-    reserved_bytes:ulong;
-    pending:FBMultipartCreditMutation;
 }
 
 table FBTableHead {
@@ -332,74 +256,6 @@ table FBTableMapping {
     operation:[ubyte] (required);
     state:ubyte = 255;
     storage_namespace:[ubyte];
-}
-
-table FBTableCommitOperation {
-    catalog:[ubyte] (required);
-    activation_epoch:ulong;
-    operation:[ubyte] (required);
-    issued_ms:ulong;
-    principal:string (required);
-    revision:ulong;
-    timestamp_ms:long;
-    phase:ubyte = 255;
-    input:FBPayloadReference (required);
-    before:FBTableHead (required);
-    candidate:FBTableHead;
-    outcome_status:ushort;
-    outcome_body:FBPayloadReference;
-}
-
-table FBTableStageBinding {
-    operation:[ubyte] (required);
-    issued_ms:ulong;
-    input:FBPayloadReference (required);
-}
-
-table FBTableCreateStage {
-    created_ms:long;
-    expires_ms:long;
-    response:FBPayloadReference (required);
-    binding:FBTableStageBinding;
-}
-
-table FBTableCreateOperation {
-    catalog:[ubyte] (required);
-    activation_epoch:ulong;
-    operation:[ubyte] (required);
-    issued_ms:ulong;
-    principal:string (required);
-    namespace_name:[ubyte] (required);
-    revision:ulong;
-    timestamp_ms:long;
-    phase:ubyte = 255;
-    input:FBPayloadReference (required);
-    document:FBPayloadReference (required);
-    response:FBPayloadReference (required);
-    candidate:FBTableHead (required);
-    admission:FBNamespaceMutation;
-    outcome_status:ushort;
-    outcome_body:FBPayloadReference;
-    stage:FBTableCreateStage;
-}
-
-table FBTableLifecycleOperation {
-    catalog:[ubyte] (required);
-    activation_epoch:ulong;
-    operation:[ubyte] (required);
-    issued_ms:ulong;
-    principal:string (required);
-    revision:ulong;
-    phase:ubyte = 255;
-    input:FBPayloadReference (required);
-    source:FBTableMapping (required);
-    before:FBTableHead (required);
-    candidate:FBTableHead (required);
-    destination_namespace:[ubyte];
-    purge_requested:bool;
-    admission:FBNamespaceMutation;
-    outcome_status:ushort;
-    outcome_body:FBPayloadReference;
 }
 
 table FBTablePurgeTask {
@@ -454,8 +310,8 @@ table FBGcCandidate {
     phase:ubyte = 255;
     file:FBFileRecord (required);
     part:FBMultipartPart;
-    assembly:FBMultipartSession;
-    next_root:ushort;
+    retired_assembly:FBReserved;
+    retired_next_root:ushort;
     frames:[FBGcFrame] (required);
     pending:FBFileChunkRoot;
     next_location:ushort;
@@ -504,7 +360,7 @@ table FBRetiredTable {
     storage_namespace:[ubyte];
 }
 
-union FBRecordValue { FBActiveCatalog, FBCatalogAuthority, FBManagementOperation, FBRetryRecord, FBNamespaceAuthority, FBNamespaceMapping, FBPayloadPage, FBRetryResult, FBNamespaceOperation, FBFileRecord, FBFileMapping, FBMultipartSession, FBMultipartPart, FBMultipartAdmission, FBTableHead, FBTableMapping, FBTableCommitOperation, FBTableCreateOperation, FBTableLifecycleOperation, FBTablePurgeTask, FBGcTask, FBGcCandidate, FBGcPage, FBGcNode, FBFileWriteIntent, FBDeletedFile, FBRetiredTable, FBRetiredNamespace }
+union FBRecordValue { FBActiveCatalog, FBCatalogAuthority, FBManagementOperation, FBNamespaceAuthority = 5, FBNamespaceMapping, FBPayloadPage, FBFileRecord = 10, FBMultipartSession = 12, FBMultipartPart, FBReserved, FBTableHead, FBTableMapping, FBTablePurgeTask = 20, FBGcTask, FBGcCandidate, FBGcPage, FBGcNode, FBFileWriteIntent, FBDeletedFile, FBRetiredTable, FBRetiredNamespace }
 
 table FBIcebergRecord {
     schema_version:ushort;

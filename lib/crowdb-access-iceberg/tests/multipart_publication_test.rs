@@ -1,22 +1,22 @@
-#[path = "common/file_blocks.rs"]
-mod blocks;
 #[path = "common/store.rs"]
 mod common;
 #[path = "common/file.rs"]
 mod file;
+#[allow(dead_code)]
 #[path = "common/multipart.rs"]
 mod fixtures;
 #[path = "common/multipart_recovery_store.rs"]
 mod scan;
+#[path = "common/multipart_stream.rs"]
+mod stream;
 
 use std::fmt::Write as _;
-use std::sync::{atomic::Ordering, Arc};
+use std::sync::atomic::Ordering;
 
 use crowdb_access_iceberg::catalog::{CatalogError, CatalogStore};
 use crowdb_access_iceberg::file::{
-    FileContent, FileIdentity, FileRecord, FileRepository, FileTree, FileTreeWriter, MultipartPart,
-    MultipartPhase, MultipartRecovery, MultipartRepository, MultipartSelection, MultipartSession,
-    MultipartStreamPart, SelectedPart,
+    FileContent, FileIdentity, FileRecord, FileRepository, MultipartPart, MultipartPhase, MultipartRecovery,
+    MultipartRepository, MultipartSelection, MultipartSession,
 };
 use crowdb_access_iceberg::key::FileId;
 use crowdb_access_iceberg::operation::mutation_identity;
@@ -25,60 +25,47 @@ use crowdb_protocol::chunkdb::rpc::Location;
 use crowdb_protocol::common::ChunkId;
 use md5::{Digest, Md5};
 
-async fn setup() -> (
-    file::TestFile,
-    Arc<blocks::TestBlocks>,
-    MultipartSession,
-    FileTree,
-    FileRecord,
-) {
+async fn setup() -> (file::TestFile, MultipartSession, MultipartSelection, FileRecord) {
     let fixture = file::TestFile::new(common::TestStore::default()).await;
-    let blocks = Arc::new(blocks::TestBlocks::default());
     let mut session = fixtures::session();
-    let sealed = fixture.record("metadata.json", b"{}");
     session.context = fixture.context;
-    session.owner = FileIdentity {
-        table: fixture.table,
-        file: sealed.file,
-    };
-    session.location = sealed.location.clone();
+    session.owner.table = fixture.table;
+    session.location = fixture.table.file("metadata.json").unwrap();
     let repository = MultipartRepository::new(fixture.store.clone());
     repository.begin(&session, 100).await.unwrap();
-    let owner = FileIdentity {
-        file: FileId::random(),
-        ..session.owner
-    };
-    let mut writer = FileTreeWriter::new(blocks.clone(), owner, 8).unwrap();
-    writer.push(b"{}").await.unwrap();
     let part = MultipartPart {
         upload: session.upload,
         number: 1,
         revision: 1,
         modified_ms: 101,
-        owner,
-        tree: Some(writer.finish().await.unwrap()),
-        stream: None,
+        owner: FileIdentity {
+            file: FileId::random(),
+            ..session.owner
+        },
+        stream: stream::descriptor(b"{}", 1),
     };
-    repository.reserve_part(&session, &part, 101).await.unwrap();
-    session = load(&repository, &session).await;
-    repository.settle_part(&session).await.unwrap();
-    session = load(&repository, &session).await;
-    let selection = MultipartSelection::new(vec![SelectedPart {
-        number: 1,
-        revision: 1,
-        digest: part.selection_digest(),
-    }])
+    let locations = bincode::deserialize::<Vec<Location>>(&part.stream.bytes).unwrap();
+    let multipart_etag = format!("{:x}-1", Md5::digest(Md5::digest(b"{}")));
+    let sealed = FileRecord::from_uploaded_locations(
+        session.owner.file,
+        session.location.clone(),
+        &locations,
+        2,
+        multipart_etag,
+    )
     .unwrap();
+    let saved = repository
+        .put_stream_part(&session, &part, 101)
+        .await
+        .unwrap()
+        .unwrap();
+    let selection = MultipartSelection::with_stream_parts(&[saved]).unwrap();
     repository
         .freeze_completion(&session, &selection, 102)
         .await
         .unwrap();
     session = load(&repository, &session).await;
-    let tree = repository
-        .assemble(&session, &selection, blocks.clone(), 1000, 8)
-        .await
-        .unwrap();
-    (fixture, blocks, session, tree, sealed)
+    (fixture, session, selection, sealed)
 }
 
 async fn load(repository: &MultipartRepository, session: &MultipartSession) -> MultipartSession {
@@ -107,19 +94,22 @@ async fn replace_selected_part(fixture: &file::TestFile, first: &MultipartPart) 
     let mut replacement = first.clone();
     replacement.revision = 2;
     replacement.owner.file = FileId::random();
-    replacement.stream.as_mut().unwrap().content = FileContent::from_locations(
-        &[Location {
-            chunk_id: Some(ChunkId { high: 7, low: 99 }),
-            offset: 100,
-            length: 41,
-            logical_offset: 0,
-            logical_length: 7,
-            padding_length: 0,
-        }],
+    replacement.stream = stream::from_content(
         7,
-        "33333333333333333333333333333333".into(),
-    )
-    .unwrap();
+        FileContent::from_locations(
+            &[Location {
+                chunk_id: Some(ChunkId { high: 7, low: 99 }),
+                offset: 100,
+                length: 41,
+                logical_offset: 0,
+                logical_length: 7,
+                padding_length: 0,
+            }],
+            7,
+            "33333333333333333333333333333333".into(),
+        )
+        .unwrap(),
+    );
     let key = first.key().encode().unwrap();
     let before = StorageRecord::MultipartPart(Box::new(first.clone()))
         .encode()
@@ -173,16 +163,15 @@ async fn streamed_parts_complete_by_composing_locations_and_saved_md5_only() {
                 file: FileId::random(),
                 ..session.owner
             },
-            tree: None,
-            stream: Some(MultipartStreamPart {
-                length: size,
-                content: FileContent::from_locations(&[location], size, md5.into()).unwrap(),
-            }),
+            stream: stream::from_content(
+                size,
+                FileContent::from_locations(&[location], size, md5.into()).unwrap(),
+            ),
         };
-        repository.reserve_part(&session, &part, 101).await.unwrap();
-        session = load(&repository, &session).await;
-        repository.settle_part(&session).await.unwrap();
-        session = load(&repository, &session).await;
+        assert_eq!(
+            repository.put_stream_part(&session, &part, 101).await.unwrap(),
+            Some(part.clone())
+        );
         parts.push(part);
     }
     let selection = MultipartSelection::with_stream_parts(&parts).unwrap();
@@ -202,14 +191,11 @@ async fn streamed_parts_complete_by_composing_locations_and_saved_md5_only() {
     session = load(&repository, &session).await;
     assert_eq!(repository.load_selection(&session).await.unwrap(), selection);
     replace_selected_part(&fixture, &parts[0]).await;
-    assert_eq!(
-        repository
-            .prepare_stream_publication(&session, &selection, 103)
-            .await
-            .unwrap()
-            .map(|change| change.is_applied()),
-        Some(true)
-    );
+    assert!(repository
+        .prepare_stream_publication(&session, &selection, 103)
+        .await
+        .unwrap()
+        .is_applied());
     session = load(&repository, &session).await;
     let published = repository.publish(&session).await.unwrap().into_value().unwrap();
     let locations = published.content.locations(published.length).unwrap().unwrap();
@@ -235,20 +221,20 @@ async fn streamed_parts_complete_by_composing_locations_and_saved_md5_only() {
 #[tokio::test]
 async fn every_lost_publication_reply_recovers_the_same_seal_and_file_identity() {
     for lost in 1..=5 {
-        let (fixture, _blocks, mut session, tree, sealed) = setup().await;
+        let (fixture, mut session, selection, sealed) = setup().await;
         let repository = MultipartRepository::new(fixture.store.clone());
         fixture.store.fail_after.store(
             fixture.store.writes.load(Ordering::SeqCst) + lost,
             Ordering::SeqCst,
         );
         let prepared = repository
-            .prepare_publication(&session, &tree, &sealed, 103)
+            .prepare_stream_publication(&session, &selection, 103)
             .await;
         let _ = prepared;
         session = load(&repository, &session).await;
         if session.phase == MultipartPhase::Completing {
             assert!(repository
-                .prepare_publication(&session, &tree, &sealed, 103)
+                .prepare_stream_publication(&session, &selection, 103)
                 .await
                 .unwrap()
                 .is_applied());
@@ -279,15 +265,22 @@ async fn every_lost_publication_reply_recovers_the_same_seal_and_file_identity()
 #[tokio::test]
 async fn equal_existing_location_replays_its_original_identity_and_different_bytes_never_overwrite() {
     for equal in [true, false] {
-        let (fixture, _, session, tree, sealed) = setup().await;
-        let existing = fixture.record("metadata.json", if equal { b"{}" } else { b"[]" });
+        let (fixture, session, selection, sealed) = setup().await;
+        let existing = if equal {
+            FileRecord {
+                file: FileId::random(),
+                ..sealed.clone()
+            }
+        } else {
+            fixture.record("metadata.json", b"[]")
+        };
         FileRepository::new(fixture.store.clone())
             .publish(session.context, &existing)
             .await
             .unwrap();
         let repository = MultipartRepository::new(fixture.store.clone());
         repository
-            .prepare_publication(&session, &tree, &sealed, 103)
+            .prepare_stream_publication(&session, &selection, 103)
             .await
             .unwrap();
         let publishing = load(&repository, &session).await;
@@ -322,11 +315,11 @@ async fn equal_existing_location_replays_its_original_identity_and_different_byt
 
 #[tokio::test]
 async fn abort_and_frozen_publication_share_one_fence_without_allowing_post_abort_publication() {
-    let (fixture, _, session, tree, sealed) = setup().await;
+    let (fixture, session, selection, sealed) = setup().await;
     let first = MultipartRepository::new(fixture.store.clone());
     let second = MultipartRepository::new(fixture.store.clone());
     let (prepared, aborted) = tokio::join!(
-        first.prepare_publication(&session, &tree, &sealed, 103),
+        first.prepare_stream_publication(&session, &selection, 103),
         second.abort(&session)
     );
     assert_ne!(prepared.unwrap().is_applied(), aborted.unwrap());
@@ -347,35 +340,39 @@ async fn abort_and_frozen_publication_share_one_fence_without_allowing_post_abor
 
 #[tokio::test]
 async fn changed_byte_identity_stale_selection_and_corrupt_intent_fail_before_publication() {
-    let (fixture, _, session, tree, sealed) = setup().await;
+    let (fixture, session, selection, _) = setup().await;
     let repository = MultipartRepository::new(fixture.store.clone());
-    for change in [0, 1, 2] {
-        let mut changed = sealed.clone();
-        match change {
-            0 => changed.file = FileId::random(),
-            1 => changed.location = fixture.table.file("elsewhere").unwrap(),
-            _ => changed.digest = [5; 32],
-        }
-        assert!(repository
-            .prepare_publication(&session, &tree, &changed, 103)
-            .await
-            .is_err());
-    }
+    let changed_part = MultipartPart {
+        upload: session.upload,
+        number: 1,
+        revision: 2,
+        modified_ms: 103,
+        owner: FileIdentity {
+            file: FileId::random(),
+            ..session.owner
+        },
+        stream: stream::descriptor(b"changed", 3),
+    };
+    let changed = MultipartSelection::with_stream_parts(&[changed_part]).unwrap();
+    assert!(repository
+        .prepare_stream_publication(&session, &changed, 103)
+        .await
+        .is_err());
     let mut stale = session.clone();
-    stale.completion = Some(fixtures::completion(&session));
+    stale.revision += 1;
     let writes = fixture.store.writes.load(Ordering::SeqCst);
     assert!(!repository
-        .prepare_publication(&stale, &tree, &sealed, 103)
+        .prepare_stream_publication(&stale, &selection, 103)
         .await
         .unwrap()
         .is_applied());
     assert_eq!(fixture.store.writes.load(Ordering::SeqCst), writes);
     assert!(repository
-        .prepare_publication(&session, &tree, &sealed, session.expires_ms)
+        .prepare_stream_publication(&session, &selection, session.expires_ms)
         .await
         .is_err());
     repository
-        .prepare_publication(&session, &tree, &sealed, 103)
+        .prepare_stream_publication(&session, &selection, 103)
         .await
         .unwrap();
     let publishing = load(&repository, &session).await;
@@ -411,7 +408,7 @@ async fn changed_byte_identity_stale_selection_and_corrupt_intent_fail_before_pu
 
 #[tokio::test]
 async fn lost_conflict_marker_reply_retains_a_terminal_nonpublishing_outcome() {
-    let (fixture, _blocks, session, tree, sealed) = setup().await;
+    let (fixture, session, selection, _) = setup().await;
     let existing = fixture.record("metadata.json", b"[]");
     FileRepository::new(fixture.store.clone())
         .publish(session.context, &existing)
@@ -419,7 +416,7 @@ async fn lost_conflict_marker_reply_retains_a_terminal_nonpublishing_outcome() {
         .unwrap();
     let repository = MultipartRepository::new(fixture.store.clone());
     repository
-        .prepare_publication(&session, &tree, &sealed, 103)
+        .prepare_stream_publication(&session, &selection, 103)
         .await
         .unwrap();
     let publishing = load(&repository, &session).await;

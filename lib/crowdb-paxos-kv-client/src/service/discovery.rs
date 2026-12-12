@@ -25,11 +25,6 @@ use crowdb_protocol::common_type::InstanceId;
 use crate::error::{Error, Result};
 use crate::{PaxosKvClient, ServiceRegistryClient};
 
-/// Default cache TTL: 5 seconds. Matches the service heartbeat
-/// interval — the discovery client sees new registrations within one
-/// heartbeat cycle.
-const DEFAULT_CACHE_TTL_MS: u64 = 5_000;
-
 #[allow(clippy::cast_possible_truncation)]
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -76,10 +71,11 @@ impl ServiceDiscoveryClient {
     /// Wrap a `ServiceRegistryClient` for cached discovery.
     #[must_use]
     pub fn new(svc: ServiceRegistryClient) -> Self {
+        let ttl = duration_to_ms(svc.kv().discovery_cache_ttl);
         Self {
             svc,
             services: Arc::new(DashMap::new()),
-            cache_ttl_ms: Arc::new(AtomicU64::new(DEFAULT_CACHE_TTL_MS)),
+            cache_ttl_ms: Arc::new(AtomicU64::new(ttl)),
         }
     }
 

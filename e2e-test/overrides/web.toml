@@ -1,0 +1,11 @@
+# Copyright 2026-present Gian <crow.db@outlook.com>
+# Licensed under the Apache License, Version 2.0.
+
+[observation]
+route_refresh_interval_ms = 1000
+discovery_cache_ttl_ms = 1000
+
+[browser]
+topology_poll_ms = 1000
+capacity_poll_ms = 2000
+inactive_poll_ms = 3000

@@ -142,6 +142,12 @@ class BufferPool
     // exhausted (capacity bound reached).
     virtual Buffer *alloc(uint32_t capacity) = 0;
 
+    // One private destination for a reconstructed direct disk write.
+    virtual Buffer *alloc_disk_write(uint32_t capacity)
+    {
+        return alloc(capacity);
+    }
+
     // Called by Buffer::release when ref == 0. Returns the buffer to the
     // free list for reuse.
     virtual void recycle(Buffer *buf) = 0;
@@ -170,6 +176,7 @@ class SystemBufferPool : public BufferPool
     SystemBufferPool &operator=(const SystemBufferPool &) = delete;
 
     Buffer *alloc(uint32_t capacity) override;
+    Buffer *alloc_disk_write(uint32_t capacity) override;
     void    recycle(Buffer *buf) override;
     bool    detach(Buffer *buf) override;
 

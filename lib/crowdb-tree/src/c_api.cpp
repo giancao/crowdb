@@ -328,7 +328,7 @@ struct ct_import
     std::unique_ptr<SnapshotImport> imp;
 };
 
-// R3: zero-copy write handle. The caller writes key bytes into key.data()
+// Zero-copy write handle. The caller writes key bytes into key.data()
 // and value bytes into cell.data() + kCellHeaderSize. ct_apply_put_owned
 // writes the cell header (slot + flags) and moves both into apply_encoded.
 struct ct_write_handle
@@ -1261,7 +1261,7 @@ catch (const std::bad_alloc &) {
 
 // ── Data path ─────────────────────────────────────────────────────
 
-// plan-tree #5 B2d: allocate the key + encoded-cell buffers exactly once,
+// Allocate the key + encoded-cell buffers exactly once,
 // directly from the raw C bytes, and move them straight down into
 // Crowdbtree::apply_encoded -- no intermediate Batch/batch_op (plain
 // std::string key/kind/value) that apply_batch would otherwise have to
@@ -1444,7 +1444,7 @@ void ct_force_advance_slot(ct_tree *t, uint64_t slot)
     }
 }
 
-// ── Zero-copy write path (R3) ──────────────────────────────────────
+// ── Zero-copy write path ──────────────────────────────────────
 
 ct_status ct_alloc(ct_tree *t, size_t key_len, size_t val_len, ct_write_handle **out_handle, ct_write_ptrs *out_ptrs)
 try {
@@ -1525,49 +1525,12 @@ ct_status ct_flush(ct_tree *t)
     return to_status(t->tree->flush());
 }
 
-ct_status ct_begin_split_memtable_view(ct_tree *t, uint64_t *out_generation, uint64_t *out_journal_frontier)
-{
-    if (t == nullptr || out_generation == nullptr) {
-        return static_cast<ct_status>(Code::kInvalidArgument);
-    }
-    return to_status(t->tree->begin_split_memtable_view(out_generation, out_journal_frontier));
-}
-
-ct_status ct_install_split_memtable_overlay(ct_tree *destination, ct_tree *source, uint64_t journal_frontier)
-{
-    if (destination == nullptr || source == nullptr) {
-        return to_status(Status::invalid_argument("split memtable overlay requires two trees"));
-    }
-    return to_status(destination->tree->install_split_memtable_overlay(*source->tree, journal_frontier));
-}
-
 ct_status ct_clear_split_memtable_overlay(ct_tree *destination, ct_tree *source)
 {
     if (destination == nullptr || source == nullptr) {
         return to_status(Status::invalid_argument("split memtable overlay requires two trees"));
     }
     return to_status(destination->tree->clear_split_memtable_overlay(*source->tree));
-}
-
-ct_status ct_publish_split_memtable_view(ct_tree *source, uint64_t generation, uint64_t journal_frontier,
-                                         ct_tree *destination, const uint8_t *range_start, size_t range_start_len,
-                                         int has_range_start, const uint8_t *range_end, size_t range_end_len,
-                                         int has_range_end)
-{
-    if (source == nullptr || destination == nullptr || (has_range_start != 0 && range_start == nullptr) ||
-        (has_range_end != 0 && range_end == nullptr)) {
-        return static_cast<ct_status>(Code::kInvalidArgument);
-    }
-    std::optional<std::string> start;
-    std::optional<std::string> end;
-    if (has_range_start != 0) {
-        start.emplace(reinterpret_cast<const char *>(range_start), range_start_len);
-    }
-    if (has_range_end != 0) {
-        end.emplace(reinterpret_cast<const char *>(range_end), range_end_len);
-    }
-    return to_status(source->tree->publish_split_memtable_view(generation, journal_frontier, *destination->tree,
-                                                               KeyRange::bounded(std::move(start), std::move(end))));
 }
 
 ct_status ct_release_split_memtable_view(ct_tree *t, uint64_t generation)
@@ -1775,7 +1738,7 @@ ct_status ct_future_poll(ct_future *f, int32_t *done, int32_t *out_found, uint64
             *out_found = impl->scan_truncated ? 1 : 0;
         }
         if (out_value != nullptr) {
-            // R57: ownership transfer — no make_buf malloc+memcpy. The
+            // Ownership transfer — no make_buf malloc+memcpy. The
             // ScanPackedBuf's malloc'd buffer is released directly into
             // ct_buf; ct_free_buf's std::free correctly frees it.
             size_t sz = impl->scan_packed.size();
@@ -1944,7 +1907,7 @@ try {
     if (t == nullptr || out_entries == nullptr) {
         return static_cast<ct_status>(Code::kInvalidArgument);
     }
-    // R57: pack the wire format directly in the engine's consider lambda
+    // Pack the wire format directly in the engine's consider lambda
     // (ScanPackedBuf), then transfer ownership via release() — no
     // std::vector<scan_entry> intermediate, no make_buf malloc+memcpy.
     ScanPackedBuf packed;

@@ -58,10 +58,7 @@ impl RequestIdentity {
 /// # Errors
 /// Rejects a non-ledger scope or malformed internal key.
 pub fn ledger_key(scope: SystemScope, operation: OperationId) -> Result<IcebergKey, ValidationError> {
-    if !matches!(
-        scope,
-        SystemScope::ManagementOperation | SystemScope::Audit | SystemScope::RetryBinding
-    ) {
+    if !matches!(scope, SystemScope::ManagementOperation | SystemScope::Audit) {
         return Err(ValidationError::Key);
     }
     let slot = HashSlotFallback::new(LEDGER_SLOTS)
@@ -80,7 +77,6 @@ pub(crate) fn overflow_key(
     let overflow_scope = match scope {
         SystemScope::ManagementOperation => SystemScope::ManagementOverflow,
         SystemScope::Audit => SystemScope::AuditOverflow,
-        SystemScope::RetryBinding => SystemScope::RetryOverflow,
         _ => return Err(ValidationError::Key),
     };
     Ok(IcebergKey::System {
@@ -94,12 +90,8 @@ pub(crate) fn ledger_key_matches(scope: SystemScope, operation: OperationId, key
         return false;
     };
     let expected = match key_scope {
-        SystemScope::ManagementOperation | SystemScope::Audit | SystemScope::RetryBinding => {
-            ledger_key(scope, operation)
-        }
-        SystemScope::ManagementOverflow | SystemScope::AuditOverflow | SystemScope::RetryOverflow => {
-            overflow_key(scope, operation)
-        }
+        SystemScope::ManagementOperation | SystemScope::Audit => ledger_key(scope, operation),
+        SystemScope::ManagementOverflow | SystemScope::AuditOverflow => overflow_key(scope, operation),
         SystemScope::ActiveRoot => return false,
     };
     expected.is_ok_and(|candidate| &candidate == key)

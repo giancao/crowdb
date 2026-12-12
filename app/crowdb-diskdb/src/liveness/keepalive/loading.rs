@@ -289,7 +289,7 @@ impl KeepAlive {
             );
             HwStatus::Offline
         };
-        // R77: write back Offline to group 0 before the local
+        // Write back Offline to group 0 before the local
         // transition so the next sync tick sees Offline (not Up) —
         // prevents the recover_disk_to_up loop on zone-load failure.
         if final_status == HwStatus::Offline {

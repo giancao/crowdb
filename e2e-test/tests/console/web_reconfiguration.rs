@@ -14,6 +14,7 @@
 //! so may the leader of Group 0 that carries it out.
 
 mod peer_partition;
+mod production_defaults;
 
 use super::web_replicas::{assert_each_replica_holds, group_on, put};
 use super::web_voters::setup;
@@ -48,6 +49,16 @@ struct Sample {
     leader: bool,
 }
 
+impl Sample {
+    fn assert_durable(&self, what: &str, boundary: u64, next: u64) {
+        assert!(
+            self.durable >= boundary,
+            "{what}: node {} held slot {} durably, below the boundary {boundary}, when epoch {next} was installed",
+            self.node, self.durable
+        );
+    }
+}
+
 async fn observe(server: &ServerClient, node: u64) -> Option<Sample> {
     let stores = server.topology().await.ok()?;
     let group = stores
@@ -67,14 +78,14 @@ async fn observe(server: &ServerClient, node: u64) -> Option<Sample> {
 }
 
 /// The answers of every node, asked for about fifty times a second.
-struct Watch {
+pub(super) struct Watch {
     samples: Arc<Mutex<Vec<Sample>>>,
     ended: Arc<AtomicBool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl Watch {
-    fn start(servers: &[ServerClient]) -> Self {
+    pub(super) fn start(servers: &[ServerClient]) -> Self {
         let samples = Arc::new(Mutex::new(Vec::new()));
         let ended = Arc::new(AtomicBool::new(false));
         let tasks = servers
@@ -140,7 +151,41 @@ impl Watch {
         )
     }
 
-    async fn end(self) {
+    /// A replacement that resumes from an older Tree must cross the same
+    /// durable boundary as a fresh learner before anyone installs its epoch.
+    pub(super) fn assert_replacement(
+        &self,
+        node: u64,
+        status: &crowdb_protocol::mgmt::GroupStatus,
+        initial: u64,
+    ) {
+        let boundary = status.membership_boundary_slot;
+        let next = status.membership_epoch;
+        assert!(
+            initial < boundary,
+            "the recovered Tree at {initial} already covered boundary {boundary}"
+        );
+        let seen = self.seen();
+        let install = seen
+            .iter()
+            .filter(|s| s.epoch == next)
+            .map(|s| s.received)
+            .min()
+            .expect("a voter reported the replacement epoch");
+        let last = seen
+            .iter()
+            .filter(|s| s.node == node && s.replica == status.local_replica_id && s.received < install)
+            .max_by_key(|s| s.received)
+            .expect("the replacement answered as a learner before installation");
+        assert!(!last.voting && last.epoch + 1 == next, "{last:?}");
+        last.assert_durable("replacement from a local Tree", boundary, next);
+        eprintln!(
+            "replacement on node {node}: Tree {initial}, durable {} before epoch {next}, required {boundary}",
+            last.durable
+        );
+    }
+
+    pub(super) async fn end(self) {
         self.ended.store(true, Ordering::Release);
         for task in self.tasks {
             task.await.unwrap();
@@ -350,12 +395,7 @@ fn assert_rules(
         let last = earlier(*node)
             .max_by_key(|sample| sample.received)
             .unwrap_or_else(|| panic!("{what}: node {node} did not answer before the install"));
-        assert!(
-            last.durable >= boundary,
-            "{what}: node {node} held slot {} durably, below the boundary {boundary}, \
-             when epoch {next} was installed",
-            last.durable
-        );
+        last.assert_durable(what, boundary, next);
     }
     // The executor waits out the leases before it records the change and
     // installs. It does not know when the boundary was fixed, so it waits
@@ -1007,6 +1047,114 @@ async fn an_operation_goes_on_without_the_console_that_submitted_it() {
     assert_eq!(shown["membership_state"], "ready", "{shown}");
 }
 
+async fn membership_revision(ctx: &OpContext) -> u64 {
+    use crowdb_protocol::key::{KvGroupMembersKey, TextKey};
+    let key = KvGroupMembersKey {
+        store_id: STORE,
+        group_id: GROUP,
+    }
+    .to_path();
+    let GetOutcome::Found { revision, .. } = ctx
+        .kv()
+        .get(0, 0, key.as_bytes(), ReadMode::Linearizable, None)
+        .await
+        .unwrap()
+    else {
+        panic!("Group 0 lost the installing membership");
+    };
+    revision
+}
+
+/// Interrupt the original executor after Group 0 records the install and before
+/// the joining member can acknowledge it. Return the successor's claim.
+async fn take_over_installing_add(
+    ctx: &OpContext,
+    servers: &[ServerClient],
+    leader: u64,
+    target: u64,
+    epoch: u64,
+) -> GroupOperation {
+    // The lease wait follows catch-up and the last readiness check. Freezing the
+    // joining node here lets the executor record Installing and blocks promotion.
+    let taken = operation_until(ctx, "the joining replica is ready to install", 30, |now| {
+        now.waiting.contains("lease of the previous configuration")
+    })
+    .await;
+    assert_eq!(taken.state, GroupOperationState::Running, "{taken:?}");
+    let allocated = taken.replica_id.expect("Group 0 allocated the joining replica");
+    control_until("pause", target, "paused").await;
+    let installing = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let snapshot = ctx.membership().read(STORE, GROUP).await.unwrap().unwrap();
+            if matches!(
+                snapshot.record().installation,
+                GroupMembershipState::Installing { .. }
+            ) {
+                break snapshot;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the original executor records Installing");
+    assert_eq!(installing.record().epoch, epoch);
+    assert!(installing
+        .record()
+        .members
+        .iter()
+        .any(|m| m.node_id == target && m.replica_id == allocated));
+    let old_membership_revision = membership_revision(ctx).await;
+    let operations = ctx.membership_ops().operations();
+    let old = operations.read(STORE, GROUP).await.unwrap().unwrap();
+    assert_eq!(
+        (old.record().id, old.record().executor),
+        (taken.id, taken.executor)
+    );
+    let current = servers[index_of(leader)].topology().await.unwrap();
+    assert!(current
+        .iter()
+        .filter(|store| store.store_id == 0)
+        .flat_map(|store| &store.groups)
+        .any(|group| group.group_id == 0 && group.local_replica.role == "leader"));
+    control_until("kill", leader, "dead").await;
+    let successor = operation_until(ctx, "another executor takes the recorded addition", 60, |now| {
+        now.executor != 0 && now.executor != taken.executor
+    })
+    .await;
+    assert_eq!((successor.id, successor.replica_id), (taken.id, Some(allocated)));
+    assert_eq!(successor.state, GroupOperationState::Running, "{successor:?}");
+    let latest = operations.read(STORE, GROUP).await.unwrap().unwrap();
+    assert!(latest.revision() > old.revision());
+    assert!(matches!(
+        operations.update(&old, old.record().clone()).await,
+        Err(crowdb_paxos_kv_client::Error::OperationConflict { .. })
+    ));
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while membership_revision(ctx).await == old_membership_revision {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the successor fences the old membership revision");
+    assert!(matches!(
+        ctx.membership()
+            .complete(&installing, installing.record().boundary_slot)
+            .await,
+        Err(crowdb_paxos_kv_client::Error::MembershipConflict { .. })
+    ));
+    assert_eq!(
+        ctx.membership()
+            .read(STORE, GROUP)
+            .await
+            .unwrap()
+            .unwrap()
+            .record(),
+        installing.record()
+    );
+    control_until("unpause", target, "running").await;
+    successor
+}
+
 /// The leader of Group 0 stops while it carries out an addition. The
 /// leader Group 0 elects next takes the operation over and completes it:
 /// the group has one member more, on the node the addition names, and
@@ -1028,7 +1176,7 @@ async fn an_addition_is_completed_when_the_leader_of_group_zero_stops() {
     let group = json!({"group_id":GROUP,"replica_id":1,"nodes":[members[0]]});
     let path = format!("/api/stores/{STORE}/groups");
     request(&http, &base, Method::POST, &path, group, 201).await;
-    let ctx = context_through(&ips, &alive);
+    let ctx = context_through(&ips, members);
     // The first change of a group has no boundary before it and no lease
     // to wait out: it is over in a fraction of a second. The addition
     // that is taken over is the group's second change, which waits out a
@@ -1043,6 +1191,11 @@ async fn an_addition_is_completed_when_the_leader_of_group_zero_stops() {
     for index in 0..8 {
         put(&kv, format!("before-{index}").as_bytes(), b"value").await;
     }
+    let witness_revision = kv
+        .put(STORE, GROUP, b"witness", b"value", None)
+        .await
+        .unwrap()
+        .revision;
     assert_eq!(
         group_zero_leader(&servers).await,
         leader,
@@ -1059,30 +1212,15 @@ async fn an_addition_is_completed_when_the_leader_of_group_zero_stops() {
         202,
     )
     .await;
-    let taken = operation_until(&ctx, "the leader of Group 0 takes the addition", 10, |now| {
-        now.state != GroupOperationState::Submitted
-    })
-    .await;
-    assert_eq!(taken.state, GroupOperationState::Running, "{taken:?}");
-    control_until("kill", leader, "dead").await;
-    let stopped = Instant::now();
-
+    let successor = take_over_installing_add(&ctx, &servers, leader, target, first.epoch + 1).await;
     let ended = operation_until(&ctx, "the addition comes to rest", 90, |now| {
         submission::at_rest(now.state)
     })
     .await;
     assert_eq!(ended.state, GroupOperationState::Succeeded, "{ended:?}");
-    // The executor that had taken it is gone: another one completed it.
-    assert_ne!(
-        ended.executor, taken.executor,
-        "the addition ended before the leader of Group 0 stopped"
-    );
-    eprintln!(
-        "operation: taken over and completed {:.1} s after the leader of Group 0 on node {leader} \
-         had stopped; replica {:?} when it stopped, replica {:?} in the end",
-        stopped.elapsed().as_secs_f64(),
-        taken.replica_id,
-        ended.replica_id
+    assert_eq!(
+        (ended.id, ended.replica_id, ended.executor),
+        (successor.id, successor.replica_id, successor.executor)
     );
     let mut nodes = members.to_vec();
     nodes.push(target);
@@ -1092,11 +1230,25 @@ async fn an_addition_is_completed_when_the_leader_of_group_zero_stops() {
     let added = record.members.iter().find(|member| member.node_id == target);
     assert_eq!(added.map(|member| member.replica_id), ended.replica_id);
     put(&kv, b"after", b"value").await;
-    let read = kv
-        .get(STORE, GROUP, b"before-0", ReadMode::Linearizable, None)
-        .await
-        .unwrap();
-    assert!(matches!(read, GetOutcome::Found { value, .. } if value.as_ref() == b"value"));
+    let direct = crowdb_paxos_kv_client::PaxosKvRpcTransport::new();
+    for member in record.members {
+        let read = direct
+            .send_get(
+                &member.endpoint,
+                b"witness",
+                1,
+                0,
+                GROUP,
+                ReadMode::MinSlot,
+                witness_revision,
+            )
+            .await
+            .unwrap();
+        assert!(
+            read.ok && read.revision == witness_revision && read.value.as_ref() == b"value",
+            "{member:?}: {read:?}"
+        );
+    }
 }
 
 /// Group 0 loses its quorum while its leader carries out an addition. The
@@ -1432,13 +1584,13 @@ async fn a_change_that_waits_for_a_frozen_node_is_completed_without_it() {
         202,
     )
     .await;
-    // The replica has caught up and the lease of the last configuration is
-    // waited out: the change is recorded after that.
-    operation_until(&ctx, "the addition reaches its promotion", 30, |now| {
-        now.step == Some(crowdb_protocol::kv_membership::ChangeStep::Promoting)
-            || submission::at_rest(now.state)
+    // Catch-up has finished but the previous configuration's lease still
+    // prevents installation. Pause here so the target cannot acknowledge it.
+    let promoting = operation_until(&ctx, "the joining replica is ready to install", 30, |now| {
+        now.waiting.contains("lease of the previous configuration")
     })
     .await;
+    assert_eq!(promoting.state, GroupOperationState::Running, "{promoting:?}");
     control_until("pause", target, "paused").await;
     let waiting = operation_until(&ctx, "the addition waits for the frozen node", 60, |now| {
         now.waiting.contains("no answer") || submission::at_rest(now.state)

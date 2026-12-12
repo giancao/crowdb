@@ -26,6 +26,8 @@ pub mod hash_slot;
 pub mod local_disk;
 pub mod logging;
 pub mod metrics;
+#[cfg(unix)]
+pub mod private_file;
 pub mod report;
 pub mod request_id;
 pub mod time;

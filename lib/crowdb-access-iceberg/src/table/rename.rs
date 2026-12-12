@@ -111,9 +111,10 @@ impl TableRenames {
             self.recover(context, rename).await?;
             return Err(CatalogError::Busy);
         }
-        if parent.as_ref().is_some_and(|parent| {
-            parent.lifecycle != NamespaceLifecycle::Ready || parent.pending_operation.is_some()
-        }) {
+        if parent
+            .as_ref()
+            .is_some_and(|parent| parent.lifecycle != NamespaceLifecycle::Ready)
+        {
             return Err(CatalogError::Busy);
         }
         Ok(parent)

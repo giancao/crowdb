@@ -94,7 +94,7 @@ impl DatasetStore for TestReclaimObserved {
                 .is_ok()
         {
             // Another reclaimer advances only the physical head nonce.
-            let bytes = bincode::serialize(&(2_u16, &self.head, OperationId::random())).unwrap();
+            let bytes = bincode::serialize(&(4_u16, &self.head, OperationId::random())).unwrap();
             assert!(matches!(
                 self.inner.compare_exchange(key, expected, &bytes).await?,
                 CasOutcome::Applied(_)

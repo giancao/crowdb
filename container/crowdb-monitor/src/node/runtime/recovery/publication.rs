@@ -13,17 +13,8 @@ use crowdb_paxos_kv_client::{ClientConfig, GetOutcome, PaxosKvClient, ReadMode};
 use crowdb_protocol::mgmt::node::{recovery::MemberEndpoints, NodeServiceAction};
 use std::{path::Path, sync::Arc};
 
-pub(super) async fn reconcile(
-    root: &Path,
-    operation: &PreparedBootstrap,
-    endpoints: &MemberEndpoints,
-    topology: &ConsoleConfig,
-    web_port: u16,
-) -> Result<()> {
-    let local = super::identity(root)?.endpoint;
-    let mut config = topology.clone();
-    let seeds = apply_member_endpoints(&mut config, endpoints)?;
-    let client = Arc::new(PaxosKvClient::new(ClientConfig::new(seeds.clone())));
+/// The cluster authority Group 0 holds is the one of this bootstrap.
+async fn check_authority(client: &PaxosKvClient, operation: &PreparedBootstrap) -> Result<()> {
     let GetOutcome::Found { value, .. } = client
         .get(
             0,
@@ -41,6 +32,34 @@ pub(super) async fn reconcile(
     if confirmed.identity != operation.identity {
         return Err("recovered authority belongs to another bootstrap".into());
     }
+    Ok(())
+}
+
+pub(super) async fn reconcile(
+    root: &Path,
+    operation: &PreparedBootstrap,
+    endpoints: &MemberEndpoints,
+    topology: &ConsoleConfig,
+    web_port: u16,
+) -> Result<()> {
+    let local = super::identity(root)?.endpoint;
+    let verified_local = endpoints
+        .members
+        .iter()
+        .find(|p| {
+            p.endpoint.node_id == local.node_id
+                && p.endpoint.boot_id == local.boot_id
+                && p.endpoint.discovery_id == local.discovery_id
+                && !endpoints.conflicts.contains(&local.discovery_id)
+        })
+        .ok_or("local member has no verified recovery route")?;
+    if !verified_local.is_fresh(super::discovery::now_ms()?) {
+        return Err("local member route expired before authority reconciliation".into());
+    }
+    let mut config = topology.clone();
+    let seeds = apply_member_endpoints(&mut config, endpoints)?;
+    let client = Arc::new(PaxosKvClient::new(ClientConfig::new(seeds.clone())));
+    check_authority(&client, operation).await?;
     let ctx = OpContext::with_shared_client_preserving_hint(Arc::clone(&client), &seeds, config.clone());
     let (registry, _) = registry::read(&client).await?.ok_or("node registry is absent")?;
     if registry.cluster_id != operation.identity.cluster_id {
@@ -64,13 +83,31 @@ pub(super) async fn reconcile(
     if record.host != current || record.web_port != web_port {
         record.host.clone_from(&current);
         record.web_port = web_port;
+        let live = super::identity(root)?;
+        let latest: MemberEndpoints =
+            durable::read(&root.join("member-endpoints.json"))?.ok_or("local address proof disappeared")?;
+        let now = super::discovery::now_ms()?;
+        if live.binding.bootstrap != operation.identity
+            || latest.bootstrap != operation.identity
+            || live.endpoint.boot_id != local.boot_id
+            || latest.observer.endpoint.boot_id != local.boot_id
+            || latest.conflicts.contains(&local.discovery_id)
+            || !latest
+                .members
+                .iter()
+                .any(|proof| proof.endpoint == verified_local.endpoint && proof.is_fresh(now))
+        {
+            return Err("local address proof changed during reconciliation".into());
+        }
         node_update::apply(&ctx, &operation.identity.cluster_id, record).await?;
     }
     super::owners::capture(root, &ctx, &operation.identity, local.node_id).await?;
-    let complete = config
-        .nodes
-        .iter()
-        .all(|node| endpoints.members.iter().any(|member| member.node_id == node.id));
+    let complete = config.nodes.iter().all(|node| {
+        endpoints
+            .members
+            .iter()
+            .any(|member| member.endpoint.node_id == node.id)
+    });
     if !rebind(
         root,
         &client,
@@ -101,7 +138,12 @@ pub(super) async fn reconcile(
 fn apply_member_endpoints(config: &mut ConsoleConfig, endpoints: &MemberEndpoints) -> Result<Vec<String>> {
     let mut seeds = Vec::new();
     for node in &mut config.nodes {
-        let Some(peer) = endpoints.members.iter().find(|peer| peer.node_id == node.id) else {
+        let Some(peer) = endpoints
+            .members
+            .iter()
+            .map(|proof| &proof.endpoint)
+            .find(|peer| peer.node_id == node.id)
+        else {
             continue;
         };
         let address = peer

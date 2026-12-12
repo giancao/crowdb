@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-use crate::error::{err_502, map_config_err, map_persist_err, ErrorBody};
+use crate::error::{map_config_err, map_persist_err, ErrorBody};
 use crate::expand::Recursive;
 use crate::physical::PhysicalBuilder;
 use crate::state::AppState;
@@ -11,14 +11,13 @@ use axum::Json;
 use crowdb_console_shared::cluster::{DiskGroupId, NodeId, RackId};
 use crowdb_console_shared::config::{DiskEntry, DiskGroupEntry, NodeEntry, RackEntry};
 use crowdb_console_shared::expand::RecursiveDepth;
-use crowdb_console_shared::ops;
 use serde::{Deserialize, Serialize};
 
 // ── Physical tree: rack / node / server lifecycle (A3) ──────────────
 //
 // `node::guard` runs before every handler. On a node bound to a cluster it
 // answers the hardware requests that Group 0 decides: creating and deleting a
-// rack, deleting a node, a disk group or a disk, and reading disk groups and
+// rack, deleting a node, or a disk group, and reading disk groups and
 // disks. The handlers here therefore serve the rest: the reads of racks and
 // nodes from this console's copy of the topology, and, on a node that has no
 // cluster yet, the rack draft kept in the local `config.json`.
@@ -475,17 +474,6 @@ pub async fn http_add_node_disk_group(
 
 // ── Disk lifecycle ────────────────────────────────────────────────
 
-#[derive(Debug, Deserialize)]
-pub struct AddDiskBody {
-    disk_id: String,
-    disk_type: String,
-    capacity_bytes: u64,
-    zone_size_bytes: u64,
-    unit_size_bytes: u32,
-    #[serde(default)]
-    device_path: String,
-}
-
 /// `GET /api/nodes/:node_id/disk-groups/:dg_id/disks` on a node that has no
 /// cluster yet; on a bound node `node::guard` answers from Group 0.
 ///
@@ -546,87 +534,4 @@ pub async fn http_get_disk(
             )
         })?;
     Ok(Json(disk.clone()))
-}
-
-/// `POST /api/nodes/:node_id/disk-groups/:dg_id/disks`.
-///
-/// # Panics
-/// Panics if the `RwLock` is poisoned.
-///
-/// # Errors
-/// Returns an error if disk addition or config persistence fails.
-pub async fn http_add_disk(
-    State(state): State<AppState>,
-    Path((node_id, dg_id)): Path<(NodeId, DiskGroupId)>,
-    Json(body): Json<AddDiskBody>,
-) -> Result<(StatusCode, Json<DiskEntry>), (StatusCode, Json<ErrorBody>)> {
-    crate::physical::disk::validate_metadata_only(&state, [&body.device_path])?;
-    let ctx = state.op_context().await.map_err(|e| err_502(format!("{e}")))?;
-    let input = ops::hardware::AddDiskInput {
-        disk_id: body.disk_id,
-        disk_type: body.disk_type,
-        capacity_bytes: body.capacity_bytes,
-        zone_size_bytes: body.zone_size_bytes,
-        unit_size_bytes: body.unit_size_bytes,
-        device_path: body.device_path,
-    };
-    let entry = ops::hardware::add_disk_to_group0(&ctx, node_id, dg_id, &input)
-        .await
-        .map_err(map_config_err)?;
-    crate::physical::disk::persist_added(&state, std::slice::from_ref(&entry)).await?;
-    Ok((StatusCode::CREATED, Json(entry)))
-}
-
-/// `POST /api/nodes/:node_id/disk-groups/:dg_id/disks/batch`.
-/// Validate all inputs and commit disk records with their parent membership
-/// under one Group-0 hierarchy revision before reporting success.
-///
-/// # Panics
-/// Panics if the `RwLock` is poisoned.
-///
-/// # Errors
-/// Returns `404` if the disk-group doesn't exist, `400` on the
-/// first invalid disk input, `409` on a duplicate `disk_id` (in
-/// config or within the batch).
-pub async fn http_add_disks_batch(
-    State(state): State<AppState>,
-    Path((node_id, dg_id)): Path<(NodeId, DiskGroupId)>,
-    Json(body): Json<AddDisksBatchBody>,
-) -> Result<(StatusCode, Json<AddDisksBatchResult>), (StatusCode, Json<ErrorBody>)> {
-    crate::physical::disk::validate_metadata_only(&state, body.disks.iter().map(|disk| &disk.device_path))?;
-    let ctx = state.op_context().await.map_err(|e| err_502(format!("{e}")))?;
-    let inputs: Vec<ops::hardware::AddDiskInput> = body
-        .disks
-        .into_iter()
-        .map(|d| ops::hardware::AddDiskInput {
-            disk_id: d.disk_id,
-            disk_type: d.disk_type,
-            capacity_bytes: d.capacity_bytes,
-            zone_size_bytes: d.zone_size_bytes,
-            unit_size_bytes: d.unit_size_bytes,
-            device_path: d.device_path,
-        })
-        .collect();
-    let added = ops::hardware::add_disks_to_group0(&ctx, node_id, dg_id, &inputs)
-        .await
-        .map_err(map_config_err)?;
-    crate::physical::disk::persist_added(&state, &added).await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(AddDisksBatchResult {
-            added,
-            sysdata_errors: Vec::new(),
-        }),
-    ))
-}
-
-#[derive(Debug, Deserialize)]
-pub struct AddDisksBatchBody {
-    pub disks: Vec<AddDiskBody>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct AddDisksBatchResult {
-    pub added: Vec<DiskEntry>,
-    pub sysdata_errors: Vec<String>,
 }

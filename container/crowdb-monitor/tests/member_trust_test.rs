@@ -12,38 +12,96 @@ mod trust;
 mod run_root;
 use run_root::TestRunRoot;
 
+#[path = "../src/node/runtime/recovery/discovery/round.rs"]
+mod round;
+
 #[test]
-fn restarted_authenticated_member_keeps_the_current_route() {
-    use crowdb_protocol::mgmt::node::recovery::MemberEndpoint;
-    let first = MemberEndpoint {
-        node_id: 1,
-        discovery_id: uuid::Uuid::new_v4().to_string(),
-        boot_id: uuid::Uuid::new_v4().to_string(),
-        addresses: vec!["192.0.2.1".parse().unwrap()],
+fn a_verified_address_renews_while_other_aliases_are_pending_and_a_conflicting_boot_fences_it() {
+    use crowdb_protocol::mgmt::{
+        node::recovery::{MemberEndpoint, MemberEndpoints, VerifiedMemberEndpoint},
+        SystemBootstrapIdentity,
     };
-    let mut cloned = first.clone();
-    cloned.boot_id = uuid::Uuid::new_v4().to_string();
-    cloned.addresses = vec!["192.0.2.2".parse().unwrap()];
-    for records in [
-        vec![first.clone(), cloned.clone()],
-        vec![cloned.clone(), first.clone()],
-    ] {
-        let (members, conflicts) = crowdb_monitor::unique_member_endpoints_for_tests(records);
-        assert_eq!(members.len(), 1);
-        assert_eq!(members[0].discovery_id, first.discovery_id);
-        assert!(conflicts.is_empty());
-    }
-    let mut foreign = first.clone();
-    foreign.discovery_id = uuid::Uuid::new_v4().to_string();
-    let (members, conflicts) =
-        crowdb_monitor::unique_member_endpoints_for_tests(vec![first.clone(), foreign]);
-    assert!(members.is_empty());
-    assert_eq!(conflicts.len(), 2);
-    assert!(conflicts.contains(&first.discovery_id));
-    let (members, conflicts) =
-        crowdb_monitor::unique_member_endpoints_for_tests(vec![first.clone(), first.clone()]);
-    assert_eq!(members, vec![first]);
-    assert!(conflicts.is_empty());
+    let proof = |host: &str, boot: &str, ms| VerifiedMemberEndpoint {
+        endpoint: MemberEndpoint {
+            node_id: 2,
+            discovery_id: "peer".into(),
+            boot_id: boot.into(),
+            addresses: vec![host.parse().unwrap()],
+        },
+        verified_at_unix_ms: ms,
+    };
+    let mut view = MemberEndpoints {
+        version: 2,
+        bootstrap: SystemBootstrapIdentity {
+            cluster_id: "c".into(),
+            operation_id: "op".into(),
+            configuration_digest: "d".into(),
+        },
+        observer: {
+            let mut p = proof("192.0.2.1", "observer", 0);
+            p.endpoint.node_id = 1;
+            p.endpoint.discovery_id = "local".into();
+            p
+        },
+        members: vec![],
+        conflicts: vec![],
+    };
+    let mut round = round::Round {
+        pending: 2,
+        ..Default::default()
+    };
+    let first = proof("192.0.2.2", "boot", 1_000);
+    round.observe(&mut view, 2, Some(first.clone()));
+    assert!(view.members.is_empty());
+    round.observe(&mut view, 2, None);
+    assert_eq!(view.members, [first]);
+    let healthy = proof("192.0.2.2", "boot", 11_000);
+    let mut round = round::Round {
+        pending: 3,
+        ..Default::default()
+    };
+    round.observe(&mut view, 2, Some(healthy.clone()));
+    assert_eq!(view.members, [healthy]);
+    assert!(view.members[0].is_fresh(20_000));
+    round.observe(&mut view, 2, Some(proof("192.0.2.3", "boot", 12_000)));
+    assert!(view.conflicts.is_empty());
+    round.observe(&mut view, 2, Some(proof("192.0.2.4", "second-boot", 13_000)));
+    assert!(view.members.is_empty());
+    assert_eq!(view.conflicts, ["peer"]);
+    // A new round corroborates the surviving instance before lifting the fence.
+    let mut next = round::Round {
+        pending: 2,
+        ..Default::default()
+    };
+    let returned = proof("192.0.2.4", "second-boot", 21_000);
+    next.observe(&mut view, 2, Some(returned.clone()));
+    assert!(view.members.is_empty());
+    next.observe(&mut view, 2, None);
+    assert_eq!(view.members, [returned]);
+    assert!(view.conflicts.is_empty());
+    // A local identity may advertise multiple interfaces. Only the SSH
+    // destination enters members; a second live boot revokes that route.
+    view.observer
+        .endpoint
+        .addresses
+        .push("192.0.2.11".parse().unwrap());
+    let mut local = view.observer.clone();
+    local.endpoint.addresses = vec!["192.0.2.11".parse().unwrap()];
+    let mut local_round = round::Round {
+        pending: 2,
+        ..Default::default()
+    };
+    local_round.observe(&mut view, 1, None);
+    local_round.observe(&mut view, 1, Some(local.clone()));
+    assert_eq!(view.member(1), Some(&local));
+    local.endpoint.boot_id = "other".into();
+    let mut local_round = round::Round {
+        pending: 2,
+        ..Default::default()
+    };
+    local_round.observe(&mut view, 1, Some(local));
+    assert!(view.member(1).is_none());
+    assert!(view.conflicts.contains(&"local".to_owned()));
 }
 
 #[test]
@@ -378,7 +436,7 @@ fn a_new_admission_keeps_the_cancelled_operations_pins_and_fence() {
 
 #[test]
 fn recovered_contacts_preserve_member_specific_listener_ports() {
-    use crowdb_protocol::mgmt::node::recovery::{MemberEndpoint, MemberEndpoints};
+    use crowdb_protocol::mgmt::node::recovery::{MemberEndpoint, MemberEndpoints, VerifiedMemberEndpoint};
     let dir = tempdir_in_test_data("monitor-offset-recovery-contacts");
     let trust = trust::fixture(dir.path());
     let operation = crowdb_console_shared::deployment::PreparedBootstrap::load(
@@ -389,10 +447,17 @@ fn recovered_contacts_preserve_member_specific_listener_ports() {
     config.servers[1].url = "http://192.0.2.2:10001".into();
     config.servers[1].rpc_url = Some("192.0.2.2:10101".into());
     let endpoints = MemberEndpoints {
-        version: 1,
+        version: 2,
         bootstrap: trust.bootstrap,
-        observer_boot_id: uuid::Uuid::new_v4().to_string(),
-        observed_at_unix_ms: 1,
+        observer: VerifiedMemberEndpoint {
+            endpoint: MemberEndpoint {
+                discovery_id: "observer".into(),
+                node_id: 1,
+                boot_id: uuid::Uuid::new_v4().to_string(),
+                addresses: vec![],
+            },
+            verified_at_unix_ms: 1,
+        },
         conflicts: vec![],
         members: trust
             .members
@@ -408,6 +473,10 @@ fn recovered_contacts_preserve_member_specific_listener_ports() {
                 }
                 .parse()
                 .unwrap()],
+            })
+            .map(|endpoint| VerifiedMemberEndpoint {
+                endpoint,
+                verified_at_unix_ms: 1,
             })
             .collect(),
     };

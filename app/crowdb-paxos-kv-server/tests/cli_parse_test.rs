@@ -200,6 +200,26 @@ fn registration_and_monitor_timing_is_set_in_the_configuration_file_and_by_no_ar
 }
 
 #[test]
+fn membership_intervals_are_positive_and_configurable_per_server() {
+    let directory = crowdb_test_harness::test_dirs::tempdir_in_test_data("membership-intervals");
+    let path = directory.path().join("kv.toml");
+    let defaults = PaxosKvConfig::default().server;
+    assert_eq!(defaults.membership_scan_interval_ms, 250);
+    assert_eq!(defaults.membership_cleanup_interval_ms, 30_000);
+    for (scan, cleanup) in [(1_000, 3_000), (0, 3_000), (1_000, 0)] {
+        std::fs::write(&path, format!("[server]\nmembership_scan_interval_ms = {scan}\nmembership_cleanup_interval_ms = {cleanup}\n")).unwrap();
+        let result = PaxosKvConfig::load_from_file(&path);
+        if scan == 0 || cleanup == 0 {
+            assert!(result.unwrap_err().contains("membership"));
+        } else {
+            let settings = result.unwrap().server;
+            assert_eq!(settings.membership_scan_interval_ms, scan);
+            assert_eq!(settings.membership_cleanup_interval_ms, cleanup);
+        }
+    }
+}
+
+#[test]
 fn a_misspelled_configuration_key_is_reported_and_the_server_runs_on_its_other_settings() {
     let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("misspelled-config-key");
     let path = root.path().join("server.toml");
@@ -291,4 +311,19 @@ fn service_registry_rejects_file_tree_backend() {
     };
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     assert!(error.to_string().contains("expected block or mem-block"));
+}
+
+#[test]
+fn membership_step_down_wait_must_cover_the_selected_election_profile() {
+    for (profile, wait, accepted) in [
+        ("e2e", 1400, false),
+        ("e2e", 1401, true),
+        ("default", 5000, false),
+        ("default", 5001, true),
+    ] {
+        let settings = format!(
+            "election_profile = \"{profile}\"\n[server]\nmembership_step_down_election_ms = {wait}\n"
+        );
+        assert_eq!(load("membership-step-down", &settings).is_ok(), accepted);
+    }
 }

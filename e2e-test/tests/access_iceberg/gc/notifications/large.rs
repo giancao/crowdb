@@ -48,6 +48,7 @@ fn large_policy() -> LargeWritePolicy {
             large_mirror_copies: Some(2),
             max_chunk_size: 64 * MIB as u64,
             prefetch_strips_per_chunk: 2,
+            large_known_member_bytes: None,
             large_prefetch_max_strips_per_batch: 32,
             large_parallel_strip_writes: 4,
             large_held_buffers: 4,
@@ -106,7 +107,7 @@ impl TestLargeRange {
         let table = TableLocation {
             catalog: context.catalog,
             table,
-            storage_namespace: Some(NamespaceId::from_bytes(table.as_bytes()).unwrap()),
+            storage_namespace: NamespaceId::from_bytes(table.as_bytes()).unwrap(),
         };
         let file = FileRecord::from_uploaded_locations(
             FileId::random(),

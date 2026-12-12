@@ -1,50 +1,85 @@
 #!/bin/bash
+# Pre-commit gate.
+#
+# The formatting, identifier and public-document checks read the staged
+# content, so a file left out of the commit can neither fail nor pass it.
+# Lint compiles the working tree; the hook says so when that differs from the
+# staged content. Nothing here rewrites a file.
+
+cd "$(git rev-parse --show-toplevel)" || exit 1
+
+staged() {
+    git diff --cached --name-only --diff-filter=ACMR -- "$@" ':!third-party'
+}
+
+fail() {
+    echo "pre-commit: $*" >&2
+    exit 1
+}
 
 echo "Running pre-commit checks..."
 
-# Check Rust formatting
-echo "Checking Rust formatting..."
-if ! pixi run cargo fmt --all -- --check; then
-    echo "⚠️  Formatting issues found. Running 'cargo fmt' to fix..."
-    pixi run cargo fmt --all
-    if ! pixi run cargo fmt --all -- --check; then
-        echo "❌ Formatting still failing after 'cargo fmt'. Fix manually before committing."
-        exit 1
-    fi
-    echo "✅ Formatting auto-fixed. Review and re-stage the changes, then commit again."
-    exit 1
+# Public design articles change only in an explicit documentation task.
+if [ -z "${CROWDB_PUBLIC_DOC:-}" ] && ! git diff --cached --quiet -- doc/design; then
+    fail "this commit changes doc/design/. Commit public design articles in a documentation task, with CROWDB_PUBLIC_DOC=1 set."
 fi
 
-# Collect staged C++ files
-staged_cpp=$(git diff --cached --name-only --diff-filter=ACM -- 'lib/crowdb-tree/*.cpp' 'lib/crowdb-tree/*.h')
+echo "Checking staged lines for tracker references..."
+pixi run check-tracker-refs --staged ||
+    fail "describe the behavior instead of citing the identifiers listed above."
 
-# Check C++ formatting (only staged files)
+staged_rs=$(staged '*.rs')
+if [ -n "$staged_rs" ]; then
+    echo "Checking Rust formatting of the staged files..."
+    # rustfmt --check exits 0 for stdin input; a non-empty report is the signal.
+    unformatted=$(printf '%s\n' "$staged_rs" | pixi run bash -c '
+        while IFS= read -r path; do
+            report=$(git show ":$path" | rustfmt --check 2>&1) || report=failed
+            [ -z "$report" ] || echo "  $path"
+        done')
+    [ -z "$unformatted" ] || fail "staged Rust files are not formatted:
+$unformatted
+Format them with 'pixi run rs-fmt', stage the result and commit again."
+fi
+
+staged_cpp=$(staged '*.cpp' '*.h')
 if [ -n "$staged_cpp" ]; then
-    echo "Checking C++ formatting..."
-    if ! pixi run clang-format --dry-run --Werror $staged_cpp 2>/dev/null; then
-        echo "⚠️  C++ formatting issues found. Running 'clang-format -i' to fix..."
-        pixi run clang-format -i $staged_cpp
-        echo "✅ C++ formatting auto-fixed. Review and re-stage the changes, then commit again."
-        exit 1
-    fi
+    echo "Checking C++ formatting of the staged files..."
+    unformatted=$(printf '%s\n' "$staged_cpp" | pixi run bash -c '
+        while IFS= read -r path; do
+            git show ":$path" | clang-format --dry-run --Werror --assume-filename="$path" >/dev/null 2>&1 ||
+                echo "  $path"
+        done')
+    [ -z "$unformatted" ] || fail "staged C++ files are not formatted:
+$unformatted
+Format them with 'pixi run clang-format -i', stage the result and commit again."
 fi
 
-# Run clippy (Rust lint)
-echo "Running clippy..."
-pixi run cargo clippy --all-targets -- -D warnings
-if [ $? -ne 0 ]; then
-    echo "❌ Clippy failed. Fix warnings before committing."
-    exit 1
+if ! git diff --quiet; then
+    echo "note: lint compiles the working tree, which holds changes that are not staged."
+fi
+
+# rs-lint runs the inventory and ratchet checks before clippy. The scope keeps
+# a full-workspace compile from exhausting host memory. A commit without Rust
+# build inputs runs only the fast checks.
+rust_inputs=$(git diff --cached --name-only -- '*.rs' '*.fbs' '*Cargo.toml' 'Cargo.lock' 'rust-toolchain.toml' '.cargo' ':!third-party')
+if [ -n "$rust_inputs" ]; then
+    echo "Running lint checks and clippy..."
+    bash tools/pixi-tasks/guarded.sh pixi run rs-lint ||
+        fail "lint failed. Fix the diagnostics before committing."
+else
+    echo "Running lint checks (no Rust build input is staged; clippy is skipped)..."
+    for check in check-production-dashmap check-version check-code-ratchets check-tracker-refs; do
+        pixi run "$check" >/dev/null || fail "$check failed. Run 'pixi run $check' for the report."
+    done
 fi
 
 # Use the same compile database, dependency include paths and changed-header
 # scope as the repository C++ gate. Preserve warnings as commit failures.
 if [ -n "$staged_cpp" ]; then
-    echo "Running tree-lint on staged C++ files..."
-    if ! CT_LINT_WARNINGS_AS_ERRORS=1 pixi run tree-lint $staged_cpp; then
-        echo "❌ tree-lint failed. Fix diagnostics before committing."
-        exit 1
-    fi
+    echo "Running tree-lint on the staged C++ files..."
+    CT_LINT_WARNINGS_AS_ERRORS=1 pixi run tree-lint --staged ||
+        fail "tree-lint failed. Fix the diagnostics before committing."
 fi
 
-echo "✅ All checks passed!"
+echo "All checks passed."

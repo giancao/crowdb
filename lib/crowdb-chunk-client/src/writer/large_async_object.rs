@@ -303,7 +303,7 @@ impl LargeAsyncObjectWriter {
             Arc::clone(&self.repair_metrics),
         );
         cw.set_framed_input();
-        let plan = self.strip_prefetch_plan(&chunk);
+        let plan = self.strip_prefetch_plan();
         let remaining_size = self
             .object_size
             .map(|size| size.saturating_sub(self.logical_offset));
@@ -318,28 +318,15 @@ impl LargeAsyncObjectWriter {
         Ok(())
     }
 
-    fn strip_prefetch_plan(&self, chunk: &Chunk) -> Option<StripPrefetchPlan> {
+    fn strip_prefetch_plan(&self) -> Option<StripPrefetchPlan> {
         let remaining_bytes = self.object_size?.saturating_sub(self.logical_offset);
         let frames = remaining_bytes.div_ceil(MAX_FRAME_PAYLOAD_BYTES as u64);
         let physical_bytes = remaining_bytes
             .saturating_add(frames.saturating_mul((FRAME_HEADER_BYTES + FRAME_FOOTER_BYTES) as u64));
-        let strip_bytes = u64::from(chunk.strips.first()?.capacity)
-            .checked_mul(1024)?
-            .max(1);
-        let chunk_limit = (self.config.max_chunk_size / strip_bytes)
-            .max(chunk.strips.len() as u64)
-            .max(1);
-        let needed = physical_bytes
-            .div_ceil(strip_bytes)
-            .max(chunk.strips.len() as u64)
-            .min(chunk_limit)
-            .min(u64::from(u32::MAX));
-        let total_strips = u32::try_from(needed).ok()?;
         Some(StripPrefetchPlan {
-            total_strips,
+            physical_bytes,
             batch_max: u32::try_from(self.config.large_prefetch_max_strips_per_batch)
                 .unwrap_or(u32::MAX)
-                .min(total_strips)
                 .max(1),
         })
     }

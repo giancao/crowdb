@@ -473,6 +473,52 @@ async fn a_value_chosen_in_a_later_configuration_outranks_an_unchosen_one_of_an_
     cluster.shutdown().await;
 }
 
+/// A voting member that does not hold every slot up to the boundary of its
+/// configuration does not stand: as the leader it could not recover them
+/// with this configuration's majority. It asks nobody for a vote and keeps
+/// its term. Once it holds them the same attempt makes it the leader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_lacks_slots_below_its_boundary_does_not_stand() {
+    let cluster = start_cluster_without_drivers(&[1, 2, 3]).await;
+    let members = members_of(&cluster.nodes().iter().collect::<Vec<_>>());
+    let floor = membership_epoch_floor(1);
+    for node in cluster.nodes() {
+        install(node, 1, &members);
+        let group = node.get_group(1).unwrap();
+        group.set_membership_boundary_slot(1);
+        group.local_replica().restore_membership_epoch(1);
+        group.local_replica().clear_vote_lockout();
+    }
+    let group = cluster.nodes()[0].get_group(1).unwrap();
+    assert_eq!(group.local_replica().contiguous_chosen(), 0);
+
+    group.run_election_attempt_for_tests().await;
+    assert_eq!(group.local_replica().role(), PxLocalReplicaRole::Follower);
+    for node in cluster.nodes() {
+        let replica = node.get_group(1).unwrap();
+        assert_eq!(
+            replica.local_replica().current_term(),
+            floor,
+            "replica {} was asked for a vote",
+            replica.local_replica().id
+        );
+        assert_eq!(replica.local_replica().voted_for(), None);
+    }
+
+    // The slot of the earlier configuration arrives, as a snapshot or the
+    // catch-up of the change before brings it.
+    let chosen = entry(1, 1, b"chosen");
+    for node in cluster.nodes() {
+        let replica = node.get_group(1).unwrap();
+        replica.local_replica().learn_chosen(&chosen, &[]).await;
+    }
+    assert_eq!(group.local_replica().contiguous_chosen(), 1);
+    group.run_election_attempt_for_tests().await;
+    assert_eq!(group.local_replica().role(), PxLocalReplicaRole::Leader);
+    assert_eq!(group.local_replica().current_term(), floor + 1);
+    cluster.shutdown().await;
+}
+
 /// A configuration decides nothing at or below the boundary it was
 /// installed with: those slots belong to configurations whose majorities it
 /// need not meet. A leader that does not hold them does not recover them

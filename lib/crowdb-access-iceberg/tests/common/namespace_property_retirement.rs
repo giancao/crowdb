@@ -28,7 +28,6 @@ pub struct TestPropertyRetirementStore {
     guard_hits: AtomicUsize,
     retired_observations: AtomicUsize,
     authority_readbacks: AtomicUsize,
-    fault_hits: AtomicUsize,
     replied: AtomicBool,
     after_reply: AtomicUsize,
     pub entered: Notify,
@@ -49,7 +48,6 @@ impl TestPropertyRetirementStore {
             retired_observations: AtomicUsize::new(0),
             replied: AtomicBool::new(false),
             authority_readbacks: AtomicUsize::new(0),
-            fault_hits: AtomicUsize::new(0),
             after_reply: AtomicUsize::new(0),
             entered: Notify::new(),
             release: Notify::new(),
@@ -78,12 +76,7 @@ impl TestPropertyRetirementStore {
         self.authority_readbacks.load(Ordering::SeqCst)
     }
 
-    pub fn fault_hits(&self) -> usize {
-        self.fault_hits.load(Ordering::SeqCst)
-    }
-
     fn fault(&self) -> StoreError {
-        self.fault_hits.fetch_add(1, Ordering::SeqCst);
         self.replied.store(true, Ordering::SeqCst);
         StoreError::Response
     }

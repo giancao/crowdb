@@ -116,15 +116,14 @@ async fn leaf_tombstone_replacement_and_catalog_clear_invalidate_an_admitted_rea
             () = test.blocks.read_entered.notified() => {}
         }
         if change == 0 {
-            let mut leaf = test.parent.clone();
-            leaf.lifecycle = NamespaceLifecycle::Tombstone;
-            leaf.pending_operation = Some(OperationId::random());
-            leaf.admission_fence += 1;
-            leaf.mutation_revision += 1;
+            let leaf = &test.parent;
             test.fixture
                 .put(
                     authority_key(leaf.catalog, leaf.namespace),
-                    StorageRecord::NamespaceAuthority(Box::new(leaf)),
+                    StorageRecord::RetiredNamespace {
+                        catalog: leaf.catalog,
+                        namespace: leaf.namespace,
+                    },
                 )
                 .await;
         } else if change == 1 {
@@ -168,7 +167,6 @@ async fn dropping_leaf_keeps_the_existing_read_visibility_contract() {
     }
     let mut leaf = test.parent.clone();
     leaf.lifecycle = NamespaceLifecycle::Dropping;
-    leaf.pending_operation = Some(OperationId::random());
     leaf.admission_fence += 1;
     leaf.mutation_revision += 1;
     test.fixture

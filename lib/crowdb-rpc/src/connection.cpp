@@ -103,11 +103,13 @@ int __attribute__((noinline)) restore_pending(OutFrame **pending, int pending_co
 
 void Connection::release_frame(OutFrame *frame)
 {
-    if (frame->control != nullptr)
+    if (frame->control != nullptr) {
         frame->control->release();
+    }
     frame->release_data();
-    if (frame->tcp_request_cache_bytes != 0)
+    if (frame->tcp_request_cache_bytes != 0) {
         release_request_cache_bytes(frame->tcp_request_cache_bytes);
+    }
     delete frame;
 }
 
@@ -287,8 +289,9 @@ retry:
 #else
         ssize_t written = ::writev(fd, iovs, iov_count);
 #endif
-        if (stats != nullptr)
+        if (stats != nullptr) {
             stats->writev_calls.fetch_add(1, std::memory_order_relaxed);
+        }
         if (written > 0) {
             bw_writev().observe(static_cast<uint64_t>(written));
             if (stats != nullptr) {
@@ -340,8 +343,9 @@ retry:
         pending_count_   = 0;
         for (int i = 0; i < frame_count; i++) {
             if (frames[i]->sent_offset >= frame_totals[i]) {
-                if (stats != nullptr)
+                if (stats != nullptr) {
                     stats->rpc_frames_sent.fetch_add(1, std::memory_order_relaxed);
+                }
                 release_frame(frames[i]);
             }
             else {

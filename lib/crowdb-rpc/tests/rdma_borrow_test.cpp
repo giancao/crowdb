@@ -15,7 +15,8 @@ TEST(RdmaBufferPoolTest, OwnedBorrowKeepsExactNestedOffsetAndRejectsOtherArena)
     if (device == nullptr) {
         GTEST_SKIP() << "no accessible HCA";
     }
-    RdmaBufferPool pool(device->pd, 4096, 4, device), other(device->pd, 4096, 4, device);
+    RdmaBufferPool pool(device->pd, 4096, 4, device);
+    RdmaBufferPool other(device->pd, 4096, 4, device);
     auto          *root = pool.alloc(128);
     ASSERT_NE(root, nullptr);
     auto *base = root->data;

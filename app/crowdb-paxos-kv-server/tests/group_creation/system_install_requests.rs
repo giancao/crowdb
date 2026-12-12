@@ -211,7 +211,8 @@ async fn interrupt_install(
     (origin, server)
 }
 
-async fn form_three(
+/// Group 0 with replica 1 as its only voter, every node registered.
+async fn form_one(
     nodes: &[TestSystemBootstrap],
     origins: &[String],
     identity: &crowdb_protocol::mgmt::SystemBootstrapIdentity,
@@ -242,10 +243,116 @@ async fn form_three(
             .unwrap();
     }
     seed_singleton(&ctx, identity, endpoint).await;
+    ctx
+}
+
+async fn form_three(
+    nodes: &[TestSystemBootstrap],
+    origins: &[String],
+    identity: &crowdb_protocol::mgmt::SystemBootstrapIdentity,
+) -> MembershipContext {
+    let ctx = form_one(nodes, origins, identity).await;
     for id in [2, 3] {
         membership_ops::add_replica(&ctx, 0, 0, id).await.unwrap();
     }
     ctx
+}
+
+fn installed_epochs(nodes: &[TestSystemBootstrap]) -> Vec<u64> {
+    nodes
+        .iter()
+        .map(|n| {
+            n.registry
+                .get_store(0)
+                .unwrap()
+                .get_group(0)
+                .unwrap()
+                .membership_epoch()
+        })
+        .collect()
+}
+
+/// The first change of a Group 0 that began with one voter. The coordinator
+/// stops after that voter installed and before the joining replica did, so
+/// neither epoch has a majority. The replicas of the first configuration
+/// hold the epoch of its record, so the joining replica reports the epoch
+/// before the one to install and the resume completes the install.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_split_first_change_of_group_zero() {
+    use crowdb_paxos_kv_client::{GetOutcome, ReadMode};
+    use crowdb_protocol::kv_membership::GroupMembershipState;
+    use membership_ops::resume_system::resume;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::sync::Notify;
+
+    let nodes = [
+        TestSystemBootstrap::start().await,
+        TestSystemBootstrap::start().await,
+    ];
+    for node in &nodes {
+        node.registry.set_port_pool(vec![0]);
+    }
+    let identity = identity();
+    let reached = Arc::new(Notify::new());
+    let stop_epoch = Arc::new(AtomicU64::new(0));
+    let mut origins: Vec<_> = nodes.iter().map(|n| n.origin.clone()).collect();
+    let (origin, server) = interrupt_install(&nodes[1], reached.clone(), stop_epoch.clone()).await;
+    origins[1] = origin;
+    let ctx = form_one(&nodes, &origins, &identity).await;
+    let kv = ctx.kv();
+    kv.put(0, 0, b"witness", b"chosen", None).await.unwrap();
+    let read = || kv.get(0, 0, b"witness", ReadMode::Linearizable, None);
+    let GetOutcome::Found { revision, value } = read().await.unwrap() else {
+        panic!("missing witness")
+    };
+    // The replica holds the first epoch from its creation.
+    assert_eq!(installed_epochs(&nodes[..1]), [1]);
+    let epoch = 2;
+    stop_epoch.store(epoch, Ordering::Release);
+    let failure = tokio::time::timeout(
+        Duration::from_secs(40),
+        membership_ops::add_replica(&ctx, 0, 0, 2),
+    )
+    .await
+    .unwrap();
+    assert!(failure.is_err(), "the interrupted coordinator must exit");
+    tokio::time::timeout(Duration::from_secs(1), reached.notified())
+        .await
+        .unwrap();
+    stop_epoch.store(0, Ordering::Release);
+    // The joining replica caught up in the epoch of its source.
+    assert_eq!(installed_epochs(&nodes), [epoch, epoch - 1]);
+    for (id, e, participants) in [
+        (identity.cluster_id.as_str(), epoch, &origins[..1]),
+        (identity.cluster_id.as_str(), epoch + 1, &origins[..]),
+        ("other", epoch, &origins[..]),
+    ] {
+        assert!(resume(id, e, participants).await.is_err());
+        assert_eq!(installed_epochs(&nodes), [epoch, epoch - 1]);
+    }
+    tokio::time::timeout(
+        Duration::from_secs(45),
+        resume(&identity.cluster_id, epoch, &origins),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(installed_epochs(&nodes), [epoch; 2]);
+    let ready = ctx.membership().read(0, 0).await.unwrap().unwrap();
+    assert_eq!(ready.record().epoch, epoch);
+    assert_eq!(ready.record().installation, GroupMembershipState::Ready);
+    assert_eq!(ready.record().members.len(), 2);
+    assert!(matches!(read().await.unwrap(),GetOutcome::Found{value:v,revision:r} if v==value && r==revision));
+    resume(&identity.cluster_id, epoch, &origins).await.unwrap();
+    assert_eq!(installed_epochs(&nodes), [epoch; 2]);
+    server.abort();
+    for n in &nodes {
+        n.registry
+            .get_store(0)
+            .unwrap()
+            .shutdown(Duration::from_secs(2))
+            .await;
+    }
 }
 
 /// Drop the coordinator after two original voters install; the blocked request

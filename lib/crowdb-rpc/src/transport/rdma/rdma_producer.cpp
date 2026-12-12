@@ -9,8 +9,9 @@ namespace crowdb::rpc
 Buffer *RdmaTransport::allocate_producer_buffer(uint32_t capacity)
 {
     Operation operation(repost_state_);
-    if (!operation)
+    if (!operation) {
         return nullptr;
+    }
     auto *pool = producer_pool_.load(std::memory_order_acquire);
     return pool == nullptr ? nullptr : pool->alloc(capacity);
 }

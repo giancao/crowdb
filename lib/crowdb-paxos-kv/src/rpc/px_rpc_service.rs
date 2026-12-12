@@ -8,7 +8,7 @@
 #![allow(unsafe_code)]
 #![allow(dead_code)] // Wired in Phase 7 (server wiring)
 
-//! crowdb-rpc handler set for the KV consensus service (R32 migration).
+//! crowdb-rpc handler set for the KV consensus service (migration).
 //!
 //! Each handler dispatches by `msg_type` to the existing consensus
 //! logic — the same logic bodies as the former `PxReplicaService` in
@@ -29,13 +29,13 @@ use std::sync::Arc;
 use crowdb_protocol::fb::FBMsgType;
 use crowdb_protocol::kv_consensus_fb::{
     FBAcceptRequest, FBAcceptedResponse, FBAcceptedResponseArgs, FBAcceptedValue, FBAcceptedValueArgs,
-    FBBatchChosenNotification, FBChosenNotification, FBHeartbeatResponse, FBHeartbeatResponseArgs,
-    FBKvRetCode, FBPreVoteRequest, FBPreVoteResponse, FBPreVoteResponseArgs, FBPrepareRequest,
-    FBPromiseResponse, FBPromiseResponseArgs, FBRequestVoteRequest, FBRequestVoteResponse,
-    FBRequestVoteResponseArgs, FBSnapshotAbortRequest, FBSnapshotAbortResponse, FBSnapshotAbortResponseArgs,
-    FBSnapshotBeginRequest, FBSnapshotBeginResponse, FBSnapshotBeginResponseArgs, FBSnapshotFinishRequest,
-    FBSnapshotFinishResponse, FBSnapshotFinishResponseArgs, FBSnapshotReadRequest, FBSnapshotReadResponse,
-    FBSnapshotReadResponseArgs, FBStepDownRequest, FBStepDownResponse, FBStepDownResponseArgs,
+    FBChosenNotification, FBHeartbeatResponse, FBHeartbeatResponseArgs, FBKvRetCode, FBPreVoteRequest,
+    FBPreVoteResponse, FBPreVoteResponseArgs, FBPrepareRequest, FBPromiseResponse, FBPromiseResponseArgs,
+    FBRequestVoteRequest, FBRequestVoteResponse, FBRequestVoteResponseArgs, FBSnapshotAbortRequest,
+    FBSnapshotAbortResponse, FBSnapshotAbortResponseArgs, FBSnapshotBeginRequest, FBSnapshotBeginResponse,
+    FBSnapshotBeginResponseArgs, FBSnapshotFinishRequest, FBSnapshotFinishResponse,
+    FBSnapshotFinishResponseArgs, FBSnapshotReadRequest, FBSnapshotReadResponse, FBSnapshotReadResponseArgs,
+    FBStepDownRequest, FBStepDownResponse, FBStepDownResponseArgs,
 };
 use crowdb_rpc_ffi::{Buffer, RpcServer, ServerRequest};
 use flatbuffers::FlatBufferBuilder;
@@ -59,7 +59,6 @@ pub struct PxRpcService {
     store: Arc<PxKvStore>,
     rt: Handle,
     snapshots: Arc<SnapshotRegistry>,
-    cluster_id: Option<String>,
 }
 
 fn spawn_request<F>(rt: &Handle, operation: &'static str, store_id: u64, future: F)
@@ -125,12 +124,7 @@ impl PxRpcService {
                 registry.reap_expired();
             }
         });
-        Self {
-            store,
-            rt,
-            snapshots,
-            cluster_id: std::env::var("CROWDB_PAXOS_KV_CLUSTER_ID").ok(),
-        }
+        Self { store, rt, snapshots }
     }
 
     /// Register all consensus request handlers into the `RpcServer`.
@@ -164,10 +158,6 @@ impl PxRpcService {
         server.register_handler(
             FBMsgType::EChosenNotification.0 as u16,
             Self::make_handler(Arc::clone(self), Arc::clone(server), Self::handle_chosen_notice),
-        );
-        server.register_handler(
-            FBMsgType::EBatchChosenNotification.0 as u16,
-            Self::make_handler(Arc::clone(self), Arc::clone(server), Self::handle_batch_chosen),
         );
         server.register_handler(
             FBMsgType::EResolveQueryRequest.0 as u16,
@@ -217,7 +207,6 @@ impl PxRpcService {
             FBMsgType::EHeartbeatRequest,
             FBMsgType::EStepDownRequest,
             FBMsgType::EChosenNotification,
-            FBMsgType::EBatchChosenNotification,
             FBMsgType::EResolveQueryRequest,
             FBMsgType::EResolveFetchRequest,
         ];
@@ -232,7 +221,7 @@ impl PxRpcService {
         else {
             return true;
         };
-        if target.target_cluster_id() != self.cluster_id.as_deref() {
+        if target.target_cluster_id() != self.store.cluster_id.as_deref() {
             return false;
         }
         target.target_replica_id() == 0

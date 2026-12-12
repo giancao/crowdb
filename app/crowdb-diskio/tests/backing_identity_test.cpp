@@ -5,16 +5,37 @@
 #include "group0/backing_identity.h"
 
 #include <fcntl.h>
+#include <folly/ScopeGuard.h>
 #include <gtest/gtest.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <cstdlib>
 #include <filesystem>
+#include <optional>
+
+namespace
+{
+auto use_test_host()
+{
+    const char *previous = std::getenv("CROWDB_PHYSICAL_HOST_ID");
+    const auto  saved    = (previous != nullptr) ? std::optional<std::string>(previous) : std::nullopt;
+    EXPECT_EQ(setenv("CROWDB_PHYSICAL_HOST_ID", "owned-host", 1), 0);
+    return folly::makeGuard([saved] {
+        if (saved) {
+            setenv("CROWDB_PHYSICAL_HOST_ID", saved->c_str(), 1);
+        }
+        else {
+            unsetenv("CROWDB_PHYSICAL_HOST_ID");
+        }
+    });
+}
+} // namespace
 
 TEST(BackingIdentity, RetainedFileRejectsReplacementTruncationSymlinkAndWrongBackend)
 {
-    auto root = crowdb::common::test_runtime_path("diskio-backing-identity");
+    const auto host = use_test_host();
+    auto       root = crowdb::common::test_runtime_path("diskio-backing-identity");
     std::filesystem::create_directories(root);
     std::string pattern = (root / "disk-XXXXXX").string();
     int         fd      = mkstemp(pattern.data());
@@ -22,9 +43,12 @@ TEST(BackingIdentity, RetainedFileRejectsReplacementTruncationSymlinkAndWrongBac
     ASSERT_EQ(ftruncate(fd, 8192), 0);
     struct stat metadata{};
     ASSERT_EQ(fstat(fd, &metadata), 0);
-    folly::dynamic storage = folly::dynamic::object("version", 1)("removed", false)("backend", "file")(
-        "backing_identity", "file:" + std::to_string(metadata.st_dev) + ":" + std::to_string(metadata.st_ino))(
-        "geometry", folly::dynamic::object("device_path", pattern)("capacity_units", 2)("unit_size_bytes", 4096));
+    auto           identity = "file:" + std::to_string(metadata.st_dev) + ":" + std::to_string(metadata.st_ino);
+    folly::dynamic storage =
+        folly::dynamic::object("version", 2)("removed", false)("backend", "file")("backing_identity", identity)(
+            "geometry", folly::dynamic::object("device_path", pattern)("capacity_units", 2)("unit_size_bytes", 4096))(
+            "physical_backing", folly::dynamic::object("physical_host_id", "owned-host")("resource_identity", identity)(
+                                    "capacity_bytes", 8192));
     EXPECT_TRUE(crowdb::diskio::matches_backing_identity(fd, pattern, storage));
     storage["backend"] = "block-device";
     EXPECT_FALSE(crowdb::diskio::matches_backing_identity(fd, pattern, storage));
@@ -50,7 +74,8 @@ TEST(BackingIdentity, RetainedFileRejectsReplacementTruncationSymlinkAndWrongBac
 
 TEST(BackingIdentity, PhysicalCapacityAndHostAreSeparateFromWholeZoneUsableBytes)
 {
-    auto root = crowdb::common::test_runtime_path("diskio-physical-backing");
+    const auto host = use_test_host();
+    auto       root = crowdb::common::test_runtime_path("diskio-physical-backing");
     std::filesystem::create_directories(root);
     std::string pattern = (root / "disk-XXXXXX").string();
     int         fd      = mkstemp(pattern.data());
@@ -64,10 +89,6 @@ TEST(BackingIdentity, PhysicalCapacityAndHostAreSeparateFromWholeZoneUsableBytes
             "geometry", folly::dynamic::object("device_path", pattern)("capacity_units", 2)("unit_size_bytes", 4096))(
             "physical_backing", folly::dynamic::object("physical_host_id", "owned-host")("resource_identity", identity)(
                                     "capacity_bytes", 12288));
-    const auto       *previous       = std::getenv("CROWDB_PHYSICAL_HOST_ID");
-    const bool        had_previous   = previous != nullptr;
-    const std::string previous_value = had_previous ? previous : "";
-    setenv("CROWDB_PHYSICAL_HOST_ID", "owned-host", 1);
     EXPECT_TRUE(crowdb::diskio::matches_backing_identity(fd, pattern, storage));
     storage["physical_backing"]["resource_identity"] = "file:1:2";
     EXPECT_FALSE(crowdb::diskio::matches_backing_identity(fd, pattern, storage));
@@ -85,13 +106,9 @@ TEST(BackingIdentity, PhysicalCapacityAndHostAreSeparateFromWholeZoneUsableBytes
     storage.erase("physical_backing");
     EXPECT_FALSE(crowdb::diskio::matches_backing_identity(fd, pattern, storage));
     storage["geometry"]["capacity_units"] = 3;
-    EXPECT_TRUE(crowdb::diskio::matches_backing_identity(fd, pattern, storage));
-    if (had_previous) {
-        setenv("CROWDB_PHYSICAL_HOST_ID", previous_value.c_str(), 1);
-    }
-    else {
-        unsetenv("CROWDB_PHYSICAL_HOST_ID");
-    }
+    EXPECT_FALSE(crowdb::diskio::matches_backing_identity(fd, pattern, storage));
+    storage["version"] = 2;
+    EXPECT_FALSE(crowdb::diskio::matches_backing_identity(fd, pattern, storage));
     close(fd);
     unlink(pattern.c_str());
 }

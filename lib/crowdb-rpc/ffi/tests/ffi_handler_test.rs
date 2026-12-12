@@ -2,7 +2,7 @@
 // Licensed under the Apache License, Version 2.0.
 
 //! Integration tests for the custom Rust dispatch handler path
-//! (`RpcServer::register_handler`), added for R115 so Rust servers
+//! (`RpcServer::register_handler`), added so Rust servers
 //! (diskdb, KV consensus, KvService) can register handlers without
 //! writing a C++ `HandlerFn`.
 

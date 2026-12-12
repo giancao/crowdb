@@ -45,7 +45,6 @@ fn record_operation(
     value: &StoredValue,
 ) -> Result<OperationId, CatalogError> {
     match (scope, StorageRecord::decode(key, &value.bytes)?) {
-        (SystemScope::RetryBinding, StorageRecord::Retry(record)) => Ok(record.identity.operation),
         (SystemScope::ManagementOperation | SystemScope::Audit, StorageRecord::Management(record)) => {
             Ok(record.id())
         }

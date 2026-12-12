@@ -50,8 +50,8 @@ impl TableCreator {
         if !decoded.stage_create() {
             return Err(Error::Unsupported("staged table creation"));
         }
-        let layout = self.storage_layout(request.context).await?;
-        let parent = self.direct_parent(request, layout).await?;
+        self.validate_catalog(request.context).await?;
+        let parent = self.direct_parent(request).await?;
         if TableRepository::new(self.store.clone())
             .select(request.context, parent.namespace, decoded.name())
             .await?
@@ -70,7 +70,7 @@ impl TableCreator {
             .ok_or(ValidationError::Record)?
             .entry("created-at")
             .or_insert(serde_json::Value::String(created));
-        let target = super::direct::target(request, parent.namespace, decoded.name(), layout)?;
+        let target = super::direct::target(request, parent.namespace, decoded.name())?;
         let initial = evaluate_table_creation(&decoded, target, request.timestamp_ms, limits())?;
         let body = stage_response(initial.document.canonical())?;
         self.validate_response_size(&body)?;

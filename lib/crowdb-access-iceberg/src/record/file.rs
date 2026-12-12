@@ -1,14 +1,12 @@
 use crowdb_protocol::common::ChunkId;
 use crowdb_protocol::iceberg_fb::{
-    FBDeletedFile, FBDeletedFileArgs, FBFileChunkRoot, FBFileChunkRootArgs, FBFileMapping, FBFileMappingArgs,
-    FBFileRecord, FBFileRecordArgs,
+    FBDeletedFile, FBDeletedFileArgs, FBFileChunkRoot, FBFileChunkRootArgs, FBFileRecord, FBFileRecordArgs,
 };
 use flatbuffers::{FlatBufferBuilder, WIPOffset};
 
 use crate::error::ValidationError;
 use crate::file::{
-    ChunkRoot, ContentFormat, DeletedFile, FileContent, FileKind, FileMapping, FileRecord, FormatHint,
-    InlineCodec,
+    ChunkRoot, ContentFormat, DeletedFile, FileContent, FileKind, FileRecord, FormatHint, InlineCodec,
 };
 use crate::key::FileId;
 
@@ -170,28 +168,6 @@ pub(super) fn decode_root(root: FBFileChunkRoot<'_>) -> Result<ChunkRoot, Valida
             .bytes()
             .try_into()
             .map_err(|_| ValidationError::Record)?,
-    })
-}
-
-pub(super) fn encode_mapping<'buffer>(
-    builder: &mut FlatBufferBuilder<'buffer>,
-    mapping: &FileMapping,
-) -> WIPOffset<FBFileMapping<'buffer>> {
-    let location = builder.create_string(&mapping.location.to_string());
-    let file_id = builder.create_vector(mapping.file.as_bytes());
-    FBFileMapping::create(
-        builder,
-        &FBFileMappingArgs {
-            location: Some(location),
-            file_id: Some(file_id),
-        },
-    )
-}
-
-pub(super) fn decode_mapping(value: FBFileMapping<'_>) -> Result<FileMapping, ValidationError> {
-    Ok(FileMapping {
-        location: value.location().parse()?,
-        file: FileId::from_bytes(value.file_id().bytes())?,
     })
 }
 

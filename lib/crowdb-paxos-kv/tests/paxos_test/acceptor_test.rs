@@ -280,6 +280,66 @@ async fn the_log_tip_is_read_from_one_entry_while_accepts_and_reclaims_run() {
     assert_eq!(acc.retained_slots(), 1);
 }
 
+/// Accepts run against the clearing of applied slots and a reader of the
+/// tip: every slot is applied and its record written as soon as it is
+/// accepted, so the clearing may take any entry but the tip's. What the
+/// reader sees is always the term and slot of one accepted entry, and
+/// never goes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_log_tip_is_read_from_one_entry_while_accepts_and_applied_clears_run() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    const SLOTS: u64 = 20_000;
+    let acc = std::sync::Arc::new(PxAcceptor::new());
+    let applied = std::sync::Arc::new(AtomicU64::new(0));
+    let done = std::sync::Arc::new(AtomicBool::new(false));
+    let writer = tokio::spawn({
+        let (acc, applied) = (acc.clone(), applied.clone());
+        async move {
+            let ballot = PxBallot::new(0, 1);
+            for slot in 1..=SLOTS {
+                // The term of an entry is its slot: a tip mixed from two
+                // entries would show.
+                acc.accept(&entry_of_term(slot, slot, ballot, b"v")).await;
+                acc.mark_accepted_durable(slot, PxProposalNumber::new(slot, ballot));
+                applied.store(slot, Ordering::Release);
+            }
+        }
+    });
+    let clearer = tokio::spawn({
+        let (acc, applied, done) = (acc.clone(), applied.clone(), done.clone());
+        async move {
+            while !done.load(Ordering::Acquire) {
+                acc.clear_applied(applied.load(Ordering::Acquire));
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+    let reader = tokio::spawn({
+        let (acc, done) = (acc.clone(), done.clone());
+        async move {
+            let mut last = 0;
+            while !done.load(Ordering::Acquire) {
+                if let Some((term, slot)) = acc.accepted_log_tip() {
+                    assert_eq!(term, slot, "the tip is not one entry's term and slot");
+                    assert!(slot >= last, "the tip went back from {last} to {slot}");
+                    last = slot;
+                } else {
+                    assert_eq!(last, 0, "the tip was lost after slot {last}");
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+    writer.await.unwrap();
+    done.store(true, Ordering::Release);
+    clearer.await.unwrap();
+    reader.await.unwrap();
+    acc.clear_applied(SLOTS);
+    assert_eq!(acc.accepted_log_tip(), Some((SLOTS, SLOTS)));
+    assert_eq!(acc.retained_slots(), 1);
+}
+
 /// Applied slots leave memory once their record is in the journal. What
 /// stays: an entry whose record is not written, until it is; and the entry
 /// of the highest accepted slot, until a higher slot is accepted.

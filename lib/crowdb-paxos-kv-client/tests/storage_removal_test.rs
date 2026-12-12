@@ -137,6 +137,10 @@ async fn occupied_removal_retains_interpretation_allocations_and_exact_replay_re
         .is_err(),
         "confirmed removal does not release global disk identity"
     );
+    assert!(hw
+        .set_disk_status(1, 2, 3, &key.disk_id, HwStatus::Up)
+        .await
+        .is_err());
     assert!(hw.get_disk_with_revision(&key).await.unwrap().is_none());
     assert!(hw
         .get_disk_group(1, 2, 3)
@@ -266,4 +270,45 @@ async fn starting_diskio_is_observed_or_registers_after_the_removal_commit() {
             .iter()
             .any(|reason| reason.contains("DiskIO 8")));
     }
+}
+
+#[tokio::test]
+async fn owner_status_cannot_resurrect_membership_during_removal() {
+    let fixture = TestStorage::start().await;
+    let hw = &fixture.hardware;
+    let disk = record(9);
+    let key = key(&disk);
+    register(hw, 7).await;
+    hw.admit_disk_storage(&disk).await.unwrap();
+    hw.set_owner(1, 2, 3, 9, u64::MAX).await.unwrap();
+    let owner = OwnerMapKey {
+        rack_id: 1,
+        node_id: 2,
+        disk_group_id: 3,
+    }
+    .to_path();
+    let generation = revision(hw, &owner).await;
+    let offline = hw
+        .offline_disk_storage(&key, revision(hw, &key.to_path()).await)
+        .await
+        .unwrap();
+    acknowledge(hw, &key, DiskExclusionReporter::Diskio, 7).await;
+    acknowledge(hw, &key, DiskExclusionReporter::Diskdb, 9).await;
+    let (marked, removed) = tokio::join!(
+        hw.mark_disk_offline_if_owned(&key, 9, generation),
+        hw.remove_disk_storage(&key, offline)
+    );
+    if removed.is_err() {
+        marked.unwrap();
+        let current = revision(hw, &key.to_path()).await;
+        acknowledge(hw, &key, DiskExclusionReporter::Diskio, 7).await;
+        acknowledge(hw, &key, DiskExclusionReporter::Diskdb, 9).await;
+        hw.remove_disk_storage(&key, current).await.unwrap();
+    }
+    assert!(hw
+        .mark_disk_offline_if_owned(&key, 9, revision(hw, &owner).await)
+        .await
+        .is_err());
+    assert!(hw.get_disk_with_revision(&key).await.unwrap().is_none());
+    assert!(hw.disk_storage(&key).await.unwrap().unwrap().removed);
 }

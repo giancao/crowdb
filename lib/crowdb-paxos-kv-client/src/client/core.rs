@@ -121,16 +121,17 @@ impl Drop for InFlightGuard {
 pub struct PaxosKvClient {
     pub(crate) topology: TopologyCache,
     pub(crate) retry: RetryConfig,
+    pub(crate) discovery_cache_ttl: std::time::Duration,
     client_id: u64,
     next_seq: AtomicU64,
     request_ids: RequestIdGen,
     pub(crate) metrics: Arc<ClientMetrics>,
     /// `MinSlot` read-endpoint selection policy. `Leader` (default)
-    /// preserves the pre-R26 behavior; `AnyReplica` distributes `MinSlot`
+    /// preserves the earlier behavior; `AnyReplica` distributes `MinSlot`
     /// reads round-robin across the topology cache's replica list.
     /// Linearizable reads always target the leader regardless of this.
     read_endpoint_policy: ReadEndpointPolicy,
-    /// Optional crowdb-rpc transport (R117). When set via
+    /// Optional crowdb-rpc transport. When set via
     /// `with_rpc_transport`, the KV methods (`put`/`get`/`delete`/
     /// `batch_write`/`scan`/`scan_count`/`journal_scan`) send via
     /// via crowdb-rpc. The retry/topology/`NotLeaderHint`
@@ -179,6 +180,7 @@ impl PaxosKvClient {
         Self {
             topology: TopologyCache::new(config.mgmt_seeds, config.topology_min_refresh_interval),
             retry: config.retry,
+            discovery_cache_ttl: config.discovery_cache_ttl,
             client_id: new_client_id(),
             next_seq: AtomicU64::new(1),
             request_ids: RequestIdGen::new(),
@@ -202,7 +204,7 @@ impl PaxosKvClient {
         }
     }
 
-    /// Switch the client to use crowdb-rpc (R117) for KV operations.
+    /// Switch the client to use crowdb-rpc for KV operations.
     /// When set, `put`/`get`/`delete`/`batch_write`/`scan`/
     /// `scan_count`/`journal_scan` send via the transport instead of
     /// via crowdb-rpc. The retry/topology/`NotLeaderHint` logic is unchanged.

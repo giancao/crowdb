@@ -4,7 +4,7 @@
 //! Each monitor and each endpoint has its own sampling cadence.
 
 use super::{
-    cache::{Sample, MAX_AGE},
+    cache::Sample,
     source::{ProcessObservation, ServiceObservationSource},
     worker::phase_error,
 };
@@ -14,7 +14,7 @@ use crowdb_console_shared::{
     config::{NodeEntry, ServerEntry, ServiceType},
 };
 use crowdb_protocol::mgmt::node::NodeBinding;
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 use tokio::time::{Instant, MissedTickBehavior};
 
 pub(super) async fn sample_node(
@@ -30,7 +30,7 @@ pub(super) async fn sample_node(
             return;
         }
     };
-    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    let mut interval = tokio::time::interval(state.observation.sample_interval);
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         tokio::select! { _ = interval.tick() => {}, () = state.service_observations.changed.notified() => {} }
@@ -66,20 +66,14 @@ async fn sample_processes(
             None => source.processes(state, binding, node).await,
         }
     };
-    let result = match tokio::time::timeout(MAX_AGE, read).await {
+    let result = match tokio::time::timeout(state.observation.max_age, read).await {
         Ok(Ok(value)) => Some(value),
         Ok(Err(error)) => {
             phase_error(state, node.id, "processes", started, &error);
             None
         }
         Err(_) => {
-            phase_error(
-                state,
-                node.id,
-                "processes",
-                started,
-                "three-second sampling deadline exceeded",
-            );
+            phase_error(state, node.id, "processes", started, "sampling deadline exceeded");
             None
         }
     };
@@ -150,7 +144,7 @@ pub(super) async fn sample_service_health(
     node: NodeEntry,
     entry: ServerEntry,
 ) {
-    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    let mut interval = tokio::time::interval(state.observation.sample_interval);
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         tokio::select! { _ = interval.tick() => {}, () = state.service_observations.changed.notified() => {} }
@@ -166,16 +160,21 @@ pub(super) async fn sample_service_health(
         let intents = observed
             .authority
             .as_ref()
-            .filter(|authority| authority.started.elapsed() <= MAX_AGE)
+            .filter(|authority| authority.started.elapsed() <= state.observation.max_age)
             .map_or(&[][..], |authority| authority.intents.as_slice());
         let started = Instant::now();
         let pid = observed
-            .read(Some(&sample.binding), Some(&sample.node), &sample.entry)
+            .read(
+                Some(&sample.binding),
+                Some(&sample.node),
+                &sample.entry,
+                state.observation.max_age,
+            )
             .0;
         let response = tokio::select! {
             biased;
             () = state.service_observations.changed.notified() => continue,
-            result = tokio::time::timeout(MAX_AGE, source.health(&state, &config, &sample.entry, pid, intents)) => result,
+            result = tokio::time::timeout(state.observation.max_age, source.health(&state, &config, &sample.entry, pid, intents)) => result,
         };
         let health = if let Ok(health) = response {
             health
@@ -185,7 +184,7 @@ pub(super) async fn sample_service_health(
                 sample.node.id,
                 "health",
                 started,
-                "three-second sampling deadline exceeded",
+                "sampling deadline exceeded",
             );
             NodeHealth::Unknown
         };

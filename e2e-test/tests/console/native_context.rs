@@ -9,16 +9,16 @@ use reqwest::{Client, Method};
 use serde_json::Value;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-pub(super) struct TestNativeContext {
-    pub(super) http: Client,
-    pub(super) base: String,
-    pub(super) kv: Arc<PaxosKvClient>,
-    pub(super) addresses: Vec<String>,
-    pub(super) management_seeds: Vec<String>,
+pub(crate) struct TestNativeContext {
+    pub(crate) http: Client,
+    pub(crate) base: String,
+    pub(crate) kv: Arc<PaxosKvClient>,
+    pub(crate) addresses: Vec<String>,
+    pub(crate) management_seeds: Vec<String>,
 }
 
 impl TestNativeContext {
-    pub(super) async fn connect() -> Self {
+    pub(crate) async fn connect() -> Self {
         let addresses = crate::common::management::addresses(3);
         let artifacts =
             PathBuf::from(std::env::var_os("CROWDB_E2E_ARTIFACTS").expect("fixture artifact directory"));
@@ -98,7 +98,7 @@ impl TestNativeContext {
         }
     }
 
-    pub(super) async fn api(&self, method: Method, path: &str, body: Value, status: u16) -> Value {
+    pub(crate) async fn api(&self, method: Method, path: &str, body: Value, status: u16) -> Value {
         crate::common::management::request(&self.http, &self.base, method, path, body, status).await
     }
 }

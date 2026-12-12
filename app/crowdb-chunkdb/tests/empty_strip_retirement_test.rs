@@ -385,8 +385,9 @@ async fn restarted_cleanup_releases_an_active_retired_strip_only_after_its_windo
     let retired = test.handler.query_chunk(&id).await.unwrap();
     assert_eq!(retired.cleanup_intents.len(), 1);
     assert_eq!(retired.cleanup_intents[0].not_before_ms, 0);
-    let fresh =
+    let mut fresh =
         ChunkdbHarness::start_with_reuse_delays(&test.cluster, Duration::from_millis(1), window).await;
+    let saved_topology = fresh.pause_and_clear_topology().await;
     assert_eq!(fresh.handler.query_chunk(&id).await.unwrap(), retired);
     let bindings = BindingCache::new();
     bindings
@@ -440,9 +441,7 @@ async fn restarted_cleanup_releases_an_active_retired_strip_only_after_its_windo
         .await
         .unwrap();
     assert_eq!(other_sealed.state, ChunkState::Sealed as i32);
-    fresh
-        .pool
-        .update_disk_id_lookup(&fresh.topology.snapshot().disk_groups());
+    fresh.topology.replace(saved_topology);
     let completed = run_task(pending.eligible_at_ms).await;
     assert_eq!(completed.state, ChunkTaskState::Completed, "{completed:?}");
     let current = fresh.handler.query_chunk(&id).await.unwrap();

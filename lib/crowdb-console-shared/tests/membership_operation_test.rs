@@ -12,7 +12,7 @@ mod default_preparation;
 #[path = "common/membership_nodes.rs"]
 mod membership_nodes;
 
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,6 +25,13 @@ use crowdb_protocol::kv_membership::{
     GroupMembershipState, GroupOperation, GroupOperationKind, GroupOperationState,
 };
 use membership_nodes::{record, replica_ids, single_member_group, single_member_group_layered, TestNode};
+
+#[path = "membership_operation/cleanup_bounds.rs"]
+mod cleanup_bounds;
+#[path = "membership_operation/registration.rs"]
+mod registration;
+#[path = "membership_operation/store_rollback.rs"]
+mod store_rollback;
 
 const ADD_ON_7: GroupOperationKind = GroupOperationKind::AddReplica { node_id: 7 };
 const ADD_ON_9: GroupOperationKind = GroupOperationKind::AddReplica { node_id: 9 };
@@ -79,21 +86,27 @@ fn replica_on(node: &TestNode) -> Option<(u64, bool)> {
     Some((replica.id, replica.voting))
 }
 
-/// The management router of a node that answers the installs of a
-/// membership epoch with `status` while it is not zero.
-fn installs_answered_with(status: &Arc<AtomicU16>) -> impl Fn(Router) -> Router {
-    use axum::response::IntoResponse;
+#[derive(Default)]
+struct InstallReplies {
+    status: AtomicU16,
+    requests: AtomicUsize,
+}
 
-    let status = Arc::clone(status);
-    move |router| {
+impl InstallReplies {
+    fn layer(self: &Arc<Self>, router: Router) -> Router {
+        use axum::response::IntoResponse;
+
         router.layer(axum::middleware::from_fn_with_state(
-            Arc::clone(&status),
-            |State(status): State<Arc<AtomicU16>>,
+            self.clone(),
+            |State(replies): State<Arc<Self>>,
              request: axum::extract::Request,
              next: axum::middleware::Next| async move {
-                let answer = status.load(Ordering::SeqCst);
-                if answer != 0 && request.headers().contains_key("x-crowdb-membership-epoch") {
-                    return StatusCode::from_u16(answer).unwrap().into_response();
+                if request.headers().contains_key("x-crowdb-membership-epoch") {
+                    replies.requests.fetch_add(1, Ordering::SeqCst);
+                    let answer = replies.status.load(Ordering::SeqCst);
+                    if answer != 0 {
+                        return StatusCode::from_u16(answer).unwrap().into_response();
+                    }
                 }
                 next.run(request).await
             },
@@ -345,11 +358,14 @@ async fn a_cancelled_operation_is_rolled_back() {
 /// recorded change with the replica that was created.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_operation_whose_install_is_refused_stops_until_it_is_tried_again() {
-    let refuse = Arc::new(AtomicU16::new(0));
-    let fixture = single_member_group_layered(installs_answered_with(&refuse)).await;
+    let refuse = Arc::new(InstallReplies::default());
+    let fixture = single_member_group_layered(|router| refuse.layer(router)).await;
     let ctx = &fixture.authority.ctx;
-    let node = TestNode::start(ctx, 7).await;
-    refuse.store(StatusCode::CONFLICT.as_u16(), Ordering::SeqCst);
+    let joining = Arc::new(InstallReplies::default());
+    let node = TestNode::start_layered(ctx, 7, |router| joining.layer(router)).await;
+    refuse
+        .status
+        .store(StatusCode::CONFLICT.as_u16(), Ordering::SeqCst);
     submit(ctx, ADD_ON_7).await;
     execute(ctx).await;
     let stopped = operation(ctx).await;
@@ -365,31 +381,118 @@ async fn an_operation_whose_install_is_refused_stops_until_it_is_tried_again() {
     ));
     assert_eq!(replica_on(&node), Some((2, false)));
 
-    // A stopped operation is left alone.
-    execute(ctx).await;
-    assert_eq!(operation(ctx).await, stopped);
+    let requests = || {
+        (
+            refuse.requests.load(Ordering::SeqCst),
+            joining.requests.load(Ordering::SeqCst),
+        )
+    };
+    let before_retry = requests();
+    assert!(before_retry.0 > 0);
+    for _ in 0..4 {
+        execute(ctx).await;
+        assert_eq!(requests(), before_retry);
+        assert_eq!(operation(ctx).await, stopped);
+    }
 
-    refuse.store(0, Ordering::SeqCst);
+    refuse.status.store(0, Ordering::SeqCst);
     ctx.membership_ops().operations().retry(0, 1).await.unwrap();
     execute(ctx).await;
     let ended = operation(ctx).await;
     assert_eq!(ended.state, GroupOperationState::Succeeded, "{ended:?}");
+    assert_eq!(ended.id, stopped.id);
     assert_eq!(ended.replica_id, Some(2));
+    let after_retry = requests();
+    assert!(after_retry.0 > before_retry.0 && after_retry.1 > before_retry.1);
     let members = record(ctx).await;
     assert_eq!(members.installation, GroupMembershipState::Ready);
     assert_eq!((members.epoch, replica_ids(&members)), (2, vec![1, 2]));
     assert_eq!(replica_on(&node), Some((2, true)));
 }
 
+/// Group 0 keeps the original install pending until every member's directory sync succeeds.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_directory_sync_holds_the_change_in_installing() {
+    use crowdb_paxos_kv::cluster::node_config::{ConfigWritePoint, NodeConfig};
+    use std::fs;
+
+    let fixture = single_member_group().await;
+    let ctx = &fixture.authority.ctx;
+    let member = TestNode::start(ctx, 7).await;
+    submit(ctx, ADD_ON_7).await;
+    execute(ctx).await;
+    assert_eq!(operation(ctx).await.state, GroupOperationState::Succeeded);
+    let target = TestNode::start(ctx, 9).await;
+    let dir = &member.registry.config.config_root;
+    fs::write(dir.join("interrupt-install"), []).unwrap();
+    member
+        .store
+        .get_group(1)
+        .unwrap()
+        .node_config_store()
+        .unwrap()
+        .observe_writes_for_tests(|path, point| {
+            if point != ConfigWritePoint::AfterRename {
+                return;
+            }
+            let dir = path.parent().unwrap();
+            let config: NodeConfig = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            if config.group(0, 1).unwrap().membership_epoch == 3 && dir.join("interrupt-install").exists() {
+                fs::remove_file(dir.join("interrupt-install")).unwrap();
+                fs::rename(dir, dir.with_file_name("saved-config")).unwrap();
+                std::os::unix::fs::symlink("/dev/null", dir).unwrap();
+            }
+        })
+        .unwrap();
+    submit(ctx, ADD_ON_9).await;
+    let context = ctx.membership_ops();
+    let task = tokio::spawn(async move { executor::execute(&context, &always(), 0, 1).await });
+    let waiting = until(ctx, "the install reports the failed member", |op| {
+        op.waiting.contains("no answer")
+    })
+    .await;
+    assert!(dir.is_symlink(), "{waiting:?}");
+    assert_eq!(waiting.state, GroupOperationState::Running);
+    let installing = record(ctx).await;
+    assert!(matches!(
+        installing.installation,
+        GroupMembershipState::Installing { .. }
+    ));
+    assert_eq!(installing.epoch, 3);
+    assert_eq!(member.store.get_group(1).unwrap().membership_epoch(), 2);
+    fs::remove_file(dir).unwrap();
+    fs::rename(dir.with_file_name("saved-config"), dir).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), task)
+        .await
+        .unwrap()
+        .unwrap();
+    let ended = operation(ctx).await;
+    assert_eq!(
+        (ended.id, ended.state),
+        (waiting.id, GroupOperationState::Succeeded)
+    );
+    let ready = record(ctx).await;
+    assert_eq!(ready.installation, GroupMembershipState::Ready);
+    assert_eq!(
+        (ready.epoch, ready.members),
+        (installing.epoch, installing.members)
+    );
+    assert_eq!(member.store.get_group(1).unwrap().membership_epoch(), 3);
+    assert_eq!(replica_on(&target), Some((3, true)));
+}
+
 /// An executor that loses the lead after the change was recorded leaves it
 /// recorded. The next leader completes it: no replica is created again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_operation_left_after_its_change_was_recorded_is_completed() {
-    let unanswered = Arc::new(AtomicU16::new(0));
-    let fixture = single_member_group_layered(installs_answered_with(&unanswered)).await;
+    let unanswered = Arc::new(InstallReplies::default());
+    let fixture = single_member_group_layered(|router| unanswered.layer(router)).await;
     let ctx = &fixture.authority.ctx;
     let node = TestNode::start(ctx, 7).await;
-    unanswered.store(StatusCode::SERVICE_UNAVAILABLE.as_u16(), Ordering::SeqCst);
+    unanswered
+        .status
+        .store(StatusCode::SERVICE_UNAVAILABLE.as_u16(), Ordering::SeqCst);
     submit(ctx, ADD_ON_7).await;
     let leads = Arc::new(AtomicBool::new(true));
     let (context, probe) = (ctx.membership_ops(), while_set(&leads));
@@ -411,7 +514,7 @@ async fn an_operation_left_after_its_change_was_recorded_is_completed() {
         GroupMembershipState::Installing { .. }
     ));
 
-    unanswered.store(0, Ordering::SeqCst);
+    unanswered.status.store(0, Ordering::SeqCst);
     execute(ctx).await;
     let ended = operation(ctx).await;
     assert_eq!(ended.state, GroupOperationState::Succeeded, "{ended:?}");
@@ -427,11 +530,13 @@ async fn an_operation_left_after_its_change_was_recorded_is_completed() {
 /// the request and completes the change. Nothing is rolled back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancel_that_meets_a_recorded_change_does_not_roll_it_back() {
-    let unanswered = Arc::new(AtomicU16::new(0));
-    let fixture = single_member_group_layered(installs_answered_with(&unanswered)).await;
+    let unanswered = Arc::new(InstallReplies::default());
+    let fixture = single_member_group_layered(|router| unanswered.layer(router)).await;
     let ctx = &fixture.authority.ctx;
     let node = TestNode::start(ctx, 7).await;
-    unanswered.store(StatusCode::SERVICE_UNAVAILABLE.as_u16(), Ordering::SeqCst);
+    unanswered
+        .status
+        .store(StatusCode::SERVICE_UNAVAILABLE.as_u16(), Ordering::SeqCst);
     submit(ctx, ADD_ON_7).await;
     let context = ctx.membership_ops();
     let task = tokio::spawn(async move { executor::execute(&context, &always(), 0, 1).await });
@@ -464,7 +569,7 @@ async fn a_cancel_that_meets_a_recorded_change_does_not_roll_it_back() {
         GroupMembershipState::Installing { .. }
     ));
 
-    unanswered.store(0, Ordering::SeqCst);
+    unanswered.status.store(0, Ordering::SeqCst);
     tokio::time::timeout(Duration::from_secs(30), task)
         .await
         .expect("the change is completed")
@@ -775,8 +880,8 @@ async fn the_group_of_a_member_that_a_change_took_out_is_cleaned_up() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_orphan_install_is_resumed_only_by_its_matching_operation() {
     use crowdb_paxos_kv_client::membership_ops::{add_replica, remove_replica, submission};
-    let answer = Arc::new(AtomicU16::new(0));
-    let fixture = single_member_group_layered(installs_answered_with(&answer)).await;
+    let answer = Arc::new(InstallReplies::default());
+    let fixture = single_member_group_layered(|router| answer.layer(router)).await;
     let ctx = &fixture.authority.ctx;
     let target = TestNode::start(ctx, 7).await;
     let membership = ctx.membership_ops();
@@ -785,7 +890,9 @@ async fn an_orphan_install_is_resumed_only_by_its_matching_operation() {
         unreachable: false,
     };
     for kind in [ADD_ON_7, remove] {
-        answer.store(StatusCode::CONFLICT.as_u16(), Ordering::SeqCst);
+        answer
+            .status
+            .store(StatusCode::CONFLICT.as_u16(), Ordering::SeqCst);
         match kind {
             GroupOperationKind::AddReplica { .. } => {
                 add_replica(&membership, 0, 1, 7).await.unwrap_err();
@@ -823,7 +930,7 @@ async fn an_orphan_install_is_resumed_only_by_its_matching_operation() {
         assert_eq!(operation(ctx).await.state, GroupOperationState::Failed);
         assert_eq!(record(ctx).await, installing);
 
-        answer.store(0, Ordering::SeqCst);
+        answer.status.store(0, Ordering::SeqCst);
         let requested = submission::submit(&membership, 0, 1, kind).await.unwrap();
         execute(ctx).await;
         let ended = operation(ctx).await;

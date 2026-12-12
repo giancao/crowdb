@@ -11,9 +11,12 @@ use crowdb_protocol::chunkdb::rpc::Strip;
 use crowdb_protocol::diskdb::rpc::Segment;
 use crowdb_rpc_ffi::OwnedPayload;
 
+type AlternateMirrorReads = tokio::task::JoinSet<(usize, Segment, ReadResult<OwnedPayload>)>;
+
 struct MirrorViews {
     range: usize,
-    sequence: u32,
+    sequence: u16,
+    phys_offset: u64,
     candidates: Vec<(Segment, OwnedPayload)>,
 }
 
@@ -29,6 +32,7 @@ impl MirrorViews {
         (!failed_segments.is_empty()).then(|| StripFailureObservation {
             strip_sequence: self.sequence,
             range_start: verified.start,
+            phys_offset: self.phys_offset,
             failed_segments,
             served_segments: Vec::new(),
         })
@@ -113,13 +117,12 @@ impl ChunkReader {
         }
     }
 
-    async fn verify_mirror_combinations<T>(
+    fn spawn_alternate_mirror_reads(
         &self,
         layout: &LayoutSnapshot,
-        mut physical: PartialReadResult,
+        physical: &PartialReadResult,
         observations: &[StripFailureObservation],
-        verify: &impl Fn(&PartialReadResult) -> ReadResult<T>,
-    ) -> ReadResult<Option<(T, Vec<StripFailureObservation>)>> {
+    ) -> (Vec<MirrorViews>, AlternateMirrorReads) {
         let mut parts = Vec::new();
         let mut reads = tokio::task::JoinSet::new();
         for observation in observations {
@@ -148,6 +151,7 @@ impl ChunkReader {
             parts.push(MirrorViews {
                 range,
                 sequence: strip.strip_sequence,
+                phys_offset: observation.phys_offset,
                 candidates: vec![(*served, fragment.data.clone())],
             });
             for &alternate in &mirror.segments {
@@ -159,7 +163,7 @@ impl ChunkReader {
                     one.segments = vec![alternate];
                 }
                 let reader = self.strip_reader.clone();
-                let offset = fragment.start - u64::from(strip.chunk_offset) * 1024;
+                let offset = observation.phys_offset;
                 let length = fragment.end - fragment.start;
                 reads.spawn(async move {
                     let bytes = reader
@@ -170,6 +174,17 @@ impl ChunkReader {
                 });
             }
         }
+        (parts, reads)
+    }
+
+    async fn verify_mirror_combinations<T>(
+        &self,
+        layout: &LayoutSnapshot,
+        mut physical: PartialReadResult,
+        observations: &[StripFailureObservation],
+        verify: &impl Fn(&PartialReadResult) -> ReadResult<T>,
+    ) -> ReadResult<Option<(T, Vec<StripFailureObservation>)>> {
+        let (mut parts, mut reads) = self.spawn_alternate_mirror_reads(layout, &physical, observations);
         while let Some(reply) = tokio::time::timeout_at(layout.deadline.into(), reads.join_next())
             .await
             .map_err(|_| ReadError::LayoutExpired)?

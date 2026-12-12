@@ -29,7 +29,6 @@ use crowdb_access_iceberg::{
     file::{ContentFormat, FileRepository},
     manifest::{SnapshotFileSource, SnapshotManifestSource},
     record::StorageRecord,
-    table::head_key,
 };
 use std::sync::{atomic::Ordering, Arc};
 
@@ -133,7 +132,7 @@ async fn candidate_sources_separate_reachable_history_from_new_definition_bound_
             upload
         );
         let foreign = crowdb_access_iceberg::file::TableLocation {
-            storage_namespace: None,
+            storage_namespace: crowdb_access_iceberg::key::NamespaceId::random(),
             catalog: fixture.namespace.context.catalog,
             table: crowdb_access_iceberg::key::TableId::random(),
         }
@@ -158,7 +157,7 @@ async fn a_head_change_during_canonical_manifest_reads_discards_the_recovered_co
     fixture
         .namespace
         .put(
-            head_key(head.catalog, head.table),
+            crowdb_access_iceberg::table::storage_head_key(head.storage_location()),
             StorageRecord::TableHead(Box::new(head)),
         )
         .await;
@@ -224,7 +223,7 @@ async fn changed_head_and_retired_catalog_invalidate_prepared_provenance() {
     fixture
         .namespace
         .put(
-            head_key(head.catalog, head.table),
+            crowdb_access_iceberg::table::storage_head_key(head.storage_location()),
             StorageRecord::TableHead(Box::new(head)),
         )
         .await;

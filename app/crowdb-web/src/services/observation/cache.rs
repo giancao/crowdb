@@ -16,7 +16,6 @@ use std::{
 };
 use tokio::{sync::Notify, time::Instant};
 
-pub(super) const MAX_AGE: Duration = Duration::from_secs(3);
 pub(super) type ServiceKey = (u64, String);
 
 #[derive(Default)]
@@ -101,6 +100,7 @@ impl Inventory {
         binding: Option<&NodeBinding>,
         node: Option<&NodeEntry>,
         entry: &ServerEntry,
+        max_age: Duration,
     ) -> (Option<u32>, NodeHealth, bool, bool) {
         let Some(node) = node.filter(|_| self.binding.as_ref() == binding && binding.is_some()) else {
             return (None, NodeHealth::Unknown, false, false);
@@ -110,16 +110,16 @@ impl Inventory {
         let process = self
             .processes
             .get(&key)
-            .filter(|fact| valid(&fact.sample) && fact.started.elapsed() <= MAX_AGE);
+            .filter(|fact| valid(&fact.sample) && fact.started.elapsed() <= max_age);
         let pid = process.and_then(|fact| fact.pid);
         let fresh_intent = self
             .authority
             .as_ref()
-            .is_some_and(|authority| authority.started.elapsed() <= MAX_AGE);
+            .is_some_and(|authority| authority.started.elapsed() <= max_age);
         let health = self
             .health
             .get(&key)
-            .filter(|fact| valid(&fact.sample) && fact.started.elapsed() <= MAX_AGE)
+            .filter(|fact| valid(&fact.sample) && fact.started.elapsed() <= max_age)
             .filter(|_| entry.service_type != ServiceType::AccessServer || fresh_intent)
             .map_or(NodeHealth::Unknown, |fact| fact.health);
         let pending = fresh_intent

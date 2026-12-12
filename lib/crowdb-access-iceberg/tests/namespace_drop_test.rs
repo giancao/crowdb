@@ -114,7 +114,6 @@ async fn nonempty_drop_restores_ready_without_changing_name_or_properties() {
         .unwrap()
         .unwrap();
     assert_eq!(restored.lifecycle, NamespaceLifecycle::Ready);
-    assert_eq!(restored.pending_operation, None);
     assert_eq!(restored.property_revision, authority.property_revision);
     assert_eq!(restored.name_epoch, authority.name_epoch);
     assert_eq!(restored.admission_fence, authority.admission_fence + 2);

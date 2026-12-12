@@ -66,7 +66,7 @@ pub(super) async fn seed_table(
 pub(super) async fn seed_head(store: &RoutedCatalogStore, context: CatalogContext) -> TableId {
     let table = TableId::random();
     let location = TableLocation {
-        storage_namespace: Some(NamespaceId::from_bytes(table.as_bytes()).unwrap()),
+        storage_namespace: NamespaceId::from_bytes(table.as_bytes()).unwrap(),
         catalog: context.catalog,
         table,
     };
@@ -89,7 +89,7 @@ pub(super) async fn seed_head(store: &RoutedCatalogStore, context: CatalogContex
     };
     let key = storage_head_key(TableLocation {
         catalog: context.catalog,
-        storage_namespace: Some(NamespaceId::from_bytes(table.as_bytes()).unwrap()),
+        storage_namespace: NamespaceId::from_bytes(table.as_bytes()).unwrap(),
         table,
     })
     .encode()
@@ -105,7 +105,7 @@ pub(super) async fn seed_head(store: &RoutedCatalogStore, context: CatalogContex
 pub(super) async fn tombstone_head(store: &RoutedCatalogStore, context: CatalogContext, table: TableId) {
     let key = storage_head_key(TableLocation {
         catalog: context.catalog,
-        storage_namespace: Some(NamespaceId::from_bytes(table.as_bytes()).unwrap()),
+        storage_namespace: NamespaceId::from_bytes(table.as_bytes()).unwrap(),
         table,
     });
     let previous = store.get(&key.encode().unwrap()).await.unwrap().unwrap();
@@ -149,7 +149,7 @@ async fn seed_file_records(
         let file = FileRecord {
             file: FileId::random(),
             location: TableLocation {
-                storage_namespace: Some(NamespaceId::from_bytes(table.as_bytes()).unwrap()),
+                storage_namespace: NamespaceId::from_bytes(table.as_bytes()).unwrap(),
                 catalog: context.catalog,
                 table,
             }
@@ -205,7 +205,7 @@ async fn seed_purge_marker_at(
     tombstone_head(store, context, table).await;
     let key = storage_head_key(TableLocation {
         catalog: context.catalog,
-        storage_namespace: Some(NamespaceId::from_bytes(table.as_bytes()).unwrap()),
+        storage_namespace: NamespaceId::from_bytes(table.as_bytes()).unwrap(),
         table,
     });
     let head = store.get(&key.encode().unwrap()).await.unwrap().unwrap();

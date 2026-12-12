@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! R74 usage aggregation tests — `DdbDisk::usage`,
+//! Usage aggregation tests — `DdbDisk::usage`,
 //! `DdbDiskGroup::aggregate_usage`, `DdbDiskGroup::zone_usage`.
 
 use std::sync::Arc;

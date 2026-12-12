@@ -34,16 +34,6 @@ pub struct InitSummary {
     pub nodes: Vec<(u64, u64)>,
 }
 
-/// Initialize the cluster by bootstrapping group 0 on the listed nodes.
-///
-/// # Errors
-/// Returns [`Error::Validation`] if `nodes` is empty;
-/// [`Error::NodeUnreachable`] if a node is not reachable;
-/// [`Error::UpstreamRpc`] if `system/init` fails on a node.
-pub async fn init(ctx: &OpContext, nodes: &[u64]) -> Result<InitSummary> {
-    init_internal(ctx, nodes, None).await
-}
-
 /// Initialize only after every selected KV server accepts the same durable operation.
 /// The caller persists the identity and configuration before invoking this path.
 ///
@@ -54,70 +44,17 @@ pub async fn init_prepared(
     nodes: &[u64],
     identity: &crowdb_protocol::mgmt::SystemBootstrapIdentity,
 ) -> Result<InitSummary> {
-    if nodes.is_empty()
-        || nodes
-            .iter()
-            .enumerate()
-            .any(|(index, node)| nodes[..index].contains(node))
-    {
+    if nodes.is_empty() || nodes.iter().collect::<HashSet<_>>().len() != nodes.len() {
         return Err(Error::Validation {
             field: "nodes".into(),
             message: "bootstrap members must be nonempty and distinct".into(),
         });
     }
-    init_internal(ctx, nodes, Some(identity)).await
-}
 
-/// Prepare every member before creating or wiring the system-group replicas.
-/// The caller supplies durable, validated membership and publishes its
-/// metadata afterward.
-async fn initialize_system_replicas(
-    ctx: &OpContext,
-    members: &[u64],
-    identity: &crowdb_protocol::mgmt::SystemBootstrapIdentity,
-) -> Result<InitSummary> {
-    if members.is_empty() || members.iter().collect::<HashSet<_>>().len() != members.len() {
-        return Err(Error::Validation {
-            field: "nodes".into(),
-            message: "bootstrap members must be nonempty and distinct".into(),
-        });
-    }
-    nodes::prepare(ctx, members, identity).await?;
-    let initialized = nodes::initialize(ctx, members, members.len() == 1, Some(identity)).await?;
-    nodes::wire(ctx, &initialized).await?;
-    Ok(InitSummary {
-        store_id: 0,
-        group_id: 0,
-        nodes: initialized,
-    })
-}
-
-async fn init_internal(
-    ctx: &OpContext,
-    nodes: &[u64],
-    identity: Option<&crowdb_protocol::mgmt::SystemBootstrapIdentity>,
-) -> Result<InitSummary> {
-    if nodes.is_empty() {
-        return Err(Error::Validation {
-            field: "nodes".into(),
-            message: "nodes list must not be empty".into(),
-        });
-    }
-
-    let mut seen = HashSet::new();
-    let mut target_nodes = nodes.to_vec();
-    target_nodes.retain(|nid| seen.insert(*nid));
-    let single_node = target_nodes.len() == 1;
-
-    let succeeded = if let Some(identity) = identity {
-        initialize_system_replicas(ctx, &target_nodes, identity)
-            .await?
-            .nodes
-    } else {
-        let initialized = nodes::initialize(ctx, &target_nodes, single_node, None).await?;
-        nodes::wire(ctx, &initialized).await?;
-        initialized
-    };
+    let single_node = nodes.len() == 1;
+    nodes::prepare(ctx, nodes, identity).await?;
+    let succeeded = nodes::initialize(ctx, nodes, single_node, identity).await?;
+    nodes::wire(ctx, &succeeded).await?;
 
     let store_nodes: Vec<u64> = succeeded.iter().map(|(n, _)| *n).collect();
 

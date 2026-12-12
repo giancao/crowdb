@@ -93,6 +93,7 @@ async fn assert_missing_creation_time(
     let request = FBDiskWriteRequest::create(
         &mut builder,
         &FBDiskWriteRequestArgs {
+            padding: None,
             id: 77,
             disk_id: Some(&disk),
             size: 4,

@@ -214,6 +214,7 @@ impl ChunkKvStorage {
             metadata_store_id,
             writer_lease_ms,
             mirrors,
+            0,
             crowdb_tree_ffi::TreeTuningOptions {
                 min_retained_roots: 1,
                 root_retention_duration_ms: 0,
@@ -232,6 +233,7 @@ impl ChunkKvStorage {
         metadata_store_id: u64,
         writer_lease_ms: u64,
         mirrors: u32,
+        strip_capacity_bytes: u32,
         tuning: crowdb_tree_ffi::TreeTuningOptions,
     ) -> Result<Self, StorageRuntimeError> {
         let native = crowdb_tree_ffi::Config {
@@ -246,7 +248,7 @@ impl ChunkKvStorage {
             super::TreeStorageOptions {
                 mirror_copies: mirrors,
                 chunk_capacity_bytes: 256 * 1024 * 1024,
-                strip_capacity_bytes: 0,
+                strip_capacity_bytes,
                 native,
                 ..super::TreeStorageOptions::default()
             },

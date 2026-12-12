@@ -53,6 +53,7 @@ rand = "0.8"
 futures = "0.3"
 
 [dev-dependencies]
+crowdb-paxos-kv-client = { path = "../../lib/crowdb-paxos-kv-client", features = ["test-util"] }
 crowdb-paxos-kv-server = { path = "../crowdb-paxos-kv-server" }
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
@@ -64,7 +65,7 @@ crowdb-test-harness = { path = "../../lib/crowdb-test-harness" }
 tower = { version = "0.5", features = ["util"] }
 reqwest = { version = "0.12", features = ["json"] }
 serde_json = "1"
-crowdb-diskdb = { path = "../crowdb-diskdb" }
+crowdb-diskdb = { path = "../crowdb-diskdb", features = ["test-util"] }
 crowdb-chunkdb = { path = ".", features = ["test-util"] }
 
 crowdb-chunk-kv-server = { path = "../crowdb-chunk-kv-server", features = ["test-util"] }

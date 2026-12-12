@@ -244,7 +244,7 @@ TEST(PageCompression, DurablePageIsOneWriteFrameWithAClearTreeHeader)
         EXPECT_EQ(durable_blob_logical_len(blob.data(), blob.size()), blob.size());
         // Alignment padding after the footer does not change what is read.
         auto padded = blob;
-        padded.resize(blob.size() + 100, 0);
+        padded.insert(padded.end(), blob.begin(), blob.end());
         EXPECT_EQ(durable_blob_logical_len(padded.data(), padded.size()), blob.size());
         std::vector<uint8_t> back(kPb);
         DurablePageId        owner;

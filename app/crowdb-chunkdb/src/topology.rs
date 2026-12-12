@@ -182,6 +182,17 @@ impl TopologySnapshot {
         self.disks.get(&disk_id).copied()
     }
 
+    /// Resolve a disk's owning disk-group, including disks not currently `Up`.
+    #[must_use]
+    pub fn disk_group_for_disk(&self, disk_id: &DiskId) -> Option<DiskGroupId> {
+        self.disks.get(disk_id).map(|loc| loc.disk_group_id).or_else(|| {
+            self.disk_groups
+                .values()
+                .find(|dg| dg.value.disk_ids.contains(disk_id))
+                .map(|dg| dg.dg_id)
+        })
+    }
+
     #[must_use]
     pub fn disk_group_capacity(&self, dg_id: DiskGroupId) -> Option<&DiskGroupCapacity> {
         self.usage.get(&dg_id)
@@ -366,6 +377,12 @@ impl TopologyCache {
     /// Get a point-in-time snapshot clone for placement.
     pub fn snapshot(&self) -> TopologySnapshot {
         (*self.inner.load_full()).clone()
+    }
+
+    /// Resolve a disk's owning disk-group from the latest snapshot without cloning it.
+    #[must_use]
+    pub fn disk_group_for_disk(&self, disk_id: &DiskId) -> Option<DiskGroupId> {
+        self.inner.load().disk_group_for_disk(disk_id)
     }
 
     /// Replace the entire snapshot (periodic refresh).

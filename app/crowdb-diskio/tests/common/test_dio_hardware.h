@@ -13,7 +13,7 @@
 #include <gtest/gtest.h>
 #include <msg_type_generated.h>
 
-#if defined(CROWDB_HAVE_LIBURING)
+#ifdef CROWDB_HAVE_LIBURING
 #    include <fcntl.h>
 #    include <unistd.h>
 
@@ -47,7 +47,7 @@ class TestObservedEngine final : public IoEngine
                       std::function<void(int)> done) override
     {
         write_pointer.store(reinterpret_cast<uintptr_t>(data));
-        ParkedWrite write{disk, offset, data, size, std::move(done)};
+        ParkedWrite write{.disk = disk, .offset = offset, .data = data, .size = size, .done = std::move(done)};
         if (hold_writes.load(std::memory_order_acquire)) {
             parked.store(new ParkedWrite(std::move(write)), std::memory_order_release);
             return;
@@ -71,8 +71,9 @@ class TestObservedEngine final : public IoEngine
     void resume_write()
     {
         auto pending = std::unique_ptr<ParkedWrite>(parked.exchange(nullptr, std::memory_order_acq_rel));
-        if (pending != nullptr)
+        if (pending != nullptr) {
             start_write(std::move(*pending));
+        }
     }
 
   private:
@@ -95,18 +96,20 @@ struct TestDiskCall
     ~TestDiskCall()
     {
         release_data();
-        if (control != nullptr)
+        if (control != nullptr) {
             crowdb_rpc_buffer_release(control);
+        }
     }
 
     void release_data()
     {
-        if (data != nullptr)
+        if (data != nullptr) {
             crowdb_rpc_buffer_release(std::exchange(data, nullptr));
+        }
     }
 
-    static void complete(uint64_t, crowdb_rpc_buffer_t control, crowdb_rpc_buffer_t data, crowdb_rpc_status status,
-                         void *context)
+    static void complete(uint64_t /*unused*/, crowdb_rpc_buffer_t control, crowdb_rpc_buffer_t data,
+                         crowdb_rpc_status status, void *context)
     {
         const auto owner =
             std::unique_ptr<std::shared_ptr<TestDiskCall>>(static_cast<std::shared_ptr<TestDiskCall> *>(context));
@@ -137,8 +140,9 @@ class TestDioHardware : public ::testing::Test
     void SetUp() override
     {
         const auto *address = use_rdma ? std::getenv("CROWDB_RDMA_E2E_LISTEN_ADDR") : "127.0.0.1";
-        if (use_rdma && (std::getenv("CROWDB_RDMA_E2E") == nullptr || address == nullptr))
+        if (use_rdma && (std::getenv("CROWDB_RDMA_E2E") == nullptr || address == nullptr)) {
             GTEST_SKIP() << "set CROWDB_RDMA_E2E and local HCA address";
+        }
 #    ifndef CROWDB_RPC_HAVE_RDMA
         if (use_rdma)
             GTEST_SKIP() << "RDMA support not compiled";
@@ -152,7 +156,7 @@ class TestDioHardware : public ::testing::Test
         engine    = std::make_shared<TestObservedEngine>();
         auto disk = std::make_shared<BlockDisk>(
             DiskId{
-                7, 9
+                .high = 7, .low = 9
         },
             path.string(), engine, std::vector<Zone>{{.zone_index = 0, .base_offset = 0, .capacity = 4 * BLOCK}}, true);
         ASSERT_GE(disk->fd(), 0);
@@ -167,8 +171,9 @@ class TestDioHardware : public ::testing::Test
         config.send_arena_bytes                                          = 4 * BLOCK;
         config.receive_arena_bytes                                       = uint64_t{4} * (BLOCK + 1024);
         config.source_address                                            = address;
-        if (const auto *device = std::getenv("CROWDB_RDMA_DEVICE"))
+        if (const auto *device = std::getenv("CROWDB_RDMA_DEVICE")) {
             config.device = device;
+        }
         server = std::make_unique<crowdb::rpc::RpcServer>();
         ASSERT_TRUE(server->configure_rdma(config, use_rdma, allow_tcp_fallback, use_rdma));
         ASSERT_TRUE(server->listen(address, 0));
@@ -197,28 +202,33 @@ class TestDioHardware : public ::testing::Test
 
     void TearDown() override
     {
-        if (engine != nullptr)
+        if (engine != nullptr) {
             engine->resume_write();
+        }
         if (peer != nullptr) {
             peer->close();
             rpc.fail_all(peer.get(), crowdb::rpc::RpcError::ConnectionClosed);
         }
-        if (client != nullptr)
+        if (client != nullptr) {
             client->stop();
-        if (server != nullptr)
+        }
+        if (server != nullptr) {
             server->stop();
+        }
         service.reset();
         disks.reset();
         engine.reset();
-        if (!path.empty())
+        if (!path.empty()) {
             std::filesystem::remove(path);
+        }
     }
 
     template <typename Predicate> bool wait_for(Predicate predicate)
     {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (!predicate() && std::chrono::steady_clock::now() < deadline)
+        while (!predicate() && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
         return predicate();
     }
 
@@ -236,10 +246,12 @@ class TestDioHardware : public ::testing::Test
                 proto::CreateFBDiskWriteRequest(builder, id, 0, &disk, 0, uint64_t{index} * BLOCK, BLOCK, 0, now));
             type = static_cast<uint16_t>(crowdb::rpc::proto::FBMsgType_EDiskWriteRequest);
             data = client->transport()->allocate_producer_buffer(BLOCK, use_rdma);
-            if (data == nullptr)
+            if (data == nullptr) {
                 return nullptr;
-            for (uint32_t byte = 0; byte < BLOCK; ++byte)
-                data->data[byte] = static_cast<uint8_t>(byte * 131U + index);
+            }
+            for (uint32_t byte = 0; byte < BLOCK; ++byte) {
+                data->data[byte] = static_cast<uint8_t>((byte * 131U) + index);
+            }
             data->len = BLOCK;
         }
         else {
@@ -248,8 +260,9 @@ class TestDioHardware : public ::testing::Test
         }
         auto *control = client->pool()->alloc(builder.GetSize());
         if (control == nullptr) {
-            if (data != nullptr)
+            if (data != nullptr) {
                 data->release();
+            }
             return nullptr;
         }
         control->write(builder.GetBufferPointer(), builder.GetSize());

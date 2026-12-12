@@ -29,17 +29,24 @@ pub async fn publish_disk(hardware: &HardwareClient) {
         )
         .await
         .unwrap();
-    hardware
-        .add_disk(
-            1,
-            1,
-            11,
-            &DiskId { high: 0, low: 11 },
-            &DiskValue {
-                status: HwStatus::Up as i32,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let key = crowdb_protocol::key::DiskKey {
+        rack_id: 1,
+        node_id: 1,
+        disk_group_id: 11,
+        disk_id: DiskId { high: 0, low: 11 },
+    };
+    crowdb_paxos_kv_client::test_storage::admit_metadata_disk(
+        hardware,
+        &key,
+        DiskValue {
+            status: HwStatus::Up as i32,
+            capacity_units: 64,
+            zone_size_units: 64,
+            zone_count: 1,
+            unit_size_bytes: 4096,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
 }

@@ -80,6 +80,7 @@ fn supports_attachment(command: &crate::Domain) -> bool {
                 | PaxosKvVerb::Replica(_)
                 | PaxosKvVerb::Data(_)
         } | Domain::S3 { .. }
+            | Domain::Chunk { .. }
             | Domain::Bench {
                 verb: BenchVerb::Diskdb(_) | BenchVerb::Chunkdb(_) | BenchVerb::Chunkio(_) | BenchVerb::S3(_)
             }

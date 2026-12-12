@@ -288,8 +288,7 @@ impl ZoneKey {
 
 /// Key for an allocated block range.
 /// Binary layout: `magic | 0x0006 | disk_id:16 bytes | zone_index:u32 BE |
-/// unit_offset:u64 BE | allocation_ts:u64 BE`. Total 39 bytes. Binary-only
-/// (data-group key). Legacy 31-byte keys decode with `allocation_ts = 0`.
+/// unit_offset:u64 BE`. Total 31 bytes (data-group key).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BusyBlockKey {
     pub disk_id: DiskId,
@@ -348,7 +347,7 @@ impl BusyBlockKey {
 
 /// Key for a freed block range.
 /// Binary layout: `magic | 0x0007 | disk_id:16 bytes | zone_index:u32 BE |
-/// unit_offset:u64 BE`. Total 31 bytes. Binary-only (data-group key).
+/// unit_offset:u64 BE | allocation_ts:u64 BE`. Total 39 bytes (data-group key).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FreeBlockKey {
     pub disk_id: DiskId,

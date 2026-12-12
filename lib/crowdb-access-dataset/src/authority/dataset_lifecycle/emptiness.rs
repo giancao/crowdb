@@ -20,7 +20,7 @@ impl DatasetAuthority {
                 return Err(AuthorityError::DatasetNotEmpty);
             }
         }
-        for prefix in [key::SNAPSHOT_PREFIX, b"DS\0U\0", b"DS\0CD\0"] {
+        for prefix in [key::SNAPSHOT_PREFIX, b"DS\0U\0"] {
             let mut scope = prefix.to_vec();
             scope.extend(identity.key()?);
             let mut after = None;
@@ -51,7 +51,7 @@ impl DatasetAuthority {
                         if key.len() == scope.len() + 16 && !crate::upload::reclaimed_session(&value.bytes)? {
                             return Err(AuthorityError::DatasetNotEmpty);
                         }
-                    } else if prefix == crate::key::SNAPSHOT_PREFIX {
+                    } else {
                         let id =
                             SnapshotId::from_bytes(key.get(scope.len()..).ok_or(AuthorityError::Corrupt)?)?;
                         let completed = match self.inspect_snapshot_lifecycle(identity, id, cancel).await {
@@ -72,9 +72,6 @@ impl DatasetAuthority {
                         if !completed {
                             return Err(AuthorityError::DatasetNotEmpty);
                         }
-                    } else {
-                        // Legacy draft facts remain resources until their retirement contract removes them.
-                        return Err(AuthorityError::DatasetNotEmpty);
                     }
                 }
                 after = page.after;

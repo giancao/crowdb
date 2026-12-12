@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! Safe Rust async facade over the crowdb-rpc C ABI (R104).
+//! Safe Rust async facade over the crowdb-rpc C ABI.
 //!
 //! The C++ engine runs its own I/O threads; this crate is a thin async
 //! facade that submits requests and awaits completions via oneshot

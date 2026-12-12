@@ -1,3 +1,4 @@
+use bincode::Options;
 use crowdb_protocol::chunkdb::rpc::Location;
 use crowdb_protocol::common::ChunkId;
 use sha2::{Digest, Sha256};
@@ -84,17 +85,7 @@ impl FileContent {
         let Self::Locations { bytes, etag } = self else {
             return Ok(None);
         };
-        validate_etag(etag)?;
-        if bytes.len() < 8 || bytes.len() > crate::record::MAX_RECORD_BYTES - 4096 {
-            return Err(ValidationError::RecordTooLarge);
-        }
-        let count = u64::from_le_bytes(bytes[..8].try_into().map_err(|_| ValidationError::Record)?);
-        if count > 1250 {
-            return Err(ValidationError::RecordTooLarge);
-        }
-        let locations: Vec<Location> = bincode::deserialize(bytes).map_err(|_| ValidationError::Record)?;
-        validate_locations(&locations, length)?;
-        Ok(Some(locations))
+        decode_locations(bytes, etag, length).map(Some)
     }
 
     #[must_use]
@@ -177,6 +168,29 @@ impl FileContent {
         }
         Ok(Some(decoded))
     }
+}
+
+pub(super) fn decode_locations(
+    bytes: &[u8],
+    etag: &str,
+    length: u64,
+) -> Result<Vec<Location>, ValidationError> {
+    validate_etag(etag)?;
+    if bytes.len() < 8 || bytes.len() > crate::record::MAX_RECORD_BYTES - 4096 {
+        return Err(ValidationError::RecordTooLarge);
+    }
+    let count = u64::from_le_bytes(bytes[..8].try_into().map_err(|_| ValidationError::Record)?);
+    if count > 1250 {
+        return Err(ValidationError::RecordTooLarge);
+    }
+    let locations: Vec<Location> = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(bytes.len() as u64)
+        .reject_trailing_bytes()
+        .deserialize(bytes)
+        .map_err(|_| ValidationError::Record)?;
+    validate_locations(&locations, length)?;
+    Ok(locations)
 }
 
 fn validate_locations(locations: &[Location], length: u64) -> Result<(), ValidationError> {

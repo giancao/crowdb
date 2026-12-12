@@ -191,7 +191,7 @@ pub(crate) async fn removed(
         .map_err(map_config_err)?;
     match removal {
         Removal::Done => Ok(StatusCode::NO_CONTENT),
-        Removal::Going => Ok(StatusCode::ACCEPTED),
+        Removal::Going(_) => Ok(StatusCode::ACCEPTED),
         Removal::Rested(operation) => Err(err_409(membership_operation::rested(&operation))),
     }
 }

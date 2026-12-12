@@ -8,7 +8,7 @@ use crowdb_access_iceberg::operation::PayloadReference;
 
 pub fn session() -> MultipartSession {
     let table = TableLocation {
-        storage_namespace: None,
+        storage_namespace: crowdb_access_iceberg::key::NamespaceId::random(),
         catalog: CatalogId::random(),
         table: TableId::random(),
     };
@@ -35,12 +35,9 @@ pub fn session() -> MultipartSession {
             ttl_ms: 1000,
         },
         phase: MultipartPhase::Open,
-        part_count: 0,
-        staged_bytes: 0,
+
         completion: None,
         published: None,
-        pending: None,
-        credit: None,
     }
 }
 
@@ -56,13 +53,9 @@ pub fn completion(session: &MultipartSession) -> MultipartCompletion {
         progress: AssemblyProgress {
             selection: [3; 32],
             next_part: 0,
-            part_offset: 0,
+
             completed_bytes: 0,
-            writer: None,
-            active: None,
-            part_digest: None,
         },
-        candidate: None,
         publication: None,
     }
 }

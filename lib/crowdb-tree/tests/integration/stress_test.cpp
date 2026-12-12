@@ -174,7 +174,7 @@ TEST(Stress, ConcurrentReadersSingleWriter)
     }
 }
 
-// plan-tree #5 B3: scan() no longer holds write_mutex_ (epoch guard only),
+// scan() no longer holds write_mutex_ (epoch guard only),
 // walking L1 leaf-by-leaf along the index path instead of materializing the whole
 // tree under a lock. Unlike ConcurrentReadersSingleWriter above (which mostly
 // exercises get() and only checks scan() once at the end), this test hammers

@@ -66,11 +66,10 @@ impl TestHandoffStore {
 
     fn fault_for(&self, key: &[u8], expected: Option<&[u8]>) -> usize {
         let target = match StorageKey::decode(key).unwrap() {
-            StorageKey::Legacy(IcebergKey::Catalog { scope, .. }) => match scope {
+            StorageKey::CatalogOrSystem(IcebergKey::Catalog { scope, .. }) => match scope {
                 CatalogScope::GcTask => TestWrite::Task,
                 CatalogScope::GcClaim => TestWrite::Claim,
                 CatalogScope::GcCandidate => TestWrite::Candidate,
-                CatalogScope::FileLocation if expected.is_some() => TestWrite::Replacement,
                 _ => return 0,
             },
             StorageKey::NativeTable(_) if expected.is_some() => TestWrite::Replacement,
@@ -113,7 +112,7 @@ fn conflicting_value(key: &[u8], bytes: &[u8], fault: usize) -> Option<Vec<u8>> 
             }
             StorageRecord::GcTask(task) => task.revision += 1,
             StorageRecord::GcCandidate(candidate) => {
-                if let StorageKey::Legacy(IcebergKey::Catalog {
+                if let StorageKey::CatalogOrSystem(IcebergKey::Catalog {
                     scope: CatalogScope::GcClaim,
                     ..
                 }) = &key

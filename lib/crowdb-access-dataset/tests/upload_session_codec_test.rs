@@ -18,14 +18,14 @@ use upload::{TestPayload, TestStore};
 async fn retiring_a_saturated_resource_is_lossless_and_bounded_without_extra_rpc() {
     let test = TestCodecFixture::new(4, 4096).await;
     let before = test.raw().await;
-    assert!(before.len() > 200_000);
+    assert_eq!(before.len(), HEADER_BYTES + 16 * (4096 + 2));
     test.uploads.retire_owner(&test.key, owner(0xb0)).await.unwrap();
     assert_eq!(test.store.counts(), (1, 1));
     let bytes = test.raw().await;
     assert_eq!(bytes.len(), 65_604);
     assert!(bytes.starts_with(MAGIC));
     assert!(serde_json::from_slice::<UploadRecord>(&bytes).is_err());
-    let mut expected = test.legacy.clone();
+    let mut expected = test.original.clone();
     expected["version"] = json!(5);
     expected["owners"] = json!([owner(0xb1)]);
     assert_eq!(test.public().await, expected);
@@ -107,30 +107,24 @@ async fn every_session_writer_uses_the_codec_while_part_entries_remain_json() {
 }
 
 #[tokio::test]
-async fn old_json_versions_and_accepted_zero_identities_keep_the_same_public_values() {
-    for version in 2..=5 {
+async fn current_logical_versions_and_zero_identities_round_trip() {
+    for version in 4..=5 {
         let test = TestCodecFixture::new(version, if version == 5 { 4096 } else { 0 }).await;
-        assert_eq!(
-            test.restart().metadata(&test.key).await.unwrap().version,
-            version.max(4)
-        );
+        assert_eq!(test.restart().metadata(&test.key).await.unwrap().version, version);
         test.uploads.retire_owner(&test.key, owner(0xb0)).await.unwrap();
         assert!(test.raw().await.starts_with(MAGIC));
-        assert_eq!(
-            test.restart().metadata(&test.key).await.unwrap().version,
-            version.max(4)
-        );
+        assert_eq!(test.restart().metadata(&test.key).await.unwrap().version, version);
     }
     for retired in [false, true] {
         let test = TestCodecFixture::new(4, 0).await;
-        let mut value = test.legacy.clone();
+        let mut value = test.original.clone();
         let zero = [0_u8; 16];
         if retired {
             value["retired_owners"] = json!([zero]);
         } else {
             value["owners"] = json!([zero, owner(0xb0), owner(0xb1)]);
         }
-        test.install_json(&value).await;
+        test.install_record(&value).await;
         test.uploads.release(&test.key, owner(0xb0)).await.unwrap();
         assert!(test.raw().await.starts_with(MAGIC));
         value["owners"] = if retired {
@@ -144,12 +138,12 @@ async fn old_json_versions_and_accepted_zero_identities_keep_the_same_public_val
 }
 
 #[tokio::test]
-async fn live_identity_order_and_duplicates_survive_lossless_storage_migration() {
+async fn live_identity_order_and_duplicates_survive_release() {
     let test = TestCodecFixture::new(4, 2).await;
     let zero = [0_u8; 16];
-    let mut expected = test.legacy.clone();
+    let mut expected = test.original.clone();
     expected["owners"] = json!([owner(0xb1), owner(0xb0), owner(0xb1), zero]);
-    test.install_json(&expected).await;
+    test.install_record(&expected).await;
     test.uploads.release(&test.key, owner(0xb0)).await.unwrap();
     expected["owners"] = json!([owner(0xb1), owner(0xb1), zero]);
     assert_eq!(test.public().await, expected);
@@ -164,9 +158,9 @@ async fn live_identity_order_and_duplicates_survive_lossless_storage_migration()
 #[tokio::test]
 async fn the_maximum_resource_keeps_every_id_and_has_an_exact_fixed_size() {
     let test = TestCodecFixture::new(4, 4096).await;
-    let mut expected = test.legacy.clone();
+    let mut expected = test.original.clone();
     expected["owners"] = json!(vec![owner(0xb1); 256]);
-    test.install_json(&expected).await;
+    test.install_record(&expected).await;
     test.uploads.retire_owner(&test.key, owner(0xb0)).await.unwrap();
     let raw = test.raw().await;
     assert!(raw.starts_with(MAGIC));
@@ -176,47 +170,28 @@ async fn the_maximum_resource_keeps_every_id_and_has_an_exact_fixed_size() {
 }
 
 #[tokio::test]
-async fn legacy_json_keeps_the_entire_original_rejection_contract() {
+async fn retired_session_encodings_fail_before_mutation() {
     let test = TestCodecFixture::new(4, 0).await;
-    let original = test.legacy.clone();
-    let mut cases = Vec::new();
-    for (name, value) in [
-        ("version", json!(1)),
-        ("version", json!(6)),
-        ("length", json!(0)),
-        ("part_size", json!(0)),
-        ("part_size", json!(4 * 1024 * 1024 + 1)),
-        ("owners", json!(vec![owner(0xb1); 257])),
-        (
-            "retired_owners",
-            json!((0..4097).map(historical).collect::<Vec<_>>()),
-        ),
-        ("retired_owners", json!([historical(1), historical(0)])),
-        ("retired_owners", json!([historical(0), historical(0)])),
-        ("retired_owners", json!([owner(0xb0)])),
-    ] {
-        let mut value_record = original.clone();
-        value_record[name] = value;
-        cases.push(value_record);
+    let current = test.raw().await;
+    let mut formats = vec![serde_json::to_vec(&test.original).unwrap()];
+    for version in [2_u16, 3] {
+        let mut old = current.clone();
+        old[8..10].copy_from_slice(&version.to_le_bytes());
+        formats.push(old);
     }
-    let mut legacy = original.clone();
-    legacy["version"] = json!(2);
-    legacy["retired_owners"] = json!([historical(0)]);
-    cases.push(legacy);
-    let mut saturated = original.clone();
-    saturated["version"] = json!(5);
-    saturated["retired_owners"] = json!((0..4095).map(historical).collect::<Vec<_>>());
-    cases.push(saturated);
-    let mut too_many_parts = original;
-    too_many_parts["part_size"] = json!(1);
-    too_many_parts["length"] = json!(10_001);
-    cases.push(too_many_parts);
-    for value in cases {
-        test.install_json(&value).await;
+    for bytes in formats {
+        test.install(&bytes).await;
+        let before = test.store.counts();
         assert!(matches!(
             test.restart().metadata(&test.key).await,
             Err(UploadError::Integrity)
         ));
+        assert!(matches!(
+            test.uploads.claim(&test.key, owner(0xc0), 5).await,
+            Err(UploadError::Integrity)
+        ));
+        assert_eq!(test.store.counts().1, before.1);
+        assert_eq!(test.raw().await, bytes);
     }
 }
 
@@ -247,12 +222,15 @@ async fn unknown_codec_transitions_stop_without_confirmation_and_retry_from_dura
 }
 
 #[tokio::test]
-async fn paused_json_cas_cannot_restore_an_owner_after_binary_retirement() {
+async fn paused_claim_cas_cannot_restore_an_owner_after_retirement() {
     let test = TestCodecFixture::new(5, 4096).await;
     let old = test.raw().await;
-    let mut proposed = test.legacy.clone();
+    let mut proposed = test.original.clone();
     proposed["owners"] = json!([owner(0xb0), owner(0xb1), owner(0xc0)]);
-    let proposed = serde_json::to_vec(&serde_json::from_value::<UploadRecord>(proposed).unwrap()).unwrap();
+    let proposed = serde_json::from_value::<UploadRecord>(proposed)
+        .unwrap()
+        .encode_stored_for_tests()
+        .unwrap();
     test.uploads.retire_owner(&test.key, owner(0xb0)).await.unwrap();
     let outcome = test
         .store
@@ -283,7 +261,7 @@ async fn conflict_reuses_the_observed_binary_record_without_a_get_or_lost_releas
 }
 
 #[tokio::test]
-async fn a_legacy_json_claim_wins_before_conversion_and_survives_the_observed_retry() {
+async fn a_concurrent_claim_survives_the_observed_retirement_retry() {
     let test = TestCodecFixture::new(4, 2).await;
     test.store.fault.store(4, Ordering::Relaxed);
     test.uploads.retire_owner(&test.key, owner(0xb0)).await.unwrap();
@@ -302,10 +280,10 @@ async fn a_legacy_json_claim_wins_before_conversion_and_survives_the_observed_re
 async fn retirement_keeps_the_negative_owner_set_sorted_at_every_insertion_position() {
     for target in [historical(0), historical(3), historical(8)] {
         let test = TestCodecFixture::new(4, 0).await;
-        let mut expected = test.legacy.clone();
+        let mut expected = test.original.clone();
         let mut retired = vec![historical(2), historical(4), historical(6)];
         expected["retired_owners"] = json!(retired);
-        test.install_json(&expected).await;
+        test.install_record(&expected).await;
         test.uploads.retire_owner(&test.key, target).await.unwrap();
         assert_eq!(test.store.counts(), (1, 1));
         retired.push(target);
@@ -318,9 +296,9 @@ async fn retirement_keeps_the_negative_owner_set_sorted_at_every_insertion_posit
 #[tokio::test]
 async fn competing_retirement_recomputes_the_insertion_position_from_observed_bytes() {
     let test = TestCodecFixture::new(4, 0).await;
-    let mut expected = test.legacy.clone();
+    let mut expected = test.original.clone();
     expected["retired_owners"] = json!([historical(2), historical(4), historical(6)]);
-    test.install_json(&expected).await;
+    test.install_record(&expected).await;
     test.store.fault.store(5, Ordering::Relaxed);
     test.uploads.retire_owner(&test.key, historical(5)).await.unwrap();
     assert_eq!(test.store.fault.load(Ordering::Relaxed), 0);

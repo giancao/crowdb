@@ -11,8 +11,9 @@ namespace crowdb::rpc
 std::string RdmaTransport::connection_cache_status_json(const Connection &connection)
 {
     const auto *pools = static_cast<const ConnectionPools *>(connection.transport_context_.get());
-    if (pools == nullptr || pools->control_receive == nullptr)
+    if (pools == nullptr || pools->control_receive == nullptr) {
         return "null";
+    }
     const auto &budget = pools->control_receive->budget();
     StatusJson  status;
     status.number("bytes", budget.used());
@@ -130,8 +131,9 @@ std::string RdmaTransport::status_json() const
     status.null("quarantined_bytes");
     std::string depths = "[";
     for (const auto &queue : completion_queues_) {
-        if (depths.size() > 1)
+        if (depths.size() > 1) {
             depths += ',';
+        }
         depths += std::to_string(queue->effective_depth.load(std::memory_order_acquire));
     }
     status.raw("effective_cq_depths", depths + ']');

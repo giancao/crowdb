@@ -6,18 +6,15 @@
 use crowdb_paxos_kv_client::{BatchOp, Error as KvError, GetOutcome, ReadMode};
 use crowdb_protocol::common::{DiskId, HwStatus, NodeValue, RackValue};
 use crowdb_protocol::diskdb::rpc::{DiskGroupValue, DiskValue};
-use crowdb_protocol::key::{BindMapKey, DiskGroupKey, DiskKey, NodeKey, RackKey, TextKey};
+use crowdb_protocol::key::{BindMapKey, DiskGroupKey, NodeKey, RackKey, TextKey};
 use crowdb_protocol::DiskIdExt;
 
 use crate::config::{DiskEntry, DiskGroupEntry};
 use crate::error::{Error, Result};
-use crate::ops::hardware::{authority, validate_disk_input, AddDiskInput};
+use crate::ops::hardware::authority;
 use crate::ops::OpContext;
 
 const RETRIES: u64 = 10;
-
-mod batch;
-pub use batch::add_disks_to_group0;
 
 async fn rack_revision(ctx: &OpContext, rack_id: u64) -> Result<(String, RackValue, u64)> {
     let path = RackKey { rack_id }.to_path();
@@ -305,93 +302,6 @@ pub async fn remove_disk_group_from_group0(ctx: &OpContext, node_id: u64, dg_id:
     Err(KvError::OutcomeUnknown.into())
 }
 
-/// Add a validated disk and update its group membership in one confirmed write.
-///
-/// # Errors
-/// Returns a validation, authority, missing group, or conflicting disk error.
-pub async fn add_disk_to_group0(
-    ctx: &OpContext,
-    node_id: u64,
-    dg_id: u64,
-    input: &AddDiskInput,
-) -> Result<DiskEntry> {
-    authority::ready(ctx).await?;
-    let rack_id = node_location(&ctx.sysmd().list_nodes().await?, node_id)?;
-    let (entry, disk_id, value) = validate_disk_input(input, dg_id, rack_id, node_id)?;
-    ctx.sysmd()
-        .reserve_disk_id(&DiskKey {
-            rack_id,
-            node_id,
-            disk_group_id: dg_id,
-            disk_id,
-        })
-        .await?;
-    let group_path = DiskGroupKey {
-        rack_id,
-        node_id,
-        disk_group_id: dg_id,
-    }
-    .to_path();
-    let disk_path = DiskKey {
-        rack_id,
-        node_id,
-        disk_group_id: dg_id,
-        disk_id,
-    }
-    .to_path();
-    for attempt in 0..RETRIES {
-        let (rack_path, rack, revision) = rack_revision(ctx, rack_id).await?;
-        let (mut group, _) =
-            required::<DiskGroupValue>(ctx, &group_path, "disk_group", dg_id.to_string()).await?;
-        if ctx
-            .sysmd()
-            .disk_storage(&DiskKey {
-                rack_id,
-                node_id,
-                disk_group_id: dg_id,
-                disk_id,
-            })
-            .await?
-            .is_some()
-        {
-            return Err(Error::Conflict {
-                kind: "retained disk requires storage admission or recovery".into(),
-                id: input.disk_id.clone(),
-            });
-        }
-        if let Some(actual) = optional::<DiskValue>(ctx, &disk_path).await? {
-            if actual == value && group.disk_ids.contains(&disk_id) {
-                return Ok(entry);
-            }
-            return Err(Error::Conflict {
-                kind: "disk".into(),
-                id: input.disk_id.clone(),
-            });
-        }
-        if group.disk_ids.contains(&disk_id) {
-            return Err(Error::Conflict {
-                kind: "disk membership".into(),
-                id: input.disk_id.clone(),
-            });
-        }
-        group.disk_ids.push(disk_id);
-        group.disk_ids.sort_unstable_by_key(|id| (id.high, id.low));
-        if fenced(
-            ctx,
-            &rack_path,
-            &rack,
-            revision,
-            vec![put(&group_path, &group)?, put(&disk_path, &value)?],
-        )
-        .await?
-        {
-            return Ok(entry);
-        }
-        pause(attempt).await;
-    }
-    Err(KvError::OutcomeUnknown.into())
-}
-
 /// Return confirmed disks on one node and disk group.
 ///
 /// # Errors
@@ -405,98 +315,6 @@ pub async fn list_disks_from_group0(ctx: &OpContext, node_id: u64, dg_id: u64) -
     }
     disks.sort_unstable_by(|a, b| a.disk_id.cmp(&b.disk_id));
     Ok(disks)
-}
-
-/// Remove a disk and its group membership in one confirmed write.
-///
-/// # Errors
-/// Returns an authority error, missing disk, or membership conflict.
-pub async fn remove_disk_from_group0(
-    ctx: &OpContext,
-    node_id: u64,
-    dg_id: u64,
-    disk_id: &str,
-) -> Result<DiskEntry> {
-    authority::ready(ctx).await?;
-    let rack_id = node_location(&ctx.sysmd().list_nodes().await?, node_id)?;
-    let id = DiskId::from_display_string(disk_id).map_err(|message| Error::Validation {
-        field: "disk_id".into(),
-        message,
-    })?;
-    let group_path = DiskGroupKey {
-        rack_id,
-        node_id,
-        disk_group_id: dg_id,
-    }
-    .to_path();
-    let disk_path = DiskKey {
-        rack_id,
-        node_id,
-        disk_group_id: dg_id,
-        disk_id: id,
-    }
-    .to_path();
-    let mut removed = None;
-    for attempt in 0..RETRIES {
-        let (rack_path, rack, revision) = rack_revision(ctx, rack_id).await?;
-        if ctx
-            .sysmd()
-            .disk_storage(&DiskKey {
-                rack_id,
-                node_id,
-                disk_group_id: dg_id,
-                disk_id: id,
-            })
-            .await?
-            .is_some()
-        {
-            return Err(Error::Conflict {
-                kind: "retained disk requires Offline/Remove lifecycle".into(),
-                id: disk_id.into(),
-            });
-        }
-        let (mut group, _) =
-            required::<DiskGroupValue>(ctx, &group_path, "disk_group", dg_id.to_string()).await?;
-        let current = optional::<DiskValue>(ctx, &disk_path).await?;
-        if current.is_none() && !group.disk_ids.contains(&id) {
-            return removed.ok_or_else(|| Error::NotFound {
-                kind: "disk".into(),
-                id: disk_id.into(),
-            });
-        }
-        let value = current.ok_or_else(|| Error::Conflict {
-            kind: "disk membership".into(),
-            id: disk_id.into(),
-        })?;
-        if !value.device_path.is_empty() {
-            return Err(Error::Conflict {
-                kind: "legacy physical disk requires verified backing and Offline/Remove lifecycle".into(),
-                id: disk_id.into(),
-            });
-        }
-        if !group.disk_ids.contains(&id) {
-            return Err(Error::Conflict {
-                kind: "disk membership".into(),
-                id: disk_id.into(),
-            });
-        }
-        let entry = disk_entry(rack_id, node_id, dg_id, id, &value);
-        group.disk_ids.retain(|candidate| *candidate != id);
-        if fenced(
-            ctx,
-            &rack_path,
-            &rack,
-            revision,
-            vec![put(&group_path, &group)?, delete(&disk_path)],
-        )
-        .await?
-        {
-            return Ok(entry);
-        }
-        removed = Some(entry);
-        pause(attempt).await;
-    }
-    Err(KvError::OutcomeUnknown.into())
 }
 
 fn disk_entry(rack_id: u64, node_id: u64, dg_id: u64, disk_id: DiskId, value: &DiskValue) -> DiskEntry {

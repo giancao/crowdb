@@ -46,7 +46,7 @@ pub(super) fn admit_write(
     }
     let data_end = crate::storage::validate_write_bounds(*write, physical_limit)?;
     if crate::storage::padded_end(data_end, physical_limit)?
-        > state.initialized_capacity.load(Ordering::Acquire)
+        > state.validated_capacity.load(Ordering::Acquire)
     {
         return Err(StreamError::InvalidRequest(
             "stream write requires more allocated capacity".into(),

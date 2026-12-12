@@ -6,10 +6,8 @@ mod commit;
 mod complete;
 mod expiry;
 pub use expiry::SnapshotExpirySweep;
+mod evidence;
 mod identity;
-mod legacy;
-mod legacy_candidate;
-mod legacy_reclaim;
 mod opaque;
 mod partitions;
 mod receipt;
@@ -19,8 +17,8 @@ mod visibility;
 
 #[derive(Clone, Copy)]
 enum PublicationMode {
-    LegacyPrepare,
-    LegacyPublish,
+    V1Prepare,
+    V1Publish,
     Candidate(Option<crate::SplitRevisionId>),
     Resource(Option<crate::SplitRevisionId>),
 }
@@ -47,7 +45,6 @@ impl DatasetAuthority {
     }
 
     /// Publishes complete content using the caller token as the Snapshot identity.
-    /// Existing legacy token mappings remain readable; new requests create no mapping.
     /// Latest changes only after the immutable content is complete.
     ///
     /// # Errors
@@ -66,7 +63,7 @@ impl DatasetAuthority {
             parent,
             manifest_bytes,
             operation,
-            PublicationMode::LegacyPublish,
+            PublicationMode::V1Publish,
         )
         .await
     }
@@ -88,7 +85,7 @@ impl DatasetAuthority {
             parent,
             manifest_bytes,
             operation,
-            PublicationMode::LegacyPrepare,
+            PublicationMode::V1Prepare,
         )
         .await
     }
@@ -208,11 +205,11 @@ impl DatasetAuthority {
                     PublicationMode::Candidate(initial) | PublicationMode::Resource(initial) => initial,
                     _ => None,
                 },
+                resource.gc_after,
             ),
-            resource.gc_after,
         )
         .await?;
-        if !matches!(mode, PublicationMode::LegacyPublish) {
+        if !matches!(mode, PublicationMode::V1Publish) {
             return Ok(snapshot);
         }
         self.complete_snapshot_candidate(identity, snapshot).await?;

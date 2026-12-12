@@ -1,7 +1,6 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-use super::rows::IndexPosition;
 use super::{InspectionState, SnapshotSummary};
 use crate::{AuthorityError, MetadataScanBudget, SnapshotId, StoreError};
 use serde::{Deserialize, Serialize};
@@ -25,7 +24,7 @@ pub enum InspectionError {
     Cancelled,
 }
 
-/// Bounds the immutable source read for a complete legacy index rebuild.
+/// Bounds the immutable source read for an index rebuild from a published Manifest.
 #[derive(Clone, Copy, Debug)]
 pub struct InspectionPreparationLimits {
     pub source_bytes: usize,
@@ -63,15 +62,6 @@ pub struct InspectionPreparation {
     pub state: PreparationState,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct PreparationRecord {
-    pub version: u16,
-    pub source_sha256: [u8; 32],
-    pub progress: InspectionPreparation,
-    pub position: IndexPosition,
-}
-
 impl From<StoreError> for InspectionError {
     fn from(error: StoreError) -> Self {
         match error {
@@ -82,22 +72,6 @@ impl From<StoreError> for InspectionError {
     }
 }
 
-pub(super) fn decode_preparation(
-    bytes: &[u8],
-    snapshot: SnapshotId,
-) -> Result<PreparationRecord, InspectionError> {
-    if bytes.len() > 16 * 1024 {
-        return Err(InspectionError::Corrupt);
-    }
-    let record: PreparationRecord = serde_json::from_slice(bytes).map_err(|_| InspectionError::Corrupt)?;
-    if record.version != 1
-        || record.progress.snapshot != snapshot
-        || record.progress.rows_written != record.position.rows
-    {
-        return Err(InspectionError::Corrupt);
-    }
-    Ok(record)
-}
 pub(super) fn summary_progress(summary: &SnapshotSummary) -> InspectionPreparation {
     InspectionPreparation {
         snapshot: summary.snapshot,

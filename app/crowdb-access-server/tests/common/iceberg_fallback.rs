@@ -19,7 +19,7 @@ pub const TARGET: usize = 16 * crowdb_protocol::frame::MAX_FRAME_PAYLOAD_BYTES;
 
 pub fn admission(limit: u64) -> FileTransferAdmission {
     let grant = FileGrant {
-        storage_namespace: None,
+        storage_namespace: crowdb_access_iceberg::key::NamespaceId::random(),
         context: CatalogContext {
             catalog: CatalogId::random(),
             activation_epoch: 1,
@@ -34,7 +34,7 @@ pub fn admission(limit: u64) -> FileTransferAdmission {
         max_file_bytes: limit,
     };
     let location = TableLocation {
-        storage_namespace: None,
+        storage_namespace: grant.storage_namespace,
         catalog: grant.context.catalog,
         table: grant.table,
     }

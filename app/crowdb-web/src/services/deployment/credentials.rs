@@ -45,12 +45,15 @@ pub(super) async fn prepare(
             .map_err(|_| err_502("Existing Console credentials are invalid"))?;
         return Ok(());
     }
+    let config = server
+        .access_command_config(seeds, None)
+        .map_err(|_| err_502("Cannot prepare S3 credential command"))?;
     let output = tokio::time::timeout(
         Duration::from_secs(30),
         tokio::process::Command::new(&spec.program)
             .args(["s3", "ensure-user", "console-root"])
-            .env("CROWDB_MANAGEMENT_SEEDS", seeds.join(","))
-            .env("CROWDB_S3_MASTER_KEY", server.s3_master_key())
+            .arg("--config")
+            .arg(config.path())
             .kill_on_drop(true)
             .output(),
     )

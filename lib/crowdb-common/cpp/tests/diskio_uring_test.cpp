@@ -127,7 +127,7 @@ TEST(DiskIOUring, VectoredWriteAndDataSyncComplete)
     std::array<uint8_t, 3> left{1, 2, 3};
     std::array<uint8_t, 4> right{4, 5, 6, 7};
     std::array<iovec, 2>   iov{
-        {{left.data(), left.size()}, {right.data(), right.size()}}
+        {{.iov_base = left.data(), .iov_len = left.size()}, {.iov_base = right.data(), .iov_len = right.size()}}
     };
     std::atomic<bool> write_done{false};
     std::atomic<int>  write_result{-1};
@@ -480,4 +480,49 @@ TEST(DiskIOUring, IdleSubmissionDoesNotWaitForPollTimeout)
 
     ::close(fd);
     std::remove(path.c_str());
+}
+
+TEST(DiskIOUring, AutoRegisterBalancesAcrossPipelines)
+{
+    std::string path_a = temp_path();
+    std::string path_b = temp_path();
+    std::string path_c = temp_path();
+    int         fd_a   = ::open(path_a.c_str(), O_RDWR);
+    int         fd_b   = ::open(path_b.c_str(), O_RDWR);
+    int         fd_c   = ::open(path_c.c_str(), O_RDWR);
+    ASSERT_GE(fd_a, 0);
+    ASSERT_GE(fd_b, 0);
+    ASSERT_GE(fd_c, 0);
+    ASSERT_EQ(::ftruncate(fd_a, 4096), 0);
+    ASSERT_EQ(::ftruncate(fd_b, 4096), 0);
+    ASSERT_EQ(::ftruncate(fd_c, 4096), 0);
+
+    Topology topo;
+    topo.pipelines.push_back({.entries = 64, .mode = PollingMode::Classic});
+    topo.pipelines.push_back({.entries = 64, .mode = PollingMode::Classic});
+    DiskIOUring uring(std::move(topo));
+
+    size_t p_a = uring.register_fd(fd_a);
+    size_t p_b = uring.register_fd(fd_b);
+    EXPECT_NE(p_a, p_b);
+
+    // Unregistering fd_a frees its pipeline slot, so fd_c reuses p_a.
+    uring.unregister_fd(fd_a);
+    size_t p_c = uring.register_fd(fd_c);
+    EXPECT_EQ(p_c, p_a);
+
+    std::atomic<bool>    done{false};
+    std::vector<uint8_t> buf(4096, 0x3C);
+    uring.submit_write(fd_c, buf.data(), buf.size(), 0, [&](int) { done.store(true, std::memory_order_release); });
+    ASSERT_TRUE(wait_for([&] { return done.load(std::memory_order_acquire); }));
+    EXPECT_EQ(uring.pipeline_in_flight_count(p_c), 0U);
+
+    uring.unregister_fd(fd_b);
+    uring.unregister_fd(fd_c);
+    ::close(fd_a);
+    ::close(fd_b);
+    ::close(fd_c);
+    std::remove(path_a.c_str());
+    std::remove(path_b.c_str());
+    std::remove(path_c.c_str());
 }

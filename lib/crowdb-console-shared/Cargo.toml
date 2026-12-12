@@ -33,20 +33,20 @@ russh = "0.45"
 async-trait = "0.1"
 crowdb-protocol = { path = "../crowdb-protocol" }
 crowdb-paxos-kv-client = { path = "../crowdb-paxos-kv-client" }
+crowdb-chunkdb-client = { path = "../crowdb-chunkdb-client" }
 
 [dev-dependencies]
 bincode = "1"
 clap = { version = "4", features = ["derive"] }
 crowdb-paxos-kv-server = { path = "../../app/crowdb-paxos-kv-server" }
-crowdb-paxos-kv = { path = "../crowdb-paxos-kv" }
+crowdb-paxos-kv = { path = "../crowdb-paxos-kv", features = ["test-util"] }
 crowdb-console-shared = { path = ".", features = ["test-util"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net", "process", "signal", "test-util"] }
 axum = "0.7"
 # KV data-plane crowdb-rpc client for `tests/kv_e2e_test.rs` (C6's own crowdb-rpc
 # `KvClient` wrapper is gone; that test now exercises the real
 # `crowdb-paxos-kv-client` crate end-to-end instead).
-crowdb-paxos-kv-client = { path = "../crowdb-paxos-kv-client" }
-crowdb-chunkdb-client = { path = "../crowdb-chunkdb-client" }
+crowdb-paxos-kv-client = { path = "../crowdb-paxos-kv-client", features = ["test-util"] }
 crowdb-rpc-ffi = { path = "../crowdb-rpc/ffi", features = ["test-util"] }
 crowdb-test-harness = { path = "../crowdb-test-harness" }
 

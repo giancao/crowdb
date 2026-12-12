@@ -1,11 +1,8 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-use super::{codec, key, SplitHead, SplitLifecycleError};
-use crate::{
-    CommitAttempt, CommitGeneration, CommitTarget, DatasetAuthority, DatasetIdentity, SnapshotId,
-    SplitRevisionId, StoredValue, SuccessfulCommit,
-};
+use super::{key, SplitHead, SplitLifecycleError};
+use crate::{CommitGeneration, DatasetAuthority, DatasetIdentity, SnapshotId, SplitRevisionId, StoredValue};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -19,35 +16,6 @@ pub struct SplitHeadUpdate {
     pub revision: SplitRevisionId,
     pub expected_revision: Option<SplitRevisionId>,
     pub expected_head: Option<CommitGeneration>,
-}
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct CommittedSplitHead {
-    version: u16,
-    pub head: SplitHead,
-    pub attempt: CommitAttempt,
-}
-impl CommittedSplitHead {
-    pub(super) fn decode(bytes: &[u8]) -> Result<Self, SplitLifecycleError> {
-        let value: Self = codec::decode(bytes)?;
-        value.validate()?;
-        Ok(value)
-    }
-    fn validate(&self) -> Result<(), SplitLifecycleError> {
-        self.head.encode()?;
-        self.attempt.validate()?;
-        if self.version != 2
-            || self.head.version != 1
-            || self.attempt.target
-                != (CommitTarget::SplitRevision {
-                    snapshot: self.head.snapshot,
-                    revision: self.head.revision.ok_or(SplitLifecycleError::Corrupt)?,
-                })
-        {
-            return Err(SplitLifecycleError::Corrupt);
-        }
-        Ok(())
-    }
 }
 impl DatasetAuthority {
     /// Returns this Snapshot's current whole-set revision and exact CAS generation.
@@ -77,45 +45,6 @@ impl DatasetAuthority {
         }
         Ok(observed)
     }
-    pub(super) async fn split_revision_receipt(
-        &self,
-        identity: &DatasetIdentity,
-        snapshot: SnapshotId,
-        revision: SplitRevisionId,
-    ) -> Result<Option<SuccessfulCommit>, SplitLifecycleError> {
-        let target = CommitTarget::SplitRevision { snapshot, revision };
-        if let Some(stored) = self
-            .split_state_get(
-                &key::committed_revision(identity, snapshot, revision)
-                    .map_err(crate::AuthorityError::from)?,
-            )
-            .await?
-        {
-            let receipt = SuccessfulCommit::decode(&stored.bytes)?;
-            if receipt.attempt.target != target {
-                return Err(SplitLifecycleError::Corrupt);
-            }
-            return Ok(Some(receipt));
-        }
-        let Some(stored) = self
-            .split_state_get(&key::head(identity, snapshot).map_err(crate::AuthorityError::from)?)
-            .await?
-        else {
-            return Ok(None);
-        };
-        if SplitHead::decode(&stored.bytes).is_ok() {
-            return Ok(None);
-        }
-        let head = CommittedSplitHead::decode(&stored.bytes)?;
-        if head.attempt.target != target {
-            return Ok(None);
-        }
-        Ok(Some(SuccessfulCommit {
-            version: 1,
-            attempt: head.attempt,
-            committed_head: CommitGeneration::from_head(&stored.bytes),
-        }))
-    }
 }
 pub(super) fn reference(
     stored: Option<&StoredValue>,
@@ -127,11 +56,7 @@ pub(super) fn reference(
             generation: None,
         });
     };
-    let head = if let Ok(head) = SplitHead::decode(&stored.bytes) {
-        head
-    } else {
-        CommittedSplitHead::decode(&stored.bytes)?.head
-    };
+    let head = SplitHead::decode(&stored.bytes)?;
     if head.snapshot != snapshot {
         return Err(SplitLifecycleError::Corrupt);
     }

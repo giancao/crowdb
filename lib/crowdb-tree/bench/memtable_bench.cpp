@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-// MemTable ordered-container microbenchmark (plan-tree #9 / Q2).
+// MemTable ordered-container microbenchmark.
 //
 // Compares the containers considered for the MemTable (L0) against the workload
 // that matters: point-get (hit/miss), insert-fill, and ordered drain (what

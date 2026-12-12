@@ -539,6 +539,7 @@ async fn create_and_start_stores(
         if let Some(ref mr) = registry.metrics_registry {
             store.set_metrics_registry(Arc::clone(mr));
         }
+        store.cluster_id.clone_from(&registry.config.node.cluster_id);
         store.set_scan_byte_budget(registry.config.server.scan_byte_budget);
         store.set_peer_pool_size(registry.config.server.peer_pool_size);
         store.set_enable_nagle(registry.config.server.enable_nagle);

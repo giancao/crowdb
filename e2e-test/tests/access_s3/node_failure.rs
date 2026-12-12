@@ -147,19 +147,22 @@ async fn seed_hardware() {
                 node,
                 &DiskGroupValue {
                     status: HwStatus::Up as i32,
-                    disk_ids: vec![disk],
+                    disk_ids: Vec::new(),
                     ..Default::default()
                 },
             )
             .await
             .unwrap();
-        hardware
-            .add_disk(
-                node,
-                node,
-                node,
-                &disk,
-                &DiskValue {
+        crate::common::hardware::FixtureMedia::File
+            .install(
+                &hardware,
+                crowdb_protocol::key::DiskKey {
+                    rack_id: node,
+                    node_id: node,
+                    disk_group_id: node,
+                    disk_id: disk,
+                },
+                DiskValue {
                     disk_type: DiskType::BlockSsd as i32,
                     capacity_units: 5120,
                     zone_size_units: 5120,
@@ -169,8 +172,7 @@ async fn seed_hardware() {
                     device_path: String::new(),
                 },
             )
-            .await
-            .unwrap();
+            .await;
         hardware
             .set_owner(node, node, node, 10000 + node, now_ms() + 3_600_000)
             .await

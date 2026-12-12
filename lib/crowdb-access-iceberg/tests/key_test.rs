@@ -8,13 +8,7 @@ fn keys_round_trip_and_catalog_ranges_exclude_system_records() {
     for bytes in [[1; 16], [0xff; 16]] {
         let catalog = CatalogId::from_bytes(&bytes).unwrap();
         let range = IcebergKey::catalog_range(catalog);
-        for scope in [
-            CatalogScope::Authority,
-            CatalogScope::NamespaceAuthority,
-            CatalogScope::TableHead,
-            CatalogScope::File,
-            CatalogScope::Operation,
-        ] {
+        for scope in [CatalogScope::Authority, CatalogScope::NamespaceAuthority] {
             let suffix = if scope == CatalogScope::Authority {
                 Vec::new()
             } else {
@@ -33,10 +27,8 @@ fn keys_round_trip_and_catalog_ranges_exclude_system_records() {
             SystemScope::ActiveRoot,
             SystemScope::ManagementOperation,
             SystemScope::Audit,
-            SystemScope::RetryBinding,
             SystemScope::ManagementOverflow,
             SystemScope::AuditOverflow,
-            SystemScope::RetryOverflow,
         ] {
             let suffix = if scope == SystemScope::ActiveRoot {
                 Vec::new()
@@ -171,9 +163,65 @@ fn root_has_no_suffix_and_authority_ids_are_fixed_width() {
     .is_err());
     assert!(IcebergKey::Catalog {
         catalog: CatalogId::random(),
-        scope: CatalogScope::TableHead,
+        scope: CatalogScope::NamespaceAuthority,
         suffix: vec![1; 15]
     }
     .encode()
     .is_err());
+}
+
+#[test]
+fn retired_retry_keys_and_record_discriminators_are_rejected() {
+    use crowdb_access_iceberg::record::StorageRecord;
+    for scope in [3, 6] {
+        let mut key = b"ICE\0\x01\x00".to_vec();
+        key.push(scope);
+        key.extend_from_slice(&[1; 16]);
+        assert_eq!(IcebergKey::decode(&key), Err(ValidationError::Key));
+    }
+    let mut result_key = IcebergKey::catalog_range(CatalogId::from_bytes(&[2; 16]).unwrap()).start;
+    result_key.push(6);
+    result_key.extend_from_slice(&[1; 16]);
+    assert_eq!(IcebergKey::decode(&result_key), Err(ValidationError::Key));
+    let root = IcebergKey::System {
+        scope: SystemScope::ActiveRoot,
+        suffix: Vec::new(),
+    };
+    for bytes in [
+        include_bytes!("fixtures/retry-binding.bin").as_slice(),
+        include_bytes!("fixtures/retry-result.bin").as_slice(),
+    ] {
+        assert_eq!(StorageRecord::decode(&root, bytes), Err(ValidationError::Record));
+    }
+}
+
+#[test]
+fn retired_table_creation_operations_are_rejected_by_key_and_value() {
+    use crowdb_access_iceberg::record::StorageRecord;
+    let fixture = include_bytes!("fixtures/table-create-operation.bin");
+    let (key, record) = fixture[2..].split_at(usize::from(u16::from_be_bytes([fixture[0], fixture[1]])));
+    assert_eq!(IcebergKey::decode(key), Err(ValidationError::Key));
+    let root = IcebergKey::System {
+        scope: SystemScope::ActiveRoot,
+        suffix: Vec::new(),
+    };
+    assert_eq!(StorageRecord::decode(&root, record), Err(ValidationError::Record));
+}
+
+#[test]
+fn retired_catalog_table_keys_are_rejected() {
+    let catalog = CatalogId::random();
+    for (scope, suffix) in [
+        (4, vec![1; 16]),
+        (5, vec![2; 16]),
+        (10, [vec![2; 16], b"data/a".to_vec()].concat()),
+        (14, vec![1; 62]),
+    ] {
+        let mut key = b"ICE\0\x01\x01".to_vec();
+        key.extend_from_slice(catalog.as_bytes());
+        key.push(scope);
+        key.extend_from_slice(&suffix);
+        assert!(IcebergKey::decode(&key).is_err());
+        assert!(crowdb_access_iceberg::key::StorageKey::decode(&key).is_err());
+    }
 }

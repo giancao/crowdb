@@ -62,7 +62,7 @@ class TestDispatchTest(unittest.TestCase):
         for job in ('Lint', 'CppTests', 'UnitTests', 'StorageTests', 'AccessTests',
                     'ConsoleTests', 'ContainerImage', 'BuildClients'):
             self.assertIn('uses: ./.github/actions/compilation-cache', self.job(job), job)
-        for job in ('UITests', 'S3E2E', 'IcebergE2E', 'ContainerKV',
+        for job in ('UITests', 'CppTreeTests', 'CppLint', 'S3E2E', 'IcebergE2E', 'ContainerKV',
                     'ContainerConsole', 'ContainerStorage', 'ContainerDeployment'):
             self.assertNotIn('uses: ./.github/actions/compilation-cache', self.job(job), job)
 
@@ -84,7 +84,7 @@ class TestDispatchTest(unittest.TestCase):
             'sdk-fmt-check', 'sdk-lint', 'test-dataset-sdk', 'test-dataset-sdk-python'])
 
     def test_only_binary_consumers_wait_for_shared_builds(self):
-        for name in ('Lint', 'UITests', 'CppTests', 'UnitTests', 'StorageTests',
+        for name in ('Lint', 'UITests', 'CppTreeTests', 'CppTests', 'CppLint', 'UnitTests', 'StorageTests',
                      'AccessTests', 'ConsoleTests', 'ContainerImage', 'BuildClients'):
             with self.subTest(job=name):
                 self.assertNotRegex(self.job(name), re.compile(r'^\s+needs:', re.M), name)

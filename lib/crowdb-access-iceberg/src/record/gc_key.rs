@@ -21,8 +21,7 @@ impl StorageRecord {
             }
             (Self::GcCandidate(candidate), key) if *key == candidate.key() => Ok(()),
             (Self::GcCandidate(candidate), key)
-                if (*key == candidate.claim_key()
-                    || candidate.assembly_claim_key().as_ref() == Some(key))
+                if *key == candidate.claim_key()
                     && candidate.phase == crate::gc::CandidatePhase::Retained
                     && candidate.revision == 1 =>
             {

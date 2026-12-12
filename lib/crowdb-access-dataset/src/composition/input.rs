@@ -1,11 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-use super::CompositionRecord;
-use crate::{
-    split::{DraftSplit, SplitPolicy},
-    OperationId, SampleRecord, SchemaRecord, SnapshotId,
-};
+use crate::SampleRecord;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -13,20 +9,4 @@ use serde::{Deserialize, Serialize};
 pub enum SampleChange {
     Upsert(SampleRecord),
     Remove(Vec<u8>),
-}
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CompositionDraft {
-    pub record: CompositionRecord,
-    pub schema: SchemaRecord,
-    pub splits: Vec<DraftSplit>,
-    pub policy: SplitPolicy,
-    pub preparation: Option<CompositionPreparation>,
-}
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CompositionPreparation {
-    pub candidate: SnapshotId,
-    pub split_operation: Option<OperationId>,
-    pub split_preview: Option<crate::split::SplitPreview>,
 }

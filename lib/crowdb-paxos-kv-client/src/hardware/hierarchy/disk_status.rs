@@ -73,7 +73,7 @@ impl HardwareClient {
     ///
     /// # Errors
     /// Rejects changed owners, absent disks, concurrent hierarchy mutation and
-    /// unknown outcomes. Legacy unparented fixtures retain owner-CAS semantics.
+    /// unknown outcomes.
     pub async fn mark_disk_offline_if_owned(
         &self,
         key: &DiskKey,
@@ -81,7 +81,9 @@ impl HardwareClient {
         owner_revision: u64,
     ) -> Result<()> {
         let rack_path = RackKey { rack_id: key.rack_id }.to_path();
-        let rack = mutation::read(&self.kv, &rack_path).await?;
+        let (rack, rack_revision) = mutation::read(&self.kv, &rack_path)
+            .await?
+            .ok_or_else(|| Error::Server("disk membership rack disappeared".into()))?;
         let owner_path = OwnerMapKey {
             rack_id: key.rack_id,
             node_id: key.node_id,
@@ -103,24 +105,19 @@ impl HardwareClient {
             .ok_or_else(|| Error::Server("disk membership disappeared".into()))?;
         let mut value: DiskValue = mutation::decode(&path, &bytes)?;
         value.status = HwStatus::Offline as i32;
-        let mut operations = vec![
+        let operations = [
             mutation::put(&path, &value)?,
             crate::BatchOp::Put {
-                key: owner_path.as_bytes().to_vec().into(),
+                key: owner_path.into_bytes().into(),
                 value: owner,
             },
-        ];
-        let (condition, revision) = if let Some((bytes, revision)) = rack {
-            operations.push(crate::BatchOp::Put {
+            crate::BatchOp::Put {
                 key: rack_path.as_bytes().to_vec().into(),
-                value: bytes,
-            });
-            (rack_path.as_str(), revision)
-        } else {
-            (owner_path.as_str(), generation)
-        };
+                value: rack,
+            },
+        ];
         self.kv
-            .batch_write_cas(0, 0, &operations, condition.as_bytes(), revision)
+            .batch_write_cas(0, 0, &operations, rack_path.as_bytes(), rack_revision)
             .await?;
         Ok(())
     }

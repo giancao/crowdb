@@ -37,10 +37,10 @@ impl TestInitial {
     async fn new(native: bool) -> Self {
         let mut file = common::file::TestFile::new(common::TestStore::default()).await;
         let authority = if native {
-            file.table.storage_namespace = Some(NamespaceId::random());
+            file.table.storage_namespace = NamespaceId::random();
             CatalogAuthority::new_native(file.context.catalog, "active".into()).unwrap()
         } else {
-            CatalogAuthority::new(file.context.catalog, "active".into()).unwrap()
+            CatalogAuthority::new_native(file.context.catalog, "active".into()).unwrap()
         };
         let key = IcebergKey::Catalog {
             catalog: file.context.catalog,

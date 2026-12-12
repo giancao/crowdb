@@ -13,6 +13,31 @@ use futures::{stream, StreamExt};
 use std::sync::{atomic::Ordering, Arc};
 use std::time::Duration;
 
+async fn wait_stage_boundary<T: std::fmt::Debug>(
+    stage: &str,
+    storage: &write_storage::TestWriteStorage,
+    stopped: &tokio::sync::Notify,
+    gate: &metadata::TestMutationGate,
+    request: &mut tokio::task::JoinHandle<T>,
+) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            () = async {
+                match stage {
+                    "disk" => storage.write_started.notified().await,
+                    "rotated" => stopped.notified().await,
+                    _ => gate.entered.acquire().await.unwrap().forget(),
+                }
+            } => {}
+            result = request => {
+                panic!("stage {stage}: stream request exited before fault boundary: {result:?}");
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("stage {stage}: timed out waiting for fault boundary"));
+}
+
 #[tokio::test]
 async fn interrupted_dedicated_writes_replay_from_the_durable_receipt() {
     let gate = Arc::new(metadata::TestMutationGate::default());
@@ -46,7 +71,7 @@ async fn interrupted_dedicated_writes_replay_from_the_durable_receipt() {
                 Ok(Bytes::new())
             }
         }));
-        let request = tokio::spawn({
+        let mut request = tokio::spawn({
             let uploads = uploads.clone();
             let key = key.clone();
             async move {
@@ -55,24 +80,27 @@ async fn interrupted_dedicated_writes_replay_from_the_durable_receipt() {
                     .await
             }
         });
-        tokio::time::timeout(Duration::from_secs(10), async {
-            match stage {
-                "disk" => storage.write_started.notified().await,
-                "rotated" => stopped.notified().await,
-                _ => gate.entered.acquire().await.unwrap().forget(),
-            }
-        })
-        .await
-        .unwrap();
+        wait_stage_boundary(stage, &storage, &stopped, &gate, &mut request).await;
         if stage == "reply" {
             // Allow session creation, reservation and acceptance, then lose the completion reply.
-            for _ in 0..3 {
+            for step in 0..3 {
                 gate.permits.add_permits(1);
-                gate.entered.acquire().await.unwrap().forget();
+                super::wait_gate_or_exit(
+                    &gate,
+                    &mut request,
+                    Duration::from_secs(10),
+                    &format!("stage reply step {step}"),
+                )
+                .await;
             }
             loss.store(true, Ordering::Release);
             gate.permits.add_permits(1);
-            assert_eq!(request.await.unwrap().unwrap().state, UploadState::Complete);
+            let completed = tokio::time::timeout(Duration::from_secs(10), request)
+                .await
+                .expect("timed out waiting for completed stream request")
+                .unwrap()
+                .unwrap();
+            assert_eq!(completed.state, UploadState::Complete);
             loss.store(false, Ordering::Release);
         } else {
             request.abort();

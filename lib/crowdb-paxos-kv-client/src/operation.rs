@@ -14,9 +14,10 @@ pub use deletion::GroupDeletion;
 use deletion::{Admission, Locations, Record};
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
 
-use crowdb_protocol::key::{KvGroupMembersKey, KvGroupOperationKey, TextKey};
+use crowdb_protocol::key::{KvGroupKey, KvGroupMembersKey, KvGroupOperationKey, TextKey};
 use crowdb_protocol::kv_membership::{
     GroupMembership, GroupMembershipState, GroupOperation, GroupOperationKind, GroupOperationState,
 };
@@ -26,6 +27,7 @@ use crate::{Error, GetOutcome, PaxosKvClient, ReadMode, Result, ScanOutcome};
 /// An operation record and the Group 0 revision it was read or written at.
 #[derive(Clone, Debug)]
 pub struct GroupOperationSnapshot {
+    submission_id: Uuid,
     record: GroupOperation,
     revision: u64,
     unconfirmed: Locations,
@@ -130,8 +132,14 @@ impl GroupOperationClient {
         let mut pending = snapshot.unconfirmed.clone();
         pending.retain(|&(node, replica)| present(node, replica));
         if pending != snapshot.unconfirmed {
-            self.write(snapshot.record.clone(), pending, snapshot.revision, None)
-                .await?;
+            self.write(
+                snapshot.submission_id,
+                snapshot.record.clone(),
+                pending,
+                snapshot.revision,
+                None,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -160,10 +168,10 @@ impl GroupOperationClient {
                 if let Record::Membership {
                     operation,
                     unconfirmed_replicas,
+                    ..
                 } = decode(&String::from_utf8_lossy(key), value)?
                 {
-                    let pending = deletion::placements(&operation, unconfirmed_replicas);
-                    records.push((operation, pending));
+                    records.push((operation, unconfirmed_replicas));
                 }
             }
             match items.last() {
@@ -296,13 +304,60 @@ impl GroupOperationClient {
                 pending.insert((replica.node_id, replica_id));
             }
         }
-        self.write(
-            record,
-            pending,
-            before.unwrap_or(0),
-            before.is_none().then_some(group),
-        )
-        .await
+        let submission_id = Uuid::new_v4();
+        let operation_id = record.id;
+        match self
+            .write(
+                submission_id,
+                record,
+                pending,
+                before.unwrap_or(0),
+                before.is_none().then_some(group),
+            )
+            .await
+        {
+            // A concurrent submit can propose the same operation number and kind.
+            // Only this submission's token proves its CAS took effect, even after a claim.
+            Err(Error::OutcomeUnknown) => tokio::time::timeout(
+                Duration::from_secs(30),
+                self.confirm_submission(store_id, group_id, operation_id, submission_id),
+            )
+            .await
+            .unwrap_or(Err(Error::OutcomeUnknown)),
+            result => result,
+        }
+    }
+
+    /// Only read after an ambiguous CAS. The current leader may need to regain
+    /// its quorum lease before it can prove which submission was recorded.
+    async fn confirm_submission(
+        &self,
+        store_id: u64,
+        group_id: u64,
+        operation_id: u64,
+        submission_id: Uuid,
+    ) -> Result<GroupOperationSnapshot> {
+        let mut attempts = 0;
+        let mut delay = self.kv.retry.backoff_base;
+        loop {
+            match self.stored_with_attempts(store_id, group_id, &mut attempts).await {
+                Ok(Some(stored)) => match deletion::membership(store_id, group_id, stored) {
+                    Ok(found) if found.submission_id == submission_id => return Ok(found),
+                    Ok(found) if found.record.id < operation_id => {}
+                    // A newer submission or deletion may have replaced ours.
+                    _ => break,
+                },
+                Ok(None)
+                | Err(Error::NoLeader { .. } | Error::NotLeader { .. } | Error::Transport { .. }) => {}
+                Err(_) => break,
+            }
+            let Ok(next) = self.kv.count_other(attempts, "submission not yet visible") else {
+                break;
+            };
+            attempts = next;
+            self.kv.wait_for_backoff(&mut delay).await;
+        }
+        Err(Error::OutcomeUnknown)
     }
 
     /// Write `record` over the record `current` was read as. `record` keeps
@@ -334,29 +389,64 @@ impl GroupOperationClient {
                 }
             }
         }
-        self.write(record, pending, current.revision, None).await
+        self.write(current.submission_id, record, pending, current.revision, None)
+            .await
     }
 
     /// Ask for the operation in progress to be cancelled. Its executor
     /// rolls it back when it sees the request.
+    /// Retries a concurrent update only while it can still target the same operation.
     ///
     /// # Errors
     /// No operation in progress, a stopped one, and one whose change is
     /// recorded as `Installing` return a conflict: a recorded change only
     /// goes forward.
     pub async fn cancel(&self, store_id: u64, group_id: u64) -> Result<GroupOperationSnapshot> {
-        let current = self.in_progress(store_id, group_id).await?;
-        if current.record.state == GroupOperationState::Stopped || self.installing(store_id, group_id).await?
-        {
-            return Err(conflict(
-                store_id,
-                group_id,
-                "its membership change is recorded and can only be completed",
-            ));
+        // Operation IDs start over if the group is deleted and recreated.
+        let group_revision = self.group_revision(store_id, group_id).await?;
+        let mut current = self.in_progress(store_id, group_id).await?;
+        let operation_id = current.record.id;
+        let mut delays = [10, 20, 40, 80, 160].into_iter();
+        loop {
+            if current.record.state == GroupOperationState::Cancelled {
+                return Ok(current);
+            }
+            if current.record.state == GroupOperationState::Stopped
+                || self.installing(store_id, group_id).await?
+            {
+                return Err(conflict(
+                    store_id,
+                    group_id,
+                    "its membership change is recorded and can only be completed",
+                ));
+            }
+            if current.record.cancel_requested {
+                return Ok(current);
+            }
+
+            let mut record = current.record.clone();
+            record.cancel_requested = true;
+            let error = match self.update(&current, record).await {
+                Err(error @ (Error::OperationConflict { .. } | Error::OutcomeUnknown)) => error,
+                result => return result,
+            };
+            let Some(delay) = delays.next() else {
+                return Err(error);
+            };
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+
+            let Some(next) = self.read(store_id, group_id).await?.filter(|next| {
+                next.record.id == operation_id
+                    && (next.record.state.in_progress()
+                        || next.record.state == GroupOperationState::Cancelled)
+            }) else {
+                return Err(error);
+            };
+            if self.group_revision(store_id, group_id).await? != group_revision {
+                return Err(error);
+            }
+            current = next;
         }
-        let mut record = current.record.clone();
-        record.cancel_requested = true;
-        self.update(&current, record).await
     }
 
     /// Have a stopped operation tried again.
@@ -381,6 +471,18 @@ impl GroupOperationClient {
             .ok_or_else(|| conflict(store_id, group_id, "no operation is in progress"))
     }
 
+    async fn group_revision(&self, store_id: u64, group_id: u64) -> Result<u64> {
+        let key = KvGroupKey { store_id, group_id }.to_path();
+        match self
+            .kv
+            .get(0, 0, key.as_bytes(), ReadMode::Linearizable, None)
+            .await?
+        {
+            GetOutcome::Found { revision, .. } => Ok(revision),
+            GetOutcome::NotFound => Ok(0),
+        }
+    }
+
     /// Whether the membership record of the group is `Installing`.
     async fn installing(&self, store_id: u64, group_id: u64) -> Result<bool> {
         let key = KvGroupMembersKey { store_id, group_id }.to_path();
@@ -400,19 +502,22 @@ impl GroupOperationClient {
 
     async fn write(
         &self,
+        submission_id: Uuid,
         record: GroupOperation,
         unconfirmed: Locations,
         expected_revision: u64,
         first: Option<&Admission>,
     ) -> Result<GroupOperationSnapshot> {
         let row = Record::Membership {
+            submission_id,
             operation: record.clone(),
-            unconfirmed_replicas: Some(unconfirmed.clone()),
+            unconfirmed_replicas: unconfirmed.clone(),
         };
         let revision = self
             .write_record(record.store_id, record.group_id, &row, expected_revision, first)
             .await?;
         Ok(GroupOperationSnapshot {
+            submission_id,
             record,
             revision,
             unconfirmed,

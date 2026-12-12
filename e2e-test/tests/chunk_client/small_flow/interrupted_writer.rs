@@ -3,9 +3,10 @@
 
 use super::*;
 use crowdb_chunkdb::task::TaskStore;
-use crowdb_protocol::chunk_bitmap::BITMAP_UNIT_BYTES;
+use crowdb_protocol::chunk_bitmap::SHARED_COARSE_UNIT_BYTES;
 use crowdb_protocol::chunk_task::{ChunkTaskState, TASK_KIND_REPAIR_STRIP};
 use crowdb_protocol::common::ChunkId;
+use crowdb_protocol::frame::{FramePrefixScanner, FrameScanConfig, FrameScanMode};
 
 use std::io::Write;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -90,7 +91,7 @@ async fn finalizer_seals_what_an_interrupted_small_writer_left_and_marks_its_uni
     assert_objects_readable(&stack, &objects).await;
     child.kill().await.unwrap();
 
-    let unit = u64::from(BITMAP_UNIT_BYTES);
+    let unit = u64::from(SHARED_COARSE_UNIT_BYTES);
     let (_, last) = objects.last().unwrap();
     assert!(objects
         .iter()
@@ -112,6 +113,9 @@ async fn finalizer_seals_what_an_interrupted_small_writer_left_and_marks_its_uni
     let unit_bytes = u64::from(tail_strip.unit_kb) * 1024;
     let offset = last.offset - u64::from(tail_strip.chunk_offset) * 1024;
     let (_, disks) = real_write_parts(&stack).await;
+    // The healthy replicas of the first strip already disagree in padding
+    // when the production Finalize scanner observes the interrupted chunk.
+    vary_first_object_padding(disks.as_ref(), &open.strips[0], &objects[0].1).await;
     disks
         .write_at_byte_offset(&bad, unit_bytes, offset, Bytes::from(vec![0; 4096]))
         .await
@@ -129,7 +133,7 @@ async fn finalizer_seals_what_an_interrupted_small_writer_left_and_marks_its_uni
     .await
     .expect("the finalizer seals the chunk once the writer liveness has run out");
     assert_eq!(sealed.chunk_type, ChunkType::S3Shared as i32);
-    assert_eq!(sealed.bitmap_unit_bytes, BITMAP_UNIT_BYTES);
+    assert_eq!(sealed.bitmap_unit_bytes, SHARED_COARSE_UNIT_BYTES);
     assert_eq!(sealed.acknowledged_cursor, end);
     assert!(sealed.strips.len() >= 2);
     // Every unit below the seal is valid and none above it.
@@ -153,12 +157,13 @@ async fn finalizer_seals_what_an_interrupted_small_writer_left_and_marks_its_uni
         .find(|strip| strip.strip_sequence == tail_strip.strip_sequence)
         .unwrap();
     assert_eq!(affected.unavailable_segments, [bad]);
+    assert!(sealed.strips[0].unavailable_segments.is_empty());
     let id = sealed.id.unwrap();
     let tasks = crate::chunkdb::tasks::store().await;
     let pending = pending_repair(&tasks, id).await;
     options.repair_memory_bytes = ChunkdbStartOptions::default().repair_memory_bytes;
     stack.crash_and_restart_chunkdb_with_options(options).await;
-    verify_rebuilt_mirrors(&stack, last, tail_strip, bad).await;
+    verify_rebuilt_mirrors(&stack, &objects, tail_strip, bad).await;
     crate::chunkdb::tasks::completed(&tasks, id, TASK_KIND_REPAIR_STRIP, pending).await;
     assert_objects_readable(&stack, &objects).await;
 }
@@ -204,10 +209,11 @@ async fn assert_objects_readable(stack: &E2eStack, objects: &[(Bytes, Location)]
 
 async fn verify_rebuilt_mirrors(
     stack: &E2eStack,
-    last: &Location,
+    objects: &[(Bytes, Location)],
     tail_strip: &crowdb_protocol::chunkdb::rpc::ChunkStrip,
     bad: Segment,
 ) {
+    let (_, last) = objects.last().unwrap();
     let Some(Strip::MirrorStrip(mirror)) = &tail_strip.strip else {
         panic!("expected mirrors")
     };
@@ -232,15 +238,91 @@ async fn verify_rebuilt_mirrors(
     .await
     .expect("restarted ChunkDB repairs the mirror reported by Finalize");
     assert_eq!(rebuilt.len(), mirror.segments.len());
-    let expected = stack
-        .read_segment(&mirror.segments[1], unit_bytes, 0, tail_strip.capacity * 1024)
-        .await;
-    for segment in rebuilt {
-        assert_eq!(
-            stack
-                .read_segment(&segment, unit_bytes, 0, tail_strip.capacity * 1024)
-                .await,
-            expected
-        );
+    let (_, disks) = real_write_parts(stack).await;
+    let start = u64::from(tail_strip.chunk_offset) * 1024;
+    let length = tail_strip.capacity * 1024;
+    let mut digests = Vec::new();
+    let mut prefixes = Vec::new();
+    for (i, segment) in rebuilt.iter().enumerate() {
+        let fill = 0x51 + u8::try_from(i).unwrap();
+        overwrite_padding(disks.as_ref(), segment, unit_bytes, last, start, fill).await;
+        let raw = stack.read_segment(segment, unit_bytes, 0, length).await;
+        let pad = usize::try_from(last.offset - start + last.length).unwrap();
+        assert!(raw[pad..pad + last.padding_length as usize]
+            .iter()
+            .all(|&v| v == fill));
+        let id = last.chunk_id.unwrap();
+        let mut encoded = Vec::new();
+        for (body, location) in objects.iter().filter(|(_, loc)| loc.offset >= start) {
+            let offset = usize::try_from(location.offset - start).unwrap();
+            let frame = &raw[offset..offset + usize::try_from(location.length).unwrap()];
+            assert_eq!(
+                crowdb_protocol::frame::parse_frame_content(frame, id)
+                    .unwrap()
+                    .payload,
+                body.as_ref()
+            );
+            encoded.extend_from_slice(frame);
+        }
+        let end = last.offset + last.length + u64::from(last.padding_length);
+        let mut scan = FramePrefixScanner::new(FrameScanConfig {
+            chunk_id: id,
+            mode: FrameScanMode::Ordinary,
+            align: SHARED_COARSE_UNIT_BYTES,
+            physical_start: start,
+            physical_limit: start + u64::from(length),
+            required_end: end,
+            logical_start: 0,
+            max_append_bytes: u64::from(length),
+        })
+        .unwrap();
+        scan.push(start, &raw, 1024).unwrap();
+        let summary = scan.finish().unwrap();
+        assert_eq!(summary.physical_end, end);
+        digests.push(summary.digest);
+        prefixes.push(encoded);
     }
+    assert!(digests.windows(2).all(|w| w[0] == w[1]));
+    assert!(prefixes.windows(2).all(|w| w[0] == w[1]));
+}
+
+async fn vary_first_object_padding(
+    disks: &dyn DiskWriter,
+    strip: &crowdb_protocol::chunkdb::rpc::ChunkStrip,
+    first: &Location,
+) {
+    let Some(Strip::MirrorStrip(first_mirror)) = &strip.strip else {
+        panic!("expected mirrors");
+    };
+    for (replica, segment) in first_mirror.segments.iter().enumerate() {
+        overwrite_padding(
+            disks,
+            segment,
+            u64::from(strip.unit_kb) * 1024,
+            first,
+            u64::from(strip.chunk_offset) * 1024,
+            0xa1 + u8::try_from(replica).unwrap(),
+        )
+        .await;
+    }
+}
+
+async fn overwrite_padding(
+    disks: &dyn DiskWriter,
+    segment: &Segment,
+    unit: u64,
+    location: &Location,
+    strip_start: u64,
+    fill: u8,
+) {
+    assert!(location.padding_length > 0);
+    disks
+        .write_synchronized_views_at_byte_offset(
+            segment,
+            unit,
+            location.offset - strip_start + location.length,
+            vec![Bytes::from(vec![fill; location.padding_length as usize])],
+        )
+        .await
+        .unwrap();
 }

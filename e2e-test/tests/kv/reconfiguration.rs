@@ -217,8 +217,9 @@ async fn quorum_expands_and_shrinks_without_losing_writes() {
     initial.put(0, 1, b"k1", b"v1", None).await.unwrap();
     exact(&initial, 0, b"k1", b"v1").await;
     eprintln!("reconfiguration: acknowledged k1 before expansion");
-    // First wiring bootstraps the original members at epoch zero.
-    let mut epoch = 0;
+    // The original members hold the first epoch from their creation; the
+    // first wiring installs none.
+    let mut epoch = 1;
     for index in 3..5 {
         epoch += 1;
         add_member(&http, &ips, index, epoch).await;

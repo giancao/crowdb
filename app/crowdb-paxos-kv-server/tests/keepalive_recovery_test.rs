@@ -267,3 +267,35 @@ fn a_ttl_that_a_heartbeat_missed_during_an_election_outlives_is_refused() {
     assert!(KeepAliveTiming::new(seconds(10), seconds(1), seconds(11), seconds(0)).is_err());
     assert!(KeepAliveTiming::new(seconds(0), seconds(1), seconds(20), election).is_err());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_cancels_in_flight_initial_registration_without_waiting_for_unreachable_group0() {
+    let store = Arc::new(PxKvStore::new(0, "127.0.0.1:0".parse().unwrap()));
+    store.add_group(PxGroup::new(
+        0,
+        PxLocalReplica::new(1, PxLocalReplicaRole::Follower),
+    ));
+    store.start().await.unwrap();
+    let root = crowdb_test_harness::test_dirs::tempdir_in_test_data("keepalive-stop-fast");
+    let mut config = PaxosKvConfig::for_tests();
+    config.config_root = root.path().to_path_buf();
+    let registry = Arc::new(PaxosKvStoreRegistry::with_config(config));
+    registry.add_store(0, &store);
+    let keepalive = KeepAliveLoop::spawn(
+        registry,
+        KvServerIdentity {
+            instance_id: 9,
+            node_id: Some(1),
+        },
+        "http://127.0.0.1:1".into(),
+        &store.listen_addr().unwrap().to_string(),
+        vec!["http://127.0.0.1:1".into()],
+        String::new(),
+        timing(6),
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::timeout(Duration::from_millis(500), keepalive.stop())
+        .await
+        .expect("keep-alive stop must cancel an in-flight registration against unreachable Group 0");
+    store.shutdown(Duration::from_secs(1)).await;
+}

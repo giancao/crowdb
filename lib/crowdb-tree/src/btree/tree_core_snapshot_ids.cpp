@@ -8,6 +8,9 @@ namespace crowdb::tree
 Status TreeCore::reserve_snapshot_ids(const TreeRoot &expected, uint64_t count,
                                       const std::shared_ptr<detail::AllocationReservation> &metadata)
 try {
+    if (detail::FlushRuntime::on_worker_thread()) {
+        return Status::unavailable("a runtime worker cannot wait for a snapshot PID lease");
+    }
     if (!metadata || metadata->account() != binding()->account() || metadata->category() == detail::BudgetClass::kIo ||
         expected.next_page_id > MappingTable::kPageLimit || count > MappingTable::kPageLimit - expected.next_page_id) {
         return Status::invalid_argument("snapshot PID lease requires bounded same-domain metadata");

@@ -161,10 +161,37 @@ impl SmallWritePolicy {
         Ok(())
     }
 
+    /// Per-chunk bitmap granularity for the incoming small-write body.
+    pub(crate) fn object_unit(&self, body_bytes: usize) -> u32 {
+        use crowdb_protocol::chunk_bitmap::SHARED_COARSE_UNIT_BYTES;
+        if self.chunk_type.is_shared_object() && body_bytes > SHARED_COARSE_UNIT_BYTES as usize * 10 / 9 {
+            SHARED_COARSE_UNIT_BYTES
+        } else {
+            self.chunk_type.bitmap_unit_bytes()
+        }
+    }
+
+    /// A second open strip needs space to retain its mirror repair prefix.
+    /// Tightly budgeted policies finish the previous class when switching.
+    pub(crate) fn retain_both_classes(&self) -> bool {
+        const MIB: usize = 1024 * 1024;
+        self.object_unit(0) != self.object_unit(self.object_limit)
+            && self.single_class_route_capacity() >= MIB.saturating_add(self.object_limit)
+    }
+
     /// Retained request bytes available to one pipeline.  The sum
     /// across all possible routes stays within `memory_budget`; retained strip owners
     /// and one conversion group are excluded first.
     pub fn route_buffer_capacity(&self) -> usize {
+        self.single_class_route_capacity()
+            .saturating_sub(if self.retain_both_classes() {
+                1024 * 1024
+            } else {
+                0
+            })
+    }
+
+    fn single_class_route_capacity(&self) -> usize {
         const HARD_LIMIT: usize = 1024 * 1024;
         let shadows = self
             .max_pipelines
@@ -201,6 +228,8 @@ pub struct ChunkClientConfig {
     pub max_chunk_size: u64,
     /// Strip-prefetch results buffered ahead of the write cursor. Default 1.
     pub prefetch_strips_per_chunk: usize,
+    /// Optional per-member width ceiling for known-size Dedicated appends, in bytes.
+    pub large_known_member_bytes: Option<usize>,
     /// Maximum strips in one known-size large-write prefetch batch. Default 32.
     pub large_prefetch_max_strips_per_batch: usize,
     /// Maximum mirror-strip writes in flight for one large object.
@@ -233,6 +262,7 @@ impl ChunkClientConfig {
             max_cached_buffer: 4 * MB,
             max_chunk_size: GB as u64,
             prefetch_strips_per_chunk: 1,
+            large_known_member_bytes: None,
             large_prefetch_max_strips_per_batch: 32,
             large_parallel_strip_writes: 4,
             large_held_buffers: 4,
@@ -260,6 +290,14 @@ impl ChunkClientConfig {
         }
         if self.prefetch_strips_per_chunk == 0 {
             return Err(IoError::Internal("prefetch_strips_per_chunk must be > 0".into()));
+        }
+        if self
+            .large_known_member_bytes
+            .is_some_and(|bytes| bytes == 0 || bytes % 1024 != 0)
+        {
+            return Err(IoError::Internal(
+                "large_known_member_bytes must be a positive multiple of KiB".into(),
+            ));
         }
         if self.large_prefetch_max_strips_per_batch == 0 {
             return Err(IoError::Internal(
@@ -298,6 +336,11 @@ impl ChunkClientConfig {
     /// total_blocks * block.
     pub fn per_writer_memory(&self, ec_scheme: &EcScheme) -> usize {
         let block = self.read_buffer_size;
-        self.max_cached_buffer + block + self.parity_depth * ec_scheme.total_blocks() * block
+        let member = self.large_known_member_bytes.unwrap_or(block).max(block);
+        self.max_cached_buffer.saturating_add(block).saturating_add(
+            self.parity_depth
+                .saturating_mul(ec_scheme.total_blocks())
+                .saturating_mul(member),
+        )
     }
 }

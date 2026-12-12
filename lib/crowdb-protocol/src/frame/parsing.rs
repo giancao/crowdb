@@ -9,7 +9,8 @@ use super::encoding::{check_id_type, crc32c_parts};
 use super::{
     frame_type_from, ChunkId, FrameCodec, FrameError, FrameExtension, FrameHeader, ParsedFrame,
     ParsedFrameViews, FRAME_EXTENDED_HEADER_BYTES, FRAME_FLAG_CONTINUATION, FRAME_FLAG_EXTENDED,
-    FRAME_FOOTER_BYTES, FRAME_HEADER_BYTES, FRAME_HEADER_PREFIX_BYTES, FRAME_MAGIC, MAX_FRAME_BYTES,
+    FRAME_FLAG_PADDED, FRAME_FOOTER_BYTES, FRAME_HEADER_BYTES, FRAME_HEADER_PREFIX_BYTES, FRAME_MAGIC,
+    MAX_FRAME_BYTES,
 };
 
 impl ParsedFrame<'_> {
@@ -53,6 +54,24 @@ pub fn parse_frame_views(
     views: &[&[u8]],
     expected_chunk_id: ChunkId,
 ) -> Result<ParsedFrameViews, FrameError> {
+    parse_views(views, expected_chunk_id, true)
+}
+
+/// Verify location-addressed views through the footer without fetching padding.
+/// # Errors
+/// Rejects incomplete encoded content, bad geometry, identity or CRC.
+pub fn parse_frame_content_views(
+    views: &[&[u8]],
+    expected_chunk_id: ChunkId,
+) -> Result<ParsedFrameViews, FrameError> {
+    parse_views(views, expected_chunk_id, false)
+}
+
+fn parse_views(
+    views: &[&[u8]],
+    expected_chunk_id: ChunkId,
+    require_padding: bool,
+) -> Result<ParsedFrameViews, FrameError> {
     let mut prefix = [0_u8; FRAME_HEADER_PREFIX_BYTES];
     copy_view_range(views, 0, &mut prefix)?;
     let length = frame_length_from_prefix(&prefix)?;
@@ -63,12 +82,15 @@ pub fn parse_frame_views(
     let available = views
         .iter()
         .fold(0_usize, |total, view| total.saturating_add(view.len()));
-    if available < length {
-        return Err(FrameError::Incomplete {
-            required_bytes: length,
-        });
+    let required_bytes = if require_padding {
+        length
+    } else {
+        header.encoded_length()
+    };
+    if available < required_bytes {
+        return Err(FrameError::Incomplete { required_bytes });
     }
-    let footer_start = length - FRAME_FOOTER_BYTES;
+    let footer_start = header.encoded_length() - FRAME_FOOTER_BYTES;
     let mut footer = [0_u8; FRAME_FOOTER_BYTES];
     copy_view_range(views, footer_start, &mut footer)?;
     let mut crc = 0_u32;
@@ -149,8 +171,22 @@ fn check_footer(
 /// Returns an error when the frame is incomplete, malformed, belongs to a
 /// different id, or fails its CRC32C verification.
 pub fn parse_frame(bytes: &[u8], expected_chunk_id: ChunkId) -> Result<ParsedFrame<'_>, FrameError> {
-    let length = frame_length_from_prefix(bytes)?;
+    let frame = parse_frame_content(bytes, expected_chunk_id)?;
+    if bytes.len() < frame.physical_length {
+        return Err(FrameError::Incomplete {
+            required_bytes: frame.physical_length,
+        });
+    }
+    Ok(frame)
+}
+
+/// Verify the bytes through the footer of a location-addressed frame.
+/// The returned physical length includes any trailing on-disk padding.
+/// # Errors
+/// Rejects incomplete encoded content, bad geometry, identity or CRC.
+pub fn parse_frame_content(bytes: &[u8], expected_chunk_id: ChunkId) -> Result<ParsedFrame<'_>, FrameError> {
     let header = parse_header(bytes)?;
+    let length = header.encoded_length();
     if bytes.len() < length {
         return Err(FrameError::Incomplete {
             required_bytes: length,
@@ -165,7 +201,7 @@ pub fn parse_frame(bytes: &[u8], expected_chunk_id: ChunkId) -> Result<ParsedFra
         payload: &bytes[header.header_bytes()..footer_start],
         chunk_id,
         write_time_debug_ms,
-        physical_length: length,
+        physical_length: length + usize::from(header.padding_length),
     })
 }
 
@@ -178,12 +214,17 @@ const fn header_size_of(flags: u8) -> usize {
 }
 
 /// Physical length of the frame that starts with these bytes. Only the magic,
-/// type, flags and stored length are read, so a scanner can size its read.
+/// type, flags, stored length and padding length are read, so a scanner can size its read.
 ///
 /// # Errors
 /// Returns an error when fewer than [`FRAME_HEADER_PREFIX_BYTES`] are present
 /// or they cannot start a frame.
 pub fn frame_length_from_prefix(bytes: &[u8]) -> Result<usize, FrameError> {
+    frame_lengths_from_prefix(bytes).map(|(_, physical)| physical)
+}
+
+// Returns the length through the footer and the length through the trailing padding.
+pub(super) fn frame_lengths_from_prefix(bytes: &[u8]) -> Result<(usize, usize), FrameError> {
     if bytes.len() < FRAME_HEADER_PREFIX_BYTES {
         return Err(FrameError::Incomplete {
             required_bytes: FRAME_HEADER_PREFIX_BYTES,
@@ -192,17 +233,27 @@ pub fn frame_length_from_prefix(bytes: &[u8]) -> Result<usize, FrameError> {
     if bytes[0..2] != FRAME_MAGIC {
         return Err(FrameError::UnknownMagic);
     }
-    frame_type_from(bytes[2])?;
+    let frame_type = frame_type_from(bytes[2])?;
     let flags = bytes[3];
-    if flags & !(FRAME_FLAG_EXTENDED | FRAME_FLAG_CONTINUATION) != 0 || flags == FRAME_FLAG_CONTINUATION {
-        return Err(FrameError::InvalidFlags(flags));
-    }
-    let length =
+    let padding = if flags & FRAME_FLAG_PADDED != 0 {
+        let length = u16::from_le_bytes([bytes[7], bytes[8]]);
+        if flags != FRAME_FLAG_PADDED || !frame_type.is_shared_object() || length == 0 {
+            return Err(FrameError::InvalidFlags(flags));
+        }
+        usize::from(length)
+    } else {
+        if flags & !(FRAME_FLAG_EXTENDED | FRAME_FLAG_CONTINUATION) != 0 || flags == FRAME_FLAG_CONTINUATION {
+            return Err(FrameError::InvalidFlags(flags));
+        }
+        0
+    };
+    let encoded =
         header_size_of(flags) + usize::from(u16::from_le_bytes([bytes[5], bytes[6]])) + FRAME_FOOTER_BYTES;
-    if length > MAX_FRAME_BYTES {
+    let physical = encoded + padding;
+    if physical > MAX_FRAME_BYTES {
         return Err(FrameError::FrameTooLarge);
     }
-    Ok(length)
+    Ok((encoded, physical))
 }
 
 /// Parse and range-check a complete header, including its frame extension.
@@ -242,12 +293,19 @@ pub fn parse_header(bytes: &[u8]) -> Result<FrameHeader, FrameError> {
             }
         }
     };
+    let word = u16::from_le_bytes([bytes[7], bytes[8]]);
+    let (clear_bytes, padding_length) = if flags & FRAME_FLAG_PADDED != 0 {
+        (0, word)
+    } else {
+        (word, 0)
+    };
     let header = FrameHeader {
         frame_type: frame_type_from(bytes[2])?,
         extension,
         codec,
         stored_bytes: u16::from_le_bytes([bytes[5], bytes[6]]),
-        clear_bytes: u16::from_le_bytes([bytes[7], bytes[8]]),
+        clear_bytes,
+        padding_length,
         raw_bytes: u16::from_le_bytes([bytes[9], bytes[10]]),
     };
     validate_header(&header)?;
@@ -260,7 +318,12 @@ pub(super) fn validate_header(header: &FrameHeader) -> Result<(), FrameError> {
     let stored = usize::from(header.stored_bytes);
     let clear = usize::from(header.clear_bytes);
     let raw = usize::from(header.raw_bytes);
-    if stored > capacity {
+    if header.padding_length != 0
+        && (!header.frame_type.is_shared_object() || header.extension != FrameExtension::None || clear != 0)
+    {
+        return Err(FrameError::InvalidExtension);
+    }
+    if stored + usize::from(header.padding_length) > capacity {
         return Err(FrameError::FrameTooLarge);
     }
     let consistent = clear <= stored
@@ -286,11 +349,7 @@ pub(super) fn validate_header(header: &FrameHeader) -> Result<(), FrameError> {
 ///
 /// Returns an error when the encoded length overflows or exceeds 64 KiB.
 pub fn frame_length(header: FrameHeader) -> Result<usize, FrameError> {
-    let length = header
-        .header_bytes()
-        .checked_add(usize::from(header.stored_bytes))
-        .and_then(|value| value.checked_add(FRAME_FOOTER_BYTES))
-        .ok_or(FrameError::LengthOverflow)?;
+    let length = header.encoded_length() + usize::from(header.padding_length);
     if length > MAX_FRAME_BYTES {
         return Err(FrameError::FrameTooLarge);
     }

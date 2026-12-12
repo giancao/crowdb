@@ -42,7 +42,7 @@
 
 static std::atomic<bool> g_running{true};
 
-static void on_signal(int)
+static void on_signal(int /*unused*/)
 {
     g_running.store(false);
 }
@@ -88,9 +88,10 @@ static void schedule_metrics_flush(crowdb::rpc::ScheduledExecutor           &sch
     auto  interval  = interval_secs;
 
     scheduler.schedule(
-        [sched_ptr, coll_ptr, fp_ptr, interval]() {
-            if (fp_ptr == nullptr)
+        [sched_ptr, coll_ptr, fp_ptr, interval] {
+            if (fp_ptr == nullptr) {
                 return;
+            }
 
             auto snap = coll_ptr->collect();
             auto ts   = iso8601_now();
@@ -244,6 +245,7 @@ int main(int argc, char *argv[])
         g0_cfg.registration_ttl_ms = cfg.registration_ttl_ms;
         g0_cfg.rpc_endpoint        = cfg.bind_address + ":" + std::to_string(actual_port);
         g0_cfg.auto_discover_disks = cfg.auto_discover_disks;
+        g0_cfg.o_direct            = cfg.o_direct;
         g0_cfg.dummy_disk_type     = cfg.dummy_disk_type;
         g0_cfg.dummy_props         = cfg.dummy_props;
         group0_sync                = std::make_unique<Group0Sync>(std::move(g0_cfg), disk_set, engine, scheduler);

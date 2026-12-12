@@ -37,3 +37,41 @@ fn endpoint_refresh_is_one_complete_publication() {
     }
     writer.join().expect("refresh thread panicked");
 }
+
+#[test]
+fn pool_resolves_newly_admitted_and_non_up_disks_from_live_topology() {
+    use crowdb_chunkdb::topology::{DiskLocation, TopologyCache};
+    use crowdb_protocol::common::{DiskId, HwStatus};
+    use crowdb_protocol::diskdb::rpc::DiskGroupValue;
+    use crowdb_protocol::sysdata::DiskGroupEntry;
+
+    let topology = TopologyCache::new();
+    let pool = pool().with_topology(topology.clone());
+    let up_disk = DiskId { high: 1, low: 10 };
+    let offline_disk = DiskId { high: 1, low: 11 };
+    assert_eq!(pool.dg_for_disk_for_tests(&up_disk), None);
+    assert_eq!(pool.dg_for_disk_for_tests(&offline_disk), None);
+
+    // Refreshing the topology cache makes both Up and non-Up disks routable
+    // for block commit/free without any intervening strip allocation.
+    topology.update_disk_location(
+        up_disk,
+        DiskLocation {
+            rack_id: 1,
+            node_id: 1,
+            disk_group_id: 7,
+        },
+    );
+    topology.update_disk_group(DiskGroupEntry {
+        rack_id: 1,
+        node_id: 1,
+        dg_id: 7,
+        value: DiskGroupValue {
+            status: HwStatus::Up as i32,
+            disk_ids: vec![up_disk, offline_disk],
+            name: String::new(),
+        },
+    });
+    assert_eq!(pool.dg_for_disk_for_tests(&up_disk), Some(7));
+    assert_eq!(pool.dg_for_disk_for_tests(&offline_disk), Some(7));
+}

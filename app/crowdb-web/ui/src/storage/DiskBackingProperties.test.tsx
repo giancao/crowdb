@@ -10,9 +10,10 @@ import type { DiskBackingInfo } from './types';
 vi.mock('../api', () => ({ diskBacking: vi.fn(), nodeDiskFile: vi.fn() }));
 const backing = vi.mocked(diskBacking);
 const sample: DiskBackingInfo = {
-  version: 1, operation_id: 'one', backend: 'file', backing_identity: 'file:1:9007199254740993',
+  version: 2, operation_id: 'one', backend: 'file', backing_identity: 'file:1:9007199254740993',
   media_type: null, sparse: false, removed: false, container_path: '/opt/crowdb/data/disks/managed-one.img',
   capacity_units: '9007199254740993', unit_size_bytes: 4096, zone_size_units: '1024', zone_count: 4,
+  physical_backing: { host_id: 'host', resource_identity: 'file:1:9007199254740993', capacity_bytes: '36893488147419107328', usable_bytes: '36893488147419107328', tail_bytes: '0' },
   owner: null, binding: '1/2', observed_at_ms: 1234,
 };
 beforeEach(() => {
@@ -24,7 +25,7 @@ beforeEach(() => {
 
 it('keeps exact backing identity and geometry distinct from operation and health', async () => {
   render(<DiskBackingProperties nodeId={2} groupId={7} diskId="disk" />);
-  await screen.findByText(sample.backing_identity);
+  await screen.findAllByText(sample.backing_identity);
   expect(screen.getByText('9007199254740993')).toBeVisible();
   expect(screen.getByText('Unknown', { exact: true })).toBeVisible();
   expect(screen.getByText('Unassigned')).toBeVisible();
@@ -34,19 +35,19 @@ it('keeps exact backing identity and geometry distinct from operation and health
 
 it('retains last-known properties on failure and allows explicit recovery', async () => {
   render(<DiskBackingProperties nodeId={2} groupId={7} diskId="disk" />);
-  await screen.findByText(sample.backing_identity);
+  await screen.findAllByText(sample.backing_identity);
   backing.mockRejectedValueOnce(new Error('authority unavailable'));
   fireEvent.click(screen.getByRole('button', { name: 'Refresh backing properties' }));
   await screen.findByRole('alert');
-  expect(screen.getByText(sample.backing_identity)).toBeVisible();
+  expect(screen.getAllByText(sample.backing_identity)).toHaveLength(2);
   fireEvent.click(screen.getByRole('button', { name: 'Refresh backing properties' }));
   await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
 });
 
-it('shows unknown legacy backing without inventing a file or allocation policy', async () => {
-  backing.mockResolvedValue(null);
+it('shows a missing receipt as unavailable', async () => {
+  backing.mockRejectedValue(new Error("Disk backing not found"));
   render(<DiskBackingProperties nodeId={2} groupId={7} diskId="disk" />);
-  await screen.findByText(/unknown for this legacy disk/);
+  expect(await screen.findByRole('alert')).toHaveTextContent('Disk backing not found');
   expect(nodeDiskFile).not.toHaveBeenCalled();
 });
 

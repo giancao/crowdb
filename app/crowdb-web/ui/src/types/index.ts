@@ -320,7 +320,7 @@ export interface ReadState {
   safe_slot: number;
 }
 
-// ── Capacity view types (R77) ─────────────────────────────────────
+// ── Capacity view types ─────────────────────────────────────
 // Mirror the DTOs from crowdb-web/src/diskdb.rs.
 
 // Console-config disk-group entry (mirrors crowdb-console-shared DiskGroupEntry).

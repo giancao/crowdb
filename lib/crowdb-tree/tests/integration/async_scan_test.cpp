@@ -264,7 +264,7 @@ TEST(AsyncScan, EmptyTreeResolvesWithoutRetryingForever)
 // start_after cursor: a scan with a non-empty start_after returns only keys
 // strictly greater than the cursor, in order, up to the limit. The descent
 // lands on the leaf containing the cursor instead of the first prefix leaf,
-// so earlier entries are never visited (the deep-pagination win R37 targets).
+// so earlier entries are never visited (the deep-pagination win).
 TEST(AsyncScan, StartAfterCursorSkipsEarlierEntries)
 {
     ct_options opt = {};

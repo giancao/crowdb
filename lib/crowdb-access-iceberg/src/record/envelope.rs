@@ -3,13 +3,10 @@ use flatbuffers::FlatBufferBuilder;
 
 use crate::catalog::{ActiveCatalogRecord, CatalogAuthority};
 use crate::error::ValidationError;
-use crate::file::{
-    file_key, location_key, DeletedFile, FileMapping, FileRecord, MultipartAdmissionRecord, MultipartPart,
-    MultipartSession,
-};
+use crate::file::{DeletedFile, FileRecord, MultipartPart, MultipartSession};
 use crate::key::{CatalogScope, IcebergKey, StorageKey, SystemScope};
-use crate::namespace::{authority_key, name_key, NamespaceAuthority, NamespaceMapping, NamespaceOperation};
-use crate::operation::{ledger_key_matches, ManagementOperation, PayloadPage, RetryRecord, RetryResult};
+use crate::namespace::{authority_key, name_key, NamespaceAuthority, NamespaceMapping};
+use crate::operation::{ledger_key_matches, ManagementOperation, PayloadPage};
 
 pub const MAX_RECORD_BYTES: usize = 64 * 1024;
 const SCHEMA_VERSION: u16 = 1;
@@ -21,17 +18,13 @@ pub enum StorageRecord {
     GcTask(Box<crate::gc::GcTask>),
     GcCandidate(Box<crate::gc::GcCandidate>),
     GcPage(Box<crate::gc::GcPage>),
-    TableLifecycleOperation(Box<crate::table::TableLifecycleOperation>),
     TablePurgeTask(Box<crate::table::TablePurgeTask>),
-    TableCreateOperation(Box<crate::commit::TableCreateOperation>),
-    TableCommitOperation(Box<crate::commit::TableCommitOperation>),
     TableHead(Box<crate::table::TableHead>),
     RetiredTable(crate::file::TableLocation),
     TableMapping(crate::table::TableMapping),
     Active(ActiveCatalogRecord),
     Authority(CatalogAuthority),
     Management(Box<ManagementOperation>),
-    Retry(Box<RetryRecord>),
     NamespaceAuthority(Box<NamespaceAuthority>),
     RetiredNamespace {
         catalog: crate::key::CatalogId,
@@ -39,14 +32,10 @@ pub enum StorageRecord {
     },
     NamespaceMapping(NamespaceMapping),
     PayloadPage(Box<PayloadPage>),
-    RetryResult(Box<RetryResult>),
-    NamespaceOperation(Box<NamespaceOperation>),
     File(Box<FileRecord>),
     DeletedFile(Box<DeletedFile>),
-    FileMapping(FileMapping),
     MultipartSession(Box<MultipartSession>),
     MultipartPart(Box<MultipartPart>),
-    MultipartAdmission(Box<MultipartAdmissionRecord>),
 }
 
 impl StorageRecord {
@@ -108,22 +97,6 @@ impl StorageRecord {
             | Self::TablePurgeTask(_) => {
                 return Err(ValidationError::Record);
             }
-            Self::TableLifecycleOperation(operation) => (
-                FBRecordValue::FBTableLifecycleOperation,
-                super::table_lifecycle::encode(builder, operation)?.as_union_value(),
-            ),
-            Self::TableCreateOperation(operation) => (
-                FBRecordValue::FBTableCreateOperation,
-                super::table_create::encode(builder, operation)?.as_union_value(),
-            ),
-            Self::TableCommitOperation(operation) => (
-                FBRecordValue::FBTableCommitOperation,
-                super::table_commit::encode(builder, operation)?.as_union_value(),
-            ),
-            Self::MultipartAdmission(record) => (
-                FBRecordValue::FBMultipartAdmission,
-                super::multipart_admission::encode(builder, record)?.as_union_value(),
-            ),
             Self::MultipartSession(session) => (
                 FBRecordValue::FBMultipartSession,
                 super::multipart::encode_session(builder, session)?.as_union_value(),
@@ -140,25 +113,9 @@ impl StorageRecord {
                 FBRecordValue::FBDeletedFile,
                 super::file::encode_deleted(builder, record)?.as_union_value(),
             ),
-            Self::FileMapping(mapping) => (
-                FBRecordValue::FBFileMapping,
-                super::file::encode_mapping(builder, mapping).as_union_value(),
-            ),
-            Self::NamespaceOperation(operation) => (
-                FBRecordValue::FBNamespaceOperation,
-                super::namespace_operation::encode(builder, operation)?.as_union_value(),
-            ),
             Self::PayloadPage(page) => (
                 FBRecordValue::FBPayloadPage,
                 super::payload::encode_page(builder, page)?.as_union_value(),
-            ),
-            Self::RetryResult(result) => (
-                FBRecordValue::FBRetryResult,
-                super::payload::encode_result(builder, result)?.as_union_value(),
-            ),
-            Self::Retry(record) => (
-                FBRecordValue::FBRetryRecord,
-                super::retry::encode(builder, record)?.as_union_value(),
             ),
             Self::Management(operation) => (
                 FBRecordValue::FBManagementOperation,
@@ -264,7 +221,7 @@ impl StorageRecord {
     }
 
     pub(super) fn validate_storage_key(&self, key: &StorageKey) -> Result<(), ValidationError> {
-        if let StorageKey::Legacy(key) = key {
+        if let StorageKey::CatalogOrSystem(key) = key {
             return self.validate_key(key);
         }
         let expected = match self {
@@ -344,10 +301,7 @@ impl StorageRecord {
         }
         if matches!(
             envelope.value_type(),
-            FBRecordValue::FBTableCreateOperation
-                | FBRecordValue::FBTableLifecycleOperation
-                | FBRecordValue::FBTablePurgeTask
-                | FBRecordValue::FBTableCommitOperation
+            FBRecordValue::FBTablePurgeTask
                 | FBRecordValue::FBTableHead
                 | FBRecordValue::FBRetiredTable
                 | FBRecordValue::FBTableMapping
@@ -364,31 +318,10 @@ impl StorageRecord {
                     .value_as_fbretired_table()
                     .ok_or(ValidationError::Record)?,
             )?),
-            FBRecordValue::FBTableLifecycleOperation => {
-                Self::TableLifecycleOperation(Box::new(super::table_lifecycle::decode(
-                    envelope
-                        .value_as_fbtable_lifecycle_operation()
-                        .ok_or(ValidationError::Record)?,
-                )?))
-            }
             FBRecordValue::FBTablePurgeTask => {
                 Self::TablePurgeTask(Box::new(super::table_lifecycle::decode_purge(
                     envelope
                         .value_as_fbtable_purge_task()
-                        .ok_or(ValidationError::Record)?,
-                )?))
-            }
-            FBRecordValue::FBTableCreateOperation => {
-                Self::TableCreateOperation(Box::new(super::table_create::decode(
-                    envelope
-                        .value_as_fbtable_create_operation()
-                        .ok_or(ValidationError::Record)?,
-                )?))
-            }
-            FBRecordValue::FBTableCommitOperation => {
-                Self::TableCommitOperation(Box::new(super::table_commit::decode(
-                    envelope
-                        .value_as_fbtable_commit_operation()
                         .ok_or(ValidationError::Record)?,
                 )?))
             }
@@ -407,13 +340,6 @@ impl StorageRecord {
 
     fn decode_domain(envelope: FBIcebergRecord<'_>) -> Result<Self, ValidationError> {
         let record = match envelope.value_type() {
-            FBRecordValue::FBMultipartAdmission => {
-                Self::MultipartAdmission(Box::new(super::multipart_admission::decode(
-                    envelope
-                        .value_as_fbmultipart_admission()
-                        .ok_or(ValidationError::Record)?,
-                )?))
-            }
             FBRecordValue::FBMultipartSession => {
                 Self::MultipartSession(Box::new(super::multipart::decode_session(
                     envelope
@@ -434,26 +360,9 @@ impl StorageRecord {
                     .value_as_fbdeleted_file()
                     .ok_or(ValidationError::Record)?,
             )?)),
-            FBRecordValue::FBFileMapping => Self::FileMapping(super::file::decode_mapping(
-                envelope
-                    .value_as_fbfile_mapping()
-                    .ok_or(ValidationError::Record)?,
-            )?),
-            FBRecordValue::FBNamespaceOperation => {
-                Self::NamespaceOperation(Box::new(super::namespace_operation::decode(
-                    envelope
-                        .value_as_fbnamespace_operation()
-                        .ok_or(ValidationError::Record)?,
-                )?))
-            }
             FBRecordValue::FBPayloadPage => Self::PayloadPage(Box::new(super::payload::decode_page(
                 envelope
                     .value_as_fbpayload_page()
-                    .ok_or(ValidationError::Record)?,
-            )?)),
-            FBRecordValue::FBRetryResult => Self::RetryResult(Box::new(super::payload::decode_result(
-                envelope
-                    .value_as_fbretry_result()
                     .ok_or(ValidationError::Record)?,
             )?)),
             FBRecordValue::FBNamespaceAuthority => {
@@ -468,11 +377,6 @@ impl StorageRecord {
                     .value_as_fbnamespace_mapping()
                     .ok_or(ValidationError::Record)?,
             )?),
-            FBRecordValue::FBRetryRecord => Self::Retry(Box::new(super::retry::decode(
-                envelope
-                    .value_as_fbretry_record()
-                    .ok_or(ValidationError::Record)?,
-            )?)),
             FBRecordValue::FBManagementOperation => Self::Management(Box::new(super::management::decode(
                 envelope
                     .value_as_fbmanagement_operation()
@@ -501,54 +405,15 @@ impl StorageRecord {
             return result;
         }
         match (self, key) {
-            (Self::RetiredTable(table), key)
-                if table.storage_namespace.is_none()
-                    && *key == crate::table::head_key(table.catalog, table.table) =>
-            {
-                Ok(())
-            }
-            (Self::TableLifecycleOperation(operation), key) if *key == operation.key() => Ok(()),
             (Self::TablePurgeTask(task), key) if *key == task.key() => Ok(()),
-            (Self::TableCreateOperation(operation), key) if *key == operation.key() => Ok(()),
-            (Self::TableCommitOperation(operation), key) if *key == operation.key() => Ok(()),
-            (Self::TableHead(head), key) if *key == crate::table::head_key(head.catalog, head.table) => {
-                Ok(())
-            }
             (Self::TableMapping(mapping), key)
                 if *key == crate::table::name_key(mapping.catalog, mapping.namespace, &mapping.name)? =>
             {
                 Ok(())
             }
-            (Self::MultipartAdmission(record), key) if *key == record.key() => Ok(()),
             (Self::MultipartSession(session), key) if *key == session.key() => Ok(()),
             (Self::MultipartPart(part), key) if *key == part.key() => Ok(()),
-            (Self::File(record), key)
-                if *key == file_key(record.location.table().catalog, record.file)
-                    || *key == location_key(&record.location) =>
-            {
-                Ok(())
-            }
-            (Self::DeletedFile(record), key) if *key == location_key(&record.file.location) => Ok(()),
-            (Self::FileMapping(mapping), key) if *key == location_key(&mapping.location) => Ok(()),
-            (Self::NamespaceOperation(operation), key) if *key == operation.key() => Ok(()),
             (Self::PayloadPage(page), key) if *key == page.reference.page_key(page.index)? => Ok(()),
-            (Self::RetryResult(result), key) if *key == result.binding.result_key() => Ok(()),
-            (
-                Self::Retry(record),
-                IcebergKey::System {
-                    scope: SystemScope::RetryBinding | SystemScope::RetryOverflow,
-                    ..
-                },
-            ) if record.body.is_empty()
-                && ledger_key_matches(SystemScope::RetryBinding, record.identity.operation, key) =>
-            {
-                Ok(())
-            }
-            (Self::Retry(record), IcebergKey::Catalog { .. })
-                if record.status != 0 && *key == record.result_key() =>
-            {
-                Ok(())
-            }
             (Self::Management(operation), IcebergKey::System { scope, .. })
                 if matches!(
                     scope,

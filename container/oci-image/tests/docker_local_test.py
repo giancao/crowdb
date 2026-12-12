@@ -136,34 +136,28 @@ class DockerLocalTest(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises((ValueError, KeyError)):
                 verify_container(dict(item, **{field: value}), record, 1, "owned-volume", "crowdb-first")
 
-    def test_retained_versions_preserve_exact_ports_and_public_endpoints(self):
-        for version, internal in ((1, (9090, 9091, 9092, 9093)),
-                                  (2, (9090, 16000, 17000, 18000)),
-                                  (3, (WEB_BASE, ACCESS_SERVER_HTTP_BASE,
-                                       ACCESS_SERVER_ICEBERG_HTTP_BASE, ACCESS_SERVER_DATASET_HTTP_BASE))):
-            with self.subTest(version=version), tempfile.TemporaryDirectory() as temporary:
-                record = dict(self.record, version=version, nodes=3,
-                              port_base=65000 if version < 3 else WEB_BASE+37)
-                seal(record, Path(temporary))
-                self.assertEqual(load("first", Path(temporary)), record)
-                base = record["port_base"] + (20 if version < 3 else 2)
-                offsets = range(4) if version < 3 else [port-WEB_BASE for port in internal]
-                published = [base+offset for offset in offsets]
-                environment = ["CROWDB_CLUSTER=first", "CROWDB_INITIAL_VOTERS=3"]
-                for name, port in zip(("S3", "ICEBERG", "DATASET"), published[1:]):
-                    environment.append(f"CROWDB_{name}_PUBLIC_URI=http://127.0.0.1:{port}")
-                item = {"Name": "/crowdb-first-3", "Image": record["image_id"],
-                        "Config": {"Labels": self.labels, "Env": environment},
-                        "HostConfig": {"NanoCpus": 1_000_000_000, "Memory": 1536*1024*1024,
-                                       "NetworkMode": "crowdb-first", "PortBindings": {
-                                           f"{internal_port}/tcp": [{"HostIp": "127.0.0.1", "HostPort": str(port)}]
-                                           for internal_port, port in zip(internal, published)}},
-                        "Mounts": [{"Destination": "/opt/crowdb/data", "Name": "owned-volume",
-                                    "Type": "volume", "RW": True}]}
+    def test_current_receipt_preserves_exact_ports_and_public_endpoints(self):
+        internal = (WEB_BASE, ACCESS_SERVER_HTTP_BASE, ACCESS_SERVER_ICEBERG_HTTP_BASE, ACCESS_SERVER_DATASET_HTTP_BASE)
+        with tempfile.TemporaryDirectory() as temporary:
+            record = dict(self.record, nodes=3, port_base=WEB_BASE+37)
+            seal(record, Path(temporary))
+            self.assertEqual(load("first", Path(temporary)), record)
+            published = [record["port_base"] + 2 + port - WEB_BASE for port in internal]
+            environment = ["CROWDB_CLUSTER=first", "CROWDB_INITIAL_VOTERS=3"]
+            for name, port in zip(("S3", "ICEBERG", "DATASET"), published[1:]):
+                environment.append(f"CROWDB_{name}_PUBLIC_URI=http://127.0.0.1:{port}")
+            item = {"Name": "/crowdb-first-3", "Image": record["image_id"],
+                    "Config": {"Labels": self.labels, "Env": environment},
+                    "HostConfig": {"NanoCpus": 1_000_000_000, "Memory": 1536*1024*1024,
+                                   "NetworkMode": "crowdb-first", "PortBindings": {
+                                       f"{internal_port}/tcp": [{"HostIp": "127.0.0.1", "HostPort": str(port)}]
+                                       for internal_port, port in zip(internal, published)}},
+                    "Mounts": [{"Destination": "/opt/crowdb/data", "Name": "owned-volume",
+                                "Type": "volume", "RW": True}]}
+            verify_container(item, record, 3, "owned-volume", "crowdb-first")
+            item["Config"]["Env"][-1] = "CROWDB_DATASET_PUBLIC_URI=http://127.0.0.1:1"
+            with self.assertRaisesRegex(ValueError, "endpoints"):
                 verify_container(item, record, 3, "owned-volume", "crowdb-first")
-                item["Config"]["Env"][-1] = "CROWDB_DATASET_PUBLIC_URI=http://127.0.0.1:1"
-                with self.assertRaisesRegex(ValueError, "endpoints"):
-                    verify_container(item, record, 3, "owned-volume", "crowdb-first")
 
     def test_compose_examples_allow_block_io_and_publish_the_standard_node_listeners(self):
         for filename in ("compose.yaml", "compose-three.yaml"):
@@ -175,18 +169,27 @@ class DockerLocalTest(unittest.TestCase):
                                   f"${{CROWDB_ICEBERG_CONTAINER_PORT:-{ACCESS_SERVER_ICEBERG_HTTP_BASE}}}",
                                   f"${{CROWDB_DATASET_CONTAINER_PORT:-{ACCESS_SERVER_DATASET_HTTP_BASE}}}"])
 
+    def test_retired_port_layouts_are_rejected_without_rewriting_the_receipt(self):
+        for version in (1, 2):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as temporary:
+                directory = Path(temporary)
+                record = dict(self.record, version=version)
+                seal(record, directory)
+                path = directory / "first.json"
+                before = path.read_bytes()
+                with self.assertRaisesRegex(ValueError, "invalid cluster receipt"):
+                    load("first", directory)
+                self.assertEqual(path.read_bytes(), before)
+
     def test_receipts_are_immutable_scoped_and_reject_symlinks(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             seal(self.record, directory)
             self.assertEqual(load("first", directory), self.record)
-            legacy = dict(self.record, cluster="legacy", version=1)
-            seal(legacy, directory)
-            self.assertEqual(load("legacy", directory), legacy)
             self.assertEqual(selected("first", False, directory), [self.record])
             other = dict(self.record, cluster="second", owner=str(uuid.uuid4()))
             seal(other, directory)
-            self.assertEqual(len(selected(None, True, directory)), 3)
+            self.assertEqual(len(selected(None, True, directory)), 2)
             with self.assertRaises(ValueError):
                 seal(dict(self.record, owner=str(uuid.uuid4())), directory)
             (directory / "foreign.json").symlink_to(directory / "first.json")

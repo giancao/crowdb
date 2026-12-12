@@ -66,16 +66,20 @@ fn small_estimate_jitter_stays_within_configured_tolerance() {
 }
 
 #[test]
-fn legacy_policy_decodes_explicit_new_defaults_and_rejects_invalid_percentages() {
-    let mut json = serde_json::to_value(ChunkKvRangeBalancePolicy::default()).unwrap();
-    json.as_object_mut().unwrap().remove("byte_weight_percent");
-    json.as_object_mut()
-        .unwrap()
-        .remove("imbalance_tolerance_percent");
-    let policy: ChunkKvRangeBalancePolicy = serde_json::from_value(json).unwrap();
+fn balance_policy_requires_both_persisted_weights_and_valid_percentages() {
+    let policy = ChunkKvRangeBalancePolicy::default();
     assert_eq!(policy.byte_weight_percent, 0);
     assert_eq!(policy.imbalance_tolerance_percent, 20);
-    assert!(policy.validate().is_ok());
+    let encoded = serde_json::to_value(&policy).unwrap();
+    assert_eq!(
+        serde_json::from_value::<ChunkKvRangeBalancePolicy>(encoded.clone()).unwrap(),
+        policy
+    );
+    for field in ["byte_weight_percent", "imbalance_tolerance_percent"] {
+        let mut incomplete = encoded.clone();
+        incomplete.as_object_mut().unwrap().remove(field);
+        assert!(serde_json::from_value::<ChunkKvRangeBalancePolicy>(incomplete).is_err());
+    }
     assert!(ChunkKvRangeBalancePolicy {
         byte_weight_percent: 101,
         ..policy.clone()
@@ -96,4 +100,44 @@ fn data_weight_cannot_be_enabled_before_tree_metrics() {
     policy.validate().unwrap();
     policy.byte_weight_percent = 80;
     assert!(policy.validate().is_err());
+}
+
+#[test]
+fn balance_observation_requires_policy_version_and_owner_endpoint() {
+    use crowdb_protocol::chunk_kv::balance::{BalanceObservation, BalanceOwnerObservation, Weight};
+    let value = BalanceObservation {
+        policy_version: 1,
+        catalog_generation: 2,
+        observed_at_ms: 3,
+        valid_for_ms: 4,
+        policy: ChunkKvRangeBalancePolicy::default(),
+        reason: "balanced".into(),
+        deviation_percent_millionths: 0,
+        loss_millionths: None,
+        owners: vec![BalanceOwnerObservation {
+            instance_id: 5,
+            rpc_endpoint: "127.0.0.1:17001".into(),
+            partition_count: 1,
+            estimated_bytes: 0,
+            weight: Weight::default(),
+        }],
+        partitions: vec![],
+        candidate: None,
+    };
+    let encoded = serde_json::to_value(&value).unwrap();
+    assert_eq!(
+        serde_json::from_value::<BalanceObservation>(encoded.clone()).unwrap(),
+        value
+    );
+    for field in ["policy_version", "loss_millionths"] {
+        let mut partial = encoded.clone();
+        partial.as_object_mut().unwrap().remove(field);
+        assert!(serde_json::from_value::<BalanceObservation>(partial).is_err());
+    }
+    let mut partial = encoded;
+    partial["owners"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("rpc_endpoint");
+    assert!(serde_json::from_value::<BalanceObservation>(partial).is_err());
 }

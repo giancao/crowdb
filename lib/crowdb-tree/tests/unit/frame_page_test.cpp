@@ -160,6 +160,9 @@ TEST(FramePage, InnerBuildViewRoundTrip)
     std::vector<Slice>    seps     = {Slice(s0), Slice(s1)};
     ASSERT_TRUE(inner_frame_build(frame.data(), pb, /*self_page_id=*/3, children, seps));
     ASSERT_TRUE(frame_validate(frame.data(), pb));
+    std::vector<uint8_t> reused(pb, 0xa5);
+    ASSERT_TRUE(inner_frame_build(reused.data(), pb, 3, children, seps));
+    EXPECT_EQ(reused, frame);
 
     InnerFrameView v(frame.data(), pb);
     EXPECT_EQ(v.self_page_id(), 3U);

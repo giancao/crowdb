@@ -25,21 +25,6 @@ impl TestDeletionFixture {
             .publish_snapshot(&identity, None, publication::publication_manifest(1))
             .await
             .unwrap();
-        // A persisted old reader, even with a distant expiry, cannot hold deletion.
-        let mut old_key = b"DS\0L\0".to_vec();
-        old_key.extend(identity.key().unwrap());
-        old_key.extend(snapshot.as_bytes());
-        let old_access = bincode::serialize(&(
-            3u16,
-            false,
-            0u64,
-            0u64,
-            vec![(OperationId::random(), u64::MAX)],
-            None::<OperationId>,
-            false,
-        ))
-        .unwrap();
-        store.compare_exchange(&old_key, None, &old_access).await.unwrap();
         authority
             .check_snapshot_readable(&identity, snapshot)
             .await

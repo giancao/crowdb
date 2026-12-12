@@ -600,58 +600,9 @@ impl Crowdbtree {
         check(unsafe { sys::ct_flush(self.as_ptr()) })
     }
 
-    /// Starts one split-owned shared memtable view and returns its generation fence.
-    pub fn begin_split_memtable_view(&self) -> Result<(u64, u64), CtError> {
-        let mut generation = 0;
-        let mut journal_frontier = 0;
-        check(unsafe {
-            sys::ct_begin_split_memtable_view(self.as_ptr(), &mut generation, &mut journal_frontier)
-        })?;
-        Ok((generation, journal_frontier))
-    }
-
-    /// Borrows the source's current L0 generations for immediate split reads.
-    pub fn install_split_memtable_overlay(
-        &self,
-        source: &Self,
-        journal_frontier: u64,
-    ) -> Result<(), CtError> {
-        check(unsafe {
-            sys::ct_install_split_memtable_overlay(self.as_ptr(), source.as_ptr(), journal_frontier)
-        })
-    }
-
     /// Stops borrowing the source L0 after filtered publication completes.
     pub fn clear_split_memtable_overlay(&self, source: &Self) -> Result<(), CtError> {
         check(unsafe { sys::ct_clear_split_memtable_overlay(self.as_ptr(), source.as_ptr()) })
-    }
-
-    /// Bulk-publishes the split-owned shared memtable view into one range tree.
-    pub fn publish_split_memtable_view(
-        &self,
-        generation: u64,
-        journal_frontier: u64,
-        destination: &Self,
-        range: &KeyRange,
-    ) -> Result<(), CtError> {
-        let (start, end) = match range {
-            KeyRange::Unbounded => (None, None),
-            KeyRange::Bounded { start, end } => (start.as_deref(), end.as_deref()),
-        };
-        check(unsafe {
-            sys::ct_publish_split_memtable_view(
-                self.as_ptr(),
-                generation,
-                journal_frontier,
-                destination.as_ptr(),
-                start.map_or(std::ptr::null(), <[u8]>::as_ptr),
-                start.map_or(0, <[u8]>::len),
-                i32::from(start.is_some()),
-                end.map_or(std::ptr::null(), <[u8]>::as_ptr),
-                end.map_or(0, <[u8]>::len),
-                i32::from(end.is_some()),
-            )
-        })
     }
 
     /// Releases a shared memtable view after every destination is durable.

@@ -16,6 +16,7 @@ catalog_refresh_interval_ms = 1000
 max_write_request_age_ms = 5000
 
 [storage]
+route_refresh_interval_ms = 1000
 stream_writer_lease_ms = 30_000
 
 [balance]

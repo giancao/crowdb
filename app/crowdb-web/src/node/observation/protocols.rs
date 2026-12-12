@@ -140,8 +140,8 @@ async fn request(
         "dataset" => format!("/api/dataset/v1/namespaces/dataset-ns/datasets/{DATASET_PROBE}"),
         _ => return Err(invalid()),
     };
-    let credentials =
-        crowdb_monitor::ServerCredentials::load_existing(state.runtime_root.as_ref()).map_err(|_| {
+    let credentials = crowdb_monitor::ServerCredentials::load_existing(state.credential_root.as_ref())
+        .map_err(|_| {
             (
                 "protocol-credentials-unavailable",
                 format!("Retained {protocol} credentials are unavailable"),

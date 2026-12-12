@@ -1,10 +1,4 @@
-use crate::{
-    catalog::CatalogError,
-    error::ValidationError,
-    file::file_key,
-    key::{CatalogScope, FileId, IcebergKey},
-    operation::PayloadReference,
-};
+use crate::{catalog::CatalogError, error::ValidationError, key::FileId, operation::PayloadReference};
 
 use super::super::{GcPage, GcRepository, GcTask};
 
@@ -109,7 +103,7 @@ impl GcRepository {
     }
 
     async fn mark_leaf(&self, task: &GcTask, file: FileId) -> Result<PayloadReference, CatalogError> {
-        self.put_proof_page(task, 0, 0, vec![file_key(task.context.catalog, file).encode()?])
+        self.put_proof_page(task, 0, 0, vec![GcPage::file_entry(task.context.catalog, file)])
             .await
     }
 
@@ -131,17 +125,7 @@ impl GcRepository {
 impl Node {
     fn decode(page: &GcPage) -> Result<Self, ValidationError> {
         match (page.kind, page.entries.len()) {
-            (0, 1) if page.sequence == 0 => {
-                let IcebergKey::Catalog {
-                    scope: CatalogScope::File,
-                    suffix,
-                    ..
-                } = IcebergKey::decode(&page.entries[0])?
-                else {
-                    return Err(ValidationError::Record);
-                };
-                Ok(Self::File(FileId::from_bytes(&suffix)?))
-            }
+            (0, 1) if page.sequence == 0 => Ok(Self::File(page.leaf_file()?)),
             (1, 2) if page.sequence < 256 => {
                 let zero = (page.sequence % 2) as usize;
                 Ok(Self::Branch {

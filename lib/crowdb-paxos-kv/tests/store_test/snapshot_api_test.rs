@@ -1,6 +1,6 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 
-//! R59 snapshot versioning API: store-level tests through `PxKvStore`
+//! Snapshot versioning API: store-level tests through `PxKvStore`
 //! public API with a real `CrowdbTreeEngine`-backed group.
 //!
 //! Covers:

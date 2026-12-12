@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-//! R74 §7 — `QueryCapacityStats` three shapes (disk-group, disk,
+//! `QueryCapacityStats` three shapes (disk-group, disk,
 //! zone) + `GetDiskGroupInfo`/`GetDiskInfo` usage fields. Tests the
 //! service handler logic via the `build_disk_info` helper + model
 //! accessors directly (no crowdb-rpc server needed).

@@ -77,8 +77,8 @@ struct CoCallbackOperation
 // RpcClient claims each request completion once. Publication must be one
 // atomic operation: a failed CAS followed by store could miss a concurrent
 // RUNNING -> SUSPENDED transition and leave the coroutine asleep forever.
-inline void co_on_complete(uint64_t, crowdb_rpc_buffer_t control, crowdb_rpc_buffer_t data, crowdb_rpc_status status,
-                           void *user_data)
+inline void co_on_complete(uint64_t /*unused*/, crowdb_rpc_buffer_t control, crowdb_rpc_buffer_t data,
+                           crowdb_rpc_status status, void *user_data)
 {
     auto                     *state = static_cast<CoState *>(user_data);
     const CoCallbackOperation operation(state);
@@ -104,7 +104,7 @@ struct CoAwait
         return false;
     }
 
-    bool await_suspend(std::coroutine_handle<> handle) const noexcept
+    [[nodiscard]] bool await_suspend(std::coroutine_handle<> handle) const noexcept
     {
         state->handle = handle;
         int expected  = CO_RUNNING;
@@ -126,7 +126,7 @@ struct CoFinalAwait
         return false;
     }
 
-    void await_suspend(std::coroutine_handle<>) const noexcept
+    void await_suspend(std::coroutine_handle<> /*unused*/) const noexcept
     {
         // The coroutine is suspended before publication. Do not access the
         // frame after publishing; the joining thread may destroy it.

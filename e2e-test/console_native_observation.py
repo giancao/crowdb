@@ -46,7 +46,8 @@ def disk_backing(cluster, node, *, spare=False):
     capacity = cluster.spare_disk_gib if spare else cluster.disk_gib[node]
     if device < 0 or inode <= 0 or size != capacity * 1024 ** 3:
         raise ValueError("native backing identity or capacity changed")
-    return {"path": path, "backing_identity": f"file:{device}:{inode}", "capacity_bytes": size}
+    return {"path": path, "physical_backing": {"physical_host_id": cluster.physical_host_id,
+            "resource_identity": f"file:{device}:{inode}", "capacity_bytes": size}}
 
 
 def process(cluster, node, pid):

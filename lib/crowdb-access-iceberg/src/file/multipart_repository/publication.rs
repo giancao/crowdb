@@ -1,8 +1,7 @@
 use crate::catalog::CatalogError;
 use crate::error::ValidationError;
 use crate::file::{
-    file_key, FileContent, FileRecord, FileRepository, FileTree, MultipartPhase, MultipartSelection,
-    MultipartSession, MultipartStreamPart, SelectedPart, SelectedStreamPart,
+    FileContent, FileRecord, FileRepository, MultipartPhase, MultipartSelection, MultipartSession,
 };
 use crate::operation::PayloadStore;
 use crate::record::StorageRecord;
@@ -32,7 +31,7 @@ impl MultipartRepository {
         session: &MultipartSession,
         selection: &MultipartSelection,
         now_ms: u64,
-    ) -> Result<Option<MultipartMutation<()>>, CatalogError> {
+    ) -> Result<MultipartMutation<()>, CatalogError> {
         session.validate()?;
         check_live(session, now_ms)?;
         if session.phase != MultipartPhase::Completing {
@@ -44,25 +43,14 @@ impl MultipartRepository {
         {
             return Err(ValidationError::Record.into());
         }
-        if completion.progress.next_part != 0 {
-            return Ok(None);
-        }
         let current = self.load(session.context, session.upload).await?;
         if current.as_ref() != Some(session) {
-            return Ok(Some(MultipartMutation::Conflict(current)));
+            return Ok(MultipartMutation::Conflict(current));
         }
         let mut composer = MultipartComposer::new(session.limits.max_file_bytes);
-        for (index, selected) in selection.parts().iter().enumerate() {
-            let snapshot = selection.snapshots().and_then(|snapshots| snapshots.get(index));
-            let Some(stream) = self.selected_stream(session, selected, snapshot).await? else {
-                return Ok(None);
-            };
-            let etag = stream.content.etag().ok_or(ValidationError::Record)?;
-            let raw_md5 = raw_md5(etag)?;
-            let locations = stream
-                .content
-                .locations(stream.length)?
-                .ok_or(ValidationError::Record)?;
+        for stream in selection.snapshots() {
+            let raw_md5 = raw_md5(&stream.etag)?;
+            let locations = stream.locations()?;
             composer
                 .push(stream.length, raw_md5, &locations)
                 .map_err(|_| ValidationError::Record)?;
@@ -84,69 +72,6 @@ impl MultipartRepository {
         let completion = next.completion.as_mut().ok_or(ValidationError::Record)?;
         completion.progress.next_part = selection.count();
         completion.progress.completed_bytes = assembled.length;
-        completion.publication = Some(publication);
-        Ok(Some(self.exchange_state(session, &next, ()).await?))
-    }
-
-    async fn selected_stream(
-        &self,
-        session: &MultipartSession,
-        selected: &SelectedPart,
-        snapshot: Option<&SelectedStreamPart>,
-    ) -> Result<Option<MultipartStreamPart>, CatalogError> {
-        if let Some(snapshot) = snapshot {
-            return Ok(Some(MultipartStreamPart {
-                length: snapshot.length,
-                content: FileContent::Locations {
-                    bytes: snapshot.bytes.clone(),
-                    etag: snapshot.etag.clone(),
-                },
-            }));
-        }
-        let part = self
-            .part(session, selected.number)
-            .await?
-            .ok_or(ValidationError::Record)?;
-        if part.revision != selected.revision || part.selection_digest() != selected.digest {
-            return Err(ValidationError::Record.into());
-        }
-        Ok(part.stream)
-    }
-    /// Freezes a semantically sealed record; callers must validate its canonical format first.
-    /// # Errors
-    /// Rejects incomplete assembly, changed byte identity, expiry and invalid file records.
-    pub async fn prepare_publication(
-        &self,
-        session: &MultipartSession,
-        tree: &FileTree,
-        sealed: &FileRecord,
-        now_ms: u64,
-    ) -> Result<MultipartMutation<()>, CatalogError> {
-        session.validate()?;
-        check_live(session, now_ms)?;
-        if session.phase != MultipartPhase::Completing {
-            return Err(CatalogError::Conflict);
-        }
-        session.revision.checked_add(2).ok_or(ValidationError::Record)?;
-        let mut next = increment(session)?;
-        let completion = next.completion.as_mut().ok_or(ValidationError::Record)?;
-        if completion.progress.writer.is_some() {
-            return Err(CatalogError::Conflict);
-        }
-        completion.progress.next_part = completion.selected_parts;
-        completion.progress.completed_bytes = tree.length;
-        validate_candidate(&next, tree, sealed)?;
-        let current = self.load(session.context, session.upload).await?;
-        if current.as_ref() != Some(session) {
-            return Ok(MultipartMutation::Conflict(current));
-        }
-        let bytes = StorageRecord::File(Box::new(sealed.clone())).encode()?;
-        let publication = PayloadStore::new(self.store.clone())
-            .put(session.context.catalog, session.upload, &bytes)
-            .await?;
-        next.phase = MultipartPhase::Publishing;
-        let completion = next.completion.as_mut().ok_or(ValidationError::Record)?;
-        completion.candidate = Some(tree.clone());
         completion.publication = Some(publication);
         self.exchange_state(session, &next, ()).await
     }
@@ -229,13 +154,11 @@ impl MultipartRepository {
         let completion = session.completion.as_ref().ok_or(ValidationError::Record)?;
         let reference = completion.publication.as_ref().ok_or(ValidationError::Record)?;
         let bytes = PayloadStore::new(self.store.clone()).get(reference).await?;
-        let key = file_key(session.context.catalog, session.owner.file);
+        let key = crate::file::canonical_file_key(&session.location);
         let StorageRecord::File(record) = StorageRecord::decode(&key, &bytes)? else {
             return Err(ValidationError::Record.into());
         };
-        if let Some(tree) = &completion.candidate {
-            validate_candidate(session, tree, &record)?;
-        } else if record.file != session.owner.file
+        if record.file != session.owner.file
             || record.location != session.location
             || record.length != completion.progress.completed_bytes
             || !matches!(record.content, FileContent::Locations { .. })
@@ -244,34 +167,4 @@ impl MultipartRepository {
         }
         Ok(*record)
     }
-}
-
-fn validate_candidate(
-    session: &MultipartSession,
-    tree: &FileTree,
-    sealed: &FileRecord,
-) -> Result<(), ValidationError> {
-    sealed.validate()?;
-    FileContent::Chunks {
-        root: tree.root.clone(),
-    }
-    .validate(tree.length, &tree.digest)?;
-    let completion = session.completion.as_ref().ok_or(ValidationError::Record)?;
-    if completion.progress.next_part != completion.selected_parts
-        || completion.progress.completed_bytes != tree.length
-        || tree.length > session.limits.max_file_bytes
-        || (session.staged_bytes != 0 && tree.length > session.staged_bytes)
-        || sealed.file != session.owner.file
-        || sealed.location != session.location
-        || sealed.length != tree.length
-        || sealed.digest != tree.digest
-    {
-        return Err(ValidationError::Record);
-    }
-    if let FileContent::Chunks { root } = &sealed.content {
-        if root != &tree.root {
-            return Err(ValidationError::Record);
-        }
-    }
-    Ok(())
 }

@@ -91,8 +91,9 @@ class Connection : public std::enable_shared_from_this<Connection>
     void set_peer_capability(const RdmaEndpointCapability &capability)
     {
         if (peer_handshake_received_.load(std::memory_order_acquire)) {
-            if (rdma_capability_identity(peer_capability_) != rdma_capability_identity(capability))
+            if (rdma_capability_identity(peer_capability_) != rdma_capability_identity(capability)) {
                 close();
+            }
             return;
         }
         peer_capability_ = capability;

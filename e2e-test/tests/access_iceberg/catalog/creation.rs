@@ -28,6 +28,14 @@ pub struct TestCreateRecovery {
 }
 
 pub async fn prepare(store: Arc<RoutedCatalogStore>, context: CatalogContext) -> TestCreateRecovery {
+    prepare_named(store, context, "native-created").await
+}
+
+pub(super) async fn prepare_named(
+    store: Arc<RoutedCatalogStore>,
+    context: CatalogContext,
+    name: &str,
+) -> TestCreateRecovery {
     let mut request = NamespaceCreateRequest {
         context,
         identity: RequestIdentity {
@@ -35,7 +43,7 @@ pub async fn prepare(store: Arc<RoutedCatalogStore>, context: CatalogContext) ->
             issued_ms: now_ms(),
         },
         principal: "writer".into(),
-        identifier: NamespaceIdentifier::new(vec!["native-created".into()]).unwrap(),
+        identifier: NamespaceIdentifier::new(vec![name.into()]).unwrap(),
         properties: NamespaceProperties::default(),
     };
     assert_eq!(
@@ -47,7 +55,7 @@ pub async fn prepare(store: Arc<RoutedCatalogStore>, context: CatalogContext) ->
         200
     );
     request.identity.operation = OperationId::random();
-    request.identifier = NamespaceIdentifier::new(vec!["native-created".into(), "child".into()]).unwrap();
+    request.identifier = NamespaceIdentifier::new(vec![name.into(), "child".into()]).unwrap();
     let fault = Arc::new(TestCreateFaultStore {
         inner: store.clone(),
         armed: AtomicBool::new(true),
@@ -77,7 +85,6 @@ pub async fn verify(store: Arc<RoutedCatalogStore>, recovery: &TestCreateRecover
         .unwrap()
         .unwrap();
     assert_eq!(selected.namespace, recovery.namespace);
-    assert_eq!(selected.pending_operation, None);
     assert_eq!(selected.creating_child, None);
     assert_eq!(selected.properties, recovery.request.properties);
     let parent = reader
@@ -88,7 +95,6 @@ pub async fn verify(store: Arc<RoutedCatalogStore>, recovery: &TestCreateRecover
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(parent.pending_operation, None);
     assert_eq!(parent.creating_child, None);
     assert_eq!(parent.admission_fence, 1);
     assert_eq!(parent.property_revision, 1);

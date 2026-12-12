@@ -32,7 +32,7 @@ pub use px_rpc_transport::{PxRpcTransport, ReplicaDestination};
 // Re-export the flatbuffer KV client request/response types so the
 // server handler (`paxos_kv_rpc_service.rs`) can reference them via
 // `crate::rpc::FB<Type>` without a direct `crowdb_protocol` import at
-// every call site. These are the types from `kv_client_fb` (R117).
+// every call site. These are the types from `kv_client_fb`.
 #[allow(unused_imports)]
 pub(crate) use crowdb_protocol::kv_client_fb::{
     FBBytes, FBBytesArgs, FBCreateSnapshotRequest, FBCreateSnapshotRequestArgs, FBCreateSnapshotResponse,

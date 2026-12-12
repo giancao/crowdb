@@ -13,7 +13,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::Duration,
 };
 use tokio::time::{Instant, MissedTickBehavior};
 
@@ -72,21 +71,22 @@ where
         .running
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .map_err(|_| "Node observation sampler is already running")?;
+    let timing = state.observation;
     let observations = Arc::clone(&state.node_observations);
     let lease = SamplingLease(Arc::clone(&observations));
     Ok(NodeObserver(tokio::spawn(async move {
         let _lease = lease;
-        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        let mut interval = tokio::time::interval(timing.sample_interval);
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
             let started = Instant::now();
-            let result = tokio::time::timeout(Duration::from_secs(3), source())
+            let result = tokio::time::timeout(timing.max_age, source())
                 .await
                 .unwrap_or_else(|_| {
                     Err((
                         StatusCode::BAD_GATEWAY,
-                        "Backend node observation exceeded its three-second deadline".into(),
+                        "Backend node observation exceeded its sampling deadline".into(),
                     ))
                 });
             observations

@@ -57,7 +57,6 @@ fn install(test: &TestTableHttp, count: usize, padding: usize, stale: bool) {
                 admission_fence: 1,
                 mutation_revision: 1,
                 lifecycle: NamespaceLifecycle::Ready,
-                pending_operation: None,
                 creating_child: None,
                 rename: None,
                 properties: NamespaceProperties::default(),

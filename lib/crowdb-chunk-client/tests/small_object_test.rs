@@ -29,12 +29,17 @@ use crowdb_protocol::frame::{
 
 const MAX_SMALL: usize = MAX_FRAME_PAYLOAD_BYTES;
 
+#[path = "small_object_test/compact_wire.rs"]
+mod compact_wire;
+
 #[path = "common/small_durable.rs"]
 mod durable;
 
 #[path = "common/small_native.rs"]
 mod native;
 
+#[path = "small_object_test/size_classes.rs"]
+mod size_classes;
 #[path = "small_object_test/staged_reservation.rs"]
 mod staged_reservation;
 
@@ -129,7 +134,8 @@ impl ChunkAllocator for MockAllocator {
             high: u64::try_from(req.chunk_type).unwrap() << 56,
             low,
         });
-        let strips: Vec<_> = (0..req.strip_count)
+        let count = u16::try_from(req.strip_count).unwrap();
+        let strips: Vec<_> = (0..count)
             .map(|sequence| make_strip(chunk_id, sequence, req.copy_count.max(1)))
             .collect();
         let chunk = Chunk {
@@ -146,7 +152,7 @@ impl ChunkAllocator for MockAllocator {
             acknowledged_cursor: 0,
             closed_strip_sequence: None,
             writer_lease_deadline_ms: req.writer_lease_ms,
-            next_strip_sequence: req.strip_count,
+            next_strip_sequence: count,
             cleanup_intents: vec![],
             last_strip_replacement: None,
             owner_key: req.owner_key,
@@ -173,14 +179,15 @@ impl ChunkAllocator for MockAllocator {
                 chunk: Some(chunk.clone()),
             });
         }
-        let sequence = u32::try_from(chunk.strips.len()).unwrap();
-        let mut strips: Vec<_> = (0..req.strip_count.max(1))
+        let sequence = u16::try_from(chunk.strips.len()).unwrap();
+        let count = u16::try_from(req.strip_count.max(1)).unwrap();
+        let mut strips: Vec<_> = (0..count)
             .map(|offset| make_strip(id, sequence + offset, req.copy_count.max(1)))
             .collect();
         chunk.capacity += strips.iter().map(|strip| strip.capacity).sum::<u32>();
         chunk.modify_ts += 1;
         chunk.strips.extend(strips.iter().cloned());
-        chunk.next_strip_sequence = sequence + req.strip_count.max(1);
+        chunk.next_strip_sequence = sequence + count;
         if self.mismatched_refill_response {
             strips[0].chunk_offset = 0;
         }
@@ -207,7 +214,8 @@ impl ChunkAllocator for MockAllocator {
             return Err(IoError::MetadataConflict("stale reservation revision".into()));
         }
         let start_sequence = chunk.next_strip_sequence;
-        let mut strips: Vec<_> = (0..req.strip_count)
+        let count = u16::try_from(req.strip_count).unwrap();
+        let mut strips: Vec<_> = (0..count)
             .map(|offset| make_strip(chunk_id, start_sequence + offset, req.copy_count.max(1)))
             .collect();
         let mut chunk_offset = req.reservation_offset_kb.unwrap_or(chunk.capacity);
@@ -215,7 +223,7 @@ impl ChunkAllocator for MockAllocator {
             strip.chunk_offset = chunk_offset;
             chunk_offset += strip.capacity;
         }
-        chunk.next_strip_sequence += req.strip_count;
+        chunk.next_strip_sequence += count;
         chunk.modify_ts += 1;
         chunk.strips.extend_from_slice(&strips);
         chunk.capacity = chunk_offset;
@@ -247,7 +255,7 @@ impl ChunkAllocator for MockAllocator {
             data_num: req.conversion_data_num,
             code_num: req.conversion_code_num,
             planned_cursors: vec![0; req.strip_count as usize],
-            planned_closed_sequences: vec![u32::MAX; req.strip_count as usize],
+            planned_closed_sequences: vec![u16::MAX; req.strip_count as usize],
         };
         state
             .reservations
@@ -500,7 +508,7 @@ impl ChunkAllocator for MockAllocator {
     }
 }
 
-fn make_strip(chunk_id: ChunkId, sequence: u32, copies: u32) -> ChunkStrip {
+fn make_strip(chunk_id: ChunkId, sequence: u16, copies: u32) -> ChunkStrip {
     let segments = (0..copies)
         .map(|copy| Segment {
             disk_id: Some(DiskId {
@@ -515,7 +523,7 @@ fn make_strip(chunk_id: ChunkId, sequence: u32, copies: u32) -> ChunkStrip {
         })
         .collect();
     ChunkStrip {
-        chunk_offset: sequence * 1024,
+        chunk_offset: u32::from(sequence) * 1024,
         strip_sequence: sequence,
         unit_kb: 4,
         capacity: 1024,
@@ -529,6 +537,7 @@ fn make_strip(chunk_id: ChunkId, sequence: u32, copies: u32) -> ChunkStrip {
         placement_priority: 0,
         placement_assessment: None,
         placement_repair_required: false,
+        ..ChunkStrip::default()
     }
 }
 
@@ -992,7 +1001,12 @@ async fn small_object_repairs_two_failed_replicas_from_the_same_shadow() {
     assert_eq!(locations[0].padding_length as usize, allocated - encoded);
     assert_eq!(replacement_images[0], replacement_images[1]);
     assert!(replacement_images[0][encoded..].iter().all(|byte| *byte == 0));
-    let frame = parse_frame(&replacement_images[0][..encoded], locations[0].chunk_id.unwrap()).unwrap();
+    let frame = parse_frame(&replacement_images[0], locations[0].chunk_id.unwrap()).unwrap();
+    assert_eq!(
+        u32::from(frame.header.padding_length),
+        locations[0].padding_length
+    );
+    assert_eq!(frame.physical_length, allocated);
     assert_eq!(frame.payload, vec![0x5a; 12 * 1024]);
     assert_eq!(chunks[0].state, ChunkState::Active as i32);
     assert_eq!(chunks[0].acknowledged_cursor, 0);
@@ -1082,9 +1096,10 @@ async fn two_copy_small_write_crosses_mirror_block_boundary() {
     for copy in copies.values() {
         let first_end = usize::try_from(first.length).unwrap();
         let second_start = usize::try_from(second.offset).unwrap();
-        let second_end = usize::try_from(second.offset + second.length).unwrap();
+        let second_end =
+            usize::try_from(second.offset + second.length + u64::from(second.padding_length)).unwrap();
         assert_eq!(
-            parse_frame(&copy[..first_end], chunk_id).unwrap().payload,
+            parse_frame(&copy[..second_start], chunk_id).unwrap().payload,
             vec![0x31; 4000]
         );
         assert!(copy[first_end..second_start].iter().all(|byte| *byte == 0));
@@ -1108,15 +1123,15 @@ async fn small_object_that_crosses_a_strip_owns_whole_units_in_both_strips() {
     const STRIP: u64 = 1024 * 1024;
     const UNIT: u64 = 4096;
     let (client, allocator, disk) = client(policy());
-    // Fifteen full frames of sixteen units and one object of eleven units
+    // Thirty-one eight-unit objects and one three-unit object
     // leave five units at the end of the first strip.
     let overhead = usize::try_from(frame_bytes(0)).unwrap();
     let mut written = Vec::new();
-    for index in 0..16_usize {
-        let (value, payload) = if index < 15 {
-            (0x41, MAX_SMALL)
+    for index in 0..32_usize {
+        let (value, payload) = if index < 31 {
+            (0x41, 32 * 1024 - overhead)
         } else {
-            (0x44, 11 * 4096 - overhead)
+            (0x44, 3 * 4096 - overhead)
         };
         let mut writer = client.prepare_small_write(payload).await.unwrap();
         writer.on_data(Bytes::from(vec![value; payload])).await.unwrap();
@@ -1127,9 +1142,9 @@ async fn small_object_that_crosses_a_strip_owns_whole_units_in_both_strips() {
     let filled = written.last().unwrap().0.clone();
     assert_eq!(filled.offset + filled.length, STRIP - 5 * UNIT);
     assert_eq!(filled.padding_length, 0);
-    // Eleven units: five in the first strip and six in the second.
-    let mut second = client.prepare_small_write(40 * 1024).await.unwrap();
-    second.on_data(Bytes::from(vec![0x42; 40 * 1024])).await.unwrap();
+    // Seven units span the last five units of the first strip and the first two of the next.
+    let mut second = client.prepare_small_write(26 * 1024).await.unwrap();
+    second.on_data(Bytes::from(vec![0x42; 26 * 1024])).await.unwrap();
     let second = second.on_finish().await.unwrap().remove(0);
     let mut third = client.prepare_small_write(100).await.unwrap();
     third.on_data(Bytes::from(vec![0x43; 100])).await.unwrap();
@@ -1138,10 +1153,10 @@ async fn small_object_that_crosses_a_strip_owns_whole_units_in_both_strips() {
     assert_eq!(second.chunk_id, first.chunk_id);
     assert_eq!(third.chunk_id, first.chunk_id);
     assert_eq!(second.offset, STRIP - 5 * UNIT);
-    assert_eq!(second.length, frame_bytes(40 * 1024));
+    assert_eq!(second.length, frame_bytes(26 * 1024));
     assert!(second.offset + second.length > STRIP);
-    assert_eq!(u64::from(second.padding_length), 11 * UNIT - second.length);
-    assert_eq!(third.offset, STRIP + 6 * UNIT);
+    assert_eq!(u64::from(second.padding_length), 7 * UNIT - second.length);
+    assert_eq!(third.offset, STRIP + 2 * UNIT);
 
     let chunk_id = first.chunk_id.unwrap();
     let base = chunk_id.low * 4096 * 4096;
@@ -1158,17 +1173,17 @@ async fn small_object_that_crosses_a_strip_owns_whole_units_in_both_strips() {
     assert_eq!(copies.len(), 3);
     for copy in copies.values() {
         let crossing = [
-            (second.clone(), vec![0x42; 40 * 1024]),
+            (second.clone(), vec![0x42; 26 * 1024]),
             (third.clone(), vec![0x43; 100]),
         ];
         for (location, payload) in written.iter().chain(&crossing) {
             let start = usize::try_from(location.offset).unwrap();
             let end = start + usize::try_from(location.length).unwrap();
-            assert_eq!(
-                &parse_frame(&copy[start..end], chunk_id).unwrap().payload,
-                payload
-            );
             let padded = end + usize::try_from(location.padding_length).unwrap();
+            let frame = parse_frame(&copy[start..padded], chunk_id).unwrap();
+            assert_eq!(frame.physical_length, padded - start);
+            assert_eq!(u32::from(frame.header.padding_length), location.padding_length);
+            assert_eq!(&frame.payload, payload);
             assert!(copy[end..padded].iter().all(|byte| *byte == 0));
         }
         // The scan a finalizer runs over a bitmap chunk, with no confirmed
@@ -1194,7 +1209,7 @@ async fn small_object_that_crosses_a_strip_owns_whole_units_in_both_strips() {
                 .unwrap()
                 .consumed;
         }
-        assert_eq!(scanner.summary().physical_end, STRIP + 7 * UNIT);
+        assert_eq!(scanner.summary().physical_end, STRIP + 3 * UNIT);
     }
     client.shutdown_small_writes().await.unwrap();
     // The confirmed cursor ends on the unit after the third object.
@@ -1203,7 +1218,7 @@ async fn small_object_that_crosses_a_strip_owns_whole_units_in_both_strips() {
         .iter()
         .find(|chunk| chunk.id == Some(chunk_id))
         .expect("the chunk of the three objects");
-    assert_eq!(chunk.acknowledged_cursor, STRIP + 7 * UNIT);
+    assert_eq!(chunk.acknowledged_cursor, STRIP + 3 * UNIT);
     assert!(chunk.strips.len() >= 2);
 }
 
@@ -1332,8 +1347,8 @@ async fn small_object_uses_prefetched_strip_after_exact_physical_boundary() {
     let mut first = client.prepare_small_write(MAX_SMALL).await.unwrap();
     first.on_data(Bytes::from(vec![1; MAX_SMALL])).await.unwrap();
     let first = first.on_finish().await.unwrap().remove(0);
-    let mut second = client.prepare_small_write(4096).await.unwrap();
-    second.on_data(Bytes::from(vec![2; 4096])).await.unwrap();
+    let mut second = client.prepare_small_write(40 * 1024).await.unwrap();
+    second.on_data(Bytes::from(vec![2; 40 * 1024])).await.unwrap();
     let second = second.on_finish().await.unwrap().remove(0);
     assert_eq!(first.chunk_id, second.chunk_id);
     assert_eq!(second.offset, frame_bytes(MAX_SMALL));
@@ -1348,8 +1363,8 @@ async fn small_object_batch_stops_at_configured_chunk_boundary() {
     limited.chunk_capacity = 70 * 1024;
     let (client, _, _) = client(limited);
 
-    let mut prefix = client.prepare_small_write(40 * 1024).await.unwrap();
-    prefix.on_data(Bytes::from(vec![1; 40 * 1024])).await.unwrap();
+    let mut prefix = client.prepare_small_write(26 * 1024).await.unwrap();
+    prefix.on_data(Bytes::from(vec![1; 26 * 1024])).await.unwrap();
     let prefix = prefix.on_finish().await.unwrap().remove(0);
 
     let mut tasks = Vec::new();

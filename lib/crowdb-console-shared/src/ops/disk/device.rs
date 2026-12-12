@@ -126,14 +126,14 @@ impl SuppliedDevice {
                         .allocated_bytes
                         .is_some_and(|bytes| bytes < medium.capacity_bytes),
                 removed: false,
-                physical_backing: Some(PhysicalBacking {
+                physical_backing: PhysicalBacking {
                     physical_host_id: owner.physical_host_id.clone(),
                     resource_identity: medium
                         .resource_identity
                         .clone()
                         .ok_or_else(|| invalid("Missing resource identity"))?,
                     capacity_bytes: medium.capacity_bytes,
-                }),
+                },
                 geometry: DiskValue {
                     disk_type: medium.media_type.unwrap_or_default(),
                     capacity_units: (zone / unit) * zones,
@@ -244,10 +244,7 @@ impl DeviceOperation {
     fn of(state: &SuppliedPreparation) -> DiskResult<Self> {
         state.request.validate().map_err(unconfirmed)?;
         let record = &state.request.record;
-        let physical = record
-            .physical_backing
-            .as_ref()
-            .ok_or_else(|| unconfirmed("Supplied backing receipt missing"))?;
+        let physical = &record.physical_backing;
         Ok(Self {
             operation_id: record.operation_id.clone(),
             node_id: record.node_id,

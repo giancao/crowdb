@@ -1,7 +1,7 @@
 // Copyright 2026-present Gian <crow.db@outlook.com>
 // Licensed under the Apache License, Version 2.0.
 
-// Epoch-based reclamation (plan-tree #12: lock-free reader fast path).
+// Epoch-based reclamation (lock-free reader fast path).
 //
 // Readers take a Guard for the duration of a lock-free page walk. The single
 // writer retire()s pages it replaces; a retired page is freed only once no
